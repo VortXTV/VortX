@@ -156,3 +156,21 @@ test("the Live page reads the memory again when it is forgotten, and Watch finds
   assert.match(banner, /listed \?/, "and offers Watch only then");
   assert.match(banner, /This channel is not available right now/);
 });
+
+test("station numbers are removed with their profile and are inert after an owner purge", async () => {
+  const { local, query } = await fresh();
+  const guide = await import("./liveGuide.ts" + query);
+  const rows = guide.channelsFrom([{ addonBase: "https://a.example/manifest.json",
+    items: [{ id: "one", name: "One", type: "tv" }, { id: "two", name: "Two", type: "tv" }] }]);
+  const live = new guide.LivePrefs(local, "owner", NOW);
+  live.numbering(rows, live.reminderBinding);
+  assert.deepEqual(liveKeys(local), ["vortx.live.numbers.owner"]);
+  guide.forgetLiveProfile("owner");
+  assert.deepEqual(liveKeys(local), []);
+  live.refresh(NOW);
+  const old = live.reminderBinding;
+  assert.equal(live.numbering([...rows].reverse(), old).byNumber.get(1), rows[1]);
+  guide.purgeAllLiveMemory();
+  assert.equal(live.numbering(rows, old).byKey.size, 0);
+  assert.deepEqual(liveKeys(local), []);
+});

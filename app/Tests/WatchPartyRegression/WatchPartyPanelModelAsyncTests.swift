@@ -26,6 +26,7 @@ private final class PanelModelFixture {
     var malformedPhoneFlag = false
     private(set) var phoneActions: [WatchPartyPhone.Command] = []
     var now: TimeInterval = 100
+    var reviewDate = Date(timeIntervalSince1970: 1_800_000_000)
     var hasPlayer = true
     var titleToken = SyntheticParty.title
     var sessionID = "synthetic-model-playback-session"
@@ -77,6 +78,7 @@ private final class PanelModelFixture {
             inviteAllowed: { [weak self] in self?.mayReview == true },
             localTitle: { WatchPartyInviteLink.localTitle(name: "Sample film", season: 2, episode: 3) },
             previewTime: { [weak self] in self?.now ?? 0 },
+            reviewDate: { [weak self] in self?.reviewDate ?? .distantPast },
             currentPlaybackSnapshot: { [weak self] in
                 guard let self else { return nil }
                 self.snapshotPositions.append(self.localPosition)
@@ -386,7 +388,7 @@ struct WatchPartyPanelModelAsyncTestRunner {
 
     @MainActor
     static func changedPreviewIsInert() async throws {
-        for reason in ["auth", "profile", "owner", "load", "session", "title", "expired", "backwards"] {
+        for reason in ["auth", "profile", "owner", "load", "session", "title", "expired", "asleep", "dateRewound", "backwards"] {
             let fixture = try PanelModelFixture()
             defer { fixture.cleanup() }
             let id = try fixture.review()
@@ -398,6 +400,9 @@ struct WatchPartyPanelModelAsyncTestRunner {
             case "session": fixture.sessionID = "other-playback"
             case "title": fixture.titleToken = "another-title"
             case "expired": fixture.now += 121
+            case "asleep", "dateRewound":
+                fixture.reviewDate.addTimeInterval(reason == "asleep" ? 120 : -1)
+                fixture.transport.http.enqueue(.joined(40, role: "invalid"))
             default: fixture.now -= 1
             }
             await fixture.model.confirm(id)
@@ -433,6 +438,7 @@ struct WatchPartyPanelModelAsyncTestRunner {
         let fixture = try PanelModelFixture()
         defer { fixture.cleanup() }
         let id = try fixture.review()
+        fixture.reviewDate.addTimeInterval(119.5)
         fixture.transport.http.enqueue(.joined(40, role: "member"))
         fixture.transport.http.enqueue(.ticket)
         let join = fixture.job { await fixture.model.confirm(id) }
@@ -607,7 +613,7 @@ struct WatchPartyPanelModelAsyncTestRunner {
 
     @MainActor
     static func readinessMustSurviveConsent() async throws {
-        for mode in ["panel", "create", "confirm", "signOut", "PIN", "load", "expired", "cancel"] {
+        for mode in ["panel", "create", "confirm", "signOut", "PIN", "load", "expired", "asleep", "cancel"] {
             let fixture = try PanelModelFixture()
             defer { fixture.cleanup() }
             let http = fixture.transport.http
@@ -620,6 +626,9 @@ struct WatchPartyPanelModelAsyncTestRunner {
                 case "PIN": fixture.mayReview = false
                 case "load": fixture.loadToken = PlayerLoadToken(syntheticID: UUID())
                 case "expired": fixture.now += 121
+                case "asleep":
+                    fixture.reviewDate.addTimeInterval(120)
+                    http.enqueue(.joined(40, role: "invalid"))
                 case "cancel": fixture.model.closePanel()
                 default: http.availabilityStatus = 503
                 }

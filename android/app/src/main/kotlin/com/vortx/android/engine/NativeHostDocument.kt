@@ -2,6 +2,8 @@ package com.vortx.android.engine
 
 import com.vortx.android.backup.BinaryPlist
 import com.vortx.android.backup.SettingsBackup
+import com.vortx.android.library.NativeWatchlistCodec
+import com.vortx.android.profile.UserProfile
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -22,7 +24,14 @@ internal object NativeHostDocument {
     private enum class HostRole {
         ORDINARY, LEGACY_VORTX, SUMMARY_ROWS, SUMMARY, MANIFEST, DISPLAY,
         PREFERENCES, PROFILES, PROFILE, FIELDS, REGISTER, IMPORT, COLLECTIONS, COLLECTION, FOLDERS, FOLDER,
+        PROFILE_ROWS, PROFILE_ROW, NATIVE_PROFILES, NATIVE_PROFILE, BY_PROFILE, PROFILE_BUCKET, OWNER_BUCKET,
+        LIBRARY_ROWS, LIBRARY_ROW, RESPONSE, RESULT_ROWS, RESULT_ROW, NAME, RETAINED,
+        WATCHLIST_REGISTER, WATCHLIST_ROWS, WATCHLIST_ROW,
+        JOURNAL, RECEIPTS, SAVED_RECEIPT,
+        NATIVE, LEGACY_IMPORT, MATERIAL, SLOT_PROFILES, SLOT_PROFILE, SLOTS, SLOT, SLOT_SOURCE,
+        LIBRARIES, LIBRARY, RECORDS, RECORD, WATCHES, WATCH, CONTEXTS, WATCH_ROWS, WATCH_ROW,
     }
+    private val profileID = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
     private val importUUID = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
     private class UnreadablePreference(message: String) : IllegalArgumentException(archiveError(message))
 
@@ -32,26 +41,55 @@ internal object NativeHostDocument {
     fun accountRestoreArchive(document: JSONObject): JSONObject =
         Sanitizer(holdUnreadableSettings = true).archive(document)
 
-    /** Validation only: never silently sanitize retained import input or rewrite an old checkpoint. */
-    fun requireCredentialFree(document: JSONObject, maximumNodes: Int = 100_000) {
-        require(maximumNodes >= 100_000)
-        requireArchive(Sanitizer(maximumNodes).archive(document).getJSONArray("excludedCredentialPaths").length() == 0,
+    fun archiveAccount(document: JSONObject, scope: VortxAccountScope, holdUnreadableSettings: Boolean): JSONObject =
+        Sanitizer(accountBudget(document, scope), holdUnreadableSettings, scope).archive(document)
+
+    private fun accountBudget(document: JSONObject, scope: VortxAccountScope, material: Boolean = false) =
+        minOf(NativeAccountRows.TOTAL, 100_000 + NativeAccountRows.allowance(document, NativeAccountRows.Scan.ARCHIVE, scope, material))
+
+    fun requireMaterialCredentialFree(material: JSONObject, scope: VortxAccountScope) =
+        requireCredentialFree(material, accountBudget(material, scope, material = true))
+
+    fun requireAccountCredentialFree(document: JSONObject, scope: VortxAccountScope) {
+        requireArchive(archiveAccount(document, scope, false).getJSONArray("excludedCredentialPaths").length() == 0,
             "Credential-bearing retained native host material requires reconciliation")
     }
 
-    private class Sanitizer(private val maximumNodes: Int = 100_000, private val holdUnreadableSettings: Boolean = false) {
+    /** Validation only: never silently sanitize retained import input or rewrite an old checkpoint. */
+    fun requireCredentialFree(document: JSONObject, maximumNodes: Int = 100_000) =
+        validate(document, maximumNodes, HostRole.ORDINARY)
+
+    /** Only the authenticated owner library response carries result[]._id. */
+    fun requireOwnerLibraryCredentialFree(document: JSONObject, maximumNodes: Int) =
+        validate(document, maximumNodes, HostRole.RESPONSE)
+
+    /** Reinspect all retained fields in one budget. Each known document retains its own schema. */
+    fun requireRetainedFieldsCredentialFree(fields: JSONObject) = validate(fields, 100_000, HostRole.RETAINED)
+
+    private fun validate(document: JSONObject, maximumNodes: Int, role: HostRole) {
+        require(maximumNodes >= 100_000)
+        requireArchive(Sanitizer(maximumNodes).archive(document, role).getJSONArray("excludedCredentialPaths").length() == 0,
+            "Credential-bearing retained native host material requires reconciliation")
+    }
+
+    private class Sanitizer(private val maximumNodes: Int = 100_000, private val holdUnreadableSettings: Boolean = false,
+                            private val scope: VortxAccountScope? = null) {
         private val excluded = mutableListOf<String>()
         private var nodes = 0
         private var inspectedBytes = 0L
 
-        fun archive(document: JSONObject): JSONObject {
-            val clean = json(document, "", 0, root = true) as JSONObject
-            if (NativeWatchedMigrationStorage.KEYS.any(clean::has)) nativeWatchedDocumentSnapshot(clean)
+        fun archive(document: JSONObject, role: HostRole = HostRole.ORDINARY): JSONObject {
+            val clean = json(document, "", 0, root = role == HostRole.ORDINARY, hostRole = role) as JSONObject
+            if (NativeWatchedMigrationStorage.KEYS.any(clean::has)) {
+                if (scope == null) nativeWatchedDocumentSnapshot(clean) else nativeAccountSnapshot(clean, retainedScope = scope)
+            }
             return JSONObject().put("document", clean).put("excludedCredentialPaths", JSONArray(excluded.distinct().sorted()))
         }
 
         private fun budget(depth: Int) {
-            requireArchive(depth <= 64 && ++nodes <= maximumNodes, "Host document exceeds inspection limits")
+            if (depth > 64 || ++nodes > maximumNodes) {
+                throw NativeAccountLimitExceeded(archiveError("Host document exceeds inspection limits"))
+            }
         }
 
         private fun excluded(key: String, path: String): Boolean {
@@ -85,12 +123,19 @@ internal object NativeHostDocument {
                                 row.opt("name") is String && hasAddonTransport(row) -> HostRole.SUMMARY
                             hostRole == HostRole.COLLECTIONS && row.opt("folders") is JSONArray -> HostRole.COLLECTION
                             hostRole == HostRole.FOLDERS -> HostRole.FOLDER
+                            hostRole == HostRole.PROFILE_ROWS -> HostRole.PROFILE_ROW
+                            hostRole == HostRole.LIBRARY_ROWS -> HostRole.LIBRARY_ROW
+                            hostRole == HostRole.WATCH_ROWS -> HostRole.WATCH_ROW
+                            hostRole == HostRole.RESULT_ROWS -> HostRole.RESULT_ROW
+                            hostRole == HostRole.WATCHLIST_ROWS -> HostRole.WATCHLIST_ROW
+                            hostRole == HostRole.RECEIPTS && row.opt("kind") == "profile_saved_overlay" &&
+                                profileID.matches(row.optString("profileId")) -> HostRole.SAVED_RECEIPT
                             else -> HostRole.ORDINARY
                         }
                         result.put(json(row, pointer(path, index.toString()), depth + 1, hostRole = role))
                     }
                 }
-                is String -> structuredString(value, path, depth, hostRole == HostRole.DISPLAY)
+                is String -> structuredString(value, path, depth, hostRole)
                 is Boolean -> value
                 is Number -> value.also { requireArchive(it.toDouble().isFinite(), "Nonfinite host document number") }
                 else -> reject("Unsupported host document value")
@@ -106,13 +151,15 @@ internal object NativeHostDocument {
             for (key in value.keys().asSequence().toList().sorted()) {
                 if (key in skip || key in NativeWatchedMigrationStorage.KEYS) continue
                 val childPath = pointer(path, key)
-                if (excluded(key, childPath)) continue
                 val child = value.get(key)
-                val watchlistName = key == "name" && child is String && value.opt("id") is String && value.optString("type") in setOf("movie", "series") &&
-                    value.opt("addedAt") is Number && path.split('/').any { it.startsWith("watchlist.") || it.startsWith("vortx.watchlist.") }
-                val profileName = key == "name" && child is String &&
-                    Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}").matches(value.optString("id")) &&
-                    (value.opt("isOwner") is Boolean || value.opt("owner") is Boolean)
+                // This private wrapper stores pointers to removed fields. Validate its exact
+                // metadata field and still inspect every item. The same key elsewhere is suspect.
+                if (hostRole == HostRole.RETAINED && key == "excludedCredentialPaths") {
+                    requireArchive(child is JSONArray && (0 until child.length()).all { index ->
+                        val entry = child.opt(index) as? String
+                        entry != null && (entry.startsWith("/") || entry.startsWith("held:/"))
+                    }, "Malformed retained exclusion paths")
+                } else if (excluded(key, childPath)) continue
                 // Stremio's canonical Mongo IDs are literal identifiers in these typed carriers.
                 // Other values (including recognizable encoded secrets) still receive inspection.
                 val streamingUID = child is String && Regex("[0-9a-f]{24}").matches(child) &&
@@ -120,6 +167,8 @@ internal object NativeHostDocument {
                 // Website event IDs are literal 128-bit identities, not base64 payloads. Admit
                 // only the exact typed event/receipt/provenance/V3 shapes; unknown strings and
                 // every other field still pass through recursive credential inspection.
+                val bootstrapFingerprint = root && key == "legacyImportFingerprint" && child is String &&
+                    value.length() == 2 && value.opt("aggregate") is JSONObject && Regex("[0-9a-f]{64}").matches(child)
                 val websiteAddonID = key == "eventId" && child is String && Regex("[0-9a-f]{32}").matches(child) &&
                     websiteAddonIdentity(value)
                 // A plain title such as "Imported" can decode to a quote followed by invalid UTF-8.
@@ -129,6 +178,9 @@ internal object NativeHostDocument {
                     !(value.opt("id") as? String).isNullOrBlank() && Regex("[A-Z][a-z]{2,63}").matches(child)
                 val childRole = when {
                     root && key == "nativeHostPreferences" && child is JSONObject -> HostRole.PREFERENCES
+                    root && key == "document" && child is JSONObject && preferenceEnvelope(child) &&
+                        value.opt("counter") is Number && value.opt("pending") is Boolean &&
+                        profileID.matches(value.optString("actor")) -> HostRole.PREFERENCES
                     (root || hostRole == HostRole.PREFERENCES) && key == "profiles" && child is JSONObject &&
                         preferenceEnvelope(value) -> HostRole.PROFILES
                     hostRole == HostRole.PROFILES && key.isNotBlank() && child is JSONObject &&
@@ -143,18 +195,102 @@ internal object NativeHostDocument {
                     root && key == "vortx" && child is JSONObject -> HostRole.LEGACY_VORTX
                     (root || hostRole == HostRole.LEGACY_VORTX) && key == "addons" && child is JSONArray -> HostRole.SUMMARY_ROWS
                     descriptor && key == "manifest" -> HostRole.MANIFEST
-                    (descriptor || hostRole == HostRole.SUMMARY) && key == "name" && child is String -> HostRole.DISPLAY
-                    hostRole == HostRole.MANIFEST && key in setOf("name", "description") && child is String -> HostRole.DISPLAY
-                    else -> HostRole.ORDINARY
+                    (descriptor || hostRole == HostRole.SUMMARY || hostRole == HostRole.MANIFEST) &&
+                        key == "name" && child is String -> HostRole.NAME
+                    hostRole == HostRole.MANIFEST && key == "description" && child is String -> HostRole.DISPLAY
+                    else -> nameChild(hostRole, root, value, key, child)
                 }
-                result.put(key, if (streamingUID || websiteAddonID || (profileName || watchlistName || importTitle) && cannotBeEncodedText(child)) child
+                val retainedDocument = hostRole == HostRole.RETAINED && child is JSONObject &&
+                    (key == "hostDocument" || key == "legacyImportMaterial" || key == "legacyWebsiteBootstrap")
+                result.put(key, if (streamingUID || websiteAddonID || bootstrapFingerprint || importTitle && cannotBeEncodedText(child)) child
                 else if (key == "authenticatedOwnAccountSources")
                     validateNativeOwnAccountArchive(child as? JSONObject ?: reject("Malformed authenticated source archive"))
                 else if (key == "nativeOwnAccountCandidates")
                     validateNativeOwnAccountCandidates(child as? JSONObject ?: reject("Malformed pending account candidates"))
                 else if (root && key == "settings" && child != JSONObject.NULL)
-                    settings(child, childPath, depth + 1) else json(child, childPath, depth + 1, hostRole = childRole))
+                    settings(child, childPath, depth + 1)
+
+                else json(child, childPath, depth + 1, root = retainedDocument, hostRole = childRole))
             }
+        }
+
+        // Only follow the fields that store titles. JSON decoded from a string starts again
+        // with ORDINARY, so a carrier cannot inherit the surrounding row's display semantics.
+        private fun nameChild(parent: HostRole, root: Boolean, row: JSONObject, key: String, child: Any): HostRole {
+            if (child is JSONArray) {
+                if (parent == HostRole.RESPONSE && key == "result") return HostRole.RESULT_ROWS
+                if (key == "library" && (root || parent == HostRole.LEGACY_VORTX ||
+                    parent == HostRole.PROFILE_BUCKET || parent == HostRole.OWNER_BUCKET)) return HostRole.LIBRARY_ROWS
+                if (key == "ownerHistory" && parent == HostRole.OWNER_BUCKET) return HostRole.LIBRARY_ROWS
+                if (parent == HostRole.LEGACY_VORTX && (key == "profiles" || key == "roster") ||
+                    key == "roster" && (parent == HostRole.MATERIAL || root && row.opt("identityLinks") is JSONObject))
+                    return HostRole.PROFILE_ROWS
+                if ((parent == HostRole.JOURNAL || root) && key == "receipts" && schemaOne(row) &&
+                    profileID.matches(row.optString("ownerProfileId")) && row.opt("scope") is String) return HostRole.RECEIPTS
+                if (parent == HostRole.LIBRARY && key == "items") return HostRole.LIBRARY_ROWS
+                if (parent == HostRole.WATCHES && profileID.matches(key) ||
+                    parent == HostRole.SLOT_SOURCE && key == "watches") return HostRole.WATCH_ROWS
+            }
+            if (child is JSONObject) {
+                if (root && profileID.matches(key) && child.opt("id") == key) return HostRole.PROFILE_ROW
+                if (root && key == "nativeSync" && child.opt("schemaVersion").let {
+                        it is Number && it.toString() in setOf("1", "2", "3", "4", "5", "6") } &&
+                    profileID.matches(child.optString("ownerProfileId"))) return HostRole.NATIVE
+                if (parent == HostRole.NATIVE && key == "profiles") return HostRole.NATIVE_PROFILES
+                if (parent == HostRole.NATIVE_PROFILES && profileID.matches(key) &&
+                    child.optJSONObject("profile")?.opt("id") == key) return HostRole.NATIVE_PROFILE
+                if ((root || parent == HostRole.NATIVE_PROFILE) && key == "profile") return HostRole.PROFILE_ROW
+                if ((root || parent == HostRole.FIELDS) && key.startsWith(NativeWatchlistCodec.PREFIX)) {
+                    val entry = child.optJSONObject("value") ?: child
+                    if (runCatching { NativeWatchlistCodec.validate(key, entry) }.isSuccess)
+                        return if (entry === child) HostRole.WATCHLIST_ROW else HostRole.WATCHLIST_REGISTER
+                }
+                if (parent == HostRole.WATCHLIST_REGISTER && key == "value") return HostRole.WATCHLIST_ROW
+                if (root && key == "nativeLegacyMembershipPending") return HostRole.JOURNAL
+                if (parent == HostRole.SAVED_RECEIPT && key == "receipt" &&
+                    (row.opt("identity") as? String)?.isNotBlank() == true && row.opt("identity") == child.opt("id"))
+                    return HostRole.LIBRARY_ROW
+                if (parent == HostRole.LEGACY_VORTX && key == "byProfile") return HostRole.BY_PROFILE
+                if (parent == HostRole.BY_PROFILE && key == UserProfile.OWNER_ID) return HostRole.OWNER_BUCKET
+                if (parent == HostRole.BY_PROFILE && profileID.matches(key)) return HostRole.PROFILE_BUCKET
+                if (parent == HostRole.NATIVE && key == "legacyImport") return HostRole.LEGACY_IMPORT
+                if (parent == HostRole.LEGACY_IMPORT && key == "baseline") return HostRole.MATERIAL
+                if (parent == HostRole.NATIVE && key == "accountSlots") return HostRole.SLOT_PROFILES
+                if (parent == HostRole.SLOT_PROFILES && profileID.matches(key)) return HostRole.SLOT_PROFILE
+                if (parent == HostRole.SLOT_PROFILE && key == "slots") return HostRole.SLOTS
+                if (parent == HostRole.SLOTS && key.isNotBlank()) return HostRole.SLOT
+                if (parent == HostRole.SLOT && key == "sourceBaseline") return HostRole.SLOT_SOURCE
+                if (parent == HostRole.NATIVE || parent == HostRole.MATERIAL ||
+                    root && row.opt("roster") is JSONArray && row.opt("identityLinks") is JSONObject) {
+                    if (key == "libraries") return HostRole.LIBRARIES
+                    if (key == "watches") return HostRole.WATCHES
+                }
+                if (parent == HostRole.LIBRARIES && profileID.matches(key) ||
+                    (parent == HostRole.SLOT || parent == HostRole.SLOT_SOURCE) && key == "library") return HostRole.LIBRARY
+                if (parent == HostRole.LIBRARY && key == "records") return HostRole.RECORDS
+                if (parent == HostRole.RECORDS && key.isNotBlank()) return HostRole.RECORD
+                if (parent == HostRole.RECORD && key == "value" && child.opt("kind") == "standard") return HostRole.LIBRARY_ROW
+                if (parent == HostRole.WATCHES && profileID.matches(key) ||
+                    parent == HostRole.SLOT && key == "watch") return HostRole.WATCH
+                if (parent == HostRole.WATCH && key == "contexts") return HostRole.CONTEXTS
+                if (parent == HostRole.CONTEXTS && key == NativeAccountRows.watchKey(child)) return HostRole.WATCH_ROW
+            }
+            if (key == "name" && child is String) {
+                if ((root || parent == HostRole.PROFILE_ROW) && profileID.matches(row.optString("id")) &&
+                    (row.opt("isOwner") is Boolean || row.opt("owner") is Boolean ||
+                        row.opt("main") is Boolean && row.opt("locked") is Boolean && row.opt("settings") is JSONObject))
+                    return HostRole.NAME
+                val id = when (parent) {
+                    HostRole.LIBRARY_ROW -> row.opt("id") ?: row.opt("_id")
+                    HostRole.RESULT_ROW -> row.opt("_id")
+                    HostRole.WATCHLIST_ROW -> if (row.opt("addedAt") is Number) row.opt("id") else null
+                    HostRole.WATCH_ROW -> row.opt("metaId")
+                    else -> null
+                }
+                if (id is String && id.isNotBlank() && id.none(Char::isISOControl) &&
+                    (row.opt("type") == "movie" || row.opt("type") == "series")) return HostRole.NAME
+            }
+            return HostRole.ORDINARY
         }
 
         // Only the preview root and this exact object chain carry import titles. Re-parsed
@@ -223,7 +359,7 @@ internal object NativeHostDocument {
             val payload = envelope.opt("payloadBase64") as? String ?: reject("Missing settings payload")
             val rawDomain = BinaryPlist.decode(decodeBase64(payload)) as? Map<*, *>
                 ?: reject("Settings payload is not a representable property-list dictionary")
-            val domain = plist(rawDomain, pointer(path, "payloadBase64"), depth + 1, restoreSettingsDomain) as Map<*, *>
+            val domain = plist(rawDomain, pointer(path, "payloadBase64"), depth + 1, restoreSettingsDomain, settingsDomain = true) as Map<*, *>
             val stringDomain = linkedMapOf<String, Any>()
             for ((key, child) in domain) stringDomain[key as? String ?: reject("Nonstring settings key")] = child ?: reject("Null settings value")
             val generated = SettingsBackup.encode(stringDomain, envelope.getString("bundleID"), envelope.getString("app"), Date(0))
@@ -240,7 +376,8 @@ internal object NativeHostDocument {
             return cleanEnvelope
         }
 
-        private fun plist(value: Any, path: String, depth: Int, restoreSettingsDomain: Boolean = false): Any {
+        private fun plist(value: Any, path: String, depth: Int, restoreSettingsDomain: Boolean = false,
+                          settingsDomain: Boolean = false, role: HostRole = HostRole.ORDINARY): Any {
             budget(depth)
             return when (value) {
                 is Map<*, *> -> linkedMapOf<String, Any>().also { result ->
@@ -252,7 +389,14 @@ internal object NativeHostDocument {
                         if (excluded(key, childPath)) continue
                         val priorExclusions = excluded.size
                         try {
-                            result[key] = plist(child, childPath, depth + 1)
+                            val field = when {
+                                !settingsDomain || child !is ByteArray -> HostRole.ORDINARY
+                                key == SettingsBackup.ROSTER_KEY -> HostRole.PROFILE_ROWS
+                                key.startsWith("vortx.watchlist.") && profileID.matches(key.removePrefix("vortx.watchlist.")) ->
+                                    HostRole.WATCHLIST_ROWS
+                                else -> HostRole.ORDINARY
+                            }
+                            result[key] = plist(child, childPath, depth + 1, role = field)
                         } catch (unreadable: UnreadablePreference) {
                             if (!restoreSettingsDomain || key == SettingsBackup.ROSTER_KEY) throw unreadable
                             // Discard the whole preference and its partial inspection. The cloud
@@ -265,7 +409,7 @@ internal object NativeHostDocument {
                 is List<*> -> value.mapIndexed { index, child ->
                     plist(child ?: reject("Null property-list array item"), pointer(path, index.toString()), depth + 1)
                 }
-                is ByteArray -> inspectData(value, path, depth + 1)
+                is ByteArray -> inspectData(value, path, depth + 1, role)
                 is Date -> Date(value.time)
                 is String -> structuredString(value, path, depth)
                 is Boolean, is Long, is Int, is Short, is Byte -> value
@@ -275,7 +419,7 @@ internal object NativeHostDocument {
             }
         }
 
-        private fun structuredString(value: String, path: String, depth: Int, addonDisplay: Boolean = false): String {
+        private fun structuredString(value: String, path: String, depth: Int, role: HostRole = HostRole.ORDINARY): String {
             // Both settings and unknown document fields may carry nested JSON as STRING, including
             // strings inside JSON Data. Recurse while preserving the carrier, not just the first level.
             val trimmed = value.trimStart()
@@ -284,7 +428,7 @@ internal object NativeHostDocument {
                 val parsed = try {
                     parseJson(value)
                 } catch (malformed: UnreadablePreference) {
-                    if (addonDisplay && literalAddonLabel(trimmed, path, depth)) return value
+                    if ((role == HostRole.DISPLAY || role == HostRole.NAME) && literalAddonLabel(trimmed, path, depth)) return value
                     throw malformed
                 }
                 // Display roles never transfer into a carrier parsed from the string.
@@ -292,7 +436,7 @@ internal object NativeHostDocument {
                 val clean = if (sanitized is String) JSONObject.quote(sanitized) else sanitized.toString()
                 return if (excluded.size == priorExclusions) value else clean
             }
-            return encodedStructure(value, path, depth + 1) ?: value
+            return encodedStructure(value, path, depth + 1, displayName = role == HostRole.NAME && value.length <= 1024) ?: value
         }
 
         /** Only schema-qualified, bounded plain labels can survive a failed JSON parse. */
@@ -320,13 +464,33 @@ internal object NativeHostDocument {
         private fun hasDisplayCarrier(text: String, path: String, depth: Int): Boolean =
             displayCarrierPrefix(text) || encodedStructure(text, path, depth + 1, ::recognizableDisplayCarrierBytes) != null
 
+        // A literal name can look like Base64 for a quote and invalid UTF-8 ("Interstellar"),
+        // or a lone quote ("It"). Only the direct display field receives this check. Any real
+        // JSON, nested encoding, property list or unknown sibling still takes the strict path.
+        private fun impossibleNameCarrier(bytes: ByteArray): Boolean {
+            val first = bytes.firstOrNull()?.toInt() ?: return false
+            if (bytes.size == 1) return first == '"'.code
+            // Some names starting Wy decode to "[&..." (not a JSON array element).
+            val impossibleArray = first == '['.code && bytes[1].toInt() == '&'.code
+            if (first != '"'.code && !impossibleArray) return false
+            // Don't let a broken suffix hide a complete string, container or escape sequence.
+            for (i in 1 until bytes.size) {
+                when (bytes[i].toInt().toChar()) {
+                    '\u0000', '\\', ':', '}', ']' -> return false
+                    '"' -> if (i != 2 || bytes[1].toInt() != '{'.code) return false
+                }
+            }
+            return runCatching { strictUtf8(bytes) }.isFailure
+        }
+
         /** Only recognizable structured base64 is a carrier; opaque ordinary strings remain exact. */
         private fun encodedStructure(value: String, path: String, depth: Int,
-                                     recognizable: (ByteArray) -> Boolean = ::recognizableBytes): String? {
+                                     recognizable: (ByteArray) -> Boolean = ::recognizableBytes,
+                                     displayName: Boolean = false): String? {
             budget(depth)
             // UUIDs (including random register actors) are identifiers, not base64url carriers.
             // Some random UUID bytes otherwise happen to start with a quote or JSON delimiter.
-            if (Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}").matches(value)) return null
+            if (profileID.matches(value)) return null
             // Website protocol SHA-256 evidence is opaque identity material, not an encoded
             // document. Keep this narrow: arbitrary lookalike strings still receive inspection.
             if (listOf("/valueHash", "/fingerprint", "/sourceDocumentSha256", "/profileOverlaySha256", "/typedCarrierFingerprint")
@@ -349,12 +513,24 @@ internal object NativeHostDocument {
                 // suffix. Both alphabet spellings can occur here, but neither makes it valid data.
                 val normalized = decodable.replace('-', '+').replace('_', '/')
                 val prefixBytes = runCatching { Base64.getDecoder().decode(normalized) }.getOrNull()
-                if (prefixBytes != null && recognizable(prefixBytes)) throw UnreadablePreference("Malformed recognizable base64 structure")
+                if (prefixBytes != null && recognizable(prefixBytes)) {
+                    if (displayName && impossibleNameCarrier(prefixBytes)) {
+                        // An ordinary title can have a subtitle after punctuation. A carrier
+                        // following that punctuation still has to pass the same inspection.
+                        val suffix = candidate.substring(prefix.length)
+                            .trimStart { it.isWhitespace() || it in addonLabelSeparators || it in "(\uFEFF|\u2013\u2014" }
+                        if (suffix.isEmpty() || suffix.first().isLetterOrDigit() &&
+                            suffix.none { it in "{}[]\"\\=:" || it.isISOControl() || it.category == CharCategory.FORMAT } &&
+                            !hasDisplayCarrier(suffix, path, depth)) return null
+                    }
+                    throw UnreadablePreference("Malformed recognizable base64 structure")
+                }
                 return null
             }
             inspectedBytes += decoded.size
             requireArchive(inspectedBytes <= 32L * 1024 * 1024, "Encoded host document exceeds inspection limits")
             val priorExclusions = excluded.size
+            if (displayName && impossibleNameCarrier(decoded)) return null
             val clean = if (recognizable(decoded)) inspectData(decoded, path, depth + 1) else {
                 // A base64 layer can itself wrap another base64 string. Only accept that inference if
                 // recursive inspection actually recognizes a structured payload within the limits.
@@ -368,7 +544,7 @@ internal object NativeHostDocument {
             return encoder.encodeToString(clean)
         }
 
-        private fun inspectData(bytes: ByteArray, path: String, depth: Int): ByteArray {
+        private fun inspectData(bytes: ByteArray, path: String, depth: Int, role: HostRole = HostRole.ORDINARY): ByteArray {
             budget(depth)
             val priorExclusions = excluded.size
             if (bytes.isEmpty()) return bytes.copyOf()
@@ -385,7 +561,7 @@ internal object NativeHostDocument {
             val decoded = parseJson(text)
             if (decoded !is JSONObject && decoded !is JSONArray && decoded !is String)
                 throw UnreadablePreference("Opaque settings data requires reconciliation")
-            val sanitized = json(decoded, path, depth + 1)
+            val sanitized = json(decoded, path, depth + 1, hostRole = role)
             val clean = (if (sanitized is String) JSONObject.quote(sanitized) else sanitized.toString()).toByteArray(Charsets.UTF_8)
             return if (excluded.size == priorExclusions) bytes.copyOf() else clean
         }

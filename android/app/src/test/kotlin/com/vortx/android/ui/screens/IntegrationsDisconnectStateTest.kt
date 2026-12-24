@@ -14,6 +14,21 @@ import org.junit.Test
 class IntegrationsDisconnectStateTest {
 
     @Test
+    fun deviceChangesReconcileActiveTraktSettingsWithoutDismissingAnUnrelatedCode() {
+        val code = ConnectUi.Awaiting("ABCD", "https://trakt.tv/activate")
+        val disconnected = CredentialConnectionState.DISCONNECTED
+        val connected = CredentialConnectionState.CONNECTED
+        assertEquals(ConnectUi.Idle, reconcileTraktConnection(ConnectUi.Connected(), disconnected))
+        assertEquals(ConnectUi.Connected(), reconcileTraktConnection(ConnectUi.Idle, connected))
+        assertEquals(ConnectUi.Connected(), reconcileTraktConnection(code, connected))
+        assertEquals(code, reconcileTraktConnection(code, disconnected))
+        assertTrue(reconcileTraktConnection(code, CredentialConnectionState.STORAGE_UNAVAILABLE)
+            is ConnectUi.StorageUnavailable)
+        val refusal = ConnectUi.Error("Trakt refused this request")
+        assertEquals(refusal, reconcileTraktConnection(refusal, disconnected))
+    }
+
+    @Test
     fun successfulDisconnectPublishesIdle() {
         assertEquals(ConnectUi.Idle, disconnectProvider { })
     }

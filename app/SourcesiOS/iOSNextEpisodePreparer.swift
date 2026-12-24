@@ -231,7 +231,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
         let torbox = auxiliary.torbox
         let sourceIndex = auxiliary.sourceIndex
         let mediaServers = auxiliary.mediaServers
-        async let rawGroups = warmFetchEpisodeSourceGroups(providers: sourceOwner.providers(seriesID: context.seriesID, videoID: video.id), request: request,
+        async let rawGroups = warmFetchEpisodeSourceGroups(providers: sourceOwner.providers(seriesID: context.seriesID, videoID: video.id, preferring: choice), request: request,
                                                            wantedAddon: sticky.addon)
         let targetSeason = video.season ?? context.defaultSeason
         let targetEpisode = video.episode

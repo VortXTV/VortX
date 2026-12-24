@@ -7,7 +7,7 @@ import { Storage, seedOwned, session } from "./auth-adoption.fixtures.mjs";
 // Real Detail, installation and profile admission, browser player and menus. No native shell or external requests.
 registerHooks({ resolve(name, context, next) {
   const stub = name.endsWith("/nativePlayer") ? "export const playNative=async()=>{},releaseNative=()=>{}" :
-    name.endsWith("/trailer") ? 'export const resolveBackendTrailer=async()=>null,userTrailerLang=()=>""' :
+    name.endsWith("/trailer") ? 'export const resolveBackendTrailer=async()=>null,userTrailerLang=()=>"",backendTrailerUrl=()=>null,backendTrailerVideoUrl=()=>null' :
     name.endsWith("/skip") && context.parentURL?.includes("/views/detail.ts") ? "export const fetchSkipSegments=async()=>[]" : null;
   return stub ? { url: "data:text/javascript," + encodeURIComponent(stub), shortCircuit: true } : next(name, context);
 } });

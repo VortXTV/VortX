@@ -6,7 +6,13 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.ArrayDeque
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -14,6 +20,69 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CollectionsHubProductionTransportTest {
+    @Test
+    fun retiringDuringSetupPreventsOpeningTheRequest() = runBlocking {
+        val setting = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val attempts = AtomicInteger()
+        val stalled = object : HttpURLConnection(URL("https://catalogs.vortx.tv/3/test")) {
+            override fun usingProxy() = false
+            override fun connect() = Unit
+            override fun disconnect() { release.countDown() }
+            override fun setRequestProperty(key: String, value: String) {
+                if (key.equals("accept", true)) {
+                    setting.complete(Unit)
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                super.setRequestProperty(key, value)
+            }
+            override fun getResponseCode(): Int {
+                attempts.incrementAndGet()
+                return HTTP_NO_CONTENT
+            }
+        }
+        val transport = CollectionsHubHttpTransport(openConnection = { stalled })
+        val read = async { transport.getJson("/movie/123/external_ids") }
+        try {
+            withTimeout(3_000) { setting.await() }
+            read.cancel()
+            assertTrue(release.await(2, TimeUnit.SECONDS))
+            read.join()
+            assertTrue(read.isCancelled)
+            assertEquals(0, attempts.get())
+        } finally { release.countDown() }
+    }
+
+    @Test
+    fun retiringAViewerDisconnectsTheStalledCatalogueReadOnce() = runBlocking {
+        val opened = CompletableDeferred<Unit>()
+        val closed = CountDownLatch(1)
+        val disconnects = AtomicInteger()
+        val stalled = object : HttpURLConnection(URL("https://catalogs.vortx.tv/3/test")) {
+            override fun usingProxy() = false
+            override fun connect() = Unit
+            override fun disconnect() {
+                disconnects.incrementAndGet()
+                closed.countDown()
+            }
+            override fun getResponseCode(): Int {
+                opened.complete(Unit)
+                closed.await(5, TimeUnit.SECONDS)
+                throw IOException("stopped")
+            }
+        }
+        val transport = CollectionsHubHttpTransport(openConnection = { stalled })
+        val read = async { transport.getJson("/movie/123/external_ids") }
+        try {
+            withTimeout(3_000) { opened.await() }
+            read.cancel()
+            assertTrue("disconnect must precede read timeout", closed.await(2, TimeUnit.SECONDS))
+            read.join()
+            assertTrue(read.isCancelled)
+            assertEquals(1, disconnects.get())
+        } finally { closed.countDown() }
+    }
+
     @Test
     fun `list page preserves typed auth and HTTP failures`() = runBlocking {
         val connections = ArrayDeque(
@@ -52,8 +121,8 @@ class CollectionsHubProductionTransportTest {
         }.exceptionOrNull()
 
         assertTrue(malformed is CollectionsHubTransportFailure.MalformedJson)
-        assertTrue(io is IOException)
-        assertEquals(transportFailure.message, io?.message)
+        val failure = io as? IOException ?: throw AssertionError("Expected an IOException", io)
+        assertEquals(transportFailure.message, failure.message)
     }
 
     @Test

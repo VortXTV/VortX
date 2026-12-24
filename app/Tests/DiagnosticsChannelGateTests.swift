@@ -374,6 +374,26 @@ let rules: [Rule] = [
             }
             """
         ]
+    ),
+    Rule(
+        name: "G7 player torrent diagnostics omit partial identifiers and transport descriptions",
+        files: ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swift"],
+        check: { files in
+            var found: [String] = []
+            for file in files.values {
+                for n in file.lines(containing: #"DiagnosticsLog.log("torrent","#) {
+                    let message = file.lines[n - 1].replacingOccurrences(of: #"\(status)"#, with: "")
+                    if message.contains(#"\("#) {
+                        found.append("\(file.path):\(n) Only a numeric HTTP status belongs in a torrent event")
+                    }
+                }
+            }
+            return found
+        },
+        revertedFixture: [
+            "app/SourcesTV/TVPlayerView.swift": #"DiagnosticsLog.log("torrent", "create failed for \(hash.prefix(8)): \(error.localizedDescription)")"#,
+            "app/Sources/PlayerScreen.swift": #"DiagnosticsLog.log("torrent", "remove engine \(h.prefix(8))")"#
+        ]
     )
 ]
 

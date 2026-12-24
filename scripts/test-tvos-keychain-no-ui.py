@@ -21,6 +21,7 @@ BRIDGE = "app/Sources/Player/VortX-Bridging.h"
 ADAPTER = "app/SourcesShared/XperienceExportSystemKeychain.swift"
 HEADERS = [BRIDGE, "app/Sources/Player/VortXRemuxInputProbe.h",
            "app/Sources/Player/VortXCrashSignal.h",
+           "app/SourcesShared/VXLocalLANInterface.h",
            "app/SourcesShared/SMB/VortXSMBShim.h",
            "app/SourcesShared/JSProviders/QuickJS/VortXQuickJSBridge.h",
            "app/Sources/Player/VXTrailerNetworkOwner.h"]
@@ -186,7 +187,7 @@ def main():
             cflags = [tools["clang"], "-target", triple, "-isysroot", str(sdk), "-x", "objective-c",
                       "-fmodules", "-fobjc-arc", "-fblocks", "-Werror", "-Wdeprecated-declarations",
                       "-fno-color-diagnostics", "-fmodules-cache-path=" + str(cache),
-                      '-DCONFIG_VERSION="2025-09-13"']
+                      '-DCONFIG_VERSION="2026-06-04"']
             base_text = f'#import "{bridge}"\n'
             base_m = write(label + "-base.m", base_text)
             macros = run(label + "-macros", cflags + ["-dM", "-E", str(base_m)])
@@ -198,7 +199,7 @@ def main():
                            "-strict-concurrency=complete", "-warnings-as-errors", "-j", "1", "-num-threads", "1",
                            "-module-name", "VortXKeychainNoUIProbe", "-target", triple, "-sdk", str(sdk),
                            "-module-cache-path", str(cache), "-import-objc-header", str(bridge),
-                           "-Xcc", '-DCONFIG_VERSION="2025-09-13"']
+                           "-Xcc", '-DCONFIG_VERSION="2026-06-04"']
             swift_body = "import Foundation\n"
             if is_tv:
                 positive_m = write("tv-positive.m", base_text + f"CFStringRef VortXProbe(void) {{ return {HELPER}(); }}\n")

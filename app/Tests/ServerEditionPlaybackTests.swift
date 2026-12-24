@@ -17,7 +17,12 @@ enum PlaybackMutationTarget: Equatable, Sendable {
 struct MediaServerOwner: Equatable, Sendable {
     let revision: UUID
     let target: PlaybackMutationTarget
-    @MainActor static var current: Self?
+    @MainActor private static var owner: Self?
+    @MainActor static private(set) var reads = 0
+    @MainActor static var current: Self? {
+        get { reads += 1; return owner }
+        set { owner = newValue }
+    }
     @MainActor func allows(_ id: UUID) -> Bool { self == Self.current }
 }
 
@@ -128,7 +133,8 @@ enum VortxNativeSession {
         precondition(next.switching(from: fresh, to: fresh, route: alternate.mediaServerPlaybackURL!,
                                     target: newOwner.target, explicit: true) == .refuse)
         let external = CoreStream(vortxProvider: nil, mediaServerGrantRevision: nil,
-            mediaServerSelectionID: nil, mediaServerEditionDigest: nil, mediaServerPlaybackURL: nil)
+            mediaServerSelectionID: nil, mediaServerEditionDigest: nil, mediaServerPlaybackURL: nil,
+            mediaServerLinkedFile: nil)
         let externalRoute = URL(string: "https://example.invalid/external")!
         precondition(next.switching(from: fresh, to: external, route: externalRoute,
                                     target: newOwner.target, explicit: true) == .restart)
@@ -140,6 +146,46 @@ enum VortxNativeSession {
         precondition(automatic.stream == fresh && automatic.isCurrent())
         precondition(next.automatic(alternate, candidates: [alternate], meta: meta, explicit: false, needsChoice: false) == nil)
         precondition(next.automatic(alternate, candidates: [alternate, fresh], meta: meta, explicit: true, needsChoice: true)?.stream == alternate)
+        let groups = Array(repeating: Array(repeating: external, count: 256), count: 8) + [[alternate, fresh]]
+        var builds = 0
+        func candidates() -> [CoreStream] {
+            builds += 1
+            return groups.flatMap { $0 }
+        }
+        let mounted = next.launch(fresh, meta: meta)
+        func progress() -> VortxNativeCoreFacade.EditionProgress? {
+            next.progress(mounted, route: mounted.mediaServerPlaybackURL, meta: meta,
+                          target: newOwner.target, position: 20.125, duration: 100)
+        }
+        precondition(progress() != nil)
+        let start = MediaServerOwner.reads
+        let direct = next.automatic(external, candidates: candidates(), meta: meta, explicit: false, needsChoice: false)!
+        precondition(direct.stream == external && direct.isCurrent())
+        precondition(next.launch(direct.stream, meta: meta).mediaServerResumeID == nil)
+        let autoReads = MediaServerOwner.reads - start
+        precondition(progress() == nil, "A direct launch must retire the previous edition")
+        let manualStart = MediaServerOwner.reads
+        precondition(next.launchAdmission(external, meta: meta)())
+        precondition(next.launch(external, meta: meta).mediaServerResumeID == nil)
+        let manualReads = MediaServerOwner.reads - manualStart
+        let directBuilds = builds
+        let explicit = next.automatic(alternate, candidates: candidates(), meta: meta, explicit: true, needsChoice: true)
+        precondition(explicit?.stream == alternate && explicit?.isCurrent() == true)
+        let explicitBuilds = builds - directBuilds
+        let matched = next.automatic(alternate, candidates: candidates(), meta: meta, explicit: false, needsChoice: true)
+        precondition(matched?.stream == fresh && matched?.isCurrent() == true)
+        let serverBuilds = builds - directBuilds - explicitBuilds
+        print("2050 rows, candidate builds direct=\(directBuilds) explicit=\(explicitBuilds) server=\(serverBuilds), edition owner reads automatic=\(autoReads) manual=\(manualReads)")
+        let revokedLink = CoreStream(vortxProvider: server, mediaServerGrantRevision: newOwner.revision,
+            mediaServerSelectionID: UUID(), mediaServerEditionDigest: fresh.mediaServerEditionDigest,
+            mediaServerPlaybackURL: URL(string: "https://example.invalid/revoked"))
+        precondition(next.automatic(alternate, candidates: [revokedLink], meta: meta, explicit: false, needsChoice: true) == nil)
+        let malformed = CoreStream(vortxProvider: server, mediaServerGrantRevision: newOwner.revision,
+            mediaServerSelectionID: nil, mediaServerEditionDigest: fresh.mediaServerEditionDigest,
+            mediaServerPlaybackURL: fresh.mediaServerPlaybackURL)
+        precondition(next.launch(malformed, meta: meta).mediaServerResumeID == nil)
+        precondition(next.switching(from: fresh, to: malformed, route: fresh.mediaServerPlaybackURL!,
+                                    target: newOwner.target, explicit: true) == .refuse)
         precondition(!ServerEditionPlayback.permitsInitialOffset(for: alternate, explicitLink: false))
         precondition(ServerEditionPlayback.permitsInitialOffset(for: alternate, explicitLink: true))
         precondition(ServerEditionPlayback.permitsInitialOffset(for: external, explicitLink: false))
@@ -184,6 +230,10 @@ enum VortxNativeSession {
         precondition(revoked == nil && !admission())
         precondition(!open().enabled(newOwner) && !admission() && !automatic.isCurrent())
         precondition(next.setEnabled(true, for: newOwner) && !admission() && !automatic.isCurrent())
+        guard directBuilds == 0, explicitBuilds == 0, serverBuilds == 1, autoReads == 0, manualReads == 0 else {
+            print("FAIL unnecessary server-edition work on playback")
+            exit(1)
+        }
         print("PASS exact cut, refreshed route, duplicate tap, failed reply, confirmed zero, retry, cancellation and delayed revocation")
     }
 }

@@ -17,23 +17,28 @@ fail() {
 
 # The default contract stays compatible with the currently selected shipping package.
 # A candidate must select this exact dependency profile; unknown arguments fail closed.
-# The unshipped v3/v4/v5 prototypes retain their frozen historical readers. They
+# The retired v3 through v7 profiles retain their frozen historical readers. They
 # must fail before package checks or temporary files can dispatch a current reader.
 if [ "${2:-}" = --dependency-profile ] &&
    [ "${3:-}" = native-upgrades-openssl410-v3 ]; then
-  fail "historical v3 prototype requires its frozen historical verifier; select the explicit bluray150 v6 profile for the four-source candidate"
+  fail "historical v3 prototype requires its frozen historical verifier; select the explicit mpv042/ffmpeg91 v8 profile for new inputs"
 fi
 if [ "${2:-}" = --dependency-profile ] &&
    [ "${3:-}" = native-upgrades-openssl410-crypto-v4 ]; then
-  fail "historical v4 prototype requires its frozen historical verifier; select the explicit bluray150 v6 profile for the four-source candidate"
+  fail "historical v4 prototype requires its frozen historical verifier; select the explicit mpv042/ffmpeg91 v8 profile for new inputs"
 fi
 if [ "${2:-}" = --dependency-profile ] &&
    [ "${3:-}" = native-upgrades-openssl410-crypto-subtitles-v5 ]; then
-  fail "historical v5 prototype requires its frozen historical verifier; select the explicit bluray150 v6 profile for the four-source candidate"
+  fail "historical v5 prototype requires its frozen historical verifier; select the explicit mpv042/ffmpeg91 v8 profile for new inputs"
 fi
 if [ "${2:-}" = --dependency-profile ] &&
    [ "${3:-}" = native-upgrades-openssl410-crypto-subtitles-bluray150-v6 ]; then
-  fail "historical v6 requires its frozen reader; select the explicit freetype2150/libdovi340 v7 profile"
+  fail "historical v6 requires its frozen reader; select the explicit mpv042/ffmpeg91 v8 profile for new inputs"
+fi
+V7_PROFILE=native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7
+V8_PROFILE=native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8
+if [ "${2:-}" = --dependency-profile ] && [ "${3:-}" = "$V7_PROFILE" ]; then
+  fail "historical v7 requires the frozen reader at f3331dc72dd66a85e91c73b7ab396fbdec39a5a6; select the explicit mpv042/ffmpeg91 v8 profile for new inputs"
 fi
 DEPENDENCY_PROFILE=shipping
 SHADERC_INPUTS=
@@ -57,7 +62,7 @@ elif [ "$#" -eq 7 ] && [ "$2" = --dependency-profile ] &&
   [ -n "$SHADERC_INPUTS" ] && [ -n "$OPENSSL_BUILDS" ] || fail "Dependency input receipts are required"
 elif [ "$#" -eq 9 ] && [ "$2" = --dependency-profile ] &&
      { [ "$3" = native-upgrades-openssl410-crypto-v4 ] ||
-       [ "$3" = native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7 ]; } &&
+       [ "$3" = "$V8_PROFILE" ]; } &&
      [ "$4" = --shaderc-inputs ] &&
      [ "$6" = --openssl-builds ] && [ "$8" = --crypto-work ]; then
   DEPENDENCY_PROFILE="$3"
@@ -69,6 +74,10 @@ elif [ "$#" -eq 9 ] && [ "$2" = --dependency-profile ] &&
 elif [ "$#" -ne 1 ]; then
   fail "usage: verify-mpvkit-dvfel-artifacts.sh PACKAGE [--dependency-profile FIXED_PROFILE [--shaderc-inputs DIRECTORY] [--openssl-builds FILE] [--crypto-work WORK]]"
 fi
+
+full_source_profile() {
+  [ "$DEPENDENCY_PROFILE" = "$V8_PROFILE" ]
+}
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -90,7 +99,7 @@ elif [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-v3 ]; then
   local_targets+=(lcms2 Libdav1d Libssl Libcrypto)
 elif [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-v4 ]; then
   local_targets+=(lcms2 Libdav1d Libssl Libcrypto gmp nettle hogweed gnutls Libsmbclient)
-elif [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7 ]; then
+elif full_source_profile; then
   local_targets+=(lcms2 Libdav1d Libssl Libcrypto gmp nettle hogweed gnutls Libsmbclient Libunibreak Libfribidi Libharfbuzz Libbluray Libfreetype Libdovi)
 fi
 for target in "${local_targets[@]}"; do
@@ -132,23 +141,31 @@ version_major_pattern() {
   esac
 }
 
-# 9.0.2 keeps major 63; a major-only check would accept the superseded 63.1.100 build.
+# Both releases use major 63. The n9.1 codec and container ABIs advance independently.
+version_macro_matches() {
+  local file="$1" name="$2" value="$3"
+  [ "$(grep -Ec "^[[:space:]]*#[[:space:]]*define[[:space:]]+$name([[:space:]]|$)" "$file")" = 1 ] &&
+    grep -Eq "^[[:space:]]*#[[:space:]]*define[[:space:]]+$name[[:space:]]+$value([[:space:]]|$)" "$file"
+}
+
 verify_ffmpeg_maintenance() {
-  local target="$1" headers="$2" slice="$3" prefix candidate found
+  local target="$1" headers="$2" slice="$3" prefix candidate minor=1 micro=102
   case "$target" in
     Libavcodec-GPL) prefix=LIBAVCODEC ;;
     Libavformat-GPL) prefix=LIBAVFORMAT ;;
     *) fail "unknown maintenance target $target" ;;
   esac
-  found=0
+  if [ "$DEPENDENCY_PROFILE" = "$V8_PROFILE" ]; then
+    if [ "$target" = Libavcodec-GPL ]; then minor=24; else minor=16; fi
+    micro=100
+  fi
   while IFS= read -r candidate; do
-    if grep -Eq "^[[:space:]]*#define[[:space:]]+${prefix}_VERSION_MINOR[[:space:]]+1([[:space:]]|$)" "$candidate" &&
-       grep -Eq "^[[:space:]]*#define[[:space:]]+${prefix}_VERSION_MICRO[[:space:]]+102([[:space:]]|$)" "$candidate"; then
-      found=1
-      break
+    if grep -Eq "^[[:space:]]*#define[[:space:]]+${prefix}_VERSION_MINOR[[:space:]]+$minor([[:space:]]|$)" "$candidate" &&
+       grep -Eq "^[[:space:]]*#define[[:space:]]+${prefix}_VERSION_MICRO[[:space:]]+$micro([[:space:]]|$)" "$candidate"; then
+      return 0
     fi
   done < <(find "$headers" -type f -name 'version.h' | LC_ALL=C sort)
-  [ "$found" = 1 ] || fail "$target/$slice does not declare required FFmpeg 9.0.2 ABI 63.1.102"
+  fail "$target/$slice does not declare required FFmpeg ABI 63.$minor.$micro"
 }
 
 expected_arches() {
@@ -206,12 +223,19 @@ for target in Libavcodec-GPL Libavformat-GPL Libmpv-GPL; do
       done < <(find "$headers" -type f \( -name 'version_major.h' -o -name 'version.h' \) | LC_ALL=C sort)
       [ -n "$version_header" ] || fail "$target/$slice does not declare required FFmpeg 9 major 63"
       verify_ffmpeg_maintenance "$target" "$headers" "$slice"
+    elif [ "$DEPENDENCY_PROFILE" = "$V8_PROFILE" ]; then
+      found=0
+      while IFS= read -r header; do
+        if grep -Eq '^[[:space:]]*#define[[:space:]]+MPV_CLIENT_API_VERSION[[:space:]]+MPV_MAKE_VERSION\(2,[[:space:]]*6\)[[:space:]]*$' "$header"; then
+          found=1
+        fi
+      done < <(find "$headers" -type f -name client.h | LC_ALL=C sort)
+      [ "$found" = 1 ] || fail "Libmpv/$slice lacks the mpv 0.42.0 client API 2.6 header"
     fi
 
-    # dovi_split is an externally defined libavcodec capability. Keep the check per exact
-    # slice/architecture; libavformat still gets its own FFmpeg 9 major/version and exact-arch
-    # checks, while the Libmpv pass above prevents a CoreAudio player artifact from disappearing.
-    if [ "$target" = Libavcodec-GPL ]; then
+    # Inspect every architecture. A maintained patch series makes git describe append -dirty.
+    if [ "$target" = Libavcodec-GPL ] ||
+       { [ "$target" = Libmpv-GPL ] && [ "$DEPENDENCY_PROFILE" = "$V8_PROFILE" ]; }; then
       arch_list="$(lipo -archs "$binary")"
       read -r -a arches <<<"$arch_list"
       for arch in "${arches[@]}"; do
@@ -223,10 +247,16 @@ for target in Libavcodec-GPL Libavformat-GPL Libmpv-GPL; do
         fi
         symbols="$("${NM[@]}" -gU "$thin" 2>/dev/null)" ||
           fail "cannot inspect defined symbols in $target/$slice [$arch]"
-        # nm -gU reports only defined external symbols; the symbol must therefore be real code/data,
-        # not an undefined reference or a string/comment mentioning dovi_split.
-        grep -Eq '(^|[[:space:]])_?(ff_)?dovi_split(_bsf)?$' <<<"$symbols" ||
-          fail "$target/$slice [$arch] lacks the defined dovi_split bitstream filter symbol"
+        if [ "$target" = Libavcodec-GPL ]; then
+          grep -Eq '(^|[[:space:]])_?(ff_)?dovi_split(_bsf)?$' <<<"$symbols" ||
+            fail "$target/$slice [$arch] lacks the defined dovi_split bitstream filter symbol"
+        else
+          grep -Eq '(^|[[:space:]])_?mpv_client_api_version$' <<<"$symbols" ||
+            fail "$target/$slice [$arch] lacks the defined mpv client API symbol"
+          strings_result="$(/usr/bin/strings "$thin")"
+          grep -Eq '^mpv v0\.42\.0(-dirty)?$' <<<"$strings_result" ||
+            fail "$target/$slice [$arch] mpv release marker differs"
+        fi
       done
     fi
   done
@@ -255,7 +285,11 @@ if [ "$DEPENDENCY_PROFILE" != shipping ]; then
       while IFS= read -r header; do
         if grep -Eq "$version_pattern" "$header"; then
           if [ "$dependency" = lcms2 ]; then
-            grep -Fq 'Version 2.20rc1' "$header" || fail "LittleCMS prerelease label lost in $slice"
+            if [ "$DEPENDENCY_PROFILE" = "$V8_PROFILE" ]; then
+              grep -Fxq '// Version 2.20' "$header" || fail "LittleCMS stable release label differs in $slice"
+            else
+              grep -Fq 'Version 2.20rc1' "$header" || fail "LittleCMS prerelease label lost in $slice"
+            fi
           fi
           found=1
         fi
@@ -277,10 +311,15 @@ fi
 if [ "$DEPENDENCY_PROFILE" = native-upgrades-dav1d154-shaderc20261-hb150-v2 ] ||
    [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-v3 ] ||
    [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-v4 ] ||
-   [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7 ]; then
+   full_source_profile; then
   # dav1d's public API stays 7.0.0 across releases. Bind exact header bytes, actual
   # defined code, and the release-tag/commit descriptor in every thin archive.
+  dav1d_version=1.5.4
   dav1d_pin=54706fc6bc0cdecab7e9593974a4039cc038fca7
+  if [ "$DEPENDENCY_PROFILE" = "$V8_PROFILE" ]; then
+    dav1d_version=1.5.5
+    dav1d_pin=6c7bee685677fd997a431302be4fea8ea4017606
+  fi
   for slice in "${SLICES[@]}"; do
     framework="$ARTIFACTS/Libdav1d.xcframework/$slice/Libdav1d.framework"
     binary="$framework/Libdav1d"
@@ -292,7 +331,7 @@ if [ "$DEPENDENCY_PROFILE" = native-upgrades-dav1d154-shaderc20261-hb150-v2 ] ||
       actual="$(shasum -a 256 "$header")"
       [ "${actual%% *}" = ee63fe5d8bba3a84ed9e57360ea593dbd81c7e9b731e2e02ca2724f813b89fdd ] && found=1
     done < <(find "$headers" -type f -name version.h | LC_ALL=C sort)
-    [ "$found" = 1 ] || fail "dav1d 1.5.4 API header differs in $slice"
+    [ "$found" = 1 ] || fail "dav1d $dav1d_version API header differs in $slice"
     read -r -a arches <<<"$(lipo -archs "$binary")"
     for arch in "${arches[@]}"; do
       thin="$TMP/Libdav1d-$slice-$arch"
@@ -305,8 +344,8 @@ if [ "$DEPENDENCY_PROFILE" = native-upgrades-dav1d154-shaderc20261-hb150-v2 ] ||
       done
       found=0
       while IFS= read -r descriptor; do
-        short="${descriptor#1.5.4-0-g}"
-        if [[ "$descriptor" == 1.5.4-0-g* && "$short" =~ ^[0-9a-f]{7,40}$ && "$dav1d_pin" == "$short"* ]]; then
+        short="${descriptor#"$dav1d_version"-0-g}"
+        if [[ "$descriptor" == "$dav1d_version"-0-g* && "$short" =~ ^[0-9a-f]{7,40}$ && "$dav1d_pin" == "$short"* ]]; then
           found=1
         fi
       done < <(/usr/bin/strings "$thin")
@@ -320,7 +359,15 @@ fi
 
 if [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-v3 ] ||
    [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-v4 ] ||
-   [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7 ]; then
+   full_source_profile; then
+  openssl_patch=0
+  openssl_release='OpenSSL 4.1.0 23 Oct 2026'
+  openssl_profile=openssl-4.1.0-source-v1
+  if [ "$DEPENDENCY_PROFILE" = "$V8_PROFILE" ]; then
+    openssl_patch=1
+    openssl_release='OpenSSL 4.1.1 1 Dec 2026'
+    openssl_profile=openssl-4.1.1-source-v1
+  fi
   for dependency in Libcrypto Libssl; do
     for slice in "${SLICES[@]}"; do
       framework="$ARTIFACTS/$dependency.xcframework/$slice/$dependency.framework"
@@ -332,10 +379,10 @@ if [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-v3 ] ||
       while IFS= read -r header; do
         if grep -Eq '^#[[:space:]]*define[[:space:]]+OPENSSL_VERSION_MAJOR[[:space:]]+4([[:space:]]|$)' "$header" &&
            grep -Eq '^#[[:space:]]*define[[:space:]]+OPENSSL_VERSION_MINOR[[:space:]]+1([[:space:]]|$)' "$header" &&
-           grep -Eq '^#[[:space:]]*define[[:space:]]+OPENSSL_VERSION_PATCH[[:space:]]+0([[:space:]]|$)' "$header" &&
-           grep -Fq 'OpenSSL 4.1.0 23 Oct 2026' "$header"; then found=1; fi
+           grep -Eq "^#[[:space:]]*define[[:space:]]+OPENSSL_VERSION_PATCH[[:space:]]+$openssl_patch([[:space:]]|$)" "$header" &&
+           grep -Fq "$openssl_release" "$header"; then found=1; fi
       done < <(find "$headers" -type f -name opensslv.h | LC_ALL=C sort)
-      [ "$found" = 1 ] || fail "$dependency/$slice does not declare OpenSSL 4.1.0"
+      [ "$found" = 1 ] || fail "$dependency/$slice does not declare $openssl_release"
       read -r -a arches <<<"$(lipo -archs "$binary")"
       for arch in "${arches[@]}"; do
         thin="$TMP/$dependency-$slice-$arch"
@@ -345,7 +392,7 @@ if [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-v3 ] ||
         if [ "$dependency" = Libcrypto ]; then
           code_symbols=(OpenSSL_version OpenSSL_version_num)
           strings_result="$(/usr/bin/strings "$thin")"
-          grep -Fxq 'OpenSSL 4.1.0 23 Oct 2026' <<<"$strings_result" || fail "libcrypto release string differs"
+          grep -Fxq "$openssl_release" <<<"$strings_result" || fail "libcrypto release string differs"
         else code_symbols=(SSL_new SSL_get1_peer_certificate); fi
         for code_symbol in "${code_symbols[@]}"; do
           grep -Eq "(^|[[:space:]])_?${code_symbol}$" <<<"$symbols" || fail "$dependency lacks $code_symbol"
@@ -353,17 +400,22 @@ if [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-v3 ] ||
       done
     done
   done
-  python3 "$REPO/scripts/native-media-hosted/evidence.py" apple-openssl-receipt "$OPENSSL_BUILDS"
+  openssl_result="$(python3 "$REPO/scripts/native-media-hosted/evidence.py" apple-openssl-receipt "$OPENSSL_BUILDS")"
+  grep -Fxq "PASS openssl-profile $openssl_profile" <<<"$openssl_result" || fail "OpenSSL receipt profile differs"
+  printf '%s\n' "$openssl_result"
 fi
 
 if [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-v4 ] ||
-   [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7 ]; then
+   full_source_profile; then
   CRYPTO_SOURCE_HELPER="$CRYPTO_WORK/Sources/BuildScripts/crypto-release-sources.py"
   CRYPTO_GATE_HELPER="$CRYPTO_WORK/Sources/BuildScripts/crypto-chain-gate.py"
   CRYPTO_SOURCE_HELPER_SHA256="3c310499d446eed72eb16521b27c16f718f23e7ab1472dec1fad79cc40ed1537"
   CRYPTO_GATE_HELPER_SHA256="041dd13e48e1821f5d7bf049bb8eb097d3772d6ea867c15a3b7646779a3c015d"
-  if [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7 ]; then
-    CRYPTO_GATE_HELPER_SHA256="69a180d417c8295d723ec3eb904d93414d668e55e15d9902f93718bdcfbe0485"
+  crypto_chain=native-upgrades-crypto-chain-v1
+  if [ "$DEPENDENCY_PROFILE" = "$V8_PROFILE" ]; then
+    crypto_chain=native-upgrades-crypto-chain-v2
+    CRYPTO_SOURCE_HELPER_SHA256="c2d16a1d6380e3bf0d2bf41acded9b4a22b2ae03bd9cff75f68a4d3c1396adba"
+    CRYPTO_GATE_HELPER_SHA256="05c1861adfe66038f17589bc6cb593569d29f56daa80cccb10943987aaf6f0b4"
   fi
   [ -f "$CRYPTO_SOURCE_HELPER" ] && [ ! -L "$CRYPTO_SOURCE_HELPER" ] || fail "crypto source helper is missing"
   [ -f "$CRYPTO_GATE_HELPER" ] && [ ! -L "$CRYPTO_GATE_HELPER" ] || fail "crypto gate helper is missing"
@@ -375,12 +427,17 @@ if [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-v4 ] ||
   # recomputes packaged/public-symbol correspondence and binds its own receipt to current bytes.
   python3 "$CRYPTO_SOURCE_HELPER" verify "$CRYPTO_WORK"
   python3 "$CRYPTO_GATE_HELPER" verify "$CRYPTO_WORK" "$PKG" \
-    --dependency-profile native-upgrades-crypto-chain-v1
+    --dependency-profile "$crypto_chain"
 fi
 
-if [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7 ]; then
+if full_source_profile; then
   SUBTITLE_SOURCE_HELPER="$CRYPTO_WORK/Sources/BuildScripts/subtitle-release-sources.py"
   SUBTITLE_SOURCE_HELPER_SHA256="d09496535e49241575093692846de60b9e5948819d6540c4002047d12b5d37f3"
+  subtitle_profile=unibreak800-fribidi1017-harfbuzz1500-bluray150-freetype2150-release-sources-v4-pax-ns
+  if [ "$DEPENDENCY_PROFILE" = "$V8_PROFILE" ]; then
+    SUBTITLE_SOURCE_HELPER_SHA256="ecf02d851bcfbdc464cd8bb27b419a654e6ee80a84465c7e0ddab2615d5fe348"
+    subtitle_profile=unibreak801-fribidi1018-harfbuzz1520-bluray150-freetype2150-release-sources-v5-pax-ns
+  fi
   SUBTITLE_CAPTURE="$CRYPTO_WORK/dist/subtitle-capture"
   SUBTITLE_BUILD_RECEIPT="$CRYPTO_WORK/dist/subtitle-builds/vortx-subtitle-builds.json"
   [ -f "$SUBTITLE_SOURCE_HELPER" ] && [ ! -L "$SUBTITLE_SOURCE_HELPER" ] ||
@@ -396,7 +453,9 @@ if [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-subtitles-bluray1
   # different matrix.
   python3 "$SUBTITLE_SOURCE_HELPER" verify "$CRYPTO_WORK"
   python3 "$SUBTITLE_SOURCE_HELPER" verify-capture "$SUBTITLE_CAPTURE"
-  python3 "$REPO/scripts/native-media-hosted/evidence.py" apple-subtitle-receipt "$SUBTITLE_BUILD_RECEIPT"
+  subtitle_result="$(python3 "$REPO/scripts/native-media-hosted/evidence.py" apple-subtitle-receipt "$SUBTITLE_BUILD_RECEIPT")"
+  grep -Fxq "PASS subtitle-profile $subtitle_profile" <<<"$subtitle_result" || fail "Subtitle receipt profile differs"
+  printf '%s\n' "$subtitle_result"
 
   for dependency in Libunibreak Libfribidi Libharfbuzz Libbluray; do
     for slice in "${SLICES[@]}"; do
@@ -433,6 +492,17 @@ if [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-subtitles-bluray1
         for version_macro in "${version_macros[@]}"; do
           grep -Eq "(^|[[:space:]])#define[[:space:]]+${version_macro}([[:space:]]|$)" "$header" || header_ok=0
         done
+        if [ "$DEPENDENCY_PROFILE" = "$V8_PROFILE" ]; then
+          case "$dependency" in
+            Libunibreak) versions=(0x0800) ;; # 8.0.1 retains the 8.0 API number.
+            Libfribidi) versions=(1 0 18) ;;
+            Libharfbuzz) versions=(15 2 0) ;;
+            Libbluray) versions=() ;; # The exact stable definitions are checked below.
+          esac
+          for index in "${!versions[@]}"; do
+            version_macro_matches "$header" "${version_macros[$index]}" "${versions[$index]}" || header_ok=0
+          done
+        fi
         if [ "$dependency" = Libbluray ]; then
           for macro_value in BLURAY_VERSION_MAJOR:1 BLURAY_VERSION_MINOR:5 BLURAY_VERSION_MICRO:0; do
             macro="${macro_value%%:*}"
@@ -474,7 +544,7 @@ fi
 # stop after a checksum/unzip or accidentally skip the security backend proof.
 "$REPO/scripts/verify-mpvkit-dvfel-apple-tls.sh" "$PKG"
 
-if [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7 ]; then
+if full_source_profile; then
   for slice in "${SLICES[@]}"; do
     framework="$ARTIFACTS/Libfreetype.xcframework/$slice/Libfreetype.framework"
     binary="$framework/Libfreetype"
@@ -497,10 +567,14 @@ if [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-subtitles-bluray1
   done
 fi
 
-if [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7 ]; then
+if full_source_profile; then
   python3 "$REPO/scripts/native-media-hosted/evidence.py" apple-dovi-receipt "$CRYPTO_WORK/dist/dovi-builds/vortx-dovi-builds.json"
 fi
-echo "MPVKit-DVFEL ARTIFACT VERIFY PASSED: FFmpeg 9.0.2 (libavcodec/libavformat 63.1.102), dovi_split, and Apple TLS gates"
+if [ "$DEPENDENCY_PROFILE" = "$V8_PROFILE" ]; then
+  echo "MPVKit-DVFEL ARTIFACT VERIFY PASSED: FFmpeg 9.1 (libavcodec 63.24.100, libavformat 63.16.100), mpv 0.42.0, dovi_split, and Apple TLS gates"
+else
+  echo "MPVKit-DVFEL ARTIFACT VERIFY PASSED: FFmpeg 9.0.2 (libavcodec/libavformat 63.1.102), dovi_split, and Apple TLS gates"
+fi
 
 if [ "$DEPENDENCY_PROFILE" = libplacebo-7.387.0-lcms2.20rc1-source-v1 ]; then
   echo "PASS dependency-profile libplacebo-7.387.0-lcms2.20rc1-source-v1"
@@ -513,9 +587,9 @@ elif [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-v4 ]; then
   echo "PASS openssl-profile openssl-4.1.0-source-v1"
   echo "PASS crypto-profile gmp-6.3.0-nettle-4.0-gnutls-3.8.13-samba-4.15.13-2512-source-v1"
   echo "PASS dependency-profile native-upgrades-openssl410-crypto-v4"
-elif [ "$DEPENDENCY_PROFILE" = native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7 ]; then
-  echo "PASS openssl-profile openssl-4.1.0-source-v1"
-  echo "PASS crypto-profile gmp-6.3.0-nettle-4.0-gnutls-3.8.13-samba-4.15.13-2512-source-v1"
-  echo "PASS subtitle-profile unibreak800-fribidi1017-harfbuzz1500-bluray150-freetype2150-release-sources-v4-pax-ns"
-  echo "PASS dependency-profile native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7"
+elif [ "$DEPENDENCY_PROFILE" = "$V8_PROFILE" ]; then
+  echo "PASS openssl-profile openssl-4.1.1-source-v1"
+  echo "PASS crypto-profile gmp-6.3.0-nettle-4.0-gnutls-3.8.14-samba-4.15.13-2512-source-v2"
+  echo "PASS subtitle-profile unibreak801-fribidi1018-harfbuzz1520-bluray150-freetype2150-release-sources-v5-pax-ns"
+  echo "PASS dependency-profile native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8"
 fi

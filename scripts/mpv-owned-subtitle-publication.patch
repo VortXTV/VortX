@@ -1,10 +1,8 @@
 VortX exact-ticket owned subtitle primary-slot publication, first-drain successor.
 
-Base: mpv 8c67647b50059406c5c0444903597281b81516cf, after retained
-platform/HTTP/audio/GPU/original-file/edition patches and
-mpv-owned-subtitle-constructor.patch. The original-local-file witness property
-is a prerequisite. This carries the corrected independently reviewed 16 native
-paths only; no private engine or unrelated custom working-tree delta is added.
+Base: mpv b0841e8c4d156b8403dc1876c4cbd9011eb583f3, after the retained
+platform patches, HTTP seek interruption, original local-file witness and
+mpv-owned-subtitle-constructor.patch.
 
 Preparation uses the bounded whole-corpus constructor off-core. Commit/revoke
 retain exact positive ticket ownership. Primary OSD readers and destruction
@@ -46,18 +44,18 @@ diff --git a/input/cmd.h b/input/cmd.h
 diff --git a/meson.build b/meson.build
 --- a/meson.build
 +++ b/meson.build
-@@ -169,6 +169,7 @@
+@@ -170,6 +170,7 @@ sources = files(
      'player/audio.c',
      'player/client.c',
      'player/command.c',
 +    'player/owned_subtitle.c',
      'player/configfiles.c',
+     'player/discnav.c',
      'player/external_files.c',
-     'player/loadfile.c',
 diff --git a/options/m_config_frontend.c b/options/m_config_frontend.c
 --- a/options/m_config_frontend.c
 +++ b/options/m_config_frontend.c
-@@ -520,6 +520,8 @@ static void config_destroy(void *p)
+@@ -536,6 +536,8 @@ static void config_destroy(void *p)
  {
      struct m_config *config = p;
      config->option_change_callback = NULL;
@@ -66,7 +64,7 @@ diff --git a/options/m_config_frontend.c b/options/m_config_frontend.c
      m_config_restore_backups(config);
  
      struct m_opt_backup **list = &config->watch_later_backup_opts;
-@@ -635,6 +637,9 @@ int m_config_set_option_raw(struct m_config *config,
+@@ -656,6 +658,9 @@ int m_config_set_option_raw(struct m_config *config,
  
      m_config_mark_co_flags(co, flags);
  
@@ -79,7 +77,7 @@ diff --git a/options/m_config_frontend.c b/options/m_config_frontend.c
 diff --git a/options/m_config_frontend.h b/options/m_config_frontend.h
 --- a/options/m_config_frontend.h
 +++ b/options/m_config_frontend.h
-@@ -92,6 +92,11 @@ typedef struct m_config {
+@@ -93,6 +93,11 @@ typedef struct m_config {
                                     uint64_t flags, bool self_update);
      void *option_change_callback_ctx;
  
@@ -102,7 +100,7 @@ diff --git a/player/client.c b/player/client.c
  #include "core.h"
  #include "client.h"
  
-@@ -542,6 +543,10 @@ void mpv_terminate_destroy(mpv_handle *ctx)
+@@ -547,6 +548,10 @@ void mpv_terminate_destroy(mpv_handle *ctx)
  // Also happens to take care of shutting down any async work.
  void mp_shutdown_clients(struct MPContext *mpctx)
  {
@@ -124,7 +122,7 @@ diff --git a/player/command.c b/player/command.c
  #include "osdep/als.h"
  #include "osdep/threads.h"
  #include "osdep/timer.h"
-@@ -4650,6 +4651,7 @@
+@@ -4733,6 +4734,7 @@ static const struct m_property mp_properties_base[] = {
      {"env", mp_property_env},
      {"stream-open-filename", mp_property_stream_open_filename},
      {"vortx-original-local-file", mp_property_original_local_file},
@@ -132,7 +130,7 @@ diff --git a/player/command.c b/player/command.c
      {"file-size", mp_property_file_size},
      {"path", mp_property_path},
      {"media-title", mp_property_media_title},
-@@ -8009,6 +8011,22 @@
+@@ -8217,6 +8219,22 @@ const struct mp_cmd_def mp_cmds[] = {
      { "flush-status-line", cmd_flush_status_line, { {"clear", OPT_BOOL(v.b)} } },
  
      { "notify-property", cmd_notify_property, { {"property", OPT_STRING(v.s)} } },
@@ -155,7 +153,7 @@ diff --git a/player/command.c b/player/command.c
  
      {0}
  };
-@@ -8019,6 +8037,7 @@
+@@ -8227,6 +8245,7 @@ const struct mp_cmd_def mp_cmds[] = {
  void command_uninit(struct MPContext *mpctx)
  {
      struct command_ctx *ctx = mpctx->command_ctx;
@@ -163,7 +161,7 @@ diff --git a/player/command.c b/player/command.c
  
      mp_assert(!ctx->cache_dump_cmd); // closing the demuxer must have aborted it
  
-@@ -8043,6 +8062,7 @@
+@@ -8251,6 +8270,7 @@ void command_init(struct MPContext *mpctx)
          .last_seek_pts = MP_NOPTS_VALUE,
      };
      mpctx->command_ctx = ctx;
@@ -171,7 +169,7 @@ diff --git a/player/command.c b/player/command.c
  
      int num_base = MP_ARRAY_SIZE(mp_properties_base);
      int num_opts = m_config_get_co_count(mpctx->mconfig);
-@@ -8153,6 +8173,7 @@
+@@ -8365,6 +8385,7 @@ static void command_event(struct MPContext *mpctx, int event, void *arg)
  
  void handle_command_updates(struct MPContext *mpctx)
  {
@@ -179,7 +177,7 @@ diff --git a/player/command.c b/player/command.c
      struct command_ctx *ctx = mpctx->command_ctx;
  
      // This is a bit messy: ao_hotplug wakes up the player, and then we have
-@@ -8228,6 +8249,7 @@
+@@ -8440,6 +8461,7 @@ void mp_option_change_callback(void *ctx, struct m_config_option *co, uint64_t f
      struct MPContext *mpctx = ctx;
      struct MPOpts *opts = mpctx->opts;
      void *opt_ptr = !co ? NULL : co->data; // NULL on start
@@ -190,10 +188,10 @@ diff --git a/player/command.c b/player/command.c
 diff --git a/player/core.h b/player/core.h
 --- a/player/core.h
 +++ b/player/core.h
-@@ -446,6 +446,7 @@ typedef struct MPContext {
- 
-     struct screenshot_ctx *screenshot_ctx;
-     struct command_ctx *command_ctx;
+@@ -452,6 +452,7 @@ typedef struct MPContext {
+     struct disc_nav_state *disc_nav;
+     // Demuxer parked on an indefinite still frame (DVD/BD menu).
+     bool disc_nav_still_frame;
 +    struct vortx_owned_subtitle *vortx_owned_subtitle;
      struct encode_lavc_context *encode_lavc_ctx;
  
@@ -209,7 +207,7 @@ diff --git a/player/loadfile.c b/player/loadfile.c
  
  // Called from the demuxer thread if a new packet is available, or other changes.
  static void wakeup_demux(void *pctx)
-@@ -750,6 +751,10 @@ void mp_switch_track_n(struct MPContext *mpctx, int order, enum stream_type type
+@@ -804,6 +805,10 @@ void mp_switch_track_n(struct MPContext *mpctx, int order, enum stream_type type
      mp_assert(type >= 0 && type < STREAM_TYPE_COUNT);
      mp_assert(order >= 0 && order < num_ptracks[type]);
  
@@ -220,7 +218,7 @@ diff --git a/player/loadfile.c b/player/loadfile.c
      // Mark the current track selection as explicitly user-requested. (This is
      // different from auto-selection or disabling a track due to errors.)
      if (flags & FLAG_MARK_SELECTION)
-@@ -2065,6 +2070,7 @@ terminate_playback:
+@@ -2135,6 +2140,7 @@ terminate_playback:
      reinit_complex_filters(mpctx, true);
      uninit_audio_chain(mpctx);
      uninit_video_chain(mpctx);
@@ -248,7 +246,7 @@ diff --git a/player/main.c b/player/main.c
      mp_shutdown_clients(mpctx);
  
      mp_uninit_ipc(mpctx->ipc_ctx);
-@@ -320,6 +323,7 @@ struct MPContext *mp_create(void)
+@@ -321,6 +324,7 @@ struct MPContext *mp_create(void)
      init_libav(mpctx->global);
      mp_clients_init(mpctx);
      mpctx->osd = osd_create(mpctx->global);
@@ -919,9 +917,9 @@ diff --git a/sub/osd.c b/sub/osd.c
 +    mp_cond_destroy(&osd->vortx_owned_text.idle);
 +    mp_mutex_destroy(&osd->vortx_owned_text.wait_lock);
      osd_destroy_backend(osd);
-     talloc_free(osd->objs[OSDTYPE_EXTERNAL2]->external2);
-     mp_mutex_destroy(&osd->lock);
-@@ -224,6 +244,127 @@ void osd_set_sub(struct osd_state *osd, int index, struct dec_sub *dec_sub)
+     talloc_free(osd->objs[OSDTYPE_EXTERNAL2]->image_overlay);
+     talloc_free(osd->objs[OSDTYPE_DISC_MENU]->image_overlay);
+@@ -225,6 +245,127 @@ void osd_set_sub(struct osd_state *osd, int index, struct dec_sub *dec_sub)
      mp_mutex_unlock(&osd->lock);
  }
  
@@ -1049,7 +1047,7 @@ diff --git a/sub/osd.c b/sub/osd.c
  bool osd_get_render_subs_in_filter(struct osd_state *osd)
  {
      mp_mutex_lock(&osd->lock);
-@@ -326,7 +467,9 @@ static struct sub_bitmaps *render_object(struct osd_state *osd,
+@@ -328,7 +469,9 @@ static struct sub_bitmaps *render_object(struct osd_state *osd,
      check_obj_resize(osd, osdres, obj);
  
      if (obj->type == OSDTYPE_SUB) {
@@ -1060,7 +1058,7 @@ diff --git a/sub/osd.c b/sub/osd.c
              res = sub_get_bitmaps(obj->sub, obj->vo_res, format, video_pts);
      } else if (obj->type == OSDTYPE_SUB2) {
          if (obj->sub && sub_is_secondary_visible(obj->sub))
-@@ -513,8 +656,10 @@ void osd_changed(struct osd_state *osd)
+@@ -516,8 +659,10 @@ void osd_changed(struct osd_state *osd)
  
  bool osd_query_and_reset_want_redraw(struct osd_state *osd)
  {
@@ -1075,7 +1073,7 @@ diff --git a/sub/osd.c b/sub/osd.c
 diff --git a/sub/osd.h b/sub/osd.h
 --- a/sub/osd.h
 +++ b/sub/osd.h
-@@ -194,6 +194,13 @@ bool osd_query_and_reset_want_redraw(struct osd_state *osd);
+@@ -205,6 +205,13 @@ bool osd_query_and_reset_want_redraw(struct osd_state *osd);
  
  void osd_set_text(struct osd_state *osd, const char *text);
  void osd_set_sub(struct osd_state *osd, int index, struct dec_sub *dec_sub);
@@ -1100,7 +1098,7 @@ diff --git a/sub/osd_state.h b/sub/osd_state.h
  #include "osdep/threads.h"
  
  enum mp_osdtype {
-@@ -39,6 +40,7 @@ struct osd_object {
+@@ -41,6 +42,7 @@ struct osd_object {
  
      // OSDTYPE_SUB/OSDTYPE_SUB2
      struct dec_sub *sub;
@@ -1108,7 +1106,7 @@ diff --git a/sub/osd_state.h b/sub/osd_state.h
  
      // OSDTYPE_EXTERNAL
      struct osd_external **externals;
-@@ -72,6 +74,7 @@ struct osd_state {
+@@ -74,6 +76,7 @@ struct osd_state {
  
      bool render_subs_in_filter;
      _Atomic double force_video_pts;

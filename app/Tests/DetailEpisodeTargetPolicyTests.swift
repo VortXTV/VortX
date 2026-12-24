@@ -17,6 +17,15 @@ private enum DetailEpisodeTargetPolicyTests {
             Policy.preferred(orderedIDs: episodes, initialVideoID: initial, initialResumeSeconds: position,
                              newerPlaybackID: newer, localWatched: local, watched: watched)
         }
+        for newer in ["fg:6:2", nil] {
+            let held = Policy.preferred(orderedIDs: episodes, initialVideoID: "fg:6:2", initialResumeSeconds: nil,
+                newerPlaybackID: newer, localWatched: ["fg:6:2"], watched: ["fg:6:2", "fg:6:3"],
+                mayAdvanceTo: { $0 != 3 })
+            expect(held?.videoID == "fg:6:2", "a future episode stops up-next even if imported as watched")
+        }
+        expect(Policy.preferred(orderedIDs: episodes, initialVideoID: "fg:6:3", initialResumeSeconds: nil,
+               newerPlaybackID: nil, localWatched: [], watched: [], initialIsExact: true, mayAdvanceTo: { _ in false })?.videoID
+               == "fg:6:3", "an exact episode request remains available")
         expect(target("fg:6:2") == .init(videoID: "fg:6:2", isResume: true),
                "S6E2 CW fallback retains position instead of unwatched S0E1")
         expect(target("fg:6:2", 0) == .init(videoID: "fg:6:2", isResume: false),

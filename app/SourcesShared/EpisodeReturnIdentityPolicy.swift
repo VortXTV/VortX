@@ -88,3 +88,58 @@ struct EpisodeReturnReceiptState<RequestID: Equatable, Meta> {
         return closedReceipt?.meta
     }
 }
+
+/// A separate, explicit destination for manual source selection. This never changes the episode
+/// credited with playback and never carries a URL, a resume time, or an autoplay intent.
+struct FailedEpisodeSourceTarget: Equatable {
+    struct Row: Equatable {
+        let id: String
+        let season: Int?
+        let episode: Int?
+    }
+
+    let titleID: String
+    let video: Row
+
+    static func failure(resolution: String?, issued: String?, preparedLaunch: String?, current: String,
+                        hasAlternates: @autoclosure () -> Bool) -> String? {
+        if let resolution, let issued, resolution != issued { return nil }
+        if let incoming = resolution ?? issued { return incoming }
+        return preparedLaunch == current && !hasAlternates() ? current : nil
+    }
+
+    init?(titleID: String, videoID: String, rows: [Row], attempted: [Row] = []) {
+        guard !titleID.isEmpty, !videoID.isEmpty else { return nil }
+        // A prepared direct launch can fail before any inventory arrives. Once there is an
+        // inventory, the attempted episode must exist in it, even with an opaque provider ID.
+        var inventory = rows
+        if inventory.isEmpty, let first = attempted.first { inventory = [first] }
+        guard let match = inventory.firstIndex(where: { $0.id == videoID }) else { return nil }
+        var row = inventory[match]
+        for evidence in attempted {
+            guard evidence.id == row.id,
+                  row.season == nil || evidence.season == nil || row.season == evidence.season,
+                  row.episode == nil || evidence.episode == nil || row.episode == evidence.episode else { return nil }
+            row = Row(id: videoID, season: row.season ?? evidence.season, episode: row.episode ?? evidence.episode)
+        }
+        self.titleID = titleID
+        video = row
+        inventory[match] = row
+        guard index(in: inventory) != nil else { return nil }
+    }
+
+    /// The same episode must still exist exactly once in the destination catalog. A provider can
+    /// use an opaque video ID, so synthesizing it from the season and episode is unsafe.
+    func index(in rows: [Row]) -> Int? {
+        guard let index = rows.firstIndex(where: { $0.id == video.id }) else { return nil }
+        let row = rows[index]
+        guard video.season == nil || video.season == row.season,
+              video.episode == nil || video.episode == row.episode else { return nil }
+        for (offset, peer) in rows.enumerated() where offset != index {
+            if peer.id == row.id { return nil }
+            if let season = row.season, let episode = row.episode,
+               peer.season == season && peer.episode == episode { return nil }
+        }
+        return index
+    }
+}

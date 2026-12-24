@@ -9,6 +9,21 @@ import org.junit.Test
 
 class DetailSettingsRevisionContractTest {
     @Test
+    fun `a server appearing during movie metadata cannot restart an admitted provider batch`() {
+        val detail = source("src/main/kotlin/com/vortx/android/ui/viewmodel/DetailViewModel.kt")
+        val handoff = detail.substringAfter("movieOpening.collect(META_WATCHDOG_MS, preview)", "")
+            .substringBefore("if (!accepted", "")
+        val admitted = handoff.indexOf("if (!current()) return@collect")
+        val reuse = handoff.indexOf("loadSources(null, token, false, null, updates)")
+        assertTrue(admitted >= 0 && reuse > admitted)
+        assertTrue(handoff.indexOf("loadSources(") == reuse && handoff.lastIndexOf("loadSources(") == reuse)
+        val lookup = detail.substringAfter("val updates = openingUpdates ?:")
+            .substringBefore("updates.collect")
+        assertTrue(lookup.contains("MediaServerRepository.hasServers"))
+        assertTrue(lookup.contains("repo.mediaServerStreams("))
+    }
+
+    @Test
     fun `phone tv and nested details are keyed by credential and source revisions`() {
         val phone = source("src/main/kotlin/com/vortx/android/ui/VortXApp.kt")
         val tv = source("src/main/kotlin/com/vortx/android/ui/tv/TvApp.kt")

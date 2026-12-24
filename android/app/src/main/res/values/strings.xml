@@ -163,12 +163,10 @@
     <string name="player_chapters">Chapters</string>
     <string name="player_chapters_action_description">Open chapters</string>
 
-    <!-- Google Cast lane (com.vortx.android.cast). The Cast button in the player chrome, the device chooser,
-         and the "Casting to X" overlay. Shown only for castable direct/HLS/debrid streams (torrents never
-         cast). Android's equivalent of the Apple AirPlay route. -->
-    <string name="cast_action">Cast</string>
-    <string name="cast_choose_device">Cast to a device</string>
-    <string name="cast_searching">Searching for devices…</string>
+    <!-- Google Cast device discovery and playback. -->
+    <string name="cast_action">Cast video</string>
+    <string name="cast_choose_device">Cast video to a device</string>
+    <string name="cast_searching">Searching for receivers… Check that your TV is on and connected to the same Wi-Fi.</string>
     <string name="cast_casting_to">Casting to %1$s</string>
     <string name="cast_device_generic">your device</string>
     <string name="cast_buffering">Buffering…</string>
@@ -543,6 +541,9 @@
     <string name="xperience_settings_detail">Import, review, and browse saved collections</string>
     <string name="xperience_back">Back</string>
     <string name="xperience_import_file">Choose JSON file</string>
+    <string name="xperience_missing_picker">No file picker is available. Choose Paste JSON or install a compatible file manager.</string>
+    <string name="xperience_paste_replacement">No file picker is available. Choose Paste replacement JSON in this preview.</string>
+    <string name="xperience_reopen_replacement">No file picker is available. On the saved import, choose Review or refresh, then Paste replacement JSON.</string>
     <string name="xperience_paste">Paste JSON</string>
     <string name="xperience_json">Collection JSON</string>
     <string name="xperience_paste_privacy">This private text is cleared when submitted or dismissed. Imported addresses do not install add-ons.</string>
@@ -610,4 +611,5 @@
     <string name="download_peer_restart">Start over</string>
     <string name="download_peer_resume">Check and resume</string>
     <string name="download_peer_no_match">Couldn’t match saved progress to this profile and file. Select the original file or choose Start over.</string>
+    <string name="addon_order_failed">Couldn’t save the add-on order. Try again.</string>
 </resources>

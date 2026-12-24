@@ -69,6 +69,12 @@ enum AppleNativeDownloadLeaseTests {
         var source = "import Foundation\nimport Combine\n"
         source += "let fixtureRoot = URL(fileURLWithPath: \(String(reflecting: output.path)))\n"
         source += dependencies + "\n"
+        // Use the real index commit with an inert disk that can reject completion.
+        if baseline.isEmpty {
+            let store = try read("app/SourcesShared/DownloadStore.swift")
+            let marker = store.contains("func commitTransfer(") ? "func commitTransfer(" : "func updateMacTransfer("
+            source += "\nextension DownloadStore {\n" + (try function(store, marker)) + "\n}\n"
+        }
         let lease = try function(client, "final class OperationLease:")
         if lease.contains("NativeTransportPolicy.") {
             source += try read("app/SourcesShared/NativeTransportPolicy.swift", productionRoot: producer) + "\n"
@@ -414,7 +420,21 @@ let NSURLSessionDownloadTaskResumeData = "synthetic-resume-data"
         guard let location = record.macDownloadLocationID else { return fileURL(for: record) }
         return MacDownloadLocations.shared.directory(for: location)?.appendingPathComponent(record.macDownloadFilename ?? record.localFilename)
     }
-    func updateMacTransfer(id: UUID, _ change: (inout DownloadRecord) -> Void) throws { update(id: id, change) }
+    var pendingProgressRecords: [UUID: DownloadRecord] = [:]
+    var rejectingCompletion: UUID?
+    var rejectingRelease: UUID?
+    var rejectedBeforePublication = false
+    private func writeIndex(_ snapshot: [DownloadRecord]) throws {
+        if let id = rejectingRelease, snapshot.contains(where: { $0.id == id && $0.episodeReleaseDate != nil }) {
+            throw CocoaError(.fileWriteOutOfSpace)
+        }
+        if let id = rejectingCompletion, snapshot.contains(where: { $0.id == id && $0.state == .completed }) {
+            rejectedBeforePublication = record(id: id)?.state == .downloading
+            throw CocoaError(.fileWriteOutOfSpace)
+        }
+        indexWrites += 1
+        written.append(snapshot)
+    }
     #endif
     func record(id: UUID) -> DownloadRecord? { records.first { $0.id == id } }
     func progressRecord(id: UUID) -> DownloadRecord? { record(id: id) }
@@ -988,6 +1008,21 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         check("completion releases foreground assertion", manager.bgTask == .invalid)
         manager.cancel(id: row.id)
 
+        let refusedIndexLease = makeLease()
+        let refusedIndex = await admit(refusedIndexLease)
+        manager.store.rejectingCompletion = refusedIndex.id
+        manager.urlSession(manager.foregroundSession, downloadTask: manager.taskForRecord[refusedIndex.id]!,
+                           didFinishDownloadingTo: try bytes("failed-index.bin"))
+        await flush()
+        check("an index error cannot expose Ready even briefly", manager.store.rejectedBeforePublication &&
+              manager.store.record(id: refusedIndex.id)?.state == .failed &&
+              manager.store.record(id: refusedIndex.id)?.bytesDone == 8 &&
+              !manager.store.written.contains { rows in rows.contains { $0.id == refusedIndex.id && $0.state == .completed } })
+        check("failed index completion still retires the transfer", refusedIndexLease.isClosed &&
+              manager.taskForRecord[refusedIndex.id] == nil && manager.bgTask == .invalid)
+        manager.store.rejectingCompletion = nil
+        manager.cancel(id: refusedIndex.id)
+
         manager.maxConcurrentDownloads = 0
         let queuedLease = makeLease(); let queued = await admit(queuedLease)
         check("accepted queue retains native operation without a live task", manager.store.record(id: queued.id)?.state == .queued && manager.taskForRecord[queued.id] == nil && !queuedLease.isClosed)
@@ -1189,6 +1224,31 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         var direct = CoreStream(); direct.isUsenet = false
         direct.requestHeaders = ["Authorization": "ordinary-direct-header"]
         check("native owner gate leaves ordinary direct download unchanged", ownerCapture.allows(direct))
+        do {
+            let meta = PlaybackMeta(libraryId: "series", videoId: "series:1:2", type: "series",
+                name: "Future", poster: nil, season: 1, episode: 2)
+            let owner = NativeDownloadOwner()
+            let url = URL(string: "https://invalid.example/second.mp4")!
+            var row = DownloadRecord(contentId: meta.libraryId, videoId: meta.videoId, type: meta.type,
+                name: meta.name, poster: nil, season: 1, episode: 2, sourceName: nil, qualityText: nil,
+                isTorrent: false, headers: direct.requestHeaders, remoteURL: url.absoluteString,
+                localFilename: UUID().uuidString + ".mp4", state: .paused)
+            if let account = owner.accountID { row.ownerAccountID = account } else { row.queuedSignedOut = true }
+            manager.store.upsert(row)
+            let requests = manager.foregroundSession.requests.count + manager.backgroundSession.requests.count
+            manager.store.rejectingRelease = row.id
+            let held = await manager.download(stream: direct, meta: meta, resolvedURL: url,
+                sourceName: nil, qualityText: nil, nativeOwner: owner, episodeReleaseDate: .distantFuture)
+            check("a failed date write cannot resume the earlier undated row", held.state == .failed &&
+                held.remoteURL.isEmpty && held.headers == nil && manager.store.record(id: row.id)?.state == .paused &&
+                manager.store.record(id: row.id)?.episodeReleaseDate == nil &&
+                manager.foregroundSession.requests.count + manager.backgroundSession.requests.count == requests)
+            manager.store.rejectingRelease = nil
+            let reselected = await manager.download(stream: direct, meta: meta, resolvedURL: url,
+                sourceName: nil, qualityText: nil, nativeOwner: owner, episodeReleaseDate: .distantFuture)
+            check("a resumed row retains later evidence", reselected.id == row.id && reselected.episodeReleaseDate == .distantFuture)
+            manager.cancel(id: row.id)
+        }
         let localPlayback = URL(string: "http://127.0.0.1:19001/jellyfin/test-route")!
         var personal = direct
         personal.mediaServerPlaybackURL = localPlayback
@@ -1407,6 +1467,16 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
               keptAfter?.state == .completed && FileManager.default.fileExists(atPath: boundary.store.fileURL(for: kept).path))
         check("a finished download forgets its address and headers", keptAfter?.headers == nil && keptAfter?.remoteURL == "")
         check("a finished native download keeps only its reselect marker", boundary.store.record(id: nativeKept.id)?.remoteURL == DownloadManager.nativeSourceMarker)
+        for marker in ["vortx-native-peer:reselect-required", "vortx-offline://server"] {
+            boundary.store.update(id: nativeKept.id) {
+                $0.remoteURL = marker
+                $0.headers = ["Referer": "private-fixture"]
+            }
+            boundary.applyAccountBoundary(.signedOut)
+            let saved = boundary.store.record(id: nativeKept.id)
+            check("sign-out strips headers without reclassifying a protected copy",
+                  saved?.remoteURL == marker && saved?.headers == nil)
+        }
         check("nothing was running outside this process, so no reconnection is asked for", boundary.reconnections == 0)
         // While nobody is signed in, nothing of the account's starts again.
         for record in [running, waiting, viewerPaused] { boundary.resume(id: record.id) }

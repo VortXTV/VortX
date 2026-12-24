@@ -15,6 +15,59 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackResolveFenceTest {
+    @Test fun stopIsRestrictedToTheDisplayedManualWatch() {
+        val source = SourceRequestFence("a").begin("a", "movie")
+        val fence = PlaybackResolveFence()
+        val old = fence.begin(source)
+        assertNull(fence.usenetWait.value)
+        assertFalse(fence.stopWaiting(old) { error("not a manual wait") })
+        fence.allowStop(old)
+        val displayed = requireNotNull(fence.usenetWait.value)
+        val latest = fence.begin(source)
+        assertNull(fence.usenetWait.value)
+        fence.allowStop(latest)
+        fence.allowStop(old)
+        assertFalse(fence.stopWaiting(displayed) { error("stale button") })
+        fence.finish(old)
+        assertTrue(fence.usenetWait.value === latest)
+        assertTrue(fence.accepts(latest))
+        var cancelled = 0
+        assertTrue(fence.stopWaiting(latest) {
+            assertFalse("revoke before cancelling", fence.accepts(latest))
+            assertNull(fence.usenetWait.value)
+            cancelled++
+        })
+        assertFalse(fence.stopWaiting(latest) { cancelled++ })
+        assertEquals(1, cancelled)
+    }
+
+    @Test fun stopCannotAffectReadyOrAReplacedTarget() {
+        val source = SourceRequestFence("a").begin("a", "episode")
+        val fence = PlaybackResolveFence()
+        val first = fence.begin(source)
+        fence.allowStop(first)
+        fence.finish(first)
+        assertNull(fence.usenetWait.value)
+        assertFalse(fence.stopWaiting(first) { error("already playing") })
+        val second = fence.begin(source)
+        fence.allowStop(second)
+        assertTrue(fence.invalidateForSourceRequest(source))
+        assertNull(fence.usenetWait.value)
+        assertFalse(fence.stopWaiting(second) { error("retired target") })
+    }
+
+    @Test fun onlyManualUsenetWatchOffersStop() {
+        val model = detailViewModelSource()
+        val hero = model.substringAfter("private fun playBest(").substringBefore("private suspend fun resolveBestViaFailover(")
+        assertTrue("if (userPlay && best.isUsenet) playbackResolveFence.allowStop(resolveLease)" in hero)
+        assertEquals(1, model.split("playbackResolveFence.allowStop(").lastIndex)
+        val stop = model.substringAfter("internal fun stopWaitingForUsenet(").substringBefore("/// Re-find sources")
+        assertTrue("if (_playback.value !is Playback.Resolving) return false" in stop)
+        assertTrue("return playbackResolveFence.stopWaiting(lease)" in stop)
+        assertTrue("val pending = playbackResolveJob" in stop)
+        assertTrue("pending?.cancel()" in stop)
+    }
+
     @Test fun onlyAnExplicitRestartOrValidLinkCanSkipTheSavedPositionLookup() {
         assertEquals(0L, requestedServerStart(true, true, 42000L))
         assertEquals(42000L, requestedServerStart(true, false, 42000L))

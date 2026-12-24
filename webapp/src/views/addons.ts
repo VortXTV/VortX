@@ -12,7 +12,7 @@ import { canDisplaySavedPosters, captureSessionOwnership, onSessionAuthority, se
 // The Add-ons surface: list installed add-ons, add new ones by transport URL, and HEALTH-CHECK each one
 // (the web twin of the Apple app's add-on status). Adding validates the manifest before persisting.
 
-type AddonsView = { health?: AbortController; ownerRevision: number; profileId: string; editorKey: string | null; currentRemoval: (url: string) => boolean; onChanged: (checked?: Addon) => void };
+type AddonsView = { health?: AbortController; transports: WeakMap<Element, string>; ownerRevision: number; profileId: string; editorKey: string | null; currentRemoval: (url: string) => boolean; onChanged: (checked?: Addon) => void };
 const views = new WeakMap<HTMLElement, AddonsView>();
 const delegatedHosts = new WeakSet<HTMLElement>();
 
@@ -45,11 +45,13 @@ export function renderAddons(host: HTMLElement, addons: Addon[], onChange: Addon
   const editorKey = canDisplaySavedPosters(ownerRevision) ? addonEditorKey() : null;
   const draft = editorKey && previous?.editorKey === editorKey && previous.ownerRevision === ownerRevision && previous.profileId === profileId
     ? host.querySelector<HTMLInputElement>("#addon-url")?.value : undefined;
-  views.set(host, { ownerRevision, profileId, editorKey, currentRemoval: captureAddonRemoval(), onChanged: onChange });
+  const transports = new WeakMap<Element, string>();
+  views.set(host, { transports, ownerRevision, profileId, editorKey, currentRemoval: captureAddonRemoval(), onChanged: onChange });
   const blocked = addonEditNotice() ?? (editorKey ? null : "Choose an available profile to manage add-ons.");
   const notice = blocked ?? addonMembershipNotice();
   const allowed = new Set(installedUrls());
-  const rows = addons.filter((addon) => allowed.has(addon.transportUrl)).map(addon => addonRow(addon, !notice)).join("");
+  const visible = addons.filter(addon => allowed.has(addon.transportUrl));
+  const rows = visible.map(addon => addonRow(addon, !notice)).join("");
   host.innerHTML = `
     <div class="addons">
       <div class="addons-head">
@@ -63,9 +65,10 @@ export function renderAddons(host: HTMLElement, addons: Addon[], onChange: Addon
         server, so debrid is how you turn torrents into playable links on the web.
       </p>
       <p class="addon-intro muted">
-        For debrid: install a debrid-backed stream add-on (Torrentio, Comet, MediaFusion and similar)
-        configured with your own debrid key. The key lives inside the add-on's manifest URL, never in
-        VortX, so paste the personal manifest URL its configure page gives you into the field below.
+        Paste the personal manifest link from your add-on’s configuration page below. VortX saves installed links.
+        They can contain a debrid key or grant Live TV access to profiles and devices sharing your add-ons.
+        Removing a Live TV add-on here does not revoke its hosted link. Request revocation in Live TV settings
+        on the device where you added the playlist.
       </p>
       <form class="addon-form" id="addon-form">
         <input class="search-input" id="addon-url" type="url" inputmode="url" autocomplete="off"
@@ -77,6 +80,14 @@ export function renderAddons(host: HTMLElement, addons: Addon[], onChange: Addon
       ${blocked ? "" : '<section id="addon-order" aria-label="Add-on priority"></section>'}
       <div class="addon-list">${rows}</div>
     </div>`;
+  // Bind the original links to this render's controls without writing them into the page.
+  host.querySelectorAll<HTMLElement>("[data-health-url]").forEach((badge, index) => {
+    const url = visible[index]?.transportUrl;
+    if (!url) return;
+    transports.set(badge, url);
+    const button = badge.closest(".addon-card")?.querySelector('[data-action="remove-addon"]');
+    if (button) transports.set(button, url);
+  });
   const input = host.querySelector<HTMLInputElement>("#addon-url");
   if (input && draft !== undefined) input.value = draft;
   const order = host.querySelector<HTMLElement>("#addon-order");
@@ -88,7 +99,8 @@ function addonRow(addon: Addon, editable: boolean): string {
   const { manifest, transportUrl } = addon;
   // The reviewed manifest is already a successful health check. Its artwork may name a different host.
   const checked = isReviewedCommunityAddon(addon);
-  const logo = checked ? "" : httpUrl(manifest.logo);
+  const hosted = /^https?:\/\/iptv\.vortx\.tv\.?(?::\d+)?\/c\//i.test(transportUrl);
+  const logo = checked || hosted ? "" : httpUrl(manifest.logo);
   const art = logo
     ? `<img class="addon-logo" src="${escapeHtml(logo)}" alt="" />`
     : `<div class="addon-logo addon-logo-empty" aria-hidden="true">${escapeHtml((manifest.name ?? "?").slice(0, 1))}</div>`;
@@ -96,11 +108,11 @@ function addonRow(addon: Addon, editable: boolean): string {
   const isCinemeta = transportUrl === CINEMETA_URL;
   const removeBtn = isCinemeta
     ? `<span class="chip chip-static">Default</span>`
-    : !editable ? "" : `<button class="chip" data-action="remove-addon" data-url="${escapeHtml(transportUrl)}">Remove</button>`;
+    : !editable ? "" : `<button class="chip" data-action="remove-addon">Remove</button>`;
   // Add-ons that expose a configuration page (debrid keys, catalog options) get a Configure link that
   // opens it in a new tab. Stremio signals this with manifest.behaviorHints.configurable.
   const configurable = (manifest as { behaviorHints?: { configurable?: boolean } }).behaviorHints?.configurable === true;
-  const configureBtn = editable && configurable
+  const configureBtn = editable && configurable && !hosted
     ? `<a class="chip" href="${escapeHtml(configureUrl(transportUrl))}" target="_blank" rel="noopener noreferrer">Configure</a>`
     : "";
   return `
@@ -109,7 +121,7 @@ function addonRow(addon: Addon, editable: boolean): string {
       <div class="addon-text">
         <div class="addon-name">
           ${escapeHtml(manifest.name ?? "Add-on")}
-          <span class="addon-health ${checked ? "online" : "checking"}" data-health-url="${escapeHtml(transportUrl)}" role="status">${checked ? "Manifest checked" : HEALTH_LABEL.checking}</span>
+          <span class="addon-health ${checked ? "online" : "checking"}" data-health-url role="status">${checked ? "Manifest checked" : HEALTH_LABEL.checking}</span>
         </div>
         <div class="addon-desc">${escapeHtml(manifest.description ?? "")}</div>
         ${types ? `<div class="addon-types">${escapeHtml(types)}</div>` : ""}
@@ -187,10 +199,10 @@ async function runHealthChecks(host: HTMLElement): Promise<void> {
   const worker = async () => {
     while (next < badges.length && current()) {
       const badge = badges[next++];
-      const url = badge.dataset.healthUrl;
+      const url = view.transports.get(badge);
       if (!url || !host.contains(badge) || !view.currentRemoval(url)) continue;
       const { status, ms } = await probeAddon(url, check.signal);
-      if (current() && host.contains(badge) && badge.dataset.healthUrl === url && view.currentRemoval(url)) {
+      if (current() && host.contains(badge) && view.transports.get(badge) === url && view.currentRemoval(url)) {
         paintHealth(badge, status, ms);
       }
     }
@@ -269,7 +281,7 @@ export function wireAddons(host: HTMLElement): void {
     if (!live || sessionOwner().revision !== live.ownerRevision || activeProfileId() !== live.profileId || addonEditNotice()
       || !canDisplaySavedPosters(live.ownerRevision) || !live.editorKey || live.editorKey !== addonEditorKey()) return;
     if (hit.action === "remove-addon") {
-      const url = hit.node.dataset.url;
+      const url = live.transports.get(hit.node);
       if (url && removeAddon(url, () => views.get(host) === live && live.currentRemoval(url) && sessionOwner().revision === live.ownerRevision
         && activeProfileId() === live.profileId)) {
         live.onChanged();

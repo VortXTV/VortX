@@ -253,7 +253,7 @@ class SessionRenewalManagerTest {
             assertEquals("Bearer " + RenewalFixtures.prior, sockets.single().request().header("authorization"))
             f.header = RenewalFixtures.next; f.manager.requestSessionRenewalForTest()
             f.header = null; sockets.single().fail()
-            advanceTimeBy(1_001); runCurrent()
+            advanceTimeBy(1_251); runCurrent()
             assertEquals(2, sockets.size)
             assertEquals("Bearer " + RenewalFixtures.next, sockets.last().request().header("authorization"))
         } finally { f.close() }

@@ -24,6 +24,26 @@ struct VortxNativeTraktIntentTests {
         let auth = TraktAuth(sessionConfiguration: configuration, credentials: MemoryCredentials().store,
             configuration: TraktAuthConfiguration(clientID: "fixture", apiBase: "https://fixture.invalid", brokerBase: "https://oauth.vortx.tv"),
             oauthRequestSigner: { request, _ in request })
+        // A service refusal is distinct from missing build setup and a denied user code.
+        for status in [200, 502] {
+            FixtureURLProtocol.fixture.set(status: status,
+                json: #"{"status":"unavailable","upstream_status":403,"detail":"private-marker"}"#)
+            do {
+                _ = try await auth.requestDeviceCode()
+                check(false)
+            } catch let failure as TraktAuthError {
+                check(failure.errorDescription?.contains("Trakt refused") == true)
+                check(failure.errorDescription?.contains("403") == true)
+                check(failure.errorDescription?.contains("private-marker") == false)
+                check(failure.isTransient && !failure.canRetryDevicePoll)
+            }
+        }
+        check(TraktAuthError.brokerUnavailable(status: 503).canRetryDevicePoll)
+        check(TraktAuthError.brokerUnavailable(status: 429).canRetryDevicePoll)
+        check(!TraktAuthError.brokerUnavailable(status: 403).canRetryDevicePoll)
+        check(TraktAuth.upstreamStatus(in: Data(#"{"upstream_status":"403"}"#.utf8)) == nil)
+        check(TraktAuth.upstreamStatus(in: Data(#"{"upstream_status":false}"#.utf8)) == nil)
+        FixtureURLProtocol.fixture.set(status: 200)
         let manager = VortXSyncManager.shared
         let live: [String: VortxJSON] = ["traktAccess": .string("fixture-initial"), "traktRefresh": .string("fixture-refresh"), "traktExpiry": .string("0")]
         let initial = manager.prepareNativeProviderMutation(live, capture: capture)!
@@ -48,6 +68,11 @@ struct VortxNativeTraktIntentTests {
         check(await auth.adoptTokens(access: "fixture-initial", refresh: "fixture-refresh", expiryUnix: 0, ownerCapture: capture) == .success)
         check(manager.finishNativeProviderMutation(newer, capture: capture))
         let currentSession = await auth.sessionID
+        // A data request used the then-live bearer. If it expired in flight, a 401
+        // must leave this exact refreshable session for the next token request.
+        guard let expiredSession = currentSession else { preconditionFailure("missing expired fixture") }
+        check(!(await auth.signOut(ifCurrent: expiredSession, rejectedToken: "fixture-initial")))
+        check(await auth.sessionID == expiredSession)
         check(!(await auth.applyNativeCredentialClear(capture: capture, events: oldSnapshot.fields)))
         check(await auth.adoptTokens(access: "fixture-stale", refresh: "fixture-stale-refresh", expiryUnix: 0, ownerCapture: capture,
             mutationGuard: { mutate in VortXSyncManager.withNativeProviderSnapshot(oldSnapshot, capture: capture, mutation: mutate) }) == .failure)
@@ -56,6 +81,28 @@ struct VortxNativeTraktIntentTests {
         // mutation has happened, so only that exact prepared event must be removed.
         FixtureURLProtocol.fixture.set(status: 200, json: #"{"session":"fixture-login","user_code":"fixture-code","verification_url":"https://trakt.tv/activate","expires_in":600,"interval":1}"#)
         let login = try await auth.requestDeviceCode()
+        // Exercise the real poll decoder. HTTP 200 describes delivery of the envelope,
+        // while a known "unavailable" envelope may describe a retryable upstream outage.
+        for (envelope, upstream, retry) in [
+            ("unavailable", 429, true), ("unavailable", 503, true),
+            ("unavailable", 400, false), ("unavailable", 403, false), ("unexpected", 503, false)
+        ] {
+            FixtureURLProtocol.fixture.set(status: 200,
+                json: #"{"status":"\#(envelope)","upstream_status":\#(upstream)}"#)
+            do {
+                _ = try await auth.poll(session: login.session)
+                preconditionFailure("unexpectedly accepted device poll")
+            } catch let failure as TraktAuthError {
+                check(failure.canRetryDevicePoll == retry)
+                if retry {
+                    guard case .brokerUnavailable(let status) = failure else {
+                        preconditionFailure("missing upstream error")
+                    }
+                    check(status == upstream)
+                }
+            }
+        }
+        check(await auth.sessionID == currentSession)
         FixtureURLProtocol.fixture.set(status: 200, json: #"{"status":"authorized","token":{"access_token":"fixture-login-access","refresh_token":"fixture-login-refresh","expires_in":3600,"token_type":"bearer","created_at":1800000000}}"#)
         manager.testActorLookupHook = {
             let completed = DispatchSemaphore(value: 0)
@@ -70,6 +117,11 @@ struct VortxNativeTraktIntentTests {
         _ = try await auth.refresh(using: "fixture-refresh", ownerCapture: capture)
         check(try !manager.testProviderState(capture: capture).hasPreparedMutation)
         check(await auth.sessionID == currentSession)
+        // An old data read may return after a normal refresh kept this same session.
+        // Its 401 must not clear the winner or publish a disconnect.
+        guard let rotatedSession = currentSession else { preconditionFailure("missing refreshed session") }
+        check(!(await auth.signOut(ifCurrent: rotatedSession, rejectedToken: "fixture-initial")))
+        check(await auth.sessionID == rotatedSession)
         // Start a refresh while a real login owns the prepare/tuple/finalize boundary. The refresh
         // may complete its broker read but cannot overwrite the login's prepared event.
         let expired = manager.prepareNativeProviderMutation(live, capture: capture)!
@@ -77,7 +129,8 @@ struct VortxNativeTraktIntentTests {
         check(manager.finishNativeProviderMutation(expired, capture: capture))
         FixtureURLProtocol.fixture.set(status: 200, json: #"{"session":"fixture-login-2","user_code":"fixture-code-2","verification_url":"https://trakt.tv/activate","expires_in":600,"interval":1}"#)
         let secondLogin = try await auth.requestDeviceCode()
-        FixtureURLProtocol.fixture.set(status: 200, json: #"{"status":"authorized","token":{"access_token":"fixture-login-winner","refresh_token":"fixture-login-winner-refresh","expires_in":3600,"token_type":"bearer","created_at":1800000000}}"#)
+        let issuedAt = Int(Date().timeIntervalSince1970)
+        FixtureURLProtocol.fixture.set(status: 200, json: #"{"status":"authorized","token":{"access_token":"fixture-login-winner","refresh_token":"fixture-login-winner-refresh","expires_in":3600,"token_type":"bearer","created_at":\#(issuedAt)}}"#)
         var competingRefresh: Task<Bool, Never>?
         manager.testActorLookupHook = {
             let gate = HTTPRequestGate()
@@ -116,6 +169,9 @@ struct VortxNativeTraktIntentTests {
         check(!manager.abortNativeProviderMutation(retiredReceipt, capture: capture))
         check(try manager.testProviderState(capture: rebound).local.prepared == replacementReceipt)
         check(manager.abortNativeProviderMutation(replacementReceipt, capture: rebound))
+        guard let stillCurrent = await auth.sessionID else { preconditionFailure("missing final session") }
+        check(await auth.signOut(ifCurrent: stillCurrent, rejectedToken: "fixture-login-winner"))
+        check(await auth.sessionID == nil)
         print("Native Trakt production integration: durable intent failures, exact stale apply fences, cancelled-prepare abort, and login-versus-refresh serialization passed")
     }
 }

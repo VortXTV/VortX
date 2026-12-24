@@ -4,6 +4,7 @@
 
 ## Using VortX
 
+- [Move watch history between devices](WATCH-HISTORY.md) covers CSV and JSON transfers in the Beta 4 preview.
 - [Download Build 307](https://github.com/VortXTV/VortX/releases/tag/v0.5.8-beta.3) · [Full Beta 3 notes](releases/0.5.8-beta.3.md) · [Known issues on Discord](https://discord.com/channels/1349583288917950494/1582443026368827573) · [Join VortX on Discord](https://discord.gg/p4cyzFYfNm)
 - [Install and update](INSTALLING.md): device requirements, VortX and VortX Lite, signing and Mac setup.
 - [Help and diagnostics](SUPPORT.md): profiles that do not open, sync and playback problems, and sharing logs safely.

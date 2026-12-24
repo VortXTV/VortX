@@ -22,7 +22,9 @@ READER_MPV_PATCH="$ROOT/scripts/mpv-finite-reference-reader.patch"
 FEED_BACKOFF_PATCH="$ROOT/scripts/mpv-avfoundation-feed-backoff.patch"
 CONSTRUCTOR_PATCH="$ROOT/scripts/mpv-owned-subtitle-constructor.patch"
 PUBLICATION_PATCH="$ROOT/scripts/mpv-owned-subtitle-publication.patch"
-EDITION_PATCH="$ROOT/scripts/mpv-upstream-edition-title-lifetime.patch"
+COMPLETENESS_PATCH="$ROOT/scripts/ffmpeg-http-completeness.patch"
+V7_PROFILE=native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7
+V8_PROFILE=native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8
 VERIFY="$ROOT/scripts/verify-mpvkit-dvfel-artifacts.sh"
 WORKFLOW="$ROOT/.github/workflows/release-tvos.yml"
 
@@ -37,12 +39,13 @@ fail() {
 retired_profile_contracts() (
   fixture="$(mktemp -d)"
   trap 'rm -rf "$fixture"' EXIT
-  for version in v3 v4 v5 v6; do
+  for version in v3 v4 v5 v6 v7; do
     case "$version" in
       v3) profile=native-upgrades-openssl410-v3 ;;
       v4) profile=native-upgrades-openssl410-crypto-v4 ;;
       v5) profile=native-upgrades-openssl410-crypto-subtitles-v5 ;;
       v6) profile=native-upgrades-openssl410-crypto-subtitles-bluray150-v6 ;;
+      v7) profile="$V7_PROFILE" ;;
     esac
     for form in compact complete; do
       args=("$fixture/missing-package" --dependency-profile "$profile")
@@ -53,21 +56,22 @@ retired_profile_contracts() (
       if TMPDIR="$fixture/missing-temp-root" /bin/bash "$VERIFY" "${args[@]}" >"$fixture/$version-$form.log" 2>&1; then
         fail "$version/$form historical prototype was accepted"
       fi
-      expected="MPVKit-DVFEL ARTIFACT VERIFY FAILED: historical $version prototype requires its frozen historical verifier; select the explicit bluray150 v6 profile for the four-source candidate"
-      if [ "$version" = v6 ]; then expected="MPVKit-DVFEL ARTIFACT VERIFY FAILED: historical v6 requires its frozen reader; select the explicit freetype2150/libdovi340 v7 profile"; fi
+      expected="MPVKit-DVFEL ARTIFACT VERIFY FAILED: historical $version prototype requires its frozen historical verifier; select the explicit mpv042/ffmpeg91 v8 profile for new inputs"
+      if [ "$version" = v6 ]; then expected="MPVKit-DVFEL ARTIFACT VERIFY FAILED: historical v6 requires its frozen reader; select the explicit mpv042/ffmpeg91 v8 profile for new inputs"; fi
+      if [ "$version" = v7 ]; then expected="MPVKit-DVFEL ARTIFACT VERIFY FAILED: historical v7 requires the frozen reader at f3331dc72dd66a85e91c73b7ab396fbdec39a5a6; select the explicit mpv042/ffmpeg91 v8 profile for new inputs"; fi
       [ "$(cat "$fixture/$version-$form.log")" = "$expected" ] ||
         fail "$version/$form did not retire before artifact, receipt and temporary-file checks"
     done
   done
-  # Retiring prototypes must not intercept the default, v1/v2, or active v7 API.
-  for profile in shipping libplacebo-7.387.0-lcms2.20rc1-source-v1 native-upgrades-dav1d154-shaderc20261-hb150-v2 native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7; do
+  # Retiring prototypes must not intercept the default, v1/v2, or the v8 API.
+  for profile in shipping libplacebo-7.387.0-lcms2.20rc1-source-v1 native-upgrades-dav1d154-shaderc20261-hb150-v2 "$V8_PROFILE"; do
     args=("$fixture/missing-package")
     if [ "$profile" != shipping ]; then args+=(--dependency-profile "$profile"); fi
     if [ "$profile" = native-upgrades-dav1d154-shaderc20261-hb150-v2 ] ||
-       [ "$profile" = native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7 ]; then
+       [ "$profile" = "$V8_PROFILE" ]; then
       args+=(--shaderc-inputs "$fixture/missing-shaderc")
     fi
-    if [ "$profile" = native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7 ]; then
+    if [ "$profile" = "$V8_PROFILE" ]; then
       args+=(--openssl-builds "$fixture/missing-openssl.json" --crypto-work "$fixture/missing-crypto")
     fi
     if /bin/bash "$VERIFY" "${args[@]}" >"$fixture/current.log" 2>&1; then
@@ -76,18 +80,31 @@ retired_profile_contracts() (
     [ "$(cat "$fixture/current.log")" = "MPVKit-DVFEL ARTIFACT VERIFY FAILED: missing package manifest: $fixture/missing-package/Package.swift" ] ||
       fail "$profile did not retain its current package dispatch"
   done
+  for profile in "$V8_PROFILE"; do
+    for missing in --shaderc-inputs --openssl-builds --crypto-work; do
+      args=("$fixture/missing-package" --dependency-profile "$profile")
+      for flag in --shaderc-inputs --openssl-builds --crypto-work; do
+        if [ "$flag" != "$missing" ]; then args+=("$flag" "$fixture/input"); fi
+      done
+      if TMPDIR="$fixture/missing-temp-root" /bin/bash "$VERIFY" "${args[@]}" >"$fixture/incomplete.log" 2>&1; then
+        fail "$profile accepted missing $missing"
+      fi
+      grep -Fq 'ARTIFACT VERIFY FAILED: usage:' "$fixture/incomplete.log" ||
+        fail "$profile did not reject missing $missing at dispatch"
+    done
+  done
 )
 
 if [ "${1:-}" = --retired-profiles-only ]; then
   [ "$#" -eq 1 ] || fail "usage: test-mpvkit-dvfel-artifact-contracts.sh [--retired-profiles-only]"
   retired_profile_contracts
-  echo "PASS: retired v3/v4/v5/v6 reject before artifact checks; shipping/v1/v2/v7 dispatch retained"
+  echo "PASS: retired v3/v4/v5/v6/v7 reject before artifact checks; shipping/v1/v2/v8 dispatch retained"
   exit 0
 fi
 [ "$#" -eq 0 ] || fail "usage: test-mpvkit-dvfel-artifact-contracts.sh [--retired-profiles-only]"
 retired_profile_contracts
 
-for file in "$BUILD" "$PATCH" "$REFERENCE_PATCH" "$CANCEL_PATCH" "$RESPONSE_PATCH" "$GENERATION_PATCH" "$OBSERVATION_PATCH" "$SENT_FFMPEG_PATCH" "$SENT_MPV_PATCH" "$PREFIX_PATCH" "$TRANSPORT_FFMPEG_PATCH" "$TRANSPORT_MPV_PATCH" "$READER_FFMPEG_PATCH" "$READER_MPV_PATCH" "$CONSTRUCTOR_PATCH" "$PUBLICATION_PATCH" "$EDITION_PATCH" "$VERIFY" "$WORKFLOW"; do
+for file in "$BUILD" "$PATCH" "$REFERENCE_PATCH" "$CANCEL_PATCH" "$RESPONSE_PATCH" "$GENERATION_PATCH" "$OBSERVATION_PATCH" "$SENT_FFMPEG_PATCH" "$SENT_MPV_PATCH" "$PREFIX_PATCH" "$TRANSPORT_FFMPEG_PATCH" "$TRANSPORT_MPV_PATCH" "$READER_FFMPEG_PATCH" "$READER_MPV_PATCH" "$CONSTRUCTOR_PATCH" "$PUBLICATION_PATCH" "$COMPLETENESS_PATCH" "$FEED_BACKOFF_PATCH" "$VERIFY" "$WORKFLOW"; do
   [ -f "$file" ] || fail "missing required source: $file"
 done
 
@@ -128,13 +145,52 @@ grep -Fq 'expected exact pin' "$PATCH" || fail "SpikeGit must assert the fresh c
 grep -Fq 'git apply --reverse --check' "$PATCH" || fail "SpikeGit must support an exact already-applied patch"
 grep -Fq 'patch neither applies cleanly nor is already applied' "$PATCH" || fail "SpikeGit must fail actionable patch conflicts"
 
+# Execute the same per-library maintenance gate on tiny installed-header fixtures.
+# n9.1 advances codec and format by different amounts while both retain major 63.
+ffmpeg_profile_contracts() (
+  fixture="$(mktemp -d)"
+  trap 'rm -rf "$fixture"' EXIT
+  sed -n '/^verify_ffmpeg_maintenance() {$/,/^}$/p' "$VERIFY" >"$fixture/maintenance.sh"
+  source "$fixture/maintenance.sh"
+  for target in Libavcodec-GPL Libavformat-GPL; do
+    case "$target" in
+      Libavcodec-GPL) prefix=LIBAVCODEC; current=24; swapped=16 ;;
+      Libavformat-GPL) prefix=LIBAVFORMAT; current=16; swapped=24 ;;
+    esac
+    for pair in 1:102 1:100 "$current:100" "$swapped:100" "$current:102"; do
+      printf '#define %s_VERSION_MINOR %s\n#define %s_VERSION_MICRO %s\n' \
+        "$prefix" "${pair%:*}" "$prefix" "${pair#*:}" >"$fixture/version.h"
+      for DEPENDENCY_PROFILE in shipping "$V8_PROFILE"; do
+        expected=1:102
+        if [ "$DEPENDENCY_PROFILE" = "$V8_PROFILE" ]; then expected="$current:100"; fi
+        if [ "$pair" = "$expected" ]; then
+          verify_ffmpeg_maintenance "$target" "$fixture" synthetic
+        elif (verify_ffmpeg_maintenance "$target" "$fixture" synthetic) 2>"$fixture/failure"; then
+          fail "$DEPENDENCY_PROFILE accepted $target ABI $pair"
+        else
+          grep -Fq "$target/synthetic does not declare required FFmpeg ABI" "$fixture/failure" ||
+            fail "$target ABI fixture missed the intended rejection"
+        fi
+      done
+    done
+  done
+)
+ffmpeg_profile_contracts
+
 # The next fixed dependency profile retains the shipping verifier and requires
 # a source-built dav1d framework plus the two pinned Shaderc input bodies/receipt.
 grep -Fq 'native-upgrades-dav1d154-shaderc20261-hb150-v2' "$VERIFY" || fail "v2 verifier profile missing"
 grep -Fq 'for library in Libmpv Libavcodec Libavdevice Libavfilter Libavformat Libavutil Libswresample Libswscale Libplacebo lcms2 Libdav1d Libssl Libcrypto gmp nettle hogweed gnutls Libsmbclient Libunibreak Libfribidi Libharfbuzz Libbluray Libfreetype Libdovi; do' "$BUILD" || fail "combined candidate must require all twenty-four fresh ZIPs"
 grep -Fq 'apple-shaderc-inputs "$WORK"' "$BUILD" || fail "Shaderc inputs must be compared before acceptance"
 grep -Fq 'private class BuildDav1d: BaseBuild' "$PATCH" || fail "dav1d must use exact source build route"
-grep -Fq 'static let dav1dPinnedSHA = "54706fc6bc0cdecab7e9593974a4039cc038fca7"' "$PATCH" || fail "dav1d source pin differs"
+grep -Fq 'static let dav1dPinnedSHA = "6c7bee685677fd997a431302be4fea8ea4017606"' "$PATCH" || fail "dav1d source pin differs"
+grep -Fq 'static let dav1dPinnedBranch = "1.5.5"' "$PATCH" || fail "dav1d release tag differs"
+grep -Fq 'static let lcmsPinnedSHA = "7717fce0d85447ef3b2df0cca2e99207c15eeecd"' "$PATCH" || fail "stable LittleCMS pin differs"
+grep -Fq 'static let lcmsPinnedBranch = "lcms2.20"' "$PATCH" || fail "LittleCMS release tag differs"
+grep -Fq "grep -Fxq '// Version 2.20'" "$VERIFY" || fail "LittleCMS must distinguish the stable release from rc1"
+grep -Fq 'Version 2.20rc1' "$VERIFY" || fail "historical LittleCMS label missing"
+grep -Fq 'dav1d_pin=54706fc6bc0cdecab7e9593974a4039cc038fca7' "$VERIFY" || fail "historical dav1d pin missing"
+grep -Fq 'dav1d_pin=6c7bee685677fd997a431302be4fea8ea4017606' "$VERIFY" || fail "v8 dav1d descriptor pin missing"
 grep -Fq '"-Dxxhash_muxer=disabled"' "$PATCH" || fail "dav1d option type changed"
 grep -Fq 'return "2026.1.0"' "$PATCH" || fail "Shaderc wrapper selector differs"
 grep -Fq '77a3d355993cf53843a394bf58262dab99cdd93f9e6fe31d5ca6e55b03866ce1' "$PATCH" || fail "Shaderc XCFramework hash differs"
@@ -145,15 +201,25 @@ grep -Fq 'dav1d_version_api' "$VERIFY" || fail "dav1d identity gate missing actu
 
 # The combined crypto profile is opt-in and keeps the helper/source closure explicit. The default
 # shipping branch and v1/v2 candidate APIs retain their existing inputs.
-grep -Fq 'native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7' "$BUILD" || fail "combined source profile missing"
+grep -Fq -- "--dependency-profile $V8_PROFILE" "$BUILD" || fail "v8 producer profile missing"
+grep -Fq -- "--dependency-profile native-upgrades-crypto-chain-v2" "$BUILD" || fail "v8 crypto capture profile missing"
+grep -Fq 'crypto_chain=native-upgrades-crypto-chain-v2' "$VERIFY" || fail "v8 verifier crypto chain missing"
+grep -Fq 'PASS crypto-profile gmp-6.3.0-nettle-4.0-gnutls-3.8.14-samba-4.15.13-2512-source-v2' "$VERIFY" || fail "v8 crypto receipt missing"
+grep -Fq 'PASS subtitle-profile unibreak801-fribidi1018-harfbuzz1520-bluray150-freetype2150-release-sources-v5-pax-ns' "$VERIFY" || fail "v8 subtitle receipt missing"
+grep -Fq 'PASS dependency-profile native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8' "$VERIFY" || fail "v8 dependency receipt missing"
 grep -Fq 'native-upgrades-openssl410-crypto-v4' "$VERIFY" || fail "combined verifier profile missing"
-grep -Fq 'native-upgrades-crypto-chain-v1' "$BUILD" || fail "subordinate crypto capture profile missing"
+grep -Fq 'native-upgrades-crypto-chain-v1' "$VERIFY" || fail "subordinate crypto capture profile missing"
 grep -Fq 'crypto-release-sources.py' "$BUILD" || fail "release source helper invocation missing"
 grep -Fq 'crypto-chain-gate.py' "$BUILD" || fail "crypto chain gate invocation missing"
-grep -Fq '3c310499d446eed72eb16521b27c16f718f23e7ab1472dec1fad79cc40ed1537' "$BUILD" || fail "builder helper hash binding missing"
+grep -Fq '3c310499d446eed72eb16521b27c16f718f23e7ab1472dec1fad79cc40ed1537' "$VERIFY" || fail "historical crypto release sources pin missing"
+grep -Fq 'c2d16a1d6380e3bf0d2bf41acded9b4a22b2ae03bd9cff75f68a4d3c1396adba' "$BUILD" || fail "v8 crypto release sources builder pin missing"
+grep -Fq 'c2d16a1d6380e3bf0d2bf41acded9b4a22b2ae03bd9cff75f68a4d3c1396adba' "$VERIFY" || fail "v8 crypto release sources verifier pin missing"
 grep -Fq '041dd13e48e1821f5d7bf049bb8eb097d3772d6ea867c15a3b7646779a3c015d' "$VERIFY" || fail "verifier helper hash binding missing"
-grep -Fq '69a180d417c8295d723ec3eb904d93414d668e55e15d9902f93718bdcfbe0485' "$BUILD" || fail "v6 GNU optimization gate helper binding missing"
-grep -Fq '69a180d417c8295d723ec3eb904d93414d668e55e15d9902f93718bdcfbe0485' "$VERIFY" || fail "v6 verifier optimization gate helper binding missing"
+grep -Fq '05c1861adfe66038f17589bc6cb593569d29f56daa80cccb10943987aaf6f0b4' "$BUILD" || fail "v8 crypto chain gate builder pin missing"
+grep -Fq '05c1861adfe66038f17589bc6cb593569d29f56daa80cccb10943987aaf6f0b4' "$VERIFY" || fail "v8 crypto chain gate verifier pin missing"
+if grep -Fq '69a180d417c8295d723ec3eb904d93414d668e55e15d9902f93718bdcfbe0485' "$VERIFY"; then
+    fail "retired crypto helper must use its frozen reader"
+fi
 grep -Fq 'swift run --jobs 1 --build-path' "$BUILD" || fail "SwiftPM jobs-one guard missing"
 grep -Fq 'apple-crypto-source-gmp.tar.xz' "$ROOT/scripts/native-media-hosted/build.sh" || fail "hosted crypto source output missing"
 grep -Fq 'apple-crypto-chain.json' "$ROOT/scripts/native-media-hosted/build.sh" || fail "hosted crypto receipt output missing"
@@ -161,7 +227,9 @@ grep -Fq 'apple-crypto-chain.json' "$ROOT/scripts/native-media-hosted/build.sh" 
 # Subtitle source successor is opt-in and keeps the current crypto/TLS/headroom contract. These
 # checks bind the four source classes and fixed helper/body boundaries without asserting unbuilt
 # ZIP contents or inventing numeric header values.
-grep -Fq 'native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7' "$BUILD" || fail "subtitle candidate profile missing"
+grep -Fq 'gnutls-3.8.14.tar.xz' "$BUILD" || fail "GnuTLS archive selector differs"
+grep -Fq '7375044' "$BUILD" || fail "GnuTLS archive size missing"
+grep -Fq '7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a' "$BUILD" || fail "GnuTLS archive digest missing"
 grep -Fq 'native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7' "$VERIFY" || fail "subtitle verifier profile missing"
 grep -Fq 'subtitle-release-sources.py' "$BUILD" || fail "subtitle release source helper invocation missing"
 grep -Fq 'subtitle-release-sources.py' "$VERIFY" || fail "subtitle verifier helper invocation missing"
@@ -170,15 +238,19 @@ grep -Fq 'apple-subtitle-receipt' "$BUILD" || fail "subtitle build receipt valid
 grep -Fq 'dist/subtitle-builds/vortx-subtitle-builds.json' "$BUILD" || fail "subtitle build receipt output path differs"
 grep -Fq 'apple-subtitle-receipt' "$VERIFY" || fail "subtitle build receipt verifier invocation missing"
 grep -Fq 'dist/subtitle-builds/vortx-subtitle-builds.json' "$VERIFY" || fail "subtitle build receipt path differs"
-grep -Fq 'd09496535e49241575093692846de60b9e5948819d6540c4002047d12b5d37f3' "$BUILD" || fail "subtitle helper hash binding missing"
+grep -Fq 'ecf02d851bcfbdc464cd8bb27b419a654e6ee80a84465c7e0ddab2615d5fe348' "$BUILD" || fail "v8 subtitle release sources builder pin missing"
+grep -Fq 'ecf02d851bcfbdc464cd8bb27b419a654e6ee80a84465c7e0ddab2615d5fe348' "$VERIFY" || fail "v8 subtitle release sources verifier pin missing"
 grep -Fq 'd09496535e49241575093692846de60b9e5948819d6540c4002047d12b5d37f3' "$VERIFY" || fail "subtitle verifier helper hash binding missing"
-grep -Fq '9c4fad6e517338a098373acc9f35579ae2c325e6446666fb9ac2666ba15ceba4' "$BUILD" || fail "Unibreak archive digest missing"
-grep -Fq '1088508' "$BUILD" || fail "Unibreak archive size binding missing"
-grep -Fq '6949dcde27d41cebad1fd741fcafc36d55a1020d2d872d4a6eb3914caabbada2' "$BUILD" || fail "FriBidi archive digest missing"
-grep -Fq '968536e9abd782f07f7954044c0c4020199fcdd39b41d221ec42d2a3be4a44df' "$BUILD" || fail "HarfBuzz archive digest missing"
+grep -Fq 'libunibreak-8.0.1.tar.gz' "$BUILD" || fail "libunibreak archive selector differs"
+grep -Fq 'ac0dcc96c395bc86ff7f86f6b91d8b45bc8c39db775f3f1e73f947a11520737b' "$BUILD" || fail "Unibreak archive digest missing"
+grep -Fq '1110719' "$BUILD" || fail "Unibreak archive size binding missing"
+grep -Fq 'fribidi-1.0.18.tar.xz' "$BUILD" || fail "libfribidi archive selector differs"
+grep -Fq '1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f' "$BUILD" || fail "FriBidi archive digest missing"
+grep -Fq 'harfbuzz-15.2.0.tar.xz' "$BUILD" || fail "libharfbuzz archive selector differs"
+grep -Fq 'e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb' "$BUILD" || fail "HarfBuzz archive digest missing"
 grep -Fq '33554432' "$BUILD" || fail "HarfBuzz archive cap missing"
-grep -Fq '1203284' "$BUILD" || fail "FriBidi archive size missing"
-grep -Fq '20396372' "$BUILD" || fail "HarfBuzz archive size missing"
+grep -Fq '1222656' "$BUILD" || fail "FriBidi archive size missing"
+grep -Fq '20761992' "$BUILD" || fail "HarfBuzz archive size missing"
 grep -Fq 'SUBTITLE_SOURCE_HELPER" capture' "$BUILD" || fail "subtitle source capture missing"
 grep -Fq 'SUBTITLE_SOURCE_HELPER" verify-capture' "$BUILD" || fail "subtitle capture revalidation missing"
 grep -Fq 'Libunibreak:Libunibreak' "$ROOT/scripts/assemble-mpvkit-dvfel.sh" || fail "Unibreak local assembly mapping missing"
@@ -201,12 +273,14 @@ grep -Fq 'apple-subtitle-source-harfbuzz.tar.xz' "$ROOT/scripts/native-media-hos
 grep -Fq 'apple-subtitle-builds.json' "$ROOT/scripts/native-media-hosted/build.sh" || fail "hosted subtitle build receipt output missing"
 grep -Fq 'dist/subtitle-builds/vortx-subtitle-builds.json' "$ROOT/scripts/native-media-hosted/build.sh" || fail "hosted subtitle build receipt input path differs"
 
-# v6 is a new schema; unshipped v3/v4/v5 prototypes must not be reinterpreted.
+# Retired candidates must never be reinterpreted as the active profile.
 grep -Fq 'historical v3 prototype requires its frozen historical verifier' "$VERIFY" || fail "v3 must fail with its historical API scope"
 grep -Fq 'historical v4 prototype requires its frozen historical verifier' "$VERIFY" || fail "v4 must fail with its historical API scope"
 grep -Fq 'historical v5 prototype requires its frozen historical verifier' "$VERIFY" || fail "v5 must fail with its historical API scope"
-grep -Fq 'subtitle-sources-v3' "$BUILD" || fail "caller must bind the four-member state path"
-grep -Fq 'extend-bluray "$WORK" "$stage"' "$BUILD" || fail "fixed legacy-three extension path missing"
+grep -Fq 'subtitle-sources-v5' "$BUILD" || fail "caller must bind the fresh v5 state path"
+grep -Fq '"$helper" prepare "$WORK" "$stage"' "$BUILD" || fail "fresh five-member subtitle preparation missing"
+grep -Fq '"$helper" verify-freetype "$WORK"' "$BUILD" || fail "v5 FreeType verification missing"
+if grep -Fq 'extend-bluray "$WORK" "$stage"' "$BUILD"; then fail "v8 cannot extend the historical subtitle state"; fi
 grep -Fq '473072' "$BUILD" || fail "official bluray body length missing"
 grep -Fq 'f676408e91a5d321abf8b8d4dfdae36205c297dab5c54c3ec519639025f474a2' "$BUILD" || fail "official bluray body digest missing"
 grep -Fq 'SRC_BLURAY=$subtitle_work/dist/libbluray-1.5.0-f676408e' "$BUILD" || fail "fourth source must be readonly during native build"
@@ -220,7 +294,11 @@ grep -Fq 'apple-bluray-source.tar.xz' "$ROOT/scripts/native-media-hosted/build.s
 
 # OpenSSL latest-stable candidate is an exact source build with an explicit Apple target configuration.
 grep -Fq 'private class BuildOpenSSL: BaseBuild' "$PATCH" || fail "OpenSSL must use source route"
-grep -Fq 'static let opensslPinnedSHA = "2f4e3a5fec05394068cfa7379890ab552483a8a6"' "$PATCH" || fail "OpenSSL source pin differs"
+grep -Fq 'static let opensslPinnedSHA = "e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39"' "$PATCH" || fail "OpenSSL source pin differs"
+grep -Fq 'static let opensslPinnedBranch = "openssl-4.1.1"' "$PATCH" || fail "OpenSSL release tag differs"
+grep -Fq 'OpenSSL 4.1.1 1 Dec 2026' "$VERIFY" || fail "v8 OpenSSL release label missing"
+grep -Fq 'PASS openssl-profile openssl-4.1.1-source-v1' "$VERIFY" || fail "v8 OpenSSL profile missing"
+grep -Fq 'OpenSSL 4.1.0 23 Oct 2026' "$VERIFY" || fail "historical OpenSSL release label missing"
 grep -Fq 'vortx-openssl-target.conf' "$PATCH" || fail "OpenSSL target configuration missing"
 grep -Fq '+        let shippingFlags = cFlags(platform: platform, arch: arch).joined(separator: " ") + " -O3"' "$PATCH" || fail "OpenSSL must restore the upstream release optimization explicitly"
 grep -Fq '+        environ["CFLAGS"] = shippingFlags' "$PATCH" || fail "OpenSSL C flags must include release optimization"
@@ -230,22 +308,22 @@ grep -Fq '"install_sw"' "$PATCH" || fail "OpenSSL software install phase missing
 grep -Fq 'arguments: ["-j1", "build_sw"]' "$PATCH" || fail "new OpenSSL build must use jobs one"
 grep -Fq 'arguments: ["-j1", "install_sw"]' "$PATCH" || fail "new OpenSSL install must use jobs one"
 grep -Fq 'apple-openssl-builds "$WORK"' "$BUILD" || fail "OpenSSL build evidence missing"
-grep -Fq 'PASS openssl-profile openssl-4.1.0-source-v1' "$VERIFY" || fail "OpenSSL latest-stable candidate content receipt missing"
+grep -Fq 'PASS openssl-profile openssl-4.1.0-source-v1' "$VERIFY" || fail "historical OpenSSL receipt missing"
 
 # The new OpenSSL provider must not change the selected Apple FFmpeg backend.
-grep -Fq 'arguments += ["--disable-gnutls", "--disable-openssl", "--enable-securetransport"]' "$PATCH" || fail "FFmpeg OpenSSL autodetection must remain disabled"
+grep -Fq 'arguments += ["--disable-libcurl", "--disable-gnutls", "--disable-openssl", "--enable-securetransport"]' "$PATCH" || fail "FFmpeg OpenSSL autodetection must remain disabled"
 grep -Fq 'CONFIG_OPENSSL 0' "$ROOT/scripts/verify-mpvkit-dvfel-apple-tls.sh" || fail "real Apple artifact gate must require CONFIG_OPENSSL 0"
 
 # Future producer source contracts are distinct from current shipping binary gates.
 RESPONSE_HASH="$(shasum -a 256 "$RESPONSE_PATCH")"
-[ "${RESPONSE_HASH%% *}" = "6a2bf6d0feff31280470ac46e9c56b2e0a4522513959784dcb04aaf196334b9b" ] ||
-  fail "FFmpeg response-witness carrier differs from the exact reviewed 946 delta"
+[ "${RESPONSE_HASH%% *}" = "c92c5107957c9c57eb1f665e294c76026803a4860ff96c6efd8875d6c73dca37" ] ||
+  fail "FFmpeg response-witness carrier differs from the exact reviewed n9.1 delta"
 grep -Fq '"$MPVKIT_DIR/Sources/BuildScripts/patch/FFmpeg/0001-response-witness.patch"' "$BUILD" ||
   fail "Apple must put the response witness in the FFmpeg patch sequence"
 grep -Fq 'copy_exact "$RESPONSE_PATCH" "$GENERATED_RESPONSE_PATCH"' "$BUILD" ||
   fail "Apple must preserve exact response-witness patch-copy semantics"
 # The separately pinned response delta precedes this complete final composition.
-grep -Fq 'd1301474b4389256f9862565a399a8888366a68d2e3630338848289fe8a9c831' "$BUILD" ||
+grep -Fq '86b00312739e8cde6de4e59b98fc4f881d07e868305da02ac1f30f946a6d3dc1' "$BUILD" ||
   fail "Apple must require the exact reviewed HTTP source composition"
 GENERATION_HASH="$(shasum -a 256 "$GENERATION_PATCH")"
 [ "${GENERATION_HASH%% *}" = "ddfb68b5d7ed3779cfa69a75a28e9d4b17bd4f28529cccf26a005e790da03098" ] ||
@@ -258,7 +336,7 @@ grep -Fq 'copy_exact "$RESPONSE_GENERATION_PATCH" "$GENERATED_RESPONSE_GENERATIO
 grep -Fq 'copy_exact "$REPO/scripts/mpv-completed-response-observation.patch"' "$BUILD" ||
   fail "Apple must install the owned observation after original-cancel lifetime"
 SENT_FFMPEG_HASH="$(shasum -a 256 "$SENT_FFMPEG_PATCH")"
-[ "${SENT_FFMPEG_HASH%% *}" = "085b66cb5623ed8087481d3217b65da587b2970cd345a45896e7e87823dec9c9" ] ||
+[ "${SENT_FFMPEG_HASH%% *}" = "a46d2fdf098ec499f7fe8f12d66d6b159c1d49e68b81e3c876ff2c737f73f10c" ] ||
   fail "FFmpeg sent-request carrier differs from the reviewed source"
 SENT_MPV_HASH="$(shasum -a 256 "$SENT_MPV_PATCH")"
 [ "${SENT_MPV_HASH%% *}" = "e3840084725be1f4948fb90c6fec87c35d55665f8310854713ebff496e1358bf" ] ||
@@ -275,7 +353,7 @@ PREFIX_HASH="$(shasum -a 256 "$PREFIX_PATCH")"
 grep -Fq 'copy_exact "$PREFIX_PATCH" "$GENERATED_PREFIX_PATCH"' "$BUILD" ||
   fail "Apple must retain the exact bounded-prefix generated copy"
 TRANSPORT_FFMPEG_HASH="$(shasum -a 256 "$TRANSPORT_FFMPEG_PATCH")"
-[ "${TRANSPORT_FFMPEG_HASH%% *}" = "480302686b9fff135cd0665e7af76d635fc21d83f54ee0096578ddd6bd6d83e5" ] ||
+[ "${TRANSPORT_FFMPEG_HASH%% *}" = "15c5231c606ef4f7d4367e38db1e087cb364c3699b138af2c6cb5cb06eaa2e10" ] ||
   fail "FFmpeg original-transport carrier differs from the reviewed source"
 TRANSPORT_MPV_HASH="$(shasum -a 256 "$TRANSPORT_MPV_PATCH")"
 [ "${TRANSPORT_MPV_HASH%% *}" = "dad7f2d20ea14eb4661ef853978be78806e1b01fce67653e3ffec9b57d4a0e82" ] ||
@@ -285,10 +363,10 @@ grep -Fq 'copy_exact "$TRANSPORT_FFMPEG_PATCH" "$GENERATED_TRANSPORT_FFMPEG_PATC
 grep -Fq 'copy_exact "$TRANSPORT_MPV_PATCH" "$GENERATED_TRANSPORT_MPV_PATCH"' "$BUILD" ||
   fail "Apple must retain the exact MPV original-transport generated copy"
 READER_FFMPEG_HASH="$(shasum -a 256 "$READER_FFMPEG_PATCH")"
-[ "${READER_FFMPEG_HASH%% *}" = "a06f4b8b9eadc12eace93b1b340e0555116061188d0674f063698ea75d953abd" ] ||
+[ "${READER_FFMPEG_HASH%% *}" = "3aa3f61998bba077e956938e4a9443d3725a1e9ea73c95d7d87f7ebd2a6e95cc" ] ||
   fail "FFmpeg finite-reader carrier differs from the reviewed source"
 READER_MPV_HASH="$(shasum -a 256 "$READER_MPV_PATCH")"
-[ "${READER_MPV_HASH%% *}" = "42c020f9f6550af5072a8eff1b5860249bb9df5f9418855cb4636cd15854f7f2" ] ||
+[ "${READER_MPV_HASH%% *}" = "1c61080c31c219b261912930a18950fb231bf4ccbac0a712e594b8034dbd0da2" ] ||
   fail "MPV finite-reader carrier differs from the reviewed source"
 grep -Fq 'copy_exact "$READER_FFMPEG_PATCH" "$GENERATED_READER_FFMPEG_PATCH"' "$BUILD" ||
   fail "Apple must retain the exact finite-reader FFmpeg generated copy"
@@ -296,22 +374,32 @@ grep -Fq 'copy_exact "$READER_MPV_PATCH" "$GENERATED_READER_MPV_PATCH"' "$BUILD"
   fail "Apple must retain the exact finite-reader MPV generated copy"
 grep -Fq 'Sources/BuildScripts/patch/FFmpeg/0005-finite-reference-reader.patch' "$BUILD" ||
   fail "Apple finite-reader FFmpeg patch must follow the original-transport patch"
+COMPLETENESS_HASH="$(shasum -a 256 "$COMPLETENESS_PATCH")"
+[ "${COMPLETENESS_HASH%% *}" = "96857ca067657e4619ad836ca41014e3b947ee82b13aee081fd823c9f5120dcc" ] ||
+  fail "FFmpeg HTTP completeness patch differs from the reviewed source"
+grep -Fq 'Sources/BuildScripts/patch/FFmpeg/0006-http-completeness.patch' "$BUILD" ||
+  fail "Apple must apply HTTP completeness after the finite reader"
+grep -Fq 'copy_exact "$COMPLETENESS_PATCH" "$GENERATED_COMPLETENESS_PATCH"' "$BUILD" ||
+  fail "Apple must retain the exact HTTP completeness generated copy"
 grep -Fq 'Sources/BuildScripts/patch/libmpv/0019-finite-reference-reader.patch' "$BUILD" ||
   fail "Apple finite-reader MPV patch must follow the original-transport patch"
 FEED_BACKOFF_HASH="$(shasum -a 256 "$FEED_BACKOFF_PATCH")"
-[ "${FEED_BACKOFF_HASH%% *}" = "0b75d155c046e83ebed37e056aee3b4f6d4a1c4e0e21c398251439b88de36784" ] ||
+[ "${FEED_BACKOFF_HASH%% *}" = "0a004d7dcba076987eebec2d3b72c2e208870e80f56252a536153640aa2de776" ] ||
   fail "MPV AVFoundation feed-backoff carrier differs from the reviewed source"
 grep -Fq 'copy_exact "$FEED_BACKOFF_PATCH" "$GENERATED_FEED_BACKOFF_PATCH"' "$BUILD" ||
   fail "Apple must retain the exact AVFoundation feed-backoff generated copy"
 grep -Fq 'Sources/BuildScripts/patch/libmpv/0020-avfoundation-feed-backoff.patch' "$BUILD" ||
   fail "Apple AVFoundation feed-backoff patch must follow the finite-reader patch"
-# These ten producer source hashes do not substitute for applying the full FFmpeg
-# sequence to its genuine n9.0.2 source, which remains a separate source-build gate.
-for hash in d1301474b4389256f9862565a399a8888366a68d2e3630338848289fe8a9c831 \
-  14e3acc5a6715d48edb3dadb2f5248deaa38c36b30ff763e9be4b89edf2b1a0c \
-  16bf38abc7a5b5586268c71723041df2b90b7b99a8fbaeb06c8b20926534fe7a \
+# These thirteen producer source hashes do not substitute for applying the full FFmpeg
+# sequence to its genuine n9.1 source, which remains a separate source-build gate.
+for hash in 86b00312739e8cde6de4e59b98fc4f881d07e868305da02ac1f30f946a6d3dc1 \
+  d6550a6eed6f0737f3d5eb30a35172fd16ad3b60131105c0aba185ca103e8d13 \
+  08afc970c1bc636c6a1e3997349fb8b182106398cf1202f07fa034686466f70c \
   cc9c11534ff5017d5931bb06788f95f10e9809953e5ec1cc03114a3a877cdcce \
   0f07be92b62cefb53c6db5552951c658c756fac36ce22b03ccca8a044f1911f2 \
+  bbde2968fa89c0fc5933ba8e366ac67783767eff80bc1038d1858a0c2d409255 \
+  3df90e29c83d353a302014ba08969e80b621273412a9e059a7a9d03cd5b046ae \
+  98cf5fa43b0c4e3aab366c0927d1220fc199abd80af84d54e4264b2d4ff4c76f \
   a8c74f929942423550dba65f738fd4d2ad2d63d975665f64e6da1b00f5001645 \
   e0ccea8466e28169d0882fd664081baa09d3a39626d5351a31804b6dc4bb4e94 \
   adaeb9d58c20ba3305bce4784205c20d6276ba67a758a9ec7207c850c7ba8d87 \
@@ -327,11 +415,16 @@ grep -Fq 'LIBAVCODEC_VERSION_MAJOR[[:space:]]+63' "$VERIFY" || fail "artifact ga
 grep -Fq 'LIBAVFORMAT_VERSION_MAJOR[[:space:]]+63' "$VERIFY" || fail "artifact gate must require libavformat major 63"
 grep -Fq 'verify_ffmpeg_maintenance "$target" "$headers" "$slice"' "$VERIFY" ||
   fail "artifact gate must reject the superseded 63.1.100 artifact in every FFmpeg slice"
-grep -Fq '${prefix}_VERSION_MINOR[[:space:]]+1' "$VERIFY" || fail "artifact gate must require maintenance minor 1"
-grep -Fq '${prefix}_VERSION_MICRO[[:space:]]+102' "$VERIFY" || fail "artifact gate must require maintenance micro 102"
-grep -Fq 'ffmpegPinnedSHA = "946fcce07b6dcd0331c8cc609192aeff5e1924f8"' "$PATCH" ||
-  fail "builder must bind the reviewed n9.0.2 commit"
-grep -Fq 'ffmpegPinnedBranch = "n9.0.2"' "$PATCH" || fail "builder must fetch the reviewed release tag"
+grep -Fq 'ffmpegPinnedSHA = "74e4393595cf2b5857f0da925c4e0dd74ea306e5"' "$PATCH" ||
+  fail "builder must bind the reviewed n9.1 commit"
+grep -Fq 'ffmpegPinnedBranch = "n9.1"' "$PATCH" || fail "builder must fetch the reviewed FFmpeg release tag"
+grep -Fq 'mpvPinnedSHA = "b0841e8c4d156b8403dc1876c4cbd9011eb583f3"' "$PATCH" || fail "mpv source pin differs"
+grep -Fq 'mpvPinnedBranch = "v0.42.0"' "$PATCH" || fail "mpv release tag differs"
+grep -Fq 'FFmpeg-9.1-74e43935' "$BUILD" || fail "FFmpeg post-build source path differs"
+grep -Fq 'libmpv-0.42.0-b0841e8c' "$BUILD" || fail "mpv post-build source path differs"
+grep -Fq 'MPV_CLIENT_API_VERSION' "$VERIFY" || fail "v8 must check the mpv client API header"
+grep -Fq 'mpv_client_api_version' "$VERIFY" || fail "v8 must inspect the defined client API"
+grep -Fq 'MPVKit-DVFEL ARTIFACT VERIFY PASSED: FFmpeg 9.1 (libavcodec 63.24.100, libavformat 63.16.100), mpv 0.42.0, dovi_split, and Apple TLS gates' "$VERIFY" || fail "v8 receipt lacks the separate codec and format ABIs"
 grep -Fq 'Libmpv-GPL; do' "$VERIFY" || fail "artifact gate must validate Libmpv slices"
 grep -Fq 'expected_arches' "$VERIFY" || fail "artifact gate must require exact per-slice architectures"
 grep -Fq 'tvos-arm64_arm64e' "$VERIFY" || fail "artifact gate must enumerate the tvOS arm64e slice"
@@ -476,7 +569,7 @@ grep -Fq 'generated response-witness patch must not be a symlink' "$FIXTURE/resp
 rm -f "$FIXTURE_RESPONSE_PATCH"
 
 # Each generated path has the same exact-file and no-symlink retry contract.
-for kind in generation observation sent_ffmpeg sent_mpv prefix transport_ffmpeg transport_mpv reader_ffmpeg reader_mpv feed_backoff; do
+for kind in generation observation sent_ffmpeg sent_mpv prefix transport_ffmpeg transport_mpv reader_ffmpeg completeness reader_mpv feed_backoff; do
   if [ "$kind" = generation ]; then
     canonical="$GENERATION_PATCH"
     generated="$SOURCE/Sources/BuildScripts/patch/FFmpeg/0002-response-generation.patch"
@@ -509,6 +602,10 @@ for kind in generation observation sent_ffmpeg sent_mpv prefix transport_ffmpeg 
     canonical="$READER_FFMPEG_PATCH"
     generated="$SOURCE/Sources/BuildScripts/patch/FFmpeg/0005-finite-reference-reader.patch"
     label="finite-reference reader"
+  elif [ "$kind" = completeness ]; then
+    canonical="$COMPLETENESS_PATCH"
+    generated="$SOURCE/Sources/BuildScripts/patch/FFmpeg/0006-http-completeness.patch"
+    label="HTTP completeness"
   elif [ "$kind" = reader_mpv ]; then
     canonical="$READER_MPV_PATCH"
     generated="$SOURCE/Sources/BuildScripts/patch/libmpv/0019-finite-reference-reader.patch"
@@ -580,17 +677,23 @@ CANONICAL_REF="$(git -C "$CANONICAL_MPVKIT" rev-parse HEAD)"
 [ "$CANONICAL_REF" = "2103893078c5e339073b11737b86f7f22b9c4491" ] ||
   fail "canonical MPVKit fixture source is not pinned to 2103893: $CANONICAL_REF"
 
-# Verify the new native carrier through real Git application, not string-only
-# assertions or a copied C implementation. Only its HTTP/local-witness source
-# prerequisites touch these three preimages. Existing constructor/publication
-# producer contracts remain intact; this block is not their runtime proof.
-NATIVE_SOURCE="${MPVKIT_DVFEL_NATIVE_CONTRACT_SOURCE:-$CANONICAL_MPVKIT/dist/libmpv-master-8c67647b}"
+PATCHED_INDEX="$FIXTURE/mpvkit-source.index"
+PATCHED_SOURCE="$FIXTURE/mpvkit-main.swift"
+PATCHED_BASE="$FIXTURE/mpvkit-base.swift"
+# Use the approved wrapper patch for both its libmpv recipe and the Swift fixtures.
+# No source checkout or canonical index/working-tree edit is created.
+GIT_INDEX_FILE="$PATCHED_INDEX" git -C "$CANONICAL_MPVKIT" read-tree HEAD
+GIT_INDEX_FILE="$PATCHED_INDEX" git -C "$CANONICAL_MPVKIT" apply --cached "$PATCH"
+
+# Apply the production Apple patch order to the pinned release in an isolated index.
+# The three fixes now present upstream are checked in place before any local changes.
+NATIVE_SOURCE="${MPVKIT_DVFEL_NATIVE_CONTRACT_SOURCE:-$CANONICAL_MPVKIT/dist/libmpv-0.42.0-b0841e8c}"
 [ -e "$NATIVE_SOURCE/.git" ] || fail "canonical native contract source is unavailable: $NATIVE_SOURCE"
 NATIVE_HEAD="$(git -C "$NATIVE_SOURCE" rev-parse HEAD)"
-[ "$NATIVE_HEAD" = "8c67647b50059406c5c0444903597281b81516cf" ] ||
-  fail "native contract source is not pinned to 8c67647b: $NATIVE_HEAD"
+[ "$NATIVE_HEAD" = "b0841e8c4d156b8403dc1876c4cbd9011eb583f3" ] ||
+  fail "native contract source is not pinned to b0841e8c: $NATIVE_HEAD"
 REFERENCE_HASH="$(shasum -a 256 "$REFERENCE_PATCH")"
-[ "${REFERENCE_HASH%% *}" = "7d4eaa5236fa8b1b7fb2bd1500ff71aac48fa79fca9e790dfab0dee6d3f0023e" ] ||
+[ "${REFERENCE_HASH%% *}" = "3275a2c722f8b42e41d1a83758a6afee6fe1e00b0e72aad19b077e3ff067378c" ] ||
   fail "native initial-request carrier differs from the reviewed source"
 NATIVE_REAL_INDEX="$(git -C "$NATIVE_SOURCE" rev-parse --path-format=absolute --git-path index)"
 [ -f "$NATIVE_REAL_INDEX" ] || fail "native canonical index is unavailable"
@@ -606,25 +709,42 @@ check_native_source() {
   [ "${observed%% *}" = "$expected" ] || fail "native source identity mismatch: $relative"
 }
 native_git read-tree "$NATIVE_HEAD"
-native_git apply --cached "$ROOT/scripts/mpv-http-seek-interrupt.patch"
-native_git apply --cached "$ROOT/scripts/mpv-original-local-file-witness.patch"
-# The new reader also consumes the maintained edition/constructor/publication family.
-# Apply those already maintained prerequisites without replacing earlier checks.
-EDITION_HASH="$(shasum -a 256 "$EDITION_PATCH")"
-[ "${EDITION_HASH%% *}" = "c2b8e1524a384e9a9de92ffc061991590a7220bd80b3f951e52073af9f39cb7a" ] ||
-  fail "native edition-title prerequisite differs from the reviewed source"
+for obsolete in mpv-upstream-audio-layout-bounds.patch mpv-upstream-gpu-next-seek-reset.patch mpv-upstream-edition-title-lifetime.patch; do
+  if grep -Fq "scripts/$obsolete" "$BUILD"; then fail "upstream fix reapplied by the Apple builder: $obsolete"; fi
+done
+check_native_source audio/out/ao_aaudio.c 71fe095a3bd1a900070237c8826d5b403ddbaecc131a3cd5b3881d3ebd5a8759
+check_native_source audio/out/ao_audiounit.m 05d5b1492f5c62b285607ff7a85c956f4f7d70fd9746492512856576b52f4775
+check_native_source video/out/vo_gpu_next.c f2613b9e20dfe30c12da932a9e620f2d7b67e9d9d64e36b413660c5240c6b68d
+check_native_source demux/demux_lavf.c 9fbd9b274b341e272eedce7b6480e809b21d5d5aef080846d3c33d0817200f18
+apply_native_prerequisite() {
+  local pin="$1" path="$2" digest
+  digest="$(shasum -a 256 "$path")"
+  [ "${digest%% *}" = "$pin" ] || fail "native prerequisite differs: $path"
+  native_git apply --cached "$path"
+}
+apply_wrapper_prerequisite() {
+  local pin="$1" name="$2" path="$FIXTURE/$2"
+  GIT_INDEX_FILE="$PATCHED_INDEX" git -C "$CANONICAL_MPVKIT" show ":Sources/BuildScripts/patch/libmpv/$name" >"$path"
+  apply_native_prerequisite "$pin" "$path"
+}
+apply_wrapper_prerequisite 6f3625c0179f9b5665ab8b8b0d3c01a01e6ea0e67ad3e0e32b24a924c6804c07 0001-player-add-moltenvk-context.patch
+apply_wrapper_prerequisite a14879914b06e2dbb95956eceb9ddf3c4000cc62b795f03c62d7285ec63dbb35 0002-revert-build-static.patch
+apply_wrapper_prerequisite 693e8ace8057ac46c42195949777159c5aa37f9b7ce81f488758481973da9312 0003-enable-avfoundation-ao-tvos.patch
+apply_native_prerequisite c88bd8e3db721953559138dbf3cc4814cff89e71527cf667ed7b6e8c1b3e1e7d "$ROOT/scripts/mpv-moltenvk-resize.patch"
+apply_native_prerequisite 61e9ebf605c47159ea2cf5d7eb4952dc36a38ba12f928e53a099c32c0e01cc7f "$ROOT/scripts/mpv-coreaudio-hotplug-lifecycle.patch"
+apply_native_prerequisite 3ffb528a1915541ddc87a09213721d9a3c79cf5fb4fa52e7c19bf165464ed62f "$ROOT/scripts/mpv-http-seek-interrupt.patch"
+apply_native_prerequisite 22b714c15b72664fdace665ef1336aa60a1fbcce1568545a692648b962280d21 "$ROOT/scripts/mpv-original-local-file-witness.patch"
 CONSTRUCTOR_HASH="$(shasum -a 256 "$CONSTRUCTOR_PATCH")"
-[ "${CONSTRUCTOR_HASH%% *}" = "21140def002aa67849aa1e502d38e0da0c560b1dd0e90bcf04181fe57bad750f" ] ||
+[ "${CONSTRUCTOR_HASH%% *}" = "83df8cb176fe58431c4b8bb73d1384cd95bb7fe1ee9fbdbb5ccb78c09d6ac5df" ] ||
   fail "native constructor prerequisite differs from the reviewed source"
 PUBLICATION_HASH="$(shasum -a 256 "$PUBLICATION_PATCH")"
-[ "${PUBLICATION_HASH%% *}" = "54b29e4101e4cf7ef95d450462725beb8ac44c2733f7a444961f66b41df78341" ] ||
+[ "${PUBLICATION_HASH%% *}" = "8b5d66455a604a80beef7ca0bd7d636fb883f4a7072d57ad043ff61cbaaa267b" ] ||
   fail "native publication prerequisite differs from the reviewed source"
-native_git apply --cached "$EDITION_PATCH"
 native_git apply --cached "$CONSTRUCTOR_PATCH"
 native_git apply --cached "$PUBLICATION_PATCH"
-check_native_source stream/stream.h e7c6b69128db214210074d3a88e4291f97e2fc3119e60f34d8601a2085416fef
-check_native_source stream/stream.c 9f99d368a9485c6d1977735cc7276eda34b512bf61ee45cfd585a084d677f034
-check_native_source stream/stream_lavf.c a162b26af4381e946f9a0fa576b12bc9b29310135b6deb7f134cf6867068c654
+check_native_source stream/stream.h 65f93b815b434c126df631cab4b4df6c26563e974b2f5261113e17aecd9ef1f8
+check_native_source stream/stream.c b5ec1677fe3d95c3f35844bb61c3279c01d8668e274bcc1c0e9d92583e33635d
+check_native_source stream/stream_lavf.c 30ae88c9b9d618942e95a4a917e3768539c837eac5fd6e3cbe4bdc067bad8ed7
 if native_git ls-files --error-unmatch -- stream/reference_source.h >/dev/null 2>&1; then
   fail "native reference header unexpectedly exists before carrier application"
 fi
@@ -633,9 +753,9 @@ native_git apply --cached "$REFERENCE_PATCH"
 [ "$(native_git diff --cached --name-only "$NATIVE_PRE_TREE" --)" = "$(printf '%s\n' \
   stream/reference_source.h stream/stream.c stream/stream.h stream/stream_lavf.c)" ] ||
   fail "native initial-request carrier changed unexpected source paths"
-check_native_source stream/stream.h a5f1b6fd23f58bcb0282e36448f34dde0121768abac95913c29163ae163747c6
-check_native_source stream/stream.c 6da9c9c7e1efb4da5a37fe4c7a92188d9f3d4732bdfd4a4c976fe7e9f30145e9
-check_native_source stream/stream_lavf.c 15a7a08223efe0db0a33b2bc7b39616dd43fecfc1eca1e0ced23f16c7a839ad9
+check_native_source stream/stream.h 2de1d5eae0e31d227ee9190284d3bc6c2cca47884a9d5be72146323bc554b4df
+check_native_source stream/stream.c 750c57a3395bc30a06a5458fcf52933d8c5e8202674bd517a0bd7df5d4db1d22
+check_native_source stream/stream_lavf.c 78db2a39fd4d06885313aaa3fff8637f1d2dc4f57dfc268349448f6103544755
 check_native_source stream/reference_source.h 6330b5056700efacd2655a31b011a88c3e4e8b6424360bfe6ee1d728fd7399a1
 # Add only the reviewed ongoing original-cancel lifetime delta AFTER its carrier.
 # The demux-owner API is not part of this maintained recipe; do not import its
@@ -652,7 +772,7 @@ native_git apply --cached "$CANCEL_PATCH"
   fail "native original-cancel lifetime delta changed unexpected source paths"
 check_native_source misc/thread_tools.c 151102f6fc8584e119317e3526502bbae492353b1c312ae4a8f3aecaee8bdab9
 check_native_source misc/thread_tools.h 62c7ea467ef911d9665cc4d7ffe28b2b09ea03f152326964056f62dab24acc7f
-check_native_source stream/stream_lavf.c e0c69d92332e29a53d3d4458d4afa582919a9456d0fd63f7703cf342064cd16a
+check_native_source stream/stream_lavf.c 2aa2cedadbcfc2e6bd738b9a7d75ad9d6de64e6d1b4b234703cea69f75064183
 check_native_source stream/reference_source.h ce22ce201e6a41899c8c05b98fb9d9912f565090c5ffa0209492118a2a1a07f8
 # Add only the owned observation after the exact cancellation afterimages.
 # This exercises real patch composition; it is not a remote response/reader test.
@@ -663,7 +783,7 @@ native_git apply --cached "$OBSERVATION_PATCH"
   fail "owned response observation delta changed unexpected source paths"
 check_native_source misc/thread_tools.c 151102f6fc8584e119317e3526502bbae492353b1c312ae4a8f3aecaee8bdab9
 check_native_source misc/thread_tools.h 62c7ea467ef911d9665cc4d7ffe28b2b09ea03f152326964056f62dab24acc7f
-check_native_source stream/stream_lavf.c c99a1956acc13ae3cc36972ec6d8fc8576e4699223c3bfb1db8fb3d171e58819
+check_native_source stream/stream_lavf.c 5d5009dfe61227cdeab17fe26167a17ff8f20922eafa7a94038c04fafdedcdaa
 check_native_source stream/reference_source.h 9543ad2c923fa5fa43f224843a76a4b30a0232b3bb9da2eea1fdc84a28801577
 # The next native-only delta retains exact observation/cancel semantics, adds the
 # private ABI header and Android-only hidden link roots. No native compilation runs.
@@ -677,7 +797,7 @@ native_git apply --cached "$SENT_MPV_PATCH"
   fail "native sent-request carrier changed unexpected source paths"
 check_native_source misc/thread_tools.c 151102f6fc8584e119317e3526502bbae492353b1c312ae4a8f3aecaee8bdab9
 check_native_source misc/thread_tools.h 62c7ea467ef911d9665cc4d7ffe28b2b09ea03f152326964056f62dab24acc7f
-check_native_source stream/stream_lavf.c 174cdaa923dad4b97926ac9f80ba8cabbba8be9e850824fb6939e317cd9c8f29
+check_native_source stream/stream_lavf.c 12c02e49a5334998e770f5c9d59fd3a9315707ff78dddd212e111f819cad8bb9
 check_native_source stream/reference_source.h d48bd6dfd4db3cdbb4fbd3549a4d4cf20ef0f68a1b243f652f4e41de8770649e
 check_native_source stream/vortx_http_request.h 81e3c9cd21678cb047812de14a32b7a382bd44e5701e46d58d532b7e89679765
 native_git show :meson.build >"$FIXTURE/native-sent-meson.build"
@@ -693,7 +813,7 @@ native_git apply --cached "$PREFIX_PATCH"
 [ "$(native_git diff --cached --name-only "$PREFIX_PRE_TREE" --)" = "$(printf '%s\n' \
   meson.build stream/reference_source.h stream/stream_lavf.c)" ] ||
   fail "native bounded-prefix carrier changed unexpected source paths"
-check_native_source stream/stream_lavf.c 721c0e25e8de5d5207c064d328f577dbdf0f3c345bd8ab4caadf410dcdfb6e83
+check_native_source stream/stream_lavf.c 37728e262eeee92ec82537e9f1a362df772627bf49d139e643f8b8ed77854227
 check_native_source stream/reference_source.h 868b13f385025791ecb2713bda68ed08fce434be8ddb0befdef6633044152933
 check_native_source stream/vortx_http_request.h 81e3c9cd21678cb047812de14a32b7a382bd44e5701e46d58d532b7e89679765
 native_git show :meson.build >"$FIXTURE/native-prefix-meson.build"
@@ -714,7 +834,7 @@ native_git apply --cached "$TRANSPORT_MPV_PATCH"
   fail "native transport carrier changed unexpected source paths"
 check_native_source misc/thread_tools.c 151102f6fc8584e119317e3526502bbae492353b1c312ae4a8f3aecaee8bdab9
 check_native_source misc/thread_tools.h 62c7ea467ef911d9665cc4d7ffe28b2b09ea03f152326964056f62dab24acc7f
-check_native_source stream/stream_lavf.c 25047d80eb9c12e30ca13476ddd3c3153e5c7bf9ed6857ed197fd956ac70175b
+check_native_source stream/stream_lavf.c a42f1bbeff10cfcb1ee81fdec4b0dec42540dc1f227230b4f417770561e2cc37
 check_native_source stream/reference_source.h 1ab5fae85e71f2f91a915b29c0dc26e19f77269c5dcc8982f9b0eb9fbfef0835
 check_native_source stream/vortx_http_request.h d7730cc3492f6eaf6f6f1134fa50331c13e251fb1ddab8e577e1b912b8679dc9
 native_git show :stream/stream_lavf.c >"$FIXTURE/native-transport-lavf.c"
@@ -732,18 +852,18 @@ cmp -s "$FIXTURE/native-prefix-meson.build" "$FIXTURE/native-transport-meson.bui
   fail "transport observation changed the existing seven private native roots"
 # Fold the exact previously uncarried demux-owner handoff into this reader delta.
 # These are genuine maintained baselines, not the already-dirty prototype preimages.
-check_native_source demux/demux.c 98bb16cdf1f342a33d2924c09045dff673cd746f5b624be52f8a6edba4381cba
-check_native_source demux/demux.h c2db4fdab9fd1c9f71b595b9d6bceb008839678cd4d27f17a9b76f898d025f6c
-check_native_source demux/demux_lavf.c 2d29b7e4dd9fd4df4e7e2ee25dce461a4330eb3b2f9f7e79d8a8a70fc9601915
-check_native_source meson.build e08f39c00eb3aad5633b0aeffdba01580762db30f53f4a675693db50c3145977
+check_native_source demux/demux.c ba799a6e1d38810171c4c23672f0f44e54efa8c3e569124388cb8c88a548ec55
+check_native_source demux/demux.h c1d77e0dbb67b636e3dedaeac5c327ea889e3ffa39dc8cf4777088dafa7bcef3
+check_native_source demux/demux_lavf.c 9fbd9b274b341e272eedce7b6480e809b21d5d5aef080846d3c33d0817200f18
+check_native_source meson.build c7491eebb5167318b7713809e22c6dc326bd1122dfd5b95cdea5d25ff0721399
 check_native_source player/owned_subtitle.c 875d9f0192cd5f45acca2654765bdc667df5d12dd6eabf9aef5caec5cdec821d
 check_native_source player/owned_subtitle.h 2e9e64d92938e41c14c3397c9fbe7d064c2fe8aa5d2dcd05db4b9a74f4bad22e
-check_native_source player/command.c 12c87a6e79d3f1a97542a390198a31d69c96259b458018f901e61074aafec4b7
+check_native_source player/command.c 7b1ebf114c73db94e725027e12b404ae27312cf8eaf8296cff8b6caaa35654d3
 check_native_source sub/owned_text_slot.h b5f99151efb15ba937f630d1c2589c1e6634a4bebb744a161283cb70b3e250b6
-check_native_source sub/osd.c c317f4aa5445a950d19f52c8007c8378399523d65a7e360c4267919448a9553e
+check_native_source sub/osd.c 562364ebbd03164bd90b6eb4f79f1307b48187a1097dbea1e2d121dd4e1847ad
 check_native_source sub/dec_sub.c 31fc5af8a06194484001be3ccc2534d656fce9dbde3def4dee0d9397df473310
-check_native_source sub/dec_sub.h 504a5f7020d66da50eed51c28617c1e7d88f03ec4de8113bc153a16febad2008
-check_native_source demux/demux_mkv.c 1f726a3fbc4ccadf85dac3af82f59c07ea5ff6bad62cc327e7c4315c4d8e14d7
+check_native_source sub/dec_sub.h 97c6284b1e41d52b455bbf1b26a39307c367914024cb6e60ac4daa381938ef6e
+check_native_source demux/demux_mkv.c 7dc009d30085705b857d53dff579842e2d2ee2a8784c9531fb20bd8b5b5b1ee5
 for relative in demux/reference_reader.c demux/reference_reader.h demux/reference_reader_internal.h \
   stream/vortx_reference_reader_stream.h player/reference_owned.inc demux/reference_mkv.h \
   demux/reference_mkv_reader.c demux/reference_mkv_sparse.h demux/reference_mkv_sparse_planner.c \
@@ -765,12 +885,12 @@ native_git apply --cached "$READER_MPV_PATCH"
   stream/vortx_reference_sparse.h sub/dec_sub.c sub/dec_sub.h \
   sub/osd.c sub/owned_text_slot.h)" ] ||
   fail "native finite-reader carrier changed unexpected source paths"
-check_native_source demux/demux.c f5a4cd7bf4e29902ef965e43027755c19ded1423129a3fbe9808ad89e64c0e1c
-check_native_source demux/demux.h bee52b38477ce7c8efd9a50e778f720ea8c9eec577afab29998682c26ffe75e2
-check_native_source demux/demux_lavf.c d945ae1699d383c3d645d2ab963abb166fd0c19f10a4ab144505e7fbfb0408fb
-check_native_source demux/demux_mkv.c 1b7cc4d40efa0620bd10669dc44a7d6b32d0236e2ae2be3510a3bac0829e39c2
+check_native_source demux/demux.c c9fa0d57ff5aef513cea5b1037398624888b9ef13d65c2380d2a8ab845aba849
+check_native_source demux/demux.h 110c9aa0f898d126a5dceeb803fcd2c8b7d29c6f23017f571a1d7663822898be
+check_native_source demux/demux_lavf.c df6861e43945f5228e09fa4389f5db00b10c5adfef31d060e418bab90440e655
+check_native_source demux/demux_mkv.c 092ebb86c000764be223526b31fd461bdc922fce934191f70bad1e188934220b
 check_native_source demux/reference_mkv.h 38df7814efc3aa7434e5afe269406a989ab6a5fa22a200aa28149a3ab68e46d9
-check_native_source demux/reference_mkv_reader.c 3ac442e8ff489d11f4a5df6b86f8d964457753f66ce5f3eb530d7db3746b6f7c
+check_native_source demux/reference_mkv_reader.c 8059cd92571f6d4ee0a0bb141c2b5c610573c4447123b0e1d59da11e9bd6db02
 check_native_source demux/reference_mkv_sparse.h 4b013b6e794257a576bc01f6becb9d120cb878e0851b2e0bdd2225dcf7b18df2
 check_native_source demux/reference_mkv_sparse_planner.c e36c6a879138b26e125f647c9254b41674b22b338ab12838376fe8d38bdae056
 check_native_source demux/reference_mkv_sparse_planner.h c88597a42186ceb81f45f1f44b3734469cf06889ea3bf91e4853b861943e84fe
@@ -778,18 +898,18 @@ check_native_source demux/reference_mkv_sparse_worker.c 5deae68bf3c680aa4898ca6c
 check_native_source demux/reference_reader.c 222ec8920d38971d386470d8172e45a89a52350eb352124ddf954be9409b792b
 check_native_source demux/reference_reader.h 59d669fb370bc12f01856031b8f9d908eb1d50a927d955ecb1fe0b4484c2407d
 check_native_source demux/reference_reader_internal.h ded5dc02785e98934a966de87df4337e4c6aed0275bce26da2017883917f4c8d
-check_native_source meson.build 32c9a1321883f6a980652173061c9c01727ef83b7a0dfe6e8e3a22364b753d47
-check_native_source player/command.c e7a19f392bb69e9d208382f157234ac3c908d22a0d4afee5f372ee8f9d33dade
+check_native_source meson.build 7755216e0da88e9cb209ba113746d872cd155822a05a4cb54bb076e93ccca42d
+check_native_source player/command.c 50f21728b79f4a2ee1a9a7248271b6b493a7505fe8aae967897152aec66a3020
 check_native_source player/owned_subtitle.c 014b93845488ef873a4d29c4c8dd4ada69d244626e7a7b38bac82809989c6b29
 check_native_source player/owned_subtitle.h 8d2f0ee5c972d1da69213cd80fbe249bcf3f19d9de8a2ef87e241d2f08f06284
 check_native_source player/reference_owned.inc 23ac96bfedefcab2234afa2a6f329a36fac6735effca6798b4043d777b060217
 check_native_source stream/reference_source.h 1f606a977b55f18fdb9f9fc7f5e4549b5774bef10a06c33b06ab945531909b29
-check_native_source stream/stream_lavf.c 650bf7b94771e70a6b934b21e362bc77f66ceb1d23ee684d2b169c6e694544a5
+check_native_source stream/stream_lavf.c becaef445d66e7944fdcd4b5f58a3b362af042aae591b01be0b67699d2283be1
 check_native_source stream/vortx_reference_reader_stream.h adaeb9d58c20ba3305bce4784205c20d6276ba67a758a9ec7207c850c7ba8d87
 check_native_source stream/vortx_reference_sparse.h fa5f8e163d9368b30db6a9c7f0c69ed36e91d6a23ca409b7ba468c7d2282751c
 check_native_source sub/dec_sub.c 6e2137b90fe7f2915a528bdd83426448afbd099229f65342dbfd85d1ba1d347b
-check_native_source sub/dec_sub.h cb9b5af7c3f87a8dda584617c1f20a90a9331182d54a50c7e5fb8e64e74b384f
-check_native_source sub/osd.c 9b57ccd08e5777e2bc644cbf8001df0301552edf5cf24e36185a54f4cd667195
+check_native_source sub/dec_sub.h 6606f2627f28b934a385be54bbf1f6a1b8a8fc8ecd903b6784ed705b61edb6c5
+check_native_source sub/osd.c 92fb7a7d7d5d8497dad82b5b091e9765b43c405ce7b94022add92d85ecb61fff
 check_native_source sub/owned_text_slot.h 63c498dd4bdc9fa9c6d128f1be8f37d7cdf377c853888342897f6639601662f6
 native_git show :meson.build >"$FIXTURE/native-sparse-meson.build"
 [ "$(grep -c -- '-Wl,--undefined=stream_reference_' "$FIXTURE/native-sparse-meson.build")" = 7 ] ||
@@ -802,16 +922,12 @@ grep -Fq "gnu_symbol_visibility: 'hidden'" "$FIXTURE/native-sparse-meson.build" 
 check_native_source misc/thread_tools.c 151102f6fc8584e119317e3526502bbae492353b1c312ae4a8f3aecaee8bdab9
 check_native_source misc/thread_tools.h 62c7ea467ef911d9665cc4d7ffe28b2b09ea03f152326964056f62dab24acc7f
 check_native_source stream/vortx_http_request.h d7730cc3492f6eaf6f6f1134fa50331c13e251fb1ddab8e577e1b912b8679dc9
+# The last audio patch depends on MPVKit's tvOS AVFoundation changes.
+native_git apply --cached "$FEED_BACKOFF_PATCH"
+check_native_source audio/out/ao_avfoundation.m 1c8d8b7de183861b0a67830a1a38825cce973ea08fdc446e236ab0955754e67d
 [ "$(shasum -a 256 "$NATIVE_REAL_INDEX")" = "$NATIVE_INDEX_BEFORE" ] ||
   fail "native canonical index changed during the isolated carrier contract"
 
-PATCHED_INDEX="$FIXTURE/mpvkit-source.index"
-PATCHED_SOURCE="$FIXTURE/mpvkit-main.swift"
-PATCHED_BASE="$FIXTURE/mpvkit-base.swift"
-# Verify the entire approved patch in an isolated index, then emit only these two inputs.
-# No source checkout or canonical index/working-tree edit is created.
-GIT_INDEX_FILE="$PATCHED_INDEX" git -C "$CANONICAL_MPVKIT" read-tree HEAD
-GIT_INDEX_FILE="$PATCHED_INDEX" git -C "$CANONICAL_MPVKIT" apply --cached "$PATCH"
 GIT_INDEX_FILE="$PATCHED_INDEX" git -C "$CANONICAL_MPVKIT" show :Sources/BuildScripts/XCFrameworkBuild/main.swift >"$PATCHED_SOURCE"
 GIT_INDEX_FILE="$PATCHED_INDEX" git -C "$CANONICAL_MPVKIT" show :Sources/BuildScripts/XCFrameworkBuild/base.swift >"$PATCHED_BASE"
 swiftc -j 1 -num-threads 1 -parse "$PATCHED_SOURCE" ||

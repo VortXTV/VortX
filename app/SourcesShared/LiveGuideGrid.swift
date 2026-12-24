@@ -5,13 +5,13 @@ extension LiveGuideChannel {
     /// The guide's channels: every live catalog row's items, unique, in row order. A row id is
     /// `<add-on manifest URL>|<type>|<catalog>`, which names the add-on that serves each channel's schedule.
     static func channels(from rows: [CoreBoardRow], matching station: LiveGuideChannel? = nil) -> [LiveGuideChannel] {
-        LiveGuidePolicy.channels(from: rows.map { row in
+        LiveGuidePolicy.numberedChannels(from: rows.map { row in
             (base: base(of: row),
              items: row.items.compactMap { item in
                  // Recheck the row and every provider that can claim its alias without hashing
                  // the entire guide for each individual response.
                  if let station, station.id != item.id || station.type != item.type { return nil }
-                 return (id: item.id, type: item.type, name: item.name, logo: item.logo ?? item.poster)
+                 return (id: item.id, type: item.type, name: item.name, logo: item.logo ?? item.poster, numbers: item.providerNumbers)
              })
         })
     }
@@ -222,11 +222,16 @@ private struct ViewerGuideGrid: View {
         self.channels = channels
         self.onOpen = onOpen
         let access = LiveStationAccess()
+        let binding = LiveTVPreferences.shared.binding
         _model = StateObject(wrappedValue: LiveGuideModel(current: { access.isCurrent }, listed: { channel in
             LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows, matching: channel).contains(channel)
+        }, onLoaded: { channel, rows, now in
+            guard access.accepts(channel) else { return }
+            LiveTVPreferences.shared.reconcile(channel, programmes: rows, binding: binding, now: now)
         }))
     }
     @StateObject private var numberEntry = LiveChannelNumberModel()
+    @State private var numbers = LiveChannelNumbers.Lineup()
     @ObservedObject private var live = LiveTVPreferences.shared
     @State private var window = LiveGuidePolicy.window(now: Date(), hours: LiveGuideMetrics.hours)
     @State private var now = Date()
@@ -234,12 +239,14 @@ private struct ViewerGuideGrid: View {
     private let tick = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        let numbers = LiveChannelNumbers.numbers(for: channels)
         let admitted = model.current()
         let shown = favouritesOnly ? channels.filter { live.isFavourite(live.favouriteKey(for: $0)) } : channels
-        let reminderIDs = Set(live.reminders.map(\.id))
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             controls
+            if numbers.conflict {
+                Text("Conflicting channel numbers use local shortcuts.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            }
             if shown.isEmpty {
                 Text("No favourite channels yet. Open a channel's menu in the guide or on Live TV and choose Add to favourites.")
                     .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
@@ -253,12 +260,12 @@ private struct ViewerGuideGrid: View {
                         ScrollView(.vertical) {
                             LazyVStack(alignment: .leading, spacing: LiveGuideMetrics.rowSpacing) {
                                 ForEach(shown, id: \.key) { channel in
-                                    LiveGuideRow(channel: channel, number: numbers[channel.key],
+                                    LiveGuideRow(channel: channel, number: numbers.byKey[channel.key],
                                                  isFavourite: live.isFavourite(live.favouriteKey(for: channel)),
-                                                 reminders: reminderIDs,
+                                                 reminders: live.reminders, model: model,
                                                  schedule: admitted ? model.schedules[channel] : nil, window: window,
                                                  pointsPerMinute: pointsPerMinute, trackWidth: trackWidth, now: now, onOpen: open)
-                                        .id(channel) // retire old preview actions on a same-key provider replacement
+                                        .id(channel.presentationID)
                                         .task(id: now) { if !Task.isCancelled { model.request(channel) } }
                                 }
                             }
@@ -270,10 +277,17 @@ private struct ViewerGuideGrid: View {
         }
         .overlay(alignment: .topTrailing) { LiveChannelNumberOverlay(model: numberEntry) }
 #if os(macOS)
-        .modifier(LiveChannelNumberKeys(model: numberEntry, channels: channels, open: open))
+        .modifier(LiveChannelNumberKeys(model: numberEntry, numbers: numbers, open: open))
 #endif
         .onReceive(tick) { now = $0 }
-        .onDisappear { model.suspendReads() }
+        .onAppear { refreshNumbers() }
+        .onValueChange(of: channels) { _ in refreshNumbers() }
+        .onDisappear { numberEntry.cancel(); model.suspendReads() }
+    }
+
+    private func refreshNumbers() {
+        numberEntry.cancel()
+        numbers = model.current() ? live.numbering(for: channels, binding: live.binding) : .init()
     }
 
     /// Programme, number and Previous all go to source selection before a visit can count.
@@ -355,12 +369,12 @@ enum LiveGuideMetrics {
     static let channelWidth: CGFloat = 340
     static let rowHeight: CGFloat = 104
     /// Room for a three-digit channel number before the logo.
-    static let numberWidth: CGFloat = 40
+    static let numberWidth: CGFloat = 60
 #else
     static let hours = 2.0
     static let channelWidth: CGFloat = 156
     static let rowHeight: CGFloat = 72
-    static let numberWidth: CGFloat = 22
+    static let numberWidth: CGFloat = 38
 #endif
     static let rowSpacing: CGFloat = 8
     static let pageHalfHours = 3
@@ -371,9 +385,9 @@ private struct LiveGuideRow: View {
     let channel: LiveGuideChannel
     let number: Int?
     let isFavourite: Bool
-    /// Reminder ids (`LiveReminderPolicy.id`) set for this profile, so a reminded programme shows its bell.
-    let reminders: Set<String>
+    let reminders: [LiveReminder]
     @State private var preview: LiveGuideProgramme?
+    let model: LiveGuideModel
     let schedule: LiveGuideModel.Schedule?
     let window: ClosedRange<Date>
     let pointsPerMinute: Double
@@ -464,9 +478,8 @@ private struct LiveGuideRow: View {
 
     private func programmeButton(_ cell: LiveGuideCell) -> some View {
         let onAir = cell.programme.isOn(at: now)
-        let reminded = [channel.key, channel.legacyKey].compactMap { $0 }.contains {
-            reminders.contains(LiveReminderPolicy.id(channelKey: $0, start: cell.programme.start))
-        }
+        let candidate = LiveReminderPolicy.reminder(for: channel, programme: cell.programme, in: reminders)
+        let reminded = candidate.map { LiveReminderPolicy.slot($0, in: reminders) == .set } ?? false
         return Button { onOpen(channel) } label: {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
@@ -487,7 +500,7 @@ private struct LiveGuideRow: View {
         }
         .guideCellStyle()
         .accessibilityLabel(Text("\(cell.programme.title), \(timeRange(cell.programme))\(onAir ? ", on now" : "")\(reminded ? ", reminder set" : "")"))
-        .liveChannelMenu(channel, programme: cell.programme, now: now,
+        .liveChannelMenu(channel, programme: cell.programme, now: now, guide: model,
                          onPreview: { preview = cell.programme }, onWatch: { onOpen(channel) })
     }
 

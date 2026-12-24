@@ -86,6 +86,38 @@ import Foundation
             check("receiver offering audio \(audio) and video \(video)",
                   GoogleCastFormatPolicy.canSendVideo(audioOut: audio, videoOut: video) == allowed)
         }
+        let direct = URL(string: "https://media.example/video")!
+        for mime in ["video/x-m4v", "Video/M4V; codecs=avc1"] {
+            check("normalise an MP4 video alias", GoogleCastFormatPolicy.contentType(responseType: mime, url: direct) == "video/mp4")
+        }
+        check("normalise an HLS alias", GoogleCastFormatPolicy.contentType(responseType: "application/mpegurl", url: direct) == "application/x-mpegurl")
+        for legacy in ["audio/x-mpegurl", "Audio/MPEGURL; charset=utf-8"] {
+            for uri in [direct, URL(string: "https://media.example/master.M3U8")!] {
+                check("legacy HLS requires local video evidence",
+                      GoogleCastFormatPolicy.contentType(responseType: legacy, url: uri) == nil)
+                check("an observed video can use a legacy playlist type",
+                      GoogleCastFormatPolicy.contentType(responseType: legacy, url: uri,
+                                                         observedVideo: true) == "application/x-mpegurl")
+            }
+        }
+        check("audio cannot borrow a video extension", GoogleCastFormatPolicy.contentType(responseType: "audio/mp4",
+              url: URL(string: "https://media.example/movie.mp4")!) == nil)
+        for range in [PlaybackMetadataFacts.DynamicRange.pq, .dolbyVision, .hlg] {
+            check("HDR requires a visible compatibility choice", GoogleCastFormatPolicy.needsHDRSupport(range))
+        }
+        check("SDR does not need an HDR warning", !GoogleCastFormatPolicy.needsHDRSupport(.sdr))
+        check("unknown range is not a claim about HDR", !GoogleCastFormatPolicy.needsHDRSupport(.unknown))
+        check("unsupported audio still blocks the load", GoogleCastFormatPolicy.unsupportedAudioReason("DTS-HD") != nil)
+        check("AAC can accompany the video", GoogleCastFormatPolicy.unsupportedAudioReason("aac") == nil)
+        func output(_ type: String?, _ width: Int, _ height: Int, capable: Bool = true) -> GoogleCastVideoOutput {
+            GoogleCastVideoOutput.read(canSendVideo: capable, contentType: type, width: width, height: height)
+        }
+        check("audio MIME overrides old dimensions", output(" Audio/MP4; codecs=aac", 1920, 1080) == .audioOnly)
+        check("speaker overrides video metadata", output("video/mp4", 1920, 1080, capable: false) == .audioOnly)
+        check("video size absent is inconclusive", output("video/mp4", 0, 0) == .unreported)
+        check("one dimension is not evidence", output(nil, 1920, 0) == .unreported)
+        check("HLS with dimensions is video", output("application/x-mpegURL", 1920, 1080) == .video)
+        check("HLS playlist MIME is not evidence of audio-only playback", output("audio/x-mpegurl", 0, 0) == .unreported)
         check("Matroska MIME beats misleading extension", GoogleCastFormatPolicy.contentType(responseType:"video/x-matroska", url:URL(string:"https://cdn.example/movie.mp4")!) == nil)
         check("HLS MIME accepted", GoogleCastFormatPolicy.contentType(responseType:"application/vnd.apple.mpegurl", url:URL(string:"https://cdn.example/stream")!) != nil)
         var state = GoogleCastPlaybackPolicy()
@@ -103,6 +135,26 @@ import Foundation
               echoedOwner: owner.uuidString, onCurrentSession: true, onBoundClient: false))
         check("unrelated session cannot publish", !state.sample(owner: other, position: 100, duration: 600))
         check("owned position observed", state.sample(owner: owner, position: 52, duration: 600))
+        var routedPlayback = state
+        check("AirPlay before takeover retires the Cast request without touching local playback",
+              GoogleCastPlaybackPolicy.routeAction(current: true, airPlay: true, owned: false) == .retire)
+        check("AirPlay after takeover returns the same playing video at the last accepted position",
+              GoogleCastPlaybackPolicy.routeAction(current: true, airPlay: true, owned: true) == .handBack &&
+              routedPlayback.localReturn(paused: false).position == 52 && routedPlayback.localReturn(paused: false).play)
+        check("handback preserves a paused receiver", !routedPlayback.localReturn(paused: true).play)
+        _ = routedPlayback.requestPaused(true)
+        check("handback carries an outstanding pause and seek",
+              routedPlayback.seek(130) && routedPlayback.localReturn(paused: false).position == 130 && !routedPlayback.localReturn(paused: false).play)
+        _ = routedPlayback.requestPaused(false)
+        check("an outstanding play supersedes the receiver's old pause", routedPlayback.localReturn(paused: true).play)
+        for owned in [true, false] {
+            check("a valid route continues while AirPlay is inactive",
+                  GoogleCastPlaybackPolicy.routeAction(current: true, airPlay: false, owned: owned) == .proceed)
+            for airPlay in [true, false] {
+                check("a retired account, episode or load never receives a Cast handback",
+                      GoogleCastPlaybackPolicy.routeAction(current: false, airPlay: airPlay, owned: owned) == .retire)
+            }
+        }
         var taps = state
         check("first press starts from the receiver", taps.relativeTarget(by: 10) == 62)
         check("first pending jump", taps.seek(62))
@@ -227,6 +279,62 @@ import Foundation
                 onCurrentSession: true, onCurrentClient: true, at: 208))
         reconnect.begin(owner: other, position: 5, duration: 60)
         check("fresh explicit load has no previous reconnect attempt", reconnect.reconnectDeadline == nil && !reconnect.suspended)
+        // The receiver may resume while the phone still displays a confirmed pause.
+        var rebound = GoogleCastPlaybackPolicy()
+        let binding = UUID(), staleBinding = UUID()
+        rebound.begin(owner: owner, position: 42, duration: 600, at: 0)
+        check("confirmed pauses need no polling", rebound.statusInterval(owned: true, paused: true, at: 1) == nil)
+        rebound.suspend(at: 2)
+        rebound.didResume(session: nextSession, client: nextClient, at: 4)
+        rebound.resume(binding: binding, after: 20)
+        check("a cached pause cannot suppress a fresh status request on rebind",
+              rebound.statusInterval(owned: true, paused: true, at: 4) == 2)
+        func report(_ sequence: UInt64, _ position: Double, on id: UUID, at uptime: TimeInterval = 5) -> Bool {
+            rebound.sample(owner: owner, position: position, duration: 600, binding: id,
+                           statusSequence: sequence, at: uptime)
+        }
+        check("no cached or stale-binding sample can settle rebind",
+              !report(20, 42, on: binding) && !report(21, 50, on: staleBinding) &&
+              !report(22, .nan, on: binding) && rebound.confirmedPosition == 42 &&
+              rebound.statusInterval(owned: true, paused: true, at: 5) == 2)
+        check("a fresh playing report resumes normal polling and returns the remote clock",
+              report(23, 51, on: binding) && rebound.statusInterval(owned: true, paused: false, at: 6) == 5 &&
+              rebound.localReturn(paused: false).play && rebound.localReturn(paused: false).position == 51)
+        let unacknowledged = rebound.requestPaused(true)
+        _ = rebound.seek(170)
+        rebound.suspend(at: 7)
+        rebound.didResume(session: nextSession, client: nextClient, at: 8)
+        rebound.resume(binding: binding, after: 23)
+        check("an in-flight pause and seek survive until this binding receives evidence",
+              rebound.pendingPaused == true && rebound.pendingSeek == 170 && !report(23, 51, on: binding, at: 8))
+        check("a current playing report supersedes a lost pre-disconnect pause and seek acknowledgement",
+              report(24, 54, on: binding, at: 9) && rebound.pendingPaused == nil && rebound.pendingSeek == nil &&
+              rebound.localReturn(paused: false).play && rebound.localReturn(paused: false).position == 54 &&
+              !rebound.acknowledgePause(generation: unacknowledged))
+        rebound.suspend(at: 10)
+        rebound.didResume(session: nextSession, client: nextClient, at: 11)
+        rebound.resume(binding: binding, after: 24)
+        check("the first confirmed pause stops refresh traffic",
+              report(25, 58, on: binding, at: 12) && rebound.statusInterval(owned: true, paused: true, at: 13) == nil)
+        rebound.suspend(at: 14)
+        rebound.didResume(session: nextSession, client: nextClient, at: 15)
+        rebound.resume(binding: binding, after: 25)
+        let newPause = rebound.requestPaused(true)
+        _ = rebound.seek(90)
+        check("commands sent after binding still require their own receipts",
+              !report(26, 60, on: binding, at: 16) && report(27, 90, on: binding, at: 17) &&
+              rebound.pendingPaused == true && rebound.acknowledgePause(generation: newPause))
+        rebound.observePaused(true, freshAfterAcknowledgement: true)
+        check("a new pause settles normally", rebound.statusInterval(owned: true, paused: true, at: 18) == nil)
+        rebound.suspend(at: 20)
+        rebound.didResume(session: nextSession, client: nextClient, at: 30)
+        rebound.resume(binding: binding, after: 27)
+        check("the original deadline bounds rebind requests even with a matching late report",
+              rebound.reconnectExpired(at: 35) && !report(28, 97, on: binding, at: 35) &&
+              rebound.statusInterval(owned: true, paused: true, at: 35) == nil)
+        rebound.retire()
+        check("retired bindings cannot request status", rebound.statusInterval(owned: true, paused: false, at: 36) == nil)
+
         let start = GoogleCastStartPolicy.self
         check("buffering alone cannot take playback away from the local engine",
               !start.canTransfer(playing: false, paused: false, currentReceipt: true))
@@ -284,13 +392,14 @@ import Foundation
         let waiting = offer(approved, tracks: [audio, publicTrack], active: [13])
         let confirmed = offer(approved, tracks: [audio, publicTrack], active: [13, 16])
         func step(_ action: Captions.Action, at uptime: Double, local: Double = 1, remote: Double = 1,
-                  paused: Bool = true, receiverPaused: Bool = true) -> GoogleCastPlaybackPolicy.InitialCaptionStep {
-            handoff.initialCaptionStep(action, localPosition: local, localPaused: paused,
-                receiverPosition: remote, receiverPaused: receiverPaused, at: uptime)
+                  paused: Bool = true, receiverPaused: Bool = true,
+                  canSeek: Bool = true) -> GoogleCastPlaybackPolicy.InitialTransferStep {
+            handoff.initialTransferStep(action, localPosition: local, localPaused: paused,
+                receiverPosition: remote, receiverPaused: receiverPaused, canSeek: canSeek, at: uptime)
         }
         handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
         check("a staged video without the requested track keeps playback local",
-              step(waiting, at: 104) == .wait && handoff.initialCaptionDeadline == 114)
+              step(waiting, at: 104) == .wait && handoff.initialTransferDeadline == 114)
         check("a receiver that starts unapproved audio is stopped",
               step(waiting, at: 104, paused: false, receiverPaused: false) == .reject)
         handoff.suspend(at: 105)
@@ -298,15 +407,15 @@ import Foundation
         handoff.resume()
         check("reconnect and repeated incomplete statuses cannot extend the first confirmation window",
               step(.off, at: 111) == .wait && step(offer(), at: 113) == .wait &&
-              handoff.initialCaptionDeadline == 114 && step(confirmed, at: 114) == .reject)
+              handoff.initialTransferDeadline == 114 && step(confirmed, at: 114) == .reject)
         handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
         check("a late first status cannot extend the load timeout",
-              step(waiting, at: 159) == .wait && handoff.initialCaptionDeadline == 160 &&
+              step(waiting, at: 159) == .wait && handoff.initialTransferDeadline == 160 &&
               step(confirmed, at: 160) == .reject)
         handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
         check("an exact track echo completes handoff once and allows later receiver changes",
               step(waiting, at: 101) == .wait && step(confirmed, at: 110.99) == .transfer &&
-              handoff.initialCaptionDeadline == nil && step(.off, at: 180) == .transfer)
+              handoff.initialTransferDeadline == nil && step(.off, at: 180) == .transfer)
         handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
         check("play once from the viewer's current point, then require aligned playing evidence",
               step(confirmed, at: 106, local: 7, paused: false) == .align(position: 7, paused: false) &&
@@ -324,11 +433,42 @@ import Foundation
               step(waiting, at: 104, paused: false, receiverPaused: false) == .reject)
         handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 180)
         handoff.retire()
-        check("retirement discards the pending caption", handoff.initialCaptionDeadline == nil &&
+        check("retirement discards the pending caption", handoff.initialTransferDeadline == nil &&
               step(confirmed, at: 181, paused: false) == .reject)
-        handoff.begin(owner: other, position: 1, duration: 50)
+        handoff.begin(owner: other, position: 1, duration: 50, at: 190)
         check("video-only approval and manual receiver offers do not require track confirmation",
               step(waiting, at: 200) == .transfer && step(offer(), at: 200) == .transfer)
+        handoff.begin(owner: owner, position: 1, duration: 50, at: 200)
+        check("video-only transfer aligns a later local seek while paused and keeps fractional seconds",
+              step(.off, at: 201, local: 8.75) == .align(position: 8.75, paused: true) &&
+              step(.off, at: 202, local: 8.75, remote: 8) == .wait &&
+              step(.off, at: 203, local: 8.75, remote: 8.75) == .transfer)
+        handoff.begin(owner: owner, position: 1, duration: 50, at: 200)
+        check("video-only receiver cannot start on an old position or override a later pause",
+              step(.off, at: 202, local: 3, paused: false) == .align(position: 3, paused: false) &&
+              step(.off, at: 203, local: 4, remote: 4, receiverPaused: false) == .reject)
+        handoff.begin(owner: owner, position: 1, duration: 50, at: 200)
+        check("video-only transfer needs the matching playing report after alignment",
+              step(.off, at: 202, local: 3, paused: false) == .align(position: 3, paused: false) &&
+              step(.off, at: 203, local: 4, paused: false) == .wait &&
+              step(.off, at: 204, local: 5, remote: 5, paused: false, receiverPaused: false) == .transfer)
+        handoff.begin(owner: owner, position: 1, duration: 50, at: 200)
+        check("an unseekable receiver stays local when it cannot match the current position",
+              step(.off, at: 202, local: 12, canSeek: false) == .restricted)
+        handoff.begin(owner: owner, position: 1, duration: 50, at: 200)
+        check("an aligned receiver can play without an unsupported seek",
+              step(.off, at: 202, paused: false, canSeek: false) == .play &&
+              step(.off, at: 203, local: 2, remote: 2, paused: false, receiverPaused: false, canSeek: false) == .transfer)
+        handoff.begin(owner: owner, position: 1, duration: 50, at: 200)
+        check("invalid positions, unexpected play and timed-out loads cannot take over",
+              step(.off, at: 201, local: .nan) == .reject &&
+              step(.off, at: 201, remote: .infinity) == .reject &&
+              step(.off, at: 201, receiverPaused: false) == .reject &&
+              step(.off, at: 260) == .reject)
+        typealias Problem = GoogleCastStartPolicy.Failure
+        check("only cancellation is quiet and permission, timeout, connection and media failures differ",
+              Problem.cancelled.message == nil &&
+              Set([Problem.permission, .timeout, .connection, .playback, .control].compactMap(\.message)).count == 5)
         for active in [[13], [13, 11]] {
             check("a selection changed during connection cannot publish an old offer or active claim",
                   offer(active: active, current: .off) == .off &&

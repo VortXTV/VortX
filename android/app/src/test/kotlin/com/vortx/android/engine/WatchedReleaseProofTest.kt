@@ -33,6 +33,26 @@ class WatchedReleaseProofTest {
         assertNotNull(capture())
     }
 
+    @Test fun aDatedSuccessorMustHaveAiredBeforeItCanBePreparedOrPlayed() {
+        val now = java.time.Instant.parse("2027-02-03T00:00:00Z").toEpochMilli()
+        val first = Episode("1", "A", 1, 1)
+        for (next in listOf(Episode("2", "B", 1, 2), Episode("2", "B", 2, 1))) {
+            val later = next.copy(id = "3", episode = next.episode + 1)
+            fun successor(released: String?, clock: Long): Episode? =
+                automaticSuccessor(listOf(later, first, next.copy(released = released)), "1", nowMs = clock)
+            for (date in listOf("2027-02-03", "2027-02-02T19:00:00-05:00", "2027-02-03T05:30:00+05:30")) {
+                assertNull(successor(date, now - 1))
+                assertEquals("2", successor(date, now)?.id)
+            }
+            assertNull(successor("2027-02-03T00:00:00.500Z", now))
+            assertEquals("2", successor("2027-02-03T00:00:00.500Z", now + 500)?.id)
+            for (date in listOf("TBA", "2026-02-29", "2027-02-03T00:00:00", "2027-02-03T00:00:00Z trailing")) {
+                assertNull(successor(date, now))
+            }
+            for (date in listOf(null, " ")) assertEquals("2", successor(date, now)?.id)
+        }
+    }
+
     @Test fun ambiguousOrIncompleteMetadataCannotAdvanceOrReuseTheSameTarget() {
         val first = Episode("1", "A", 1, 1)
         val second = Episode("2", "B", 1, 2)
@@ -109,6 +129,62 @@ class WatchedReleaseProofTest {
             "Audio: ENG / TAM", "Audio: ENG / UND", "Audio: ENG-JPN", "Audio: ENG JPN", "Audio: ENG / French",
             "Audio: ENG Subtitles", "Audio: ENGdub", "French Audio: ENG"))
             assertNull(label, capture(row.copy(title = "Show 1080p WEB-DL $label"), audio = null))
+    }
+
+    @Test fun explicitTrackAndSeasonPackNeedTheExactMemberAndAnUnambiguousLanguage() {
+        val member = "Show.S01E02.2160p.WEB-DL.mkv"
+        val pack = "Show.S01E01-E10"
+        val proof = requireNotNull(capture(row.copy(title = "Show 2160p WEB-DL English"), height = 2160))
+        fun eligible(label: String, file: String = member, title: String = "2160p WEB-DL"): Boolean {
+            val next = row.copy(id = "two", nativePlaybackToken = "next", url = "https://media.invalid/2",
+                title = title, filename = file, description = label, videoHash = null)
+            return proof.eligible(listOf(group.copy(streams = listOf(next))), Episode("2", "Second", 1, 2), 2L,
+                UsenetReleaseMemory.Snapshot.EMPTY) { false }.singleOrNull()?.streams == listOf(next)
+        }
+        val labelOnly = "Audio: English\n$pack\n$member"
+        assertTrue("no add-on name", eligible(labelOnly, title = labelOnly))
+        for (conflict in listOf("Show S01E03", "🎧 Audio: Japanese / ENG", "Show • Audio: Japanese",
+            "Audio - Japanese / ENG", "Audio — Japanese / ENG", "Audio Japanese / ENG", "Audio: AAC 5.1 / JPN")) {
+            assertFalse(conflict, eligible(labelOnly, title = conflict))
+        }
+        for (track in listOf("Audio: ENG", "Audio: English", "Audio: 🇬🇧")) {
+            for (lines in listOf(listOf(track, pack, member), listOf(pack, track, member), listOf(pack, member, track))) {
+                val label = lines.joinToString("\n")
+                assertTrue(label, eligible(label))
+            }
+        }
+        for (bad in listOf("Subtitles: English", "Audio: JPN", "Audio: Japanese / ENG", "Audio: ENG / UND",
+            "Audio: ENG.mkv", "Audio: ENG / S01E03", "Audio: English Commentary", "Audio: ENG\nS02E02")) {
+            assertFalse(bad, eligible("$bad\n$pack\n$member"))
+        }
+        for (bad in listOf("Show.S02E01-E10", "Show.S01E03-E10", "Show.S01E01-E02-E04", "Show.S01E03/$pack")) {
+            assertFalse(bad, eligible("Audio: ENG\n$bad\n$member"))
+        }
+        assertFalse(eligible("Audio: ENG\n$pack\nOther.S01E02.2160p.mkv"))
+        assertFalse(eligible("Audio: ENG\n$pack\n$member", "Other.S01E03.mkv"))
+        assertFalse(eligible("Audio: ENG\n$pack\nShow.2160p.mkv", "Show.2160p.mkv"))
+    }
+
+    @Test fun aCompleteAudioFieldCannotOverrideAnUnknownOrConflictingFieldBeforeTheResolution() {
+        val member = "Show.S01E02.2160p.mkv"
+        for (single in listOf("Audio: [ENG]", "Audio: (ENG)")) {
+            assertNotNull(single, capture(row.copy(title = "Show 2160p", description = single), height = 2160))
+        }
+        for (codec in listOf("Audio: AAC", "Audio: AAC 5.1", "Audio - AC3 2.0", "Audio: DTS 7.1")) {
+            assertNotNull(codec, capture(row.copy(description = codec)))
+        }
+        assertNull(capture(row.copy(description = "Audio: AAC 5.1 / JPN")))
+        for (title in listOf("🎧 Audio: Japanese / ENG", "Show • Audio: Japanese", "Audio: JPN / English")) {
+            assertNull(title, capture(row.copy(title = title, description = "Audio: English\n$member", filename = member),
+                height = 2160))
+        }
+        for (conflict in listOf("Audio: Japanese / ENG", "Audio: English CC", "Audio: ENG / UND",
+            "Audio: Japanese", "Audio: UND", "Audio: Englishman", "Audio: ENG Commentary")) {
+            val mixed = row.copy(title = "Show 2160p", description = "Audio: English\n$conflict\n$member", filename = member)
+            assertNull(conflict, capture(mixed, height = 2160))
+        }
+        assertNotNull(capture(row.copy(title = "Show 2160p", description = "Audio: English\n$member", filename = member),
+            height = 2160))
     }
 
     @Test fun subtitleContextDoesNotProveAudioAtCaptureOrAdvance() {

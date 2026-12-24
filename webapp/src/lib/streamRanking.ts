@@ -1,6 +1,6 @@
 import { HEIGHT, isHeight, LABELLED_SEEDERS } from "./releaseHeights";
 import { hasArchive } from "./archiveSource";
-import type { Stream } from "./types";
+import type { Stream, Video } from "./types";
 import type { SourcePreferences } from "./sourcePreferences";
 import type { StreamGroup } from "./addon";
 import type { Settings, SourceSort, SourceType } from "./settings";
@@ -64,6 +64,41 @@ export function hasOnlyUnplayable(groups: StreamGroup[]): boolean {
 
 // ---- Quality text parsing ----------------------------------------------------------------------
 
+interface ReleaseText {
+  name?: string;
+  title?: string;
+  description?: string;
+  filename?: string;
+  hasLink: boolean;
+  hasHash: boolean;
+  archive: boolean;
+  measures: string;
+  instant?: boolean;
+  score?: number;
+  type?: SourceType;
+}
+
+const releasesByRow = new WeakMap<Stream, ReleaseText>();
+
+// A list can ask for the same release during filtering, Watch, sorting and row display.
+// Capture only ranking inputs. A changed file or newly resolved link needs fresh facts.
+function releaseText(s: Stream): ReleaseText {
+  const { name, title, description } = s;
+  const filename = s.behaviorHints?.filename;
+  const hasLink = !!s.url, hasHash = !!s.infoHash;
+  const archive = !hasLink && hasHash && hasArchive(s);
+  const old = releasesByRow.get(s);
+  if (old && old.name === name && old.title === title && old.description === description &&
+    old.filename === filename && old.hasLink === hasLink && old.hasHash === hasHash && old.archive === archive) {
+    return old;
+  }
+  const measures = withoutTemplates(lowerText([name, title, description, filename], "\0"));
+  const entry = { name, title, description, filename, hasLink, hasHash, archive,
+    measures };
+  releasesByRow.set(s, entry);
+  return entry;
+}
+
 /** Read the same release text for display, ranking, eligibility and the picker.
  *  Real file extensions must survive for the browser's container checks. */
 function qualityText(s: Stream): string {
@@ -97,7 +132,7 @@ function bounded(text: string, pattern: string): boolean {
 
 // A line break can wrap one field's measurement. A different field starts a new claim.
 function measurementText(s: Stream): string {
-  return withoutTemplates(reportedText(s, "\0"));
+  return releaseText(s).measures;
 }
 
 const SEEDER_COUNT_RES: readonly RegExp[] = [/👤[:\s]*([0-9]+)/, LABELLED_SEEDERS];
@@ -184,6 +219,11 @@ function sizeGB(t: string): number {
 
 /** Whether this stream plays instantly (an explicit add-on cache marker, or a plain url). */
 function isCached(s: Stream, text: string): boolean {
+  const facts = releaseText(s);
+  return facts.instant ??= hasCacheSignal(s, text);
+}
+
+function hasCacheSignal(s: Stream, text: string): boolean {
   if (!cacheMarker(text) && (!s.url || s.infoHash)) return false;
   // Positive claims require real release text. An explicit refusal, even in
   // a leaked formatter, must veto the bonus, inferred type and instant pick.
@@ -202,17 +242,15 @@ function cacheMarker(text: string): boolean {
 
 // ---- Scoring -----------------------------------------------------------------------------------
 
-const scoreCache = new WeakMap<Stream, number>();
-
 /** The apps' fake quality sink: larger than the top source type's weight plus the whole quality spread. */
 const IMPLAUSIBLE_SIZE_SINK = 100_000;
 
 /** Base quality score: resolution + source class + HDR + size + audio + cached, best-first. */
 export function score(s: Stream): number {
-  const cached = scoreCache.get(s);
-  if (cached !== undefined) return cached;
-  const t = qualityText(s);
-  const measures = measurementText(s);
+  const facts = releaseText(s);
+  if (facts.score !== undefined) return facts.score;
+  const measures = facts.measures;
+  const t = measures.replaceAll("\0", " ");
   const height = resolution(measures);
   let value = height === 2160 ? 4000 : height ?? 100;
   value += releaseClass(t).points;
@@ -228,7 +266,7 @@ export function score(s: Stream): number {
   // A file far too small for the resolution it states sinks below every real source, whatever its type, as on
   // the apps, so Watch never picks a doubted 4K file over a real 1080p one.
   if (implausibleForResolution(measures, height)) value -= IMPLAUSIBLE_SIZE_SINK;
-  scoreCache.set(s, value);
+  facts.score = value;
   return value;
 }
 
@@ -241,16 +279,12 @@ const DEBRID_CODE_RE = new RegExp(`(?<![a-z0-9])(${DEBRID_CODES})(?![a-z0-9])\\s
 const DEBRID_INSTANT_RE = new RegExp(`\\(instant\\s+(${DEBRID_CODES})\\)`, "u");
 // Service names in the release text. A word match, not a URL check: "put.io" is a name here.
 const DEBRID_SERVICE_NAME_RE = /debrid|premiumize|torbox|offcloud|pikpak|put\.io/;
-const typeCache = new WeakMap<Stream, SourceType>();
 
 /** The source type a stream ranks under. The same grammar as the Apple and Android apps
  *  (StreamRanking.sourceType), without their media-server tier, which the web has no source for. */
 export function sourceTypeOf(s: Stream): SourceType {
-  const known = typeCache.get(s);
-  if (known) return known;
-  const type = classify(s, qualityText(s));
-  typeCache.set(s, type);
-  return type;
+  const facts = releaseText(s);
+  return facts.type ??= classify(s, qualityText(s));
 }
 
 function classify(s: Stream, t: string): SourceType {
@@ -335,6 +369,21 @@ export function releaseLabel(s: Stream, releases: ReleaseSnapshot = EMPTY_RELEAS
   }
 }
 
+/** Preserve provider and row order for a single pick. The winner scan scores eligible
+ *  rows itself and keeps the first on a tie, just like the stable display sort. */
+export function playableGroups(groups: readonly StreamGroup[], releases: ReleaseSnapshot = EMPTY_RELEASES): RankedGroup[] {
+  const result: RankedGroup[] = [];
+  for (const group of groups) {
+    const streams = group.streams.filter(isPlayable);
+    if (streams.length) result.push({
+      base: group.transportUrl,
+      addon: group.addonName,
+      streams: knownDeadLast(streams, releases),
+    });
+  }
+  return result;
+}
+
 /** Group the add-on stream responses into playable, per-add-on, best-first ranked groups. When
  *  `keepAddonOrder` is set (the "Use add-on ranking order" setting), the add-on's own order is preserved
  *  instead of VortX's ranking; otherwise `sourceOrder` (the saved source-type order) ranks first, then quality
@@ -346,22 +395,17 @@ export function rankedGroups(
   releases: ReleaseSnapshot = EMPTY_RELEASES,
   preferKeywords = "",
 ): RankedGroup[] {
+  if (keepAddonOrder) return playableGroups(groups, releases);
   const prefer = preferWords(preferKeywords);
-  const ranked: RankedGroup[] = [];
-  for (const group of groups) {
-    const playable = group.streams.filter(isPlayable);
-    if (!playable.length) continue;
-    const scored = playable.map((stream, index) => ({
+  const ranked = playableGroups(groups);
+  for (const group of ranked) {
+    const scored = group.streams.map((stream, index) => ({
       stream,
       index,
-      s: keepAddonOrder ? 0 : rankScore(stream, sourceOrder, prefer),
+      s: rankScore(stream, sourceOrder, prefer),
     }));
     scored.sort((a, b) => (a.s !== b.s ? b.s - a.s : a.index - b.index));
-    ranked.push({
-      base: group.transportUrl,
-      addon: group.addonName,
-      streams: knownDeadLast(scored.map((x) => x.stream), releases),
-    });
+    group.streams = knownDeadLast(scored.map((x) => x.stream), releases);
   }
   return ranked;
 }
@@ -481,7 +525,17 @@ export function best(
 }
 
 function highest(pool: Stream[], sourceOrder?: readonly unknown[], prefer: readonly string[] = []): Stream {
-  return pool.reduce((b, s) => (rankScore(s, sourceOrder, prefer) > rankScore(b, sourceOrder, prefer) ? s : b));
+  let winner = pool[0];
+  if (pool.length === 1) return winner;
+  let top = rankScore(winner, sourceOrder, prefer);
+  for (let i = 1; i < pool.length; i++) {
+    const value = rankScore(pool[i], sourceOrder, prefer);
+    if (value > top) {
+      top = value;
+      winner = pool[i];
+    }
+  }
+  return winner;
 }
 
 /** A stream's advertised resolution as a number (2160 / 1080 / ...), or null when the source doesn't declare
@@ -946,9 +1000,81 @@ export function linkAvailability(stream: Stream): "Web link" | "Instant per add-
   return stream.infoHash ? null : "Web link";
 }
 
+const UNSUPPORTED_LANGUAGE = boundedPattern("tamil|telugu|malayalam|kannada|marathi|punjabi|bengali|urdu|gujarati|dutch|polish|turkish|thai|vietnamese|indonesian|swedish|danish|finnish|norwegian");
+const EPISODE_LABEL = /s[ ._-]*\d+[ ._-]*e[ ._-]*\d+|(?:^|[^a-z0-9])(?:\d{1,3}x\d{1,4}|(?:e|ep|episode|season)[ ._-]*\d+)/i;
+const AUDIO_FORMAT = /^(?:(?:aac|e?ac-?3|dts(?:-hd(?: ma)?)?|truehd|flac|ddp?)\s*)?(?:[1-9]\.[01](?:\.[246])?)?(?:\s+\d{1,4}\s*kbps)?$/;
+
+// Some add-ons put the audio field before the release name. Never feed arbitrary
+// title words back into technicalTags, or a film called "French" would change tracks.
+function episodeAudio(stream: Stream): { language: string; standalone: boolean } | null | undefined {
+  let declared: string | undefined, standalone = false;
+  for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
+    if (typeof field !== "string" || !/(?:audio|language)/i.test(field)) continue;
+    for (const line of field.split(/[\r\n]/)) {
+      const label = /(?<![a-z0-9])(?:audio|languages?)(?:\s*[:=：＝._\p{Pd}]|\s+(?=\S)|(?=[[(]))/iu.exec(line);
+      if (!label) continue;
+      const tag = line.slice(label.index + label[0].length).trim().toLowerCase().replaceAll("\ufe0f", "")
+        .replace(/^\[([^\]]+)\]$|^\(([^)]+)\)$/, "$1$2").trim();
+      const audio = /^audio/i.test(label[0]);
+      if (audio && tag && AUDIO_FORMAT.test(tag)) continue;
+      const match = LANGUAGE_TOKENS.find(([code, tokens]) =>
+        tag === code || AUDIO_ISO_CODES[tag] === code || tokens.includes(tag));
+      if (!match || SUBTITLE_CONTEXT_TOKENS.has(tag) || tag === "中字" || (declared && declared !== match[0])) return null;
+      declared = match[0];
+      if (audio && !line.slice(0, label.index).trim() && /[:=：＝]$/.test(label[0])) standalone = true;
+    }
+  }
+  return declared ? { language: declared, standalone } : undefined;
+}
+
+// Independently of the audio marker, reject a different episode in the listing
+// or URL. A separately verified pack is handled by exactAudioMember instead.
+function conflictingEpisode(text: string, episode: Video): boolean {
+  for (const claim of text.matchAll(/(?:s[ ._-]*(\d+)[ ._-]*e[ ._-]*|(?<![a-z0-9])(\d{1,3})x|(?<![a-z0-9])(?:e|ep|episode)[ ._-]*)(\d+)/gi)) {
+    const season = claim[1] ?? claim[2];
+    if ((season && +season !== episode.season) || +claim[3] !== episode.episode ||
+        /^(?:e\d|[ ._]*(?:[-+&]|to)[ ._]*(?:e|\d))/i.test(text.slice(claim.index! + claim[0].length))) return true;
+  }
+  return false;
+}
+
+// Extra evidence is only usable for this exact member. A pack label alone, a
+// different range, an alternative episode or a second file is insufficient.
+function exactAudioMember(stream: Stream, episode: Video, language: string, path: string): boolean {
+  const file = stream.behaviorHints?.filename;
+  if (typeof file !== "string" || /[\\/\r\n]/.test(file)) return false;
+  const member = /^(.+?)[ ._-]s(\d{1,3})e(\d{1,4})(?=[ ._])/i.exec(file);
+  if (!member || +member[2] !== episode.season || +member[3] !== episode.episode || !episode.episode) return false;
+  const suffix = file.slice(member[0].length);
+  if (/^[ ._]*(?:[-+&]|to)[ ._]*(?:e|\d)/i.test(suffix)) return false;
+  const untrusted = [member[1], suffix];
+  for (const field of new Set([stream.name, stream.title, stream.description])) {
+    if (typeof field !== "string" || !field) continue;
+    const lines = field.split(/[\r\n]/).map(l => l.trim()).filter(l => l && !/^audio\s*[:=：＝]/i.test(l));
+    if (lines[lines.length - 1] === file) {
+      lines.pop();
+      if (lines.length > 1) return false;
+      if (lines.length) {
+        const pack = /^(.+?)[ ._-]s(\d{1,3})e(\d{1,4})-e?(\d{1,4})$/i.exec(lines[0]);
+        if (!pack || pack[1].toLowerCase() !== member[1].toLowerCase() || +pack[2] !== episode.season ||
+            +pack[3] < 1 || +pack[3] > episode.episode || +pack[4] < episode.episode) return false;
+      }
+    } else untrusted.push(lines.join("\n"));
+  }
+  const rest = untrusted.join("\n").toLowerCase();
+  if (EPISODE_LABEL.test(rest) || UNSUPPORTED_LANGUAGE.test(rest) || SUBTITLE_LABEL.test(rest) ||
+      bounded(rest, "sample|trailer|preview|extras?|bonus|episode|season|pack|cc|sdh|multi|dual")) return false;
+  if (audioLanguageCodes(rest).some(code => code !== language)) return false;
+  for (const [tag] of rest.matchAll(/(?<![a-z0-9])[a-z]{3}(?![a-z0-9])/g)) {
+    if (AUDIO_ISO_CODES[tag] && AUDIO_ISO_CODES[tag] !== language) return false;
+  }
+  const labels = path.endsWith("/" + file) ? path.slice(0, -file.length) : path;
+  return !EPISODE_LABEL.test(labels);
+}
+
 /** Only unambiguous, instant rows can be considered for automatic playback. A cache
  *  marker on a raw torrent never turns it into a ready HTTP file. */
-export function continuityFacts(stream: Stream): { language: string; tier: "direct" | "cached" } | null {
+export function continuityFacts(stream: Stream, episode?: Video | null): { language: string; tier: "direct" | "cached" } | null {
   if (hasArchive(stream)) return null;
   const text = qualityText(stream);
   const tier = instantTier(stream, text);
@@ -964,8 +1090,18 @@ export function continuityFacts(stream: Stream): { language: string; tier: "dire
   if (isMultiLanguage(tags) || bounded(tags, "(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado")) return null;
   if (bounded(text, "dub|dubbed") && isMultiLanguage(text)) return null;
   // A second language outside the row parser's supported set is still a conflict.
-  if (bounded(tags, "tamil|telugu|malayalam|kannada|marathi|punjabi|bengali|urdu|gujarati|dutch|polish|turkish|thai|vietnamese|indonesian|swedish|danish|finnish|norwegian")) return null;
+  if (UNSUPPORTED_LANGUAGE.test(tags)) return null;
   const languages = audioLanguageCodes(tags);
+  if (episode) {
+    const track = episodeAudio(stream);
+    if (track === null || (track && languages.some(code => code !== track.language))) return null;
+    let path = "";
+    try { if (stream.url) path = decodeURIComponent(new URL(stream.url).pathname); } catch { return null; }
+    if (track?.standalone && (!languages.length || EPISODE_LABEL.test(text))) {
+      if (!exactAudioMember(stream, episode, track.language, path)) return null;
+      if (!languages.length) languages.push(track.language);
+    } else if (conflictingEpisode(text, episode) || conflictingEpisode(path, episode)) return null;
+  }
   if (languages.length !== 1) return null;
   for (const [token] of tags.matchAll(/(?<![a-z0-9])[a-z]{3}(?![a-z0-9])/g)) {
     const code = AUDIO_ISO_CODES[token];

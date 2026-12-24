@@ -7,6 +7,8 @@ import java.net.URISyntaxException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 internal data class IPTVCleanupActions(
@@ -69,6 +71,8 @@ internal class IPTVAddCoordinator(
     private val installAddon: suspend (String) -> Result<Unit>,
     private val cleanupActions: IPTVCleanupActions,
 ) {
+    fun canRegister(): Boolean = cleanupActions.isCurrent()
+
     suspend fun complete(
         registration: IPTVRegistration,
         playlist: IPTVPlaylist,
@@ -97,7 +101,11 @@ internal class IPTVAddCoordinator(
             origin = IPTVCleanupOrigin.ADD_ROLLBACK,
             ownerDigest = cleanupActions.ownerDigest,
         )
-        if (!store.beginCleanup(pending)) {
+        // No suspension or cancellation check before the original owner's receipt is durable.
+        val journaled = store.beginCleanup(pending)
+        val caller = currentCoroutineContext()
+        caller.ensureActive()
+        if (!journaled) {
             // A failed journal write is not evidence this capability is unused. Check again
             // after the inventory read, including any local recovery or concurrent import.
             val revoked = cleanupActions.isCurrent() &&
@@ -123,6 +131,7 @@ internal class IPTVAddCoordinator(
         // Registration may have finished during a profile switch. Preserve its original-owner
         // rollback, without attempting an install or revocation under the replacement viewer.
         if (!cleanupActions.isCurrent()) return heldForOwner()
+        caller.ensureActive()
         val install = try {
             installAddon(registration.manifestUrl)
         } catch (error: CancellationException) {
@@ -130,11 +139,12 @@ internal class IPTVAddCoordinator(
         } catch (error: Exception) {
             Result.failure(error)
         }
+        caller.ensureActive()
         if (!cleanupActions.isCurrent()) return heldForOwner()
         if (install.isFailure) {
             val cleaned = IPTVCleanupCoordinator(store, cleanupActions).resume(registration.slug)
             return IPTVAddOutcome.Failed(
-                message = install.exceptionOrNull()?.message ?: "Could not install this playlist.",
+                message = "Could not install this playlist.",
                 cleanupState = if (cleaned) {
                     IPTVCleanupFailureState.NONE
                 } else {
@@ -144,7 +154,8 @@ internal class IPTVAddCoordinator(
         }
 
         val committed = store.whilePending(pending) {
-            store.add(playlist, credentials) && store.markCleanupCommitted(registration.slug)
+            caller.ensureActive()
+            cleanupActions.isCurrent() && store.add(playlist, credentials) && store.markCleanupCommitted(registration.slug)
         }
         if (!committed) {
             val cleaned = IPTVCleanupCoordinator(store, cleanupActions).resume(registration.slug)

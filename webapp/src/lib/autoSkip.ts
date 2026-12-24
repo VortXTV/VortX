@@ -37,6 +37,8 @@ export type AutoSkipDecision =
   | { kind: "prompt"; remainingSeconds: number }
   | { kind: "skip"; targetSeconds: number };
 
+export interface AutoSkipKinds { intro: boolean; recap: boolean }
+
 export interface AutoSkipSample {
   mediaId: string;
   /** The known segment playback is inside, or null. */
@@ -46,6 +48,7 @@ export interface AutoSkipSample {
   /** Playing, not paused, seeking or buffering. */
   playbackActive: boolean;
   delaySeconds: number;
+  kinds?: AutoSkipKinds;
 }
 
 export function autoSkipState(mediaId: string | null = null): AutoSkipState {
@@ -62,6 +65,13 @@ export function isAutoSkipSuppressed(state: AutoSkipState, segment: SkipSegment)
   return state.cancelled.includes(key) || state.completed.includes(key);
 }
 
+export function effectiveAutoSkipDelay(segment: SkipSegment | null, configured: number, kinds?: AutoSkipKinds): number {
+  if (!segment || !Number.isFinite(configured)) return 0;
+  const kind = segment.kind;
+  if ((kind === "intro" || kind === "recap") && kinds?.[kind] === false) return 0;
+  return Math.max(0, configured);
+}
+
 /** Take one position sample and say what to show or do: nothing, a countdown, or a skip to `targetSeconds`. */
 export function advanceAutoSkip(state: AutoSkipState, sample: AutoSkipSample): { state: AutoSkipState; decision: AutoSkipDecision } {
   const idle: AutoSkipDecision = { kind: "idle" };
@@ -71,7 +81,7 @@ export function advanceAutoSkip(state: AutoSkipState, sample: AutoSkipSample): {
     return { state: { ...bound, activeSegment: null, accruedSeconds: 0, lastPosition: sample.position }, decision: idle };
   }
   const key = segmentKey(sample.segment);
-  const delay = Number.isFinite(sample.delaySeconds) ? Math.max(0, sample.delaySeconds) : 0;
+  const delay = effectiveAutoSkipDelay(sample.segment, sample.delaySeconds, sample.kinds);
   let accrued = bound.activeSegment === key ? bound.accruedSeconds : 0;
   if (bound.lastPosition !== null) {
     const delta = sample.position - bound.lastPosition;

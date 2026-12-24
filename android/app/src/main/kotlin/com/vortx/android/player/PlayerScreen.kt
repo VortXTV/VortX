@@ -116,6 +116,9 @@ import com.vortx.android.R
 import com.vortx.android.VortXApplication
 import com.vortx.android.config.RemoteConfig
 import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.ui.requireDocumentPicker
+import com.vortx.android.ui.components.ReadRevision
+import com.vortx.android.ui.components.ReadWindowHistory
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.glassAction
@@ -124,6 +127,7 @@ import com.vortx.android.cast.CastButton
 import com.vortx.android.cast.CastEligibility
 import com.vortx.android.cast.CastOverlay
 import com.vortx.android.cast.CastRouteChooserSheet
+import com.vortx.android.cast.castSeekStamp
 import com.vortx.android.cast.rememberCastManager
 import com.vortx.android.data.PlayerResourceReleaseGate
 import com.vortx.android.downloads.DownloadedSeasonBoundaryRefreshFence
@@ -170,7 +174,6 @@ import com.vortx.android.skip.SkipSegment
 import com.vortx.android.skip.SkipSegments
 import com.vortx.android.skip.SkipTimestampService
 import com.vortx.android.skip.mountedSkipIdentity
-import com.vortx.android.trickplay.CommunityTrickplay
 import com.vortx.android.trickplay.TrickplaySession
 import com.vortx.android.ui.theme.vortxGlassProminent
 import com.vortx.android.ui.theme.vortxPlayerGlass
@@ -253,9 +256,9 @@ fun PlayerScreen(
     /// error overlay with its manual "Choose another source" action (the TV shell today).
     onSourceFailed: ((positionMs: Long) -> Unit)? = null,
     /// Ranked alternates and best-per-resolution choices for the in-player Sources / Quality sheets.
-    /// Empty lists keep both controls hidden for trailers, downloads, and ad-hoc links.
+    /// Leave unset for trailers, downloads and ad-hoc links.
     sourceOptions: List<StreamSource> = emptyList(),
-    qualityOptions: List<Pair<String, StreamSource>> = emptyList(),
+    qualityOptions: Lazy<List<Pair<String, StreamSource>>>? = null,
     /// Current-season episodes for the in-player EPISODES picker (series only). Empty keeps the control
     /// hidden. Picking one switches in place via [onSwitchEpisode].
     episodeOptions: List<Episode> = emptyList(),
@@ -761,15 +764,18 @@ fun PlayerScreen(
         // is installed here; a fresh host command (or a local Play after leaving) can resume.
         if (partyFollower()) playbackIntent.userPause()
         val original = originalPlaybackOwner
+        val smbPlayback = currentPlayable.playbackLease as? com.vortx.android.network.NetworkShareSmbRelay.Playback
         val needsDownloadAdmission = currentPlayable.downloadedPlaybackAdmission != null && !downloadedFileMounted
         fun downloadAdmissionCurrent() =
-            isActive && (!needsDownloadAdmission || isDownloadedPlaybackAdmissionCurrent(currentPlayable)) &&
+            isActive && smbPlayback?.isCurrent() != false &&
+                (!needsDownloadAdmission || isDownloadedPlaybackAdmissionCurrent(currentPlayable)) &&
                 com.vortx.android.player.warm.NextVideoPlayback.permitsOpen(currentPlayable)
         if (!downloadAdmissionCurrent()) {
             retirePlayer()
             return@LaunchedEffect
         }
-        if (original == null || !original.isActive || !resourceReleaseGate.beginConstruction()) {
+        if (original == null || !original.isActive || smbPlayback?.mount() == false ||
+            !resourceReleaseGate.beginConstruction()) {
             retirePlayer()
             return@LaunchedEffect
         }
@@ -1165,12 +1171,29 @@ fun PlayerScreen(
     var autoSkipDecision by remember(autoSkipIdentity) {
         mutableStateOf<AutoSkipCountdownDecision>(AutoSkipCountdownDecision.Idle)
     }
+    val skipStore = remember(autoSkipIdentity) { TrackPreferencesStore(context.applicationContext) }
+    var autoSkipKinds by remember(skipStore) { mutableStateOf(skipStore.autoSkipKinds) }
     var autoSkipDelaySeconds by remember(autoSkipIdentity) {
         mutableStateOf(PlaybackBehaviorSettings.autoSkipDelaySeconds(context.applicationContext))
     }
     // A pending user seek supersedes a held tap before the engine reports its new position.
     // Timing corrections and delay preference changes are independent of transport seeks.
     var skipSeekRevision by remember(playbackSessionKey, engine) { mutableStateOf(0L) }
+
+    // The overlay can disappear before a seek. Keep only the revision history here.
+    // The visible buffering overlay alone owns the sampler and the displayed facts.
+    val readWindowHistory = remember(engine, currentPlayable.torrentObservation) {
+        ReadWindowHistory(ReadRevision(0L, engine.state.value.seekLoad))
+    }
+    fun readRevision(): ReadRevision? {
+        val state = engine.state.value
+        return if (state.seekPending) null else ReadRevision(skipSeekRevision, state.seekRevision)
+    }
+    if (currentPlayable.torrentObservation != null) {
+        LaunchedEffect(readWindowHistory, skipSeekRevision, playerState.seekRevision, playerState.seekPending) {
+            readWindowHistory.observe(readRevision(), SystemClock.elapsedRealtime())
+        }
+    }
     var activeDownloadedEnd by remember(playbackSessionKey, engine) {
         mutableStateOf<DownloadedNaturalEndAdmission?>(null)
     }
@@ -1248,23 +1271,6 @@ fun PlayerScreen(
         showControls()
         scaleMode = mode
         com.vortx.android.player.extras.AspectRatioSetting.setCurrent(context, mode)
-    }
-
-    // A settings change invalidates only the in-flight countdown.
-    val autoSkipPreferences = context.applicationContext
-        .getSharedPreferences("vortx_settings", Context.MODE_PRIVATE)
-    DisposableEffect(autoSkipPreferences, autoSkipIdentity, playbackSessionKey, engine) {
-        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            when {
-                key == PlaybackBehaviorSettings.AUTO_SKIP_DELAY_SECONDS_KEY ||
-                    key == PlaybackBehaviorSettings.AUTO_SKIP_KEY -> {
-                    autoSkipDelaySeconds = PlaybackBehaviorSettings.autoSkipDelaySeconds(context.applicationContext)
-                    invalidateAutoSkipPending(engine.state.value.positionMs)
-                }
-            }
-        }
-        autoSkipPreferences.registerOnSharedPreferenceChangeListener(listener)
-        onDispose { autoSkipPreferences.unregisterOnSharedPreferenceChangeListener(listener) }
     }
 
     // A source/session or engine replacement invalidates queued work but deliberately keeps the stable
@@ -1607,11 +1613,18 @@ fun PlayerScreen(
             playable = if (streamCastable) currentPlayable else null,
             positionProvider = { engine.state.value.positionMs.coerceAtLeast(0L) },
             localIntentProvider = playbackIntent::localIntentToken,
+            localSeekProvider = { engine.state.value.castSeekStamp(skipSeekRevision) },
             autoplayProvider = { playbackIntent.snapshot().shouldPlay && !engine.state.value.isPaused && !engine.state.value.hasEnded },
             isCurrent = { currentCastOwner == castOwner && sourceSwitchState.sessionKey == playbackSessionKey &&
                 withCurrentSubtitleOwnerState { true } && currentPlayable.providerIsCurrent() && CastEligibility.isCastable(currentPlayable) },
             transferReady = { !playerExitRequested && !sourceSwitchState.isSwitching &&
                 engineHolder.get() === engine && playbackIntent.isBound(engine) },
+            observedVideo = {
+                val active = engine.state.value
+                active.startupEvidence != PlaybackStartupEvidence.AUDIO_ONLY &&
+                    (active.startupEvidence == PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME ||
+                        active.metadata.width > 0 && active.metadata.height > 0)
+            },
             timeline = { point, active, resume ->
                 progressTimeline.remote(point, active, resume)
                 handleCastTransport(active)
@@ -1822,6 +1835,15 @@ fun PlayerScreen(
     )
     val showStartupCover = rememberStartupCoverWindow(startupWindow, subtitleProfileRevision,
         playerState.startupEvidence, allowed = !effectiveError && !playerExitRequested && !playerState.hasEnded && !pip.isInPip)
+    // The fallback scan only reads the immutable handoff snapshot. Keep it off the first
+    // frame and the main thread, and let an immediate menu open use that same snapshot.
+    if (qualityOptions != null && currentOnSwitchSource != null && playerState.startupEvidence.canPrepareQualityMenu &&
+        !playerExitRequested && !effectiveError && !castOwned && !playerState.hasEnded && !pip.isInPip
+    ) {
+        LaunchedEffect(playbackSessionKey, qualityOptions) {
+            if (!qualityOptions.isInitialized()) withContext(Dispatchers.Default) { qualityOptions.value }
+        }
+    }
     val startupArtwork = rememberPlayerStartupArtwork(currentPlayable, startupWindow, subtitleProfileRevision,
         enabled = showStartupCover)
     // A local eligibility check only. Focusing or showing player controls must never probe the service.
@@ -2390,7 +2412,8 @@ fun PlayerScreen(
         if (!admitCaptionAction { subtitleImports.openPicker(engine.captureSubtitleSelection()) }) return
         try {
             ownSubtitleFilePicker.launch(arrayOf("*/*"))
-        } catch (_: ActivityNotFoundException) {
+        } catch (failure: RuntimeException) {
+            if (failure !is ActivityNotFoundException && failure !is SecurityException) throw failure
             subtitleImports.takePicker()
             ownSubtitlePickerAvailable = false
         }
@@ -2951,6 +2974,38 @@ fun PlayerScreen(
     }
     val latestSkipSegments by rememberUpdatedState(skipSegments)
 
+    // A settings change invalidates only the in-flight countdown.
+    val autoSkipPreferences = context.applicationContext
+        .getSharedPreferences("vortx_settings", Context.MODE_PRIVATE)
+    DisposableEffect(autoSkipPreferences, autoSkipIdentity, playbackSessionKey, engine) {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+            val positionMs = engine.state.value.positionMs
+            val active = activeSkipSegment(latestSkipSegments, positionMs)
+            fun currentDelay(): Double = active?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds) ?: 0.0
+            val previousDelay = currentDelay()
+            when {
+                prefs === skipStore.skipKindPrefs -> {
+                    val updated = skipStore.autoSkipKinds
+                    if (skipStore.canEditPriorities) autoSkipKinds = updated
+                }
+                key == PlaybackBehaviorSettings.AUTO_SKIP_DELAY_SECONDS_KEY ||
+                    key == PlaybackBehaviorSettings.AUTO_SKIP_KEY -> {
+                    autoSkipDelaySeconds = PlaybackBehaviorSettings.autoSkipDelaySeconds(context.applicationContext)
+                }
+                else -> return@OnSharedPreferenceChangeListener
+            }
+            if (currentDelay() != previousDelay) {
+                invalidateAutoSkipPending(positionMs)
+            }
+        }
+        autoSkipPreferences.registerOnSharedPreferenceChangeListener(listener)
+        skipStore.skipKindPrefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose {
+            autoSkipPreferences.unregisterOnSharedPreferenceChangeListener(listener)
+            skipStore.skipKindPrefs.unregisterOnSharedPreferenceChangeListener(listener)
+        }
+    }
+
     fun manualSkip(pressed: SkipSegment, owner: AutoSkipActionOwner): Boolean {
         // The active file may have supplied better timing since the viewer pressed the button.
         val segment = SkipSegments.manualTarget(latestSkipSegments, owner.engine.state.value.positionMs, pressed.kind)
@@ -2982,7 +3037,8 @@ fun PlayerScreen(
         !playerState.hasEnded && !sourceSwitchState.isSwitching && !playerExitRequested) {
         activeSkipSegment(skipSegments, playerState.positionMs)?.takeUnless { autoSkipCountdown.isSuppressed(it) }
     } else null
-    var skipPillFocusedCancel by remember(playbackSessionKey, visibleSkip?.kind, skipSeekRevision, autoSkipDelaySeconds) {
+    val visibleSkipDelay = visibleSkip?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds)
+    var skipPillFocusedCancel by remember(playbackSessionKey, visibleSkip?.kind, skipSeekRevision, visibleSkipDelay) {
         mutableStateOf(false)
     }
 
@@ -2994,6 +3050,7 @@ fun PlayerScreen(
     LaunchedEffect(
         autoSkipIdentity,
         autoSkipDelaySeconds,
+        autoSkipKinds,
         followingPartyHost,
         waitingForMarkers,
         skipSegments,
@@ -3043,7 +3100,7 @@ fun PlayerScreen(
             positionMs = positionMs,
             durationMs = latestState.durationMs.takeIf { it > 0L },
             playbackActive = playbackActive,
-            delaySeconds = if (suppressAutomaticSkip || awaitingSceneBoundary) 0.0 else activeSegment?.automaticDelaySeconds(autoSkipDelaySeconds) ?: 0.0,
+            delaySeconds = if (suppressAutomaticSkip || awaitingSceneBoundary) 0.0 else activeSegment?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds) ?: 0.0,
         )
         autoSkipCountdown = nextCountdown
         autoSkipDecision = decision
@@ -3106,7 +3163,7 @@ fun PlayerScreen(
     //   3. SERVE        -- suspendable worker preview handed to the chrome's scrubber.
     // The session owns its own scope (it must outlive this composition to flush on exit), so it is only
     // remembered here, never scoped to the composition.
-    val trickplay = remember(playbackSessionKey) { TrickplaySession(context) }
+    val trickplay = remember(playbackSessionKey) { TrickplaySession(context, originalPlaybackOwner, trackViewer) }
     val trickplayPreviewRevision by trickplay.previewRevision.collectAsStateWithLifecycle()
 
     // KEY + FETCH. Gated on a real reported duration because the content key is
@@ -3147,7 +3204,7 @@ fun PlayerScreen(
             // configure above already refused to key the session on a junk duration).
             // The settle check keeps an unrendered mid-switch frame out of the shared timeline.
             if (s.isPaused || s.isBuffering || s.durationMs <= 0L || runtimeMismatch ||
-                afrHolder.get()?.isSettling() == true || !CommunityTrickplay.isEnabled(context)
+                afrHolder.get()?.isSettling() == true || originalPlaybackOwner?.isActive != true
             ) continue
             val jpeg = trickplayCapture.attempt {
                 engine.captureFrameJpeg(TRICKPLAY_TILE_MAX_WIDTH)
@@ -4206,7 +4263,7 @@ fun PlayerScreen(
             },
             torrentStatus = if (!effectiveError && !castOwned && !sourceSwitchState.isSwitching &&
                 !playerExitRequested && playerState.isBuffering && !playerState.hasEnded) {
-                com.vortx.android.ui.components.torrentWaitLine(currentPlayable, engine) {
+                com.vortx.android.ui.components.torrentWaitLine(currentPlayable, readWindowHistory, ::readRevision) {
                     val live = engine.state.value
                     originalPlaybackOwner?.isActive == true && engineHolder.get() === engine &&
                         sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
@@ -4353,7 +4410,7 @@ fun PlayerScreen(
                 else -> null
             },
             sourceOptions = if (currentOnSwitchSource != null) sourceOptions else emptyList(),
-            qualityOptions = if (currentOnSwitchSource != null) qualityOptions else emptyList(),
+            qualityOptions = if (currentOnSwitchSource != null) qualityOptions else null,
             episodeOptions = if (currentOnSwitchEpisode != null) episodeOptions else emptyList(),
             currentSource = sourceSwitchState.currentSource,
             sourceSwitching = sourceSwitchState.isSwitching,
@@ -4394,14 +4451,15 @@ fun PlayerScreen(
             } else {
                 null
             },
-            // Google Cast button (the CAST lane). Supplied ONLY when the Cast framework is available AND the
-            // current stream is castable (a direct/HLS/debrid URL, never a loopback torrent); the button
-            // itself further self-hides when no receivers are on the network. Opening it shows the device
-            // chooser. Withheld while locked or in PiP (the cluster is unreachable then anyway).
+            // Leave the More sheet and its TV focus trap before opening the device chooser.
             castButton = {
                 if (castManager.isEnabled) {
                     CastButton(state = castState, emberAccent = emberAccent,
-                        onClick = { showControls(); castChooserOpen = true })
+                        onClick = {
+                            controlSheet.value = ControlSheet.NONE
+                            showControls()
+                            castChooserOpen = true
+                        })
                 }
             },
             partyButton = if (partyEntryOwner == null || partySession == null) null else { modifier ->
@@ -4712,6 +4770,17 @@ fun PlayerScreen(
                     onTogglePlay = { castManager.togglePause() },
                     onSeekBy = { castManager.seekBy(it) },
                     onSeekTo = { castManager.seekTo(it) },
+                    onChooseSource = if (currentOnSwitchSource != null && sourceOptions.isNotEmpty()) {
+                        {
+                            if (currentCastOwner == castOwner && castManager.state.value.owner == castOwner &&
+                                castManager.state.value.isConnected && engineHolder.get() === engine &&
+                                !playerExitRequested && !sourceSwitchState.isSwitching && withCurrentSubtitleOwnerState { true }) {
+                                castManager.stopCasting()
+                                showControls()
+                                controlSheet.value = ControlSheet.SOURCES
+                            }
+                        }
+                    } else null,
                     onStop = { castManager.stopCasting() },
                 )
             }
@@ -5057,12 +5126,13 @@ private object OpenableSubtitleDocument : ActivityResultContracts.OpenDocument()
     override fun createIntent(context: Context, input: Array<String>): Intent =
         super.createIntent(context, input).addCategory(Intent.CATEGORY_OPENABLE)
             .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION)
+            .requireDocumentPicker(context)
 }
 
 /** True when a document picker on this device can answer the own-file picker (often not on Android TV). */
 private fun canPickSubtitleDocument(context: Context): Boolean = runCatching {
-    OpenableSubtitleDocument.createIntent(context, arrayOf("*/*")).resolveActivity(context.packageManager) != null
-}.getOrDefault(false)
+    OpenableSubtitleDocument.createIntent(context, arrayOf("*/*"))
+}.isSuccess
 
 /**
  * Reads a picked document once (design S6): its declared size first, then at most one byte past the bound. Any

@@ -4,6 +4,7 @@ import { TINTS, chooseBadgeStyle, readTints } from "../lib/sourceBadgeSettings";
 import { sourceMarks, onMarkChange } from "../lib/sourceMarks";
 import { badgeStyleControls, badgeColours, markControls, wireMarkControls } from "./sourceBadgeControls";
 import { themeControls, wireThemeControls } from "./themeControls";
+import { historyPanel, wireHistoryPanel } from "./historyPanel";
 import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "../lib/account";
 import { sessionOwner } from "../lib/vault";
 import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
@@ -26,6 +27,7 @@ import {
   ACCENTS,
   SUB_COLORS,
   getSettings,
+  onBrowserPermissionsChange,
   updateSettings,
   TEXT_MIN,
   TEXT_MAX,
@@ -40,6 +42,7 @@ import {
   canonSubEdge,
   canonSubBrightness,
   canonTrailerLanguage,
+  canonTrailerOrder,
   SUB_BRIGHTNESS_IDS,
   canonMinResolution,
   canonSourceSort,
@@ -54,7 +57,9 @@ import {
   type SourceType,
 } from "../lib/settings";
 import { TIMING_COPY } from "../lib/subtitleTimingContract";
-import { AUTO_SKIP_CHOICES, parseAutoSkipDelay } from "../lib/autoSkip";
+import { AUTO_SKIP_CHOICES, parseAutoSkipDelay, type AutoSkipKinds } from "../lib/autoSkip";
+import { autoSkipKindSetting } from "../lib/autoSkipKinds";
+import { viewerLocal } from "../lib/viewerLocal";
 import { STILL_WATCHING_EPISODE_CHOICES, parseStillWatchingEpisodes } from "../lib/stillWatching";
 import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
 import { connectedControllerFamily } from "../lib/controllerInput";
@@ -141,10 +146,12 @@ let logoutNotice = "";
 let releasesNotice = "";
 let captions: ReturnType<typeof captionEditor>;
 let retryEditor: ReturnType<typeof badSourceAutoRetrySetting> = null;
+let skipEditor: ReturnType<typeof autoSkipKindSetting> = null;
 let sourceEditor: ReturnType<typeof sourcePreferenceEditor> = null;
 let markEditor: ReturnType<typeof sourceMarks> = null;
 let checkTheme: ReturnType<typeof wireThemeControls>;
 let diagnostic: ReturnType<typeof playbackSample>;
+let closeHistory: (() => void) | undefined;
 
 if (typeof window !== "undefined") {
   window.addEventListener("vortx:theme-refreshed", () => checkTheme?.());
@@ -153,13 +160,38 @@ if (typeof window !== "undefined") {
   });
 }
 
+function permissionSwitches(s: Settings) {
+  return {
+    "toggle-online-skip": s.onlineSkipSuggestions,
+    "toggle-autoplay": s.autoplayTrailers && s.trailerAutoplayAllowed,
+    "toggle-trailer-sound": s.trailerAutoplaySound,
+  };
+}
+
+function refreshPermissionSwitches(next: Settings): void {
+  if (!host) return;
+  for (const [action, checked] of Object.entries(permissionSwitches(next))) {
+    const button = host.querySelector<HTMLElement>(`[data-action="${action}"]`);
+    button?.setAttribute("aria-checked", String(checked));
+    button?.classList.toggle("on", checked);
+  }
+}
+
+onBrowserPermissionsChange(refreshPermissionSwitches);
+
 onMarkChange(() => {
   const panel = host?.querySelector<HTMLElement>("[data-mark-editor]");
   if (panel && !markEditor?.choices()) panel.textContent = "Reopen Settings to see your badges.";
 });
 
+export function disposeSettingsHistory(): void {
+  closeHistory?.();
+  closeHistory = undefined;
+}
+
 export function renderSettings(target: HTMLElement): void {
   diagnostic?.dispose();
+  disposeSettingsHistory();
   host = target;
   const expanded = target.querySelector<HTMLDetailsElement>(".sb-options")?.open;
   const previous = target.querySelector<HTMLInputElement>("#settings-search");
@@ -168,8 +200,11 @@ export function renderSettings(target: HTMLElement): void {
   if (sourceEditor?.id !== active.id) sourceEditor = null;
   const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
   retryEditor = unavailable || active.kids ? null : badSourceAutoRetrySetting(active.id, active.nativeBinding);
+  const skipViewer = unavailable || active.kids ? null : viewerLocal("auto-skip-kinds");
+  skipEditor = skipViewer && skipViewer.id === active.id && skipViewer.binding === active.nativeBinding
+    ? autoSkipKindSetting(skipViewer) : null;
   markEditor = unavailable || active.kids ? null : sourceMarks(active);
-  const s = getSettings();
+  const s = getSettings("permissions");
   if (!previous || !captions?.current()) captions = captionEditor();
   else captions.refresh();
   const style = captions.look();
@@ -189,8 +224,10 @@ export function renderSettings(target: HTMLElement): void {
       </div>
       ${profilesSection(!unavailable && !active.kids && !!currentSession())}
       ${accountSection()}
+      ${group("Integrations", row("Trakt", "",
+        "On Apple devices and Android phones, open Settings → Integrations. On Android TV, open Settings → Trakt & SIMKL. Android offers optional read-only watched badges on the owner’s Home screen. Playback here does not scrobble to Trakt."))}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
-      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled)}
+      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled, skipEditor?.values)}
       ${notificationsSection(s.episodeAlerts)}
       ${streamsSection(s)}
       ${usenetReleasesSection()}
@@ -200,6 +237,8 @@ export function renderSettings(target: HTMLElement): void {
         sample(style), captionRows(captions, row))}
       ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
       ${offlineSection()}
+      ${unavailable || active.kids ? "" : group("Watch history", historyPanel(),
+        "Export available titles, episodes and progress as CSV or JSON. Imports and optional completions stay in this profile on this device. Signing out clears this account’s local copy. Imports leave Continue Watching and your account unchanged.")}
       ${backupSection()}
       ${aboutSection()}
     </div>`;
@@ -211,6 +250,7 @@ export function renderSettings(target: HTMLElement): void {
   wireSettings(target);
   wireMarkControls(target, markEditor, s);
   checkTheme = wireThemeControls(target, active);
+  closeHistory = wireHistoryPanel(target, active.id, active.nativeBinding);
   const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable]);
   wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles());
   diagnostic = playbackSample(target, active);
@@ -349,6 +389,7 @@ function metadataSection(mdblistKey: string, tmdbKey: string): string {
 
 /** The Playback fields the screen shows beyond the first four arguments. */
 type PlaybackRowFields = Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "verticalSwipes" | "trailerLanguage" | "autoSkipDelaySeconds"
+  | "trailerAutoplayAllowed" | "trailerAutoplaySound" | "trailerAutoplayOrder" | "trailerAutoplayTeasersOnly"
   | "stillWatchingPrompt" | "stillWatchingAfterEpisodes">;
 
 function playbackSection(
@@ -356,8 +397,9 @@ function playbackSection(
   skipStep: number,
   preferredQuality: number,
   autoplay: boolean,
-  player: PlaybackRowFields,
+  player: PlaybackRowFields & Pick<Settings, "onlineSkipSuggestions">,
   badSourceAutoRetry?: boolean,
+  skipKinds?: AutoSkipKinds,
 ): string {
   const quality = segmented(
     [
@@ -382,10 +424,28 @@ function playbackSection(
       badSourceAutoRetry === undefined, "Automatically retry failed sources"),
       badSourceAutoRetry === undefined ? "Unavailable for this profile or browser." :
         "If playback fails or stalls, retry or switch to a matching source. You can always choose a source yourself.") +
+    row("Online skip suggestions", toggle("toggle-online-skip", player.onlineSkipSuggestions, false, "Online skip suggestions"),
+      "Send the IMDb ID and episode numbers to VortX for optional skip times when playback starts. Built-in chapters work without this.") +
     row("Skip step", skip, "How far the player skip controls jump") +
     autoSkipRow(player.autoSkipDelaySeconds) +
+    (skipKinds && player.autoSkipDelaySeconds > 0 ?
+      row("Auto-skip intros", toggle("toggle-auto-intros", skipKinds.intro, false, "Auto-skip intros"),
+        "Turn off to keep the manual Skip button for intros.") +
+      row("Auto-skip recaps", toggle("toggle-auto-recaps", skipKinds.recap, false, "Auto-skip recaps"),
+        "Turn off to keep the manual Skip button for recaps.") : "") +
     stillWatchingRows(player.stillWatchingPrompt, player.stillWatchingAfterEpisodes) +
-    row("Autoplay trailers", toggle("toggle-autoplay", autoplay), "Play a muted preview on the featured hero") +
+    row("Autoplay trailers", toggle("toggle-autoplay", autoplay && player.trailerAutoplayAllowed, false, "Autoplay trailers"),
+      "Allow featured previews on this browser. When connected, this also changes your account autoplay setting.") +
+    row("Autoplay with sound", toggle("toggle-trailer-sound", player.trailerAutoplaySound, false, "Autoplay with sound"),
+      "Previews stay silent if the player is muted or your browser blocks sound.") +
+    row("Which trailer to play", segmented([
+      { value: "any", label: "Any", on: player.trailerAutoplayOrder === "any" },
+      { value: "oldest", label: "Oldest", on: player.trailerAutoplayOrder === "oldest" },
+      { value: "latest", label: "Latest", on: player.trailerAutoplayOrder === "latest" },
+    ], "set-trailer-order", "order", "Which trailer to play"),
+    "Any lets VortX choose. For publication dates, add a TMDB key in Metadata. Undated previews keep their listed order.") +
+    row("Teasers only", toggle("toggle-trailer-teasers", player.trailerAutoplayTeasersOnly, false, "Teasers only"),
+      "Only autoplay teasers. If none match, keep the artwork. The Trailer button still plays the full trailer.") +
     trailerLanguageRow(player.trailerLanguage) +
     playerTimeRows(player) +
     row("Video playback test",
@@ -872,6 +932,36 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ stillWatchingPrompt: !getSettings().stillWatchingPrompt });
     case "set-still-watching-after":
       return commit({ stillWatchingAfterEpisodes: parseStillWatchingEpisodes(Number(d.episodes)) });
+    case "toggle-online-skip":
+    case "toggle-autoplay":
+    case "toggle-trailer-sound": {
+      // Use the state the viewer clicked. A queued storage event or a replaced control
+      // must not turn an intended opt-out into a fresh grant.
+      const shown = hit.node.getAttribute("aria-checked");
+      const current = getSettings("permissions");
+      if (shown !== String(permissionSwitches(current)[hit.action])) {
+        refreshPermissionSwitches(current);
+        return true;
+      }
+      const enabled = shown === "false";
+      if (hit.action === "toggle-online-skip") return commit({ onlineSkipSuggestions: enabled });
+      if (hit.action === "toggle-trailer-sound") return commit({ trailerAutoplaySound: enabled });
+      return commit({ autoplayTrailers: enabled, trailerAutoplayAllowed: enabled });
+    }
+    case "toggle-auto-intros":
+    case "toggle-auto-recaps":
+      if (skipEditor && host?.contains(hit.node)) {
+        const saved = skipEditor.toggle(hit.action === "toggle-auto-intros" ? "intro" : "recap");
+        rerender();
+        if (!saved) {
+          const hint = host.querySelector('[data-action="' + hit.action + '"]')?.closest(".settings-row")?.querySelector(".settings-row-sub");
+          if (hint) {
+            hint.setAttribute("role", "status");
+            hint.textContent = "Could not save this choice. Check your profile and browser storage.";
+          }
+        }
+      }
+      return true;
     case "set-auto-skip":
       return commit({ autoSkipDelaySeconds: parseAutoSkipDelay(Number(d.delay)) });
     case "set-preset": {
@@ -919,8 +1009,10 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ hideAV1: !getSettings().hideAV1 });
     case "toggle-direct":
       return commit({ directLinksOnly: !getSettings().directLinksOnly });
-    case "toggle-autoplay":
-      return commit({ autoplayTrailers: !getSettings().autoplayTrailers });
+    case "set-trailer-order":
+      return commit({ trailerAutoplayOrder: canonTrailerOrder(d.order) });
+    case "toggle-trailer-teasers":
+      return commit({ trailerAutoplayTeasersOnly: !getSettings().trailerAutoplayTeasersOnly });
     case "set-time-label":
       return commit({ timeLabelMode: parseTimeLabelMode(d.mode) });
     case "toggle-player-clock":

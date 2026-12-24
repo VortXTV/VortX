@@ -9,6 +9,10 @@ library_hash=$(shasum -a 256 "$library" | awk '{print $1}')
 header_hash=$(shasum -a 256 "$header" | awk '{print $1}')
 mkdir -p app/build
 native_live_dir=$(mktemp -d "$PWD/app/build/native-live-abi.XXXXXX")
+xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
+    app/SourcesShared/PortableWatchHistory.swift app/Tests/PortableWatchHistoryTests.swift \
+    -o "$native_live_dir/history-files"
+"$native_live_dir/history-files"
 # Generated import artifacts are retained under ignored build output, never added to public source.
 cp "$header" "$native_live_dir/vortx_ffi.h"
 printf 'module VortxEngine { header "vortx_ffi.h" export * }\n' > "$native_live_dir/module.modulemap"
@@ -47,7 +51,7 @@ native_live_inputs=(
     app/SourcesShared/VortxNativeRuntime.swift app/SourcesShared/VortxResourceBridge.swift
     app/SourcesShared/VortxResourceProjection.swift app/SourcesShared/LibraryGenreFacts.swift app/SourcesShared/VortxNativeBootstrapArchive.swift app/SourcesShared/VortxNativeHostPreferences.swift "${native_watched_swift_inputs[@]}" app/SourcesShared/VortxNativeSession.swift app/SourcesShared/VortxNativeCoreFacade.swift app/SourcesShared/VortxNativePreviouslyWatched.swift
     "$native_live_dir/UserProfile.swift" "$native_live_dir/Discovery.swift" app/SourcesShared/ProfileAddonPreferences.swift app/SourcesShared/VortxProfileOverlayWitness.swift app/SourcesShared/VortxNativeProfiles.swift app/SourcesShared/VortxNativeProviderCredentials.swift
-    app/SourcesShared/VortxNativeProfileEditHost.swift app/Tests/VortxNativeLiveABITests.swift
+    app/SourcesShared/VortxNativeProfileEditHost.swift app/SourcesShared/PortableWatchHistory.swift app/Tests/VortxNativeLiveABITests.swift
     "$native_live_dir/ProfileEditHostTests.swift"
     app/Tests/OwnerHistorySwiftLiveABICases.swift
     "${native_owner_history_fixture_swift_inputs[@]}" "$native_live_dir/OwnerHistoryFixtureCarriers.swift"

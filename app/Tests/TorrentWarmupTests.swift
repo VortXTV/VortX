@@ -129,6 +129,81 @@ enum TorrentWarmupTests {
             precondition(poll.sample(bad, selected: true) == .waiting)
         }
 
+        // A current read can be far from the file prefix. It never makes a retry warm.
+        let window = #"{"version":1,"generation":9007199254740991,"offset":5000000,"length":2048,"contiguous":512,"ageMs":25,"missingCurrentPiece":false}"#
+        func withRead(_ value: String, prefix: String = "0") -> Data {
+            selected(prefix + #","readWindow":"# + value)
+        }
+        let demand = poll.sample(withRead(window), selected: true)
+        precondition(demand.line == poll.sample(selected("0"), selected: true).line + "\nCurrent read · 512 B of 2 KiB cached",
+                     "Display verified bytes in the requested range separately from the prefix")
+        precondition(!demand.warm && demand.needsTimedRetry && !demand.line.contains("5000000"))
+        precondition(poll.sample(withRead(window), selected: false) == .waiting)
+        let missing = window.replacingOccurrences(of: ":512", with: ":0").replacingOccurrences(of: "false", with: "true")
+        let waiting = poll.sample(withRead(missing, prefix: "3000001"), selected: true)
+        precondition(waiting.warm && waiting.line.contains("Current read · Waiting for a piece"))
+        let prefixOnly = poll.sample(selected("0"), selected: true)
+        for invalid in ["null", "true", "[]", "{}", #"{"generation":1}"#] + [
+            (#""version":1"#, #""version":2"#), ("9007199254740991", "9007199254740992"),
+            ("9007199254740991", "0"), ("9007199254740991", "1.0"), ("5000000", "-0"),
+            ("5000000", "6000000"), ("5000000", "5999999"), ("2048", "0"),
+            ("512", "2049"), ("512", "0"), ("512", #""512""#), (":25,", ":10000,"),
+            (":25,", ":1e0,"), ("false", "true"), ("false", "0"), ("false", #""false""#),
+            (#""version":1"#, #""version":1,"fileIdx":2"#)
+        ].map({ window.replacingOccurrences(of: $0.0, with: $0.1) }) {
+            precondition(poll.sample(withRead(invalid), selected: true) == prefixOnly,
+                         "An invalid optional range must preserve the validated prefix")
+        }
+        let overdue = window.replacingOccurrences(of: ":25,", with: ":9999,")
+        var delayedLines: [String] = []
+        let overdueResult = await poll.run(retryAfter: .distantPast, selectedEnabled: { true }, current: { true },
+            publish: { delayedLines.append($0) }, read: { _ in
+                try? await Task.sleep(for: .milliseconds(5))
+                return withRead(overdue)
+            }, pause: { preconditionFailure() })
+        precondition(overdueResult == .retry && delayedLines == [prefixOnly.line])
+
+        var status = TorrentWarmup.Status(id: UUID(), line: prefixOnly.line)
+        status.update(demand.readWindow, issuedAt: status.seekRevision)
+        precondition(status.displayLine == demand.line)
+        status.sought()
+        precondition(status.displayLine == prefixOnly.line)
+        let newReader = missing.replacingOccurrences(of: "9007199254740991", with: "1")
+            .replacingOccurrences(of: ":25,", with: ":0,")
+        let next = poll.sample(withRead(newReader), selected: true)
+        status.update(next.readWindow, issuedAt: 0)
+        precondition(status.displayLine == prefixOnly.line, "The original request crossed a seek")
+        status.update(demand.readWindow, issuedAt: status.seekRevision)
+        precondition(status.displayLine == prefixOnly.line, "The pre-seek generation is retired")
+        status.update(next.readWindow, issuedAt: status.seekRevision)
+        precondition(status.displayLine == next.line, "The new reader must replace the old window")
+        status.update(nil, issuedAt: status.seekRevision)
+        precondition(status.displayLine == prefixOnly.line)
+        let expired = poll.sample(withRead(window), selected: true, requestedAt: .now - .seconds(10))
+        precondition(expired == prefixOnly, "The elapsed request time counts towards the range age")
+        // No known generation yet. Even a correctly scoped HTTP reply can describe a pre-seek read.
+        var firstPoll = TorrentWarmup.Status(id: UUID(), line: prefixOnly.line)
+        firstPoll.sought()
+        let staleRange = window.replacingOccurrences(of: ":25,", with: ":8500,")
+        let oldRead = poll.sample(withRead(staleRange), selected: true, requestedAt: .now + .milliseconds(100))
+        precondition(oldRead.readWindow != nil)
+        firstPoll.update(oldRead.readWindow, issuedAt: firstPoll.seekRevision)
+        precondition(firstPoll.displayLine == prefixOnly.line, "A read predating the first seek leaked into warm-up")
+        let recent = poll.sample(withRead(window), selected: true, requestedAt: .now + .milliseconds(100))
+        firstPoll.update(recent.readWindow, issuedAt: firstPoll.seekRevision)
+        precondition(firstPoll.displayLine == recent.line, "The first post-seek observation should be admitted")
+
+        var observations = 0
+        let crossed = await poll.run(retryAfter: .distantPast, selectedEnabled: { true },
+            seekRevision: { status.seekRevision }, publishWindow: { window, revision in
+                observations += 1
+                status.update(window, issuedAt: revision)
+            }, current: { true }, publish: { status.line = $0 }, read: { _ in
+                status.sought()
+                return withRead(window)
+            }, pause: { preconditionFailure() })
+        precondition(crossed == .retry && observations == 1 && status.displayLine == prefixOnly.line)
+
         var active = true
         var lines: [String] = []
         var replies: [Data?] = [measured, nil, aggregate, sibling, ready]
@@ -214,6 +289,9 @@ enum TorrentWarmupTests {
                              "!hasStartedPlaying", "!loadFailed", "guard current()", "retryLoad(resetAutoRetries: true)"] {
                 precondition(body.contains(required), "\(file) missing \(required)")
             }
+            precondition(body.contains("lastSeek:") && source.contains("torrentReadSeek") &&
+                         source.components(separatedBy: "noteTorrentReadSeek()").count >= 4,
+                         "Both seek paths must fence the first warm-up request")
             precondition(!body.contains("swarmConnections") && !body.contains("stats.json") && !body.contains("hash.prefix"))
         }
         print("PASS both Apple warm-up hosts use the same owner-bound poll and recovery path")

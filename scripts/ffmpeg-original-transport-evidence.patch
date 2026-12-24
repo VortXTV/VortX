@@ -164,6 +164,7 @@
          return AVERROR(EAGAIN);
      }
      *out = copy;
+diff --git a/libavformat/url.h b/libavformat/url.h
 --- a/libavformat/url.h
 +++ b/libavformat/url.h
 @@ -25,6 +25,7 @@
@@ -174,10 +175,10 @@
  
  #include "libavutil/dict.h"
  #include "libavutil/log.h"
-@@ -46,6 +47,10 @@
-     const char *protocol_whitelist;
-     const char *protocol_blacklist;
+@@ -49,6 +50,10 @@
      int min_packet_size;        /**< if non zero, the stream is packetized with this min packet size */
+     struct AVFormatContext *avfc; /**< the AVFormatContext that opened this URLContext, or NULL for standalone use */
+     int prefer_libcurl;         /**< route http(s) opens through the libcurl protocol */
 +    /* Source-private observation owned by this exact transport. Matched
 +     * libavformat rebuild required: never mix old URLContext allocations.
 +     * No AVOption/public getter, live handle or replay authority. */

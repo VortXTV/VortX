@@ -64,6 +64,12 @@ internal class TrickplayPublication<T> {
         true
     }
 
+    /** Invalidate in-flight crops while retaining the same device-local cache key. */
+    fun discardSheet() = withState {
+        val old = published ?: return@withState
+        if (old.sheet != null) published = Preview(old.request, old.key, null)
+    }
+
     fun snapshot(): Preview<T>? = published
 
     fun isCurrent(request: Request): Boolean = withState {

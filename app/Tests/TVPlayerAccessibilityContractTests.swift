@@ -40,6 +40,76 @@ check.require(
     "the raw Siri Remote options path remains intact"
 )
 
+let refind = section(player, from: "private func refindSourcesAndRetry()", to: "/// Nudge subtitle sync") ?? ""
+let switching = section(player, from: "private func switchStream(", to: "private func nextUntriedStream(") ?? ""
+let admission = section(switching, from: "if let issuedToken {\n            if loadFailed", to: "bindIncomingTransportIntent(to: issuedToken)") ?? ""
+check.require(
+    player.contains("if showingFailure { loadErrorOverlay }")
+        && player.contains("loadFailed && !showOptions && !refinding")
+        && remoteHandling.contains("guard showOptions else { handleFailurePress(type); return }")
+        && !remoteHandling.contains("loadFailed = false") && !refind.contains("loadFailed = false")
+        && player.contains("return !isEpisodePlaybackContext && sourceTargetMeta?.type == \"movie\" && stream.needsMovieFile")
+        && player.contains("guard !loadFailed else { return }")
+        && admission.contains("loadFailed = false")
+        && switching.components(separatedBy: "loadFailed = false").count == 2,
+    "browsing, re-finding, backing out and a refused issue leave the failed load parked until a new token"
+)
+let refindTarget = section(player, from: "private var refindTarget:", to: "private var sourcesExhausted:") ?? ""
+let issued = section(player, from: "private func admitEpisodeResolutionIfCurrent()", to: "private func invalidateEpisodeResolution()") ?? ""
+check.require(
+    issued.contains("failedEpisodeResolutionTarget = nil")
+        && player.contains("private var sourceTargetMeta: PlaybackMeta? { pendingAdvance?.meta ?? curMeta }")
+        && refindTarget.contains("let target = sourceTargetMeta")
+        && player.contains("refindTarget != nil && !hasManualAlternative(in: sourcePanelGroups)")
+        && refind.contains("let m = refindTarget")
+        && refind.contains("sourceTargetMeta?.libraryId == m.libraryId && sourceTargetMeta?.videoId == m.videoId")
+        && refind.contains("sameTarget: sameTarget()")
+        && refind.contains("refinding && sameTarget()")
+        && refind.contains("!leftPlayback, refinding, sameTarget()")
+        && refind.contains("retainEpisodeSources(groups, titleID: m.libraryId, videoID: m.videoId")
+        && !refind.contains("curMeta"),
+    "a failed issued Next re-finds and retains the incoming episode until its first frame publishes the new identity"
+)
+let rejected = section(switching, from: "guard let issuedToken else {", to: "pendingAdvance?.loadToken = issuedToken") ?? ""
+let noRestoration = section(rejected, from: "if restoreSupersededAdvance() { return false }", to: "presentTerminalLoadFailure()") ?? ""
+check.require(
+    player.contains("let retryVideo: CoreVideo")
+        && player.contains("pendingAdvance = PendingEpisodeAdvance(\n            meta: newMeta,\n            retryVideo: v,")
+        && rejected.contains("if let priorPending, priorPending.issued, !priorPending.terminal")
+        && rejected.contains("pendingAdvance = priorPending")
+        && noRestoration.contains("failedEpisodeResolutionTarget = priorPending.retryVideo")
+        && switching.contains("failedEpisodeResolutionTarget = pending.retryVideo")
+        && player.contains("play(episode: target, origin: .retry)"),
+    "a refused replacement after an issued Next fails before first frame retries that exact episode unless a live load was restored"
+)
+let opening = section(player, from: "private func openPanel(", to: "private func closePanel()") ?? ""
+let closing = section(player, from: "private func closePanel()", to: "private func refreshTracks()") ?? ""
+let resolving = section(player, from: "private func resolveAndSwitchStream(", to: "private func resetRuntimeForIssuedSourceSwitch(") ?? ""
+check.require(
+    remoteHandling.contains("case .quality where loadFailed:")
+        && remoteHandling.contains("openPanel(.sources, preferredAccessibilityID: \"sources.quality\")")
+        && opening.contains("if showOptions && panelKind != kind && cancelPanelSelection() { return }")
+        && opening.contains("failedEpisodeResolutionTarget == nil && sourcePanel")
+        && closing.contains("showOptions = false")
+        && closing.contains("return true")
+        && closing.contains("cancelPanelSelection()") && closing.contains("movieFiles.cancel()")
+        && closing.contains("TVSourcePanelPolicy.cancelSelection(")
+        && closing.contains("failEpisodeResolutionIfCurrent(")
+        && resolving.contains("guard !Task.isCancelled, admitsSourcePanelRow")
+        && resolving.contains("sourceResolutionTask = nil\n            if !switchStream("),
+    "Back and panel transitions retire late choices without cancelling a successful issue or an unrelated episode"
+)
+check.require(
+    player.contains("!stillWatching && !showStreamQR && !loadFailed")
+        && player.contains("if showingFailure || refinding { return failureAccessibilityItems }")
+        && player.contains("if showingFailure || refinding { return failureAction.id }")
+        && player.contains("if showingFailure || refinding {")
+        && player.contains("case \"failure.retry\": handlePress(.playPause)")
+        && player.contains("case \"failure.back\": handlePress(.menu)")
+        && player.contains("default: handlePress(.select)"),
+    "the failed player exposes only the visible recovery actions and no swipe-to-play controls"
+)
+
 let sourceRows = section(player, from: "private func sourceRows()", to: "private func playerSettingsRows()") ?? ""
 check.require(
     sourceRows.contains("accessibilityID: \"sources.audio\"")

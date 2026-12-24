@@ -64,6 +64,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,7 +74,10 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -100,10 +104,12 @@ import com.vortx.android.ui.theme.LocalVortXColors
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.artworkFill
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.dialogControl
 import com.vortx.android.ui.theme.glassButtonColors
 import com.vortx.android.ui.theme.rememberGlassOpaque
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -154,7 +160,8 @@ internal fun WatchPartyPanel(session: WatchPartyClientSession, localVideo: Strin
     exitForTitle: () -> Unit = {}, onDismiss: () -> Unit) {
     val state by session.state.collectAsStateWithLifecycle()
     if (state.endNotice == EndNotice.PENDING) {
-        AlertDialog(onDismissRequest = onDismiss, properties = secureDialog, title = { Text("Ending Watch Party…") },
+        AlertDialog(onDismissRequest = onDismiss, properties = secureDialog,
+            containerColor = VortXTheme.colors.canvas, title = { Text("Ending Watch Party…") },
             text = { Text("You’ve disconnected. Waiting for confirmation that the party ended for everyone.") },
             confirmButton = { TextButton(onClick = onDismiss) { Text(if (localVideo.isEmpty()) "Close" else "Back to video") } })
         return
@@ -208,6 +215,7 @@ internal fun WatchPartyPanel(session: WatchPartyClientSession, localVideo: Strin
         return
     }
     AlertDialog(
+        containerColor = VortXTheme.colors.canvas,
         onDismissRequest = ::dismiss,
         properties = secureDialog,
         title = { Text(when { leaving -> "End Watch Party?"; takingBreak -> "Take a break?"; else -> "Watch Party" }) },
@@ -261,11 +269,13 @@ private fun RoomAction(label: String, modifier: Modifier = Modifier, enabled: Bo
         return
     }
     var focused by remember { mutableStateOf(false) }
-    val ink = if (chat) VortXTheme.colors.textPrimary else Color.White
+    val colors = VortXTheme.colors
+    val control = if (chat) null else colors.dialogControl()
+    val ink = control?.ink ?: colors.textPrimary
     Button(onClick, modifier.heightIn(min = 48.dp).onFocusChanged { focused = it.isFocused }, enabled,
         colors = ButtonDefaults.buttonColors(
-            containerColor = VortXTheme.colors.control,
-            disabledContainerColor = VortXTheme.colors.control,
+            containerColor = control?.fill ?: colors.control,
+            disabledContainerColor = colors.control,
             contentColor = ink,
         ),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
@@ -283,6 +293,7 @@ internal fun TvPartyRoomContent(role: String, back: String, onBack: () -> Unit, 
     val safeFocus = remember { FocusRequester() }
     CompositionLocalProvider(LocalTvRoom provides true) {
         Surface(
+            color = VortXTheme.colors.canvas,
             modifier = Modifier.widthIn(max = 1_120.dp).heightIn(max = 640.dp)
                 .fillMaxWidth(0.9f).fillMaxHeight(0.9f),
             shape = MaterialTheme.shapes.extraLarge,
@@ -308,7 +319,14 @@ internal fun TvPartyRoomContent(role: String, back: String, onBack: () -> Unit, 
                 }
             }
         }
-        LaunchedEffect(safeFocus) { safeFocus.requestFocus() }
+        // The window can gain focus in touch mode, before its buttons accept the remote.
+        // Only request once so navigation and returning from a child dialog keep their focus.
+        val window = LocalWindowInfo.current
+        val input = LocalInputModeManager.current
+        LaunchedEffect(safeFocus) {
+            snapshotFlow { window.isWindowFocused && input.inputMode == InputMode.Keyboard }.first { it }
+            safeFocus.requestFocus()
+        }
     }
 }
 
@@ -427,6 +445,7 @@ private fun PartyLobby(
         } else close()
     }
     AlertDialog(
+        containerColor = VortXTheme.colors.canvas,
         onDismissRequest = ::back,
         properties = secureDialog,
         title = { Text(if (joining) "Join a party" else "Watch Party") },
@@ -489,6 +508,7 @@ private fun PartyLobby(
 private fun PartyReview(localVideo: String, decline: () -> Unit, confirm: () -> Unit) {
     val cancelFocus = remember { FocusRequester() }
     AlertDialog(
+        containerColor = VortXTheme.colors.canvas,
         onDismissRequest = decline,
         properties = secureDialog,
         title = { Text("Review invitation") },
@@ -880,6 +900,7 @@ private fun PartyChatPhone(session: WatchPartyClientSession, view: WatchPartyPho
             val deciding = view.phase == WatchPartyPhone.Phase.APPROVE
             val safeFocus = remember(view.ticket) { FocusRequester() }
             AlertDialog(
+                containerColor = VortXTheme.colors.canvas,
                 onDismissRequest = ::disconnect,
                 properties = secureDialog,
                 title = { Text(if (deciding) "Do the codes match?" else "Connecting your phone…") },
@@ -933,7 +954,8 @@ private fun PartyQrDialog(link: String?, title: String, instructions: String, di
     val safeFocus = remember { FocusRequester() }
     Dialog(onDismissRequest = close,
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, usePlatformDefaultWidth = false)) {
-        Surface(shape = MaterialTheme.shapes.large, modifier = Modifier.padding(16.dp).widthIn(max = 580.dp).fillMaxWidth()) {
+        Surface(color = VortXTheme.colors.canvas, shape = MaterialTheme.shapes.large,
+            modifier = Modifier.padding(16.dp).widthIn(max = 580.dp).fillMaxWidth()) {
             BoxWithConstraints(Modifier.padding(16.dp)) {
                 val details: @Composable () -> Unit = {
                     Text(title, style = MaterialTheme.typography.titleLarge)

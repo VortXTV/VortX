@@ -14,39 +14,7 @@ export type Cue = { readonly startMs: number; readonly endMs: number; readonly t
 
 export type ParsedSubtitle = { readonly format: SubtitleFormat; readonly cues: readonly Cue[] };
 
-/** Read a response body, or null once it is larger than `maxBytes`: a declared length over the bound is
- *  refused without reading, and a streamed body is cancelled as soon as it passes the bound. */
-export async function readCappedBytes(res: Response, maxBytes: number): Promise<Uint8Array | null> {
-  const declared = Number(res.headers.get("content-length") ?? "");
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    void res.body?.cancel().catch(() => undefined);
-    return null;
-  }
-  const reader = res.body?.getReader();
-  if (!reader) {
-    const whole = new Uint8Array(await res.arrayBuffer());
-    return whole.byteLength > maxBytes ? null : whole;
-  }
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      void reader.cancel().catch(() => undefined);
-      return null;
-    }
-    chunks.push(value);
-  }
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return bytes;
-}
+export { readCappedBytes } from "./responseBytes";
 
 // ---- Decoding -----------------------------------------------------------------------------------------
 
@@ -102,8 +70,14 @@ export function subtitleFormat(text: string): SubtitleFormat | null {
   const head = withoutLeadingMark(text);
   if (head.startsWith("<")) return null;
   if (/^WEBVTT(?:[ \t\r\n]|$)/.test(head)) return "vtt";
-  if (ASS_SECTION.test(head)) return "ass";
-  if (SRT_TIMING_ANYWHERE.test(head)) return "srt";
+  // A script heading quoted inside an earlier timed cue is part of that cue.
+  const script = head.search(ASS_SECTION);
+  const timing = head.search(SRT_TIMING_ANYWHERE);
+  if (timing >= 0 && (script < 0 || timing < script)) return "srt";
+  if (script >= 0) {
+    const vtt = head.search(VTT_TIMING_ANYWHERE);
+    if (vtt < 0 || script < vtt) return "ass";
+  }
   return null;
 }
 

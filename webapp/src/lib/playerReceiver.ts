@@ -17,7 +17,7 @@ function directAddress(raw: string): string | undefined {
 }
 
 export function mountReceiver(video: HTMLVideoElement, button: HTMLButtonElement, source: ReceiverSource | undefined,
-  interactive: () => boolean, failed: () => void) {
+  interactive: () => boolean, failed: (message: string) => void) {
   const address = source && directAddress(source.url);
   let disposed = false, blocked = false;
   type Watch = { remote: RemotePlayback; id?: number; available: boolean; pending: boolean };
@@ -87,7 +87,16 @@ export function mountReceiver(video: HTMLVideoElement, button: HTMLButtonElement
       if (watch === active && supported() === active.remote) {
         const reason = (error as Error)?.name;
         if (reason === "SecurityError" || reason === "NotSupportedError") protect();
-        if (reason !== "NotAllowedError" && reason !== "AbortError") failed();
+        // Never display a browser error message. It can contain the media address.
+        switch (reason) {
+          case "AbortError": break;
+          case "NotAllowedError": failed("Casting permission was denied."); break;
+          case "SecurityError": failed("The browser blocked casting for this page."); break;
+          case "NotFoundError": failed("No receiver is available. Check your Wi-Fi."); break;
+          case "NotSupportedError": failed("The browser cannot cast this video. Try an MP4 source."); break;
+          case "NetworkError": failed("The receiver connection failed. Check your Wi-Fi."); break;
+          default: failed("The receiver is unavailable. Try again.");
+        }
       }
     } finally {
       if (watch === active) { active.pending = false; render(); }

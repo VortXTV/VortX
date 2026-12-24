@@ -139,6 +139,43 @@ struct CoreLibState: Decodable, Sendable {
 
 // MARK: Continue-Watching exact-source resume
 
+extension LastStreamStore {
+    /// The actual presented row supplies provenance. A public-looking server or plugin address
+    /// is never replay authority. Keep its episode and release visible for a fresh selection.
+    static func recordPresented(libraryId: String, entry: Entry, profileID: UUID?, source: CoreStream?) {
+        var played = entry
+        // A present but ineligible row must veto any earlier approval for the same URL.
+        played.approvedPublicFile = source == nil ? nil : false
+        if let source, source.vortxProvider != nil || source.mediaServerPlaybackURL != nil ||
+            source.mediaServerSelectionID != nil || source.mediaServerLinkedFile == true ||
+            source.communityPlaybackGrant != nil {
+            played.url = ""
+            played.headers = nil
+            played.linkSavedAt = nil
+            played.debridService = nil
+            played.debridOrigin = nil
+            played.debridFileId = nil
+            played.debridTorrentId = nil
+            played.infoHash = nil
+        } else if let source, let file = WatchPartyCatalog.directMedia(source, episode: entry.episode != nil),
+                  file.absoluteString == entry.url {
+            played.approvedPublicFile = true
+        }
+        // Even a short pause can cross a sign-out, key replacement or add-on removal.
+        // Keep identifiers only, never capture the source row, route or credential snapshot.
+        let owner = CredentialScopeRegistry.shared.capture()
+        let revision = DebridKeys.shared.revision
+        let installation = source?.installedServiceID
+        record(libraryId: libraryId, entry: played, profileID: profileID) {
+            guard CredentialScopeRegistry.shared.isCurrent(owner), DebridKeys.shared.revision == revision else {
+                return false
+            }
+            if let installation { return InstalledDebridAccess.shared.selection(installation) != nil }
+            return true
+        }
+    }
+}
+
 extension LastStreamStore.Entry {
     @MainActor var installedServiceID: UUID? {
         guard let service = debridService.flatMap(DebridService.init(rawValue:)) else { return nil }
@@ -176,7 +213,7 @@ enum CWResume {
     /// reresolved, so the caller keeps its stale-link failover priming. Never throws.
     static func resolvedURL(for entry: LastStreamStore.Entry) async
         -> (url: URL, refreshed: Bool, torrentId: Int?, fileId: Int?) {
-        let stored = URL(string: entry.url)
+        let stored = entry.url.isEmpty ? nil : URL(string: entry.url)
         // A plain direct or peer link does not ask a debrid account for playback.
         guard let serviceRaw = entry.debridService, let service = DebridService(rawValue: serviceRaw) else {
             return (stored ?? URL(fileURLWithPath: "/"), false, nil, nil)
@@ -349,6 +386,29 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     /// `links` instead, the same place CoreMetaItem (the full detail meta) reads them.
     let links: [CoreLink]?
 
+    /// Accept only an explicit keypad number. A malformed optional field must not drop its whole catalog.
+    struct ChannelNumber: Decodable, Sendable {
+        let value: Int?
+        init(from decoder: Decoder) throws {
+            let field = try decoder.singleValueContainer()
+            if let number = try? field.decode(Int.self), (1...9999).contains(number) {
+                value = number
+            } else if let text = try? field.decode(String.self), (1...4).contains(text.utf8.count),
+                      text.utf8.allSatisfy({ (48...57).contains($0) }), let number = Int(text), number > 0 {
+                value = number
+            } else {
+                value = nil
+            }
+        }
+    }
+    var channelNumber: ChannelNumber?
+    var tvgChno: ChannelNumber?
+    var providerNumbers: Set<Int> { Set([channelNumber?.value, tvgChno?.value].compactMap { $0 }) }
+    private enum CodingKeys: String, CodingKey {
+        case id, type, name, poster, posterShape, logo, background, description, releaseInfo, links, channelNumber
+        case tvgChno = "tvg-chno"
+    }
+
     var imdbRating: String? {
         (links ?? []).first { $0.category.caseInsensitiveCompare("imdb") == .orderedSame }?.name
     }
@@ -412,7 +472,11 @@ struct CoreProfile: Decodable {
     let addons: [CoreDescriptor]
 }
 
-struct CoreDescriptor: Decodable, Identifiable {
+struct CoreDescriptor: Decodable, Identifiable, CustomStringConvertible, CustomDebugStringConvertible {
+    // Manifest links can grant access to hosted playlists or include personal add-on keys.
+    var description: String { "CoreDescriptor" }
+    var debugDescription: String { description }
+
     let manifest: CoreManifest
     let transportUrl: String
     let flags: CoreDescriptorFlags?
@@ -604,6 +668,25 @@ struct CoreMetaDetails: Decodable, Sendable {
     /// `[meta_streams, streams]` concat order. The single source every stream surface should walk, so a
     /// meta-embedded HTTP/HLS source is never invisible to a path that only read `streams`.
     var allStreamGroups: [CoreStreamGroup] { (metaStreams ?? []) + streams }
+
+    /// A provider can fail while reloading metadata for an already corrected movie ID.
+    /// Don't let a fallback without a default video replace a pending or usable lookup.
+    func coversMovieLookup(for id: String, type: String, streamID: String, isLive: Bool) -> Bool {
+        guard let selected, selected.metaPath.id == id, selected.metaPath.type == type else { return false }
+        if streams.contains(where: { $0.request.path.id == streamID })
+            || metaStreams?.contains(where: { $0.request.path.id == streamID }) == true { return true }
+        guard !isLive, selected.liveProvider == nil, type == "movie", selected.metaPath.resource == "meta",
+              !id.isEmpty, !id.hasPrefix("tt"), streamID == id,
+              let path = selected.streamPath, path.resource == "stream", path.type == type,
+              !path.id.isEmpty, path.id != id, let movie = meta, movie.id == id, movie.type == type,
+              movie.behaviorHints?.defaultVideoId?.isEmpty != false,
+              movie.behaviorHints?.hasScheduledVideos != true, (movie.videos?.count ?? 0) <= 1 else { return false }
+        return allStreamGroups.contains { group in
+            let request = group.request.path
+            return request.resource == path.resource && request.type == type && request.id == path.id
+                && (group.content?.isLoading == true || group.content?.ready?.isEmpty == false)
+        }
+    }
 
     /// First fully-loaded meta, chosen by the user's ADD-ON PRIORITY order rather than the engine's raw
     /// `profile.addons` order. The catalog list, Home board and add-on list are display-sorted by the
@@ -862,6 +945,13 @@ struct CoreMetaItem: Decodable, Sendable {
     /// `CoreStreamBehaviorHints`. Live/EPG add-ons set `hasScheduledVideos` here to flag that
     /// `videos[]` is a now/next schedule rather than an episode list. Optional so sparse add-ons decode.
     let behaviorHints: CoreMetaBehaviorHints?
+    private let castRows, actors, actor, director, directorRows, writer, writerRows: CreditRows?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, type, name, poster, background, logo, description, releaseInfo, runtime
+        case links, videos, trailerStreams, behaviorHints, actors, actor, director, writer
+        case castRows = "cast", directorRows = "directors", writerRows = "writers"
+    }
 
     /// A title ID is not a version of its metadata. A higher-priority add-on can finish later with
     /// artwork or an episode inventory that the first response lacked. Compare the visible payload
@@ -871,6 +961,7 @@ struct CoreMetaItem: Decodable, Sendable {
             && poster == other.poster && background == other.background && logo == other.logo
             && description == other.description && releaseInfo == other.releaseInfo
             && runtime == other.runtime && links == other.links && videos == other.videos
+            && castCredits == other.castCredits && directors == other.directors && writers == other.writers
             && trailerStreams == other.trailerStreams
             && behaviorHints == other.behaviorHints
     }
@@ -927,13 +1018,75 @@ struct CoreMetaItem: Decodable, Sendable {
         (links ?? []).first { $0.category.caseInsensitiveCompare("imdb") == .orderedSame }?.name
     }
 
-    /// Credits, read from `links` where the engine serializes them as named link categories (each name
-    /// is one person). Accept singular and plural spellings, since add-ons differ. Empty when absent.
-    var cast: [String] { credits("cast", "actors", "actor") }
-    var directors: [String] { credits("director", "directors") }
-    var writers: [String] { credits("writer", "writers") }
-    private func credits(_ categories: String...) -> [String] {
-        (links ?? []).filter { categories.contains($0.category.lowercased()) }.map(\.name)
+    // Only display text belongs to a credit. An add-on cannot supply a person route or a headshot.
+    struct Credit: Equatable, Sendable {
+        let name: String
+        let character: String?
+
+        static func text(_ raw: String?) -> String? {
+            guard let raw, raw.utf8.count <= 160 else { return nil }
+            let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty, value.lowercased() != "null",
+                  !value.contains("://"), !value.hasPrefix("/"),
+                  value.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*:|[<>@\\]"#, options: .regularExpression) == nil,
+                  value.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+            return value
+        }
+
+        private enum Key: CodingKey { case name, character, role, roles }
+        static func read(_ decoder: Decoder) -> Credit? {
+            if let raw = try? decoder.singleValueContainer().decode(String.self) {
+                return text(raw).map { Credit(name: $0, character: nil) }
+            }
+            guard let row = try? decoder.container(keyedBy: Key.self),
+                  let name = text(try? row.decode(String.self, forKey: .name)) else { return nil }
+            var character = text(try? row.decode(String.self, forKey: .character))
+                ?? text(try? row.decode(String.self, forKey: .role))
+            if character == nil, var roles = try? row.nestedUnkeyedContainer(forKey: .roles),
+               !roles.isAtEnd, let first = try? roles.nestedContainer(keyedBy: Key.self) {
+                character = text(try? first.decode(String.self, forKey: .character))
+            }
+            return Credit(name: name, character: character)
+        }
+    }
+
+    private struct CreditRows: Decodable, Equatable, Sendable {
+        let rows: [Credit]
+        init(from decoder: Decoder) throws {
+            guard var list = try? decoder.unkeyedContainer() else {
+                rows = Credit.read(decoder).map { [$0] } ?? []
+                return
+            }
+            var people: [Credit] = []
+            while list.currentIndex < 128, !list.isAtEnd, let row = try? list.superDecoder() {
+                if let entry = Credit.read(row) { people.append(entry) }
+            }
+            rows = people
+        }
+    }
+
+    var castCredits: [Credit] { credits([castRows, actors, actor], ["cast", "actors", "actor"]) }
+    var cast: [String] { castCredits.map(\.name) }
+    var directors: [String] { credits([director, directorRows], ["director", "directors"]).map(\.name) }
+    var writers: [String] { credits([writer, writerRows], ["writer", "writers"]).map(\.name) }
+
+    private func credits(_ fields: [CreditRows?], _ categories: Set<String>) -> [Credit] {
+        var people: [Credit] = []
+        var indices: [String: Int] = [:]
+        func add(_ credit: Credit) {
+            if let index = indices[credit.name] {
+                if people[index].character == nil, credit.character != nil { people[index] = credit }
+            } else if people.count < 64 {
+                indices[credit.name] = people.count
+                people.append(credit)
+            }
+        }
+        for field in fields { field?.rows.forEach(add) }
+        for link in (links ?? []).prefix(256) where categories.contains(link.category.lowercased()) {
+            guard let name = Credit.text(link.name) else { continue }
+            add(Credit(name: name, character: link.character))
+        }
+        return people
     }
 
     /// The first trailer's YouTube id, if the meta carries a playable YouTube trailer. Stremio metas
@@ -1041,10 +1194,19 @@ struct CoreLink: Decodable, Equatable, Sendable {
     let category: String
     let url: String?
 
-    private enum CodingKeys: String, CodingKey { case name, category, url }
+    let character: String?
+    private enum CodingKeys: String, CodingKey { case name, category, url, character, role }
     init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
         // Add-on links are untrusted: a malformed row must not erase all otherwise-valid links.
+        guard let c = try? decoder.container(keyedBy: CodingKeys.self) else {
+            name = ""
+            category = ""
+            url = nil
+            character = nil
+            return
+        }
+        character = CoreMetaItem.Credit.text(try? c.decode(String.self, forKey: .character))
+            ?? CoreMetaItem.Credit.text(try? c.decode(String.self, forKey: .role))
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
         category = (try? c.decode(String.self, forKey: .category)) ?? ""
         url = try? c.decode(String.self, forKey: .url)
@@ -1976,7 +2138,7 @@ extension CoreStream {
         }
     }
 
-    static func declaresArchive(_ raw: [String: Any]) -> Bool {
+    static func declaresArchive<Value>(_ raw: [String: Value]) -> Bool {
         archiveKeys.contains { raw[$0.0.rawValue] != nil }
     }
 
@@ -2131,6 +2293,31 @@ struct CoreStreamSourceGroup: Identifiable, Equatable, Sendable {
     let id: String
     let addon: String
     let streams: [CoreStream]
+
+    func appendingDistinct(_ incoming: [CoreStream]) -> Self {
+        // Preserve duplicates already in the first response. This index narrows the candidates.
+        // Full equality preserves different grants and hints even on a collision.
+        func bucket(_ row: CoreStream) -> Int {
+            var hasher = Hasher()
+            hasher.combine(row.url)
+            hasher.combine(row.infoHash)
+            hasher.combine(row.fileIdx)
+            hasher.combine(row.nzbUrl)
+            hasher.combine(row.name)
+            hasher.combine(row.description)
+            hasher.combine(row.behaviorHints?.proxyHeaders?.request)
+            return hasher.finalize()
+        }
+        var merged = streams
+        var indices = Dictionary(grouping: streams.indices) { bucket(streams[$0]) }
+        for row in incoming {
+            let key = bucket(row)
+            if indices[key]?.contains(where: { merged[$0] == row }) == true { continue }
+            indices[key, default: []].append(merged.count)
+            merged.append(row)
+        }
+        return Self(id: id, addon: addon, streams: merged)
+    }
 }
 
 /// A source instance's configured identity plus its human label. Labels remain the pin/sticky contract;

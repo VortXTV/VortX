@@ -199,6 +199,49 @@ private enum EpisodeReturnIdentityPolicyTests {
                 && receipt.closedAttempt == nil
         )
 
+        // A manual recovery is a new page. The outgoing first-frame receipt still owns ordinary Back.
+        typealias Target = FailedEpisodeSourceTarget
+        let first = Target.Row(id: "E1", season: 2, episode: 1)
+        let next = Target.Row(id: "next-provider-id", season: 2, episode: 2)
+        let changed = Target.Row(id: "next-provider-id", season: 2, episode: 3)
+        let alias = Target.Row(id: "other", season: 2, episode: 2)
+        let request = Target(titleID: "series", videoID: next.id, rows: [first, next])
+        check("the page selects the failed episode using its real video ID even after the catalog reorders",
+              request?.index(in: [next, first]) == 0 && request?.index(in: [first, next]) == 1)
+        check("a different episode at the same coordinate cannot inherit the request",
+              request?.index(in: [first, alias]) == nil && request?.index(in: [changed]) == nil)
+        check("duplicate coordinates or video IDs are ambiguous at capture or lookup",
+              request?.index(in: [first, next, alias]) == nil && request?.index(in: [next, changed]) == nil
+              && Target(titleID: "series", videoID: next.id, rows: [next, alias]) == nil
+              && Target(titleID: "series", videoID: next.id, rows: [next, next]) == nil)
+        check("an incomplete snapshot cannot fall back to the outgoing file or an empty ID",
+              Target(titleID: "series", videoID: next.id, rows: [first]) == nil
+              && Target(titleID: "series", videoID: "", rows: [first]) == nil)
+        let opaque = Target.Row(id: next.id, season: nil, episode: nil)
+        check("the failed player's exact coordinates survive an incomplete catalog row",
+              Target(titleID: "series", videoID: next.id, rows: [opaque], attempted: [next])?.video == next)
+        check("a changed opaque episode coordinate is refused in either direction",
+              Target(titleID: "series", videoID: next.id, rows: [changed], attempted: [next]) == nil
+              && Target(titleID: "series", videoID: next.id, rows: [next], attempted: [changed]) == nil)
+        check("conflicting attempts, an alias and a stale ID in a nonempty catalog are not recovery evidence",
+              Target(titleID: "series", videoID: next.id, rows: [opaque], attempted: [next, changed]) == nil
+              && Target(titleID: "series", videoID: next.id, rows: [opaque, alias], attempted: [next]) == nil
+              && Target(titleID: "series", videoID: next.id, rows: [first], attempted: [next]) == nil)
+        check("the issued launch is sufficient before the initial inventory arrives",
+              Target(titleID: "series", videoID: next.id, rows: [], attempted: [next])?.video == next)
+        let special = Target.Row(id: "bonus", season: 0, episode: 1)
+        check("an exact special can be recovered across the season boundary",
+              Target(titleID: "series", videoID: special.id, rows: [first, special])?.index(in: [special]) == 0)
+        check("a fresh prepared launch can recover its own episode without borrowing an old source panel",
+              Target.failure(resolution: nil, issued: nil, preparedLaunch: "E2", current: "E2", hasAlternates: false) == "E2"
+              && Target.failure(resolution: nil, issued: nil, preparedLaunch: "E1", current: "E2", hasAlternates: false) == nil
+              && Target.failure(resolution: nil, issued: nil, preparedLaunch: "E2", current: "E2", hasAlternates: true) == nil)
+        check("failed or issued E2 wins over E1, even when E1 has alternatives",
+              Target.failure(resolution: "E2", issued: nil, preparedLaunch: "E1", current: "E1", hasAlternates: true) == "E2"
+              && Target.failure(resolution: nil, issued: "E2", preparedLaunch: "E1", current: "E1", hasAlternates: true) == "E2")
+        check("a conflicting issued episode never wins by accident",
+              Target.failure(resolution: "E3", issued: "E2", preparedLaunch: nil, current: "E1", hasAlternates: false) == nil)
+
         if failures > 0 {
             print("FAILED: \(failures)")
             exit(1)

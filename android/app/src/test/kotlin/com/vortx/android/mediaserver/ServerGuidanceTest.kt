@@ -234,11 +234,12 @@ class ServerGuidanceTest {
 
     @Test fun plexDiscoveryKeepsCredentialEchoesOutOfNamesAndSavedConnectionDetails() = runBlocking {
         for (token in listOf(secret, "server-key")) {
-            val replies = Replies(200 to resources(name = "Server $token"), 200 to "{}")
+            val replies = Replies(200 to resources(name = "Server $token"),
+                200 to """{"MediaContainer":{"machineIdentifier":"machine"}}""")
             val found = PlexClient.discoverServers(secret, "device", { true }, MediaServerHttp(replies.calls))
             assertEquals("Plex", found.single().name)
             assertEquals(listOf("plex.tv", "fixture.invalid"), replies.requests.map { it.url.host })
-            assertEquals("server-key", replies.requests.last().header("X-Plex-Token"))
+            assertNull(replies.requests.last().header("X-Plex-Token"))
             for (unsafe in listOf(resources(machine = token), resources(uri = "$root/$token"))) {
                 val reject = Replies(200 to unsafe)
                 assertTrue(PlexClient.discoverServers(secret, "device", { true }, MediaServerHttp(reject.calls)).isEmpty())

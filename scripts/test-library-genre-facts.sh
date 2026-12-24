@@ -28,7 +28,8 @@ function member(source, marker) {
 const models = fs.readFileSync('app/SourcesShared/CoreModels.swift', 'utf8');
 const resource = fs.readFileSync('app/SourcesShared/VortxResourceBridge.swift', 'utf8');
 const combined = ['import Foundation', member(resource, 'indirect enum VortxJSON:'),
-  member(models, 'struct CoreMeta:'), member(models, 'struct CoreLink:')].join('\n');
+  member(models, 'struct CoreMeta:'), member(models, 'struct CoreLink:'),
+  `enum CoreMetaItem { ${member(models, 'struct Credit: Equatable, Sendable {')} }`].join('\n');
 fs.writeFileSync(out + '/ProductionModels.swift', combined);
 NODE
 swiftc -swift-version 6 "$genre_dir/ProductionModels.swift" \

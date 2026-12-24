@@ -117,6 +117,48 @@ class SourcePinInstallationTest {
         }
     }
 
+    @Test fun legacyCollisionsExplainHowToReplaceOnlyTheEffectivePinUntilTheViewerChooses() {
+        val old = JSONObject().put("addon", "SAME").put("quality", "1080p").put("bingeGroup", "show123")
+        val global = JSONObject().put("addon", "provider.INVALID").put("quality", "720p")
+        values[key] = JSONObject().put("entry", JSONObject().put(active.metaId, old)).put("global", global).toString()
+        val before = values.toMap()
+        val pins = store()
+        val legacy = requireNotNull(pins.effectivePin(active))
+        // The second installation may be disabled, filtered out or still waiting for its first row.
+        assertEquals("Pin for this show", SourcePinStore.repinAction(legacy, listOf(a), active.entryNoun))
+        assertEquals("Pin everywhere", SourcePinStore.repinAction(pins.effectivePin(null), listOf(b), "movie"))
+        assertTrue(groups.none { SourcePinStore.matches(it.streams.single(), it.pinOrigin, legacy) })
+        assertEquals(before, values)
+
+        pins.pin(second, b, SourcePinScope.ENTRY, active)
+        val fresh = requireNotNull(store().effectivePin(active))
+        assertNull(SourcePinStore.repinAction(fresh, groups, active.entryNoun))
+        assertFalse(SourcePinStore.matches(first, a.pinOrigin, fresh))
+        assertTrue(SourcePinStore.matches(second, b.pinOrigin, fresh))
+        assertFalse(SourcePinStore.matches(second.copy(bingeGroup = "different"), b.pinOrigin, fresh))
+        assertEquals("Pin everywhere", SourcePinStore.repinAction(store().effectivePin(null), groups, "movie"))
+    }
+
+    @Test fun aMissingSimilarUnusableOrForeignNameNeverRequestsAReplacement() {
+        val old = ResolvedPin(SourcePin("Same", "1080p", ""), SourcePinScope.ENTRY, viewer)
+        val near = SourcePinOrigin.installed(viewer, listOf(descriptor(one, "SAME"), descriptor(two, "Same Plus")))
+        val unique = a.copy(pinOrigin = near.getValue(one))
+        assertTrue(SourcePinStore.matches(first, unique.pinOrigin, old))
+        assertNull(SourcePinStore.repinAction(old, listOf(unique), "movie"))
+        assertNull(SourcePinStore.repinAction(null, groups, "movie"))
+        assertNull(SourcePinStore.repinAction(old.copy(pin = old.pin.copy(addon = "Missing")), groups, "movie"))
+        assertNull(SourcePinStore.repinAction(old.copy(pin = old.pin.copy(installation = "")), groups, "movie"))
+        assertNull(SourcePinStore.repinAction(old.copy(profile = "other"), groups, "movie"))
+        assertNull(SourcePinStore.repinAction(old, listOf(a.copy(pinOrigin = null)), "movie"))
+        val archive = first.copy(archive = StreamSource.Archive(0, null, listOf(1L)))
+        assertNull(SourcePinStore.repinAction(old, listOf(a.copy(streams = listOf(archive))), "movie"))
+        assertEquals("Pin for this movie", SourcePinStore.repinAction(old, listOf(b), "movie"))
+        val explicit = old.copy(pin = old.pin.copy(installation = a.pinOrigin!!.token(viewer)))
+        assertNull(SourcePinStore.repinAction(explicit, groups, "movie"))
+        assertTrue(SourcePinStore.matches(first, a.pinOrigin, explicit))
+        assertFalse(SourcePinStore.matches(first.copy(title = "720p"), a.pinOrigin, explicit))
+    }
+
     @Test fun changingBetweenIdenticalLabelsUpdatesBestAndOrderOnAnAlreadyOpenList() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val torbox = TorBoxSearchSource(scope = scope, fetchStreams = { _, _, _, _ -> error("Unexpected provider") })

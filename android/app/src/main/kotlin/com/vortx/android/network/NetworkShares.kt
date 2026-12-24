@@ -186,15 +186,29 @@ object NetworkSharePolicy {
             factory.newDocumentBuilder().parse(InputSource(StringReader(xml)))
         }.getOrNull() ?: return null
         val top = document.documentElement ?: return null
-        if (localName(top) != "multistatus") return null
-        val responses = top.getElementsByTagNameNS("*", "response")
-        return (0 until responses.length).mapNotNull { index ->
-            val response = responses.item(index) as? Element ?: return@mapNotNull null
-            val href = firstText(response, "href") ?: return@mapNotNull null
-            val folder = response.getElementsByTagNameNS("*", "collection").length > 0
+        if (top.localName != "multistatus" || (!top.namespaceURI.isNullOrEmpty() && top.namespaceURI != "DAV:")) return null
+        return top.davChildren("response").mapNotNull { response ->
+            val status = response.successful()
+            if (status == false) return@mapNotNull null
+            val href = response.davChildren("href").firstNotNullOfOrNull { it.scalar() } ?: return@mapNotNull null
+            val blocks = response.davChildren("propstat").map { it to it.successful() }
+            // Some NAS listings omit all propstat statuses. Never mix those properties with
+            // explicitly reported success or failure in the same response.
+            val legacy = blocks.all { it.second == null }
+            val properties = blocks.filter { it.second ?: legacy }.flatMap { it.first.davChildren("prop") }
+            if (blocks.isNotEmpty() && properties.isEmpty()) return@mapNotNull null
+            // A legacy Nextcloud folder has a trailing slash and a direct collection marker.
+            val bareFolder = blocks.isEmpty() && status == null && href.endsWith('/') &&
+                response.davChildren("collection").isNotEmpty()
+            val folder = bareFolder || properties.any { prop ->
+                prop.davChildren("resourcetype").any { it.davChildren("collection").isNotEmpty() }
+            }
             val url = child(href, directory, root, folder) ?: return@mapNotNull null
-            val name = firstText(response, "displayname")?.takeIf { it.isNotEmpty() } ?: lastComponent(url)
-            NetworkShareEntry(name, url, folder, firstText(response, "getcontentlength")?.toLongOrNull())
+            val name = properties.firstNotNullOfOrNull { it.davChildren("displayname").firstOrNull()?.scalar() }
+            val length = properties.firstNotNullOfOrNull {
+                it.davChildren("getcontentlength").firstOrNull()?.scalar()?.toLongOrNull()?.takeIf { size -> size >= 0 }
+            }
+            NetworkShareEntry(name ?: lastComponent(url), url, folder, length)
         }
     }
 
@@ -264,11 +278,29 @@ object NetworkSharePolicy {
         return uri.path.orEmpty().trimEnd('/').substringAfterLast('/').ifEmpty { uri.host.orEmpty() }
     }
 
-    private fun localName(element: Element): String = (element.localName ?: element.nodeName.substringAfter(':')).lowercase()
+    /** Only direct children in the root's namespace, including entirely unqualified legacy XML. */
+    private fun Element.davChildren(name: String): List<Element> {
+        val children = childNodes
+        return buildList {
+            for (index in 0 until children.length) {
+                val child = children.item(index) as? Element ?: continue
+                if (child.namespaceURI == this@davChildren.namespaceURI && child.localName == name) add(child)
+            }
+        }
+    }
 
-    private fun firstText(element: Element, local: String): String? {
-        val nodes = element.getElementsByTagNameNS("*", local)
-        return if (nodes.length == 0) null else nodes.item(0).textContent?.trim()
+    private fun Element.scalar(): String? {
+        val children = childNodes
+        if ((0 until children.length).any { children.item(it) is Element }) return null
+        return textContent?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private val successStatus = Regex("""HTTP/[0-9]+(?:\.[0-9]+)?[ \t]+2[0-9]{2}(?:[ \t]+[^\r\n]*)?""")
+
+    private fun Element.successful(): Boolean? {
+        val statuses = davChildren("status")
+        if (statuses.isEmpty()) return null
+        return statuses.singleOrNull()?.scalar()?.matches(successStatus) == true
     }
 
     /** Finder-style ordering: digit runs compare by value, so "E2" sorts before "E10". */

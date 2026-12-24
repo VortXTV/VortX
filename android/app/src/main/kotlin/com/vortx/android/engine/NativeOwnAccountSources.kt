@@ -346,7 +346,7 @@ private fun ownUnsigned(value: JSONObject, key: String, max: Long): Long {
  * to decode as base64 beginning with a quote followed by invalid UTF-8. Mask ONLY schema-qualified
  * text slots for credential inspection; keep the exact original response in the sealed source.
  * Unknown fields still undergo the full recursive encoded-carrier scanner. */
-internal fun requireOwnAccountSourceCredentialFree(source: JSONObject) {
+internal fun requireOwnAccountSourceCredentialFree(source: JSONObject, scope: VortxAccountScope? = null) {
     fun literal(value: String): String {
         if (value.trimStart().firstOrNull() in setOf('{', '[', '"')) return value
         val candidate = value.filterNot { it in " \t\r\n" }
@@ -358,24 +358,44 @@ internal fun requireOwnAccountSourceCredentialFree(source: JSONObject) {
         // Valid encoded JSON (including credentials hidden in a title) is still inspected.
         return if (utf8) value else "literal media text!"
     }
-    fun inspect(value: Any?, manifest: Boolean = false): Any? = when (value) {
-        is JSONObject -> JSONObject(value.toString()).also { copy ->
-            val media = (copy.has("_id") || copy.has("id")) && copy.opt("type") in setOf("movie", "series")
-            val manifestShape = manifest && copy.has("id") && copy.has("name") && copy.has("version")
-            val literalFields = if (media) setOf("_id", "id", "type", "name", "poster", "background", "logo", "lastWatched", "v")
-                else if (manifestShape) setOf("id", "name", "version", "description", "logo", "background") else emptySet()
-            for (key in copy.keys().asSequence().toList()) {
-                val child = copy.get(key)
-                if (key in literalFields && child is String) copy.put(key, literal(child))
-                else if (media && key == "state" && child is JSONObject) {
-                    val state = JSONObject(child.toString())
-                    for (field in listOf("video_id", "lastWatched", "watched")) if (state.opt(field) is String) state.put(field, literal(state.getString(field)))
-                    copy.put(key, inspect(state))
-                } else copy.put(key, inspect(child, key == "manifest"))
+    // The sanitizer never mutates its input. Copy a path only when it actually contains
+    // a masked literal, so a full backup doesn't need a second complete library in memory.
+    val mediaFields = setOf("_id", "id", "type", "name", "poster", "background", "logo", "lastWatched", "v")
+    val manifestFields = setOf("id", "name", "version", "description", "logo", "background")
+    val stateFields = setOf("video_id", "lastWatched", "watched")
+    fun inspect(value: Any?, manifest: Boolean = false, state: Boolean = false): Any? = when (value) {
+        is JSONObject -> {
+            val media = (value.has("_id") || value.has("id")) && (value.opt("type") == "movie" || value.opt("type") == "series")
+            val manifestShape = manifest && value.has("id") && value.has("name") && value.has("version")
+            val fields = if (media) mediaFields else if (manifestShape) manifestFields else emptySet()
+            var copy: JSONObject? = null
+            for (key in value.keys()) {
+                if (scope != null) LegacyWatchedBitfieldMigrationEvidence.requireSafeKey(key)
+                val child = value.get(key)
+                val checked = if (child is String && (key in fields || state && key in stateFields)) literal(child)
+                    else inspect(child, key == "manifest", media && key == "state")
+                if (child !== checked) {
+                    if (copy == null) copy = JSONObject().also { out -> value.keys().forEach { out.put(it, value.get(it)) } }
+                    copy.put(key, checked)
+                }
             }
+            copy ?: value
         }
-        is JSONArray -> JSONArray().also { out -> for (index in 0 until value.length()) out.put(inspect(value.get(index))) }
+        is JSONArray -> {
+            var copy: JSONArray? = null
+            for (index in 0 until value.length()) {
+                val child = value.get(index)
+                val checked = inspect(child)
+                if (child !== checked) {
+                    if (copy == null) copy = JSONArray().also { out -> for (i in 0 until value.length()) out.put(value.get(i)) }
+                    copy.put(index, checked)
+                }
+            }
+            copy ?: value
+        }
         else -> value
     }
-    NativeHostDocument.requireCredentialFree(inspect(source) as JSONObject)
+    val inspected = inspect(source) as JSONObject
+    if (scope == null) NativeHostDocument.requireCredentialFree(inspected)
+    else NativeHostDocument.requireAccountCredentialFree(inspected, scope)
 }

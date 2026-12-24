@@ -9,6 +9,8 @@ import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -175,6 +177,7 @@ class CommunityJsAdmissionTest {
         assertFalse(editor.busy)
         assertTrue(requests.isEmpty())
         editor.setAllowed(editor.store.changes.value, true)
+        editor.awaitIdle()
         assertTrue(editor.store.userEnabled)
         turnOff()
         assertTrue(editor.store.userEnabled)
@@ -185,6 +188,234 @@ class CommunityJsAdmissionTest {
         withTimeout(3_000) { while (editor.busy) yield() }
         assertTrue(requests.isEmpty())
         assertEquals(replacement, editor.store.manifestUrl)
+    }
+
+    private suspend fun CommunityJsManifestEditor.awaitIdle() = withTimeout(3_000) {
+        while (busy) yield()
+    }
+
+    @Test fun providerEditsAndLabelsNeverOpenEncryptedPreferencesOnTheCallerThread() = runBlocking {
+        val reader = store()
+        assertEquals(1, reader.install(root).installed)
+        val ui = Thread.currentThread()
+        val blocked = mutableListOf<String>()
+        val disk = object : SharedPreferences by prefs {
+            override fun getString(key: String, defValue: String?): String? {
+                if (Thread.currentThread() === ui) blocked += "read"
+                return prefs.getString(key, defValue)
+            }
+            override fun edit(): SharedPreferences.Editor {
+                if (Thread.currentThread() === ui) blocked += "edit"
+                return prefs.edit()
+            }
+        }
+        val screen = CommunityJsProviderStore({ disk }, { null }, { true }, { viewer }).forSettings()
+        val editor = CommunityJsManifestEditor(screen, this)
+        editor.manifest = root
+        assertTrue(editor.label.isNotBlank())
+        editor.setAllowed(screen.changes.value, true)
+        editor.awaitIdle()
+        assertTrue(reader.userEnabled)
+        for (selected in listOf(false, true)) {
+            editor.select(screen.changes.value, "sample", selected)
+            editor.awaitIdle()
+            assertEquals(selected, reader.installedProviders().single().enabled)
+        }
+        editor.remove(screen.changes.value)
+        editor.awaitIdle()
+        assertTrue(reader.manifestUrl.isEmpty())
+        assertEquals(emptyList<String>(), blocked)
+    }
+
+    @Test fun withdrawingRetiresLiveAndQueuedReadsBeforeStorageAndSurvivesPageCancellation() = runBlocking {
+        val reader = store()
+        val ui = Thread.currentThread()
+        for (action in listOf("disable", "exclude", "remove")) {
+            reader.clear()
+            assertEquals(1, reader.install(root).installed)
+            reader.userEnabled = true
+            val grant = requireNotNull(reader.admission())
+            val entered = CompletableDeferred<Thread>()
+            val release = CountDownLatch(1)
+            val disk = object : SharedPreferences by prefs {
+                override fun edit(): SharedPreferences.Editor {
+                    entered.complete(Thread.currentThread())
+                    if (Thread.currentThread() !== ui) check(release.await(3, TimeUnit.SECONDS))
+                    return prefs.edit()
+                }
+            }
+            val page = Job(coroutineContext[Job])
+            val screen = CommunityJsProviderStore({ disk }, { null }, { true }, { viewer }).forSettings()
+            val editor = CommunityJsManifestEditor(screen, CoroutineScope(coroutineContext + page))
+            val revision = screen.changes.value
+            try {
+                when (action) {
+                    "disable" -> editor.setAllowed(revision, false)
+                    "exclude" -> editor.select(revision, "sample", false)
+                    else -> editor.remove(revision)
+                }
+                assertFalse(reader.current(grant))
+                assertFalse(withTimeout(3_000) { entered.await() } === ui)
+                assertEquals(null, reader.admission())
+                editor.setAllowed(revision, true)
+                viewer = adult.copy(access = Any())
+                assertTrue(store().providers().isEmpty())
+            } finally {
+                page.cancel()
+                release.countDown()
+                withTimeout(3_000) { page.join() }
+                viewer = adult
+            }
+            assertFalse(reader.current(grant))
+            assertTrue(reader.providers().isEmpty())
+            assertFalse(reader.needsRemoval)
+            when (action) {
+                "disable" -> assertFalse(reader.userEnabled)
+                "exclude" -> assertFalse(reader.installedProviders().single().enabled)
+                else -> assertTrue(reader.manifestUrl.isEmpty())
+            }
+        }
+    }
+
+    @Test fun canceledOrReplacedViewerCannotApproveAfterSlowCacheRead() = runBlocking {
+        val reader = store()
+        assertEquals(1, reader.install(root).installed)
+        reader.userEnabled = true
+        reader.setProviderEnabled("sample", false)
+        val ui = Thread.currentThread()
+        for (replace in listOf(true, false)) {
+            val entered = CompletableDeferred<Thread>()
+            val release = CountDownLatch(1)
+            val disk = object : SharedPreferences by prefs {
+                override fun getString(key: String, defValue: String?): String? {
+                    if (key.startsWith("providers:")) {
+                        entered.complete(Thread.currentThread())
+                        if (Thread.currentThread() !== ui) check(release.await(3, TimeUnit.SECONDS))
+                    }
+                    return prefs.getString(key, defValue)
+                }
+            }
+            val page = Job(coroutineContext[Job])
+            val screen = CommunityJsProviderStore({ disk }, { null }, { true }, { viewer }).forSettings()
+            val editor = CommunityJsManifestEditor(screen, CoroutineScope(coroutineContext + page))
+            try {
+                editor.select(screen.changes.value, "sample", true)
+                assertFalse(withTimeout(3_000) { entered.await() } === ui)
+                if (replace) viewer = adult.copy(access = Any()) else page.cancel()
+                release.countDown()
+                editor.awaitIdle()
+                assertEquals(null, editor.message)
+            } finally {
+                page.cancel()
+                release.countDown()
+                withTimeout(3_000) { page.join() }
+                viewer = adult
+            }
+            assertFalse(reader.needsRemoval)
+            assertFalse(reader.installedProviders().single().enabled)
+            assertTrue(reader.providers().isEmpty())
+        }
+    }
+
+    @Test fun approvalLostDuringMarkerCommitRestoresOnlyAnUnchangedEncryptedRecord() = runBlocking {
+        for (mode in listOf("page closed", "access replaced", "cleanup failed", "encrypted write started")) {
+            val journal = LayoutMemoryPreferences()
+            val reader = CommunityJsProviderStore({ prefs }, { download(it) }, { true }, { viewer }, { journal })
+            respond(entry(), entry("peer"))
+            assertEquals(2, reader.install(root).installed)
+            reader.userEnabled = true
+            reader.setProviderEnabled("sample", false)
+            val before = prefs.all
+            val page = Job(coroutineContext[Job])
+            val postWrite = mode == "encrypted write started"
+            val observed = if (postWrite) prefs else journal
+            // The fixture notifies listeners synchronously inside commit, before it returns.
+            val loseAccess = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                if (key != null && observed.contains(key)) {
+                    if (mode == "page closed") page.cancel() else viewer = adult.copy(access = Any())
+                }
+            }
+            val markerStorage = object : SharedPreferences by journal {
+                override fun edit(): SharedPreferences.Editor {
+                    if (mode == "cleanup failed" && journal.all.isNotEmpty()) error("synthetic cleanup failure")
+                    return journal.edit()
+                }
+            }
+            val screen = CommunityJsProviderStore({ prefs }, { null }, { true }, { viewer }, { markerStorage }).forSettings()
+            val editor = CommunityJsManifestEditor(screen, CoroutineScope(coroutineContext + page))
+            try {
+                observed.registerOnSharedPreferenceChangeListener(loseAccess)
+                try {
+                    editor.select(screen.changes.value, "sample", true)
+                    editor.awaitIdle()
+                    assertTrue(page.isCancelled || viewer != adult)
+                } finally {
+                    observed.unregisterOnSharedPreferenceChangeListener(loseAccess)
+                    page.cancel()
+                    withTimeout(3_000) { page.join() }
+                    viewer = adult
+                }
+                if (!postWrite) assertEquals(before, prefs.all)
+                val blocked = mode == "cleanup failed" || postWrite
+                assertEquals(mode, blocked, journal.all.isNotEmpty())
+                assertEquals(mode, blocked, reader.needsRemoval)
+                if (blocked) {
+                    assertTrue(reader.providers().isEmpty())
+                } else {
+                    assertTrue(reader.userEnabled)
+                    assertEquals("peer", reader.providers().single().id)
+                }
+            } finally {
+                reader.clear()
+            }
+        }
+    }
+
+    @Test fun failedAsyncOptOutDeniesReadmissionUntilRemoval() = runBlocking {
+        val reader = store()
+        assertEquals(1, reader.install(root).installed)
+        reader.userEnabled = true
+        val unavailable = object : SharedPreferences by prefs {
+            override fun edit(): SharedPreferences.Editor = error("synthetic write failure")
+        }
+        val screen = CommunityJsProviderStore({ unavailable }, { null }, { true }, { viewer }, { prefs }).forSettings()
+        val editor = CommunityJsManifestEditor(screen, this)
+        try {
+            editor.setAllowed(screen.changes.value, false)
+            editor.awaitIdle()
+            assertTrue(reader.needsRemoval)
+            assertEquals(null, store().admission())
+            reader.userEnabled = true
+            assertTrue(reader.providers().isEmpty())
+        } finally {
+            reader.clear()
+        }
+        assertFalse(reader.needsRemoval)
+        assertFalse(reader.userEnabled)
+    }
+
+    @Test fun supersededDownloadFailureNeverAppearsAgainstNewSettings() = runBlocking {
+        val reader = store()
+        assertEquals(1, reader.install(root).installed)
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val screen = CommunityJsProviderStore({ prefs }, {
+            entered.complete(Unit)
+            check(release.await(3, TimeUnit.SECONDS))
+            null
+        }, { true }, { viewer }).forSettings()
+        val editor = CommunityJsManifestEditor(screen, this)
+        editor.manifest = root
+        editor.action(screen.changes.value).invoke()
+        try {
+            withTimeout(3_000) { entered.await() }
+            reader.clear()
+        } finally {
+            release.countDown()
+        }
+        editor.awaitIdle()
+        assertEquals(null, editor.message)
+        assertTrue(reader.manifestUrl.isEmpty())
     }
 
     @Test fun `settings distinguish saved choices from active providers without fetching`() = runBlocking {
@@ -505,6 +736,119 @@ class CommunityJsAdmissionTest {
         assertTrue(reader.providers().isEmpty())
     }
 
+    @Test fun anIndependentWithdrawalMarkerSurvivesEncryptedStorageFailureAndIsScopedToItsViewer() = runBlocking {
+        val markers = LayoutMemoryPreferences()
+        fun settings(storage: SharedPreferences, journal: SharedPreferences = markers) =
+            CommunityJsProviderStore({ storage }, { download(it) }, { true }, { viewer }, { journal })
+        val blockedStorage = object : SharedPreferences by prefs {
+            override fun edit(): SharedPreferences.Editor = error("synthetic encrypted store failure")
+        }
+        val reader = settings(prefs)
+        try {
+            assertEquals(1, reader.install(root).installed)
+            reader.userEnabled = true
+            settings(blockedStorage).forSettings().userEnabled = false
+            assertTrue(reader.needsRemoval)
+            assertTrue(markers.all.keys.single().matches(Regex("[0-9a-f]{64}")))
+            val restart = settings(LayoutMemoryPreferences(prefs.all.mapValues { it.value }),
+                LayoutMemoryPreferences(markers.all.mapValues { it.value }))
+            viewer = adult.copy(lifetime = Any(), access = Any())
+            assertFalse(restart.userEnabled)
+            assertTrue(restart.providers().isEmpty())
+            viewer = adult.copy(account = "other")
+            assertFalse(restart.needsRemoval)
+            viewer = adult.copy(profile = "other")
+            assertFalse(restart.needsRemoval)
+            viewer = adult
+            restart.clear()
+            assertFalse(restart.needsRemoval)
+            assertTrue(restart.installedProviders().isEmpty())
+        } finally {
+            viewer = adult
+            reader.clear()
+        }
+    }
+
+    @Test fun rejectedWithdrawalKeepsOldEncryptedGrantsBlockedAcrossRestart() = runBlocking {
+        val targets = setOf("enabled", "disabledIds", "providers", "manifest").map(adult::key).toSet()
+        val failing = object : SharedPreferences by prefs {
+            override fun edit(): SharedPreferences.Editor {
+                val base = prefs.edit()
+                return object : SharedPreferences.Editor by base {
+                    private var rejected = false
+                    override fun putBoolean(key: String, value: Boolean) = apply {
+                        rejected = rejected || key in targets
+                        base.putBoolean(key, value)
+                    }
+                    override fun putStringSet(key: String, values: MutableSet<String>?) = apply {
+                        rejected = rejected || key in targets
+                        base.putStringSet(key, values)
+                    }
+                    override fun remove(key: String) = apply {
+                        rejected = rejected || key in targets
+                        base.remove(key)
+                    }
+                    override fun apply() { if (!rejected) base.apply() }
+                    override fun commit(): Boolean = !rejected && base.commit()
+                }
+            }
+        }
+        val settings = CommunityJsProviderStore({ failing }, { null }, { true }, { viewer }).forSettings()
+        val withdrawals = listOf<() -> Unit>({ settings.userEnabled = false },
+            { settings.setProviderEnabled("sample", false) }, { settings.clear() })
+        for (withdraw in withdrawals) {
+            try {
+                assertEquals(1, store().install(root).installed)
+                store().userEnabled = true
+                val grant = requireNotNull(store().admission())
+                val before = prefs.all.keys.toSet()
+                withdraw()
+                assertFalse(store().current(grant))
+                assertTrue(store().needsRemoval)
+                assertFalse(store().userEnabled)
+                assertTrue(prefs.getBoolean(adult.key("enabled"), false))
+                val durable = prefs.all.mapValues { it.value }
+                val marker = (durable.keys - before).single()
+                assertTrue(marker.matches(Regex("[0-9a-f]{64}")))
+                val restored = LayoutMemoryPreferences(durable)
+                val fresh = adult.copy(lifetime = Any(), access = Any())
+                val restarted = CommunityJsProviderStore({ restored }, { error("unexpected fetch") }, { true }, { fresh })
+                assertTrue(restarted.needsRemoval)
+                assertTrue(restarted.providers().isEmpty())
+                assertTrue(restarted.refresh().failed)
+                assertTrue(restarted.managementStatus(emptyList()).contains("until"))
+                restarted.userEnabled = true
+                assertFalse(restarted.userEnabled)
+                restarted.clear()
+                assertFalse(restarted.needsRemoval)
+                assertFalse(restored.contains(marker))
+                assertFalse(restarted.userEnabled)
+            } finally {
+                store().clear()
+            }
+        }
+    }
+
+    @Test fun unreadableRecoveryStorageStillAttemptsWithdrawalAndRetiresLiveReaders() = runBlocking {
+        val reader = store()
+        val unavailable = CommunityJsProviderStore({ prefs }, { null }, { true }, { viewer },
+            { error("synthetic recovery storage failure") })
+        for (withdraw in listOf<() -> Unit>({ unavailable.userEnabled = false },
+            { unavailable.setProviderEnabled("sample", false) }, { unavailable.clear() })) {
+            try {
+                assertEquals(1, reader.install(root).installed)
+                reader.userEnabled = true
+                val previous = requireNotNull(reader.admission())
+                withdraw()
+                assertFalse(reader.current(previous))
+                assertFalse(prefs.getBoolean(adult.key("enabled"), false))
+                assertTrue(reader.managementStatus(emptyList()).contains("before closing"))
+            } finally {
+                reader.clear()
+            }
+        }
+    }
+
     @Test fun `a failed local withdrawal blocks new readers until successful removal`() = runBlocking {
         val broken = object : SharedPreferences by prefs {
             override fun edit(): SharedPreferences.Editor = error("unavailable")
@@ -568,8 +912,12 @@ class CommunityJsAdmissionTest {
             override fun edit(): SharedPreferences.Editor {
                 val base = prefs.edit()
                 return object : SharedPreferences.Editor by base {
+                    // Keep fluent writes on this rejecting editor for both the marker and removal.
+                    override fun putBoolean(key: String, value: Boolean): SharedPreferences.Editor =
+                        apply { base.putBoolean(key, value) }
                     override fun remove(key: String): SharedPreferences.Editor = apply { base.remove(key) }
                     override fun apply() = error("apply interrupted")
+                    override fun commit(): Boolean = false
                 }
             }
         }

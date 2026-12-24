@@ -36,11 +36,7 @@ AETHER_7_53_GRAPH = {
     # checkout fails, the same rule the packaging lane applied for it.
     "libtruehd": ("LibTrueHD", UPSTREAM + "LibTrueHD", None, None),
 }
-# Every package the 7.82.0 graph resolves. FFmpegBuild (the nine AetherLib* frameworks), LibDovi,
-# SMBClient and LibTrueHD are upToNextMinor ranges upstream, so each one is held to its exact commit. The
-# packaging lane binds the same commits (release-packaging-validation.yml, "Resolve Aether packages into this
-# job's owned directory"). Each was the newest tag in its range when read upstream on 2026-12-13; a patch tag
-# published later makes a fresh resolve fail here until it is reviewed, so recheck upstream before any tag.
+# Frozen for Beta 2 candidates .2 through .6, Beta 3 and its artifact-only recovery.
 AETHER_7_82 = {
     "aetherengine": ("AetherEngine", UPSTREAM + "AetherEngine", "7.82.0", "422784f7f1309129537f307decddb29acb093062"),
     "ffmpegbuild": ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "4.1.3", "ed3acf56523c8f8559994484ca5207faee103b0c"),
@@ -51,15 +47,22 @@ AETHER_7_82 = {
     "smbclient": ("SMBClient", "https://github.com/kishikawakatsumi/SMBClient", "0.3.1",
                   "e636c2b2458930770932a36d311ec9d478575b90"),
 }
+# The selected development and packaging graph keeps the exact FFmpegBuild 4.2.2
+# required by AetherEngine 7.85.0. Protected refs keep their own reviewed maps.
+AETHER_7_85 = {
+    **AETHER_7_82,
+    "aetherengine": ("AetherEngine", UPSTREAM + "AetherEngine", "7.85.0", "7e0235fae75e58f2ba6c9ff0fa9aefaca74a5c66"),
+    "ffmpegbuild": ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "4.2.2", "1d079deaf86e1bc54e223951a77920bcb266db05"),
+}
 # Packages AetherEngine reaches only through a trait that is off by default, so they are never linked into
-# VortX. AetherEngine 7.53.0 and 7.82.0 declare LibTrueHD behind their TrueHDObjectAudio trait, and Xcode 26.6
+# VortX. AetherEngine 7.53.0, 7.82.0 and 7.85.0 declare LibTrueHD behind their TrueHDObjectAudio trait, and Xcode 26.6
 # does not resolve it at all (v0.5.7 run 43995790455: every one of its seven resolves lists AetherEngine,
 # FFmpegBuild, LibDovi, SMBClient, GoogleCast and GTMSessionFetcher only). A map lists such a package either
 # with no version and commit (absent only) or with its exact pin (absent or exactly that pin); the receipt
 # records which case was seen. Either way inspect_link_map and inspect_app reject any link of the decoder.
 TRAIT_GATED = {"libtruehd": "TrueHDObjectAudio"}
 # The pins used by app/project.yml.
-CURRENT_PACKAGES = AETHER_7_82
+CURRENT_PACKAGES = AETHER_7_85
 BETA3_REF = "refs/tags/v0.5.8-beta.3"
 BETA3_RECOVERY = BETA3_REF + "-candidate.1"
 PACKAGES_BY_REF = {

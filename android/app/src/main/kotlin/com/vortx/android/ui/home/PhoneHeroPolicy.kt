@@ -35,6 +35,10 @@ internal object PhoneHeroPolicy {
     fun shouldRotate(candidateCount: Int, reducedMotion: Boolean, interactionHeld: Boolean): Boolean =
         candidateCount > 1 && !reducedMotion && !interactionHeld
 
+    /** Lazy layouts can retain a composed item outside the viewport. Require half of the hero on screen. */
+    fun trailerVisible(offset: Int, height: Int, viewportStart: Int, viewportEnd: Int): Boolean =
+        height > 0 && minOf(offset + height, viewportEnd) - maxOf(offset, viewportStart) >= (height + 1) / 2
+
     /** A logo replaces the textual title only while its current URL has not failed to decode/load. */
     fun shouldShowLogo(url: String?, failedForUrl: String?): Boolean =
         !url.isNullOrBlank() && url != failedForUrl

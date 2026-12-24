@@ -10,6 +10,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
@@ -19,43 +20,82 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import com.vortx.android.communityjs.CommunityJsProviderStore
+import com.vortx.android.communityjs.CommunityJsUrlPolicy
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Single pending download for the current settings page. Cancel it when the page or viewer changes. */
 internal class CommunityJsManifestEditor(val store: CommunityJsProviderStore, private val scope: CoroutineScope) {
-    var manifest by mutableStateOf(store.manifestUrl)
-    var message by mutableStateOf<String?>(null)
-        private set
+    data class Choice(val id: String, val name: String, val enabled: Boolean)
+    data class Settings(
+        val revision: Long, val providers: List<Choice>, val blocked: Boolean, val allowed: Boolean,
+        val status: String, val missing: Boolean, val savedUrl: String,
+    )
+
+    private var savedUrl by mutableStateOf("")
+    private var notice by mutableStateOf<Pair<Long, String>?>(null)
+    private var inputUrl by mutableStateOf("")
+    var manifest: String
+        get() = inputUrl
+        set(value) {
+            if (inputUrl != value) notice = null
+            inputUrl = value
+        }
+    val message get() = notice?.takeIf { store.canEdit(it.first) }?.second
     private var download by mutableStateOf<Job?>(null)
-    val busy get() = download != null
-    val label get() = if (busy) "Cancel download" else store.installLabel(manifest)
+    private var edit by mutableStateOf<Job?>(null)
+    val saving get() = edit != null
+    val busy get() = download != null || saving
+    val label get() = if (download != null) "Cancel download" else store.installLabel(manifest, savedUrl)
+
+    // Keep the verified scripts off the composition thread. Only retain their display fields.
+    suspend fun load(revision: Long): Settings? {
+        val snapshot = withContext(Dispatchers.IO) {
+            if (!store.canEdit(revision)) return@withContext null
+            val installed = store.installedProviders()
+            val blocked = store.needsRemoval
+            Settings(revision, installed.map { Choice(it.id, it.name, it.enabled) }, blocked,
+                store.userEnabled, store.managementStatus(installed),
+                !blocked && store.hasMissingExclusions(installed), store.manifestUrl)
+        } ?: return null
+        if (!store.canEdit(revision)) return null
+        if (manifest == savedUrl || (savedUrl.isNotEmpty() && snapshot.savedUrl.isEmpty())) manifest = snapshot.savedUrl
+        savedUrl = snapshot.savedUrl
+        return snapshot
+    }
 
     fun action(revision: Long): () -> Unit {
         val shown = download
         val input = manifest
         return {
-            if (shown === download && input == manifest) {
-                if (shown != null) cancel() else store.editIfCurrent(revision) { submit(input, revision) }
+            if (!saving && shown === download && input == manifest) {
+                if (shown != null) cancel() else if (store.canEdit(revision)) submit(input, revision)
             }
         }
     }
 
     private fun submit(input: String, revision: Long) {
-        message = null
+        notice = null
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                val result = store.install(input, revision)
-                if (download === coroutineContext.job && store.canManage) {
-                    message = result.message
-                    if (!result.failed) manifest = store.manifestUrl
+                val result = withContext(Dispatchers.IO) { store.install(input, revision) }
+                val completed = result.revision ?: return@launch
+                if (download === coroutineContext.job && store.canEdit(completed)) {
+                    if (!result.failed) {
+                        savedUrl = CommunityJsUrlPolicy.manifestUrl(input).orEmpty()
+                        manifest = savedUrl
+                    }
+                    notice = completed to result.message
                 }
             } finally {
                 if (download === coroutineContext.job) download = null
@@ -68,30 +108,46 @@ internal class CommunityJsManifestEditor(val store: CommunityJsProviderStore, pr
     fun cancel() {
         download?.cancel()
         download = null
+        edit?.cancel()
+        notice = null
     }
 
-    fun setAllowed(revision: Long, allowed: Boolean) = store.editIfCurrent(revision) {
-        store.userEnabled = allowed
-    }
+    fun setAllowed(revision: Long, allowed: Boolean) = change(revision, allowed)
 
-    fun select(revision: Long, id: String, selected: Boolean) = store.editIfCurrent(revision) {
-        store.setProviderEnabled(id, selected)
-    }
+    fun select(revision: Long, id: String, selected: Boolean) = change(revision, selected, id)
 
-    fun remove(revision: Long) = store.editIfCurrent(revision) {
+    fun remove(revision: Long) = change(revision, null)
+
+    private fun change(revision: Long, enabled: Boolean?, provider: String? = null) {
+        if (saving || !scope.isActive || !store.canEdit(revision)) return
         cancel()
-        store.clear()
-        manifest = store.manifestUrl
-        message = null
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            edit = coroutineContext.job
+            try {
+                store.edit(revision, enabled, provider)
+            } finally {
+                edit = null
+            }
+        }
+    }
+
+    @Composable
+    fun settings(): Settings? {
+        val revision = store.changes.collectAsState().value
+        var snapshot by remember(this, revision) { mutableStateOf<Settings?>(null) }
+        LaunchedEffect(this, revision) { snapshot = load(revision) }
+        return snapshot?.takeUnless { saving }
     }
 }
 
 @Composable
 internal fun rememberCommunityJsEditor(): CommunityJsManifestEditor {
     val context = LocalContext.current.applicationContext
-    val roster = ProfileStore.sharedOrNull()?.pickerRoster?.collectAsState()?.value
+    val profiles = ProfileStore.sharedOrNull()
+    val roster = profiles?.pickerRoster?.collectAsState()?.value
+    val access = profiles?.preparedPlaybackChanges?.collectAsState()?.value
     val scope = rememberCoroutineScope()
-    val editor = remember(context, roster, scope) {
+    val editor = remember(context, roster, access, scope) {
         CommunityJsManifestEditor(CommunityJsProviderStore(context).forSettings(), scope)
     }
     DisposableEffect(editor) { onDispose { editor.cancel() } }
@@ -105,14 +161,14 @@ internal fun CommunityJsProviderCard(modifier: Modifier = Modifier) {
     val store = editor.store
     if (!store.canManage) return
     // Capture the revision as a value. A delegated read inside a delayed tap would see a newer one.
-    val revision = store.changes.collectAsState().value
+    val settings = editor.settings()
+    if (settings == null) {
+        Text(if (editor.saving) "Saving provider settings…" else "Loading providers…", style = VortXTheme.type.label)
+        return
+    }
+    val (revision, providers, blocked, allowed, status, missing) = settings
     var removePending by remember(store, revision) { mutableStateOf(false) }
     val confirming = removePending
-    val providers = remember(store, revision) { store.installedProviders() }
-    val blocked = remember(store, revision) { store.needsRemoval }
-    val allowed = remember(store, revision) { store.userEnabled }
-    val status = remember(store, revision) { store.managementStatus(providers) }
-    val missing = remember(store, revision) { !blocked && store.hasMissingExclusions(providers) }
     val colors = VortXTheme.colors
 
     SurfaceCard(modifier = modifier.fillMaxWidth()) {
@@ -158,7 +214,7 @@ internal fun CommunityJsProviderCard(modifier: Modifier = Modifier) {
                     },
                 )
             }
-            if (blocked || store.manifestUrl.isNotEmpty()) {
+            if (blocked || settings.savedUrl.isNotEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                     Chip(label = if (removePending) "Confirm removal" else "Remove manifest", selected = false, onClick = {
                         if (confirming) editor.remove(revision)

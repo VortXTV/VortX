@@ -154,6 +154,8 @@ data class StreamLoadUpdate(
     val sourcePublicationId: String? = null,
     /** The same publication just reached its preferred-source deadline. Do not submit its rows again. */
     val selectionOnly: Boolean = false,
+    /** Direct rows may be tapped while this movie's ordinary Watch decision is still pending. */
+    val manualMovieRowsOnly: Boolean = false,
 )
 
 /// The seam between the UI and the engine. The Compose screens depend only on this interface, so the

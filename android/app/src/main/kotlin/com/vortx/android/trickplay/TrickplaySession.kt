@@ -6,6 +6,8 @@ import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.Log
 import com.vortx.android.model.MediaRef
+import com.vortx.android.player.PlaybackOwnerToken
+import com.vortx.android.sources.TrackViewer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,7 +50,11 @@ import java.util.concurrent.ConcurrentHashMap
  * capture the engine cannot produce) silently leaves the viewer with no preview and the pool unchanged.
  * Nothing here can break playback.
  */
-class TrickplaySession(context: Context) {
+class TrickplaySession internal constructor(
+    context: Context,
+    owner: PlaybackOwnerToken?,
+    viewer: TrackViewer?,
+) {
 
     private val context: Context = context.applicationContext
 
@@ -115,36 +121,55 @@ class TrickplaySession(context: Context) {
 
     /** Invalidates every contribution admitted before an opt-out, even if the viewer opts back in later. */
     private val consentGate = TrickplayConsentGate()
+    private val mountGeneration = consentGate.admit()
+    private val sharing = viewer?.takeIf { it.epoch === owner }?.let { PreviewSharing(context, it) }
+    private val permissions = TrickplayPermissions(
+        local = { owner?.isActive == true },
+        read = { CommunityTrickplay.isEnabled(this.context) },
+        upload = { sharing?.enabled() == true && CommunityTrickplay.available() },
+    )
     private val activeRequests = ConcurrentHashMap.newKeySet<CommunityTrickplayRequestControl>()
     private val consentObserver = CommunityTrickplay.observeEnabled(context) { enabled ->
-        if (!enabled) revokeContributionConsent()
+        if (!enabled) {
+            permissions.revokeRead()
+            revokeContributionConsent()
+        }
+    }
+    private val sharingObserver = sharing?.observeWithdrawal {
+        permissions.revokeUpload()
+        revokeContributionConsent()
     }
 
     private fun contributionIsCurrent(generation: Long): Boolean =
-        consentGate.permits(generation) && CommunityTrickplay.isEnabled(context)
+        consentGate.permits(generation) && permissions.canUpload()
 
-    /** Stop active fetch/build/upload work and discard frames that were captured under revoked consent. */
+    /** Withdraw only the affected work. Local seeking and the other permission stay independent. */
     private fun revokeContributionConsent() {
         val revokedRequests = publication.withState {
-            consentGate.revoke()
-            publication.invalidate()
+            if (!permissions.canRead()) publication.discardSheet()
+            if (!permissions.canUpload()) {
+                consentGate.revoke()
+                frames.clear()
+                deferredUpload = null
+                uploadCoordinator.revokeAdmissions()
+            }
+            if (!permissions.local()) {
+                publication.invalidate()
+                resetRetainedState()
+                sourceOwner = null
+                resolution.reset()
+            }
             previewChanged()
-            resetRetainedState()
-            sourceOwner = null
-            resolution.reset()
-            deferredUpload = null
-            uploadCoordinator.revokeAdmissions()
             // Concurrent job-finally removals may shrink this CHM view after a size probe.
             // Iterate its weakly consistent iterator directly; Collection.toList's singleton
             // shortcut can otherwise call next() on an already-empty view.
             val requestsToRevoke = buildList {
                 val requests = activeRequests.iterator()
                 while (requests.hasNext()) add(requests.next())
-            }
-            // Capture before cancellation can deregister an old request in its finally block.
-            // The same monitor excludes new-source admissions until old children are cancelled;
-            // actual network disconnection remains outside this monitor below.
-            scope.coroutineContext.cancelChildren()
+            }.filterNot { it.isActive() }
+            // Snapshot before a cancelled job can deregister itself. The remaining local work
+            // belongs to this player until its original owner retires.
+            if (!permissions.local()) scope.coroutineContext.cancelChildren()
             requestsToRevoke
         }
         // Disconnect only the captured old set, never a request registered after re-enabling.
@@ -166,24 +191,22 @@ class TrickplaySession(context: Context) {
 
     private fun requestControl(request: TrickplayPublication.Request): CommunityTrickplayRequestControl? =
         publication.withState {
-            if (!publication.isCurrent(request) ||
-                !contributionIsCurrent(request.source.consentGeneration)
-            ) return@withState null
-            CommunityTrickplayRequestControl().also { activeRequests += it }
+            if (!publication.isCurrent(request) || !permissions.canRead()) return@withState null
+            CommunityTrickplayRequestControl(permissions::canRead).also { activeRequests += it }
         }
 
     private fun resolutionControl(source: TrickplayPublication.SourceClaim): CommunityTrickplayRequestControl? =
         publication.withState {
-            if (publication.captureSource() !== source || !contributionIsCurrent(source.consentGeneration)) {
+            if (publication.captureSource() !== source || !permissions.canResolve()) {
                 null
             } else {
-                CommunityTrickplayRequestControl().also { activeRequests += it }
+                CommunityTrickplayRequestControl(permissions::canResolve).also { activeRequests += it }
             }
         }
 
     private fun requestIsCurrent(request: TrickplayPublication.Request): Boolean =
         publication.withState {
-            publication.isCurrent(request) && contributionIsCurrent(request.source.consentGeneration)
+            publication.isCurrent(request) && permissions.local()
         }
 
     /**
@@ -207,11 +230,11 @@ class TrickplaySession(context: Context) {
      * needs a runtime estimate plumbed onto `Playable`, which is a metadata-layer change, not a player one.
      */
     fun configure(mediaRef: MediaRef?, durationSeconds: Double) {
-        if (!CommunityTrickplay.isEnabled(context)) return
+        if (!permissions.local()) return
         val ref = mediaRef ?: return
         if (!durationSeconds.isFinite() || durationSeconds <= 0.0) return
         val request = publication.withState {
-            if (!CommunityTrickplay.isEnabled(context)) return@withState null
+            if (!permissions.local()) return@withState null
             publication.configure(
                 identity = TrickplayPublication.SourceIdentity(
                     isSeries = ref.isSeries,
@@ -220,7 +243,7 @@ class TrickplaySession(context: Context) {
                     season = ref.season,
                     episode = ref.episode,
                 ),
-                generation = consentGate.admit(),
+                generation = mountGeneration,
                 bucket = CommunityTrickplay.durationBucket(durationSeconds),
             )
         } ?: return
@@ -251,6 +274,7 @@ class TrickplaySession(context: Context) {
         try {
             if (requestControl != null) {
                 resolved = CommunityTrickplay.resolveImdbId(context, rawId, ref.isSeries, requestControl)
+                    ?.takeIf { requestControl.isActive() }
             }
             if (resolved == null) Log.d(TAG, "tmdb->imdb resolve FAILED for $rawId (session contributes nothing)")
             return resolved
@@ -309,7 +333,7 @@ class TrickplaySession(context: Context) {
         } ?: return
         // The title may have changed while the fetch was in flight; only publish if still current.
         val accepted = publication.withState {
-            if (!requestIsCurrent(request) || contentKey != key ||
+            if (!requestIsCurrent(request) || !requestControl.isActive() || contentKey != key ||
                 !publication.publish(request, key, fetched)
             ) return@withState false
             existingFrameCount = fetched.frameCount
@@ -327,16 +351,17 @@ class TrickplaySession(context: Context) {
      */
     fun previewAt(timeSeconds: Double): Bitmap? {
         val expected = publication.snapshot() ?: return null
-        if (!consentGate.permits(expected.request.source.consentGeneration)) return null
+        if (!permissions.local()) return null
+        val sheet = expected.sheet?.takeIf { permissions.canRead() }
         // Both layers are derived from ONE identity. Neither cropping nor the resident-cache read holds
         // the metadata monitor, and neither performs disk or network I/O.
         // Like Apple, prefer exact community coverage and local captures before an approximate
         // resident community tile. The seek destination stays [timeSeconds], not the tile's time.
-        val result = expected.sheet?.crop(timeSeconds) ?: localCache.previewAt(expected.key, timeSeconds)
-            ?: expected.sheet?.nearestCrop(timeSeconds)
+        val result = sheet?.crop(timeSeconds) ?: localCache.previewAt(expected.key, timeSeconds)
+            ?: sheet?.nearestCrop(timeSeconds)
         return publication.withState {
             if (publication.isCurrent(expected) &&
-                consentGate.permits(expected.request.source.consentGeneration)
+                permissions.local() && (sheet == null || permissions.canRead())
             ) result else null
         }
     }
@@ -350,13 +375,14 @@ class TrickplaySession(context: Context) {
         currentCoroutineContext().ensureActive()
         if (!timeSeconds.isFinite() || timeSeconds < 0.0) return@withContext null
         val expected = publication.snapshot() ?: return@withContext null
+        val sheet = expected.sheet?.takeIf { permissions.canRead() }
         fun isCurrent(): Boolean = publication.withState {
-            publication.isCurrent(expected) && contributionIsCurrent(expected.request.source.consentGeneration)
+            publication.isCurrent(expected) && permissions.local() && (sheet == null || permissions.canRead())
         }
         if (!isCurrent()) return@withContext null
-        val result = expected.sheet?.crop(timeSeconds) ?: localCache.previewAt(expected.key, timeSeconds)
+        val result = sheet?.crop(timeSeconds) ?: localCache.previewAt(expected.key, timeSeconds)
             ?: localCache.loadPreviewAt(expected.key, timeSeconds, ::isCurrent)
-            ?: expected.sheet?.nearestCrop(timeSeconds)
+            ?: sheet?.nearestCrop(timeSeconds)
         currentCoroutineContext().ensureActive()
         publication.withState { if (isCurrent()) result else null }
     }
@@ -372,18 +398,20 @@ class TrickplaySession(context: Context) {
      * not just waste a POST, it would poison other platforms' previews for that title.
      */
     fun recordFrame(jpeg: ByteArray, timeSeconds: Double, videoHeight: Int) {
-        if (!CommunityTrickplay.isEnabled(context)) return
+        if (!permissions.local()) return
         val source = publication.withState {
-            publication.captureSource()?.takeIf { contributionIsCurrent(it.consentGeneration) }
+            publication.captureSource()
         } ?: return
         admissionQueue.enqueue {
-            if (!contributionIsCurrent(source.consentGeneration)) return@enqueue
+            if (!permissions.local()) return@enqueue
             if (!keepFrame(jpeg, timeSeconds)) return@enqueue
             val admitted = publication.withState {
                 if (!publication.isCurrent(source) || sourceOwner !== source ||
-                    !contributionIsCurrent(source.consentGeneration)
+                    !permissions.local()
                 ) return@withState null
                 val key = contentKey ?: return@withState null
+                // A local frame is useful for seeking even when no sharing grant exists.
+                if (!contributionIsCurrent(source.consentGeneration)) return@withState key to null
                 // Remember the source height HERE rather than reading it off the engine at teardown: the
                 // engine is being released around then, and a property read against a destroyed native mpv
                 // handle is a segfault, which no runCatching can save. A frame we hold is proof the engine
@@ -406,10 +434,11 @@ class TrickplaySession(context: Context) {
             }
             admitted?.let { (key, push) ->
                 // Use the key admitted with THIS frame, never a later title's volatile local key.
+                if (!permissions.local()) return@enqueue
                 localCache.store(key, timeSeconds, jpeg)
                 publication.withState {
                     if (publication.isCurrent(source) && sourceOwner === source &&
-                        contributionIsCurrent(source.consentGeneration)
+                        permissions.local()
                     ) previewChanged()
                 }
                 push?.let(::launchUpload)
@@ -587,13 +616,13 @@ class TrickplaySession(context: Context) {
             if (!contributionIsCurrent(push.consentGeneration) || uploadCoordinator.inFlight != push.claim) {
                 null
             } else {
-                CommunityTrickplayRequestControl().also { activeRequests += it }
+                CommunityTrickplayRequestControl { contributionIsCurrent(push.consentGeneration) }
+                    .also { activeRequests += it }
             }
         }
         try {
             if (requestControl == null || !contributionIsCurrent(push.consentGeneration)) return
             outcome = CommunityTrickplay.buildAndUpload(
-                context = context,
                 key = push.key,
                 imdbId = push.imdb,
                 season = push.season,
@@ -605,6 +634,7 @@ class TrickplaySession(context: Context) {
                 canContribute = { contributionIsCurrent(push.consentGeneration) },
                 requestControl = requestControl,
             )
+            if (!requestControl.isActive()) return
             // Honest result labels: a 200 the Worker consciously declined is "rejected(reason)", NOT "failed".
             val label = when (outcome) {
                 is CommunityTrickplay.UploadOutcome.Stored -> "stored"
@@ -621,6 +651,13 @@ class TrickplaySession(context: Context) {
             completeAndLaunchNextUpload(
                 complete = {
                     publication.withState {
+                        if (!contributionIsCurrent(push.consentGeneration)) {
+                            if (uploadCoordinator.inFlight == push.claim) {
+                                deferredUpload = null
+                                uploadCoordinator.revokeAdmissions()
+                            }
+                            return@withState null
+                        }
                         val policyOutcome = when (outcome) {
                             is CommunityTrickplay.UploadOutcome.Stored -> TrickplayUploadCoordinator.Outcome.STORED
                             is CommunityTrickplay.UploadOutcome.Rejected -> TrickplayUploadCoordinator.Outcome.REJECTED

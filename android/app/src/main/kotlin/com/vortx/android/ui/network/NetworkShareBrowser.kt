@@ -137,9 +137,15 @@ class NetworkShareBrowserState internal constructor(
         playJob = scope.launch {
             val selected = { isActive && admitted(level) && entries?.any { it === entry } == true }
             try {
-                val (url, headers) = store.playbackTarget(source, entry.url, current = selected, retained = access, openFile = openFile)
-                if (selected()) {
-                    onPlay(Playable(url = url, title = entry.name, headers = headers, providerAdmission = access))
+                val playable = store.playbackTarget(source, entry.url, entry.name,
+                    current = selected, retained = access, openFile = openFile)
+                var handedOff = false
+                try {
+                    if (!selected()) return@launch
+                    onPlay(playable)
+                    handedOff = true
+                } finally {
+                    if (!handedOff) playable.playbackLease?.close()
                 }
             } catch (cancel: CancellationException) {
                 throw cancel

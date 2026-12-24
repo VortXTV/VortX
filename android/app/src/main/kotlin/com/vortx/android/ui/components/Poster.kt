@@ -283,6 +283,7 @@ fun PosterRail(
                             else if (continueWatching) CinemaLandscapeArt(item)
                             else PosterArt(item.poster, item.name, id = item.id, type = item.type.id,
                                 fallbackUrl = item.background, fallbackIMDb = item.imdbRating)
+                            if (!continueWatching) TraktWatchedBadge(item)
                         },
                         cinema = true,
                         landscape = true.takeIf { continueWatching },

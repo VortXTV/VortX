@@ -3,10 +3,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p app/build
 episode_test_dir=$(mktemp -d app/build/episode-source-isolation.XXXXXX)
-# Compile the production exact-origin check against the collector fixture's stream model.
+# Exercise the production group merge, stream hints and exact-origin check against the fixture's streams.
 {
   echo 'import Foundation'
-  sed -n '/^struct SourceOrigin: Equatable, Sendable {$/,/^}$/p' app/SourcesShared/CoreModels.swift
+  sed -n '/^struct CoreStreamBehaviorHints:/,/^}$/p
+          /^struct CoreProxyHeaders:/,/^}$/p
+          /^struct CoreStreamSourceGroup:/,/^}$/p
+          /^struct SourceOrigin: Equatable, Sendable {$/,/^}$/p' app/SourcesShared/CoreModels.swift
 } > "$episode_test_dir/SourceOrigin.swift"
 xcrun swiftc --version
 xcodebuild -version
@@ -31,3 +34,35 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
   app/Tests/NextEpisodePreloadPolicyTests.swift -o "$episode_test_dir/preload"
 "$episode_test_dir/preload"
 xcrun swiftc -frontend -parse app/SourcesTV/TVPlayerView.swift app/SourcesTV/TVEpisodePanel.swift app/SourcesiOS/iOSDetailView.swift app/SourcesiOS/iOSNextEpisodePreparer.swift app/SourcesiOS/iOSRootView.swift app/Sources/PlayerScreen.swift
+# Compile the actual early Watch admission and pending-rank handling with isolated page state.
+sed 's/static let shared = InstalledDebridAccess()/static let shared = InstalledDebridAccess(read: { FixtureSettings.slots[$0] }, write: { FixtureSettings.slots[$0] = $1 })/' \
+  app/SourcesShared/InstalledDebridAccess.swift > "$episode_test_dir/Access.swift"
+grep -q 'FixtureSettings.slots' "$episode_test_dir/Access.swift"
+{
+  sed -n '/^enum DebridService: /,/^    var id: /p' app/SourcesShared/DebridKeys.swift
+  echo '}'
+  sed '/^    \/\/ PRODUCTION_WATCH/,$d' app/Tests/EarlyWatchRankTests.swift
+  sed -n '/^    fileprivate struct Signature: Equatable {$/,/^    }$/p' app/SourcesShared/SourceListModel.swift
+  sed -n '/^    struct PlaybackReceipt: Equatable {$/,/^    }$/p
+          /^    func playbackReceipt(pin:/,/^    }$/p
+          /^    struct EarlyWatch {$/,/^    var earlyWatchOffer: EarlyWatch? {$/p' app/SourcesShared/SourceListModel.swift
+  sed -n '/^    var earlyWatchOffer: EarlyWatch? {$/,/^    }$/p' app/SourcesShared/SourceListModel.swift | sed '1d'
+  sed -n '/^    func watchCanSkipRenewal(/,/^    }$/p
+          /^    func awaitEarlyWatchRank(/,/^    }$/p
+          /^    func admittedEarlyWatchOrigin(/,/^    }$/p' app/SourcesShared/SourceListModel.swift
+  sed '1,/^    \/\/ PRODUCTION_WATCH/d; /^        \/\/ PRODUCTION_TV_PRESS/,$d' app/Tests/EarlyWatchRankTests.swift
+  sed -n '/^    private func playBest($/,/^        let task = Task {/p' app/SourcesTV/DetailView.swift |
+    sed -n '/^        if explicitSourceChoice.*didAutoPick = true/p'
+  sed '1,/^        \/\/ PRODUCTION_TV_PRESS/d; /^        \/\/ PRODUCTION_TV_OBSERVER/,$d' app/Tests/EarlyWatchRankTests.swift
+  awk '
+    /^            for await _ in sourceList.selectionUpdates.observe\(\) \{$/ { start = $0 }
+    /^                guard !Task.isCancelled, presenter.request == nil, !didAutoPick,/ { print start; active = 1 }
+    active { print }
+    active && /^            }$/ { exit }
+  ' app/SourcesTV/DetailView.swift
+  sed '1,/^        \/\/ PRODUCTION_TV_OBSERVER/d' app/Tests/EarlyWatchRankTests.swift
+} > "$episode_test_dir/EarlyWatch.swift"
+xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+  app/SourcesShared/SourceSettlementPolicy.swift "$episode_test_dir/Access.swift" "$episode_test_dir/EarlyWatch.swift" \
+  -o "$episode_test_dir/early-watch"
+"$episode_test_dir/early-watch"

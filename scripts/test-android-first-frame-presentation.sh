@@ -52,7 +52,7 @@ trap finish EXIT
 printf 'Retaining actual first-frame receipt: %s\n' "$receipt"
 catalog_version() {
     local value
-    value="$(sed -n "s/^$1 = \"\([0-9][0-9.]*\)\"$/\1/p" "$catalog")"
+    value="$(sed -n "s/^$1 = \"\([0-9][0-9.]*${2:-}\)\"$/\1/p" "$catalog")"
     test -n "$value" && test "$(printf '%s\n' "$value" | wc -l | tr -d ' ')" -eq 1 || {
         printf 'Need one exact catalog version: %s\n' "$1" >&2; return 1;
     }
@@ -138,10 +138,10 @@ if "$with_exo"; then
         sdk_generated+=("$target")
         runtime_cp="$runtime_cp:$target"
     done
-    guava_version="$(dependency_version "$common_pom" guava)"
+    guava_version="$(catalog_version guava -android)"
     guava="$(jar com.google.guava guava "$guava_version")"
     # Annotation metadata classfiles, not application pin changes. Explicitly recorded test-only inputs.
-    annotation_jvm="$(jar androidx.annotation annotation-jvm "${VORTX_FIRST_FRAME_ANNOTATION_JVM_VERSION:-1.10.0}")"
+    annotation_jvm="$(jar androidx.annotation annotation-jvm "${VORTX_FIRST_FRAME_ANNOTATION_JVM_VERSION:-1.11.0}")"
     annotation_experimental="$(cached_file androidx.annotation annotation-experimental "${VORTX_FIRST_FRAME_ANNOTATION_EXPERIMENTAL_VERSION:-1.4.1}" aar)"
     annotation_classes="$receipt/annotation-experimental.jar"
     unzip -p "$annotation_experimental" classes.jar > "$annotation_classes"
@@ -165,7 +165,13 @@ if "$with_exo"; then
     test -f "$android_jar"
     sdk_sources+=("$android_jar")
     runtime_cp="$runtime_cp:$android_jar"
-    production_sources+=("$player/ExoMetadataInputs.kt")
+    # Compile the real Dolby Vision and routed audio readers used by ExoMetadataInputs.
+    metadata_sources=(
+        "$player/DolbyVisionInput.kt" "$player/Media3RoutedAudio.kt" "$player/audio/AudioRoute.kt"
+        "$player/AudioOutputReading.kt"
+    )
+    origin_sources+=("${metadata_sources[@]}")
+    production_sources+=("$player/ExoMetadataInputs.kt" "${metadata_sources[@]}")
     test_sources+=("$test_player/ExoStartupAdmissionTest.kt")
     test_classes+=(com.vortx.android.player.ExoStartupAdmissionTest)
     printf 'ATTEMPTING: actual ExoMetadataInputs + 4 actual tests against cached Media3 %s and real compileSdk %s jars. Not device/rendering proof.\n' \
@@ -174,7 +180,7 @@ else
     printf 'OPEN: Exo actual SDK lane not requested. Four actual Exo tests are NOT executed or counted as passing.\n' > "$receipt/exo-sdk-gate.txt"
 fi
 {
-    printf 'Actual complete startup policy, 17 actual JUnit cases, actual caller source contracts. SDK requested=%s\n' "$with_exo"
+    printf 'Actual complete startup policy, 18 actual JUnit cases, actual caller source contracts. SDK requested=%s\n' "$with_exo"
     printf 'repo=%s\nhead=' "$repo"
     git -C "$repo" rev-parse HEAD
     git -C "$repo" status --short -- android/app/src/main/kotlin/com/vortx/android/player \
@@ -205,13 +211,16 @@ shasum -a 256 -c "$receipt/generated.sha256" | tee "$receipt/generated-after-com
 if test -f "$receipt/sdk-generated.sha256"; then shasum -a 256 -c "$receipt/sdk-generated.sha256" | tee "$receipt/sdk-after-compile.log"; fi
 nice -n 15 "$java_bin" -XX:ActiveProcessorCount=1 -Xmx512m -cp "$receipt/classes:$runtime_cp" \
     org.junit.runner.JUnitCore "${test_classes[@]}" 2>&1 | tee "$receipt/runtime.log"
+expected_tests=18
+if "$with_exo"; then expected_tests=$((expected_tests + 4)); fi
+rg -Fqx "OK ($expected_tests tests)" "$receipt/runtime.log"
 shasum -a 256 -c "$receipt/source-before.sha256" | tee "$receipt/source-after-test.log"
 shasum -a 256 -c "$receipt/dependencies.sha256" | tee "$receipt/dependencies-after-test.log"
 shasum -a 256 -c "$receipt/generated.sha256" | tee "$receipt/generated-after-test.log"
 if test -f "$receipt/sdk-generated.sha256"; then shasum -a 256 -c "$receipt/sdk-generated.sha256" | tee "$receipt/sdk-after-test.log"; fi
 if "$with_exo"; then
     printf 'PASS: whole actual ExoMetadataInputs plus 4 actual SDK-admission cases. No Android rendering/device claim.\n' > "$receipt/exo-sdk-gate.txt"
-    printf 'Actual JUnit lane passed: 17 pure policy + 4 real-library Exo admission tests; see source-contracts.json separately.\n'
+    printf 'Actual JUnit lane passed: 18 pure policy + 4 real-library Exo admission tests; see source-contracts.json separately.\n'
 else
-    printf 'Actual JUnit lane passed: 17 pure policy tests; Exo SDK gate remains OPEN (not run). See source-contracts.json separately.\n'
+    printf 'Actual JUnit lane passed: 18 pure policy tests; Exo SDK gate remains OPEN (not run). See source-contracts.json separately.\n'
 fi

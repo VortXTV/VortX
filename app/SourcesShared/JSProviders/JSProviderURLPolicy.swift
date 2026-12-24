@@ -30,6 +30,13 @@ struct JSProviderURLPolicy: Sendable {
     static let defaultUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
 
+    /// String bodies are raw text. The Foundation JSON writer requires a valid container.
+    static func requestBody(_ value: Any) -> Data? {
+        if let text = value as? String { return Data(text.utf8) }
+        guard JSONSerialization.isValidJSONObject(value) else { return nil }
+        return try? JSONSerialization.data(withJSONObject: value)
+    }
+
     func isAllowed(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
         guard let host = url.host?.lowercased(), !host.isEmpty else { return false }

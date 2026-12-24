@@ -29,6 +29,7 @@ internal object IntegrationsHttp {
         urlString: String,
         headers: Map<String, String> = emptyMap(),
         body: String? = null,
+        followRedirects: Boolean = true,
     ): Response = withContext(Dispatchers.IO) {
         var connection: HttpURLConnection? = null
         try {
@@ -37,6 +38,7 @@ internal object IntegrationsHttp {
                 connectTimeout = TIMEOUT_MS
                 readTimeout = TIMEOUT_MS
                 useCaches = false
+                instanceFollowRedirects = followRedirects
                 headers.forEach { (name, value) -> setRequestProperty(name, value) }
                 if (body != null) {
                     doOutput = true

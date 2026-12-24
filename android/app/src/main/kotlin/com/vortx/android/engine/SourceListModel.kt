@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -111,6 +112,7 @@ class SourceListModel(
     private val rawGroups = MutableStateFlow<List<StreamGroup>>(emptyList())
     private val mediaServerGroups = MutableStateFlow<List<StreamGroup>>(emptyList())
     private val context = MutableStateFlow(Context())
+    private val playbackWaiters = MutableStateFlow(0)
 
     private var torbox: TorBoxSearchSource? = null
     private var singularity: SourceIndexServeSource? = null
@@ -197,9 +199,11 @@ class SourceListModel(
             allChanges
                 .conflate()
                 .collect {
-                    // Trailing coalesce window: a burst of input changes collapses to the latest, and the
-                    // rebuild below always reads the freshest .value of every input.
-                    kotlinx.coroutines.delay(coalesceMs)
+                    // A pending pick can interrupt an existing display delay. Rebuilds
+                    // still run serially here and read the latest contributor snapshots.
+                    if (coalesceMs > 0 && playbackWaiters.value == 0) {
+                        withTimeoutOrNull(coalesceMs) { playbackWaiters.first { it > 0 } }
+                    }
                     rebuild()
                 }
         }
@@ -280,12 +284,17 @@ class SourceListModel(
         val js = communityJs
         val jsSettled = js?.settled ?: MutableStateFlow(true)
         val jsEpoch = js?.epoch ?: MutableStateFlow(0)
-        val settled = withTimeoutOrNull(deadlineMs) {
-            combine(state, tb.settlement, sing.settlement, jsSettled, jsEpoch) { current, torboxState, singularityState, communitySettled, communityEpoch ->
-                current.takeIf { sourceAssemblySettledForTarget(it, requestGeneration, streamId,
-                    torboxState, singularityState, tb.epoch, sing.epoch, communityEpoch, communitySettled,
-                    rawGroups.value.hashCode(), mediaServerGroups.value.hashCode()) }
-            }.first { it != null }
+        playbackWaiters.update { it + 1 }
+        val settled = try {
+            withTimeoutOrNull(deadlineMs) {
+                combine(state, tb.settlement, sing.settlement, jsSettled, jsEpoch) { current, torboxState, singularityState, communitySettled, communityEpoch ->
+                    current.takeIf { sourceAssemblySettledForTarget(it, requestGeneration, streamId,
+                        torboxState, singularityState, tb.epoch, sing.epoch, communityEpoch, communitySettled,
+                        rawGroups.value.hashCode(), mediaServerGroups.value.hashCode()) }
+                }.first { it != null }
+            }
+        } finally {
+            playbackWaiters.update { it - 1 }
         }
         return settled ?: state.value.takeIf {
             it.requestGeneration == requestGeneration && it.streamId == streamId
@@ -344,8 +353,8 @@ class SourceListModel(
             torboxEpoch = torboxSnapshot.epoch,
             singularityEpoch = singularitySnapshot.epoch,
             communityJsEpoch = jsSnapshot.epoch,
-            rawGroupsHash = raw.hashCode(),
-            mediaServerGroupsHash = media.hashCode(),
+            rawGroupsHash = signature.rawHash,
+            mediaServerGroupsHash = signature.mediaHash,
         )
         comparison = if (compareOwner == null || mode == null) null else eligible?.let {
             VortxRankingShadow.capture(it, assembled.groups, compareOwner, mode, comparisonType, ctx.streamId)
@@ -421,8 +430,8 @@ class SourceListModel(
 
         /// The PURE assembly: subtract disabled add-ons, merge the TorBox + Singularity + media-server lanes in
         /// Apple's order (TorBox first, then Singularity, then media-server groups), apply the direct-links
-        /// filter, then rank through the SAME [StreamRanking] the app uses (calling `rankedGroups` / `best` /
-        /// `tiers` / `resolutionOptions` as-is). Value types in, value types out, no state. Mirrors the
+        /// filter, then rank through the SAME [StreamRanking] the app uses. The state defers both quality
+        /// menus until requested. Value types in, value types out, no state. Mirrors the
         /// detached-task body of Apple `SourceListModel.rebuild`.
         fun assemble(
             raw: List<StreamGroup>,
@@ -454,9 +463,7 @@ class SourceListModel(
             assembled = displayGroups(assembled, ctx)
             if (!ctx.prefs.useAddonOrder) onEligible?.invoke(assembled)
 
-            // Install the frozen snapshot so tiers()/resolutionOptions() (which read the installed reading) and
-            // the explicit-prefs rankedGroups()/best() all rank against the SAME frozen copy, never a live
-            // store, mirroring Apple's task-local prefs binding.
+            // Keep the installed reading for existing callers. This publication captures its own menu prefs.
             StreamRanking.installReading(ctx.prefs)
             StreamRanking.installReleases(releases)
             val ranked = StreamRanking.rankedGroups(assembled, prefs = ctx.prefs, pin = ctx.pin, releases = releases,
@@ -473,13 +480,11 @@ class SourceListModel(
                 keepInstantSource = ctx.keepInstantSource,
                 automaticBinge = ctx.automaticBinge,
             )
-            val tiers = StreamRanking.tiers(ranked)
-            val resolutionOptions = StreamRanking.resolutionOptions(ranked)
             return SourceListState(
                 groups = ranked,
                 best = best,
-                tiers = tiers,
-                resolutionOptions = resolutionOptions,
+                qualityPrefs = SourceListState.QualityPrefs(ctx.prefs),
+                hadRawGroups = raw.isNotEmpty(),
                 requestGeneration = ctx.requestGeneration,
                 streamId = ctx.streamId,
                 releases = releases,
@@ -606,8 +611,7 @@ internal class SourceHoardLedger(private val maxEntries: Int = 40_000) {
 data class SourceListState(
     val groups: List<StreamGroup> = emptyList(),
     val best: StreamSource? = null,
-    val tiers: List<String> = emptyList(),
-    val resolutionOptions: List<Pair<String, StreamSource>> = emptyList(),
+    private val qualityPrefs: QualityPrefs = QualityPrefs(SourcePrefsSnapshot.DEFAULT),
     val requestGeneration: Long = -1L,
     val streamId: String? = null,
     val torboxEpoch: Int = -1,
@@ -619,7 +623,26 @@ data class SourceListState(
     /// so a label-only change (nothing reordered) is still a new state. A snapshot is one instance per memory
     /// revision, so an unchanged memory keeps the state equal.
     val releases: UsenetReleaseMemory.Snapshot = UsenetReleaseMemory.Snapshot.EMPTY,
-)
+    internal val hadRawGroups: Boolean = false,
+) {
+    // Recompiled regexes can have different identities. Use the same preference key as the ranker so
+    // equivalent snapshots stay equal without evaluating either menu during StateFlow publication.
+    class QualityPrefs internal constructor(private val prefs: SourcePrefsSnapshot) {
+        override fun equals(other: Any?) = other is QualityPrefs && prefs.cacheTag == other.prefs.cacheTag
+        override fun hashCode() = prefs.cacheTag.hashCode()
+        internal fun matchesAudio(current: SourcePrefsSnapshot) = prefs.audioLanguages == current.audioLanguages
+        internal fun options(groups: List<StreamGroup>) = lazy(LazyThreadSafetyMode.PUBLICATION) {
+            StreamRanking.resolutionOptions(groups, prefs)
+        }
+    }
+
+    val tiers: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) { StreamRanking.tiers(groups) }
+    // A pending native lookup may span several language choices on the same request.
+    internal fun rankedForAudio(current: SourcePrefsSnapshot?) = current == null || qualityPrefs.matchesAudio(current)
+    internal fun qualitiesFor(visible: List<StreamGroup>) = qualityPrefs.options(visible)
+    internal val playerQualities = qualitiesFor(groups)
+    val resolutionOptions: List<Pair<String, StreamSource>> get() = playerQualities.value
+}
 
 /** Completion is usable only after the coalescer has published every contributor's accepted epoch. */
 internal fun sourceAssemblySettledForTarget(

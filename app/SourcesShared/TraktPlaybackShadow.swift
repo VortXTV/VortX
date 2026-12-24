@@ -600,7 +600,7 @@ final class TraktPlaybackShadow: Sendable {
     }
 
     /// One captured session and bearer are used for the whole pull. Every leg validates the session both
-    /// before and after its await. A 401 clears auth and visibility synchronously before this call returns.
+    /// before and after its await. A 401 can only clear the exact token that the provider rejected.
     private func authenticatedJSON(
         path: String,
         token: String,
@@ -621,7 +621,7 @@ final class TraktPlaybackShadow: Sendable {
         guard TraktAuth.storedSessionID == sessionID else { return nil }
         let status = result.statusCode
         if status == 401 {
-            await TraktAuth.shared.signOut(ifCurrent: sessionID)
+            await TraktAuth.shared.signOut(ifCurrent: sessionID, rejectedToken: token)
             return nil
         }
         guard status == 200 else { return nil }

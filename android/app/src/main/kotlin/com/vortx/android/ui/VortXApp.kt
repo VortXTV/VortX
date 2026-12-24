@@ -220,6 +220,7 @@ import com.vortx.android.ui.screens.SourcesSettingsScreen
 import com.vortx.android.ui.screens.ConfiguredUsenetServersSettingsScreen
 import com.vortx.android.ui.screens.ConfiguredNzbIndexerSettingsScreen
 import com.vortx.android.ui.screens.UnifiedSignInScreen
+import com.vortx.android.ui.screens.signInDiagnosticAccess
 import com.vortx.android.ui.screens.WhatsNewScreen
 import com.vortx.android.ui.screens.WhosWatchingScreen
 import com.vortx.android.ui.screens.WatchlistScreen
@@ -568,7 +569,7 @@ fun VortXApp(
         var showAppearance by remember { mutableStateOf(false) }
         var showCustomizeHome by remember { mutableStateOf(false) }
         var showTabBar by remember { mutableStateOf(false) }
-        var showWatchStats by remember { mutableStateOf(false) }
+        var showWatchStats by remember(activeProfile?.id, debridOwnerEpoch, pickerRoster) { mutableStateOf(false) }
         var showWhatsNew by remember { mutableStateOf(false) }
         // SD-1: the "Play a link / magnet" sheet, reachable from the top of Search.
         var showPlayLink by remember { mutableStateOf(false) }
@@ -870,14 +871,16 @@ fun VortXApp(
         var queuePolicyEpoch by remember(repo) { mutableStateOf(0L) }
         val queuePolicyForComposition = queuePolicyEpoch
         val queueProfileForComposition = profileStore?.active
-        val queueOwnerIsSelected: (ContinueWatchingOwner) -> Boolean = { owner ->
+        fun matchesQueueProfile(owner: ContinueWatchingOwner): Boolean {
             val store = profileStore
-            !fileRecoveryPausedNow() && store != null && !store.needsPicker && store.active?.id == owner.profileId &&
-                store.active == queueProfileForComposition && queuePolicyEpoch == queuePolicyForComposition &&
-                !showWhosWatching && runCatching { repo.continueWatchingOwner() }.getOrNull() == owner
+            return !fileRecoveryPausedNow() && store != null && !store.needsPicker && store.active?.id == owner.profileId &&
+                store.active == queueProfileForComposition && queuePolicyEpoch == queuePolicyForComposition && !showWhosWatching
         }
+        // Capture once per composition. A later action still has to prove the same live account and revision.
+        fun queueOwnerIsSelected(owner: ContinueWatchingOwner): Boolean =
+            matchesQueueProfile(owner) && runCatching { repo.continueWatchingOwner() }.getOrNull() == owner
         val queueOwner = if (fileRecoveryPausedNow()) null
-        else runCatching { repo.continueWatchingOwner() }.getOrNull()?.takeIf(queueOwnerIsSelected)
+        else runCatching { repo.continueWatchingOwner() }.getOrNull()?.takeIf { matchesQueueProfile(it) }
         LaunchedEffect(repo, playbackQueue, activeProfile, vortxSessionUi, queueState.revision, fileRecoveryPausedNow) {
             if (fileRecoveryPausedNow()) return@LaunchedEffect
             repo.ctxUpdates().onStart { emit(Unit) }.collect {
@@ -1034,7 +1037,10 @@ fun VortXApp(
 
         if (showWatchStats) {
             BackHandler { showWatchStats = false }
-            WatchStatsScreen(onBack = { showWatchStats = false })
+            // A same-profile policy change can retire an otherwise unchanged roster.
+            key(queuePolicyForComposition) {
+                WatchStatsScreen(onBack = { showWatchStats = false })
+            }
             return@VortXTheme
         }
 
@@ -1216,7 +1222,7 @@ fun VortXApp(
                 advanceVm?.playerSourceOptions().orEmpty()
             }
             val playerQualityOptions = remember(advanceVm, playerSourceState) {
-                advanceVm?.playerQualityOptions().orEmpty()
+                advanceVm?.playerQualityOptions()
             }
             val playerEpisodeOptions = remember(advanceVm, playerSourceState) {
                 advanceVm?.playerEpisodeOptions().orEmpty()
@@ -1700,8 +1706,11 @@ fun VortXApp(
             BackHandler { showVortxAccount = false }
             val vortxAccountVm: VortXAccountViewModel =
                 viewModel(factory = StremioXViewModelFactory(repo = repo, syncManager = syncManager))
+            val diagnostics = signInDiagnosticAccess(syncManager)
             UnifiedSignInScreen(
                 vortxViewModel = vortxAccountVm,
+                diagnosticRecoveryOnly = diagnostics.recoveryOnly,
+                diagnosticAdmission = diagnostics::mayShare,
                 stremioViewModel = accountVm,
                 onBack = { showVortxAccount = false },
             )
@@ -2352,11 +2361,11 @@ fun VortXApp(
                         if (!randomDetailRouteIsCurrent()) {
                             false
                         } else if (randomRequestForDetail != null) {
-                            val admitted = randomTitlePlayIsCurrent()
-                            if (randomRequestForDetail.sameIntent(pendingRandomTitlePlayRequest)) {
+                            if (randomRequestForDetail.canConsume(pendingRandomTitlePlayRequest)) {
+                                val admitted = randomTitlePlayIsCurrent()
                                 pendingRandomTitlePlayRequest = if (admitted) randomRequestForDetail.copy(consumed = true) else null
-                            }
-                            admitted
+                                admitted
+                            } else false
                         } else if (quickWatchForDetail != null && quickWatchIdentity === quickWatchForDetail) {
                             quickWatchIdentity = null
                             true

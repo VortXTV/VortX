@@ -1,9 +1,18 @@
 package com.vortx.android.iptv
 
+import com.vortx.android.data.AddonViewer
+import com.vortx.android.data.CatalogRepository
+import com.vortx.android.data.PreviewCatalogRepository
 import com.vortx.android.model.InstalledAddon
 import com.vortx.android.security.ConditionalCredentialWrite
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -684,6 +693,220 @@ class IPTVCleanupCoordinatorTest {
             assertEquals(case, 0, revokes)
             assertEquals(IPTVCleanupFailureState.UNCONFIRMED, (outcome as IPTVAddOutcome.Failed).cleanupState)
         }
+    }
+
+    @Test fun failedInstallKeepsCleanupSemanticsAndNeverEchoesTheManifest() = runBlocking {
+        val store = IPTVPlaylistStore(FakePersistence())
+        var revoked: String? = null
+        val outcome = IPTVAddCoordinator(
+            store = store,
+            installAddon = { url -> Result.failure(IllegalArgumentException("Could not load $url")) },
+            cleanupActions = actions(revoke = { revoked = it; true }).copy(installedAddons = { Result.success(emptyList()) }),
+        ).complete(registration, playlist, credentials) as IPTVAddOutcome.Failed
+        assertEquals(registration.slug, revoked)
+        assertEquals(IPTVCleanupFailureState.NONE, outcome.cleanupState)
+        assertFalse(outcome.message.contains(registration.slug))
+    }
+
+    @Test fun presentationKeysFollowTheExactInstallationWithoutRevealingTheLink() {
+        val marker = "Hosted_Feed-42"
+        val link = "https://iptv.vortx.tv/c/$marker/manifest.json"
+        val first = addon.copy(transportUrl = link)
+        assertFalse(first.presentationKey.contains(marker))
+        assertEquals(first.presentationKey, first.copy(name = "Another name").presentationKey)
+        assertFalse(first.presentationKey == first.copy(transportUrl = link.replace(marker, "Hosted_Feed-43")).presentationKey)
+        assertEquals(link, first.transportUrl)
+    }
+
+    @Test fun diagnosticStringsDoNotExposePlaylistManagementOrLoginDetails() {
+        val marker = "SyntheticFeed_42"
+        val url = "https://iptv.vortx.tv/c/$marker/manifest.json"
+        val pending = IPTVPendingCleanup(marker, url, IPTVCleanupOrigin.REMOVE, ownerDigest = ownerDigest)
+        val error = IPTVConverterClient.mapRegisterResult(503, null, null, url).exceptionOrNull()!!
+        assertFalse(error.message.orEmpty().contains(marker))
+        val entries = listOf(playlist.copy(id = marker, transportUrl = url), IPTVRegistration(marker, url),
+            credentials.copy(xtreamPass = marker), pending, IPTVCredentialRead.Present(marker),
+            IPTVMetadataSnapshot(url, marker, marker), IPTVHttp.Response(503, url),
+            addon.copy(transportUrl = url, rawDescriptorJson = url), error)
+        entries.forEach { assertFalse(it.javaClass.simpleName, it.toString().contains(marker)) }
+        assertEquals(url, pending.transportUrl)
+        assertEquals(marker, pending.slug)
+    }
+
+    @Test fun cancellingDuringTheConverterReplyJournalsOnlyTheOriginalOwner() = runBlocking {
+        for (switchAccount in listOf(false, true)) {
+            val persistence = FakePersistence()
+            var original = true
+            var installs = 0
+            var revokes = 0
+            val coordinator = IPTVAddCoordinator(
+                IPTVPlaylistStore(persistence),
+                { installs++; Result.success(Unit) },
+                actions(revoke = { revokes++; true }).copy(isCurrent = { original }),
+            )
+            val sent = CompletableDeferred<Unit>()
+            val returned = CompletableDeferred<Unit>()
+            val submission = IPTVSubmission(IPTVKind.M3U, "", "https://provider.example/source", "", "", "", "")
+            val request = async {
+                submission.add(coordinator) { _, _ ->
+                    // Model a completed POST waiting to return from the converter's IO dispatcher.
+                    withContext(Dispatchers.IO) {
+                        sent.complete(Unit)
+                        returned.await()
+                        Result.success(registration)
+                    }
+                }
+            }
+            sent.await()
+            if (switchAccount) original = false
+            request.cancel()
+            returned.complete(Unit)
+            request.join()
+            assertTrue(request.isCancelled)
+            assertEquals(0, installs)
+            assertEquals(0, revokes)
+            val rebooted = IPTVPlaylistStore(persistence)
+            assertTrue(rebooted.playlists().isEmpty())
+            assertTrue(persistence.credentials.isEmpty())
+            val pending = rebooted.pendingCleanupState() as IPTVPendingCleanupRead.Available
+            assertEquals(listOf(IPTVPendingCleanup(registration.slug, registration.manifestUrl,
+                IPTVCleanupOrigin.ADD_ROLLBACK, ownerDigest = ownerDigest)), pending.cleanups)
+        }
+    }
+
+    @Test fun cancellationBeforeDispatchSendsNothingAndDuringInstallCannotCommit() = runBlocking {
+        for (beforeDispatch in listOf(true, false)) {
+            val persistence = FakePersistence()
+            var requests = 0
+            val request = async {
+                val caller = this
+                val coordinator = IPTVAddCoordinator(IPTVPlaylistStore(persistence), {
+                    caller.cancel()
+                    Result.success(Unit)
+                }, actions())
+                if (beforeDispatch) caller.cancel()
+                IPTVSubmission(IPTVKind.M3U, "", "https://provider.example/source", "", "", "", "")
+                    .add(coordinator) { _, _ -> requests++; Result.success(registration) }
+            }
+            request.join()
+            assertTrue(request.isCancelled)
+            assertEquals(if (beforeDispatch) 0 else 1, requests)
+            val rebooted = IPTVPlaylistStore(persistence)
+            assertTrue(rebooted.playlists().isEmpty())
+            assertTrue(persistence.credentials.isEmpty())
+            assertEquals(!beforeDispatch, rebooted.pendingCleanupState() is IPTVPendingCleanupRead.Available)
+        }
+    }
+
+    @Test fun suspendedRegistrationCommitsOnlyTheOriginalSourceAndPassword() = runBlocking {
+        val store = IPTVPlaylistStore(FakePersistence())
+        val coordinator = IPTVAddCoordinator(store, { Result.success(Unit) }, actions())
+        var password = " first value "
+        val submitted = IPTVSubmission(
+            IPTVKind.XTREAM, " Main channels ", "ignored", " https://provider.example ", " viewer ",
+            password, " https://provider.example/guide ",
+        )
+        val sent = IPTVCredentials(xtreamHost = "https://provider.example", xtreamUser = "viewer",
+            xtreamPass = password, xmltvUrl = "https://provider.example/guide")
+        val response = CompletableDeferred<IPTVRegistration>()
+        val adding = async(start = CoroutineStart.UNDISPATCHED) {
+            submitted.add(coordinator) { source, name ->
+                assertEquals(sent, source)
+                assertEquals("Main channels", name)
+                Result.success(response.await())
+            }
+        }
+        assertFalse(adding.isCompleted)
+        password = "replacement"
+        response.complete(registration)
+        assertTrue(adding.await() is IPTVAddOutcome.Added)
+        assertEquals(sent, store.credentials(registration.slug))
+        assertFalse(store.credentials(registration.slug)?.xtreamPass == password)
+        assertEquals("Main channels", store.playlists().single().name)
+    }
+
+    @Test fun m3uSubmissionOmitsInactiveLoginFieldsAndBlankGuide() = runBlocking {
+        val store = IPTVPlaylistStore(FakePersistence())
+        val coordinator = IPTVAddCoordinator(store, { Result.success(Unit) }, actions())
+        val submitted = IPTVSubmission(IPTVKind.M3U, " ", " https://provider.example/list.m3u ",
+            "unselected", "unselected", "unselected", " ")
+        val result = submitted.add(coordinator) { source, name ->
+            assertEquals(credentials, source)
+            assertEquals(null, name)
+            Result.success(registration)
+        }
+        assertTrue(result is IPTVAddOutcome.Added)
+        assertEquals(credentials, store.credentials(registration.slug))
+        assertEquals("M3U playlist", store.playlists().single().name)
+    }
+
+    private fun inventoryRepo(load: suspend () -> Result<List<InstalledAddon>>) =
+        object : CatalogRepository by PreviewCatalogRepository(0) {
+            override suspend fun installedAddons() = load()
+        }
+
+    @Test fun eachMainSeesOnlyExactInstalledLinksOnTheSameDevice() = runBlocking {
+        val alice = playlist.copy(name = "Alice channels")
+        val bob = playlist.copy(id = "slug2", name = "Bob channels",
+            transportUrl = "https://iptv.vortx.tv/c/slug2/manifest.json")
+        val local = listOf(alice, bob, alice.copy(id = "mismatch", transportUrl = bob.transportUrl))
+        var account = ownerDigest
+        val second = "b".repeat(64)
+        val mainA = AddonViewer(true, inventoryRepo { Result.success(listOf(addon)) }, Any(), ownerDigest) { account == ownerDigest }
+        val installedB = addon.copy(transportUrl = bob.transportUrl)
+        val mainB = AddonViewer(true, inventoryRepo {
+            Result.success(listOf(installedB, addon.copy(transportUrl = alice.transportUrl + "?variant=2")))
+        }, Any(), second) { account == second }
+        assertEquals(listOf(alice), mainA.readMainPlaylists { local })
+        account = second
+        assertTrue(mainA.readMainPlaylists { error("old viewer cannot read the store") }.isEmpty())
+        assertEquals(listOf(bob), mainB.readMainPlaylists { local })
+        account = ownerDigest
+        assertEquals(listOf(alice), mainA.readMainPlaylists { local })
+    }
+
+    @Test fun aPendingInventoryCannotPublishAfterMainChanges() = runBlocking {
+        var current = true
+        var reads = 0
+        val inventory = CompletableDeferred<List<InstalledAddon>>()
+        val main = AddonViewer(true, inventoryRepo { Result.success(inventory.await()) }, Any(), ownerDigest) { current }
+        val load = async(start = CoroutineStart.UNDISPATCHED) {
+            main.readMainPlaylists { reads++; listOf(playlist) }
+        }
+        assertFalse(load.isCompleted)
+        assertEquals(0, reads)
+        current = false
+        inventory.complete(listOf(addon))
+        assertTrue(load.await().isEmpty())
+        assertEquals(0, reads)
+    }
+
+    @Test fun missingOrAmbiguousInventoryNeverFallsBackToAllDeviceRows() = runBlocking {
+        suspend fun visible(load: suspend () -> Result<List<InstalledAddon>>) =
+            AddonViewer(true, inventoryRepo(load), Any(), ownerDigest) { true }.readMainPlaylists { listOf(playlist) }
+        assertTrue(visible { Result.failure(IllegalStateException("unavailable")) }.isEmpty())
+        assertTrue(visible { error("viewer replaced") }.isEmpty())
+        assertTrue(visible { Result.success(emptyList()) }.isEmpty())
+        assertTrue(visible { Result.success(listOf(addon, addon)) }.isEmpty())
+        assertTrue(visible { Result.success(listOf(addon.copy(isProtected = true))) }.isEmpty())
+    }
+
+    @Test fun onlyCurrentMainMayReadPlaylistNamesEvenWhenTheRouteIsRetained() = runBlocking {
+        val repo = inventoryRepo { Result.success(listOf(addon)) }
+        var current = true
+        val main = AddonViewer(true, repo, Any(), ownerDigest) { current }
+        val secondary = AddonViewer(true, repo, Any()) { true }
+        val readOnly = AddonViewer(false, repo, Any(), ownerDigest) { true }
+        var reads = 0
+        suspend fun visible(viewer: AddonViewer?) = viewer.readMainPlaylists { reads++; listOf(playlist) }
+        assertEquals(listOf(playlist), visible(main))
+        assertTrue(visible(secondary).isEmpty())
+        assertTrue(visible(readOnly).isEmpty())
+        assertTrue(visible(null).isEmpty())
+        assertEquals(1, reads)
+        assertTrue(main.readMainPlaylists { current = false; listOf(playlist) }.isEmpty())
+        assertTrue(visible(main).isEmpty())
+        assertEquals(1, reads)
     }
 
     private fun actions(

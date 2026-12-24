@@ -1,11 +1,15 @@
 package com.vortx.android.library
 
-import android.util.Log
-import com.vortx.android.data.CatalogRepository
+import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.model.LibraryPortability
 import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaItem
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.WatchOverlayStore
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 
 /**
  * The read/write half of library import/export: turns the ACTIVE profile's saved titles into portable
@@ -25,8 +29,6 @@ import com.vortx.android.profile.WatchOverlayStore
  */
 object LibraryTransfer {
 
-    private const val TAG = "libtransfer"
-
     /**
      * The outcome of an [importLibraryItems] call, so the UI can tell the viewer what actually happened
      * instead of implying a silent success. Mirrors Apple's `(applied: Int, skipped: Int)` tuple, plus
@@ -43,7 +45,7 @@ object LibraryTransfer {
      * Mirrors Apple `exportActiveLibraryItems`.
      *
      * Owner (engine-backed): the account library is the source of truth, read through
-     * [CatalogRepository.libraryPortableItems] (which keeps each entry's resume state and drops the
+     * [NativeCatalogRepository.libraryPortableItems] (which keeps each entry's resume state and drops the
      * engine's `removed`/`temp` bookkeeping entries). Apple additionally folds its separate Continue
      * Watching list in by id; Android does not need that step because the engine's library entry already
      * carries the same `state` the CW rail is derived from, so the offset is present without the merge.
@@ -51,18 +53,17 @@ object LibraryTransfer {
      * Overlay profile: the private watch overlay already carries everything (progress + watched episodes)
      * at full fidelity, so it maps straight across.
      */
-    suspend fun exportActiveLibraryItems(
-        repo: CatalogRepository,
+    internal suspend fun exportActiveLibraryItems(
+        repo: NativeCatalogRepository,
         profiles: ProfileStore?,
+        owner: ContinueWatchingOwner,
     ): List<LibraryPortability.Item> {
         val now = WatchOverlayStore.isoNow()
         // No ProfileStore yet = a single-profile install, which is the owner/engine case. Same default as
         // [ProfileStore.activeUsesEngineHistory] itself (`active?.usesEngineHistory ?: true`).
         val usesEngine = profiles?.activeUsesEngineHistory ?: true
         if (usesEngine) {
-            return repo.libraryPortableItems(now)
-                .onFailure { Log.w(TAG, "library export read failed", it) }
-                .getOrDefault(emptyList())
+            return repo.libraryPortableItems(now, owner).getOrThrow()
         }
         return profiles?.watch.orEmpty().map { (metaId, entry) ->
             LibraryPortability.Item(
@@ -79,50 +80,74 @@ object LibraryTransfer {
         }
     }
 
-    /**
-     * Merge imported items into the ACTIVE profile. Mirrors Apple `importLibraryItems`.
-     *
-     * Owner (engine-backed): each real catalog title is added through the engine's OWN AddToLibrary
-     * dispatch, which re-resolves the canonical meta -- never an app-side libraryItem write, which would
-     * poison official-client account sync (the same hard invariant [LibraryAutoAdd] and
-     * [PlayedLinkLibrary] hold). Only `tt…` / `tmdb…` ids are engine-safe; anything else (a `kitsu:` or
-     * other add-on-specific id) is SKIPPED AND REPORTED, never silently dropped, exactly as Apple does.
-     *
-     * Overlay profile: NOT YET SUPPORTED, and reported as such rather than silently doing nothing. Apple
-     * merges into the private overlay with a loss-free rule (`mergedWatch`: union the watched episodes,
-     * and for the in-progress episode keep whichever resume point is FURTHER ALONG, so an import can never
-     * roll back local progress). Android's overlay exposes no such merge write: the one public merge,
-     * [WatchOverlayStore.applyRemoteOverlay], is the sync layer's cloud-to-device path and takes the newer
-     * side wholesale WITHOUT that never-reduce-the-resume-point rule, so reusing it here would quietly
-     * roll back a viewer's progress. The faithful merge belongs in `profile/`. Unreachable in practice today
-     * (Android surfaces no profile picker, so the active profile is always the owner), which is why this is
-     * a report rather than a blocker.
-     */
-    suspend fun importLibraryItems(
-        repo: CatalogRepository,
+    // Match the portable history byte budget in both directions, including before CREATE_DOCUMENT.
+    internal const val MAX_FILE_BYTES = 16 * 1024 * 1024
+    internal class FileLimit : IllegalArgumentException()
+
+    internal fun encodeExport(items: List<LibraryPortability.Item>, profile: String): ByteArray =
+        LibraryPortability.encode(items, profile).toByteArray(Charsets.UTF_8).also {
+            if (it.size > MAX_FILE_BYTES) throw FileLimit()
+        }
+
+    internal fun readImport(input: InputStream, current: () -> Boolean): List<LibraryPortability.Item> {
+        val bytes = ByteArrayOutputStream()
+        val chunk = ByteArray(64 * 1024)
+        while (true) {
+            check(current())
+            val remaining = MAX_FILE_BYTES - bytes.size()
+            val count = input.read(chunk, 0, minOf(chunk.size, remaining + 1))
+            check(current())
+            if (count < 0) break
+            check(count != 0)
+            if (count > remaining) throw FileLimit()
+            bytes.write(chunk, 0, count)
+        }
+        val entries = LibraryPortability.decode(bytes.toString(Charsets.UTF_8.name()))
+        check(current())
+        return entries
+    }
+
+    /** The resolver can block on open or a write. Never hold the account lock across provider IO. */
+    internal fun writeExport(bytes: ByteArray, current: () -> Boolean, open: () -> OutputStream?) {
+        if (bytes.size > MAX_FILE_BYTES) throw FileLimit()
+        check(current())
+        checkNotNull(open()).use { output ->
+            var offset = 0
+            while (offset < bytes.size) {
+                check(current())
+                val count = minOf(64 * 1024, bytes.size - offset)
+                output.write(bytes, offset, count)
+                offset += count
+            }
+        }
+        check(current())
+    }
+
+    /** Only standard catalogue IDs are eligible. Each add must still belong to the original
+     * picker and run through the repository's usual non-mirroring library action. */
+    internal suspend fun importLibraryItems(
+        repo: NativeCatalogRepository,
         profiles: ProfileStore?,
         items: List<LibraryPortability.Item>,
+        owner: NativeCatalogRepository.LibraryTransferOwner,
+        current: () -> Boolean,
     ): ImportResult {
+        check(current() && owner.current())
         if (items.isEmpty()) return ImportResult(applied = 0, skipped = 0)
-        val usesEngine = profiles?.activeUsesEngineHistory ?: true
-        if (!usesEngine) return ImportResult(applied = 0, skipped = items.size, overlayUnsupported = true)
-
-        val accepted = items.filter { it.metaId.startsWith("tt") || it.metaId.startsWith("tmdb") }
-        var applied = 0
-        for (item in accepted) {
-            // The engine's AddToLibrary reducer only needs id/type/name/poster and re-derives the rest, so
-            // this is the minimal shape (identical to [LibraryAutoAdd]'s add). A single failed add must not
-            // abort the whole import, and must not be counted as applied.
-            val result = repo.addToLibrary(
-                type = MediaType.fromId(item.type),
-                id = item.metaId,
-                name = item.name,
-                poster = item.poster,
-            )
-            if (result.isSuccess) applied++ else Log.w(TAG, "import: add failed for ${item.metaId}")
+        if (profiles?.activeUsesEngineHistory == false) {
+            return ImportResult(applied = 0, skipped = items.size, overlayUnsupported = true)
         }
-        // A partly-failed import reports what actually landed: the failures fall into `skipped` rather than
-        // being counted as applied, so the message can never overstate the result.
+
+        var applied = 0
+        for (item in items) {
+            if (!item.metaId.startsWith("tt") && !item.metaId.startsWith("tmdb")) continue
+            check(current())
+            val title = MetaItem(item.metaId, MediaType.fromId(item.type), item.name, item.poster)
+            val result = repo.addToLibrary(title, owner.identity, current)
+            check(current())
+            if (result.isSuccess) applied++ else check(owner.current())
+        }
+        check(current() && owner.current())
         return ImportResult(applied = applied, skipped = items.size - applied)
     }
 }

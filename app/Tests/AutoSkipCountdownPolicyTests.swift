@@ -35,6 +35,7 @@ enum AutoSkipCountdownPolicyTests {
         sourceRebindRetainsMediaMemoryButNewMediaResetsIt()
         staleButtonOwnershipCannotAffectAnIdenticalSegment()
         settingsMigrationPreservesExplicitOffAndDefaultsNewInstallsOn()
+        kindChoicesOnlyLimitTheConfiguredDelay()
 
         print("")
         if failures == 0 {
@@ -60,6 +61,46 @@ enum AutoSkipCountdownPolicyTests {
                   segment.countdownLabel(remaining: 120) == "Skip \(name) in 120s",
                   "\(name) countdown rounds up and never displays a zero-second prompt")
         }
+    }
+
+    private static func kindChoicesOnlyLimitTheConfiguredDelay() {
+        let suite = "AutoSkipKindsTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let viewer = UUID(), other = UUID()
+        let recap = SkipSegment(kind: .recap, start: 8, end: 27)
+        AutoSkipSettings.setDelaySeconds(17, in: defaults)
+        let configured = AutoSkipSettings.delaySeconds(in: defaults)
+        check(AutoSkipKinds.read(profile: viewer, in: defaults).delay(for: intro(), configured: configured) == 17,
+              "unset kinds inherit the exact custom delay")
+        defaults.set(false, forKey: AutoSkipKinds.introKey(viewer))
+        let chosen = AutoSkipKinds.read(profile: viewer, in: defaults)
+        check(chosen.delay(for: intro(), configured: configured) == 0 &&
+              chosen.delay(for: recap, configured: configured) == 17 &&
+              chosen.delay(for: recap, configured: 0) == 0,
+              "manual intros keep automatic recaps and cannot override Off")
+        check(AutoSkipKinds.read(profile: other, in: defaults) == AutoSkipKinds() &&
+              AutoSkipKinds.read(profile: nil, in: defaults) == AutoSkipKinds(),
+              "another viewer or an unbound player inherits the existing setting")
+        defaults.set(false, forKey: AutoSkipKinds.recapKey(viewer))
+        let manual = AutoSkipKinds.read(profile: viewer, in: defaults)
+        var state = AutoSkipCountdownState()
+        for time in 8...26 {
+            let decision = AutoSkipCountdownPolicy.advance(
+                state: &state, mediaID: "episode", segment: recap, position: Double(time),
+                playbackActive: true, delaySeconds: manual.delay(for: recap, configured: configured))
+            check(decision == .idle && !state.isSuppressed(for: recap), "manual recap keeps its Skip action at \(time)")
+        }
+        check(state.activeSegment == AutoSkipSegmentKey(segment: recap), "the episode's own recap boundaries survive")
+        for kind in [SkipSegment.Kind.credits, .preview] {
+            let segment = SkipSegment(kind: kind, start: 60, end: 90)
+            check(manual.delay(for: segment, configured: configured) == 17, "\(kind) follows the original delay")
+        }
+        defaults.removeObject(forKey: AutoSkipKinds.introKey(viewer))
+        let inverted = AutoSkipKinds.read(profile: viewer, in: defaults)
+        check(inverted.delay(for: intro(), configured: configured) == 17 &&
+              inverted.delay(for: recap, configured: configured) == 0 &&
+              AutoSkipSettings.delaySeconds(in: defaults) == 17, "recap opt-out leaves the custom delay intact")
     }
 
     private static func staleButtonOwnershipCannotAffectAnIdenticalSegment() {

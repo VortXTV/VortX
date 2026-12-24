@@ -8,16 +8,16 @@ check below must pass before a release is published.
 
 ## Pinned shipping inputs
 
-The checkout and post-checkout equality checks in `release-tvos.yml`, `android.yml` and
-`android-release.yml` select the same engine source revision,
-`e398eb352b9396ae02e86557a9edd191d51065e9`, for Apple and Android builds. Changing this pin does not
-by itself prove a fresh engine build, app, signing or release; those checks must pass again against
-the final combined source before shipping.
+The checkout and post-checkout checks in [Apple](../.github/workflows/release-tvos.yml),
+[Android](../.github/workflows/android.yml) and [Android release](../.github/workflows/android-release.yml)
+select the same engine revision. Use the exact commit in those workflows when comparing a build
+with its source. After a revision change, repeat the build, content and signing checks on the
+combined source before shipping.
 
-The desktop app pins its own engine revision in `desktop/src-tauri/Cargo.toml`. Desktop is not one
-of the seven Apple and Android release packages; adopting a newer engine there needs an intentional
-manifest and lock update and its own build checks. The previous engine and its Node runtime have
-been removed, and native packages must reject either payload if it reappears.
+The desktop app records its revision separately in [Cargo.toml](../desktop/src-tauri/Cargo.toml)
+and [Cargo.lock](../desktop/src-tauri/Cargo.lock). This update aligns it with Apple and Android.
+Build and check desktop separately from the seven Apple and Android packages. Native packages
+must reject the previous engine and its Node runtime if either payload reappears.
 
 For a downloaded release, read its pin from that exact source tag and its build output rather than
 assuming this page describes every older package.

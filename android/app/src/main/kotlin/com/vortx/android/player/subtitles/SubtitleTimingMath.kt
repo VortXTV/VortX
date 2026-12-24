@@ -161,31 +161,34 @@ object SubtitleTimingMath {
             "${(ms / 1000 % 60).toString().padStart(2, '0')},${(ms % 1000).toString().padStart(3, '0')}"
 
     /**
-     * Pairs [sent] and [returned] by index: the lower median start shift, the rate over the first-to-last
-     * span rounded half up, the largest deviation from the median, and whether the correction can be folded
-     * into a plain hand delay. Lists that cannot be paired, or times outside the cue timeline, are not
-     * foldable.
+     * Pair [sent] and [returned] by index. Measure the lower median shift and rate over the corrected
+     * prefix only. A hand delay affects every cue, so only whole-file corrections can be folded.
      */
     internal fun observedCorrection(
         sent: List<TimedCue>,
         returned: List<SubtitleReferenceQuery.RetimedCue>,
         confidence: Int,
+        correctedCueCount: Int = sent.size,
     ): SubtitleCorrectionSummary {
         val inTimeline = sent.all { it.startMs in 0..CUE_TIMELINE_MAX_MS } && returned.all { it.startMs in 0..CUE_TIMELINE_MAX_MS }
-        if (sent.isEmpty() || sent.size != returned.size || !inTimeline) {
+        if (correctedCueCount !in 1..sent.size || sent.size != returned.size || !inTimeline) {
             return SubtitleCorrectionSummary.unmeasured(confidence)
         }
         val shifts = sent.indices.map { returned[it].startMs - sent[it].startMs }
-        val shiftMs = shifts.sorted()[(shifts.size - 1) / 2]
-        val span = sent.last().startMs - sent.first().startMs
-        val ratePpm = if (sent.size < 2 || span == 0L) 0L else {
+        if (shifts.subList(correctedCueCount, shifts.size).any { it != 0L }) {
+            return SubtitleCorrectionSummary.unmeasured(confidence)
+        }
+        val last = correctedCueCount - 1
+        val shiftMs = shifts.subList(0, correctedCueCount).sorted()[last / 2]
+        val span = sent[last].startMs - sent.first().startMs
+        val ratePpm = if (span == 0L) 0L else {
             // floor(change x 1e6 / span + 1/2) in exact integers; every time is inside the timeline, so no overflow.
-            val change = (returned.last().startMs - returned.first().startMs) - span
+            val change = (returned[last].startMs - returned.first().startMs) - span
             Math.floorDiv(change * 2_000_000 + span, span * 2)
         }
         val rate = ratePpm.coerceIn(-Int.MAX_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
         val spreadMs = shifts.maxOf { abs(it - shiftMs) }
-        val foldable = abs(rate) < RATE_NEGLIGIBLE_PPM && spreadMs <= FOLD_MAX_SPREAD_MS
+        val foldable = correctedCueCount == sent.size && abs(rate) < RATE_NEGLIGIBLE_PPM && spreadMs <= FOLD_MAX_SPREAD_MS
         return SubtitleCorrectionSummary(shiftMs, rate, spreadMs, foldable, confidence)
     }
 

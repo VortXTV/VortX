@@ -160,22 +160,9 @@ enum ViewerSubtitleFile {
         if data.starts(with: [0xEF, 0xBB, 0xBF]) { return String(data: data.dropFirst(3), encoding: .utf8) }
         if data.starts(with: [0xFF, 0xFE]) { return String(data: data.dropFirst(2), encoding: .utf16LittleEndian) }
         if data.starts(with: [0xFE, 0xFF]) { return String(data: data.dropFirst(2), encoding: .utf16BigEndian) }
-        if let order = unmarkedUTF16(data), let text = String(data: data, encoding: order) { return text }
+        if let order = SubtitleTextDecoder.unmarkedUTF16(data), let text = String(data: data, encoding: order) { return text }
         if let text = String(data: data, encoding: .utf8) { return text }
         return String(data: data, encoding: .windowsCP1252) ?? String(data: data, encoding: .isoLatin1)
-    }
-
-    /// UTF-16 without a mark: subtitle text is mostly digits, punctuation and line breaks, so one byte of nearly
-    /// every pair is zero, always on the same side.
-    private static func unmarkedUTF16(_ data: Data) -> String.Encoding? {
-        let sample = [UInt8](data.prefix(1024))
-        let pairs = sample.count / 2
-        guard data.count % 2 == 0, pairs >= 2 else { return nil }
-        let evenZeros = stride(from: 0, to: pairs * 2, by: 2).filter { sample[$0] == 0 }.count
-        let oddZeros = stride(from: 1, to: pairs * 2, by: 2).filter { sample[$0] == 0 }.count
-        if oddZeros * 2 >= pairs, evenZeros * 10 < pairs { return .utf16LittleEndian }
-        if evenZeros * 2 >= pairs, oddZeros * 10 < pairs { return .utf16BigEndian }
-        return nil
     }
 
     /// The file's own name, without folders or control characters, shortened.

@@ -20,6 +20,11 @@ internal class NativeOwnerHistorySessionAdapter private constructor(
                             original: NativeOwnerHistoryAuthority = authority) =
         NativeOwnerHistoryCoordinator.Transaction(account, original) { NativeOwnerHistoryAccount(it).validateBudget(true) }
     fun checkpoint(): NativeOwnerHistoryCoordinator.Checkpoint = coordinator.checkpoint(capture())
+    fun admitsSourceProfile(profileID: String): Boolean {
+        val current = capture()
+        coordinator.checkpoint(current)
+        return current.target.profileID == profileID
+    }
     fun presentation(): ByteArray = coordinator.validatePresentation(capture())
     fun cloudAccount(): ByteArray = NativeOwnerHistoryAccount(checkpoint().accountBase).cloudPlaintext(true)
     fun requiresRecovery() = coordinator.requiresAuthenticatedReopen

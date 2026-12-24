@@ -3,6 +3,7 @@ const aliases: Record<string, string> = {
   "Audio & Subtitles": "subtitle captions closed captions cc subs subtítulos sous-titres Untertitel उपशीर्षक",
   "Subtitle Style": "saved styles preview subtitles captions cc subs subtítulos sous-titres Untertitel उपशीर्षक",
   "Backup & Restore": "backups export import local account encrypted download recovery copia de seguridad sauvegarde बैकअप",
+  "Watch history": "import export download csv json titles episodes completions watched",
   "Game controller": "gamepad remote joystick",
   "Profiles": "manage switch change household profile avatar add rename remove",
   "Metadata": "api access token ratings",
@@ -44,6 +45,7 @@ const profile = new Set(["set-accent", "set-bg", "text-size", "badge-style", "au
 const localProfile = new Set([
   "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "caption-style",
   "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio",
+  "toggle-auto-intros", "toggle-auto-recaps",
 ]);
 const shared = new Set([
   "mdblist", "tmdb", "source-move", "toggle-addon-order", "set-safety", "hide", "require", "toggle-keyword-patterns",

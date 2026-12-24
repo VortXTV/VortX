@@ -5,25 +5,25 @@ struct CoreStream: Decodable, Equatable, Sendable {
     let id: String
     var isTorrent = false
     var url: String?
-    var requestHeaders: [String: String]?
+    var infoHash: String?, nzbUrl: String?, name: String?, description: String?
+    var fileIdx: Int?
+    var behaviorHints: CoreStreamBehaviorHints?
+    var communityPlaybackGrant: UUID?
+    var requestHeaders: [String: String]? { behaviorHints?.proxyHeaders?.request }
     enum CodingKeys: String, CodingKey { case id, isTorrent, url, infoHash, behaviorHints }
-    struct BehaviorHints: Decodable {
-        struct ProxyHeaders: Decodable { let request: [String: String]? }
-        let proxyHeaders: ProxyHeaders?
-    }
     init(id: String, isTorrent: Bool = false, url: String? = nil, requestHeaders: [String: String]? = nil) {
-        self.id = id; self.isTorrent = isTorrent; self.url = url; self.requestHeaders = requestHeaders
+        self.id = id; self.isTorrent = isTorrent; self.url = url
+        behaviorHints = requestHeaders.map { .init(proxyHeaders: .init(request: $0)) }
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         url = try c.decodeIfPresent(String.self, forKey: .url)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? url ?? ""
-        isTorrent = try c.decodeIfPresent(Bool.self, forKey: .isTorrent)
-            ?? (url == nil && c.decodeIfPresent(String.self, forKey: .infoHash) != nil)
-        requestHeaders = try c.decodeIfPresent(BehaviorHints.self, forKey: .behaviorHints)?.proxyHeaders?.request
+        infoHash = try c.decodeIfPresent(String.self, forKey: .infoHash)
+        isTorrent = try c.decodeIfPresent(Bool.self, forKey: .isTorrent) ?? (url == nil && infoHash != nil)
+        behaviorHints = try c.decodeIfPresent(CoreStreamBehaviorHints.self, forKey: .behaviorHints)
     }
 }
-struct CoreStreamSourceGroup: Equatable, Sendable { let id: String; let addon: String; let streams: [CoreStream] }
 struct StreamSource: Equatable, Sendable { let base: String; let name: String }
 enum PlaybackSettings { nonisolated(unsafe) static var directLinksOnly = false }
 @MainActor final class ProfileStore { static let shared = ProfileStore(); var activeID: UUID? = UUID() }
@@ -105,7 +105,9 @@ enum DiagnosticsLog {
 actor FetchProbe {
     var active = 0, peak = 0
     var starts: [String] = []
+    var timeouts: [String: TimeInterval] = [:]
     func fetch(_ source: StreamSource, episode: String, timeout: TimeInterval) async -> EpisodeSourceCollection.Reply {
+        timeouts[source.base] = timeout
         active += 1; peak = max(peak, active); starts.append(source.name)
         defer { active -= 1 }
         do { try await Task.sleep(for: .milliseconds(source.name == "0" ? 70 : 5)) } catch { return .failed }
@@ -298,6 +300,7 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
               "a peer cannot choose a resource type or path")
         let url = EpisodeSourceCollection.resourceURL(base: inventory.sources(for: "tt123")[0].base, episodeID: "tt123:1:8/a?b")!
         check(url.query == "key=fixture" && url.absoluteString.contains("/config/stream/series/tt123:1:8%2Fa%3Fb.json?"), "configured query and path survive exact episode segment escaping")
+        await mergeFixtures(check)
         await metadataFixtures(check)
         let receiptOwner = EpisodeSourceOwner(account: account)
         let receipt = EpisodeSourceReceipt(videoID: "E8", owner: receiptOwner)
@@ -558,8 +561,8 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         check(tvHome.contains("guard let fresh = preparedUpNextEntry") && tvHome.contains("fresh.choice == preparedChoice"),
               "same-owner late invalidation sends TV to Details with no stale presentation")
         let preparer = source("app/SourcesiOS/iOSNextEpisodePreparer.swift")
-        check((preparer.contains("sourceOwner.sources(for: video.id)") || preparer.contains("sourceOwner.providers(seriesID: context.seriesID, videoID: video.id)"))
-            && tv.contains("sourceOwner.providers(seriesID: (curMeta ?? meta)?.libraryId, videoID: next.id)"), "both preload lanes use the same exact-video native inventory as fallback")
+        check(preparer.contains("sourceOwner.providers(seriesID: context.seriesID, videoID: video.id, preferring: choice)")
+            && tv.contains("sourceOwner.providers(seriesID: (curMeta ?? meta)?.libraryId, videoID: next.id, preferring: choice)"), "both preload lanes use the same exact-video native inventory as fallback")
         let explicitLines = (player + tv + ios + source("app/SourcesTV/TVEpisodePanel.swift")).components(separatedBy: "\n")
             .filter { $0.contains("for: ") && $0.contains("videoId:") }
         check(explicitLines.count == 10 && explicitLines.allSatisfy { $0.contains("libraryId:") }, "every owned explicit episode binding carries its exact library identity")
@@ -570,6 +573,32 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
     @MainActor static func wantedAddonOutlivesBatch(_ check: (Bool, String) -> Void) async {
         let sources = ["Wanted", "R1", "R2"].map { (name: String) -> StreamSource in
             StreamSource(base: "https://late.invalid/\(name)", name: name)
+        }
+        let repeated = ["first", "watched"].map { id in
+            EpisodeSourceProvider(source: StreamSource(base: "https://late.invalid/" + id, name: "Wanted"),
+                                  videoID: "E8", streamID: "E8", metadataID: nil, matchesWatchedInstallation: id == "watched")
+        }
+        let exact = await EpisodeSourceCollection.rawGroups(providers: repeated, episodeID: "E8", wantedAddon: "wanted",
+            deadline: ProcessInfo.processInfo.systemUptime + 20, fetchBudget: 0.25, fetch: lateFetch(wanted: .milliseconds(600)))
+        check(exact.map(\.id) == [repeated[1].source.base],
+              "the watched installation gets the extra time even when an earlier installation has the same name")
+        let missing = await EpisodeSourceCollection.rawGroups(providers: [repeated[0]], episodeID: "E8", wantedAddon: "wanted",
+            deadline: ProcessInfo.processInfo.systemUptime + 20, fetchBudget: 0.25, fetch: lateFetch(wanted: .milliseconds(600)))
+        check(missing.isEmpty, "a missing watched installation cannot lend its extended deadline to a namesake")
+        for legacy in [true, false] {
+            var providers = repeated
+            if legacy {
+                for index in providers.indices { providers[index].matchesWatchedInstallation = nil }
+            }
+            let probe = FetchProbe()
+            _ = await EpisodeSourceCollection.rawGroups(providers: providers, episodeID: "E8", wantedAddon: "wanted",
+                deadline: ProcessInfo.processInfo.systemUptime + 20, wantedAddonReserve: nil,
+                fetch: { await probe.fetch($0, episode: $1, timeout: $2) })
+            let caps = await probe.timeouts
+            let sticky = NextEpisodePreparationBudget.stickyAddonRequestTimeout
+            check(caps[repeated[0].source.base] == (legacy ? sticky : NextEpisodePreparationBudget.addonRequestTimeout)
+                  && caps[repeated[1].source.base] == sticky,
+                  legacy ? "both label-only matches keep their in-batch timeout" : "only the watched installation gets the longer in-batch timeout")
         }
         let late = lateFetch(wanted: .milliseconds(900))
         _ = DiagnosticsLog.capture.drain()
@@ -650,6 +679,39 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
             let row = source.name == "Wanted" ? "rel-A" : "\(source.name)-\(episode)"
             return .answered(statusCode: 200, group: CoreStreamSourceGroup(id: source.base, addon: source.name, streams: [.init(id: row)]))
         }
+    }
+
+    @MainActor static func mergeFixtures(_ check: (Bool, String) -> Void) async {
+        let sources = ["first", "second", "empty", "failed", "timeout"].map {
+            StreamSource(base: "https://episode.fixture/\($0)", name: "Same label")
+        }
+        let providers = sources.map { EpisodeSourceProvider(source: $0, videoID: "E2", streamID: "E2",
+                                                             metadataID: $0 == sources[0] ? "TITLE" : nil) }
+        let rows = (0..<48).map { CoreStream(id: "\($0)", url: "https://media.fixture/\($0)") }
+        var granted = rows[0], hinted = rows[0], headers = rows[0]
+        granted.communityPlaybackGrant = UUID()
+        hinted.behaviorHints = .init(bingeGroup: "different")
+        headers.behaviorHints = .init(proxyHeaders: .init(request: ["Referer": "different"]))
+        let distinct = [granted, hinted, headers]
+        let metadata = Array(rows.prefix(32)) + [rows[3], rows[0], rows[31]]
+        let direct = Array(rows.suffix(32)) + distinct + distinct + [rows[47]]
+        _ = DiagnosticsLog.capture.drain()
+        let groups = await EpisodeSourceCollection.rawGroups(providers: providers, episodeID: "E2", wantedAddon: "Same label",
+            deadline: ProcessInfo.processInfo.systemUptime + 2, fetch: { source, _, _ in
+                if source == sources[2] { return .answered(statusCode: 204, group: nil) }
+                if source == sources[3] { return .failed }
+                if source == sources[4] { return .timedOut }
+                let streams = source == sources[0] ? direct : [rows[0], rows[0]]
+                return .answered(statusCode: 200, group: .init(id: "reply", addon: "reply", streams: streams))
+            }, fetchMetadata: { _, _, _, _ in
+                .answered(statusCode: 200, group: .init(id: "reply", addon: "reply", streams: metadata))
+            })
+        check(groups.map(\.id) == sources.prefix(2).map(\.base) && groups.map(\.addon) == ["Same label", "Same label"],
+              "exact configured providers stay separate and no empty, failed or timed-out peer creates a group")
+        check(groups.first?.streams == rows + distinct && groups.last?.streams == [rows[0]],
+              "first and later reply duplicates collapse in metadata-first order without losing different grants, hints or headers")
+        check(DiagnosticsLog.capture.drain().first?.contains("outcome=rows:51 ") == true,
+              "wanted outcome counts the exact provider's distinct streams")
     }
 
     @MainActor static func metadataFixtures(_ check: (Bool, String) -> Void) async {

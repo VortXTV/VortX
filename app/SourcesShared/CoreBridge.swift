@@ -521,6 +521,69 @@ final class CoreBridge: ObservableObject {
     }
 
     @MainActor
+    func historyFileSnapshot(for reader: NativePlaybackReadCapability) -> VortxNativeCoreFacade.HistoryFileSnapshot? {
+        guard reader.isCurrent(), !ProfileStore.activeIsKids(),
+              let snapshot = reader.facade.historyFileSnapshot(expected: reader.facadeBinding),
+              reader.isCurrent(), !ProfileStore.activeIsKids() else { return nil }
+        return snapshot
+    }
+
+    private static func prepareHistoryImport(
+        _ history: PortableWatchHistory, from revision: VortxNativeCoreFacade.HistoryFileSnapshot
+    ) async throws -> (PortableWatchHistory.ImportPlan, VortxJSON?) {
+        try await Task.detached(priority: .userInitiated) {
+            let snapshot = try PortableWatchHistory.Snapshot(playback: JSONEncoder().encode(revision.playback),
+                                                            library: JSONEncoder().encode(revision.library))
+            let plan = try snapshot.plan(history)
+            let document = plan.count == 0 ? nil : try JSONDecoder().decode(VortxJSON.self, from: plan.document())
+            return (plan, document)
+        }.value
+    }
+
+    /// An unchanged file needs no account fetch. A session with an authenticated
+    /// account base already checks the entire updated backup during local commit.
+    @MainActor
+    func importWatchHistory(_ history: PortableWatchHistory, for reader: NativePlaybackReadCapability) async throws
+        -> (imported: Int, unchanged: Int) {
+        typealias Failure = PortableWatchHistory.Failure
+        guard let initial = historyFileSnapshot(for: reader) else { throw Failure.unavailable }
+        let first = try await Self.prepareHistoryImport(history, from: initial)
+        try Task.checkCancellation()
+        guard reader.isCurrent(), !ProfileStore.activeIsKids() else { throw Failure.unavailable }
+        if first.0.count == 0 { return (0, first.0.unchanged) }
+        let validator: XperiencePreparedExport?
+        if case .account = reader.binding.credential.scope, !initial.usesRetainedAccount {
+            validator = try await VortXSyncManager.shared.prepareXperienceExportBudget(
+                capture: reader.binding.credential,
+                sourceIsCurrent: { reader.isCurrent() && !ProfileStore.activeIsKids() })
+        } else {
+            validator = nil
+        }
+        try Task.checkCancellation()
+        guard let revision = historyFileSnapshot(for: reader),
+              revision.usesRetainedAccount == initial.usesRetainedAccount else { throw Failure.unavailable }
+        let (plan, document) = revision == initial ? first : try await Self.prepareHistoryImport(history, from: revision)
+        try Task.checkCancellation()
+        guard reader.isCurrent(), !ProfileStore.activeIsKids() else { throw Failure.unavailable }
+        guard let document else { return (0, plan.unchanged) }
+        // Check only independent lifetime witnesses inside the final checkpoint authority.
+        let source = ServerWatchAuthority {
+            guard let selection = ProfileSelectionRead.snapshot(),
+                  selection.activeID == reader.binding.profileID,
+                  selection.activeProfile?.id == reader.binding.profileID else { return false }
+            return !ProfileStore.activeIsKids() && reader.originalInstallationIsCurrent()
+                && reader.originalEpochIsCurrent() && CredentialScopeRegistry.shared.isCurrent(reader.binding.credential)
+        }
+        let saved = await reader.facade.applyHistoryFile(document, expected: reader.facadeBinding, source: source,
+                                                         checkpointValidator: validator) { _ in
+            reader.isCurrent() && !ProfileStore.activeIsKids()
+                && reader.facade.historyFileSnapshot(expected: reader.facadeBinding) == revision
+        }
+        guard saved, reader.isCurrent(), !ProfileStore.activeIsKids() else { throw Failure.saveUnconfirmed }
+        return (plan.count, plan.unchanged)
+    }
+
+    @MainActor
     func applyJellyfinWatch(_ meta: PlaybackMeta, watched: Bool, target: PlaybackMutationTarget,
                             reviewed: JellyfinWatchMark, current: @escaping @Sendable () -> Bool) async -> Bool {
         guard current(), let (facade, profile) = nativePlaybackBinding(target),
@@ -626,6 +689,22 @@ final class CoreBridge: ObservableObject {
               let registry = nativeFacade?.registryBinding, registry.profileID == registry.scope.ownerProfileID,
               !registry.scope.account.isEmpty else { return nil }
         return registry.scope.authenticatedData
+    }
+
+    @MainActor func nativePlaylistInventoriesMatch(_ target: NativeAddonEditTarget,
+                                                   _ accepts: (String) -> Bool) -> Bool {
+        guard nativePlaylistRemovalOwner(target) != nil, nativeAddonEditTargetIsCurrent(target),
+              let facade = nativeFacadeLock.withLock({ () -> VortxNativeCoreFacade? in
+                  guard let capture = nativeCredentialCapture, CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
+                  return nativeFacadeStorage
+              }) else { return false }
+        return facade.playlistInventoriesMatch(generation: target.generation, accepts)
+    }
+
+    @MainActor func nativePlaylistCleanupIsReady(_ target: NativeAddonEditTarget) async -> Bool {
+        guard let facade = nativeFacade, nativeAddonEditTargetIsCurrent(target) else { return false }
+        await facade.settleNativeMutations()
+        return nativeFacade === facade && nativeAddonEditTargetIsCurrent(target)
     }
 
     @MainActor private func dispatchNativeRemoval(_ descriptor: CoreDescriptor, target: NativeAddonEditTarget) -> Bool {
@@ -1736,6 +1815,17 @@ final class CoreBridge: ObservableObject {
     @MainActor private lazy var metadataPresentation =
         MetadataPresentation(objectWillChange: self.objectWillChange)
     @MainActor var metaDetails: CoreMetaDetails? { metadataPresentation.metaDetails }
+    @MainActor var hasReadyStreamRows: Bool {
+        guard let details = metaDetails else { return false }
+        return details.streams.contains { $0.content?.ready?.isEmpty == false }
+            || details.metaStreams?.contains { $0.content?.ready?.isEmpty == false } == true
+    }
+    /// A scheduling hint for committed ordinary groups. Indexers and other contributors
+    /// still participate in the full settlement check when the model rebuilds.
+    @MainActor var ordinaryStreamsComplete: Bool {
+        guard let groups = metaDetails?.streams, !groups.isEmpty else { return false }
+        return groups.allSatisfy { $0.content?.isLoading == false }
+    }
     private let metaLoadTargetLock = NSLock()
     private var requestedMetaLoadTarget: MetaLoadTarget?
     private var nativeMetaRequestAction: Data?
@@ -3665,6 +3755,35 @@ final class CoreBridge: ObservableObject {
         metaDetails?.metaResolution(for: requestedID)
     }
 
+    /// An empty inline array is not an ordinary stream response. Wait for sibling metadata
+    /// before replacing the selection so a late inline link or corrected ID always wins.
+    static func emptyInlineMovieID(in details: CoreMetaDetails?) -> String? {
+        guard let details, let selected = details.selected, selected.streamPath == nil,
+              selected.liveProvider == nil, selected.metaPath.resource == "meta", selected.metaPath.type == "movie",
+              details.streams.isEmpty, let inline = details.metaStreams, !inline.isEmpty else { return nil }
+        let id = selected.metaPath.id
+        guard !id.isEmpty, !id.hasPrefix("tt"), inline.allSatisfy({
+            $0.request.path.resource == "stream" && $0.request.path.type == "movie"
+                && $0.request.path.id == id && $0.content?.ready?.isEmpty == true
+        }), let movie = details.appleCWTerminalFullMeta(for: id),
+           movie.type == "movie", movie.behaviorHints?.hasScheduledVideos != true,
+           (movie.videos?.count ?? 0) <= 1 else { return nil }
+        // Signal the catalog title even when the last reply supplied a different video ID.
+        // The page resolves the stream target from the winning metadata after rechecking ownership.
+        return id
+    }
+
+    @MainActor func canLoadEmptyInlineMovie(_ id: String) -> Bool {
+        guard Self.emptyInlineMovieID(in: metaDetails) == id, !hasNoStreamAddon,
+              let intent = ownedMetadataIntent, intent.refresh == nil, let selection = ownedMetadataSelection,
+              nativeMetadataSelectionLifecycleIsCurrent(intent, selection: selection),
+              let value = intent.owner.facade.metadataSnapshot(expected: selection),
+              value["selected"]?["metaPath"]?["id"] == .string(id), value["selected"]?["streamPath"] == .null,
+              value["streams"] == .array([]), !VortxResourceProjection.hasStreamRows(value),
+              value["metaStreams"]?.array?.isEmpty == false else { return false }
+        return value["metaItems"]?.array?.allSatisfy { $0["content"]?["type"] != .string("Loading") } == true
+    }
+
     @MainActor
     func canonicalReadyMetaTarget(for requestedID: String) -> (id: String, type: String)? {
         guard let details = metaDetails,
@@ -3779,17 +3898,7 @@ final class CoreBridge: ObservableObject {
                 }
             }
             if let i = indexByBase[group.request.base] {
-                // Dedupe by FULL Equatable containment, not CoreStream.id: the id fingerprint excludes
-                // behaviorHints and fileIdx, so keying on it could conflate two genuinely different
-                // streams (a shared infoHash split into episodes only by fileIdx, or one URL carried on
-                // both surfaces with different proxy headers) and silently drop one. Containment is
-                // O(n^2) over the merged group, which is fine here: it runs only on a same-base
-                // collision (rare), and a single add-on's group is tens of streams.
-                var merged = groups[i].streams
-                for stream in streams where !merged.contains(stream) {
-                    merged.append(stream)
-                }
-                groups[i] = CoreStreamSourceGroup(id: groups[i].id, addon: groups[i].addon, streams: merged)
+                groups[i] = groups[i].appendingDistinct(streams)
             } else {
                 indexByBase[group.request.base] = groups.count
                 groups.append(CoreStreamSourceGroup(id: group.request.base,
@@ -4000,43 +4109,36 @@ final class CoreBridge: ObservableObject {
         }
     }
 
-    /// Normalize only the stream-resource rows this UI already exposes, preserving order and exact
-    /// request identity. Ready counts reuse the typed decode from the same buffer, not another
-    /// per-stream parse. Unknown fields remain raw-owned and do not invalidate presentation.
-    private static func streamAddonStatusProjection(data: Data, details: CoreMetaDetails?) throws -> StreamAddonStatusProjection? {
+    /// Pair raw tags from the captured receipt with its typed rows. Malformed Ready, Err and
+    /// unknown tags all decode to .err but have different presentation and loading states.
+    private static func streamAddonStatusProjection(value: VortxJSON, details: CoreMetaDetails?) throws -> StreamAddonStatusProjection? {
         guard let details else { return nil }
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let groups = object["streams"] as? [[String: Any]], groups.count == details.streams.count else {
+        guard let groups = value["streams"]?.array, groups.count == details.streams.count else {
             throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Inconsistent metadata status rows"))
         }
         var rows: [StreamAddonStatusRow] = []
         rows.reserveCapacity(groups.count)
         for (raw, decoded) in zip(groups, details.streams) {
-            let content = raw["content"] as? [String: Any]
+            let content = raw["content"]
             let ready: Int, loading: Bool, error: String?
-            switch content?["type"] as? String {
+            switch content?["type"]?.stringValue {
             case "Ready":
-                let count = Self.currentReadyStreamCount(raw, decoded: decoded)
+                let count = decoded.content?.ready?.count
                 ready = count ?? 0; loading = false
                 error = count == nil ? "Unreadable add-on response" : nil
             case "Err":
-                ready = 0; loading = false; error = Self.describeResourceError(content?["content"])
+                // Preserve the existing Foundation error normalization without bridging the
+                // full cumulative response and all healthy providers' streams a second time.
+                let payload = try content?["content"].map {
+                    try JSONSerialization.jsonObject(with: JSONEncoder().encode($0), options: .fragmentsAllowed)
+                }
+                ready = 0; loading = false; error = Self.describeResourceError(payload)
             default:
                 ready = 0; loading = true; error = nil
             }
             rows.append(.init(request: decoded.request, ready: ready, loading: loading, error: error))
         }
         return .init(selected: details.selected, rows: rows)
-    }
-
-    /// The accepted projection passes its already-decoded exact current row. The raw default
-    /// remains available without borrowing a previous episode's Ready value.
-    private static func currentReadyStreamCount(_ group: [String: Any], decoded: CoreStreamGroup? = nil) -> Int? {
-        if let decoded { return decoded.content?.ready?.count }
-        guard let data = try? JSONSerialization.data(withJSONObject: group),
-              let current = try? JSONDecoder().decode(CoreStreamGroup.self, from: data),
-              let streams = current.content?.ready else { return nil }
-        return streams.count
     }
 
     /// Flatten stremio-core's `ResourceError` / `EnvError` JSON into a short human string. Returns nil
@@ -5205,60 +5307,64 @@ final class CoreBridge: ObservableObject {
 
     // MARK: - Live playback progress (engine Player)
 
+    /// Read only the current selection's immutable native value. A tap must not
+    /// encode and reparse thousands of unrelated rows on the main actor.
+    @MainActor private func playerBindingDetails() -> VortxJSON? {
+        guard !enginePublicationBlocked, let selection = ownedMetadataSelection else { return nil }
+        return nativeFacade?.metadataSnapshot(expected: selection)
+    }
+
     /// Load the engine Player for the picked stream, so it records progress against the right library
     /// item. Built from the raw meta_details JSON (the engine wants back the exact Stream + the stream
     /// and meta requests it gave us). Best-effort: a shape mismatch is a silent no-op, never a crash.
     @discardableResult
     @MainActor
     func loadEnginePlayer(for stream: CoreStream, sourceGroupID: String? = nil) -> Bool {
-        guard stream.archive == nil, let data = stateData("meta_details"),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
-        let metaItems = object["metaItems"] as? [[String: Any]] ?? []
-        let metaRequest = (metaItems.first { ($0["content"] as? [String: Any])?["type"] as? String == "Ready" }
-                           ?? metaItems.first)?["request"]
-        let metaPath = ((metaRequest as? [String: Any])?["path"] as? [String: Any])
-        let metaType = metaPath?["type"] as? String
-        var rawStream: [String: Any]?
-        var streamRequest: Any?
-        var firstReadyStream: [String: Any]?
-        var firstReadyRequest: Any?
+        guard stream.archive == nil, let object = playerBindingDetails() else { return false }
+        let metaItems = object["metaItems"]?.array ?? []
+        let metaRequest = (metaItems.first { $0["content"]?["type"] == .string("Ready") } ?? metaItems.first)?["request"]
+        let metaPath = metaRequest?["path"], metaType = metaPath?["type"]?.stringValue
+        var rawStream: VortxJSON?, streamRequest: VortxJSON?
+        var firstReadyStream: VortxJSON?, firstReadyRequest: VortxJSON?
         // A captured explicit origin is authority, not a label or a best-effort hint. Include meta-embedded
         // streams for that instance, but never fall back into a different configured transport.
-        let ordinary = object["streams"] as? [[String: Any]] ?? []
-        let candidates = sourceGroupID == nil ? ordinary
-            : (object["metaStreams"] as? [[String: Any]] ?? []) + ordinary
+        let ordinary = object["streams"]?.array ?? []
+        let candidates = sourceGroupID == nil ? ordinary : (object["metaStreams"]?.array ?? []) + ordinary
         if let sourceGroupID {
-            guard !sourceGroupID.isEmpty, candidates.contains(where: {
-                ($0["request"] as? [String: Any])?["base"] as? String == sourceGroupID
-            }) else {
+            guard !sourceGroupID.isEmpty, candidates.contains(where: { $0["request"]?["base"] == .string(sourceGroupID) }) else {
                 DiagnosticsLog.log("cw", "loadEnginePlayer no-op (selected source origin is no longer current)")
                 return false
             }
         }
+        func ordinaryRow(_ value: VortxJSON) -> Bool {
+            guard case .object(let row) = value else { return false }
+            return !CoreStream.declaresArchive(row)
+        }
         for group in candidates {
-            if let sourceGroupID,
-               (group["request"] as? [String: Any])?["base"] as? String != sourceGroupID { continue }
-            guard let content = group["content"] as? [String: Any],
-                  content["type"] as? String == "Ready",
-                  let streams = content["content"] as? [[String: Any]] else { continue }
-            if firstReadyStream == nil, let s = streams.first(where: { !CoreStream.declaresArchive($0) }) {
+            if let sourceGroupID, group["request"]?["base"] != .string(sourceGroupID) { continue }
+            guard group["content"]?["type"] == .string("Ready"),
+                  let streams = group["content"]?["content"]?.array else { continue }
+            if sourceGroupID == nil, firstReadyStream == nil, let s = streams.first(where: ordinaryRow) {
                 firstReadyStream = s
                 firstReadyRequest = group["request"]
             }
-            let requestPath = ((group["request"] as? [String: Any])?["path"] as? [String: Any])
-            let requestVideoID = requestPath?["id"] as? String ?? metaPath?["id"] as? String ?? ""
-            let requestType = requestPath?["type"] as? String ?? metaType
+            let requestPath = group["request"]?["path"]
+            let requestVideoID = requestPath?["id"]?.stringValue ?? metaPath?["id"]?.stringValue ?? ""
+            let requestType = requestPath?["type"]?.stringValue ?? metaType
             let isEpisode = EpisodePlaybackIdentity.isEpisodicContext(
                 type: requestType, season: nil, episode: nil, videoID: requestVideoID
             )
             if let match = streams.first(where: { raw in
-                guard !CoreStream.declaresArchive(raw) else { return false }
+                // Reject unrelated candidates with cheap exact fields. Only a full decoded
+                // equality check can confirm the clicked row, including its headers and hints.
+                if let url = stream.url, raw["url"] != .string(url) { return false }
                 if sourceGroupID != nil {
-                    guard let data = try? JSONSerialization.data(withJSONObject: raw),
-                          let candidate = try? JSONDecoder().decode(CoreStream.self, from: data) else { return false }
-                    return candidate == stream
+                    if let hash = stream.infoHash, raw["infoHash"] != .string(hash) { return false }
+                    if let name = stream.name, raw["name"] != .string(name) { return false }
+                    if let nzb = stream.nzbUrl, raw["nzbUrl"] != .string(nzb) { return false }
+                    return ordinaryRow(raw) && (try? raw.decode(CoreStream.self)) == stream
                 }
-                return streamMatches(raw, stream, isEpisode: isEpisode)
+                return ordinaryRow(raw) && streamMatches(raw, stream, isEpisode: isEpisode)
             }) {
                 rawStream = match; streamRequest = group["request"]; break
             }
@@ -5278,7 +5384,7 @@ final class CoreBridge: ObservableObject {
         // no library item, so CW + progress stopped tracking after a suspend / re-resolve. Gate the skip on the
         // episodic context, not the source type, so a movie always binds while an episode keeps the guard.
         let titleIsEpisode = EpisodePlaybackIdentity.isEpisodicContext(
-            type: metaType, season: nil, episode: nil, videoID: metaPath?["id"] as? String ?? ""
+            type: metaType, season: nil, episode: nil, videoID: metaPath?["id"]?.stringValue ?? ""
         )
         if sourceGroupID == nil, rawStream == nil, !(titleIsEpisode && (stream.isTorrent || stream.isUsenet)) {
             rawStream = firstReadyStream
@@ -5288,13 +5394,11 @@ final class CoreBridge: ObservableObject {
             DiagnosticsLog.log("cw", "loadEnginePlayer no-op (meta_details/stream/metaRequest missing); CW + progress will not track for this item")
             return false
         }
-        let selected: [String: Any] = [
-            "stream": rawStream,
-            "streamRequest": streamRequest,
-            "metaRequest": metaRequest,
-            "subtitlesPath": NSNull(),
-        ]
-        return dispatch(action: ["action": "Load", "args": ["model": "Player", "args": selected]], field: "player")
+        let selected = VortxJSON.object(["stream": rawStream, "streamRequest": streamRequest,
+                                         "metaRequest": metaRequest, "subtitlesPath": .null])
+        guard let data = try? JSONEncoder().encode(selected),
+              let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return dispatch(action: ["action": "Load", "args": ["model": "Player", "args": payload]], field: "player")
     }
 
     /// Re-point the engine Player to a KNOWN episode id SYNCHRONOUSLY, without waiting for that episode's
@@ -5313,14 +5417,16 @@ final class CoreBridge: ObservableObject {
     func loadEnginePlayer(for stream: CoreStream, videoId: String, libraryId: String? = nil, base: String?,
                           resolvedURL: URL? = nil) -> Bool {
         guard stream.archive == nil else { return false }
-        let object = stateData("meta_details").flatMap {
-            (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any]
-        } ?? [:]
-        let metaItems = object["metaItems"] as? [[String: Any]] ?? []
-        let residentMetaRequest = (metaItems.first { ($0["content"] as? [String: Any])?["type"] as? String == "Ready" }
-                                    ?? metaItems.first)?["request"] as? [String: Any]
-        let residentBase = (object["streams"] as? [[String: Any]])?
-            .compactMap { ($0["request"] as? [String: Any])?["base"] as? String }.first
+        // An explicit native installation and title fully determine this episode's
+        // requests. The resident detail slot may already belong to another title.
+        let object = usesNativeProfileState && base != nil ? nil : playerBindingDetails()
+        let metaItems = object?["metaItems"]?.array ?? []
+        let metaRequestValue = (metaItems.first { $0["content"]?["type"] == .string("Ready") } ?? metaItems.first)?["request"]
+        let residentMetaRequest = metaRequestValue.flatMap { request -> [String: Any]? in
+            guard let data = try? JSONEncoder().encode(request) else { return nil }
+            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        }
+        let residentBase = object?["streams"]?.array?.lazy.compactMap { $0["request"]?["base"]?.stringValue }.first
         guard let binding = EpisodeEngineBindingRequest.build(libraryID: libraryId,
             native: usesNativeProfileState, sourceBase: base,
             residentMetaRequest: residentMetaRequest, residentSourceBase: residentBase) else {
@@ -5408,27 +5514,29 @@ final class CoreBridge: ObservableObject {
         VXProbeState.shared.clearPlayer()
     }
 
-    private func streamMatches(_ raw: [String: Any], _ stream: CoreStream, isEpisode: Bool) -> Bool {
-        if let url = stream.url { return raw["url"] as? String == url }
-        if stream.infoHash != nil {
+    private func streamMatches(_ raw: VortxJSON, _ stream: CoreStream, isEpisode: Bool) -> Bool {
+        if let url = stream.url { return raw["url"] == .string(url) }
+        if let hash = stream.infoHash {
+            guard let rawHash = raw["infoHash"]?.stringValue,
+                  rawHash.caseInsensitiveCompare(hash) == .orderedSame else { return false }
             return EpisodePlaybackIdentity.torrentMatches(
-                rawInfoHash: raw["infoHash"] as? String,
-                rawFileIdx: raw["fileIdx"] as? Int,
-                selectedInfoHash: stream.infoHash,
+                rawInfoHash: rawHash,
+                rawFileIdx: try? raw["fileIdx"]?.decode(Int.self),
+                selectedInfoHash: hash,
                 selectedFileIdx: stream.fileIdx,
                 isEpisode: isEpisode
             )
         }
         if stream.isUsenet {
-            if let nzb = stream.nzbUrl, raw["nzbUrl"] as? String != nzb { return false }
-            if let nzbs = stream.nzbUrls, raw["nzbUrls"] as? [String] != nzbs { return false }
-            if let servers = stream.servers, raw["servers"] as? [String] != servers { return false }
+            if let nzb = stream.nzbUrl, raw["nzbUrl"] != .string(nzb) { return false }
+            if let nzbs = stream.nzbUrls, raw["nzbUrls"] != .array(nzbs.map(VortxJSON.string)) { return false }
+            if let servers = stream.servers, raw["servers"] != .array(servers.map(VortxJSON.string)) { return false }
             if let include = stream.fileMustInclude {
-                return raw["fileMustInclude"] as? String == include
+                return raw["fileMustInclude"] == .string(include)
             }
             return true
         }
-        if let yt = stream.ytId { return raw["ytId"] as? String == yt }
+        if let yt = stream.ytId { return raw["ytId"] == .string(yt) }
         return false
     }
 
@@ -8613,7 +8721,11 @@ extension CoreBridge {
         }
         let operation = NativeMetadataOperation(kind: kind, intent: intent, selection: selection,
             source: source, decode: decode)
-        let receiver = metadataDecodeReceiver, delay = debounce ? Self.metaDetailsDebounce : 0
+        // Wake the first rows and the final ordinary reply. Intermediate replies and
+        // later metadata-only changes still share the trailing decode.
+        let firstRows = debounce && !hasReadyStreamRows && VortxResourceProjection.hasStreamRows(value)
+        let lastReply = debounce && !ordinaryStreamsComplete && VortxResourceProjection.ordinaryStreamsComplete(value)
+        let receiver = metadataDecodeReceiver, delay = debounce && !firstRows && !lastReply ? Self.metaDetailsDebounce : 0
         previous?.cancel()
         guard nativeMetadataOperationIsCurrent(operation) else { return }
         let task = Task.detached(priority: .userInitiated) { @Sendable [value, delay, receiver, operation] in
@@ -8621,8 +8733,10 @@ extension CoreBridge {
                 if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
                 try Task.checkCancellation()
                 let data = try JSONEncoder().encode(value)
+                try Task.checkCancellation()
                 let details = try JSONDecoder().decode(CoreMetaDetails?.self, from: data)
-                let status = try Self.streamAddonStatusProjection(data: data, details: details)
+                try Task.checkCancellation()
+                let status = try Self.streamAddonStatusProjection(value: value, details: details)
                 try Task.checkCancellation()
                 await receiver.publish(.init(details: details, status: status), operation: operation)
             } catch is CancellationError { return }

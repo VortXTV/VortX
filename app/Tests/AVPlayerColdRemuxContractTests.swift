@@ -86,6 +86,8 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
  var terminalLatch = TerminalLatch()
  var contentIsDolbyVision = false
  var isRemuxMounted: Bool { remuxHLSServer != nil }
+ var mountedNextVideo: AnyObject?
+ func permitsAirPlayVideo(for item: AVPlayerItem) -> Bool { true }
  var forwardBufferMount: MountKind { .localRemux }
  var player = AVPlayer()
  var item: AVPlayerItem?
@@ -123,6 +125,7 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
   print("WORKLOAD factory=1 mainActorMarkersBeforeRelease=\(plan.snapshot().before ? 1 : 0) producerStarts=\(plan.server.snapshot().0) attaches=\(engine.attaches)")
   check(plan.snapshot().request == "plain|123.0|7|[\"hi\", \"en\"]|[\"commentary\"]|captured","immutable input, origin, mode and audio preferences survive worker handoff")
   check(plan.server.snapshot().0 == 1 && engine.attaches == 1,"current mount starts and attaches once")
+  check(!engine.player.allowsExternalPlayback,"a cold remux must never route its local playlist to AirPlay")
   plan.server.timeout?(plan.server)
   check(timeoutCounter.read() == 1,"original startup timeout callback reaches adopted cold mount")
   if isBaseline { print("BASELINE \(failures) failures / \(count) checks"); exit(failures == 1 ? 1 : 2) }

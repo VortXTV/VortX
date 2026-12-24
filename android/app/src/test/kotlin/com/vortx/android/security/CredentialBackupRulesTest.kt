@@ -145,9 +145,13 @@ class CredentialBackupRulesTest {
             // The active viewer's local caption looks and accessibility priorities.
             "vortx_caption_looks.xml",
             "vortx_track_priorities.xml",
+            com.vortx.android.model.TrackPreferencesStore.AUTO_SKIP_KINDS_FILE + ".xml",
+            com.vortx.android.model.TrackPreferencesStore.TRAILER_AUTOPLAY_FILE + ".xml",
             "vortx_torrent_order.xml",
             // Watch Party visibility belongs to this installation, even across device transfer.
             "vortx_watch_party_device.xml",
+            // Preview uploads need an explicit grant for the viewer on this device.
+            "vortx_preview_consent.xml",
         )
 
         val expectedExcludedFiles = expectedCredentialFiles + expectedDeviceLocalMemoryFiles

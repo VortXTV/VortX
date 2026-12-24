@@ -80,8 +80,8 @@ class WatchStatsAggregationTest {
             record("b", "movie", watchSeconds = 3000.0, plays = 1),
         )
         val genres = mapOf(
-            "a" to listOf("Drama", "Crime"), // 3000 each
-            "b" to listOf("Drama"),           // 3000
+            ("movie" to "a") to listOf("Drama", "Crime"), // 3000 each
+            ("movie" to "b") to listOf("Drama"),           // 3000
         )
 
         val stats = WatchStats.compute(records, genres, "All time", 8, 6)
@@ -114,7 +114,6 @@ class WatchStatsAggregationTest {
 
     @Test
     fun `compute normalizes a hostile play count so the episode total cannot overflow`() {
-        // watchSeconds is clamped by the record producers (model layer), not compute; here it is finite.
         val records = listOf(
             record("bad", "series", watchSeconds = 3600.0, plays = Int.MAX_VALUE),
         )

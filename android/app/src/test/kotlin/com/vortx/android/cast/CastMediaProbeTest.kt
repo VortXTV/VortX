@@ -13,6 +13,25 @@ import org.junit.Test
 class CastMediaProbeTest {
     private val source = Playable(url = "https://media.example/stream", title = "Current")
 
+    @Test fun sourceTimeoutIsDistinctFromAnUnsupportedFormatOrCancellation() = runTest {
+        var timeouts = 0
+        val expired: () -> Unit = { timeouts++ }
+        assertNull(CastMediaProbe.resolve(source, { true }, onTimeout = expired) { awaitCancellation() })
+        assertEquals(1, timeouts)
+        assertNull(CastMediaProbe.resolve(source, { true }, onTimeout = expired) { throw java.net.SocketTimeoutException() })
+        assertEquals(2, timeouts)
+        assertNull(CastMediaProbe.resolve(source, { true }, onTimeout = expired) { Headers(200, "audio/aac") })
+        var current = true
+        assertNull(CastMediaProbe.resolve(source, { current }, onTimeout = expired) {
+            current = false
+            throw java.io.InterruptedIOException()
+        })
+        kotlinx.coroutines.withTimeoutOrNull(200L) {
+            CastMediaProbe.resolve(source, { true }, onTimeout = expired) { awaitCancellation() }
+        }
+        assertEquals(2, timeouts)
+    }
+
     @Test fun `supported evidence identifies extensionless playback with or without HEAD`() = runTest {
         val types = mapOf(
             "video/mp4" to "video/mp4", "video/webm" to "video/webm",
@@ -37,6 +56,48 @@ class CastMediaProbeTest {
                 }
             }
         }
+    }
+
+    @Test fun `normalise compatible video aliases without accepting audio as an MP4`() = runTest {
+        for ((type, expected) in listOf("video/x-m4v" to "video/mp4", "Video/M4V; codecs=avc1" to "video/mp4",
+            "application/mpegurl" to "application/x-mpegURL", "audio/mp4" to null, "audio/x-m4a" to null)) {
+            var requests = 0
+            val result = CastMediaProbe.resolve(source, { true }) { requests++; Headers(200, type) }
+            assertEquals(type, expected, result?.contentType)
+            assertEquals(1, requests)
+        }
+    }
+
+    @Test fun legacyHlsMimeRequiresAnObservedVideoAndAnEligiblePlaylist() = runTest {
+        for (mime in listOf("audio/x-mpegurl", "Audio/MPEGURL; charset=utf-8")) {
+            for (video in listOf(true, false)) {
+                val methods = mutableListOf<String>()
+                val result = CastMediaProbe.resolve(source, { true }, observedVideo = video) {
+                    methods += it.method
+                    Headers(200, mime)
+                }
+                assertEquals(if (video) "application/x-mpegURL" else null, result?.contentType)
+                assertEquals(listOf("HEAD"), methods)
+            }
+            var calls = 0
+            val redirected = CastMediaProbe.resolve(source, { true }, observedVideo = true) {
+                if (++calls == 1) Headers(302, location = "/video.M3U8") else Headers(200, mime)
+            }
+            assertEquals("application/x-mpegURL", redirected?.contentType)
+            var ranges = 0
+            val ranged = CastMediaProbe.resolve(source, { true }, observedVideo = true) {
+                if (++ranges == 1) Headers(405) else Headers(206, mime)
+            }
+            assertEquals("application/x-mpegURL", ranged?.contentType)
+            assertEquals(2, ranges)
+            var conflicts = 0
+            assertNull(CastMediaProbe.resolve(source, { true }, observedVideo = true) {
+                if (++conflicts == 1) Headers(302, location = "/movie.mp4") else Headers(200, mime)
+            })
+        }
+        assertNull(CastMediaProbe.resolve(source, { true }, observedVideo = true) { Headers(200, "audio/aac") })
+        assertNull(CastMediaProbe.resolve(source.copy(headers = mapOf("Cookie" to "fixture")), { true },
+            observedVideo = true) { error("private transport") })
     }
 
     @Test fun `no speculative reads of known or ineligible transports`() = runTest {

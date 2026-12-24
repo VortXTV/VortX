@@ -85,6 +85,14 @@ struct DownloadQueueView: View {
     }
 
     var body: some View {
+        if store.permitsLibrary {
+            queueContent
+        } else {
+            Text("Choose an adult profile to view downloads on this device.")
+        }
+    }
+
+    @ViewBuilder private var queueContent: some View {
         // Snapshot the groups once per render so the drainer order and the disabled-arrow edges agree.
         let downloading = store.records.filter { $0.state == .downloading }
         let queued = manager.orderedQueuedRecords()

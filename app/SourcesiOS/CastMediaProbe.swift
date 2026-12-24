@@ -28,9 +28,11 @@ final class CastMediaProbe: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     private let selectedServer: URL?
     private let torrent: Bool
     private let localTorrentBase: URL?
+    private let observedVideo: Bool
     init(selectedServer: URL?, torrent: Bool, localTorrentBase: URL? = nil,
-         makeConfiguration: @escaping ConfigurationFactory = { .ephemeral }) {
+         observedVideo: Bool = false, makeConfiguration: @escaping ConfigurationFactory = { .ephemeral }) {
         self.selectedServer = selectedServer; self.torrent = torrent; self.localTorrentBase = localTorrentBase
+        self.observedVideo = observedVideo
         self.makeConfiguration = makeConfiguration
     }
 
@@ -95,7 +97,8 @@ final class CastMediaProbe: NSObject, URLSessionDataDelegate, @unchecked Sendabl
             }
             let mime = response.value(forHTTPHeaderField: "Content-Type")?
                 .components(separatedBy: ";").first?.trimmingCharacters(in: .whitespaces).lowercased()
-            let type = GoogleCastFormatPolicy.contentType(responseType: mime, url: destination)
+            let type = GoogleCastFormatPolicy.contentType(responseType: mime, url: destination,
+                                                         observedVideo: observedVideo && !torrent)
             if !ranged && canRetry && (status == 405 || status == 501 ||
                 ((status == 200 || status == 206) && type == nil &&
                     (mime == nil || mime == "" || mime == "application/octet-stream"))) {

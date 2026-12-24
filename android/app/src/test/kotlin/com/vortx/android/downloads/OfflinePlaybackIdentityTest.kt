@@ -53,12 +53,46 @@ class OfflinePlaybackIdentityTest {
     }
 
     @Test
+    fun pausedDirectReselectionRequiresSavingNewReleaseEvidenceBeforeResume() {
+        val paused = episodeRecord().copy(
+            id = "6dd90f86-e481-4e0b-b302-87130ac4ccde", localFilename = "6dd90f86-e481-4e0b-b302-87130ac4ccde.mkv",
+            state = DownloadState.PAUSED, bytesDone = 42L, isTorrent = false,
+            debridOwnerIdentity = null, debridOwnerGeneration = null,
+        )
+        val source = StreamSource("direct", "Provider", "Episode", url = paused.remoteURL)
+        for (release in listOf(500L, Long.MAX_VALUE)) {
+            val dated = paused.retainingRelease(release)
+            val restored = requireNotNull(DownloadStore.recordFromJson(DownloadStore.recordToJson(dated)))
+            assertEquals(release, restored.episodeReleaseAtMs)
+            assertEquals(42L, restored.bytesDone)
+            assertTrue(restored === restored.retainingRelease(null))
+            assertTrue(restored === restored.retainingRelease(499L))
+            // Only the in-memory index is mounted. With no writable index this must not start or queue work.
+            withPeerIndexRow(paused) {
+                val result = DownloadManager.download(
+                    stream = source, contentId = paused.contentId, videoId = paused.videoId,
+                    type = paused.type, name = paused.name, poster = null, season = paused.season,
+                    episode = paused.episode, resolvedUrl = paused.remoteURL, sourceName = null,
+                    qualityText = null, episodeReleaseAtMs = release,
+                )
+                assertEquals(DownloadState.FAILED, result.state)
+                assertTrue(result.errorText.orEmpty().contains("save"))
+                assertTrue(DownloadStore.record(paused.id) === paused)
+            }
+        }
+    }
+
+    @Test
     fun `offline next requires exact immediate successor in same series and season`() {
         val current = episodeRecord().copy(season = 1, episode = 2)
         val currentContext = current.playbackContext(PlaybackContext.Owner("local", true))
         val next = current.copy(videoId = "exact-next", episode = 3, state = DownloadState.COMPLETED)
         val gap = next.copy(videoId = "gap", episode = 4)
         val rollover = next.copy(videoId = "rollover", season = 2, episode = 1)
+        val future = next.copy(episodeReleaseAtMs = 500L)
+        assertNull(immediateDownloadedSuccessor(currentContext, listOf(gap, future), nowMs = 499L))
+        assertEquals(future, immediateDownloadedSuccessor(currentContext, listOf(gap, future), nowMs = 500L))
+        assertNull(immediateDownloadedSuccessor(currentContext, listOf(next, future.copy(id = "other")), nowMs = 499L))
         assertEquals(next, immediateDownloadedSuccessor(currentContext, listOf(gap, next)))
         assertNull(immediateDownloadedSuccessor(currentContext, listOf(next)) { false })
         assertNull(immediateDownloadedSuccessor(currentContext, listOf(gap, rollover)))

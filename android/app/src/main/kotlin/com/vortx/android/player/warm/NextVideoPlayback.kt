@@ -184,6 +184,11 @@ internal class NextVideoPlayback(
 
         // A revoked viewer cannot fall through to a fresh request with an old account's link.
         fun permitsOpen(value: Playable): Boolean {
+            // Each new decoder open must still own this exact server file, even after an A-B-A edit.
+            value.streamingServerRoute?.let { route ->
+                if (!value.isTorrent || !value.viaStreamingServer || value.transportUrl != null ||
+                    !route.permits(value.url)) return false
+            }
             val reader = value.playbackLease as? NextVideoPlayback ?: return permitsTransport(value)
             return reader.owns(value) && (value.transportUrl == null || value.transportUrl == reader.address)
         }

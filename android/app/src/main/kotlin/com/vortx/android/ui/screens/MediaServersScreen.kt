@@ -474,7 +474,7 @@ private fun PlexAddFlow(viewer: ServerSettingsViewer, onDone: () -> Unit) {
     val retryIdentities = remember { MediaServerRetryIdentities() }
 
     fun connect(candidate: PlexServerCandidate) {
-        if (!viewer.current()) return
+        if (!scope.isActive || !viewer.current()) return
         val retryKey = candidate.machineId.ifEmpty { candidate.urls.joinToString(separator = "|") }
         val result = MediaServerRepository.add(
             expectedViewer = viewer,
@@ -546,11 +546,11 @@ private fun PlexAddFlow(viewer: ServerSettingsViewer, onDone: () -> Unit) {
                             if (!viewer.current()) return@launch
                             accountToken = token
                             val found = PlexClient.discoverServers(token, clientId, viewer::current)
-                            if (!viewer.current()) return@launch
+                            if (!isActive || !viewer.current()) return@launch
                             code = null
                             when {
                                 found.size == 1 -> connect(found.first())
-                                found.isEmpty() -> error = "No Plex Media Server was found on your account."
+                                found.isEmpty() -> error = "Could not verify a Plex Media Server. Check that it is online and try again."
                                 else -> candidates = found
                             }
                         } catch (e: CancellationException) {

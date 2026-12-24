@@ -585,7 +585,7 @@ class AndroidRealtimeSyncTest {
             advanceTimeBy(3_001); runCurrent()
             assertTrue(attempts.get() >= 2)
             val afterRetries = f.gets
-            advanceTimeBy(3_001); runCurrent() // Poll at 6 s; next socket retry is at 7 s.
+            advanceTimeBy(3_001); runCurrent() // The fallback poll is still due at 6 s.
             assertTrue(f.gets > afterRetries)
             assertEquals("keep", f.context.getSharedPreferences("fixture-retained", 0).getString("saved", null))
             f.manager.setRealtimeForeground(false)
@@ -596,11 +596,49 @@ class AndroidRealtimeSyncTest {
         } finally { channel.stop(); f.close() }
     }
 
+    @Test fun reconnectSamplesEachWindowResetsOnAFrameAndCancelsOnStop() = test {
+        val f = Fixture(testScheduler)
+        var sample = 0.0
+        val channel = VortXSyncRealtime(f.manager, f.work, "wss://fixture.invalid/v1/sync/connect",
+            clockMs = { testScheduler.currentTime }, reconnectRandom = { sample }) { request, listener ->
+            Socket(request, listener).also(f.sockets::add)
+        }
+        try {
+            f.manager.installRealtimeTestSeam(channel)
+            channel.start(); runCurrent()
+            fun retry(draw: Double, expected: Long) {
+                sample = draw
+                val before = f.sockets.size
+                f.sockets.last().fail()
+                advanceTimeBy(expected - 1); runCurrent()
+                assertEquals("retry ran early", before, f.sockets.size)
+                advanceTimeBy(1); runCurrent()
+                assertEquals("retry missed its sampled deadline", before + 1, f.sockets.size)
+            }
+            val high = Math.nextDown(1.0)
+            retry(0.5, 1_125)
+            retry(0.0, 1_500)
+            retry(high, 5_000)
+            retry(0.25, 7_000)
+            retry(0.75, 18_000)
+            retry(0.0, 22_500)
+            retry(high, 30_000)
+            retry(0.5, 26_250)
+            f.sockets.last().message("pong")
+            retry(high, 1_250)
+            val before = f.sockets.size
+            f.sockets.last().fail()
+            channel.stop()
+            advanceTimeBy(30_001); runCurrent()
+            assertEquals(before, f.sockets.size)
+        } finally { channel.stop(); f.close() }
+    }
+
     @Test fun synchronousSocketFailureCanReconnectUsingCapturedSession() = test {
         val f = Fixture(testScheduler)
         var attempts = 0
         val channel = VortXSyncRealtime(f.manager, f.work, "wss://fixture.invalid/v1/sync/connect",
-            clockMs = { testScheduler.currentTime }) { request, listener ->
+            clockMs = { testScheduler.currentTime }, reconnectRandom = { 0.5 }) { request, listener ->
             if (++attempts == 1) throw IllegalStateException("fixture startup")
             Socket(request, listener).also(f.sockets::add)
         }
@@ -608,7 +646,9 @@ class AndroidRealtimeSyncTest {
             f.manager.installRealtimeTestSeam(channel)
             f.manager.setRealtimeForeground(true); runCurrent()
             assertTrue(f.sockets.isEmpty())
-            advanceTimeBy(1_001); runCurrent()
+            advanceTimeBy(1_124); runCurrent()
+            assertEquals(1, attempts)
+            advanceTimeBy(1); runCurrent()
             assertEquals(2, attempts); assertEquals(1, f.sockets.size)
             assertEquals("Bearer fixture-a", f.sockets.single().request().header("authorization"))
             assertEquals(account, f.manager.account.value)
@@ -2656,7 +2696,7 @@ class AndroidRealtimeSyncTest {
         val f = Fixture(testScheduler)
         try {
             f.realtime.start(); runCurrent(); f.sockets.single().fail()
-            advanceTimeBy(1_001); runCurrent(); assertEquals(2, f.sockets.size); assertEquals(2, f.gets)
+            advanceTimeBy(1_251); runCurrent(); assertEquals(2, f.sockets.size); assertEquals(2, f.gets)
             assertEquals("Bearer fixture-a", f.sockets.last().request().header("authorization"))
             f.sockets.last().fail(); f.realtime.stop()
             advanceTimeBy(30_000); runCurrent(); assertEquals(2, f.sockets.size); assertEquals(2, f.gets)

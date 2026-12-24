@@ -5,7 +5,7 @@
 # KGP's published Gradle 9.6 variant does not certify this Gradle and AGP combination.
 # Keep the hosted composition gate for both variants.
 # Compile against API 37.2 for Compose. Keep targetSdk 36 and minSdk 26 fixed.
-# Media3 1.11.1 is already selected independently; this wave does not change it.
+# Keep the player, streaming formats, UI and session on one stable Media3 version.
 # The libmpv AAR is still full-only. Updating the source-built seam's NDK does not rebuild its
 # precompiled FFmpeg/mbedTLS payload. Security Crypto 1.1.0 is deprecated but remains the latest
 # stable compatibility reader; replacing encrypted preferences requires a separate data migration.
@@ -18,12 +18,13 @@
 agp = "9.5.3"
 kotlin = "2.5.0"
 composeBom = "2026.12.00"
-activityCompose = "1.13.0"
-coreKtx = "1.19.1"
+activityCompose = "1.13.1"
+coreKtx = "1.20.0"
 coreSplashscreen = "1.2.0"
 lifecycle = "2.11.1"
 coroutines = "1.11.0"
-media3 = "1.11.1"
+media3 = "1.11.2"
+guava = "33.8.0-android"
 securityCrypto = "1.1.0"
 tink = "1.24.0"
 tvMaterial = "1.1.0"
@@ -31,14 +32,19 @@ tvProvider = "1.1.0"
 coil = "3.7.0"
 work = "2.12.0"
 okhttp = "5.5.1"
+okio = "3.19.0"
 smbj = "0.15.0"
 playServicesCast = "23.0.0"
-mediarouter = "1.9.0"
+playServicesBase = "18.11.1"
+playServicesBasement = "18.12.1"
+window = "1.5.1"
+slf4j = "2.0.20"
+mediarouter = "1.9.1"
 junit = "4.13.2"
 androidxTestRunner = "1.7.0"
 androidxTestExtJunit = "1.3.0"
-jsonJvm = "20260814"
-zxing = "3.5.4"
+jsonJvm = "20261213"
+zxing = "3.6.0"
 
 [libraries]
 compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
@@ -64,6 +70,7 @@ media3-exoplayer-dash = { group = "androidx.media3", name = "media3-exoplayer-da
 media3-exoplayer-hls = { group = "androidx.media3", name = "media3-exoplayer-hls", version.ref = "media3" }
 media3-ui = { group = "androidx.media3", name = "media3-ui", version.ref = "media3" }
 media3-session = { group = "androidx.media3", name = "media3-session", version.ref = "media3" }
+guava = { group = "com.google.guava", name = "guava", version.ref = "guava" }
 
 tv-material = { group = "androidx.tv", name = "tv-material", version.ref = "tvMaterial" }
 tv-provider = { group = "androidx.tvprovider", name = "tvprovider", version.ref = "tvProvider" }
@@ -72,12 +79,20 @@ coil-compose = { group = "io.coil-kt.coil3", name = "coil-compose", version.ref 
 coil-network-okhttp = { group = "io.coil-kt.coil3", name = "coil-network-okhttp", version.ref = "coil" }
 
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
+okio-core = { group = "com.squareup.okio", name = "okio", version.ref = "okio" }
+okio-jvm = { group = "com.squareup.okio", name = "okio-jvm", version.ref = "okio" }
 smbj = { group = "com.hierynomus", name = "smbj", version.ref = "smbj" }
 
 # Google Cast lane (see the playServicesCast / mediarouter version notes above). Both are plain
 # `implementation` in BOTH flavors -- no GPL native code, so the `play` build stays GPL-clean.
 play-services-cast-framework = { group = "com.google.android.gms", name = "play-services-cast-framework", version.ref = "playServicesCast" }
 androidx-mediarouter = { group = "androidx.mediarouter", name = "mediarouter", version.ref = "mediarouter" }
+
+# Transitive patch constraints for Cast, Compose and SMB.
+play-services-base = { group = "com.google.android.gms", name = "play-services-base", version.ref = "playServicesBase" }
+play-services-basement = { group = "com.google.android.gms", name = "play-services-basement", version.ref = "playServicesBasement" }
+androidx-window = { group = "androidx.window", name = "window", version.ref = "window" }
+slf4j-api = { group = "org.slf4j", name = "slf4j-api", version.ref = "slf4j" }
 
 work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "work" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }

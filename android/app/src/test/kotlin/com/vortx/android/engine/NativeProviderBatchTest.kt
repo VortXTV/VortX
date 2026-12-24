@@ -1,7 +1,11 @@
 package com.vortx.android.engine
 
+import com.vortx.android.data.StreamLoadUpdate
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.PlaybackContext
+import com.vortx.android.model.SourceInstallation
+import com.vortx.android.model.StreamGroup
+import com.vortx.android.model.StreamSource
 import com.vortx.android.model.Episode
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -10,6 +14,9 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.last
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -35,6 +42,143 @@ class NativeProviderBatchTest {
     private fun legs(count: Int, metadata: Boolean = false) = List(count) { NativeProviderLeg(if (metadata) meta else stream, addon(it)) }
     private fun page(leg: NativeProviderLeg, body: String = "{\"streams\":[]}") = VortxResourceSnapshot("owner", leg.addon.id, 1, leg.request,
         listOf(VortxResourceGroup(leg.addon.id, "ready", body, null)), mapOf(leg.addon.id to leg.addon.transportUrl))
+
+    @Test fun `one session bounds overlapping batches until each cancelled worker exits`() = runBlocking {
+        val transport = Transport(slow = (0..7).map { "p$it" }.toSet(), enteredCount = 10)
+        open(transport).use { session ->
+            val owner = session.read().owner
+            val blocked = launch(start = CoroutineStart.UNDISPATCHED) {
+                session.loadProviders("background", owner, legs(8) + legs(2, true)) { _, _ -> }
+            }
+            try {
+                assertTrue(transport.entered.await(3, TimeUnit.SECONDS))
+                val waiting = launch(start = CoroutineStart.UNDISPATCHED) {
+                    session.loadProviders("waiting", owner, legs(1) + legs(1, true)) { _, _ -> fail("Cancelled waiter published") }
+                }
+                assertEquals(10, transport.created.get())
+                waiting.cancelAndJoin()
+                blocked.cancelAndJoin()
+                assertEquals(10, transport.cancelled.get())
+                // Cancellation is visible to the transport, which is deliberately still blocked.
+                val play = async(start = CoroutineStart.UNDISPATCHED) {
+                    session.loadProviders("play", owner, legs(1) + legs(1, true)) { _, _ -> }
+                }
+                assertEquals(10, transport.created.get())
+                transport.release.countDown()
+                withTimeout(3000) { play.await() }
+                assertEquals(12, transport.calls.get())
+                assertEquals(12, transport.created.get())
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `metadata waiting on its last slot cannot delay a stream or another session`() = runBlocking {
+        val transport = Transport(slow = setOf("p0", "p1"), enteredCount = 2)
+        open(transport).use { session ->
+            val owner = session.read().owner
+            val slow = launch(start = CoroutineStart.UNDISPATCHED) {
+                session.loadProviders("catalogue", owner, legs(2, true)) { _, _ -> }
+            }
+            try {
+                assertTrue(transport.entered.await(3, TimeUnit.SECONDS))
+                val waiting = launch(start = CoroutineStart.UNDISPATCHED) {
+                    session.loadProviders("detail", owner, legs(1, true)) { _, _ -> }
+                }
+                assertEquals(2, transport.created.get())
+                withTimeout(3000) {
+                    session.loadProviders("play", owner, listOf(NativeProviderLeg(stream, addon(9)))) { _, _ -> }
+                    open(Transport(emptySet(), 0)).use { other ->
+                        other.loadProviders("detail", other.read().owner, legs(2, true)) { _, _ -> }
+                    }
+                }
+                assertEquals(3, transport.created.get())
+                transport.release.countDown()
+                withTimeout(3000) { joinAll(slow, waiting) }
+                assertEquals(4, transport.calls.get())
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `retiring a queued provider list is independent of a blocked sibling`() = runBlocking {
+        val transport = Transport(slow = setOf("p0", "p1"), enteredCount = 2)
+        open(transport).use { session ->
+            val owner = session.read().owner
+            val blocked = launch(start = CoroutineStart.UNDISPATCHED) {
+                session.loadProviders("catalogue", owner, legs(2, true)) { _, _ -> }
+            }
+            try {
+                assertTrue(transport.entered.await(3, TimeUnit.SECONDS))
+                for (replace in listOf(false, true)) {
+                    var pending: java.util.UUID? = null
+                    val waiting = async(start = CoroutineStart.UNDISPATCHED) {
+                        runCatching {
+                            session.loadProviders("detail", owner, legs(2, true), issueInitialReceipt = true) { update, ticket ->
+                                assertEquals(0, update.settled)
+                                pending = ticket
+                            }
+                        }
+                    }
+                    if (replace) session.loadProviders("detail", owner, emptyList()) { _, _ -> }
+                    else session.retireResourceSlot("detail", requireNotNull(pending))
+                    assertTrue(withTimeout(1200) { waiting.await().isFailure })
+                    assertEquals(2, transport.created.get())
+                    assertTrue(blocked.isActive)
+                }
+            } finally { transport.release.countDown() }
+            blocked.join()
+        }
+    }
+
+    @Test fun `the grace period can listen to a running peer but cannot start a queued one`() = runBlocking {
+        val transport = Transport(slow = setOf("p9"), enteredCount = 1)
+        open(transport).use { session ->
+            val owner = session.read().owner
+            val sibling = launch(start = CoroutineStart.UNDISPATCHED) {
+                session.loadProviders("other", owner, listOf(NativeProviderLeg(meta, addon(9)))) { _, _ -> }
+            }
+            try {
+                assertTrue(transport.entered.await(3, TimeUnit.SECONDS))
+                var answered = false
+                transport.delayFirstClose.set(true)
+                // p9 has already entered. Keep the next worker's slot occupied until the
+                // first usable answer reaches its consumer, when only active peers may finish.
+                withTimeout(3000) {
+                    session.loadProviders("detail", owner, legs(2, true), remainingPeerMs = { if (answered) 450L else null }) { update, _ ->
+                        if (update.pages.isNotEmpty()) {
+                            answered = true
+                            transport.finishFirst.countDown()
+                            yield()
+                        }
+                    }
+                }
+                assertTrue(answered)
+                assertEquals(2, transport.created.get())
+            } finally { transport.finishFirst.countDown(); transport.release.countDown() }
+            sibling.join()
+        }
+    }
+
+    @Test fun `preparation keeps one stream and metadata place open for Play`() = runBlocking {
+        val transport = Transport(slow = (0..7).map { "p$it" }.toSet(), enteredCount = 8)
+        open(transport).use { session ->
+            val owner = session.read().owner
+            val preparing = launch(start = CoroutineStart.UNDISPATCHED) {
+                session.loadProviders("next", owner, legs(8) + legs(2, true), background = true) { _, _ -> }
+            }
+            try {
+                assertTrue(transport.entered.await(3, TimeUnit.SECONDS))
+                assertEquals(8, transport.created.get())
+                withTimeout(1500) {
+                    val requested = listOf(NativeProviderLeg(stream, addon(9)), NativeProviderLeg(meta, addon(9)))
+                    session.loadProviders("play", owner, requested) { _, _ -> }
+                }
+                assertEquals(10, transport.created.get())
+                assertTrue(preparing.isActive)
+            } finally { transport.release.countDown() }
+            preparing.join()
+            assertEquals(12, transport.calls.get())
+        }
+    }
 
     @Test fun `twenty two providers settle once in registry order with fast partial and malformed peer retained as failure`() = runBlocking {
         val gates = List(22) { CompletableDeferred<Unit>() }
@@ -390,6 +534,50 @@ class NativeProviderBatchTest {
     private fun episodes(vararg videos: JSONObject) = detail().put("description", "Other").put("poster", "other-poster")
         .put("videos", JSONArray(videos.toList()))
 
+    @Test fun selectedProviderAloneSuppliesTheCastRolesAndWriter() = runBlocking {
+        val cast = JSONArray().put(JSONObject().put("name", " Ada ").put("character", "Captain")
+            .put("url", "https://hidden.invalid").put("id", 42)).put("Ben").put(JSONObject.NULL).put(7)
+            .put(JSONObject("""{"name":"Cy","roles":[{"character":"Pilot"}]}"""))
+            .put("https://hidden.invalid").put("x".repeat(161))
+        val primary = detail().put("cast", cast).put("writer", JSONArray().put(JSONObject().put("name", "Author")))
+            .put("director", "Director")
+            .put("links", JSONArray("""[{"category":"Actor","name":"Dana","role":"Doctor"},{"category":"Writer","name":"Author"}]"""))
+        val donor = episodes(row()).put("cast", JSONArray().put("Replacement")).put("writers", JSONArray().put("Other"))
+        for (peer in listOf(donor, null)) {
+            Details(primary, peer).use { fixture ->
+                val pending = async(Dispatchers.IO) { fixture.load() }
+                fixture.awaitFirst()
+                fixture.release.countDown()
+                val shown = withTimeout(2_000) { pending.await() }.getOrThrow()
+                assertEquals(listOf("Ada", "Ben", "Cy", "Dana"), shown.cast)
+                assertEquals(listOf("Author"), shown.writers)
+                assertEquals(listOf("Director"), shown.directors)
+                assertEquals(listOf("Captain", "Pilot", "Doctor"), shown.castCredits.mapNotNull { it.character })
+                assertTrue(shown.castCredits.all { !it.isTappable && it.profileUrl == null })
+                val foreign = com.vortx.android.person.CastMember(1, "Replacement", "Wrong", null)
+                assertEquals(shown.castCredits, shown.displayCast(listOf(foreign)))
+                assertTrue(shown.videos.isEmpty())
+                assertEquals(if (peer == null) 0 else 1, shown.supplementalEpisodes.size)
+                assertEquals(shown.castCredits, fixture.cached()!!.castCredits)
+            }
+        }
+    }
+
+    @Test fun settledCreditRowsUseAppliedOrderAndBoundOldFlatNames() {
+        fun entry(index: Int, item: JSONObject) = JSONObject().put("request", JSONObject().put("base", addon(index).transportUrl))
+            .put("content", JSONObject().put("type", "Ready").put("content", item))
+        val first = entry(0, detail().put("cast", JSONArray(List(200) { "Actor $it" })).put("writer", "Author"))
+        val second = entry(1, episodes(row()).put("writer", "Other"))
+        for (pages in listOf(listOf(first, second), listOf(second, first))) {
+            val shown = requireNotNull(EngineState.parseMetaDetail(JSONObject().put("metaItems", JSONArray(pages)).toString(),
+                listOf(addon(0).transportUrl, addon(1).transportUrl)))
+            assertEquals(64, shown.cast.size)
+            assertEquals("Actor 0", shown.cast.first())
+            assertEquals(listOf("Author"), shown.writers)
+            assertTrue(shown.videos.isEmpty())
+        }
+    }
+
     @Test fun delayedApprovedPeerSuppliesOnlyEpisodesToFirstDescription() = runBlocking {
         val streams = JSONArray().put(JSONObject().put("url", "https://other.invalid/not-authority"))
         val donor = episodes(row().put("streams", streams).put("thumbnail", "https://other.invalid/untrusted"),
@@ -456,6 +644,20 @@ class NativeProviderBatchTest {
                 val actual = result.await().getOrThrow()
                 assertTrue(actual.supplementalEpisodes.isEmpty())
                 assertEquals("Original", actual.description)
+            }
+        }
+    }
+
+    @Test fun supplementalDatesCannotBeCoercedToUndatedEpisodes() = runBlocking {
+        for (date in listOf(JSONObject.NULL, false, 1234, JSONObject().put("date", "2022-01-11"),
+                JSONArray().put("2022-01-11"))) {
+            Details(detail(), episodes(row().put("released", date))).use { fixture ->
+                val result = async(Dispatchers.IO) { fixture.load() }
+                fixture.awaitFirst()
+                fixture.release.countDown()
+                val rows = result.await().getOrThrow().supplementalEpisodes
+                if (date === JSONObject.NULL) assertNull(rows.single().released)
+                else assertTrue(rows.isEmpty())
             }
         }
     }
@@ -751,6 +953,615 @@ class NativeProviderBatchTest {
         assertNull(NativeStreamRows.total(pages.take(2), stream, addons))
     }
 
+    private fun movieSession(transport: VortxResourceTransport, kids: Boolean = false,
+                             runtime: VortxRuntimeBindings = NativeSearchBatchTest.Runtime(),
+                             onlyIMDbStreams: Boolean = false, secondProvider: Boolean = false): VortxNativeSession {
+        val store = NativeSearchBatchTest.Store()
+        val scope = VortxAccountScope("movie-fixture", "owner")
+        VortxNativeSession.open(scope, "Owner", runtime, store, transport, true).close()
+        val state = JSONObject(store.value!!)
+        state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner")
+            .getJSONObject("parental").put("kids", kids)
+        val endpoint = addon(0).transportUrl
+        val manifest = JSONObject().put("id", "p0").put("name", "Provider")
+            .put("resources", JSONArray(listOf("meta", "stream"))).put("catalogs", JSONArray())
+            .put("types", JSONArray(listOf("movie")))
+        if (onlyIMDbStreams) manifest.put("resources", JSONArray().put("meta").put(JSONObject()
+            .put("name", "stream").put("types", JSONArray().put("movie")).put("idPrefixes", JSONArray().put("tt"))))
+        val value = JSONObject().put("transportUrl", endpoint).put("flags", JSONObject()).put("manifest", manifest)
+        val records = JSONObject().put(endpoint, JSONObject().put("addedAt", 1).put("removedAt", 0)
+            .put("valueAt", 1).put("value", value))
+        if (secondProvider) {
+            val other = addon(1).transportUrl
+            val record = JSONObject(records.getJSONObject(endpoint).toString()).put("addedAt", 2)
+            record.getJSONObject("value").put("transportUrl", other).getJSONObject("manifest")
+                .put("id", "p1").put("name", "Other")
+            records.put(other, record)
+        }
+        state.getJSONObject("nativeSync").getJSONObject("addons").put("owner", JSONObject()
+            .put("records", records).put("order", JSONObject().put("ids", JSONArray())))
+        store.value = state.toString()
+        return VortxNativeSession.open(scope, "Owner", runtime, store, transport)
+    }
+
+    @Test fun `compatible movie provider receives one preferred video request and retains the original title on refresh`() = runBlocking {
+        val transport = Transport(slow = emptySet(), enteredCount = 0)
+        val catalog = "tmdb:123"
+        val video = "tt700001"
+        val replies = object : VortxResourceTransport by transport {
+            override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
+                val result = JSONObject(transport.load(requestJson, cancellation))
+                val request = result.getJSONObject("request")
+                val content = result.getJSONArray("groups").getJSONObject(0).getJSONObject("content")
+                if (request.getString("resource") == "meta") {
+                    content.getJSONObject("meta").put("videos", JSONArray()).put("streams", JSONArray())
+                        .put("behaviorHints", JSONObject().put("defaultVideoId", video))
+                } else if (request.getString("id") != video) {
+                    content.put("streams", JSONArray())
+                }
+                return result.toString()
+            }
+        }
+        movieSession(replies).use { session ->
+            val repo = NativeCatalogRepository { session }
+            assertEquals(catalog, repo.meta(MediaType.MOVIE, catalog).getOrThrow().id)
+            for (refresh in listOf(false, true)) {
+                transport.wires.clear()
+                val updates = mutableListOf<com.vortx.android.data.StreamLoadUpdate>()
+                repo.streamUpdates(MediaType.MOVIE, catalog, null, null, null, refresh).collect { updates += it }
+                val requests = transport.wires.map { it.getJSONObject("request") }
+                assertEquals(listOf(video), requests.filter { it.getString("resource") == "stream" }.map { it.getString("id") })
+                assertEquals(listOf(catalog), requests.filter { it.getString("resource") == "meta" }.map { it.getString("id") })
+                val last = updates.last()
+                assertTrue(last.terminal && last.selectionReady)
+                val chosen = last.groups.flatMap { it.streams }.single()
+                assertEquals(catalog, repo.resolve(chosen, null).getOrThrow().playbackContext?.contentId)
+            }
+        }
+    }
+
+    @Test fun `cancelling a movie fallback retires both requests without publishing an empty first result`() = runBlocking {
+        val first = VortxResourceRequest(VortxResourceRequest.Resource.STREAM, "movie", "tt700001")
+        val original = first.copy(id = "tmdb:123")
+        val provider = addon(0)
+        val leg = NativeProviderLeg(first, provider, original)
+        val retry = CompletableDeferred<Unit>()
+        val events = mutableListOf<String>()
+        val job = launch {
+            collectNativeProviderBatch(listOf(leg), load = { attempt ->
+                events += attempt.request.id
+                if (attempt.request == original) {
+                    retry.complete(Unit)
+                    awaitCancellation()
+                }
+                VortxResourceSnapshot("owner", "preferred", 1, first,
+                    listOf(VortxResourceGroup(provider.id, "ready", """{"streams":[]}""", null)),
+                    mapOf(provider.id to provider.transportUrl), singleEmptyStream = true)
+            }) { events += "published" }
+        }
+        try { withTimeout(2_000) { retry.await() } } finally { job.cancelAndJoin() }
+        assertEquals(listOf(first.id, original.id), events)
+        assertEquals(first, leg.servedRequest)
+    }
+
+    @Test fun `only a valid empty movie result retries on the catalog ID without losing its playback identity`() = runBlocking {
+        val catalog = "tmdb:123"
+        val preferred = "tt700001"
+        for (mode in listOf("recover", "both-empty", "failed", "invalid", "only-tt")) {
+            val transport = Transport(slow = emptySet(), enteredCount = 0)
+            val replies = object : VortxResourceTransport by transport {
+                override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
+                    val result = JSONObject(transport.load(requestJson, cancellation))
+                    val request = result.getJSONObject("request")
+                    val group = result.getJSONArray("groups").getJSONObject(0)
+                    val content = group.getJSONObject("content")
+                    if (request.getString("resource") == "meta") {
+                        content.getJSONObject("meta").put("videos", JSONArray())
+                            .put("behaviorHints", JSONObject().put("defaultVideoId", preferred))
+                    } else if (mode == "failed") {
+                        group.put("status", "timeout").remove("content")
+                    } else if (mode == "invalid") {
+                        content.put("streams", "invalid")
+                    } else if (request.getString("id") == preferred || mode == "both-empty") {
+                        content.put("streams", JSONArray())
+                    }
+                    return result.toString()
+                }
+            }
+            movieSession(replies, onlyIMDbStreams = mode == "only-tt").use { session ->
+                val repo = NativeCatalogRepository { session }
+                repo.meta(MediaType.MOVIE, catalog).getOrThrow()
+                val updates = mutableListOf<com.vortx.android.data.StreamLoadUpdate>()
+                val collected = runCatching {
+                    repo.streamUpdates(MediaType.MOVIE, catalog, null, null, null, false).collect { updates += it }
+                }
+                val ids = transport.wires.map { it.getJSONObject("request") }
+                    .filter { it.getString("resource") == "stream" }.map { it.getString("id") }
+                val retry = mode == "recover" || mode == "both-empty"
+                assertEquals(mode, if (retry) listOf(preferred, catalog) else listOf(preferred), ids)
+                if (mode == "failed" || mode == "invalid") {
+                    assertTrue(collected.isFailure)
+                } else {
+                    collected.getOrThrow()
+                    assertTrue(updates.last().terminal)
+                    val rows = updates.last().groups.flatMap { it.streams }
+                    if (mode == "recover") {
+                        assertEquals(catalog, repo.resolve(rows.single(), null).getOrThrow().playbackContext?.contentId)
+                    } else assertTrue(rows.isEmpty())
+                }
+            }
+        }
+    }
+
+    @Test fun `a movie starts both requests before either returns and reuses the sole approved description`() = runBlocking {
+        val transport = Transport(slow = emptySet(), enteredCount = 1, holdFirstResource = "meta")
+        movieSession(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val opening = checkNotNull(repo.movieOpening("tt1234567", "owner"))
+            val ready = CompletableDeferred<String>()
+            val received = mutableListOf<com.vortx.android.data.StreamLoadUpdate>()
+            val job = launch {
+                assertTrue(opening.collect(4_000L) { detail, updates ->
+                    ready.complete(checkNotNull(detail).name)
+                    updates.collect { received += it }
+                })
+            }
+            try {
+                withTimeout(2_000L) { while (transport.calls.get() < 2) yield() }
+                assertFalse(ready.isCompleted)
+                assertEquals(setOf("meta", "stream"), transport.wires.map { it.getJSONObject("request").getString("resource") }.toSet())
+            } finally { transport.release.countDown() }
+            withTimeout(2_000L) { job.join() }
+            assertEquals("Fixture", ready.await())
+            assertEquals("Fixture", repo.peekMeta(MediaType.MOVIE, "tt1234567")?.name)
+            assertEquals(2, transport.calls.get())
+            val last = received.last()
+            assertTrue(last.terminal && last.selectionReady)
+            val chosen = last.groups.flatMap { it.streams }.single()
+            val playback = repo.resolve(chosen, null).getOrThrow()
+            assertEquals("tt1234567", playback.playbackContext?.contentId)
+            assertEquals("Fixture", playback.playbackContext?.title)
+        }
+    }
+
+    @Test fun `movie details display before a slow stream and cancelling retires the lookup`() = runBlocking {
+        val transport = Transport(slow = emptySet(), enteredCount = 1, holdFirstResource = "stream")
+        movieSession(transport).use { session ->
+            val opening = checkNotNull(NativeCatalogRepository { session }.movieOpening("tt1234567", "owner"))
+            val ready = CompletableDeferred<String>()
+            val job = launch {
+                opening.collect(4_000L) { detail, updates ->
+                    ready.complete(checkNotNull(detail).name)
+                    updates.collect { assertTrue(it.groups.isEmpty()) }
+                }
+            }
+            try {
+                assertEquals("Fixture", withTimeout(2_000L) { ready.await() })
+                assertTrue(transport.entered.await(1, TimeUnit.SECONDS))
+                job.cancelAndJoin()
+                assertTrue(transport.heldCancelled.await(1, TimeUnit.SECONDS))
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `changing language while ranking excludes English only sources from Quality`() {
+        val request = com.vortx.android.sources.SourceRequestFence("p").begin("p", null)
+        val bridge = com.vortx.android.ui.viewmodel.SourceIndexPublicationBridge()
+        val english = com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT.copy(
+            preferredAudioOnly = true, audioLanguages = listOf("en"))
+        val french = english.copy(audioLanguages = listOf("fr"))
+        val old = com.vortx.android.model.StreamSource("1", "A", "2160p WEB-DL English", url = "https://example.invalid/1")
+        val both = old.copy(id = "2", title = "1080p WEB-DL English French", url = "https://example.invalid/2")
+        val rows = bridge.accept(request, "batch", listOf(com.vortx.android.model.StreamGroup("A", listOf(old, both))))
+        val state = SourceListState(rows, old, SourceListState.QualityPrefs(english), request.generation)
+        assertEquals(setOf("1", "2"), checkNotNull(bridge.playerQualityOptions(request, state, rows, english))
+            .value.map { it.second.id }.toSet())
+        assertEquals(listOf("2"), checkNotNull(bridge.playerQualityOptions(request, state, rows, french))
+            .value.map { it.second.id })
+    }
+
+    @Test fun `coalesced releases distinguish a new audio choice even on the original request`() {
+        val defaults = com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT
+        val french = defaults.copy(audioLanguages = listOf("fr", "ja"))
+        val state = SourceListState(requestGeneration = 7L, qualityPrefs = SourceListState.QualityPrefs(french))
+        assertTrue(state.rankedForAudio(french.copy()))
+        assertFalse(state.rankedForAudio(french.copy(audioLanguages = listOf("ja", "fr"))))
+        assertFalse(state.rankedForAudio(defaults))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `a replacement or expired viewer cannot release an earlier manual preview at the movie deadline`() = runTest {
+        val replies = Channel<StreamLoadUpdate>(Channel.UNLIMITED)
+        val shown = mutableListOf<StreamLoadUpdate>()
+        var current = true
+        val work = launch {
+            replies.receiveAsFlow().untilMovieChoice({ 12_000L - testScheduler.currentTime }, { current })
+                .collect { shown += it }
+        }
+        val link = StreamSource("one", "Provider", "Fixture", url = "https://cdn.invalid/one.mkv",
+            nativePlaybackToken = "bound", sourceInstallation = SourceInstallation())
+        val partial = StreamLoadUpdate(listOf(StreamGroup("Provider", listOf(link))), 1, 4, false,
+            selectionReady = false, manualMovieRowsOnly = true)
+        replies.send(partial)
+        testScheduler.advanceTimeBy(8_000L)
+        val mixed = listOf(link, link.copy(sourceInstallation = null), link.copy(nativePlaybackToken = null),
+            link.copy(isMediaServer = true), link.copy(communityJsTransport = true), link.copy(url = null, nzbUrl = "nzb"),
+            link.copy(isTorrent = true), link.copy(externalUrl = "https://other.invalid/"))
+        val newer = partial.copy(loaded = 2, groups = listOf(StreamGroup("Provider", mixed)))
+        replies.send(newer)
+        testScheduler.advanceTimeBy(3_999L)
+        assertEquals(listOf(partial, partial.copy(loaded = 2)), shown)
+        testScheduler.advanceTimeBy(1L)
+        testScheduler.runCurrent()
+        // Unblocking Watch is distinct from claiming all stream providers settled.
+        assertEquals(newer.copy(manualMovieRowsOnly = false), shown.last())
+        assertEquals(3, shown.size)
+        replies.close()
+        work.join()
+
+        for (settled in listOf(true, false)) {
+            val events = Channel<StreamLoadUpdate>(Channel.UNLIMITED)
+            val observed = mutableListOf<StreamLoadUpdate>()
+            current = true
+            val collector = launch {
+                events.receiveAsFlow().untilMovieChoice({ 12_000L }, { current }).collect { observed += it }
+            }
+            events.send(partial)
+            testScheduler.runCurrent()
+            val winner = newer.copy(manualMovieRowsOnly = false, selectionReady = true)
+            if (settled) events.send(winner) else current = false
+            events.close()
+            collector.join()
+            assertEquals(if (settled) listOf(partial, winner) else listOf(partial), observed)
+        }
+    }
+
+    @Test fun `a manual direct movie row can play while both descriptions and the preferred stream are held`() = runBlocking {
+        val transport = Transport(setOf(registryId(0)), 3, holdFirstResource = "meta")
+        movieSession(transport, secondProvider = true).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val opening = checkNotNull(repo.movieOpening("tt1234567", "owner"))
+            val preview = NativeCatalogRepository.MoviePreview("Catalogue", { true }) { assertTrue(it.manualRows) }
+            var tapped: String? = null
+            var settled = false
+            try {
+                withTimeout(3_000L) {
+                    assertTrue(opening.collect(8_000L, preview) { detail, updates ->
+                        assertEquals("Catalogue", detail?.name)
+                        updates.collect { update ->
+                            val rows = update.groups.flatMap { it.streams }
+                            if (tapped == null) {
+                                assertTrue(transport.entered.await(2, TimeUnit.SECONDS))
+                                assertTrue(update.manualMovieRowsOnly)
+                                assertFalse(update.selectionReady)
+                                assertFalse(update.terminal)
+                                val row = rows.single()
+                                tapped = checkNotNull(row.nativePlaybackToken)
+                                assertEquals("https://cdn.invalid/${registryId(1)}.mkv", repo.resolve(row, null).getOrThrow().url)
+                                transport.release.countDown()
+                            }
+                            if (update.selectionReady) {
+                                assertFalse(update.manualMovieRowsOnly)
+                                assertEquals(listOf(registryId(0), registryId(1)), rows.map { it.title })
+                                assertEquals(tapped, rows.last().nativePlaybackToken)
+                                settled = true
+                            }
+                        }
+                    })
+                }
+                assertTrue(settled)
+                assertEquals(4, transport.calls.get())
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `declining partial rows preserves the original settled preview with both descriptions still held`() = runBlocking {
+        val transport = Transport(setOf(registryId(0)), 1)
+        val descriptions = CountDownLatch(1)
+        val gated = object : VortxResourceTransport by transport {
+            override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
+                if (JSONObject(requestJson).getJSONObject("request").getString("resource") == "meta")
+                    check(descriptions.await(5, TimeUnit.SECONDS))
+                return transport.load(requestJson, cancellation)
+            }
+        }
+        movieSession(gated, secondProvider = true).use { session ->
+            val opening = checkNotNull(NativeCatalogRepository { session }.movieOpening("tt1234567", "owner"))
+            var declined = false
+            val preview = NativeCatalogRepository.MoviePreview("Catalogue", { true }, allowPartial = {
+                declined = true
+                transport.release.countDown()
+                false
+            }) { assertFalse(it.manualRows) }
+            try {
+                withTimeout(3_000L) {
+                    assertTrue(opening.collect(8_000L, preview) { detail, updates ->
+                        assertTrue(declined)
+                        assertEquals("Catalogue", detail?.name)
+                        updates.collect { update ->
+                            assertTrue(update.selectionReady)
+                            assertFalse(update.manualMovieRowsOnly)
+                            assertEquals(2, update.groups.size)
+                            descriptions.countDown()
+                        }
+                    })
+                }
+                assertEquals(4, transport.calls.get())
+            } finally {
+                transport.release.countDown()
+                descriptions.countDown()
+            }
+        }
+    }
+
+    @Test fun `settled movie sources can play before metadata and keep one owner resume and title`() = runBlocking {
+        val transport = Transport(emptySet(), 1, holdFirstResource = "meta")
+        val delegate = NativeSearchBatchTest.Runtime()
+        val title = "tt1234567"
+        val reads = AtomicInteger()
+        val runtime = object : VortxRuntimeBindings by delegate {
+            override fun resolve(handle: Long, request: String): String {
+                if (JSONObject(request).getString("kind") == "resume_point") {
+                    return JSONObject().put("kind", "resume_point").put("resume", JSONObject().put("offsetMs", 125_000)).toString()
+                }
+                val raw = delegate.resolve(handle, request)
+                if (JSONObject(request).getString("kind") != "profile_playback") return raw
+                reads.incrementAndGet()
+                return JSONObject(raw).put("continueWatching", JSONArray().put(JSONObject().put("metaId", title)
+                    .put("videoId", title).put("name", "Recorded title").put("poster", "https://example.invalid/poster")
+                    .put("offsetMs", 123_000).put("durationMs", 500_000))).toString()
+            }
+        }
+        movieSession(transport, runtime = runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val opening = checkNotNull(repo.movieOpening(title, "owner"))
+            var shows = 0
+            var replacements = 0
+            var token: String? = null
+            var card: NativeCatalogRepository.MovieCard? = null
+            var mounted: PlaybackContext? = null
+            val preview = NativeCatalogRepository.MoviePreview("Catalogue", { true }) { card = it }
+            try {
+                withTimeout(3_000L) {
+                    assertTrue(opening.collect(8_000L, preview) { detail, updates ->
+                        shows++
+                        assertEquals("Recorded title", detail?.name)
+                        assertEquals(123_000L, detail?.libraryItem?.timeOffsetMs)
+                        assertNull(repo.peekMeta(MediaType.MOVIE, title))
+                        updates.collect updates@{ update ->
+                            card?.update?.invoke(update)?.let { fresh ->
+                                replacements++
+                                assertEquals("Fixture", fresh.name)
+                                assertEquals(123_000L, fresh.libraryItem?.timeOffsetMs)
+                                card = null
+                            }
+                            val row = update.groups.flatMap { it.streams }.singleOrNull() ?: return@updates
+                            if (token == null) {
+                                token = checkNotNull(row.nativePlaybackToken)
+                                assertTrue(update.selectionReady)
+                                assertFalse(update.terminal)
+                                val playable = repo.resolve(row, null).getOrThrow()
+                                assertEquals(125_000L, playable.startPositionMs)
+                                val opened = playable.playbackContext
+                                mounted = opened
+                                assertEquals(title, opened?.contentId)
+                                assertEquals("Recorded title", opened?.title)
+                                assertEquals("https://example.invalid/poster", opened?.poster)
+                                transport.release.countDown()
+                            } else assertEquals(token, row.nativePlaybackToken)
+                            if (update.terminal) {
+                                val late = repo.resolve(row, null).getOrThrow()
+                                assertEquals(125_000L, late.startPositionMs)
+                                assertEquals("Fixture", late.playbackContext?.title)
+                                assertEquals("Recorded title", mounted?.title)
+                                assertEquals("https://example.invalid/poster", mounted?.poster)
+                            }
+                        }
+                    })
+                }
+                assertNotNull(token)
+                assertEquals(1, shows)
+                assertEquals(1, replacements)
+                assertEquals(1, reads.get())
+                assertEquals(2, transport.calls.get())
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `title matching or a failed status read keeps early movie rows behind the approved description`() = runBlocking {
+        for (match in listOf(true, false)) {
+            val transport = Transport(emptySet(), 1, holdFirstResource = "meta")
+            val delegate = NativeSearchBatchTest.Runtime()
+            val reads = AtomicInteger()
+            val reached = CompletableDeferred<Unit>()
+            val runtime = object : VortxRuntimeBindings by delegate {
+                override fun resolve(handle: Long, request: String): String {
+                    if (JSONObject(request).getString("kind") == "profile_playback" && reads.incrementAndGet() == 1 && !match) {
+                        reached.complete(Unit)
+                        return JSONObject().put("kind", "error").toString()
+                    }
+                    return delegate.resolve(handle, request)
+                }
+            }
+            movieSession(transport, runtime = runtime).use { session ->
+                val opening = checkNotNull(NativeCatalogRepository { session }.movieOpening("tt1234567", "owner"))
+                var shows = 0
+                val preview = NativeCatalogRepository.MoviePreview("Catalogue", {
+                    if (match) reached.complete(Unit)
+                    !match
+                }) {
+                    fail("No provisional card was displayed")
+                }
+                val job = launch {
+                    assertTrue(opening.collect(5_000L, preview) { detail, updates ->
+                        shows++
+                        assertEquals("Fixture", detail?.name)
+                        updates.collect { }
+                    })
+                }
+                try {
+                    withTimeout(2_000L) { reached.await() }
+                    assertEquals(0, shows)
+                } finally { transport.release.countDown() }
+                withTimeout(2_000L) { job.join() }
+                assertEquals(1, shows)
+                assertEquals(2, transport.calls.get())
+            }
+        }
+    }
+
+    @Test fun `leaving the early movie closes held metadata and cannot enrich a replacement`() = runBlocking {
+        val transport = Transport(emptySet(), 1, holdFirstResource = "meta")
+        movieSession(transport).use { session ->
+            val opening = checkNotNull(NativeCatalogRepository { session }.movieOpening("tt1234567", "owner"))
+            val first = CompletableDeferred<Unit>()
+            var card: NativeCatalogRepository.MovieCard? = null
+            val preview = NativeCatalogRepository.MoviePreview("Catalogue", { true }) { card = it }
+            val job = launch {
+                opening.collect(6_000L, preview) { detail, updates ->
+                    assertEquals("Catalogue", detail?.name)
+                    updates.collect { update ->
+                        assertNull(checkNotNull(card).update(update))
+                        if (update.groups.isNotEmpty()) first.complete(Unit)
+                    }
+                }
+            }
+            try {
+                withTimeout(2_000L) { first.await() }
+                assertTrue(transport.entered.await(1, TimeUnit.SECONDS))
+                job.cancelAndJoin()
+                assertTrue(transport.heldCancelled.await(1, TimeUnit.SECONDS))
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `re-find can finish the same provisional title but a retired batch and profile cannot`() = runBlocking {
+        val transport = Transport(emptySet(), 1, holdFirstResource = "meta")
+        movieSession(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val title = "tt1234567"
+            val opening = checkNotNull(repo.movieOpening(title, "owner"))
+            val first = CompletableDeferred<com.vortx.android.data.StreamLoadUpdate>()
+            lateinit var card: NativeCatalogRepository.MovieCard
+            val preview = NativeCatalogRepository.MoviePreview("Catalogue", { true }) { card = it }
+            val job = launch {
+                opening.collect(6_000L, preview) { _, updates ->
+                    updates.collect { if (it.groups.isNotEmpty()) first.complete(it) }
+                }
+            }
+            try {
+                val old = withTimeout(2_000L) { first.await() }
+                assertTrue(transport.entered.await(1, TimeUnit.SECONDS))
+                assertNull(card.update(old))
+                job.cancel()
+                val replacement = withTimeout(2_000L) {
+                    repo.streamUpdates(MediaType.MOVIE, title, forceRefresh = true).last()
+                }
+                assertNotEquals(old.sourcePublicationId, replacement.sourcePublicationId)
+                assertEquals("Fixture", card.update(replacement)?.name)
+                assertNull(card.update(old))
+                transport.release.countDown()
+                job.join()
+                assertNull(card.update(old))
+                assertEquals("Fixture", card.update(replacement)?.name)
+                for (target in listOf("guest", "owner")) {
+                    session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", target)))
+                    assertNull(card.update(replacement))
+                }
+                val other = repo.streamUpdates(MediaType.MOVIE, title, forceRefresh = true).last()
+                assertNull(card.update(other))
+                assertEquals(6, transport.calls.get())
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `movie opening watchdog keeps early streams and late enrichment never reopens the hero`() = runBlocking {
+        val transport = Transport(slow = emptySet(), enteredCount = 1, holdFirstResource = "meta")
+        movieSession(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val opening = checkNotNull(repo.movieOpening("tt1234567", "owner"))
+            var shown = 0
+            var received = false
+            try {
+                assertTrue(opening.collect(100L) { detail, updates ->
+                    shown++
+                    assertNull(detail)
+                    withTimeout(2_000L) {
+                        updates.collect {
+                            if (it.groups.isNotEmpty()) {
+                                received = true
+                                transport.release.countDown()
+                            }
+                        }
+                    }
+                })
+                assertTrue(received)
+                assertEquals(1, shown)
+                // A verified late description can still enrich the retained playback binding.
+                assertEquals("Fixture", repo.peekMeta(MediaType.MOVIE, "tt1234567")?.name)
+                assertEquals(2, transport.calls.get())
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `unavailable movie watch status falls back to a placeholder without dropping a valid source`() = runBlocking {
+        val transport = Transport(emptySet(), 0)
+        val delegate = NativeSearchBatchTest.Runtime()
+        val statusReads = AtomicInteger()
+        val runtime = object : VortxRuntimeBindings by delegate {
+            override fun resolve(handle: Long, request: String): String {
+                if (JSONObject(request).getString("kind") == "profile_playback") {
+                    statusReads.incrementAndGet()
+                    return JSONObject().put("kind", "error").toString()
+                }
+                return delegate.resolve(handle, request)
+            }
+        }
+        movieSession(transport, runtime = runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val opening = checkNotNull(repo.movieOpening("tt1234567", "owner"))
+            var played = false
+            assertTrue(opening.collect(2_000L) { detail, updates ->
+                assertNull(detail)
+                updates.collect { update ->
+                    if (update.terminal) {
+                        val chosen = update.groups.flatMap { it.streams }.single()
+                        assertEquals("tt1234567", repo.resolve(chosen, null).getOrThrow().playbackContext?.contentId)
+                        played = true
+                    }
+                }
+            })
+            assertEquals(1, statusReads.get())
+            assertTrue(played)
+            assertEquals(2, transport.calls.get())
+        }
+    }
+
+    @Test fun `a movie opening is bound to its original owner across a profile round trip`() = runBlocking {
+        val transport = Transport(emptySet(), 0)
+        movieSession(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val opening = checkNotNull(repo.movieOpening("tt1234567", "owner"))
+            for (target in listOf("guest", "owner")) {
+                session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", target)))
+            }
+            assertFalse(opening.collect(2_000L) { _, _ -> fail("retired movie") })
+            assertEquals(0, transport.calls.get())
+        }
+    }
+
+    @Test fun `combined movie requests exclude recovery and restricted or mismatched profiles`() = runBlocking {
+        val transport = Transport(emptySet(), 0)
+        for (kids in listOf(false, true)) movieSession(transport, kids).use { session ->
+            val repo = NativeCatalogRepository { session }
+            assertNull(repo.movieOpening("tmdb:123", "owner"))
+            assertNull(repo.movieOpening("tt1234567:1:2", "owner"))
+            assertNull(repo.movieOpening("tt1234567", "guest"))
+            if (kids) assertNull(repo.movieOpening("tt1234567", "owner"))
+            assertEquals(0, transport.calls.get())
+        }
+    }
+
     private fun open(transport: VortxResourceTransport) = VortxNativeSession.open(VortxAccountScope("source-fixture", "owner"), "Owner",
         NativeSearchBatchTest.Runtime(), NativeSearchBatchTest.Store(), transport, true)
     private class Transport(private val slow: Set<String>, enteredCount: Int, private val malformed: String? = null,
@@ -760,7 +1571,11 @@ class NativeProviderBatchTest {
         val entered = CountDownLatch(enteredCount); val release = CountDownLatch(1); val cancelled = AtomicInteger(); val calls = AtomicInteger()
         val virtualClock = AtomicInteger(); val dispatched = java.util.Collections.synchronizedList(mutableListOf<Pair<String, Int>>())
         val wires = java.util.Collections.synchronizedList(mutableListOf<JSONObject>())
+        val created = AtomicInteger()
+        val finishFirst = CountDownLatch(1)
+        val delayFirstClose = java.util.concurrent.atomic.AtomicBoolean()
         override fun makeCancellation() = object : VortxResourceCancellation {
+            init { created.incrementAndGet() }
             private var once = false
             @Synchronized override fun cancel() {
                 if (once) return
@@ -768,7 +1583,9 @@ class NativeProviderBatchTest {
                 cancelled.incrementAndGet()
                 if (held.get() === this) heldCancelled.countDown()
             }
-            override fun close() {}
+            override fun close() {
+                if (delayFirstClose.compareAndSet(true, false)) check(finishFirst.await(3, TimeUnit.SECONDS))
+            }
         }
         override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
             val input = JSONObject(requestJson); val request = input.getJSONObject("request"); val addon = input.getJSONArray("addons").getJSONObject(0).getString("id")

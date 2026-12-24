@@ -211,7 +211,7 @@ enum VortxLegacyWatchedMigration {
             guard bytes.count <= remaining else { throw Failure.processingLimit }
             remaining -= bytes.count
         }
-        let retained = try archives.map(decodeArchive)
+        let retained = try archives.map { try decodeArchive($0) }
         var rows: [ValidatedRow] = []
         for candidate in candidates {
             try requireAdmission(isCurrent)
@@ -277,18 +277,19 @@ enum VortxLegacyWatchedMigration {
             guard receipt.count <= remainingInput else { throw Failure.processingLimit }
             remainingInput -= receipt.count
         }
-        let retained = try archivedEvidence.map(decodeArchive)
+        let reader = Evidence.SharedAccountReader()
+        let retained = try archivedEvidence.map { try decodeArchive($0, reader: reader) }
         guard retained.allSatisfy({ exact($0.scope.accountID, accountID) && $0.scope.ownerProfileID == ownerProfileID }) else {
             throw Failure.staleBinding
         }
         for candidate in candidates {
             try Task.checkCancellation()
             guard isCurrent() else { throw Evidence.Failure.admissionRevoked }
-            try Evidence.validateSource(scope: candidate.scope, source: candidate.source, rowLocator: candidate.locator)
+            try Evidence.validateSource(scope: candidate.scope, source: candidate.source, rowLocator: candidate.locator, reader: reader)
             let digest = sha256(candidate.source)
             let matches: [Archive]
             if let archivedEvidenceLookup {
-                matches = try archivedEvidenceLookup(candidate.scope, digest, candidate.locator).map(decodeArchive)
+                matches = try archivedEvidenceLookup(candidate.scope, digest, candidate.locator).map { try decodeArchive($0, reader: reader) }
             } else {
                 matches = retained.filter { sameScope($0.scope, candidate.scope)
                     && exact($0.sourceSHA256, digest) && $0.locator == candidate.locator }
@@ -298,13 +299,13 @@ enum VortxLegacyWatchedMigration {
                 guard sameScope(archive.scope, candidate.scope), archive.source == candidate.source,
                       exact(archive.sourceSHA256, digest), archive.locator == candidate.locator else { throw Failure.staleBinding }
                 let replayed = try Evidence.replay(scope: candidate.scope, source: candidate.source,
-                    rowLocator: candidate.locator, addon: archive.addon, metadata: archive.metadata, isCurrent: isCurrent)
+                    rowLocator: candidate.locator, reader: reader, addon: archive.addon, metadata: archive.metadata, isCurrent: isCurrent)
                 try Task.checkCancellation()
                 try await retainReceipt(archive.bytes, pending: false)
                 rows.append(ValidatedRow(replayed))
                 continue
             }
-            switch try await capture(candidate, isCurrent: isCurrent, fetch: fetch) {
+            switch try await capture(candidate, reader: reader, isCurrent: isCurrent, fetch: fetch) {
             case .accepted(let accepted):
                 try await retainReceipt(encodeArchive(accepted), pending: false)
                 rows.append(ValidatedRow(accepted))
@@ -325,7 +326,8 @@ enum VortxLegacyWatchedMigration {
     /// currently selected credential or active native slot. The original snapshot may no longer
     /// be present in the current account document. This API cannot authorize current material.
     static func retryArchivedPending(_ archives: [Data], accountID: String, ownerProfileID: UUID,
-                                     archivedEvidence: [Data] = [], isCurrent: @escaping @Sendable () -> Bool,
+                                     archivedEvidence: [Data] = [], reader: Evidence.SharedAccountReader = .init(),
+                                     isCurrent: @escaping @Sendable () -> Bool,
                                      fetch: Evidence.MetadataFetcher) async throws -> HistoricalRetry {
         try requireAdmission(isCurrent)
         _ = try Evidence.Scope(accountID: accountID, profileID: ownerProfileID, ownerProfileID: ownerProfileID)
@@ -339,8 +341,8 @@ enum VortxLegacyWatchedMigration {
                 remainingInput -= bytes.count
             }
         }
-        let pending = try archives.map { try decodePending($0, accountID: accountID, ownerProfileID: ownerProfileID) }
-        let retained = try archivedEvidence.map(decodeArchive)
+        let pending = try archives.map { try decodePending($0, accountID: accountID, ownerProfileID: ownerProfileID, reader: reader) }
+        let retained = try archivedEvidence.map { try decodeArchive($0, reader: reader) }
         guard retained.allSatisfy({ exact($0.scope.accountID, accountID) && $0.scope.ownerProfileID == ownerProfileID }) else {
             throw Failure.staleBinding
         }
@@ -360,14 +362,14 @@ enum VortxLegacyWatchedMigration {
             if let retained = matches.first {
                 guard sameScope(retained.scope, candidate.scope), retained.source == candidate.source else { throw Failure.staleBinding }
                 _ = try Evidence.replay(scope: candidate.scope, source: candidate.source, rowLocator: candidate.locator,
-                    addon: retained.addon, metadata: retained.metadata, isCurrent: isCurrent)
+                    reader: reader, addon: retained.addon, metadata: retained.metadata, isCurrent: isCurrent)
                 try requireAdmission(isCurrent)
                 if !seenEvidence.contains(retained.bytes) {
                     try admitOutput(retained.bytes); seenEvidence.insert(retained.bytes); evidence.append(retained.bytes)
                 }
                 continue
             }
-            switch try await capture(candidate, isCurrent: isCurrent, fetch: fetch) {
+            switch try await capture(candidate, reader: reader, isCurrent: isCurrent, fetch: fetch) {
             case .accepted(let captured):
                 let archive = try encodeArchive(captured)
                 try requireAdmission(isCurrent)
@@ -387,14 +389,15 @@ enum VortxLegacyWatchedMigration {
 
     private enum CaptureResult { case accepted(Evidence.Evidence), pending(String) }
 
-    private static func capture(_ candidate: Candidate, isCurrent: @escaping @Sendable () -> Bool,
+    private static func capture(_ candidate: Candidate, reader: Evidence.SharedAccountReader,
+                                isCurrent: @escaping @Sendable () -> Bool,
                                 fetch: Evidence.MetadataFetcher) async throws -> CaptureResult {
         try requireAdmission(isCurrent)
         var accepted: Evidence.Evidence?
         var ambiguous = false
         let addons: [Evidence.AuthorizedAddon]
         do {
-            addons = try Evidence.originalAddons(source: candidate.source, rowLocator: candidate.locator)
+            addons = try Evidence.originalAddons(source: candidate.source, rowLocator: candidate.locator, reader: reader)
                 .filter { try supports($0, metaID: candidate.metaID) }
         } catch {
             try requireAdmission(isCurrent)
@@ -407,7 +410,7 @@ enum VortxLegacyWatchedMigration {
         for addon in addons {
             do {
                 let evidence = try await Evidence.capture(scope: candidate.scope, source: candidate.source,
-                    rowLocator: candidate.locator, addon: addon, isCurrent: isCurrent, fetch: fetch)
+                    rowLocator: candidate.locator, reader: reader, addon: addon, isCurrent: isCurrent, fetch: fetch)
                 try requireAdmission(isCurrent)
                 if let first = accepted {
                     if !exactInventory(evidence.inventory, first.inventory) { ambiguous = true }
@@ -438,36 +441,41 @@ enum VortxLegacyWatchedMigration {
                        verifiedStreamingUID: String?, sourceDocument: Data,
                        isCurrent: @escaping @Sendable () -> Bool) throws -> ValidatedRow {
         try Task.checkCancellation()
-        let retained = try decodeArchive(archive)
+        let reader = Evidence.SharedAccountReader()
+        let retained = try decodeArchive(archive, reader: reader)
         let scope = try Evidence.Scope(accountID: accountID, profileID: profileID,
                                        verifiedStreamingUID: verifiedStreamingUID, ownerProfileID: ownerProfileID)
         guard sameScope(retained.scope, scope), retained.source == sourceDocument else { throw Failure.staleBinding }
         let row = ValidatedRow(try Evidence.replay(scope: scope, source: sourceDocument, rowLocator: retained.locator,
-                                                 addon: retained.addon, metadata: retained.metadata, isCurrent: isCurrent))
+                                                 reader: reader, addon: retained.addon, metadata: retained.metadata, isCurrent: isCurrent))
         try Task.checkCancellation()
         return row
     }
 
     /// A sealed host archive can validate historical tuples without authorizing their reuse for a
     /// different current source. `prepare`/`replay` still require the complete current binding.
-    static func validateArchivedEvidence(_ archive: Data, accountID: String, ownerProfileID: UUID) throws {
-        let retained = try decodeArchive(archive)
+    static func validateArchivedEvidence(_ archive: Data, accountID: String, ownerProfileID: UUID,
+                                         reader: Evidence.SharedAccountReader = .init()) throws {
+        let retained = try decodeArchive(archive, reader: reader)
         guard exact(retained.scope.accountID, accountID), retained.scope.ownerProfileID == ownerProfileID else { throw Failure.staleBinding }
     }
 
-    static func validateArchivedPending(_ archive: Data, accountID: String, ownerProfileID: UUID) throws {
-        _ = try decodePending(archive, accountID: accountID, ownerProfileID: ownerProfileID)
+    static func validateArchivedPending(_ archive: Data, accountID: String, ownerProfileID: UUID,
+                                        reader: Evidence.SharedAccountReader = .init()) throws {
+        _ = try decodePending(archive, accountID: accountID, ownerProfileID: ownerProfileID, reader: reader)
     }
 
     /// Denial-only title attribution from the same strict pending decoder. It does not
     /// authorize replay, current UID binding, alias installation, or import completion.
-    static func pendingAttribution(_ archive: Data, accountID: String, ownerProfileID: UUID)
+    static func pendingAttribution(_ archive: Data, accountID: String, ownerProfileID: UUID,
+                                   reader: Evidence.SharedAccountReader = .init())
         throws -> (profileID: UUID, metaID: String) {
-        let retained = try decodePending(archive, accountID: accountID, ownerProfileID: ownerProfileID)
+        let retained = try decodePending(archive, accountID: accountID, ownerProfileID: ownerProfileID, reader: reader)
         return (retained.scope.profileID, retained.metaID)
     }
 
-    private static func decodePending(_ archive: Data, accountID: String, ownerProfileID: UUID) throws -> Candidate {
+    private static func decodePending(_ archive: Data, accountID: String, ownerProfileID: UUID,
+                                      reader: Evidence.SharedAccountReader = .init()) throws -> Candidate {
         try Task.checkCancellation()
         let value = try VortxProfileOverlayWitness.decodeObject(json: archive)
         let required: Set<String> = ["schemaVersion", "accountId", "profileId", "ownerProfileId", "sourceDocumentBase64", "sourceDocumentSha256", "row", "reason"]
@@ -485,7 +493,7 @@ enum VortxLegacyWatchedMigration {
         let scope = try Evidence.Scope(accountID: account, profileID: profile,
             verifiedStreamingUID: value["verifiedStreamingUid"] as? String, ownerProfileID: ownerProfileID)
         let locator = try decodeLocator(row)
-        let metaID = try Evidence.sourceMetaID(scope: scope, source: source, rowLocator: locator)
+        let metaID = try Evidence.sourceMetaID(scope: scope, source: source, rowLocator: locator, reader: reader)
         return Candidate(scope: scope, source: source, locator: locator, metaID: metaID)
     }
 
@@ -550,7 +558,7 @@ enum VortxLegacyWatchedMigration {
         return result
     }
 
-    private static func decodeArchive(_ data: Data) throws -> Archive {
+    private static func decodeArchive(_ data: Data, reader: Evidence.SharedAccountReader = .init()) throws -> Archive {
         let object = try VortxProfileOverlayWitness.decodeObject(json: data)
         let required: Set<String> = ["schemaVersion", "accountId", "profileId", "ownerProfileId", "sourceDocumentBase64",
             "sourceDocumentSha256", "row", "addon", "metadataResponseBase64", "metadataResponseSha256"]
@@ -570,7 +578,8 @@ enum VortxLegacyWatchedMigration {
                                        verifiedStreamingUID: object["verifiedStreamingUid"] as? String, ownerProfileID: owner)
         let locator = try decodeLocator(row)
         let descriptor = try Evidence.AuthorizedAddon(transportURL: url, manifest: bytes(addon, "manifestBase64"))
-        _ = try Evidence.replay(scope: scope, source: source, rowLocator: locator, addon: descriptor, metadata: metadata, isCurrent: { true })
+        _ = try Evidence.replay(scope: scope, source: source, rowLocator: locator, reader: reader,
+                                addon: descriptor, metadata: metadata, isCurrent: { true })
         return Archive(bytes: data, scope: scope, source: source, sourceSHA256: sourceSHA,
                        locator: locator, addon: descriptor, metadata: metadata)
     }

@@ -1,7 +1,6 @@
 package com.vortx.android
 
 import android.app.Activity
-import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
 import android.content.pm.PackageManager
@@ -340,11 +339,11 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
     /// touches the network here. The settings screen calls the same idempotent init defensively.
     override fun onCreate() {
         super.onCreate()
-        CrashReporter.install(this) // Audit 12.5: capture before any process initialization can fail.
         // An isolated service still receives this Application callback. Its broker is deliberately supplied
         // only bounded IPC input, so do not initialize any process-wide repositories, encrypted stores,
         // filesystem caches, or network clients in that process.
         if (isCommunityJsBrokerProcess()) return
+        CrashReporter.install(this)
         // Durable, scrubbed diagnostics (always-on breadcrumb + the opt-in exportable log). Main process only.
         com.vortx.android.diagnostics.DiagnosticsLog.install(this)
         // This existing-only provenance starts before any normal provider retry work.
@@ -428,15 +427,11 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
             .onFailure { Log.w(TAG, "Update check could not start this launch", it) }
     }
 
-    private fun isCommunityJsBrokerProcess(): Boolean {
-        val name = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            Application.getProcessName()
-        } else {
-            val manager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-            manager?.runningAppProcesses?.firstOrNull { it.pid == Process.myPid() }?.processName
-        }
-        return name == "$packageName:communityjs"
-    }
+    // Android can append the service class to the process name. An isolated process cannot
+    // rely on ActivityManager or even open SharedPreferences to identify itself.
+    private fun isCommunityJsBrokerProcess(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) Process.isIsolated()
+        else !Process.isApplicationUid(Process.myUid())
 
     private fun startIPTVCleanupReplay() {
         launchIPTVStartupCleanup(

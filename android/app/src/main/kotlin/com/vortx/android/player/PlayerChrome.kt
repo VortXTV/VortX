@@ -308,7 +308,7 @@ internal fun PlayerChrome(
     /// Shared with the host so keyboard shortcuts can open these same sheets and yield to an open sheet.
     controlSheet: MutableState<ControlSheet>,
     sourceOptions: List<StreamSource> = emptyList(),
-    qualityOptions: List<Pair<String, StreamSource>> = emptyList(),
+    qualityOptions: Lazy<List<Pair<String, StreamSource>>>? = null,
     /// Current-season episodes for the in-player EPISODES sheet (series only). Empty hides the control
     /// (movies, trailers, ad-hoc links). Picking one switches in place via [onSwitchEpisode].
     episodeOptions: List<Episode> = emptyList(),
@@ -392,19 +392,12 @@ internal fun PlayerChrome(
     val sourceChoices by remember(playable, sourceOptions, currentSource, sourceAudioLanguageHint, sourceReading) {
         lazy { playerSourceChoices(sourceOptions, currentSource, sourceAudioLanguageHint, sourceReading) }
     }
-    val qualityChoices = remember(qualityOptions, currentSource) { playerQualityChoices(qualityOptions, currentSource) }
+    val qualityChoices by remember(qualityOptions, currentSource) {
+        lazy { playerQualityChoices(qualityOptions?.value.orEmpty(), currentSource) }
+    }
     val episodeChoices = remember(episodeOptions, playable.mediaRef) {
         playerEpisodeChoices(episodeOptions, playable.mediaRef)
     }
-    val overflowPlacement = playerChromeActionPlacement(
-        hasQualityChoices = qualityChoices.size > 1,
-        hasEpisodes = episodeChoices.size > 1,
-        hasChapters = chapters.isNotEmpty(),
-        canShare = PlayerHandoff.canRouteExternally(playable),
-        hasPip = onEnterPip != null,
-        hasLock = onLock != null,
-        hasCastSlot = castButton != null,
-    )
     val progressScope = rememberCoroutineScope()
     val sourcesTitle = stringResource(R.string.player_sources)
     val sourcesDescription = stringResource(R.string.player_sources_action_description)
@@ -1281,6 +1274,15 @@ internal fun PlayerChrome(
                 }
             }
             ControlSheet.MORE -> {
+                val overflowPlacement = playerChromeActionPlacement(
+                    hasQualityChoices = qualityChoices.size > 1,
+                    hasEpisodes = episodeChoices.size > 1,
+                    hasChapters = chapters.isNotEmpty(),
+                    canShare = PlayerHandoff.canRouteExternally(playable),
+                    hasPip = onEnterPip != null,
+                    hasLock = onLock != null,
+                    hasCastSlot = castButton != null,
+                )
                 val progressOffer = jellyfinProgress?.takeIf { it.available() }
                 val textOffer = jellyfinText?.takeIf { it.available() }
                 val conversion = jellyfinVideo?.current()
@@ -3116,9 +3118,7 @@ private fun PlayerLevelSlider(
             colors = SliderDefaults.colors(thumbColor = emberAccent, activeTrackColor = emberAccent),
             modifier = Modifier
                 .weight(1f)
-                .heightIn(min = 48.dp)
-                .padding(horizontal = 12.dp)
-                .semantics {
+                .semantics(mergeDescendants = true) {
                     contentDescription = label
                     stateDescription = if (muted) "Muted, $percentage" else percentage
                     customActions = buildList {
@@ -3132,6 +3132,8 @@ private fun PlayerLevelSlider(
                         })
                     }
                 }
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 12.dp)
                 .onPreviewKeyEvent { event ->
                     if (!isTvPlayer || (event.key != Key.DirectionLeft && event.key != Key.DirectionRight)) {
                         return@onPreviewKeyEvent false

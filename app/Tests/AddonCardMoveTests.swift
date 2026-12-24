@@ -1,9 +1,29 @@
 // Run with bash scripts/test-addon-card-moves.sh. No engine or network.
 import Foundation
+import SwiftUI
 
 @MainActor final class IPTVPlaylistStore {
     var playlists: [IPTVPlaylist] = []
     var phases: [String: IPTVPlaylist.RemovalPhase] = [:]
+    var journal: [IPTVPlaylist.Registration] = []
+    var slotFree = true
+    func pendingRegistrations(owner: Data) -> [IPTVPlaylist.Registration]? {
+        journal.filter { $0.belongs(to: owner) }
+    }
+    func registrationSlotAvailable(_ slug: String) -> Bool {
+        slotFree && !playlists.contains { $0.id == slug }
+    }
+    func stageRegistration(_ receipt: IPTVPlaylist.Registration) -> Bool {
+        guard canSave, registrationSlotAvailable(receipt.slug),
+              !journal.contains(where: { $0.slug == receipt.slug }) else { return false }
+        journal.append(receipt)
+        return true
+    }
+    func finishRegistration(_ receipt: IPTVPlaylist.Registration, owner: Data, isCurrent: () -> Bool) -> Bool {
+        guard canFinish, receipt.belongs(to: owner), isCurrent(), journal.contains(receipt) else { return false }
+        journal.removeAll { $0 == receipt }
+        return true
+    }
     var canFinish = true
     var canSave = true
     func removalPhase(_ item: IPTVPlaylist, owner: Data) -> IPTVPlaylist.RemovalPhase? {
@@ -178,9 +198,13 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         afterReceipt?()
         return receipt
     }
-    func installAddonConfirmed(urlString: String, requireExactIdentity: Bool) async -> AddonInstallOutcome {
+    var duringInstall: (() -> Void)?
+    func installAddonConfirmed(urlString: String, presented: NativeAddonEditTarget,
+                               requireExactIdentity: Bool) async -> AddonInstallOutcome {
         precondition(requireExactIdentity)
+        precondition(nativeAddonEditorIsCurrent(presented))
         installedURLs.append(urlString)
+        duringInstall?()
         return confirmation
     }
     func capturePublicationToken() -> UUID { generation }
@@ -226,7 +250,251 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
 }
 
 @main enum AddonCardMoveTests {
+
+    @MainActor private static func registrationChecks(_ item: IPTVPlaylist, main: UserProfile) async {
+        let core = CoreBridge(), store = IPTVPlaylistStore(), facade = core.nativeFacade!
+        let other = ProfileStore.Profile(id: UUID(), usesOwnAccount: true)
+        func reset(_ urls: [String] = []) {
+            core.addonsForManagement = urls.map { CoreDescriptor(transportUrl: $0) }
+            facade.acknowledge(main, account: "local_only", addons: "own", rows: core.addonsForManagement)
+        }
+        reset()
+        let owner = facade.session.scope.authenticatedData
+        typealias Admission = IPTVPlaylistAdmission
+        func capture() -> Admission.RegistrationContext { Admission.captureRegistration(core: core, store: store)! }
+        var saves = 0, saveOK = true
+        func install(_ context: Admission.RegistrationContext, url: String? = nil) async -> String? {
+            await Admission.install(slug: item.id, url: url ?? item.transportUrl,
+                                    context: context, core: core, store: store) { receipt in
+                precondition(store.journal == [receipt] && receipt.belongs(to: owner))
+                saves += 1
+                guard saveOK else { return false }
+                store.playlists = [item]
+                return store.finishRegistration(receipt, owner: owner, isCurrent: { true })
+            }
+        }
+        func retry(_ receipt: IPTVPlaylist.Registration) async -> Bool {
+            await Admission.retryRegistration(receipt, target: core.captureNativeAddonEditTarget()!,
+                                              core: core, store: store)
+        }
+        let before = IPTVConverterClient.revoked
+        defer {
+            IPTVConverterClient.revoked = before
+            IPTVConverterClient.serviceConfirmed = true
+            IPTVConverterClient.whileRevoking = nil
+        }
+        core.duringInstall = {
+            precondition(store.journal.count == 1 && store.journal[0].belongs(to: owner),
+                         "Cleanup must be confirmed before invoking the native installer")
+        }
+        store.canSave = false
+        let unrecorded = await install(capture())
+        precondition(unrecorded != nil && core.installedURLs.isEmpty && store.journal.isEmpty)
+        store.canSave = true
+        let invalid = await install(capture(), url: item.transportUrl + "#untrusted")
+        precondition(invalid != nil && core.installedURLs.isEmpty && store.journal.isEmpty)
+        let stale = capture()
+        facade.session.scope.account = "another"
+        core.generation = UUID()
+        let drift = await install(stale)
+        precondition(drift != nil && core.installedURLs.isEmpty && store.journal.count == 1)
+        let receipt = store.journal[0]
+        precondition(item.id == receipt.slug && !String(reflecting: receipt).contains(item.id))
+        precondition(!String(reflecting: item).contains(item.id))
+        precondition(receipt.belongs(to: owner) && store.pendingRegistrations(owner: facade.session.scope.authenticatedData) == [])
+        let wrongOwner = await retry(receipt)
+        precondition(!wrongOwner && IPTVConverterClient.revoked == before)
+        facade.session.scope.account = "fixture"
+        reset()
+        let duplicate = await install(capture())
+        precondition(duplicate != nil && store.journal == [receipt] && core.installedURLs.isEmpty)
+
+        let alias = item.transportUrl.replacingOccurrences(of: "feed_1", with: "feed%5F1") + "?copy"
+        for url in [item.transportUrl, alias] {
+            reset([url])
+            let used = await retry(receipt)
+            precondition(!used && store.journal == [receipt])
+        }
+        reset()
+        // Profile inventories include disabled add-ons outside the published Main list.
+        let state = facade.values["native_state"]!
+        let id = main.id.uuidString, secondary = other.id.uuidString
+        facade.values["native_state"] = .object(["activeProfileId": .string(id),
+            "roster": .object(["profiles": .object([id: state["roster"]!["profiles"]![id]!,
+                secondary: .object(["deleted": .bool(false), "addons": .string("own")])])])])
+        let unknown = await retry(receipt)
+        precondition(!unknown)
+        facade.addonInventories[secondary] = [VortxNativeCoreFacade.descriptor(alias)]
+        let shared = await retry(receipt)
+        precondition(!shared && facade.removals.isEmpty)
+        facade.addonInventories.removeValue(forKey: secondary)
+        reset()
+        store.slotFree = false
+        let credentialConflict = await retry(receipt)
+        store.slotFree = true
+        store.playlists = [IPTVPlaylist(id: "other", name: "Sibling", kind: .m3u,
+                                       transportUrl: alias, createdAt: Date())]
+        let localConflict = await retry(receipt)
+        store.playlists = []
+        precondition(!credentialConflict && !localConflict && IPTVConverterClient.revoked == before)
+        IPTVConverterClient.serviceConfirmed = false
+        let offline = await retry(receipt)
+        precondition(!offline && store.journal == [receipt] && IPTVConverterClient.revoked == before + [item.id])
+        IPTVConverterClient.serviceConfirmed = true
+        let done = await retry(receipt)
+        precondition(done && store.journal.isEmpty && IPTVConverterClient.revoked == before + [item.id, item.id])
+
+        core.confirmation = .failed(retryable: false, message: "Redirected " + item.transportUrl)
+        let failed = await install(capture())
+        precondition(failed?.contains("cleanup") == true && failed?.contains(item.id) == false)
+        precondition(saves == 0 && store.journal.count == 1)
+        let replacement = store.journal[0]
+        let old = await retry(receipt)
+        precondition(!old && replacement != receipt && store.journal == [replacement])
+        IPTVConverterClient.whileRevoking = { core.generation = UUID() }
+        let switched = await retry(replacement)
+        precondition(!switched && store.journal == [replacement])
+        IPTVConverterClient.whileRevoking = nil
+        let recovered = await retry(replacement)
+        precondition(recovered && store.journal.isEmpty)
+        let count = IPTVConverterClient.revoked.count
+        core.confirmation = .alreadyInstalled
+        let existing = await install(capture())
+        precondition(existing != nil && store.journal.isEmpty && saves == 0)
+        core.confirmation = .installed
+        core.duringInstall = { core.generation = UUID() }
+        let late = await install(capture())
+        precondition(late != nil && store.journal.count == 1 && saves == 0)
+        reset([item.transportUrl])
+        let installed = await retry(store.journal[0])
+        precondition(!installed && IPTVConverterClient.revoked.count == count && facade.removals.isEmpty)
+        let previous = capture()
+        reset()
+        store.journal = []
+        let reused = await install(previous)
+        precondition(reused != nil && store.journal.isEmpty)
+        core.duringInstall = nil
+        saveOK = false
+        let diskFailure = await install(capture())
+        precondition(diskFailure != nil && saves == 1 && store.journal.count == 1)
+        store.journal = []
+        saveOK = true
+        let saved = await install(capture())
+        precondition(saved == nil && saves == 2 && store.journal.isEmpty && store.playlists == [item])
+        let duplicateLocal = await install(capture())
+        precondition(duplicateLocal != nil && saves == 2 && IPTVConverterClient.revoked.count == count)
+        let spare = IPTVPlaylist.Registration(slug: "unused", owner: owner)!
+        let last = IPTVPlaylist.Registration(slug: "another", owner: owner)!
+        store.journal = [receipt, spare]
+        let partial = await Admission.retryRegistrations(store.journal, target: core.captureNativeAddonEditTarget()!,
+                                                         core: core, store: store)
+        precondition(!partial && store.journal == [receipt] && IPTVConverterClient.revoked.last == spare.slug)
+        precondition(IPTVConverterClient.revoked.count == count + 1)
+        store.journal = [spare, last]
+        IPTVConverterClient.whileRevoking = { core.generation = UUID() }
+        let staleBatch = await Admission.retryRegistrations(store.journal, target: core.captureNativeAddonEditTarget()!,
+                                                            core: core, store: store)
+        precondition(!staleBatch && store.journal == [spare, last])
+        precondition(IPTVConverterClient.revoked.count == count + 2 && IPTVConverterClient.revoked.last == spare.slug)
+        print("IPTV registration staging, original owner retry and shared inventory checks passed")
+    }
+    @MainActor private static func dedicatedEditorChecks() {
+        let core = CoreBridge(), profiles = ProfileStore(), facade = core.nativeFacade!
+        let main = profiles.active!, viewer = ProfileStore.Profile(id: UUID())
+        let installed = ["One", "one", "third"].map { CoreDescriptor(transportUrl: "https://fixture.invalid/\($0)/manifest.json") }
+        core.addonsForManagement = installed
+        facade.acknowledge(main, account: "local_only", addons: "own", rows: installed)
+        profiles.active = viewer
+        func publish(_ rows: [CoreDescriptor]) {
+            core.addonsForManagement = rows
+            facade.acknowledge(viewer, account: "shared", addons: "share_primary", rows: rows)
+        }
+        var revision = 0
+        func capture() -> AddonCardOrder { AddonCardOrder(core: core, profiles: profiles, revision: revision) }
+        func drag(_ editor: AddonCardOrder, _ offsets: IndexSet = [0], to target: Int = 3, signedIn: Bool = true) {
+            editor.move(from: offsets, to: target, core: core, profiles: profiles, revision: revision, signedIn: signedIn)
+        }
+        func remote(_ editor: AddonCardOrder) -> AddonCardOrder.PendingFocus? {
+            editor.move(at: 0, by: 1, core: core, profiles: profiles, revision: revision, signedIn: true)
+        }
+        func reject(_ editor: AddonCardOrder) {
+            drag(editor)
+            precondition(remote(editor) == nil && profiles.updates.isEmpty && core.writes.isEmpty)
+        }
+
+        publish(installed)
+        let original = capture()
+        var replacement = installed
+        replacement[1] = CoreDescriptor(transportUrl: "https://replacement.invalid/manifest.json")
+        publish(replacement)
+        precondition(original.rows.map(\.id) != capture().rows.map(\.id))
+        reject(original) // A same-count replacement must invalidate both the drag and the remote action.
+        let previous = capture()
+        publish(replacement)
+        reject(previous) // Same installations, different registry generation.
+        let beforeSwitch = capture()
+        profiles.active = main
+        reject(beforeSwitch)
+        profiles.active = viewer
+        core.session = UUID()
+        precondition(beforeSwitch.editorViewer != capture().editorViewer)
+        reject(beforeSwitch)
+        let staleList = capture()
+        VortXSyncManager.applied = replacement.reversed().map(\.transportUrl)
+        reject(staleList) // Applied order can change before the observer fires.
+        VortXSyncManager.applied = []
+        revision += 1
+        reject(staleList)
+        let current = capture()
+        drag(current, [], to: 1)
+        drag(current, [3], to: 0)
+        drag(current, [0], to: 4)
+        drag(current, [0], to: 1)
+        drag(current, signedIn: false)
+        precondition(profiles.updates.isEmpty)
+        drag(current, [0, 2], to: 3)
+        let expected = [replacement[1], replacement[0], replacement[2]].map(\.transportUrl)
+        precondition(profiles.updates.count == 1 && profiles.updates.last?.addonPreferences?.rankingOverride?.addonOrder == expected)
+        let opaque = Data(SHA256.hash(data: Data(replacement[0].transportUrl.utf8))).base64EncodedString()
+        precondition(remote(current)?.control == .down(opaque))
+        precondition(profiles.updates.count == 2 && profiles.updates.last?.addonPreferences?.rankingOverride?.addonOrder == expected)
+        precondition(core.writes.isEmpty, "Dedicated shared editors can only update the viewer's ranking")
+
+        // With two rows, moving the first down must wait until its Up control exists and is enabled.
+        let pair = Array(installed.prefix(2))
+        publish(pair)
+        let displayed = capture()
+        let first = displayed.rows[0].focusID
+        let request = remote(displayed)!
+        var pending: AddonCardOrder.PendingFocus? = request
+        func observe(_ order: AddonCardOrder.FocusOrder?) -> AddonReorderMove.Control? {
+            AddonCardOrder.PendingFocus.take(&pending, after: order)
+        }
+        precondition(!AddonReorderMove.upEnabled(index: 0, count: 2))
+        precondition(observe(capture().focusOrder) == nil && pending != nil, "An unchanged redraw is too early")
+        publish(Array(pair.reversed()))
+        let applied = capture()
+        precondition(applied.rows[1].focusID == first && AddonReorderMove.upEnabled(index: 1, count: 2))
+        precondition(observe(applied.focusOrder) == .up(first) && pending == nil)
+        precondition(observe(applied.focusOrder) == nil, "Repeated publication must not reclaim focus")
+
+        func rejectFocus(_ stale: AddonCardOrder.FocusOrder?) {
+            pending = request
+            precondition(observe(stale) == nil && pending == nil)
+            precondition(observe(applied.focusOrder) == nil, "A stale request cannot be revived")
+        }
+        rejectFocus(nil) // Sign-out, picker or disabled editor.
+        publish([pair[0], replacement[1]])
+        rejectFocus(capture().focusOrder) // Same count, different installation.
+        publish(pair)
+        rejectFocus(capture().focusOrder) // Superseded generation with unchanged rows.
+        publish(Array(pair.reversed()))
+        core.session = UUID()
+        rejectFocus(capture().focusOrder) // Even the expected order belongs to the previous viewer.
+    }
+
     @MainActor static func main() async throws {
+        dedicatedEditorChecks()
         let core = CoreBridge.shared, profiles = ProfileStore.shared, facade = core.nativeFacade!
         let a = "https://fixture.invalid/Config,A/manifest.json"
         let b = "https://fixture.invalid/config,A/manifest.json"
@@ -456,21 +724,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let store = IPTVPlaylistStore()
         let playlist = IPTVPlaylist(id: "feed_1", name: "Channels", kind: .m3u,
                                     transportUrl: "https://iptv.vortx.tv/c/feed_1/manifest.json", createdAt: Date())
-        func register() async -> String? {
-            await IPTVPlaylistAdmission.install(slug: playlist.id, url: playlist.transportUrl, core: core, store: store)
-        }
-        core.confirmation = .alreadyInstalled
-        let duplicateRegistration = await register()
-        precondition(duplicateRegistration != nil)
-        core.confirmation = .failed(retryable: false, message: "Redirected")
-        let redirected = await register()
-        precondition(redirected == "Redirected")
-        core.confirmation = .installed
-        let freshRegistration = await register()
-        precondition(freshRegistration == nil)
+        await registrationChecks(playlist, main: main)
         store.playlists = [playlist]
-        let duplicatePlaylist = await register()
-        precondition(duplicatePlaylist != nil && core.installedURLs == Array(repeating: playlist.transportUrl, count: 3))
         let disabled = CoreDescriptor(transportUrl: playlist.transportUrl, disabled: true)
         func removePlaylist(_ item: IPTVPlaylist = playlist) async -> Bool {
             core.addonsForManagement = [disabled]
@@ -565,7 +820,13 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                      "An already installed slug is not a new playlist installation")
         precondition(view.contains("IPTVPlaylistAdmission.remove(playlist, target: target"))
         precondition(view.contains("IPTVPlaylistAdmission.install(slug: reg.slug, url: reg.manifestURL"))
-        precondition(view.components(separatedBy: "IPTVConverterClient.revoke(").count == 2)
+        precondition(view.contains("IPTVPlaylistAdmission.retryRegistrations("))
+        precondition(view.contains("store.saveRegistration("))
+        precondition(!view.contains("Your details stay on this device"))
+        precondition(view.contains("Task { @MainActor [m3uURL, xtreamHost, xtreamUser, xtreamPass] in"),
+                     "Capture source fields at the tap before the registration task starts")
+        precondition(view.contains("addSection.disabled(isWorking)"), "Do not clear edits made during registration")
+        precondition(view.components(separatedBy: "IPTVConverterClient.revoke(").count == 3)
         let bridge = try String(contentsOfFile: "app/SourcesShared/CoreBridge.swift", encoding: .utf8)
         precondition(bridge.contains("if !requireExactIdentity, let cached = takeCachedManifest(normalized)"))
         precondition(bridge.contains("if requireExactIdentity && (normalized != urlString || finalURL.absoluteString != urlString)"))
@@ -573,9 +834,18 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let source = try String(contentsOfFile: "app/SourcesShared/AddonsView.swift", encoding: .utf8)
         for token in ["ForEach(cards.rows)", ".contextMenu", ".accessibilityActions", "Label(\"Move Up\"",
                       "Label(\"Move Down\"", "cards.move(at:", "AddonReorderMove.upEnabled(",
-                      "AddonReorderMove.downEnabled(", ".onMove(perform: move)", "focused = result.focus", "cards.remove(at:", "cards.editTarget(at:", "nativeAddonEditTargetIsCurrent(target)"] {
+                      "AddonReorderMove.downEnabled(", ".onMove {", "focused = next", "cards.remove(at:", "cards.editTarget(at:", "nativeAddonEditTargetIsCurrent(target)"] {
             precondition(source.contains(token), "Missing card or existing editor wiring: \(token)")
         }
+
+        let editors = source.components(separatedBy: "struct AddonReorderView: View {")[1]
+            .components(separatedBy: "/// Configure a configurable add-on.")[0]
+        precondition(!editors.contains("core.addonsForManagement.count") && !editors.contains("editorProfileID"))
+        precondition(editors.components(separatedBy: "let cards = AddonCardOrder(").count == 3)
+        precondition(editors.contains("cards.move(from:") && editors.contains("cards.move(at:"))
+        precondition(editors.contains(".onValueChange(of: editable ? cards.focusOrder : nil)"))
+        precondition(editors.contains("PendingFocus.take(&pendingFocus, after:") && editors.contains("focused = nil"))
+        precondition(editors.contains("pendingFocus = cards.move(at:") && editors.contains(".onDisappear { pendingFocus = nil }"))
 
         func batch(_ text: String) -> AddonManifestBatch {
             AddonManifestBatch(owner: loadEditor(), text: text)

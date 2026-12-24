@@ -30,7 +30,7 @@ private func usenet(_ name: String, _ link: String) throws -> CoreStream {
     try JSONDecoder().decode(CoreStream.self, from: Data(#"{"nzbUrl":"\#(link)","name":"\#(name)"}"#.utf8))
 }
 private func direct(_ name: String, _ link: String) throws -> CoreStream {
-    try JSONDecoder().decode(CoreStream.self, from: Data(#"{"url":"\#(link)","name":"\#(name)"}"#.utf8))
+    try JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: ["url": link, "name": name]))
 }
 
 @main @MainActor enum UsenetReleaseRankingTests {
@@ -39,11 +39,188 @@ private func direct(_ name: String, _ link: String) throws -> CoreStream {
         if condition { print("PASS: \(name)") } else { failures += 1; print("FAIL: \(name)") }
     }
 
+    private static func watchInAddonOrder() throws {
+        let link = "https://indexer.example/item.nzb"
+        let pending = try usenet("Film 1080p English", link)
+        let unavailable = try direct("Film 2160p English [RD download]", "https://cdn.example/not-yet")
+        let lower = try direct("Film 720p English", "https://cdn.example/small")
+        let wrongAudio = try direct("Film 2160p French", "https://cdn.example/french")
+        let immediate = try direct("Film 1080p English [RD+]", "https://cdn.example/current")
+        let later = try direct("Film 2160p English", "https://cdn.example/later")
+        let current = StreamRanking.WorkerPreferences(source: prefs(addonOrder: true),
+                                                      audioLanguages: ["en"], isKids: false)
+        let index = "https://index.example/manifest.json"
+        let profile = UUID()
+        let access = InstalledDebridAccess(read: { _ in nil }, write: { _, _ in })
+        let slot = InstalledDebridAccess.slot(namespace: "viewer", profile: profile, transport: index)
+        let choice = access.bind(slot: slot, current: { true })
+        var installed = pending
+        installed.installedServiceID = choice.id
+        func offer(_ links: [CoreStream], first: CoreStream? = nil,
+                   continuity: String? = nil, sticky: String? = nil, pin: ResolvedPin? = nil,
+                   manual: Bool = false, unhealthy: Bool = false, audio: String = "en",
+                   origin: String? = nil, permissions: InstalledDebridAccess? = nil) -> CoreStream? {
+            let current = StreamRanking.WorkerPreferences(source: prefs(addonOrder: true),
+                                                          audioLanguages: [audio], isKids: false)
+            let groups = [CoreStreamSourceGroup(id: origin ?? index, addon: "Index", streams: [first ?? pending]),
+                          CoreStreamSourceGroup(id: "files", addon: "Files", streams: links)]
+            let excluded: Set<String> = manual ? ["files"] : []
+            let (rows, pick, _, _) = StreamRanking.capturedPresentation(groups, preferences: current,
+                continuity: continuity, pin: pin, sticky: sticky.map { ($0, nil) },
+                providerPenalty: { unhealthy && $0 == "Files" }, debridCachedHashes: [],
+                manualOnlyGroups: excluded)
+            precondition(rows.map(\.streams) == groups.map(\.streams) && pick == (first ?? pending))
+            let slots = (permissions ?? access).unrestrictedWatchSlots
+            let ready = StreamRanking.orderedWatchLink(in: rows, insteadOf: pick, preferences: current,
+                continuity: continuity, pin: pin, sticky: sticky.map { ($0, nil) },
+                manualOnlyGroups: excluded, providerPenalty: { unhealthy && $0 == "Files" },
+                allowsInstalled: {
+                    SourceListModel.allowsInstalledWatch($0, in: rows, raw: groups, slots: slots,
+                                                         profile: profile, namespace: "viewer")
+                })
+            return ready ?? pick
+        }
+        check(offer([unavailable, lower, wrongAudio, immediate, later]) == immediate,
+              "fresh Watch offers the first ready match without changing manual order or unattended choices")
+        check(offer([lower, wrongAudio, immediate, later], first: installed) == immediate,
+              "an unrestricted installed NZB can offer a comparable link without changing its ranked choice")
+        var unresolved = pending
+        unresolved.installedServiceID = InstalledDebridAccess.unresolved
+        var restricted = pending
+        let limited = InstalledDebridAccess(read: { _ in ["torBox"] }, write: { _, _ in })
+        restricted.installedServiceID = limited.bind(slot: slot, current: { true }).id
+        check(offer([immediate], first: unresolved) == unresolved &&
+              offer([immediate], first: restricted, permissions: limited) == restricted &&
+              offer([immediate], first: installed, origin: index + "?second") == installed,
+              "an unresolved, restricted or mismatched installation keeps the original")
+        let bound = CoreStreamSourceGroup(id: index, addon: "Index", streams: [installed])
+        let other = CoreStreamSourceGroup(id: index + "?second", addon: "Index", streams: [installed])
+        func allowed(_ rows: [CoreStreamSourceGroup], raw: [CoreStreamSourceGroup],
+                     owner: UUID? = nil, viewer: String = "viewer") -> Bool {
+            SourceListModel.allowsInstalledWatch(installed, in: rows, raw: raw,
+                slots: access.unrestrictedWatchSlots, profile: owner ?? profile, namespace: viewer)
+        }
+        check(!allowed([bound, other], raw: [bound]) && !allowed([bound], raw: [other]) &&
+              !allowed([bound], raw: [bound, bound]) && !allowed([bound], raw: []) &&
+              !allowed([bound], raw: [bound], owner: UUID()) &&
+              !allowed([bound], raw: [bound], viewer: "another"),
+              "the installed descriptor must match one raw and ranked provider under the captured owner")
+        var claimed = immediate
+        claimed.installedServiceID = choice.id
+        check(offer([claimed], first: installed) == installed &&
+              offer([lower, wrongAudio], first: installed) == installed,
+              "an installed original never authorizes an installed or incompatible substitute")
+        let labelled = try direct("Film 1080p [RD+] Audio: fr+eng", "https://cdn.example/dual")
+        let subtitle = try direct("Film 1080p [RD+] Audio: fr Subtitles: eng", "https://cdn.example/subs")
+        check(offer([immediate], audio: "en-GB") == immediate && offer([immediate], audio: "eng") == immediate,
+              "a regional or three-letter preference still matches a full language name")
+        check(offer([subtitle, labelled]) == labelled && offer([labelled], audio: "ja") == pending,
+              "short codes require an audio field and the preferred track")
+        check(offer([subtitle, immediate], audio: "fr") == pending && offer([labelled], audio: "fra") == labelled,
+              "the replacement preserves both the original audio and a different preferred language")
+        for separator in ["\nSubtitles: ", " | Subs: ", " CC=", " • SDH："] {
+            let french = try direct("Film 1080p [RD+] French\(separator)English", "https://cdn.example/fr")
+            let english = try direct("Film 1080p [RD+] English\(separator)French", "https://cdn.example/en")
+            check(offer([french, english], audio: "en-GB") == english &&
+                  offer([french], audio: "eng") == pending && offer([english], audio: "fra") == pending,
+                  "a following subtitle field cannot supply missing audio or hide the spoken language")
+        }
+        let translated = try direct("Film 1080p [RD+] Audio: fr Subtitles: English", "https://cdn.example/translated")
+        check(offer([translated]) == pending, "a French audio code and English subtitles cannot replace English")
+        for captions in ["Dutch, English", "pt-BR, English", "Dutch | English", "NL\nEnglish"] {
+            let foreign = try direct("Film 1080p [RD+] French | Subs: \(captions)", "https://cdn.example/foreign")
+            check(offer([foreign], audio: "en-GB") == pending && offer([foreign]) == pending,
+                  "unknown or regional subtitle names cannot expose English as spoken audio")
+        }
+        let original = try direct("Film 1080p [RD+] English | Subs: Dutch, French", "https://cdn.example/original")
+        let laterAudio = try direct("Film 1080p [RD+] CC: Dutch, French | Audio: eng", "https://cdn.example/later-audio")
+        check(offer([original], audio: "en-GB") == original && offer([laterAudio]) == laterAudio &&
+              offer([laterAudio], audio: "fr") == pending, "explicit audio survives before and after a subtitle list")
+        for row in ["Audio: fr | English Subtitles: Yes", "French | Subs [English]",
+                    "French\nSubtitles English", "French | CC English", "Audio: FRA English Subs = on"] {
+            let captionOnly = try direct("Film 1080p [RD+] \(row)", "https://cdn.example/captions")
+            check(offer([captionOnly]) == pending && offer([captionOnly], audio: "en-GB") == pending,
+                  "a status or unmarked caption list is not English audio")
+        }
+        for field in ["Audio ENG + FRA", "Audio_ENG/FRA", "Audio-ENG,FRE", "Audio.ENG & FR", "Audio: EN | FR"] {
+            let dual = try usenet("Film 1080p Subs: ita | \(field)", link)
+            let dualFile = try direct("Film 1080p [RD+] Subs: ita | \(field)", "https://cdn.example/after")
+            check(offer([immediate], first: dual) == dual && offer([dualFile], first: dual) == dualFile &&
+                  offer([dualFile], audio: "fr") == dualFile && offer([dualFile], audio: "it") == pending,
+                  "audio codes following subtitles remain required on both releases")
+        }
+        let cached = try usenet("Film 1080p English [RD+]", link)
+        check(offer([lower, wrongAudio, unavailable]) == pending && offer([later], first: cached) == cached,
+              "Watch respects a positive cache marker and never silently downgrades")
+        check(offer([later], manual: true) == pending && offer([later], unhealthy: true) == pending,
+              "manual-only and failing providers never replace a choice for Watch")
+        let pin = ResolvedPin(pin: SourcePin(addon: "Index", quality: "1080p", flavor: "", bingeGroup: nil), scope: .entry)
+        var confirmed = cached
+        confirmed.installedServiceID = choice.id
+        check(offer([immediate], first: confirmed) == confirmed &&
+              offer([immediate], first: installed, pin: pin) == installed &&
+              offer([immediate], first: installed, sticky: "Index") == installed &&
+              offer([immediate], first: installed, continuity: "1080p") == installed,
+              "an unrestricted install still honors cache, pin, series memory and continuity")
+        check(offer([later], pin: pin) == pending && offer([later], sticky: "Index") == pending &&
+              offer([later], continuity: "1080p") == pending && offer([later], first: immediate) == immediate,
+              "pins, series memory, continuity and the first linked release stay authoritative")
+        let rich = try usenet("Film 2160p REMUX DV HDR10 Atmos 7.1 English 44 GB", link)
+        for label in ["2160p WEB-DL SDR English 200 MB", "2160p REMUX DV HDR10 Atmos 7.1 English 200 MB",
+                      "2160p WEB-DL DV HDR10 Atmos 7.1 English", "2160p REMUX HDR10 Atmos 7.1 English",
+                      "2160p REMUX DV Atmos 7.1 English", "2160p REMUX DV HDR10 AAC 7.1 English",
+                      "2160p REMUX DV HDR10 Atmos 5.1 English", "2160p 720p REMUX DV HDR10 Atmos 7.1 English",
+                      "4K 1080p REMUX DV HDR10 Atmos 7.1 English"] {
+            let downgraded = try direct("Film " + label, "https://cdn.example/wrong")
+            check(offer([downgraded], first: rich) == rich, "keep known quality over " + label)
+        }
+        for (title, filename) in [("1080p", "360p"), ("240p", "1080p"), ("1080p", "640x360"),
+                                  ("320x240", "1080p"), ("1080p", "240p"), ("360p", "1080p")] {
+            let conflict = try JSONDecoder().decode(CoreStream.self, from: Data(
+                #"{"url":"https://cdn.example/file","name":"Film \#(title) English","behaviorHints":{"filename":"Film.\#(filename).English.mp4"}}"#.utf8))
+            check(offer([conflict]) == pending, "a conflicting \(title) and \(filename) pair cannot replace Watch")
+        }
+        let equal = try direct("Film 4K REMUX DV HDR10 Atmos 7.1 English 43 GB", "https://cdn.example/movie.mkv")
+        check(offer([equal], first: rich) == equal, "comparable release can skip archive preparation")
+        let unknown = try usenet("Film", link)
+        let archive = try direct("Film 1080p English", link)
+        let dual = try usenet("Film 1080p English French", link)
+        check(offer([immediate], first: unknown) == unknown && offer([archive]) == pending &&
+              offer([immediate], first: dual) == dual, "unknown height, descriptor and missing language are not comparable")
+        check(!StreamRanking.canWatchWhileLoading(immediate, preferences: current, debridCachedHashes: []),
+              "direct results alone do not bypass add-on order during collection")
+    }
+
     static func main() throws {
+        try watchInAddonOrder()
         let suite = "usenet-release-memory-tests"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
+
+        // The digest identifies the exact bytes submitted, even if Swift considers two paths equal.
+        for reverse in [false, true] {
+            let path = "https://indexer.example/\(reverse)/"
+            let unavailable = path + "\u{E9}.nzb", otherPath = path + "e\u{301}.nzb"
+            let missing = try usenet("Film 2160p", unavailable)
+            let available = try usenet("Film 1080p", otherPath)
+            let filler = try usenet("Film 480p", path + "spare.nzb")
+            let local = UsenetReleaseMemory(defaults: defaults)
+            local.recordDead(nzbURLs: [unavailable], postHash: nil)
+            let snapshot = local.snapshot()
+            var mixed = [CoreStream](repeating: filler, count: 128)
+            mixed[reverse ? 64 : 0] = missing
+            mixed[reverse ? 0 : 64] = available
+            let worker = StreamRanking.WorkerPreferences(source: prefs(), audioLanguages: [], isKids: false,
+                                                         releases: snapshot)
+            let (listed, picked, _, _) = StreamRanking.capturedPresentation(
+                [.init(id: "index", addon: "Test", streams: mixed)], preferences: worker, continuity: nil, pin: nil,
+                sticky: nil, providerPenalty: nil, debridCachedHashes: [])
+            check(StreamRanking.releaseVerdict(missing, in: snapshot) == .dead &&
+                  StreamRanking.releaseVerdict(available, in: snapshot) == nil &&
+                  listed.first?.streams.last == missing && picked == available,
+                  "a missing NZB does not demote a byte-distinct path in either half of a large group")
+        }
 
         let deadLink = "https://indexer.example/api?t=get&id=dead&apikey=KEY"
         let playedLink = "https://indexer.example/api?t=get&id=played&apikey=KEY"

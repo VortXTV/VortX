@@ -87,25 +87,32 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                     modifier,
                 )
             } else {
-                val live = rememberLiveTVPreferences()
+                val publisher = viewModel.boardOwner.collectAsStateWithLifecycle().value
+                val live = rememberLiveTVPreferences(publisher)
                 val board = remember(s.data) { LiveStationBoard(s.data) }
                 val openedFor = live.state.collectAsStateWithLifecycle().value
-                val current = { viewModel.state.value === s }
+                val current = {
+                    viewModel.isCurrentBoard(s, publisher, openedFor.profileId) &&
+                        live.isCurrent(openedFor, publisher)
+                }
                 // The tile, guide, Previous and reminders all lead to source selection.
                 val open: (LiveStationBoard.Listing) -> Unit = { listing ->
                     if (current() && live.isCurrent(openedFor) && current()) onItem(listing.item, listing.channel.key)
                 }
                 var showGuide by rememberSaveable { mutableStateOf(false) }
-                CompositionLocalProvider(LocalLiveBoardCurrent provides current) {
-                    if (showGuide) {
-                        val channels = board.channels
-                        LiveGuideScreen(
-                            channels = channels,
-                            onOpen = { channel -> board.byKey[channel.key]?.let(open) },
-                            onBack = { showGuide = false },
-                        )
-                    } else {
-                        LiveContent(board, live, open, modifier, onGuide = { showGuide = true })
+                if (!current()) return LiveLoadingColumn(modifier)
+                androidx.compose.runtime.key(publisher, openedFor.binding) {
+                    CompositionLocalProvider(LocalLiveBoardCurrent provides current) {
+                        if (showGuide) {
+                            val channels = board.channels
+                            LiveGuideScreen(
+                                channels = channels,
+                                onOpen = { channel -> board.byKey[channel.key]?.let(open) },
+                                onBack = { showGuide = false },
+                            )
+                        } else {
+                            LiveContent(board, live, open, modifier, onGuide = { showGuide = true })
+                        }
                     }
                 }
             }

@@ -9,6 +9,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -16,6 +18,167 @@ class EngineStateSourceInstanceGroupsTest {
     private val baseA = "https://aio.example.invalid/config-a/manifest.json?fixture=a"
     private val baseB = "https://aio.example.invalid/config-b/manifest.json?fixture=b"
     private val target = "tt123"
+
+    @Test
+    fun progressiveResultsReuseOnlyTheSameSearchAndKeepInstallationOrder() {
+        val first = VortxResourceAddon("a", baseA)
+        val second = VortxResourceAddon("b", baseB)
+        val registry = listOf(first, second)
+        val meta = VortxResourceRequest(VortxResourceRequest.Resource.META, "movie", target)
+        val streamRequest = VortxResourceRequest(VortxResourceRequest.Resource.STREAM, "movie", target)
+        val embedded = snapshot(meta, first, JSONObject().put("meta", JSONObject().put("type", "movie")
+            .put("id", target).put("name", "Movie").put("streams", JSONArray().put(stream("embedded")))))
+        fun page(addon: VortxResourceAddon, name: String) = snapshot(streamRequest, addon,
+            JSONObject().put("streams", JSONArray().put(stream(name))))
+        val fast = page(second, "fast")
+        val slow = page(first, "slow")
+        fun batch() = VortxResourceProjection.SourceBatch(meta, streamRequest, registry)
+        val batch = batch()
+        val initial = batch.project(listOf(embedded, fast))
+        val completed = listOf(embedded, slow, fast)
+        val result = batch.project(completed)
+        val reference = VortxResourceProjection.providerDetails(completed, meta, streamRequest, registry)
+        assertEquals(EngineState.parseMetaDetail(reference), result.detail)
+        assertEquals(EngineState.parseStreamGroups(reference, target), result.groups)
+        assertEquals(listOf(baseA, baseB), result.groups.map { it.base })
+        assertSame(initial.detail, result.detail)
+        assertSame(initial.groups.last().streams.single(), result.groups.last().streams.single())
+        assertNotSame(result.groups.last().streams.single(), batch().project(completed).groups.last().streams.single())
+        val replaced = batch.project(listOf(page(second, "new")))
+        assertEquals(null, replaced.detail)
+        assertEquals(url("new"), replaced.groups.single().streams.single().url)
+        assertTrue(runCatching { batch.project(listOf(fast.copy(sourceUrls = mapOf("b" to baseA)))) }.isFailure)
+        assertTrue(runCatching { batch.project(listOf(fast.copy(ownerId = "foreign"))) }.isFailure)
+        assertTrue(runCatching { batch.project(listOf(fast.copy(request = streamRequest.copy(id = "other")))) }.isFailure)
+    }
+
+    @Test
+    fun ordinaryMovieCanUseTopLevelStreamsWhenItsMatchingVideoIsEmpty() {
+        val provider = VortxResourceAddon("a", baseA)
+        val meta = VortxResourceRequest(VortxResourceRequest.Resource.META, "movie", "tmdb:123")
+        val ordinary = meta.copy(resource = VortxResourceRequest.Resource.STREAM)
+        val video = JSONObject().put("id", meta.id).put("streams", JSONArray())
+        val movie = JSONObject().put("id", meta.id).put("type", "movie").put("name", "Fixture")
+            .put("videos", JSONArray().put(video)).put("streams", JSONArray().put(stream("top")))
+        fun rows() = VortxResourceProjection.SourceBatch(meta, ordinary, listOf(provider), foregroundMovie = true)
+            .project(listOf(snapshot(meta, provider, JSONObject().put("meta", movie)))).groups.flatMap { it.streams }.map { it.url }
+        assertEquals(listOf(url("top")), rows())
+        video.put("isLive", true)
+        assertTrue(rows().isEmpty())
+        video.remove("isLive")
+        video.getJSONArray("streams").put(stream("exact"))
+        assertEquals(listOf(url("exact")), rows())
+    }
+
+    @Test
+    fun movieHintKeepsOneRequestPerInstallationAndRejectsCrossedReceipts() {
+        val meta = VortxResourceRequest(VortxResourceRequest.Resource.META, "movie", "tmdb:movie:123")
+        val original = meta.copy(resource = VortxResourceRequest.Resource.STREAM)
+        val alias = original.copy(id = "tt700001")
+        fun provider(base: String, resource: Any) = VortxResourceAddon.fromTransportUrl(base, JSONObject()
+            .put("resources", JSONArray().put(resource)).put("types", JSONArray().put("movie"))
+            .put("idPrefixes", JSONArray().put("tmdb:")).toString())
+        val short = provider(baseA, "stream")
+        val resource = JSONObject().put("name", "stream").put("types", JSONArray().put("movie"))
+        val full = provider(baseB, resource)
+        fun batch(addon: VortxResourceAddon) = VortxResourceProjection.SourceBatch(meta, original,
+            listOf(short, addon), foregroundMovie = true, movieVideoId = alias.id)
+        val lookup = batch(full)
+        assertEquals(original, lookup.streamRequest(short))
+        assertEquals(alias, lookup.streamRequest(full))
+        fun page(a: VortxResourceAddon, r: VortxResourceRequest) =
+            snapshot(r, a, JSONObject().put("streams", JSONArray().put(stream(a.id))))
+        val fast = page(full, alias)
+        val initial = lookup.project(listOf(fast)).groups.single().streams.single()
+        val completed = lookup.project(listOf(page(short, original), fast)).groups
+        assertEquals(listOf(baseA, baseB), completed.map { it.base })
+        assertSame(initial, completed.last().streams.single())
+        for (bad in listOf(page(short, alias), page(full, original), fast.copy(ownerId = "other"),
+            fast.copy(request = alias.copy(id = "tt700002")), fast.copy(groups = emptyList(), sourceUrls = mapOf(short.id to baseA)))) {
+            assertTrue(runCatching { lookup.project(listOf(bad)) }.isFailure)
+        }
+        for (decl in listOf(resource.put("idPrefixes", JSONArray().put("kitsu:")),
+            JSONObject().put("name", "stream"), JSONObject().put("name", "stream").put("types", JSONArray().put("series")))) {
+            val unsupported = provider(baseB, decl)
+            assertEquals(original, batch(unsupported).streamRequest(unsupported))
+        }
+    }
+
+    @Test
+    fun onlyASingleMatchingMovieVideoCanSupplyEmbeddedRows() {
+        val provider = VortxResourceAddon("a", baseA)
+        val peer = VortxResourceAddon("b", baseB)
+        val meta = VortxResourceRequest(VortxResourceRequest.Resource.META, "movie", "tmdb:123")
+        val ordinary = meta.copy(resource = VortxResourceRequest.Resource.STREAM)
+        val id = "tt700001"
+        val video = JSONObject().put("id", id).put("streams", JSONArray().put(stream("embedded")))
+        val movie = JSONObject().put("type", "movie").put("id", meta.id).put("name", "Fixture")
+            .put("behaviorHints", JSONObject().put("defaultVideoId", id))
+            .put("videos", JSONArray().put(video)).put("streams", JSONArray())
+        val peerPage = snapshot(meta, peer, JSONObject().put("meta", JSONObject().put("type", "movie")
+            .put("id", meta.id).put("name", "Other").put("streams", JSONArray())))
+        fun batch(foreground: Boolean = true, preferred: String? = null) = VortxResourceProjection.SourceBatch(
+            meta, ordinary, listOf(provider, peer), foregroundMovie = foreground, movieVideoId = preferred)
+        fun page(value: JSONObject) = snapshot(meta, provider, JSONObject().put("meta", value))
+        val late = batch()
+        assertTrue(late.project(listOf(peerPage)).groups.isEmpty())
+        val result = late.project(listOf(page(movie), peerPage))
+        assertEquals(url("embedded"), result.groups.single().streams.single().url)
+        assertEquals(meta.id, result.detail?.id)
+        assertTrue(batch(false).project(listOf(page(movie))).groups.isEmpty())
+        assertTrue(batch(preferred = "tt700002").project(listOf(page(movie))).groups.isEmpty())
+        assertTrue(batch().project(listOf(peerPage, page(movie))).groups.isEmpty())
+        val known = batch(preferred = id).project(listOf(peerPage, page(movie)))
+        assertEquals(listOf(url("embedded")), known.groups.flatMap { it.streams }.map { it.url })
+        fun altered() = JSONObject(movie.toString())
+        fun otherVideo(v: JSONObject) = altered().put("videos", JSONArray().put(v))
+        for (other in listOf(altered().put("type", "series"), altered().put("isLive", true),
+            altered().put("live", true), altered().put("id", "tt700002"), altered().put("videos", "bad"),
+            altered().put("videos", JSONArray().put(video).put(video)), otherVideo(JSONObject(video.toString()).put("id", "tt700002")),
+            otherVideo(JSONObject(video.toString()).put("season", 0)), otherVideo(JSONObject(video.toString()).put("episode", 0)),
+            otherVideo(JSONObject(video.toString()).put("isLive", true)),
+            altered().put("behaviorHints", JSONObject().put("defaultVideoId", id).put("hasScheduledVideos", true)))) {
+            assertEquals(null, VortxResourceProjection.movieVideoId(other))
+            assertTrue(batch().project(listOf(page(other))).groups.isEmpty())
+        }
+        for (hint in listOf("tt000000", "tt456", "tt700001:1:2", " tt700001", "tt700001?extra=1", 700001)) {
+            val value = altered().put("videos", JSONArray()).put("behaviorHints", JSONObject().put("defaultVideoId", hint))
+            assertEquals(null, VortxResourceProjection.movieVideoId(value))
+        }
+    }
+
+    @Test
+    fun emptyMetadataCannotHideAnotherProvidersMovieVideoInEitherArrivalOrder() {
+        val first = VortxResourceAddon("a", baseA)
+        val second = VortxResourceAddon("b", baseB)
+        val meta = VortxResourceRequest(VortxResourceRequest.Resource.META, "movie", "tmdb:123")
+        val ordinary = meta.copy(resource = VortxResourceRequest.Resource.STREAM)
+        val id = "tt700001"
+        val video = JSONObject().put("id", id).put("streams", JSONArray().put(stream("embedded")))
+        val movie = JSONObject().put("type", "movie").put("id", meta.id).put("name", "Fixture")
+            .put("behaviorHints", JSONObject().put("defaultVideoId", id)).put("videos", JSONArray().put(video))
+        fun description(hint: String?) = snapshot(meta, first, JSONObject().put("meta",
+            JSONObject(movie.toString()).put("videos", JSONArray()).put("behaviorHints", JSONObject().put("defaultVideoId", hint))))
+        val empty = snapshot(meta, first, JSONObject().put("meta", JSONObject.NULL))
+        val playable = snapshot(meta, second, JSONObject().put("meta", movie))
+        val registry = listOf(first, second)
+        for (other in listOf(empty, description(id))) {
+            for (early in listOf(playable, other)) {
+                val batch = VortxResourceProjection.SourceBatch(meta, ordinary, registry, foregroundMovie = true)
+                val before = batch.project(listOf(early))
+                assertEquals(early === playable, before.groups.isNotEmpty())
+                val ready = batch.project(listOf(other, playable))
+                assertEquals(id, ready.detail?.movieVideoId)
+                assertEquals(listOf(url("embedded")), ready.groups.flatMap { it.streams }.map { it.url })
+            }
+        }
+        for (other in listOf(description(null), description("tt700002"))) {
+            val batch = VortxResourceProjection.SourceBatch(meta, ordinary, registry, foregroundMovie = true)
+            assertEquals(emptyList<String>(), batch.project(listOf(other, playable)).groups.flatMap { it.streams }.map { it.url })
+            val pinned = VortxResourceProjection.SourceBatch(meta, ordinary, registry, foregroundMovie = true, movieVideoId = id)
+            assertEquals(listOf(url("embedded")), pinned.project(listOf(other, playable)).groups.flatMap { it.streams }.map { it.url })
+        }
+    }
 
     @Test
     fun actualProjectionCanSupplyBothLanesForOneConfiguredAddon() {

@@ -243,7 +243,7 @@ internal class Media3EmbeddedReferenceCapture(
         const val UNBOUNDED_LENGTH = -1L // Media3 C.LENGTH_UNSET, kept pure for this ledger.
         private const val MAX_FORMAT_ID_CHARS = 1024
         private const val MAX_LANGUAGE_CHARS = 128
-        // 1.11.1 SubripParser emits each authored block directly. Other parsers may emit
+        // 1.11.2 SubripParser emits each authored block directly. Other parsers may emit
         // rendered/segmented cue groups that cannot certify original occurrence identity.
         private val TEXT_SOURCE_MIME_TYPES = setOf("application/x-subrip")
     }

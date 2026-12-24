@@ -3,7 +3,8 @@
 // Run without an Xcode build (scripts/test-infuse-return.sh runs this):
 //   swiftc -parse-as-library -warnings-as-errors \
 //     app/SourcesShared/InfuseReturn.swift app/SourcesShared/InfuseDeepLink.swift app/Sources/ExternalPlayer.swift \
-//     app/Tests/ExternalPlayerHandoffContractTests.swift \
+//     app/SourcesShared/ReceiverURLPolicy.swift app/SourcesShared/SourcePlayerChoicePolicy.swift \
+//     app/SourcesTV/ExternalPlayers.swift app/Tests/ExternalPlayerHandoffContractTests.swift \
 //     -o /tmp/external-player-handoff-contract-tests && \
 //   /tmp/external-player-handoff-contract-tests
 
@@ -21,31 +22,43 @@ struct PlaybackMeta: Hashable {
     let episode: Int?
 }
 
-// The production routing gate reads the selected streaming server and the shared hand-off policy; this harness
-// only checks the links, so both stand in with the narrowest shape ExternalPlayer.swift calls.
+// No custom streaming server is selected in these fixtures.
 enum StremioServer {
     static let isCustom = false
     static let base = "http://127.0.0.1:11470"
 }
 
-enum SourcePlayerChoicePolicy {
-    static func canHandOffExternally(url: URL?, isTorrent: Bool, isUsenet: Bool, requestHeaders: [String: String]?,
-                                     selectedServerURL: URL? = nil) -> Bool {
-        !isTorrent && !isUsenet && url != nil
+// The macOS runner has no UIKit. Capture the real TV adapter's dispatch without launching an app.
+@MainActor
+final class UIApplication {
+    static let shared = UIApplication()
+    var installed: Set<String> = []
+    var opened: [URL] = []
+    func canOpenURL(_ url: URL) -> Bool { installed.contains(url.scheme ?? "") }
+    func open(_ url: URL, options: [String: Any], completionHandler: (Bool) -> Void) {
+        opened.append(url)
+        completionHandler(canOpenURL(url))
     }
+    func open(_ url: URL) async -> Bool { opened.append(url); return canOpenURL(url) }
 }
 
 // Production InfuseReturnCoordinator registers the handoff with CoreBridge/ProfileStore; this harness
 // only needs the link it returns.
 @MainActor
 enum InfuseReturnCoordinator {
+    static var duringPreparation: (@MainActor () -> Void)?
+    static var abandoned = 0
     static func captureViewer() -> @MainActor @Sendable () -> Bool { { true } }
     static func launchURL(stream: URL, meta: PlaybackMeta?, startSeconds: Double?, durationSeconds: Double?,
                           subtitle: ExternalSubtitle? = nil) async -> InfuseLaunch? {
-        InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: startSeconds, subtitle: subtitle)
+        if let duringPreparation {
+            await Task.yield()
+            duringPreparation()
+        }
+        return InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: startSeconds, subtitle: subtitle)
             .map { InfuseLaunch(url: $0, registration: nil) }
     }
-    static func abandon(_ launch: InfuseLaunch) {}
+    static func abandon(_ launch: InfuseLaunch) { abandoned += 1 }
 }
 
 @MainActor private var failures = 0
@@ -129,7 +142,7 @@ private final class PlaybackState {
 @main
 private enum ExternalPlayerHandoffContractTests {
     @MainActor
-    static func main() {
+    static func main() async {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -235,7 +248,7 @@ private enum ExternalPlayerHandoffContractTests {
                   && tvPlayerView.contains("ExternalPlayers.open(url, in: player, metadata: curMeta, startSeconds: currentTime,")
                   && tvPlayerView.contains("ExternalPlayers.open(u, in: player, metadata: curMeta, startSeconds: resumeSeconds,"))
         check("detail handoffs forward movie, episode, and live identities",
-              tvDetail.contains("ExternalPlayers.open(url, in: player, metadata: meta, durationSeconds: traktDurationSeconds)")
+              tvDetail.contains("ExternalPlayers.open(url, in: player, metadata: meta, durationSeconds: traktDurationSeconds,")
                   && iosDetail.contains("playbackMeta: moviePlaybackMeta")
                   && iosDetail.contains("playbackMeta: livePlaybackMeta")
                   && iosDetail.contains("metadata: playbackMeta"))
@@ -246,18 +259,22 @@ private enum ExternalPlayerHandoffContractTests {
               externalPlayer.contains("await InfuseReturnCoordinator.launchURL(")
                   && tvExternalPlayers.contains("await InfuseReturnCoordinator.launchURL("))
 
-        check("both in-player menus explain the caption limitation before opening Infuse",
+        check("both in-player menus explain the caption limitation before opening another player",
               playerScreen.contains("InfuseDeepLink.captionNotice(")
-                  && tvPlayerView.contains("InfuseDeepLink.captionNotice("))
+                  && tvPlayerView.contains("Local, embedded and provider subtitles stay private."))
         let tvChooser = section(in: tvPlayerView, from: "let players = ExternalPlayers.menu()", to: "// Decoder toggle")
         let picker = source(at: "app/SourcesShared/InfuseCaptionPicker.swift", root: root)
         for (name, chooser, view) in [("iOS", explicitChooser, playerScreen), ("TV", tvChooser, tvPlayerView)] {
-            check("\(name) ordinary launches send no subtitles and only one explicit Infuse action can opt in",
+            let subtitleAction = name == "TV"
+                ? ["player.acceptsPublicSubtitles", "let caption = selectedInfuseCaption",
+                   "Send video and selected public subtitles to \\(player.name)", "open(caption)"]
+                : ["== \"infuse\"", "if let caption = selectedInfuseCaption",
+                   "Send video and selected public subtitles to Infuse", "open(caption)"]
+            check("\(name) ordinary launches send no subtitles and only a separate send action can opt in",
                   chooser.contains("open(nil)") && chooser.components(separatedBy: "open(caption)").count == 2
                     && ordered(["selectedInfuseCaption?.id == caption?.id", "caption?.release(consent: true, current:",
                                 "guard caption == nil || released != nil", "subtitle: released, isCurrent:",
-                                "open(nil)", "== \"infuse\"", "if let caption = selectedInfuseCaption",
-                                "Send video and selected public subtitles to Infuse", "open(caption)"], in: chooser)
+                                "open(nil)"] + subtitleAction, in: chooser)
                     && chooser.components(separatedBy: "subtitle:").count == 2
                     && !chooser.contains("ExternalSubtitle("))
             let active = section(in: view, from: "private var infuseCaptionScope:", to: "private func permitsSubtitlePublication(")
@@ -345,6 +362,7 @@ private enum ExternalPlayerHandoffContractTests {
         let controls = source(at: "app/SourcesiOS/GoogleCastControls.swift", root: root)
         let media = section(in: manager, from: "private func loadExplicitItem(", to: "func togglePause()")
         let commands = section(in: manager, from: "func useSelectedCaption(", to: "private func clearCaptionRequest")
+        let route = section(in: manager, from: "private func keepCastRoute(", to: "private func tick(")
         let receiver = section(in: manager, from: "private func observeStatus(", to: "private func finish(resumeLocal:")
         let prompt = String(controls.split(separator: "private func prompt(").last ?? "")
         check("Cast approval keeps the accessible player shield, glass targets and localized choices",
@@ -359,7 +377,7 @@ private enum ExternalPlayerHandoffContractTests {
                        "self.loadExplicitItem(approval, subtitle: subtitle)"], in: manager) &&
               ordered(["permitsLoad(approval", "if let subtitle", "subtitle.url == preview.proof.url", "subtitle.isFresh(",
                        "GCKMediaTrack(", "contentType: \"text/vtt\"", "media.mediaTracks = [track]",
-                       "options.activeTrackIDs =", "options.autoplay = !transport.paused",
+                       "options.activeTrackIDs =", "options.autoplay = false",
                        "guard permitsLoad(approval", "client.loadMedia("], in: media) &&
               manager.components(separatedBy: "client.loadMedia(").count == 2 &&
               manager.contains("track.contentIdentifier == sharedAddress"))
@@ -368,9 +386,28 @@ private enum ExternalPlayerHandoffContractTests {
               manager.components(separatedBy: "setActiveTrackIDs(").count == 2 &&
               ordered(["owner == item.owner", "currentCommandClient()", "let current = item.currentCaption()",
                        "GoogleCastCaptionPolicy.permits(", "current: current", "client.setActiveTrackIDs("], in: commands))
+        check("Cast retires stale owners and returns playback to an active AirPlay route",
+              ordered(["GoogleCastPlaybackPolicy.routeAction(current: item.isCurrent()",
+                       "airPlay: item.airPlayActive()", "owned: state.owned", "case .proceed: return true",
+                       "case .retire: retire()", "case .handBack: finish(resumeLocal: true, stopReceiver: true",
+                       "return false"], in: route))
         check("Cast checks the current media and receiver before pausing or reporting progress",
-              ordered(["item.isCurrent()", "session === GCKCastContext.sharedInstance()", "session.remoteMediaClient === client",
+              ordered(["guard loadIssued, let item, keepCastRoute(item)", "session === GCKCastContext.sharedInstance()", "session.remoteMediaClient === client",
                        "item.owner.uuidString", "GoogleCastStartPolicy.canTransfer(", "item.takeOver()", "item.progress("], in: receiver))
+        check("every video aligns the live transport against receiver evidence before takeover",
+              ordered(["guard freshStatus", "GoogleCastStartPolicy.canTransfer(", "transferReady(", "item.takeOver()",
+                       "policy.sample(owner: item.owner, position: status.streamPosition", "item.progress("], in: receiver) &&
+              ordered(["let local = item.transport()", "policy.initialTransferStep(", "receiverPosition: status.streamPosition",
+                       "isMediaCommandSupported(kGCKMediaCommandSeek)", "client.seek(with: options)"], in: manager) &&
+              !manager.contains("approximateStreamPosition()") && manager.contains("client.requestStatus()"))
+        check("stale acknowledgements and restricted receiver commands stay fenced",
+              ordered(["func requestDidComplete(", "guard !policy.suspended", "loadRequestBinding == bindingGeneration",
+                       "policy.acknowledgePause(", "transportRequestBinding == bindingGeneration",
+                       "policy.acknowledgePause("], in: manager) &&
+              manager.contains("isMediaCommandSupported(kGCKMediaCommandPause)") &&
+              manager.contains("isMediaCommandSupported(kGCKMediaCommandEditTracks)") &&
+              manager.contains("GCKErrorCode.deviceAuthorizationFailure") && manager.contains("GCKErrorCode.notAllowed") &&
+              manager.contains("GCKErrorCode.timeout"))
         check("private subtitle sources and secondary tracks cannot become Cast candidates",
               ordered(["selectedAetherExternalSubtitle == nil", "player.alignedExternalSubtitle == nil",
                        "player.secondarySubtitleID < 0", "addedSubURLs.isEmpty", "addedPooledIDs.isEmpty",
@@ -383,6 +420,8 @@ private enum ExternalPlayerHandoffContractTests {
               manager.contains("if captionRequest === request { clearCaptionRequest(failed: true); return }"))
 
         infuseMetadataChecks()
+        await nativePlayerChecks(root: root, tvPlayer: tvPlayerView, detail: tvDetail)
+        await delayedSourceHandoffChecks()
 
         hostileDelayedCompletionChecks()
 
@@ -391,6 +430,199 @@ private enum ExternalPlayerHandoffContractTests {
             exit(1)
         }
         print("\nAll external-player handoff contract checks passed")
+    }
+
+    @MainActor
+    private static func nativePlayerChecks(root: URL, tvPlayer: String, detail: String) async {
+        let plist = source(at: "app/ResourcesTV/Info-tvOS.plist", root: root)
+        let schemes = section(in: plist, from: "<key>LSApplicationQueriesSchemes</key>", to: "</array>")
+        check("the shared tvOS plist allows the Native Player availability probe",
+              schemes.components(separatedBy: "<string>nativeplayer</string>").count == 2)
+        let route = section(in: tvPlayer, from: "private func maybeRouteToDefaultExternalPlayer()",
+                            to: "/// A concise one-line label for a source")
+        check("automatic handoff requires direct video and keeps playback local on rejection",
+              ordered(["downloadedPlayback == nil", "initialEnginePreference == nil", "!isTrailer",
+                       "!isTorrentPlayback", "audioSidecarURL == nil",
+                       "SourcePlayerChoicePolicy.canHandOffExternally(", "isUsenet:", "requestHeaders: curHeaders",
+                       "ExternalPlayers.open(", "guard launched else", "showEngineNote(", "viewerPause()"], in: route)
+                && !route.contains("saveProgress(") && !route.contains("selectedInfuseCaption"))
+        check("the one-off source choice reports a rejected launch without marking anything watched",
+              ordered(["ExternalPlayers.detected()", "ExternalPlayers.open(", "guard !launched",
+                       "sourcePlaybackMessage ="], in: detail))
+        let app = UIApplication.shared
+        app.installed = ["nativeplayer"]
+        guard let player = ExternalPlayers.detected().first(where: { $0.id == "Native Player" }) else {
+            check("Native Player is a detected tvOS player", false)
+            return
+        }
+        let defaults = UserDefaults.standard
+        let previous = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defaults.removeVolatileDomain(forName: UserDefaults.argumentDomain)
+        defer {
+            defaults.removeVolatileDomain(forName: UserDefaults.argumentDomain)
+            defaults.setVolatileDomain(previous, forName: UserDefaults.argumentDomain)
+        }
+        defaults.setVolatileDomain([ExternalPlayers.defaultKey: player.id], forName: UserDefaults.argumentDomain)
+        check("installed Native Player sorts first without displacing Infuse",
+              ExternalPlayers.menu().first?.id == player.id &&
+              ExternalPlayers.menu().filter { $0.scheme == "infuse" }.count == 1)
+        let stream = URL(string: "https://cdn.example.org/a%20b.mp4?q=a+b%2F&next=no#c")!
+        let title = "Café + 100% & #1 = 好"
+        let meta = PlaybackMeta(libraryId: "tt123", videoId: "tt123", type: "movie",
+                                name: title, poster: nil, season: nil, episode: nil)
+        func launch(_ url: URL, metadata: PlaybackMeta? = nil, subtitle: ExternalSubtitle? = nil) async -> Bool {
+            await withCheckedContinuation { continuation in
+                ExternalPlayers.open(url, in: player, metadata: metadata, startSeconds: 32,
+                                     durationSeconds: 100, subtitle: subtitle, completion: { continuation.resume(returning: $0) })
+            }
+        }
+        app.installed = []
+        check("an unreliable probe keeps the selected default and exactly one manual option",
+              ExternalPlayers.detected().isEmpty && ExternalPlayers.defaultPlayer()?.id == player.id &&
+              ExternalPlayers.menu().filter { $0.id == player.id }.count == 1)
+        let unavailable = await launch(stream)
+        check("a missing player reports rejection, with no invented resume or callback fields",
+              !unavailable && app.opened.last?.absoluteString ==
+              "nativeplayer://play?url=https%3A%2F%2Fcdn.example.org%2Fa%2520b.mp4%3Fq%3Da%2Bb%252F%26next%3Dno%23c")
+        app.installed = ["nativeplayer"]
+        let success = await launch(stream, metadata: meta)
+        let link = app.opened.last.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+        check("video and Unicode title round trip without query injection or a stopping-point callback",
+              success && link?.scheme == "nativeplayer" && link?.host == "play" && link?.fragment == nil &&
+              link?.queryItems == [URLQueryItem(name: "url", value: stream.absoluteString),
+                                   URLQueryItem(name: "name", value: title)] &&
+              link?.percentEncodedQuery?.contains("+") == false)
+        let caption = URL(string: "https://subs.example.org/en.vtt")!
+        func approval(_ now: TimeInterval) -> ExternalSubtitle? {
+            guard let proof = PublicCaptionProof(url: caption, status: 200, headers: ["content-type": "text/vtt"],
+                data: Data("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n".utf8), received: now) else { return nil }
+            return proof.release(verified: proof, consent: true, current: true, now: now)
+        }
+        let now = Date().timeIntervalSinceReferenceDate
+        guard let fresh = approval(now), let expired = approval(now - 60) else {
+            check("verified subtitle fixtures", false)
+            return
+        }
+        let shared = await launch(stream, subtitle: fresh)
+        let sent = app.opened.last.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+        check("an explicit fresh subtitle adds exactly one escaped sub parameter",
+              shared && sent?.queryItems == [URLQueryItem(name: "url", value: stream.absoluteString),
+                                             URLQueryItem(name: "sub", value: caption.absoluteString)] &&
+              sent?.percentEncodedQuery?.contains("sub=https%3A%2F%2Fsubs.example.org%2Fen.vtt") == true)
+        let count = app.opened.count
+        let stale = await launch(stream, subtitle: expired)
+        check("an expired approval fails closed before platform dispatch", !stale && count == app.opened.count)
+        for address in ["file:///movie.mp4", "http://127.0.0.2/a", "http://[::1]/a",
+                        "https://viewer:pass@cdn.example.org/a", "magnet:?xt=urn"] {
+            let result = await launch(URL(string: address)!)
+            check("non-shareable media stays local", !result && count == app.opened.count)
+        }
+    }
+
+    @MainActor
+    private static func delayedSourceHandoffChecks() async {
+        @MainActor final class Selection {
+            var id = UUID()
+            var server = URL(string: "http://192.168.1.20:11470/media")
+            var current = true
+            var presented = false
+            var route = SourcePlayerChoicePolicy.HandoffRoute(generation: 1)
+        }
+        let selection = Selection()
+        let handoff = SourcePlayerChoicePolicy.Handoff()
+        handoff.appear()
+        let server = selection.server!
+        let torrent = server.appendingPathComponent(String(repeating: "a", count: 40) + "/3")
+        let direct = URL(string: "http://192.168.1.42:8096/movie.mp4")!
+        let app = UIApplication.shared
+        let previous = app.installed
+        app.installed = ["infuse"]
+        defer {
+            app.installed = previous
+            InfuseReturnCoordinator.duringPreparation = nil
+        }
+        guard let player = ExternalPlayers.detected().first(where: { $0.scheme == "infuse" }) else {
+            check("Infuse fixture is available", false)
+            return
+        }
+        let current = SourcePlayerChoicePolicy.captureHandoff(
+            url: torrent, isTorrent: true, selectedServer: { (selection.id, selection.server) },
+            sourceIsCurrent: { selection.current })
+        check("selected host and media path are eligible", current())
+        selection.server = URL(string: "http://192.168.1.20:11470/other")
+        check("a different media path is rejected before the tap", !current())
+        selection.server = nil
+        check("returning to embedded playback denies the pending tap",
+              !ExternalPlayers.open(torrent, in: player, isCurrent: current))
+        selection.server = server
+        selection.id = UUID()
+        check("a replacement at the original address cannot inherit a menu", !current())
+
+        func launch(_ name: String, torrentSource: Bool = true, expectOpen: Bool = false,
+                    prepare: @escaping @MainActor () -> Void) async {
+            selection.current = true
+            selection.server = server
+            let url = torrentSource ? torrent : direct
+            let eligible = SourcePlayerChoicePolicy.captureHandoff(
+                url: url, isTorrent: torrentSource, selectedServer: { (selection.id, selection.server) },
+                sourceIsCurrent: { selection.current })
+            let route = selection.route
+            guard let admitted = handoff.activate(eligible, route: {
+                route == selection.route && !selection.presented
+            }) else {
+                check(name + " accepts a current tap", false)
+                return
+            }
+            let opened = app.opened.count
+            let abandoned = InfuseReturnCoordinator.abandoned
+            InfuseReturnCoordinator.duringPreparation = prepare
+            guard ExternalPlayers.open(url, in: player, isCurrent: admitted) else {
+                check(name + " starts with a current choice", false)
+                return
+            }
+            for _ in 0..<1000 {
+                if app.opened.count != opened || InfuseReturnCoordinator.abandoned != abandoned { break }
+                await Task.yield()
+            }
+            check(name, app.opened.count == opened + (expectOpen ? 1 : 0) &&
+                  InfuseReturnCoordinator.abandoned == abandoned + (expectOpen ? 0 : 1))
+        }
+        await launch("a delayed launch cannot use a different host") {
+            selection.server = URL(string: "http://192.168.1.21:11470/media")
+        }
+        await launch("a delayed launch cannot inherit a reselected server") { selection.id = UUID() }
+        await launch("a retired source or viewer loses the pending launch") { selection.current = false }
+        await launch("a mounted movie row cannot open over local playback", torrentSource: false) {
+            selection.presented = true
+        }
+        selection.presented = false
+        await launch("returning to an identical movie row cannot revive the old visit", torrentSource: false) {
+            selection.route = .init(generation: 2)
+        }
+        selection.route = .init(generation: 2, episodeGeneration: 1)
+        await launch("episode A to B to A retires the original choice") {
+            selection.route = .init(generation: 2, episodeGeneration: 3)
+        }
+        await launch("a tvOS list that disappears and returns loses its pending tap") {
+            handoff.disappear()
+            check("hidden list rejects a tap", handoff.activate({ true }) == nil)
+            handoff.appear()
+        }
+        await launch("a local tap wins even while its resolver is still waiting") {
+            handoff.retire()
+        }
+        await launch("a second tap on the same row replaces the first") {
+            let replacement = handoff.activate({ true })
+            check("the replacement is current", replacement?() == true)
+        }
+        await launch("an ineligible tap cannot replace a real selection", expectOpen: true) {
+            check("stale menu choice is denied", handoff.activate({ false }) == nil)
+        }
+        await launch("the current torrent still opens", expectOpen: true) {}
+        await launch("a direct LAN file survives server changes", torrentSource: false, expectOpen: true) {
+            selection.server = nil
+            selection.id = UUID()
+        }
     }
 
     @MainActor

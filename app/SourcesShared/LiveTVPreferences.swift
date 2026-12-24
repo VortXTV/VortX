@@ -54,17 +54,70 @@ enum LiveTVLibraryPolicy {
     }
 }
 
-/// Channel numbers are list positions in the guide's channel order until the IPTV service sends real numbers.
+/// Only the current lineup can tune a station. Reserve absent stations separately for later visits.
 enum LiveChannelNumbers {
-    static func numbers(for channels: [LiveGuideChannel]) -> [String: Int] {
-        var result: [String: Int] = [:]
-        for (index, channel) in channels.enumerated() where result[channel.key] == nil { result[channel.key] = index + 1 }
+    struct Lineup {
+        var byKey: [String: Int] = [:]
+        var byNumber: [Int: LiveGuideChannel] = [:]
+        var prefixes: Set<Int> = []
+        var conflict = false
+        fileprivate var reserved: [String: Int] = [:]
+    }
+
+    static func lineup(_ channels: [LiveGuideChannel], previous: [String: Int] = [:], favourites: [String] = []) -> Lineup {
+        var unique = Set<String>()
+        var rows: [LiveGuideChannel] = []
+        var offered: [String: Int] = [:]
+        var claims: [Int: String] = [:]
+        var disputed = Set<Int>()
+        for channel in channels {
+            if unique.insert(channel.key).inserted { rows.append(channel) }
+            guard !channel.addonBase.isEmpty else { continue }
+            for n in channel.providerNumbers {
+                if let prior = offered[channel.key], prior != n { disputed.insert(prior); disputed.insert(n) }
+                if let prior = claims[n], prior != channel.key { disputed.insert(n) }
+                claims[n] = channel.key
+                offered[channel.key] = n
+            }
+        }
+        var result = Lineup()
+        result.conflict = !disputed.isEmpty
+        var used = Set(claims.keys)
+        for (n, key) in claims where !disputed.contains(n) { result.reserved[key] = n }
+        func keep(_ key: String) {
+            if let n = previous[key], result.reserved[key] == nil, used.insert(n).inserted {
+                result.reserved[key] = n
+            }
+        }
+        for row in rows { keep(row.key) }
+        let spare = 9999 - used.count - (rows.count - result.reserved.count)
+        let capacity = result.reserved.count + max(0, spare)
+        for key in favourites + Array(previous.keys) where !unique.contains(key) {
+            if result.reserved.count >= capacity { break }
+            keep(key)
+        }
+        var cursor = 1
+        for (i, row) in rows.enumerated() {
+            let number: Int
+            if let assigned = result.reserved[row.key] {
+                number = assigned
+            } else {
+                while cursor <= 9999 && used.contains(cursor) { cursor += 1 }
+                guard cursor <= 9999 else { continue }
+                number = i < 9999 && !used.contains(i + 1) ? i + 1 : cursor
+                used.insert(number)
+                if !row.addonBase.isEmpty { result.reserved[row.key] = number }
+            }
+            result.byKey[row.key] = number
+            result.byNumber[number] = row
+            var prefix = number / 10
+            while prefix > 0 { result.prefixes.insert(prefix); prefix /= 10 }
+        }
         return result
     }
 
-    static func channel(number: Int, in channels: [LiveGuideChannel]) -> LiveGuideChannel? {
-        channels.indices.contains(number - 1) ? channels[number - 1] : nil
-    }
+    static func numbers(for channels: [LiveGuideChannel]) -> [String: Int] { lineup(channels).byKey }
+    static func channel(number: Int, in channels: [LiveGuideChannel]) -> LiveGuideChannel? { lineup(channels).byNumber[number] }
 }
 
 /// The digits typed so far for a channel number. A number is ready as soon as no longer number could still
@@ -85,13 +138,14 @@ struct LiveChannelNumberEntry: Equatable, Sendable {
     var isActive: Bool { !digits.isEmpty }
     var number: Int? { Int(digits) }
 
-    mutating func type(_ digit: Int, now: Date, channelCount: Int) -> Step {
+    mutating func type(_ digit: Int, now: Date, channelCount: Int, prefixes: Set<Int>? = nil) -> Step {
         guard (0...9).contains(digit) else { return .waiting }
         if digits.count >= Self.maxDigits { digits = "" }
         digits.append(String(digit))
         lastTyped = now
         guard let number else { return .waiting }
-        if digits.count >= Self.maxDigits || number * 10 > channelCount { return .ready(number) }
+        let finished = prefixes.map { number != 0 && !$0.contains(number) } ?? (number * 10 > channelCount)
+        if digits.count >= Self.maxDigits || finished { return .ready(number) }
         return .waiting
     }
 
@@ -118,8 +172,7 @@ struct LiveChannelNumberEntry: Equatable, Sendable {
     }
 }
 
-/// A programme the viewer asked to be reminded about. One channel at one start time, so a reminder survives the
-/// add-on renaming or renumbering its programmes.
+/// New reminders may carry an opaque event on a provider-scoped station. Older rows stay time-only.
 struct LiveReminder: Codable, Equatable, Identifiable, Sendable {
     let channelKey: String
     let channelName: String
@@ -127,13 +180,17 @@ struct LiveReminder: Codable, Equatable, Identifiable, Sendable {
     let start: Date
     let end: Date
 
-    var id: String { LiveReminderPolicy.id(channelKey: channelKey, start: start) }
+    let event: String?
+
+    var id: String { event.map { "\(channelKey)@\($0)" } ?? slot }
+    var slot: String { LiveReminderPolicy.id(channelKey: channelKey, start: start) }
 
     private enum CodingKeys: String, CodingKey {
-        case channelKey = "channel", channelName, title, start, end
+        case channelKey = "channel", channelName, title, start, end, event
     }
 
-    init(channelKey: String, channelName: String, title: String, start: Date, end: Date) {
+    init(channelKey: String, channelName: String, title: String, start: Date, end: Date, event: String? = nil) {
+        self.event = event
         self.channelKey = channelKey
         self.channelName = channelName
         self.title = title
@@ -148,6 +205,15 @@ struct LiveReminder: Codable, Equatable, Identifiable, Sendable {
         title = try container.decode(String.self, forKey: .title)
         start = Date(timeIntervalSince1970: try container.decode(Double.self, forKey: .start))
         end = Date(timeIntervalSince1970: try container.decode(Double.self, forKey: .end))
+        event = try container.decodeIfPresent(String.self, forKey: .event)
+        if let event {
+            func digest(_ value: String) -> Bool {
+                value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            }
+            guard channelKey.hasPrefix("station."), digest(String(channelKey.dropFirst(8))), digest(event) else {
+                throw DecodingError.dataCorruptedError(forKey: .event, in: container, debugDescription: "Invalid guide occurrence")
+            }
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -157,6 +223,7 @@ struct LiveReminder: Codable, Equatable, Identifiable, Sendable {
         try container.encode(title, forKey: .title)
         try container.encode(Int64(start.timeIntervalSince1970.rounded()), forKey: .start)
         try container.encode(Int64(end.timeIntervalSince1970.rounded()), forKey: .end)
+        try container.encodeIfPresent(event, forKey: .event)
     }
 }
 
@@ -171,14 +238,84 @@ enum LiveReminderPolicy {
         "\(channelKey)@\(Int64(start.timeIntervalSince1970.rounded()))"
     }
 
-    static func canRemind(_ programme: LiveGuideProgramme, now: Date) -> Bool { programme.start > now }
+    static func canRemind(_ programme: LiveGuideProgramme, now: Date) -> Bool {
+        programme.attribution != .displayOnly && programme.start > now
+    }
+
+    enum Slot { case free, set, ambiguous }
+
+    /// A slot can still be cancelled after a provider gains or loses event IDs. Never
+    /// cancel a different event in that slot, or schedule the same event twice.
+    static func slot(_ candidate: LiveReminder, in list: [LiveReminder]) -> Slot {
+        var found = false
+        for saved in list where saved.channelKey == candidate.channelKey {
+            if saved.slot != candidate.slot {
+                if let event = candidate.event, event == saved.event { return .ambiguous }
+                continue
+            }
+            if found || (candidate.event != nil && saved.event != nil && candidate.event != saved.event) {
+                return .ambiguous
+            }
+            found = true
+        }
+        return found ? .set : .free
+    }
+
+    static func reminder(for channel: LiveGuideChannel, programme: LiveGuideProgramme,
+                         in list: [LiveReminder]) -> LiveReminder? {
+        guard programme.attribution == .local || programme.attribution == .station(channel.key) else { return nil }
+        if let occurrence = programme.occurrence, occurrence.stationKey != channel.key { return nil }
+        let sameTime = list.filter {
+            channel.matches($0.channelKey) && $0.start.timeIntervalSince1970.rounded() == programme.start.timeIntervalSince1970.rounded()
+        }
+        guard sameTime.count <= 1 else { return nil }
+        let key = sameTime.first?.channelKey ?? channel.key
+        let candidate = LiveReminder(channelKey: key, channelName: channel.name, title: programme.title,
+                                     start: programme.start, end: programme.end,
+                                     event: key == channel.key ? programme.occurrence?.event : nil)
+        return slot(candidate, in: list) == .ambiguous ? nil : candidate
+    }
+
+    /// Only a fresh, attributable, one-to-one match can change the saved time. A title
+    /// check rejects providers that recycle slot IDs. A missing event is not a cancellation.
+    static func reconciled(_ list: [LiveReminder], channel: LiveGuideChannel,
+                           programmes: [LiveGuideProgramme], now: Date) -> [LiveReminder] {
+        guard list.contains(where: { $0.channelKey == channel.key && $0.event != nil }) else { return list }
+        var events: [String: [LiveGuideProgramme]] = [:], slots: [TimeInterval: Int] = [:]
+        for row in programmes {
+            slots[row.start.timeIntervalSince1970.rounded(), default: 0] += 1
+            if let occurrence = row.occurrence, occurrence.stationKey == channel.key {
+                events[occurrence.event, default: []].append(row)
+            }
+        }
+        let updated = list.compactMap { saved -> LiveReminder? in
+            guard saved.channelKey == channel.key, let event = saved.event else { return saved }
+            // Match cold-load pruning before a provider can reuse yesterday's event ID.
+            guard saved.end > now else { return nil }
+            guard list.filter({ $0.id == saved.id }).count == 1,
+                  let matches = events[event], matches.count == 1, let row = matches.first,
+                  row.end > row.start, row.title == saved.title,
+                  slots[row.start.timeIntervalSince1970.rounded()] == 1,
+                  !list.contains(where: { other in
+                      other.id != saved.id && channel.matches(other.channelKey)
+                          && other.start.timeIntervalSince1970.rounded() == row.start.timeIntervalSince1970.rounded()
+                  }) else { return saved }
+            if row.end <= now { return nil }
+            return LiveReminder(channelKey: saved.channelKey, channelName: saved.channelName, title: saved.title,
+                                start: row.start, end: row.end, event: event)
+        }
+        return updated == list ? list : updated.sorted { $0.start < $1.start }
+    }
 
     /// Adds the reminder, or cancels it when that programme already has one. Finished programmes are dropped and
     /// the soonest `limit` are kept.
     static func toggled(_ reminder: LiveReminder, in list: [LiveReminder], now: Date) -> [LiveReminder] {
         let current = pruned(list, now: now)
-        if current.contains(where: { $0.id == reminder.id }) { return current.filter { $0.id != reminder.id } }
-        return Array((current + [reminder]).sorted { $0.start < $1.start }.prefix(limit))
+        switch slot(reminder, in: current) {
+        case .set: return current.filter { $0.slot != reminder.slot }
+        case .ambiguous: return current
+        case .free: return Array((current + [reminder]).sorted { $0.start < $1.start }.prefix(limit))
+        }
     }
 
     static func pruned(_ list: [LiveReminder], now: Date) -> [LiveReminder] {
@@ -198,8 +335,12 @@ enum LiveReminderPolicy {
     static func encode(_ list: [LiveReminder]) -> Data? { try? LiveTVJSON.encoder().encode(list) }
 
     static func decode(_ data: Data?) -> [LiveReminder] {
-        guard let data, let list = try? JSONDecoder().decode([LiveReminder].self, from: data) else { return [] }
-        return list
+        struct Row: Decodable {
+            let value: LiveReminder?
+            init(from decoder: Decoder) { value = try? LiveReminder(from: decoder) }
+        }
+        guard let data, let list = try? JSONDecoder().decode([Row].self, from: data) else { return [] }
+        return list.compactMap(\.value)
     }
 }
 
@@ -241,12 +382,35 @@ final class LiveTVPreferences: ObservableObject {
     static let favouritesKey = "vortx.live.favorites"
     static let recentsKey = "vortx.live.recents"
     static let remindersKey = "vortx.live.reminders"
+    static let numbersKey = "vortx.live.numbers"
     /// Each list is saved under `<key>.<profile id>`; the account boundary forgets every profile's by these.
-    static let profileKeyPrefixes = [favouritesKey, recentsKey, remindersKey].map { $0 + "." }
+    static let profileKeyPrefixes = [favouritesKey, recentsKey, remindersKey, numbersKey].map { $0 + "." }
 
     struct Visit {
         fileprivate let id = UUID()
         fileprivate let channel: LiveGuideChannel
+    }
+
+    private var assignments: [String: Int]?
+
+    func numbering(for channels: [LiveGuideChannel], binding expected: UUID) -> LiveChannelNumbers.Lineup {
+        guard expected == binding else { return .init() }
+        let slot = key(Self.numbersKey)
+        if assignments == nil {
+            if let data = storage.data(forKey: slot), data.count <= 900_000,
+               let saved = try? JSONDecoder().decode([String: Int].self, from: data), saved.count <= 9999 {
+                assignments = saved.filter { key, n in
+                    (1...9999).contains(n) && key.utf8.count == 72 && key.hasPrefix("station.") &&
+                        key.utf8.dropFirst(8).allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+                }
+            } else { assignments = [:] }
+        }
+        let result = LiveChannelNumbers.lineup(channels, previous: assignments ?? [:], favourites: favourites)
+        if result.reserved != assignments, let data = try? LiveTVJSON.encoder().encode(result.reserved) {
+            assignments = result.reserved
+            storage.setData(data, forKey: slot)
+        }
+        return result
     }
 
     private var pendingVisit: UUID?
@@ -295,11 +459,6 @@ final class LiveTVPreferences: ObservableObject {
         return channel.key
     }
 
-    func reminderKey(for channel: LiveGuideChannel, start: Date) -> String {
-        if let old = channel.legacyKey, hasReminder(channelKey: old, start: start) { return old }
-        return channel.key
-    }
-
     /// Only the latest player launch may publish its first output. Playback retries share this visit.
     func beginPlayback(_ channel: LiveGuideChannel) -> Visit {
         let visit = Visit(channel: channel)
@@ -324,7 +483,15 @@ final class LiveTVPreferences: ObservableObject {
 
     func hasReminder(channelKey: String, start: Date) -> Bool {
         let id = LiveReminderPolicy.id(channelKey: channelKey, start: start)
-        return reminders.contains { $0.id == id }
+        return reminders.contains { $0.slot == id }
+    }
+
+    func reconcile(_ channel: LiveGuideChannel, programmes: [LiveGuideProgramme], binding: UUID, now: Date) {
+        guard binding == self.binding else { return }
+        let updated = LiveReminderPolicy.reconciled(reminders, channel: channel, programmes: programmes, now: now)
+        guard updated != reminders else { return }
+        reminders = updated
+        saveReminders()
     }
 
     func toggleReminder(_ reminder: LiveReminder, now: Date = Date()) {
@@ -333,7 +500,8 @@ final class LiveTVPreferences: ObservableObject {
     }
 
     func dismissReminder(_ reminder: LiveReminder) {
-        reminders = reminders.filter { $0.id != reminder.id }
+        guard reminders.contains(reminder) else { return }
+        reminders.removeAll { $0 == reminder }
         saveReminders()
     }
 
@@ -343,7 +511,7 @@ final class LiveTVPreferences: ObservableObject {
     /// now. Only a channel that is found uses the reminder up; one that is not (its catalog is still loading, or
     /// its add-on was removed) opens nothing and keeps the reminder.
     func watchReminder<Channel>(_ reminder: LiveReminder, resolve: (String) -> Channel?) -> Channel? {
-        guard let channel = resolve(reminder.channelKey) else { return nil }
+        guard reminders.contains(reminder), let channel = resolve(reminder.channelKey) else { return nil }
         dismissReminder(reminder)
         return channel
     }
@@ -351,6 +519,7 @@ final class LiveTVPreferences: ObservableObject {
     private func key(_ base: String) -> String { "\(base).\(profileID)" }
 
     private func load(now: Date) {
+        assignments = nil
         pendingVisit = nil
         binding = UUID()
         favourites = strings(under: Self.favouritesKey)

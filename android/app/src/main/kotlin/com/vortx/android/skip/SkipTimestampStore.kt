@@ -35,40 +35,37 @@ class SkipTimestampStore(private val file: File) {
     }
 
     private val mutex = Mutex()
-    private var entries: MutableMap<String, Entry>? = null
+    // Keep the original JSON object for small caches. Larger ones use the same format per page.
+    private val parts = file.resolveSibling(file.name + ".parts")
+    private var pages = HashMap<Int, MutableMap<String, Entry>>()
     // Keep a revision only for explicitly edited cuts. A late GET must not undo a submission.
     private val edits = mutableMapOf<String, Long>()
 
     internal suspend fun revision(key: String): Long = mutex.withLock { edits[key] ?: 0L }
 
-    internal suspend fun store(entry: Entry, key: String, revision: Long): Boolean = mutex.withLock {
-        if ((edits[key] ?: 0L) != revision) return@withLock false
+    // Keep the complete read, pruning, JSON assembly and atomic replace off the caller's thread.
+    private suspend fun <T> access(block: () -> T): T = withContext(Dispatchers.IO) {
+        mutex.withLock { block() }
+    }
+
+    internal suspend fun store(entry: Entry, key: String, revision: Long): Boolean = access {
+        if ((edits[key] ?: 0L) != revision) return@access false
         put(entry, key)
         true
     }
 
-    suspend fun entry(key: String): Entry? = mutex.withLock {
-        loadIfNeeded()
-        val e = entries?.get(key) ?: return@withLock null
-        if (!fresh(e, System.currentTimeMillis())) return@withLock null
-        e
+    suspend fun entry(key: String): Entry? = access {
+        val id = page(key)
+        pages.getValue(id)[key]?.takeIf { fresh(it, System.currentTimeMillis()) }
     }
 
-    suspend fun store(entry: Entry, key: String) = mutex.withLock { put(entry, key) }
-
-    private suspend fun put(entry: Entry, key: String) {
-        loadIfNeeded()
-        entries?.put(key, entry)
-        persist()
-    }
+    suspend fun store(entry: Entry, key: String) = access { put(entry, key) }
 
     suspend fun introEstimate(key: String): Int? = entry(key)?.introEstimateMs
 
-    suspend fun invalidate(key: String) = mutex.withLock {
-        loadIfNeeded()
+    suspend fun invalidate(key: String) = access {
         edits[key] = (edits[key] ?: 0L) + 1L
-        entries?.remove(key)
-        persist()
+        put(null, key)
     }
 
     /// Hits live 14 days; misses (empty spans) 1 day. Same policy as Apple `SkipTimestampStore.ttl(for:)`,
@@ -78,57 +75,85 @@ class SkipTimestampStore(private val file: File) {
     // Check the timestamp before subtracting. A clock rollback or a damaged row cannot prove freshness.
     private fun fresh(entry: Entry, now: Long) = entry.fetchedAt in 1L..now && now - entry.fetchedAt < ttl(entry)
 
-    private suspend fun loadIfNeeded() {
-        if (entries != null) return
-        val decoded = withContext(Dispatchers.IO) {
-            runCatching {
-                if (!file.exists()) return@runCatching null
-                val root = JSONObject(file.readText(Charsets.UTF_8))
-                val map = HashMap<String, Entry>()
-                for (key in root.keys()) {
-                    val obj = root.optJSONObject(key) ?: continue
-                    val compatible = key.startsWith("skipdb:v3:") || key.startsWith("customskip:v3:") ||
-                        key.startsWith("skipdb:v2:") || key.startsWith("customskip:v2:")
-                    obj.toEntry(compatible)?.let { map[key] = it }
-                }
-                map
-            }.getOrNull()
-        }
-        // Prune rows already past their TTL on this first load, so the map (and every whole-map re-encode
-        // in persist()) stops carrying expired entries forever. Mirrors Apple `loadIfNeeded`.
-        val now = System.currentTimeMillis()
-        entries = (decoded ?: HashMap()).filterTo(HashMap()) { fresh(it.value, now) }
+    private fun part(key: String): Int {
+        val hash = key.hashCode()
+        return (hash xor (hash ushr 16)) and 63
     }
 
-    private suspend fun persist() {
-        val snapshot = entries ?: return
-        // Copy under the lock, write off the main thread.
-        val root = JSONObject()
-        for ((key, entry) in snapshot) root.put(key, entry.toJson())
-        val text = root.toString()
-        withContext(Dispatchers.IO) {
-            runCatching {
-                file.parentFile?.mkdirs()
-                // ATOMIC write (Apple writes with `.atomic`): a plain writeText can be torn by a
-                // process kill mid-write, and the next load would then discard the ENTIRE cache as
-                // unparseable. Write a sibling temp file, then rename it over the target on the same
-                // filesystem (atomic replace). Fall back to a direct write only if atomic move is
-                // unsupported on this device's cache filesystem.
-                val tmp = File(file.parentFile, "${file.name}.tmp")
-                tmp.writeText(text, Charsets.UTF_8)
-                runCatching {
-                    Files.move(
-                        tmp.toPath(),
-                        file.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.ATOMIC_MOVE,
-                    )
-                }.onFailure {
-                    file.writeText(text, Charsets.UTF_8)
-                    tmp.delete()
-                }
+    private fun read(source: File): MutableMap<String, Entry> {
+        if (!source.isFile) return HashMap()
+        return runCatching {
+            val root = JSONObject(source.readText(Charsets.UTF_8))
+            val rows = HashMap<String, Entry>()
+            val now = System.currentTimeMillis()
+            for (key in root.keys()) {
+                val obj = root.optJSONObject(key) ?: continue
+                val compatible = key.startsWith("skipdb:v3:") || key.startsWith("customskip:v3:") ||
+                    key.startsWith("skipdb:v2:") || key.startsWith("customskip:v2:")
+                val entry = obj.toEntry(compatible) ?: continue
+                if (fresh(entry, now)) rows[key] = entry
+            }
+            rows
+        }.getOrElse { HashMap() }
+    }
+
+    private fun page(key: String): Int {
+        if (pages.isEmpty() && !parts.isDirectory) {
+            pages[SINGLE] = read(file)
+            splitIfNeeded()
+        }
+        if (SINGLE in pages) return SINGLE
+        val id = part(key)
+        pages.getOrPut(id) { read(parts.resolve("$id.json")) }
+        return id
+    }
+
+    private fun put(entry: Entry?, key: String) {
+        val id = page(key)
+        val rows = pages.getValue(id)
+        if (entry == null) rows.remove(key) else rows[key] = entry
+        val now = System.currentTimeMillis()
+        rows.entries.removeAll { !fresh(it.value, now) }
+        if (id == SINGLE && splitIfNeeded()) return
+        val target = if (id == SINGLE) file else parts.resolve("$id.json")
+        runCatching {
+            val parent = requireNotNull(target.absoluteFile.parentFile)
+            parent.mkdirs()
+            val temp = File.createTempFile("skip-", ".tmp", parent)
+            try {
+                write(rows, temp)
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } finally {
+                temp.delete()
             }
         }
+    }
+
+    private fun write(rows: Map<String, Entry>, target: File) {
+        val root = JSONObject()
+        for ((key, entry) in rows) root.put(key, entry.toJson())
+        target.writeText(root.toString(), Charsets.UTF_8)
+    }
+
+    // A complete directory takes precedence over the legacy file. Until the rename succeeds
+    // an interruption leaves that file authoritative. Never read a partially staged directory.
+    private fun splitIfNeeded(): Boolean {
+        val rows = pages[SINGLE]?.takeIf { it.size > 512 } ?: return false
+        val split = HashMap<Int, MutableMap<String, Entry>>()
+        for ((key, entry) in rows) split.getOrPut(part(key)) { HashMap() }[key] = entry
+        val staged = file.resolveSibling(file.name + ".pending")
+        try {
+            if (staged.exists()) check(staged.deleteRecursively())
+            check(staged.mkdir())
+            for ((id, page) in split) write(page, staged.resolve("$id.json"))
+            Files.move(staged.toPath(), parts.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: Exception) {
+            staged.deleteRecursively()
+            return false
+        }
+        pages = split
+        file.delete()
+        return true
     }
 
     private fun Entry.toJson(): JSONObject {
@@ -184,6 +209,7 @@ class SkipTimestampStore(private val file: File) {
     }
 
     companion object {
+        private const val SINGLE = -1
         private const val HIT_TTL_MS = 14L * 86_400_000L
         private const val MISS_TTL_MS = 86_400_000L
     }

@@ -2,8 +2,14 @@ import SwiftUI
 #if canImport(AppKit)
 import AppKit
 #endif
+#if os(macOS)
+import CoreAudio
+#endif
+#if os(iOS) || os(macOS)
+import AVKit
+import AVFoundation
+#endif
 #if os(iOS)
-import AVKit   // AVRoutePickerView (in-player AirPlay button)
 import UIKit
 #endif
 
@@ -82,12 +88,14 @@ struct PlayerEpisodeRef: Identifiable, Equatable {
     let label: String
     let season: Int?
     let episode: Int?
+    let released: String?
 
-    init(id: String, label: String, season: Int? = nil, episode: Int? = nil) {
+    init(id: String, label: String, season: Int? = nil, episode: Int? = nil, released: String? = nil) {
         self.id = id
         self.label = label
         self.season = season
         self.episode = episode
+        self.released = released
     }
 }
 
@@ -2502,13 +2510,14 @@ struct PlayerScreen: View {
             case .queue, .queueItem: "Playback Queue"
             }
         }
-        /// Panels where picking a row is an unambiguous one-shot choice (a track, quality, source, or
-        /// chapter): the panel closes after the tap so the user lands back on the video. Speed and aspect
-        /// stay open (people flip between values to compare), as do the adjustment panels (sync / size /
-        /// colour steppers, output mode, player settings, sleep) and the browse panels (info, episodes).
+        /// These panels can lead to a file picker before a replacement stream is ready.
+        var isSourcePicker: Bool {
+            self == .sources || self == .quality || self == .sourceAudio
+        }
+        /// A track, chapter or engine choice takes effect on the tap itself.
         var dismissesAfterPick: Bool {
             switch self {
-            case .subtitles, .secondarySubtitles, .subtitleLanguage, .audio, .quality, .sources, .chapters, .engine: true
+            case .subtitles, .secondarySubtitles, .subtitleLanguage, .audio, .chapters, .engine: true
             default: false
             }
         }
@@ -2912,6 +2921,8 @@ struct PlayerScreen: View {
     /// Retain a resolver's target until its player command is accepted. On failure Retry must resolve
     /// that exact episode, not reload the outgoing episode's URL or offer its stale source list.
     @State private var failedEpisodeResolutionID: String?
+    @Environment(\.chooseEpisodeSources) private var chooseEpisodeSources
+    @State private var failedEpisodeSources: FailedEpisodeSources?
     /// A manual Next/Previous press can arrive while a Continue Watching player still has only a partial
     /// series list. It is consumed once, only by the same physical playback after its inventory is accepted.
     @State private var pendingManualEpisodeNavigation: AppleManualEpisodeNavigationIntent?
@@ -3130,6 +3141,9 @@ struct PlayerScreen: View {
     /// switch) captures the OUTGOING load's token here; PlayerLoadToken is UUID-backed, so it can never collide
     /// with the load that follows. Untagged events keep the old swallow: unattributable means "assume stale".
     @State private var demotedEngineLoadToken: PlayerLoadToken?
+    /// Only the viewer's current AirPlay switch may redirect a startup timeout
+    /// back to the local player. A source swap, episode or retry retires it.
+    @State private var airPlayAttempt: (episode: Int, source: Int, retry: Int)?
     /// Transient engine notice ("Dolby Vision fallback…"), shown as a small capsule and auto-dismissed.
     @State private var engineNotice: String?
     @State private var engineNoticeTask: Task<Void, Never>?
@@ -3219,6 +3233,7 @@ struct PlayerScreen: View {
     @StateObject private var movieFiles = MovieFileChooser()
     @State private var torrentWarmupsUsed = 0          // bounded torrent peer-discovery warm-up rounds
     @State private var torrentStatus: TorrentWarmup.Status?
+    @State private var torrentReadSeek: (source: Int, episode: Int, time: ContinuousClock.Instant)?
     // Auto-failover: when a source spends its retry / stall budget, hop to the best-ranked UNTRIED
     // source instead of dropping the viewer at the error overlay (parity with tvOS).
     @State private var exhaustedURLs: Set<URL> = []
@@ -3338,6 +3353,7 @@ struct PlayerScreen: View {
         }
     }
     @State private var autoSkipDelaySeconds = AutoSkipSettings.delaySeconds()
+    @State private var autoSkipKinds = AutoSkipKinds()
     @State private var skipFetchOwner: SkipLookupRequestOwner<PlayerLoadToken>?
     @State private var skipFetchAttempt: UUID?
     @State private var skipFetchTask: Task<Void, Never>?
@@ -3627,6 +3643,7 @@ struct PlayerScreen: View {
     /// AetherEngine gets the same playback inputs as the libmpv surface; it plays loopback and remote HTTP alike.
     @ViewBuilder private var aetherSurface: some View {
         #if VORTX_AETHER_ENGINE
+        let mpvSurfacePlayback = self.mpvSurfacePlayback
         AetherEngineView(coordinator: coordinator)
             .play(mpvSurfacePlayback.url, headers: mpvSurfacePlayback.headers,
                   audioSidecar: mpvSurfacePlayback.audioSidecar, isDolbyVision: mpvSurfacePlayback.isDolbyVision)
@@ -3814,6 +3831,7 @@ struct PlayerScreen: View {
     }
 
     @ViewBuilder private var mpvSurface: some View {
+        let mpvSurfacePlayback = self.mpvSurfacePlayback
         MPVMetalPlayerView(coordinator: coordinator)
             // libmpv KEEPS the proxied initialPlayback tuple: the embedded server applies per-stream headers
             // server-side (the official-Stremio path picky CDNs need) and rewrites HLS playlists for mpv.
@@ -3859,6 +3877,15 @@ struct PlayerScreen: View {
             }
 
             firstFrameCoverLayer
+
+            #if os(iOS) || os(macOS)
+            if !controlsVisible, let native = coordinator.player as? AVPlayerEngineController,
+               let item = native.player.currentItem {
+                AirPlayVideoOverlay(player: native.player, item: item)
+                    .id(ObjectIdentifier(item))
+                    .foregroundStyle(.white).allowsHitTesting(false)
+            }
+            #endif
 
             // A dedicated transparent surface owns one-finger taps independently of pinch. Actual
             // buttons/panels remain above it; decorative buffering must not steal its hit tests.
@@ -3969,9 +3996,13 @@ struct PlayerScreen: View {
             }
             #endif
 
-            if let panel { selectionSheet(panel) }
-
-            if loadFailed { loadErrorOverlay }
+            // Keep the failed player parked while browsing. Closing the picker
+            // returns to the error, and a failed Next never offers the old file.
+            if loadFailed && (failedEpisodeResolutionID != nil || panel?.isSourcePicker != true) {
+                loadErrorOverlay
+            } else if let panel {
+                selectionSheet(panel)
+            }
 
             if stillWatchingPrompt { stillWatchingOverlay }
 
@@ -4031,7 +4062,10 @@ struct PlayerScreen: View {
         #endif
         .tint(Theme.Palette.accent)
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
-        .overlay { GoogleCastPlaybackOverlay(manager: googleCast, close: leavePlayback) }
+        .overlay {
+            GoogleCastPlaybackOverlay(manager: googleCast, close: leavePlayback,
+                                      chooseSource: castSourceRecovery)
+        }
         .alert("Google Cast", isPresented: Binding(
             get: { googleCast.state.message != nil },
             set: { if !$0 { googleCast.dismissMessage() } }
@@ -5094,6 +5128,7 @@ struct PlayerScreen: View {
                     // then cleared here, not a real failure.
                     srcProbe("FIRST FRAME at pos=\(String(format: "%.1f", d))s (playback started, clearing overlays)")
                     hasStartedPlaying = true
+                    airPlayAttempt = nil
                     rearmAVStallWatchdogItemGenerationIfOwned(by: event.loadToken)
                     cancelAVReplacementFirstFrameDeadlineIfOwned(by: event.loadToken)
                     directAVNoFrameRecovery = nil
@@ -5509,7 +5544,8 @@ struct PlayerScreen: View {
             // On libmpv chapters() is already synchronous at duration, so this is a cheap no-op re-run there.
             refreshSkipSegments()
             let firstAutomaticTrackPass = !appliedAutoTracks && (!audioTracks.isEmpty || !subtitleTracks.isEmpty)
-            if firstAutomaticTrackPass || pendingAudioReapply != nil {
+            // Audio and subtitles can arrive separately, including after a fallback to mpv.
+            if firstAutomaticTrackPass || pendingAudioReapply != nil || pendingSubtitleReapply != nil {
                 if firstAutomaticTrackPass { appliedAutoTracks = true }
                 autoSelectTracks(applyAutomaticSelections: firstAutomaticTrackPass)
             }
@@ -5742,6 +5778,7 @@ struct PlayerScreen: View {
                 finishDownloadedEpisode(eligibleEOF: DownloadRecord.permitsDownloadedAdvance(
                     position: progress?.position, duration: progress?.duration ?? 0))
             } else if canNextEpisode, let i = episodeIndex, !skipEditActive {
+                guard episodeHasAired(allEpisodeRefs[i + 1].id) else { leavePlayback(); return }
                 // In-place advance to the next episode: KEEP the cache (the same player keeps playing).
                 // Suppressed while the skip editor is open so an end-of-credits edit isn't yanked away.
                 // "Still watching?" binge guard: after N back-to-back auto-advances with zero interaction,
@@ -6264,7 +6301,7 @@ struct PlayerScreen: View {
         // A raw episode torrent has no native-debrid ref. Preserve the exact Stremio selector that made its
         // loopback URL safe so a later Continue-Watching resume does not degrade into ambiguous hash-only /0.
         let rawTorrent = curIsTorrent ? currentStream : nil
-        LastStreamStore.record(libraryId: m.libraryId, entry: .init(
+        LastStreamStore.recordPresented(libraryId: m.libraryId, entry: .init(
             videoId: m.videoId, url: (curURL ?? url).absoluteString, title: curTitle,
             season: m.season, episode: m.episode, name: m.name,
             poster: m.poster, type: m.type, qualityText: curHint ?? recordQualityText,
@@ -6276,7 +6313,7 @@ struct PlayerScreen: View {
             debridFileId: ref?.fileId, debridTorrentId: ref?.torrentId,
             fileIdx: curIsTorrent ? rawTorrent?.fileIdx : ref?.fileIdx,
             linkSavedAt: ref != nil ? Date() : nil),
-            profileID: ProfileStore.shared.activeID)
+            profileID: ProfileStore.shared.activeID, source: currentStream)
         if let played = currentStream, played.isUsenet {
             if UsenetReleaseMemory.shared.releaseOutcomes {
                 if let player = coordinator.player as? AVPlayerEngineController, player.activeLoadToken == loadToken,
@@ -6516,18 +6553,16 @@ struct PlayerScreen: View {
                 requestedResumeOrigin: requestedResumeOrigin
             )
         }
-        if pendingAdvance != nil {
+        if let issuedToken, pendingAdvance != nil {
             pendingAdvance?.loadToken = issuedToken
-            pendingAdvance?.issued = issuedToken != nil
-            if let issuedToken {
-                pendingAdvance?.terminal = false
-                pendingAdvance?.deferredDuration = nil
-                pendingAdvance?.deferredTrackList = false
-                pendingAdvance?.deferredSeekable = nil
-                supersededAdvance = nil
-                admitEpisodeResolutionIfCurrent(loadToken: issuedToken)
-                BingeHandoff.recorder.bind(owner: issuedToken, transport: opensFinalTransport ? .final : .addon)
-            }
+            pendingAdvance?.issued = true
+            pendingAdvance?.terminal = false
+            pendingAdvance?.deferredDuration = nil
+            pendingAdvance?.deferredTrackList = false
+            pendingAdvance?.deferredSeekable = nil
+            supersededAdvance = nil
+            admitEpisodeResolutionIfCurrent(loadToken: issuedToken)
+            BingeHandoff.recorder.bind(owner: issuedToken, transport: opensFinalTransport ? .final : .addon)
         } else if let issuedToken {
             committedLoadToken = issuedToken
         }
@@ -7150,14 +7185,16 @@ struct PlayerScreen: View {
         invalidateSubtitlePresentationForReplacement()
         subtitleLoadingURL = nil   // self-heal: a subtitle load stranded by the old engine must not gate the reload's picks
         srcProbeLoadStart = Date()   // [src-probe] a reload is a fresh attempt: re-anchor the elapsed clock
-        curURL = liveMountURL()   // self-heal a drifted embedded-server port before replaying the mount
+        let replacementURL = liveMountURL()
         guard loadRetryIntoPlayer(
-            curURL ?? url, headers: curHeaders, live: isLive, resumeTarget: resume,
+            replacementURL ?? url, headers: curHeaders, live: isLive, resumeTarget: resume,
             recoveryOwner: recoveryOwner, audioRecoveryOwner: recoveryOwner
         ) != nil else {
             presentTerminalLoadFailure()
             return
         }
+        curURL = replacementURL
+        pendingAdvance?.url = replacementURL
         startLoadTimeout()
     }
 
@@ -7175,6 +7212,7 @@ struct PlayerScreen: View {
     /// later dismissal can each call this. Same shape as the debrid-crash straddle root cause
     /// (stop-before-dismiss): engine down first, then the surface state change.
     private func presentTerminalLoadFailure() {
+        failedEpisodeSources = captureEpisodeSourceRecovery()
         RecentPlayback.shared.record(.failed, screen: playbackGateToken)
         pendingAdvance?.debridRef?.nativeUsenetLease?.close()
         curDebridRef?.nativeUsenetLease?.close()
@@ -7499,6 +7537,12 @@ struct PlayerScreen: View {
     ///    with the source list, rather than dropping to a 480p different source.
     ///  - Only the AUTO path (Watch Now / resume) hops to another source.
     private func handleStartTimeout() {
+        #if os(iOS) || os(macOS)
+        if startingAirPlayVideo {
+            demoteAVPlayerToMPV(silent: true)
+            return
+        }
+        #endif
         if let recovery = directAVNoFrameRecovery,
            recovery.url == (curURL ?? url),
            recovery.episodeGeneration == episodeSwitchGeneration,
@@ -7580,6 +7624,13 @@ struct PlayerScreen: View {
         presentTerminalLoadFailure()
     }
 
+    private func noteTorrentReadSeek() {
+        guard curIsTorrent else { return }
+        let time = ContinuousClock.now
+        torrentReadSeek = (sourceSwitchGeneration, episodeSwitchGeneration, time)
+        torrentStatus?.sought(at: time)
+    }
+
     /// Warm a cold torrent using verified bytes in this file. mpv with reconnect=1 buffers a peerless torrent forever instead of
     /// erroring, so without this a torrent movie hangs at "loading" with no recovery. Bounded to 2 rounds
     /// × 90s and capped by the overall recovery deadline, so a genuinely dead torrent still surfaces the
@@ -7607,7 +7658,8 @@ struct PlayerScreen: View {
         buffering = true
         reconnectMsg = "Starting torrent…"
         withAnimation { reconnecting = true }
-        torrentStatus = .init(id: round, line: "Starting torrent…")
+        let lastSeek = torrentReadSeek.flatMap { $0.source == source && $0.episode == episode ? $0.time : nil }
+        torrentStatus = .init(id: round, line: "Starting torrent…", lastSeek: lastSeek)
         loadTimeout?.cancel()
         autoRetryTask?.cancel()
         autoRetryTask = Task { @MainActor in
@@ -7627,8 +7679,10 @@ struct PlayerScreen: View {
             }, fromStart: {
                 !scrubbing && pendingLibmpvResumeSeek == nil && pendingAetherSeekProgressOwner == nil
                     && postFrameResumeSeekWatchdogTarget == nil && retryResumeTarget() == 0
+            }, seekRevision: { torrentStatus?.seekRevision ?? 0 }, publishWindow: { window, revision in
+                torrentStatus?.update(window, issuedAt: revision)
             }, current: current) { line in
-                torrentStatus = .init(id: round, line: line)
+                torrentStatus?.line = line
             }
             guard current(), outcome != .retired else { return }
             torrentStatus = nil
@@ -7654,7 +7708,7 @@ struct PlayerScreen: View {
     private func closeTorrent(hash: String) {
         let h = hash.lowercased()
         guard h.count == 40, let url = URL(string: "\(StremioServer.base)/\(h)/remove") else { return }
-        DiagnosticsLog.log("torrent", "remove engine \(h.prefix(8))")
+        DiagnosticsLog.log("torrent", "remove requested")
         URLSession.shared.dataTask(with: url).resume()
     }
 
@@ -7712,7 +7766,7 @@ struct PlayerScreen: View {
                     DiagnosticsLog.log("torrent", "create HTTP \(status) after player recovery")
                 }
             } catch {
-                DiagnosticsLog.log("torrent", "create failed after player recovery: \(error.localizedDescription)")
+                DiagnosticsLog.log("torrent", "create request failed after player recovery")
             }
         }
     }
@@ -8410,6 +8464,8 @@ struct PlayerScreen: View {
         demoteFollowedDeadInput = false
         srcProbe("demoteAVPlayerToMPV (AVPlayer -> libmpv, SAME url, silent=\(silent), NOT a hop)")
         guard let retiringAVPlayer = coordinator.player as? AVPlayerEngineController else { return }
+        let airPlayFailed = startingAirPlayVideo
+        airPlayAttempt = nil
         if let owner = retiringAVPlayer.activeLoadToken { adoptResumeSurfaceIfCurrent(loadToken: owner) }
         resumeRetryGeneration &+= 1
         if let owner = retiringAVPlayer.activeLoadToken {
@@ -8443,7 +8499,11 @@ struct PlayerScreen: View {
         coordinator.dolbyVisionFallbackInfo =
             retiringAVPlayer.dolbyVisionFallbackInfo
         pendingAudioReapply = captureSelectedAudioChoice()
-        pendingSubtitleReapply = userPickedSubtitle ? captureSubtitleChoice() : nil
+        // The new player can fail before it publishes tracks. Preserve a
+        // queued choice, including Off, until a player can actually apply it.
+        if !airPlayFailed || !userPickedSubtitle || pendingSubtitleReapply == nil {
+            pendingSubtitleReapply = userPickedSubtitle ? captureSubtitleChoice() : nil
+        }
         // Engine of origin for the `avDemotedAt` grace (W2-A item 3a; tvOS twin in TVPlayerView). Captured
         // BEFORE stop() clears the engine's active token: this is the exact load the grace exists to swallow.
         demotedEngineLoadToken = retiringAVPlayer.activeLoadToken
@@ -8503,7 +8563,9 @@ struct PlayerScreen: View {
             RecentPlayback.shared.record(.load, screen: playbackGateToken)
             avEngineFailed = true
             avDemotedAt = Date()
-            if !silent, StreamRanking.isDolbyVision(curHint ?? "") {
+            if airPlayFailed {
+                showEngineNotice(String(localized: "AirPlay video could not start. Continuing in VortX Player."))
+            } else if !silent, StreamRanking.isDolbyVision(curHint ?? "") {
                 showEngineNotice("Source tagged Dolby Vision. Switching to VortX Player.")
             }
             let mounted = await awaitReplacementMPVMount(for: handoff)
@@ -8703,7 +8765,8 @@ struct PlayerScreen: View {
     private func switchPlayerEngine(
         toAVPlayer: Bool,
         preservingNativeDebridRecoveryGeneration: Bool = false,
-        toAether: Bool = false
+        toAether: Bool = false,
+        forAirPlay: Bool = false
     ) {
         guard avToMPVHandoff == nil, !avToMPVHandoffBlocked else { close(); return }
         if toAether {
@@ -8810,7 +8873,10 @@ struct PlayerScreen: View {
         if pendingResumeSurfaceTransfer == nil, retiredResumePersistenceFloor == nil { suppressedResumeFloor = nil }
         // Remux and Aether targets consume the origin before their initial load. Native AVPlayer and
         // libmpv still need their ordinary post-mount seek.
-        if resume > 5, !targetIsRemux, !toAether { nudgeResume(to: resume) }
+        if forAirPlay {
+            airPlayAttempt = (episodeSwitchGeneration, sourceSwitchGeneration, resumeRetryGeneration)
+            if !isLive, resume > 0 { nudgeResume(to: resume, allowShortResume: true) }
+        } else if resume > 5, !targetIsRemux, !toAether { nudgeResume(to: resume) }
         // Ordinary replacements already mount the active tuple. Only a pending episode needs an explicit
         // issued load to rebind its pending-token transaction to the newly constructed controller.
         if let cu = curURL, pendingAdvance?.issued == true {
@@ -9531,13 +9597,13 @@ struct PlayerScreen: View {
               let proof = EpisodeSourceOwner(core: core, account: account).watchedRelease(choice) else { return nil }
         let keepInstant = choice.keepsInstantSource || mountedInstant
         let target = pendingAdvance?.meta ?? curMeta
-        let eligible = proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil) { s in
+        let eligible = proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil, matchesTarget: { s in
             guard s != curSourceStream, !languageRejectedStreams.contains(s.id),
                   WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode),
                   !StreamRanking.continuityLanguageMismatch(s, desired: choice.audioLanguage),
                   let url = playableURL(for: s) else { return false }
             return url != curURL && !exhaustedURLs.contains(url)
-        }
+        })
         let remaining = StreamRanking.automaticEpisodeGroups(
             eligible, qualityFloor: choice.resolution, keepInstantSource: keepInstant, allowDebridResolution: false
         )
@@ -9739,10 +9805,7 @@ struct PlayerScreen: View {
         guard edition != .refuse else { return false }
         if userInitiated { WatchPartyLobby.shared.sources.manualPick(videoID: curMeta?.videoId) }
         if skipDBPreviewing, pendingAdvance == nil { stopSkipDBPreview() }
-        if userInitiated, loadFailed {
-            playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
-        }
-        let preservingViewerPause = playbackDeadlineClock.isPaused
+        let preservingViewerPause = playbackDeadlineClock.isPaused && !(userInitiated && loadFailed)
         guard newURL != curURL else {
             if let pending = pendingAdvance, !pending.issued,
                pending.meta.videoId != curMeta?.videoId {
@@ -9830,6 +9893,16 @@ struct PlayerScreen: View {
                 episodeResolveGeneration = nil
                 pendingAdvance = nil
                 if restoreSupersededAdvance() { return false }
+                // curMeta still describes the outgoing episode until the first frame.
+                if var previous = priorPending, IssuedPendingEpisodeReentryPolicy.canRetryMountedFile(
+                    issued: previous.issued, hasToken: previous.loadToken != nil,
+                    pendingURL: previous.url, mountedURL: curURL
+                ) {
+                    previous.terminal = true
+                    pendingAdvance = previous
+                } else if let priorPending {
+                    failedEpisodeResolutionID = priorPending.meta.videoId
+                }
                 switchingEpisode = false
                 loadErrorMsg = "The player could not issue this episode."
                 presentTerminalLoadFailure()
@@ -9839,6 +9912,9 @@ struct PlayerScreen: View {
             pendingAdvance?.issued = true
         } else if issuedToken == nil {
             return false
+        }
+        if userInitiated, loadFailed {
+            playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
         }
         srcProbeLoadStart = Date()
         if priorPending?.issued == false {
@@ -10144,7 +10220,7 @@ struct PlayerScreen: View {
             PlayerEpisodeRef(id: $0.id,
                              label: "S\($0.season ?? 1)E\($0.episode ?? 0) · \($0.episodeTitle)",
                              season: $0.season,
-                             episode: $0.episode)
+                             episode: $0.episode, released: $0.released)
         }
         guard let launch = seriesInventory(from: episodes, authority: .launch) else {
             return episodes.isEmpty ? candidate : nil
@@ -10221,6 +10297,7 @@ struct PlayerScreen: View {
             case .advance(let id):
                 guard !Task.isCancelled,
                       terminalRefreshTargetIsCurrent(target, loadToken: loadToken) else { return }
+                guard episodeHasAired(id) else { leavePlayback(); return }
                 guard goToEpisode(id, autoAdvance: true) else {
                     // A settled successor without an admitted resolver must never strand the player in the
                     // refresh task or consume the advance as a silent no-op. Series still exits fail-closed;
@@ -10252,12 +10329,27 @@ struct PlayerScreen: View {
     }
     private var canNextEpisode: Bool { episodeIndex.map { $0 + 1 < allEpisodeRefs.count } ?? false }
 
+    private func automaticReleaseDate(_ id: String) -> Date? {
+        if let refreshed = authoritativeSeriesEpisodes?.rows.first(where: { $0.id == id }) {
+            // A larger refresh also replaces the navigation list. Only a supplied
+            // date may supersede the restriction on the original launch episode.
+            return ReleaseAgenda.automaticEpisodeDate(refreshed.released)
+                ?? ReleaseAgenda.automaticEpisodeDate(episodes.first { $0.id == id }?.released)
+        }
+        return ReleaseAgenda.automaticEpisodeDate(allEpisodeRefs.first { $0.id == id }?.released)
+    }
+
+    private func episodeHasAired(_ id: String) -> Bool {
+        automaticReleaseDate(id).map { $0 <= Date() } ?? true
+    }
+
     /// Seconds left until auto-advance, when the Up Next band should be on screen: only with a next
     /// episode queued, a real runtime, the play head in the final stretch, and the user hasn't chosen to
     /// sit through the credits. nil hides the band. The EOF handler does the actual advance at 0.
     private var upNextRemaining: Int? {
         guard hasStartedPlaying, !loadFailed, !upNextSuppressed, !skipEditActive,
-              currentSkip?.manualOnly != true, let upNextRemainingSeconds, canNextEpisode else { return nil }
+              currentSkip?.manualOnly != true, let upNextRemainingSeconds, canNextEpisode,
+              let i = episodeIndex, episodeHasAired(allEpisodeRefs[i + 1].id) else { return nil }
         return upNextRemainingSeconds
     }
 
@@ -10484,7 +10576,8 @@ struct PlayerScreen: View {
                   playbackMutationTarget.stillOwnsCurrentContext(core: core), ownsWatchedRelease,
                   choice == seriesStickyKey.map({ SeriesSourceSticky.currentSnapshot(for: $0) }), canNextEpisode,
                   WatchedRelease.isSuccessor(key.episode, after: meta.videoId,
-                                             in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) }),
+                                             in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) },
+                                             releaseDate: automaticReleaseDate(key.episode)),
                   owner.watchedRelease(choice)?.admitsPrepared(held.stream, url: key.source, base: held.engineAddonBase) == true,
                   !PlaybackTitleQueue.shared.ownsActive(playbackQueueToken, meta: meta),
                   !BingePrefetchArmGate.stillWatchingDue(promptEnabled: stillWatchingPromptEnabled,
@@ -10504,7 +10597,7 @@ struct PlayerScreen: View {
               canNextEpisode, let i = episodeIndex else { return }
         let nextID = allEpisodeRefs[i + 1].id
         let prepared = preparedEpisode?.meta.videoId == nextID ? preparedEpisode : nil
-        guard let held = prepared, held.debridRef == nil, preparedEpisodeSourceOwner?.isCurrent == true,
+        guard let held = prepared, episodeHasAired(nextID), held.debridRef == nil, preparedEpisodeSourceOwner?.isCurrent == true,
               preparedEpisodeChoice == seriesStickyKey.map({ SeriesSourceSticky.currentSnapshot(for: $0) }),
               let selection = EpisodePreparationSelection(held.stream),
               selection.speculativeURL == held.url else { return }
@@ -10597,7 +10690,8 @@ struct PlayerScreen: View {
         guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
         let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
         guard ownsWatchedRelease, WatchedRelease.isSuccessor(
-            nextID, after: curMeta?.videoId, in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) }
+            nextID, after: curMeta?.videoId, in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) },
+            releaseDate: automaticReleaseDate(nextID)
         ) else { return }
         let sourceOwner: EpisodeSourceOwner
         if attempt?.refreshesReadyValue == true || replaceForAdvance {
@@ -10639,7 +10733,7 @@ struct PlayerScreen: View {
         preparingEpisodeID = nextID
         DiagnosticsLog.log("binge", "next prepare trigger target=\(VXProbeRedaction.identityToken(nextID)) generation=\(generation) attempt=\(attempt.sequence) credits=\(attempt.nearCredits ? "Y" : "N") refresh=\(attempt.refreshesReadyValue ? "Y" : "N")")
         nextEpisodePreparationTask = Task { @MainActor in
-            guard sourceOwner.isCurrent, SeriesSourceSticky.admits(choice) else {
+            guard sourceOwner.isCurrent, SeriesSourceSticky.admits(choice), episodeHasAired(nextID) else {
                 if generation == nextEpisodePreparationGeneration, preparingEpisodeID == nextID {
                     invalidatePreparedEpisode(reason: "source owner retired before preparation")
                 }
@@ -10678,7 +10772,7 @@ struct PlayerScreen: View {
             }
             preparingEpisodeID = nil
             let accepted = result.map {
-                PreparedEpisodeRetentionPolicy.admitsPreparedValue(
+                episodeHasAired(nextID) && PreparedEpisodeRetentionPolicy.admitsPreparedValue(
                     requestedEpisodeID: nextID,
                     returnedEpisodeID: $0.meta.videoId
                 ) && sourceOwner.watchedRelease(choice)?.admitsPrepared(
@@ -10854,7 +10948,8 @@ struct PlayerScreen: View {
             measuredResolution: choice.measuredResolution, displayedHeight: choice.displayedHeight,
             preparedForKids: kidsAtRank,
             fileEvidence: .init(height: file.height, sourceGrade: file.grade?.rawValue,
-                                releaseTeamKey: file.teamKey, numberedFileKey: file.numberedFileKey)
+                                releaseTeamKey: file.teamKey, numberedFileKey: file.numberedFileKey,
+                                declaredAudioLanguage: StreamRanking.declaredEpisodeAudio(prepared.stream, language: choice.audioLanguage))
         ), profileID: ProfileStore.shared.activeID)
     }
 
@@ -11134,10 +11229,11 @@ struct PlayerScreen: View {
         let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
         let ownsRelease = ownsWatchedRelease
         guard ownsRelease, !autoAdvance || origin == .languageRecovery || WatchedRelease.isSuccessor(
-            videoId, after: curMeta?.videoId, in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) }
+            videoId, after: curMeta?.videoId, in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) },
+            releaseDate: automaticReleaseDate(videoId)
         ) else {
             DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release"))
-            loadErrorMsg = "Go back and select a source for this episode."
+            loadErrorMsg = "Choose a source for this episode."
             presentTerminalLoadFailure()
             return false
         }
@@ -11532,7 +11628,15 @@ struct PlayerScreen: View {
         VStack(spacing: 14) {
             ProgressView().controlSize(.large).tint(Theme.Palette.accent)
             if let status = torrentStatus {   // live peer/byte progress during torrent warm-up
-                Text(status.line).font(.callout.weight(.medium)).foregroundStyle(.white.opacity(0.9))
+                Text(status.displayLine)
+                    .task(id: status.readWindow?.expires) {
+                        guard let expiry = status.readWindow?.expires else { return }
+                        try? await Task.sleep(until: expiry, clock: .continuous)
+                        guard !Task.isCancelled, torrentStatus?.id == status.id,
+                              torrentStatus?.readWindow?.expires == expiry else { return }
+                        torrentStatus?.update(nil, issuedAt: status.seekRevision)
+                    }
+                    .font(.callout.weight(.medium)).foregroundStyle(.white.opacity(0.9))
                     .multilineTextAlignment(.center).padding(.horizontal, 16)
             } else if reconnecting {
                 Text(reconnectMsg).font(.callout.weight(.medium)).foregroundStyle(.white.opacity(0.9))
@@ -11543,35 +11647,88 @@ struct PlayerScreen: View {
     }
 
     private var loadErrorOverlay: some View {
-        ZStack {
+        let message = VStack(spacing: 12) {
+            Text(failedEpisodeResolutionID != nil ? "This episode didn't load"
+                 : sourceHops > 0 ? "Tried \(sourceHops + 1) sources, none worked" : "This source didn't load")
+                .font(.title3.weight(.semibold)).foregroundStyle(.white)
+            Text(loadErrorHint).font(.callout.weight(.medium)).foregroundStyle(.white)
+                .frame(maxWidth: 480)
+        }
+        .frame(maxWidth: .infinity)
+        .fixedSize(horizontal: false, vertical: true)
+        let actions = ViewThatFits(in: .horizontal) {
+            HStack(spacing: 16) { loadErrorActions }.fixedSize(horizontal: true, vertical: false)
+            VStack(spacing: 12) { loadErrorActions }
+        }
+        .buttonStyle(PrimaryActionStyle())
+        .fixedSize(horizontal: false, vertical: true)
+        let content = VStack(spacing: 18) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 46)).foregroundStyle(.yellow)
+            message
+            actions
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        return ZStack {
             VortXModalShield().background(Color.black.opacity(0.28)).ignoresSafeArea()
-            VStack(spacing: 18) {
-                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 46)).foregroundStyle(.yellow)
-                Text(failedEpisodeResolutionID != nil ? "This episode didn't load"
-                     : sourceHops > 0 ? "Tried \(sourceHops + 1) sources, none worked" : "This source didn't load")
-                    .font(.title3.weight(.semibold)).foregroundStyle(.white)
-                Text(loadErrorHint).font(.callout.weight(.medium)).foregroundStyle(.white)
-                    .multilineTextAlignment(.center).frame(maxWidth: 480).fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 16) {
-                    if failedEpisodeResolutionID == nil, hasAlternateSources {
-                        Button { openPanel(.sources) } label: { Label("Other sources", systemImage: "rectangle.stack").padding(6) }
-                    }
-                    Button { retryPlaybackByUser() } label: { Label("Retry", systemImage: "arrow.clockwise").padding(6) }
-                    Button { leavePlayback() } label: { Label("Back", systemImage: "chevron.left").padding(6) }
+            ViewThatFits(in: .vertical) {
+                content
+                // Keep recovery in reach even with a long provider error in landscape.
+                VStack(spacing: 12) {
+                    ScrollView { message }.frame(minHeight: 72, idealHeight: 112)
+                    actions
                 }
-                .buttonStyle(PrimaryActionStyle()).padding(.top, 6)
+                ScrollView { content }
             }
-            .padding(32)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 600)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
             .vortxPlaybackFailurePanel(radius: 24)
             .padding(8)
         }
         .transition(.opacity)
     }
 
+    private func captureEpisodeSourceRecovery() -> FailedEpisodeSources? {
+        guard chooseEpisodeSources != nil, !isTrailer, downloadedPlayback == nil, !playbackExited else { return nil }
+        return FailedEpisodeSources(current: curMeta, resolution: failedEpisodeResolutionID,
+            issued: pendingAdvance?.issued == true ? pendingAdvance?.meta : nil,
+            preparedLaunch: startedPreparedUpNext && firstFrameRenderedAt == nil ? recordMeta : nil,
+            hasAlternates: hasAlternateSources,
+            rows: allEpisodeRefs.map { .init(id: $0.id, season: $0.season, episode: $0.episode) },
+            account: account, viewer: playbackMutationTarget,
+            episodeGeneration: episodeSwitchGeneration, sourceGeneration: sourceSwitchGeneration)
+    }
+
+    private func showFailedEpisodeSources(_ request: FailedEpisodeSources) {
+        guard loadFailed, !playbackExited, failedEpisodeSources?.id == request.id,
+              request.admits(episode: episodeSwitchGeneration, source: sourceSwitchGeneration),
+              chooseEpisodeSources?(request) == true else { return }
+        // The presenting host waits for this player to close before opening the exact episode.
+        leavePlayback()
+    }
+
+    @ViewBuilder private var loadErrorActions: some View {
+        if let request = failedEpisodeSources, request.canPresent {
+            Button { showFailedEpisodeSources(request) } label: {
+                Label("Choose episode source", systemImage: "rectangle.stack").padding(6)
+            }
+        } else if failedEpisodeResolutionID == nil, hasAlternateSources {
+            Button { openPanel(.sources) } label: { Label("Other sources", systemImage: "rectangle.stack").padding(6) }
+        }
+        Button { retryPlaybackByUser() } label: { Label("Retry", systemImage: "arrow.clockwise").padding(6) }
+        Button { leavePlayback() } label: { Label("Back", systemImage: "chevron.left").padding(6) }
+    }
+
     private var loadErrorHint: String {
-        let base = failedEpisodeResolutionID != nil
-            ? "Retry this episode or go back to choose a source."
-            : "Retry this source, choose another source, or go back."
+        let base: String
+        if failedEpisodeSources?.canPresent == true {
+            base = "Choose a source for this episode or retry automatic selection."
+        } else if failedEpisodeResolutionID != nil {
+            base = "Retry this episode or go back."
+        } else {
+            base = "Retry this source, choose another source, or go back."
+        }
         return loadErrorMsg.isEmpty ? base : base + "\n\n(\(loadErrorMsg))"
     }
 
@@ -11635,6 +11792,127 @@ struct PlayerScreen: View {
         legacyTopBar
         #endif
     }
+
+    #if os(iOS) || os(macOS)
+    private var startingAirPlayVideo: Bool {
+        guard let attempt = airPlayAttempt else { return false }
+        return !hasStartedPlaying && !playbackExited && !avEngineFailed && avToMPVHandoff == nil
+            && coordinator.player is AVPlayerEngineController
+            && attempt.episode == episodeSwitchGeneration && attempt.source == sourceSwitchGeneration
+            && attempt.retry == resumeRetryGeneration
+    }
+
+    private var canControlAirPlay: Bool {
+        #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
+        if googleCast.state.connecting || googleCast.state.suspended || googleCast.state.owned { return false }
+        #endif
+        return !loadFailed && !playbackExited && !switchingEpisode && pendingAdvance == nil
+            && supersededAdvance == nil && !hasUncommittedIssuedMedia && !persistenceBlockedForExit
+            && playbackMutationTarget.stillOwnsCurrentContext(core: core)
+            && !ProfileStore.shared.needsPicker && ProfileStore.shared.pickerPresentation().pinChallenge == nil
+    }
+
+    private var airPlayCanSwitch: Bool {
+        #if os(iOS) && VORTX_AETHER_ENGINE
+        if let pip = (coordinator.player as? AetherEngineController)?.pictureInPicture,
+           pip.isPictureInPictureActive || pip.isPictureInPictureTransitioning { return false }
+        #endif
+        guard let owner = coordinator.player?.activeLoadToken, hasStartedPlaying,
+              assetSanityAttempt.isAccepted(owner: owner), !scrubbing, !reconnecting,
+              autoRetryTask == nil, !nativeDebridFreshLinkRecovery.freshLinkInFlight,
+              engineSurfaceTransfer == nil, avToMPVHandoff == nil, !avToMPVHandoffBlocked,
+              pendingLibmpvResumeSeek == nil, postFrameResumeSeekWatchdogTarget == nil,
+              suppressedResumeFloor == nil, watchPartyPanelModel == nil, !skipEditActive else { return false }
+        return true
+    }
+
+    private var airPlayVideoAction: AirPlayVideoPolicy.Action {
+        let source = curURL ?? url
+        let native = coordinator.player as? AVPlayerEngineController
+        let eligible = !curIsTorrent && audioSidecarURL == nil && downloadedPlayback == nil
+            && curDebridRef?.nativeUsenetLease == nil && native?.isRemuxMounted != true
+            && AirPlayVideoPolicy.permits(source, headers: curURL == nil ? headers : curHeaders)
+        let ready = native?.player.allowsExternalPlayback == true && native?.player.currentItem?.status == .readyToPlay
+        var canPrepare = false
+        if eligible, !ready, let owner = coordinator.player?.activeLoadToken, airPlayCanSwitch {
+            if let native {
+                canPrepare = native.canPrepareBufferedAirPlayVideo(source, owner: owner)
+            } else {
+                canPrepare = canUseAVPlayerEngine && !useAVPlayerEngine
+            }
+        }
+        return AirPlayVideoPolicy.action(eligible: eligible, nativeReady: ready, canPrepare: canPrepare,
+                                        externalVideo: native?.player.isExternalPlaybackActive == true)
+    }
+
+    /// Preparing is an explicit engine switch, never a side effect of opening
+    /// the picker or choosing a speaker. AVPlayer keeps the clock on return.
+    private func prepareAirPlayVideo(owner: PlayerLoadToken) {
+        guard canControlAirPlay, coordinator.player?.activeLoadToken == owner,
+              airPlayVideoAction == .prepare else { return }
+        if let native = coordinator.player as? AVPlayerEngineController {
+            guard native.prepareBufferedAirPlayVideo(curURL ?? url, owner: owner) else {
+                showEngineNotice(String(localized: "This video is no longer available for AirPlay."))
+                return
+            }
+        } else {
+            switchPlayerEngine(toAVPlayer: true, forAirPlay: true)
+        }
+        controlsVisible = true
+        scheduleHide()
+    }
+
+    @ViewBuilder private var airPlayOptions: some View {
+        let action = airPlayVideoAction
+        VStack(alignment: .leading, spacing: 6) {
+            if canControlAirPlay {
+                AirPlayOutputStatus(player: (coordinator.player as? AVPlayerEngineController)?.player)
+            }
+            if !canControlAirPlay {
+                Text("Finish the current playback change or stop casting to use AirPlay.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if (action == .picker || action == .playing), let native = coordinator.player as? AVPlayerEngineController {
+                HStack(spacing: 8) {
+                    #if os(iOS)
+                    AirPlayRoutePickerButton()
+                    #else
+                    MacAirPlayRoutePicker(player: native.player)
+                        .frame(width: 44, height: 44)
+                        .accessibilityLabel("AirPlay video and audio")
+                    #endif
+                    Text("AirPlay video and audio").font(.subheadline)
+                }
+                Text("Choose a TV for video and audio. Choose this device to bring the picture back. Only built-in subtitles can appear on the TV.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                if action == .prepare, let owner = coordinator.player?.activeLoadToken {
+                    Button { prepareAirPlayVideo(owner: owner) } label: {
+                        Label("Prepare AirPlay video", systemImage: "airplayvideo")
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Text("Switch to AVPlayer at your current position, then choose a TV.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else if action == .waiting {
+                    Text("AirPlay video will be available when playback is ready.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("For AirPlay video, choose a public HTTPS MP4, M4V, MOV or HLS source without sign-in or custom headers.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                #if os(iOS)
+                if (coordinator.player as? AVPlayerEngineController)?.player.allowsExternalPlayback != true {
+                    HStack(spacing: 8) {
+                        AirPlayRoutePickerButton(video: false)
+                        Text("AirPlay audio").font(.subheadline)
+                    }
+                }
+                #endif
+            }
+        }
+    }
+    #endif
 
     private func liveChannelButton(previous: Bool) -> PlayerTouchIconButton? {
         guard let navigation = liveNavigation, navigation.isCurrent, !castOwnsPlayback, watchPartyPanelModel == nil,
@@ -11729,13 +12007,7 @@ struct PlayerScreen: View {
     private var touchOptionsPanel: PlayerTouchOptionsPanel {
         PlayerTouchOptionsPanel(actions: touchOptionsActions,
             volume: { AnyView(volumeControl) },
-            routePicker: {
-                AnyView(HStack(spacing: 8) {
-                    AirPlayRoutePickerButton()
-                    Text("AirPlay").font(.subheadline)
-                    Spacer()
-                })
-            },
+            routePicker: { AnyView(airPlayOptions) },
             dismiss: { touchOptionsVisible = false })
     }
 
@@ -11764,9 +12036,28 @@ struct PlayerScreen: View {
         return .primary(id: track.id, revision: revision, language: track.lang, title: track.title)
     }
 
+    private var castSourceRecovery: (() -> Void)? {
+        guard googleCast.state.owned, hasAlternateSources else { return nil }
+        let session = playbackSessionID, load = coordinator.player?.activeLoadToken
+        return {
+            guard googleCast.state.owned, playbackSessionID == session, let load,
+                  coordinator.player?.activeLoadToken == load, hasAlternateSources,
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core), !playbackExited else { return }
+            googleCast.stopCasting()
+            openPanel(.sources)
+        }
+    }
+
     /// Capture the exact accepted physical source, episode and account before any asynchronous preflight.
     private func beginGoogleCast() {
         touchOptionsVisible = false
+        let airPlayActive: @MainActor @Sendable () -> Bool = {
+            (coordinator.player as? AVPlayerEngineController)?.player.isExternalPlaybackActive == true
+        }
+        guard !airPlayActive() else {
+            showEngineNotice("Stop AirPlay video before sending this video to Google Cast.")
+            return
+        }
         guard let loadToken = coordinator.player?.activeLoadToken,
               hasStartedPlaying, assetSanityAttempt.isAccepted(owner: loadToken),
               !hasUncommittedIssuedMedia, !persistenceBlockedForExit, !playbackExited,
@@ -11779,7 +12070,7 @@ struct PlayerScreen: View {
             return
         }
         let facts = coordinator.player?.playbackMetadataFacts() ?? PlaybackMetadataFacts()
-        if let reason = GoogleCastFormatPolicy.unsupportedReason(dynamicRange: facts.dynamicRange, audioCodec: facts.audioCodec) {
+        if let reason = GoogleCastFormatPolicy.unsupportedAudioReason(facts.audioCodec) {
             showEngineNotice(reason); return
         }
         let sourceURL = curURL ?? url
@@ -11816,11 +12107,14 @@ struct PlayerScreen: View {
         externalRouteGeneration = route
         googleCast.cast(.init(owner: UUID(), url: sourceURL, title: castTitle, episode: episode,
             transport: {
-                guard isCurrent(), !scrubbing, pendingLibmpvResumeSeek == nil,
+                guard isCurrent(), !airPlayActive(), !scrubbing, pendingLibmpvResumeSeek == nil,
                       postFrameResumeSeekWatchdogTarget == nil, suppressedResumeFloor == nil else { return nil }
                 return (currentTime, duration, isPaused || playbackDeadlineClock.isPaused)
             }, torrent: curIsTorrent,
-            selectedServer: selectedServer, nativeBase: nativeBase, isCurrent: isCurrent,
+            needsHDRSupport: GoogleCastFormatPolicy.needsHDRSupport(facts.dynamicRange),
+            observedVideo: (facts.width > 0 && facts.height > 0) ||
+                (coordinator.player as? AVPlayerEngineController)?.playbackStartEvidence.renderedVideoFrame == true,
+            selectedServer: selectedServer, nativeBase: nativeBase, isCurrent: isCurrent, airPlayActive: airPlayActive,
             caption: castCaptionSelection, currentCaption: { castCaptionSelection }, preview: preview,
             takeOver: {
                 guard isCurrent() else { return }
@@ -12130,7 +12424,15 @@ struct PlayerScreen: View {
             // chip is used, so nothing can accidentally seek/pause. iOS-only affordance (a pointer/remote
             // can't pocket-tap); the state machinery compiles everywhere harmlessly.
             iconButton("lock.open", label: PlayerTimeChrome.control("Lock player controls")) { engageLock() }
-            AirPlayRoutePickerButton()   // start AirPlay from the player overlay (AVPlayer/HLS mirrors video, libmpv routes audio)
+            #elseif os(macOS)
+            iconButton("airplayvideo", label: PlayerTimeChrome.control("AirPlay")) {
+                hideTask?.cancel()
+                hideTask = nil
+                touchOptionsVisible = true
+            }
+            .popover(isPresented: $touchOptionsVisible, arrowEdge: .bottom) {
+                airPlayOptions.padding(16).frame(width: 290).preferredColorScheme(.dark)
+            }
             #endif
             volumeControl   // D5: in-player volume slider + mute (libmpv `volume` / AVPlayer.volume), persisted
             iconButton("gearshape", label: PlayerTimeChrome.control("Player settings")) { openPanel(.playerSettings) }   // decoder toggle + playback info (tvOS parity #22)
@@ -12258,6 +12560,7 @@ struct PlayerScreen: View {
         // policy, so this fencing does not make Back/X or a manual Skip forget the user's choice.
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         guard target.isFinite else { return }
+        noteTorrentReadSeek()
         subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
         let mpvOwner = (coordinator.player as? MPVMetalViewController)?.activeLoadToken
         let handled = handleDeferredResumeUserSeek(.absolute(target))
@@ -12303,6 +12606,7 @@ struct PlayerScreen: View {
         #endif
         guard delta.isFinite, currentTime.isFinite else { return }
         if handleDeferredResumeUserSeek(.relative(delta)) {
+            noteTorrentReadSeek()
             AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
             pendingPlayerStep = nil
             publishWatchPartyControl("seek", position: currentTime)
@@ -12952,8 +13256,13 @@ struct PlayerScreen: View {
 
     private func refreshAutoSkipSettings() {
         let stored = AutoSkipSettings.delaySeconds()
-        guard stored != autoSkipDelaySeconds else { return }
+        let profile = PlayerAutomaticCaptionChoice.preferenceProfile(playbackMutationTarget, core: core)
+        let kinds = AutoSkipKinds.read(profile: profile)
+        guard stored != autoSkipDelaySeconds || kinds != autoSkipKinds else { return }
+        let previousDelay = autoSkipKinds.delay(for: currentSkip, configured: autoSkipDelaySeconds)
+        autoSkipKinds = kinds
         autoSkipDelaySeconds = stored
+        guard kinds.delay(for: currentSkip, configured: stored) != previousDelay else { return }
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         // Re-evaluate the visible segment immediately. Off keeps the manual Skip affordance while removing
         // the countdown; a newly selected delay starts from the current position, never from stale telemetry.
@@ -12963,6 +13272,7 @@ struct PlayerScreen: View {
     private func autoSkipRemaining(for segment: SkipSegment) -> Double? {
         guard !segment.manualOnly, !skipTimingPending || (segment.kind != .credits && segment.kind != .preview) else { return nil }
         guard watchPartyPanelModel?.isFollowing != true, autoSkipDelaySeconds > 0,
+              autoSkipKinds.delay(for: segment, configured: autoSkipDelaySeconds) > 0,
               !autoSkipCountdownShown.isSuppressed(for: segment),
               autoSkipCountdownShown.activeSegment == AutoSkipSegmentKey(segment: segment) else { return nil }
         return max(0, autoSkipDelaySeconds - autoSkipCountdownShown.accruedPlaybackSeconds)
@@ -13086,7 +13396,7 @@ struct PlayerScreen: View {
             duration: duration,
             playbackActive: hasStartedPlaying && !isPaused && !buffering && promptAvailable
                 && (skip?.kind != .credits || !upNextSuppressed),
-            delaySeconds: awaitingSceneBoundary ? 0 : autoSkipDelaySeconds
+            delaySeconds: awaitingSceneBoundary ? 0 : autoSkipKinds.delay(for: skip, configured: autoSkipDelaySeconds)
         )
         if case .skip(_, let target, _) = decision, let skip {
             DiagnosticsLog.log(
@@ -14930,10 +15240,8 @@ struct PlayerScreen: View {
             Button {
                 row.apply()
                 refreshSoon()
-                // After a one-shot pick (a track, quality, source, chapter, speed, aspect) close the
-                // panel so the user lands back on the video. Otherwise recompute the open panel's rows
-                // in place so checkmarks + readouts stay honest. apply() may have navigated into a
-                // sub-panel via a "›" row, in which case `panel` is now that sub-panel and we refresh it.
+                // A source or quality may still need a movie file. Only switchStream
+                // can close that picker on success. An early close cancels the lookup.
                 if !row.detail.hasSuffix("›"), let open = panel, open.dismissesAfterPick {
                     close()
                 } else if let open = panel {
@@ -15659,7 +15967,7 @@ struct PlayerScreen: View {
             }
             guard let groups = await EpisodeSourceCollection.collect(seriesID: target.libraryId, videoID: target.videoId,
                 season: target.season, episode: target.episode, title: target.name,
-                providers: owner.providers(seriesID: target.libraryId, videoID: target.videoId), wantedAddon: choice.addon, deadline: deadline,
+                providers: owner.providers(seriesID: target.libraryId, videoID: target.videoId, preferring: choice), wantedAddon: choice.addon, deadline: deadline,
                 isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return }
             // Preserve a prepared winner if alternatives are unavailable; never clear a usable selected row.
             if !groups.isEmpty {
@@ -15850,7 +16158,7 @@ struct PlayerScreen: View {
         let groups = currentSourceGroups
         if groups.isEmpty { return [Row(label: "Loading sources…", isHeader: true)] }
         var rs: [Row] = []
-        if !StreamRanking.resolutionOptions(groups).isEmpty {
+        if StreamRanking.hasResolutionOption(groups) {
             rs.append(Row(label: "Quality", detail: "›",
                           accessibilityHint: "Choose a quality and keep the current playback position") {
                 openPanel(.quality)
@@ -15955,6 +16263,7 @@ struct PlayerScreen: View {
     }
 
     private func openPanel(_ p: Panel) {
+        if panel?.isSourcePicker == true, panel != p { movieFiles.cancel() }
         hideTask?.cancel(); hideTask = nil
         refreshTracks()
         if p == .info { infoRows = coordinator.player?.playbackStats() ?? [] }
@@ -16812,31 +17121,172 @@ private extension View {
 }
 #endif
 
-#if os(iOS)
-/// AirPlay route picker styled to match the player's circular icon buttons. iOS only (macOS handles AirPlay
-/// at the system level; there is no AVRoutePickerView there). Lets the user start AirPlay from the player
-/// overlay instead of only Control Center; the AVPlayer/HLS path mirrors video, libmpv routes audio.
-struct AirPlayRoutePickerButton: View {
+#if os(iOS) || os(macOS)
+private extension AirPlayVideoPolicy.Output {
+    var label: LocalizedStringKey {
+        switch self {
+        case .local: "Video on this device"
+        case .audioOnly: "AirPlay audio only"
+        case .mirrored: "Screen mirroring"
+        case .captured: "Screen recording or mirroring"
+        case .externalVideo: "Video on external display"
+        case .restricted: "This display can’t show protected video. Choose another display or play on this device."
+        }
+    }
+
+    @MainActor static func current(_ player: AVPlayer?, mirrored: Bool = false,
+                                   audio: Bool = false, captured: Bool = false) -> Self {
+        AirPlayVideoPolicy.output(
+            videoReady: player?.allowsExternalPlayback == true && player?.currentItem?.status == .readyToPlay,
+            externalPlayback: player?.isExternalPlaybackActive == true,
+            protectionBlocked: player?.currentItem != nil && player?.isOutputObscuredDueToInsufficientExternalProtection == true,
+            mirrored: mirrored, airPlayAudio: audio, captured: captured)
+    }
+}
+
+/// Read display and sound routing only while the options panel is visible, on all engines.
+/// A route change must never start a new player, move the clock or send a media address.
+private struct AirPlayOutputStatus: View {
+    let player: AVPlayer?
+
     var body: some View {
-        AirPlayPickerRepresentable()
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let display = displayState
+            let output = AirPlayVideoPolicy.Output.current(player, mirrored: display.mirrored,
+                                                           audio: airPlayAudio, captured: display.captured)
+            Text(output.label).font(.subheadline.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel("Playback output")
+                .accessibilityValue(Text(output.label))
+        }
+    }
+
+    #if os(iOS)
+    private var airPlayAudio: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
+    }
+
+    private var displayState: (mirrored: Bool, captured: Bool) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .filter { $0.activationState == .foregroundActive && $0.keyWindow != nil }
+        guard scenes.count == 1, let local = scenes.first else { return (false, false) }
+        // With no second scene, capture can mean either recording or a passive mirror.
+        let mirror = UIApplication.shared.openSessions.contains {
+            ($0.scene as? UIWindowScene)?.screen.mirrored === local.screen
+        }
+        if #available(iOS 17, *) {
+            return (mirror, local.traitCollection.sceneCaptureState == .active)
+        }
+        return (mirror, local.screen.isCaptured)
+    }
+    #else
+    private var displayState: (mirrored: Bool, captured: Bool) {
+        guard let screen = NSApp.mainWindow?.screen ?? NSApp.keyWindow?.screen,
+              let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return (false, false) }
+        return (CGDisplayIsInMirrorSet(id.uint32Value) != 0, false)
+    }
+
+    private var airPlayAudio: Bool {
+        func read(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                  uid: UnsafeRawPointer? = nil) -> UInt32? {
+            var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            var value: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            let count = uid == nil ? 0 : UInt32(MemoryLayout<CFString>.size)
+            guard AudioObjectGetPropertyData(object, &address, count, uid, &size, &value) == noErr else { return nil }
+            return value
+        }
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        let device: AudioDeviceID?
+        if let selected = player?.audioOutputDeviceUniqueID {
+            var uid = selected as CFString
+            device = withUnsafePointer(to: &uid) { read(system, kAudioHardwarePropertyTranslateUIDToDevice, uid: $0) }
+        } else {
+            device = read(system, kAudioHardwarePropertyDefaultOutputDevice)
+        }
+        guard let device, device != kAudioObjectUnknown else { return false }
+        return read(device, kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeAirPlay
+    }
+    #endif
+}
+
+/// Never obscure a local or mirrored picture with the full-screen external-video message.
+private struct AirPlayVideoOverlay: View {
+    let player: AVPlayer
+    let item: AVPlayerItem
+    @State private var output: AirPlayVideoPolicy.Output = .local
+
+    var body: some View {
+        let visible = output == .externalVideo || output == .restricted
+        VStack(spacing: 8) {
+            Image(systemName: output == .restricted ? "exclamationmark.triangle" : "airplayvideo")
+                .font(.largeTitle).accessibilityHidden(true)
+            Text(output.label).font(.headline).multilineTextAlignment(.center)
+        }
+        .padding()
+        .opacity(visible ? 1 : 0)
+        .accessibilityHidden(!visible)
+        .onReceive(player.publisher(for: \.isExternalPlaybackActive)
+            .combineLatest(player.publisher(for: \.allowsExternalPlayback),
+                           player.publisher(for: \.isOutputObscuredDueToInsufficientExternalProtection),
+                           item.publisher(for: \.status))
+            .receive(on: DispatchQueue.main)) { _ in
+                output = player.currentItem === item ? .current(player) : .local
+            }
+    }
+}
+#endif
+
+#if os(macOS)
+private struct MacAirPlayRoutePicker: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.isRoutePickerButtonBordered = false
+        picker.player = player
+        return picker
+    }
+
+    func updateNSView(_ picker: AVRoutePickerView, context: Context) {
+        if picker.player !== player { picker.player = player }
+    }
+
+    static func dismantleNSView(_ picker: AVRoutePickerView, coordinator: ()) {
+        picker.player = nil
+    }
+}
+#endif
+
+#if os(iOS)
+struct AirPlayRoutePickerButton: View {
+    var video = true
+
+    var body: some View {
+        AirPlayPickerRepresentable(video: video)
             .frame(width: 44, height: 44)
             // Keep AVRoutePickerView as the native interaction surface, but give its clear wrapper the
             // same player-owned glass face as sibling controls. The material is clipped to the Circle;
             // the route picker behavior and VoiceOver label remain native.
             .playerControlSurface(in: Circle())
-            .accessibilityLabel("AirPlay")
+            .accessibilityLabel(video ? "AirPlay video and audio" : "AirPlay audio")
     }
 }
 
 private struct AirPlayPickerRepresentable: UIViewRepresentable {
+    let video: Bool
+
     func makeUIView(context: Context) -> AVRoutePickerView {
         let v = AVRoutePickerView()
         v.tintColor = .white
-        v.prioritizesVideoDevices = true
+        v.prioritizesVideoDevices = video
         v.backgroundColor = .clear
         return v
     }
-    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        uiView.prioritizesVideoDevices = video
+    }
 }
 #endif
 

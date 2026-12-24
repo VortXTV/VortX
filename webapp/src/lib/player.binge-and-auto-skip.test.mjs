@@ -36,6 +36,7 @@ let now = Date.UTC(2026, 11, 13, 21, 0, 0);
 Date.now = () => now;
 
 const store = new Map();
+globalThis.sessionStorage = { getItem: () => null };
 globalThis.localStorage = {
   getItem: (k) => (store.has(k) ? store.get(k) : null),
   setItem: (k, v) => store.set(k, String(v)),
@@ -612,6 +613,86 @@ async function intoIntro(options = {}) {
   v.dispatchEvent(new FakeEvent("timeupdate"));
   return v;
 }
+
+function storageChange(key) {
+  window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+}
+
+async function skipViewerFixture(t) {
+  const profiles = await import("./profiles.ts");
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const id = profiles.activeProfileId();
+  const slot = viewerLocal("auto-skip-kinds");
+  assert.equal(slot?.id, id);
+  t.after(() => {
+    player.close();
+    store.delete(slot.key);
+  });
+  return { id, profiles, slot, viewerLocal };
+}
+
+for (const kind of ["intro", "recap", "credits", "preview"]) {
+  test("unrelated skip switches preserve four seconds of " + kind + " countdown", async t => {
+    const { slot } = await skipViewerFixture(t);
+    const late = kind === "credits" || kind === "preview";
+    const segment = { kind, start: late ? 1300 : 30, end: late ? 1360 : 90 };
+    const v = await playEpisode("Switch-" + kind, { segments: [segment] });
+    v.paused = false;
+    v.currentTime = segment.start + 10;
+    v.dispatchEvent(new FakeEvent("timeupdate"));
+    playFor(4);
+    assert.match($("pl-skipseg").textContent, /in 1s$/);
+    store.set(slot.key, JSON.stringify({ [kind === "recap" ? "intro" : "recap"]: false }));
+    storageChange(slot.key);
+    assert.match($("pl-skipseg").textContent, /in 1s$/, "the pending countdown is still visible");
+    playFor(1);
+    assert.equal(v.currentTime, segment.end);
+  });
+}
+
+test("a renamed profile still receives skip opt-outs and restarts only the affected countdown", async t => {
+  const { id, profiles, slot } = await skipViewerFixture(t);
+  const v = await intoIntro();
+  playFor(4);
+  profiles.updateProfileMeta(id, { name: "Same viewer" });
+  storageChange("vortx.web.profiles.v1");
+  assert.equal(slot.current(), false, "the old control was retired");
+  store.set(slot.key, JSON.stringify({ intro: false }));
+  storageChange(slot.key);
+  assert.equal($("pl-skipseg").textContent, "Skip Intro");
+  assert.equal($("pl-skipseg-cancel").hidden, true);
+  playFor(2);
+  assert.equal(v.currentTime, 46);
+  store.delete(slot.key);
+  storageChange(slot.key);
+  assert.equal($("pl-skipseg").textContent, "Skip Intro in 5s");
+  playFor(4);
+  assert.equal(v.currentTime, 50);
+  playFor(1);
+  assert.equal(v.currentTime, INTRO.end);
+});
+
+test("a mounted player never adopts another viewer's skip switches", async t => {
+  const { id, profiles, slot, viewerLocal } = await skipViewerFixture(t);
+  store.set(slot.key, JSON.stringify({ intro: false }));
+  const v = await intoIntro();
+  assert.equal($("pl-skipseg").textContent, "Skip Intro");
+  const other = profiles.addProfile("Other skip viewer", "moon");
+  const different = viewerLocal("auto-skip-kinds");
+  assert.equal(different?.id, other.id);
+  t.after(() => {
+    store.delete(different.key);
+    profiles.setActiveProfile(id);
+    profiles.deleteProfile(other.id);
+  });
+  store.set(different.key, JSON.stringify({ intro: true }));
+  storageChange(different.key);
+  store.delete(slot.key);
+  storageChange(slot.key);
+  assert.equal($("pl-skipseg").textContent, "Skip Intro");
+  playFor(6);
+  assert.equal(v.currentTime, 46);
+});
 
 for (const kind of ["intro", "recap", "credits", "preview"]) {
   for (const delay of [0, 5]) {

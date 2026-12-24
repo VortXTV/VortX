@@ -31,6 +31,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -48,6 +49,7 @@ import com.vortx.android.model.MediaType
 import com.vortx.android.model.Episode
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.downloads.downloadedEpisode
+import com.vortx.android.downloads.captureDownloadedSelection
 import com.vortx.android.downloads.openDownloadedPlayback
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
@@ -74,6 +76,7 @@ import com.vortx.android.ratings.VortXRatingsClient
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.randompick.RandomEpisodePickControls
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
+import com.vortx.android.ui.screens.AutoWatchWhenReady
 import com.vortx.android.ui.screens.launchDetailShare
 import com.vortx.android.ui.screens.resolvedDetailPlayback
 import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_TV_LIMIT
@@ -192,6 +195,14 @@ fun TvDetailScreen(
     focusWatchWhenReady: Boolean = false,
     partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
 ) {
+    DisposableEffect(viewModel, autoWatch, partyRoom) {
+        viewModel.browsingMovie = !autoWatch
+        viewModel.moviePartyActive = partyRoom?.session?.let { it::activeRoom }
+        onDispose {
+            viewModel.browsingMovie = false
+            viewModel.moviePartyActive = null
+        }
+    }
     val metaState by viewModel.meta.collectAsStateWithLifecycle()
     val streamsState by viewModel.streams.collectAsStateWithLifecycle()
     val playback by viewModel.playback.collectAsStateWithLifecycle()
@@ -220,7 +231,8 @@ fun TvDetailScreen(
     }
     val playDownloaded: (DownloadRecord) -> Unit = { record ->
         val onReady = onPlayDownloaded
-        if (onReady != null && beginDetailInteraction()) {
+        val selection = captureDownloadedSelection()
+        if (onReady != null && selection != null && beginDetailInteraction()) {
             partyRoom?.markManual(record.videoId)
             viewModel.abandonPlaybackRoute()
             val preference = launchEnginePreference
@@ -228,7 +240,7 @@ fun TvDetailScreen(
                 it.id == record.videoId && it.season == record.season && it.episode == record.episode
             }?.title
             downloadLaunch = detailScope.launch {
-                val local = openDownloadedPlayback(downloadContext, record, episodeTitle)
+                val local = openDownloadedPlayback(downloadContext, record, selection, episodeTitle)
                 if (local != null && viewModel.isRouteAdmissionCurrent()) onReady(local, preference)
             }
         }
@@ -288,11 +300,10 @@ fun TvDetailScreen(
 
     // Consume before dispatch; the immutable request admission also stays attached to the resolver.
     val resolving = playback is Playback.Resolving
-    val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
-    LaunchedEffect(autoWatch, metaState, streamsState, resolving, serverProgress?.pending) {
-        if (!autoWatch || resolving || metaState !is UiState.Success || viewModel.bestSource() == null) return@LaunchedEffect
-        if (!onAutoWatchConsumed()) return@LaunchedEffect
-        beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
+    if (autoWatch) {
+        AutoWatchWhenReady(viewModel, metaState, streamsState, resolving, onAutoWatchConsumed) {
+            beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
+        }
     }
 
     val colors = VortXTheme.colors
@@ -393,10 +404,11 @@ private fun TvDetailContent(
         TvSeriesWatchAction(viewModel, detail, onManualAction)
     } else null
     val initialFocus = remember(detail.id) { TvDetailInitialFocus(preferWatch = focusWatchWhenReady) }
-    val hasSources = !detail.hasEpisodeChoices && (streamsState as? UiState.Success)?.data?.any { it.streams.isNotEmpty() } == true
+    val manualMovieRowsOnly by viewModel.manualMovieRowsOnly.collectAsStateWithLifecycle()
+    val hasSources = !manualMovieRowsOnly && !detail.hasEpisodeChoices && (streamsState as? UiState.Success)?.data?.any { it.streams.isNotEmpty() } == true
     val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
     val watchEnabled = hasSources && playback !is Playback.Resolving && serverProgress?.pending != true
-    val hasTrailer = detail.trailerYouTubeId != null
+    val hasTrailer = detail.hasManualTrailer
     val trailerModifier = if (hasTrailer) Modifier.focusRequester(secondaryFocus) else Modifier
     val saveModifier = if (hasTrailer) Modifier else Modifier.focusRequester(secondaryFocus)
     val scope = rememberCoroutineScope()
@@ -478,7 +490,7 @@ private fun TvDetailContent(
     // not the shared ViewModel -- the credits fetch is view-local on iOS/tvOS too). Credits come from VortX's
     // keyless, signed catalog edge, keyed off the meta's imdb id and reset per title.
     var personTarget by remember(detail.id) { mutableStateOf<PersonSeed?>(null) }
-    var castMembers by remember(detail.id) { mutableStateOf<List<CastMember>>(emptyList()) }
+    var castMembers by remember(detail.id, detail.type) { mutableStateOf<List<CastMember>>(emptyList()) }
     LaunchedEffect(detail.id, detail.type) {
         castMembers = emptyList()
         if (detail.id.startsWith("tt")) {
@@ -616,10 +628,17 @@ private fun TvDetailContent(
                 Spacer(Modifier.height(TvDimens.rowGap))
 
                 val resolving = playback is Playback.Resolving
+                val manualWait by viewModel.usenetWatchWait.collectAsStateWithLifecycle()
+                val usenetWait = manualWait?.takeIf { resolving }
                 val isResume = ((detail.libraryItem?.timeOffsetMs) ?: 0L) > 0L
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TvPlayButton(
-                        label = if (resolving) "Starting…" else if (isResume) "Resume" else "Watch",
+                        label = when {
+                            usenetWait != null -> "Usenet…"
+                            resolving -> "Starting…"
+                            isResume -> "Resume"
+                            else -> "Watch"
+                        },
                         enabled = hasSources && !resolving,
                         onClick = { beginPlayback { viewModel.playBest() } },
                         focusRequester = playFocus,
@@ -633,9 +652,7 @@ private fun TvDetailContent(
                         TvPlayButton(label = "Play Downloaded", enabled = true, onClick = { playDownloaded(record) })
                     }
                     Spacer(Modifier.width(VortXTheme.spacing.sm))
-                    // Trailer sits beside Watch with its clapperboard, as on Apple TV: free 1080p from the user's
-                    // own IP via the client resolver (worker fallback on a miss), through the shared player latch.
-                    // Still the first focus fallback while Watch waits for sources.
+                    // Either manual trailer is the first focus fallback while Watch waits for sources.
                     if (hasTrailer) {
                         TvFilterChip(
                             label = "Trailer",
@@ -662,6 +679,34 @@ private fun TvDetailContent(
                             modifier = Modifier.height(28.dp).width(28.dp),
                         )
                     }
+                }
+
+                if (usenetWait != null) {
+                    Spacer(Modifier.height(VortXTheme.spacing.sm))
+                    val stopFocus = remember { FocusRequester() }
+                    LaunchedEffect(usenetWait) {
+                        withFrameNanos { }
+                        if (viewModel.usenetWatchWait.value === usenetWait && viewModel.isRouteAdmissionCurrent()) {
+                            runCatching { stopFocus.requestFocus() }
+                        }
+                    }
+                    TvFilterChip(
+                        label = "Stop waiting",
+                        stateDescription = "Preparing Usenet",
+                        modifier = Modifier.focusRequester(stopFocus),
+                        idleAlpha = VortXGlass.sourceFillAlpha,
+                        selected = false,
+                        onClick = {
+                            if (viewModel.stopWaitingForUsenet(usenetWait) && focusRestoreEpisodeId == null) {
+                                scope.launch {
+                                    withFrameNanos { }
+                                    if (viewModel.playback.value is Playback.Idle && viewModel.isRouteAdmissionCurrent()) {
+                                        runCatching { playFocus.requestFocus() }
+                                    }
+                                }
+                            }
+                        },
+                    )
                 }
 
                 com.vortx.android.party.WatchPartyDetailActions(

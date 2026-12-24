@@ -2,7 +2,8 @@ import type { Addon, MetaItem } from "./types";
 import { CINEMETA_URL, loadAddon, type CommunityReview } from "./addon";
 import * as profileStore from "./profiles";
 import { BADGE_KEYS } from "./sourceBadgeSettings";
-import { nativeAddonIdentity, watchOrderUnresolved, type NativeMediaItem, type NativeSyncProjection } from "./nativeSyncProjection";
+import { nativeAddonIdentity, nativeWatchHistory, watchOrderUnresolved, type NativeMediaItem, type NativeSyncProjection } from "./nativeSyncProjection";
+import { historyArchive } from "./watchHistoryDevice";
 import {
   canonicalPlaybackIdentity,
   continueWatchingIdentityKeys,
@@ -417,7 +418,7 @@ function mediaTarget(selected = profileStore.selectedStorageProfile(true)) {
   const scope = selected.owner ? "" : selected.id;
   const key = (base: string) => view && profile ? nativeProfileKey(base, view.scope, profile.id, profile.binding)
     : scopedBaseKey(base, scope);
-  return { key, profile, scope, binding: profile?.binding, kids: selected.kids };
+  return { id: selected.id, key, profile, scope, binding: profile?.binding, kids: selected.kids };
 }
 
 export function hasWatchClockWarning(): boolean {
@@ -716,6 +717,35 @@ function rememberHomeProgress(key: string, rows: CWEntry[]): void {
   homeProgress.set(key, proofs);
 }
 
+/** Files have a separate, device-only collection. Nothing in a file becomes a playback,
+ *  progress, Library, Watchlist or account edit. Received account history is read-only. */
+export function openWatchHistory(id: string, binding?: string, mounted: () => boolean = () => true) {
+  function viewer(account?: string) {
+    const selected = sourcePreferenceProfile(account);
+    if (!selected || !nativeProjection) return selected;
+    const profile = nativeProjection.profiles.find(row => row.id === selected.id);
+    return profile && nativeWatchHistory(profile) ? selected : null;
+  }
+  return historyArchive(id, binding, viewer, () => {
+    const target = mediaTarget(profileStore.selectedStorageProfile());
+    if (!target || target.id !== id || target.binding !== binding || target.kids) return null;
+    const { profile, key } = target;
+    const native = profile ? nativeWatchHistory(profile) : null;
+    if (profile && !native) return null;
+    const entries = [...(native?.entries ?? [])];
+    const known = homeProgress.get(key(CW_KEY));
+    for (const row of rawCW(target)) {
+      // Shared historical browser keys have no owner evidence after reload.
+      if (row.nativeAccepted || (!profile && known?.get(row.resumeId) !== progressProof(row))) continue;
+      entries.push({ type: row.type, metaId: row.id, videoId: row.resumeId, title: row.name || row.id,
+        at: Math.floor(row.updatedAt / 1000), watched: false, offsetMs: Math.round(row.position * 1000),
+        durationMs: Math.round(row.duration * 1000), timesWatched: 0 });
+    }
+    return { entries, skipped: native?.skipped ?? 0, retired: native?.retired ?? new Map<string, number>(),
+      canonical: native?.canonical };
+  }, mounted);
+}
+
 /** Every stored progress entry (one per played id), most-recently-watched first. */
 function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>): CWEntry[] {
   if (nativeBlockedScope || !target) return [];
@@ -724,14 +754,6 @@ function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>): CWE
     if (profile.pending || profile.locked || profile.kids) return [];
     const view = nativeProjection!;
     const localTombstones = readCWTombstones(keyFor(CW_TOMBSTONE_KEY));
-    const tombstones: CWTombstone[] = [...localTombstones,
-      ...(view.watchRemovalsByProfile[profile.id] ?? []).map((row) => {
-        const played = canonicalPlaybackIdentity(row.resumeId, row.type);
-        const episode = played && !continueWatchingIdentityKeys({ id: row.id, type: row.type }).has(played)
-          ? episodeFinishKeys(row, row.resumeId) : new Set<string>();
-        const keys = episode.size ? episode : continueWatchingIdentityKeys({ ...row, aliases: [row.resumeId, ...row.aliases] });
-        return { keys: [...keys], removedAt: row.removedAt };
-      })];
     const scope = profile.main ? "" : profile.id;
     const pending = nativePending().progress[scope];
     const pendingRemovals = pending?.tombstones ?? [];
@@ -768,6 +790,15 @@ function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>): CWE
     // Older writes copied the entire rail into local storage. A native-only row is
     // authoritative only while it still appears in the current account projection.
     const local = readCWKey(keyFor(CW_KEY), keyFor(CW_TOMBSTONE_KEY)).filter(row => !row.nativeAccepted);
+    // Only browser positions need the native removal history. Synced entries already applied it.
+    const tombstones: CWTombstone[] = local.length ? [...localTombstones,
+      ...(view.watchRemovalsByProfile[profile.id] ?? []).map((row) => {
+        const played = canonicalPlaybackIdentity(row.resumeId, row.type);
+        const episode = played && !continueWatchingIdentityKeys({ id: row.id, type: row.type }).has(played)
+          ? episodeFinishKeys(row, row.resumeId) : new Set<string>();
+        const keys = episode.size ? episode : continueWatchingIdentityKeys({ ...row, aliases: [row.resumeId, ...row.aliases] });
+        return { keys: [...keys], removedAt: row.removedAt };
+      })] : [];
     for (const row of [...remote, ...local, ...queued]) {
       const key = canonicalPlaybackIdentity(row.resumeId, row.type) ?? row.resumeId;
       const dirty = queued.includes(row);
@@ -806,12 +837,15 @@ export function cwPosition(resumeId: string): number {
   );
 }
 
-/** The saved watched FRACTION (0..1) for a played id, or 0 if none / unknown duration. */
-export function cwProgress(resumeId: string): number {
-  const e = rawCW().find(
-    (entry) => canonicalPlaybackIdentity(entry.resumeId, entry.type) === canonicalPlaybackIdentity(resumeId, entry.type),
-  );
-  return e && e.duration > 0 ? Math.min(1, e.position / e.duration) : 0;
+/** Read once per season render. Keep exact episode ids and the most recent matching position. */
+export function cwProgressForEpisodes(resumeIds: readonly string[]): number[] {
+  const entries = rawCW();
+  return resumeIds.map((id) => {
+    const e = entries.find(
+      (entry) => canonicalPlaybackIdentity(entry.resumeId, entry.type) === canonicalPlaybackIdentity(id, entry.type),
+    );
+    return e && e.duration > 0 ? Math.min(1, e.position / e.duration) : 0;
+  });
 }
 
 /** The PLAYED id to resume for a title (e.g. the last-watched episode id of a series), or null if the
@@ -940,6 +974,17 @@ export function recordProgress(
     const removal = { keys: [...removalKeys], removedAt: Date.now() };
     persistCW(key(CW_KEY), current.filter((row) => !isTombstoned(row, [removal])));
     writeCWTombstone(key(CW_TOMBSTONE_KEY), removalKeys, removal.removedAt);
+    // A file import never triggers this path. Only an actual end and explicit consent can add a completion.
+    if (!target.kids && position >= duration && (item.type === "movie" || item.type === "series")) {
+      try {
+        // The old player can close as soon as this event returns. Across the storage lock,
+        // recheck the viewer who accepted the end, independently of that player's lifetime.
+        const history = admitted() ? openWatchHistory(target.id, binding) : null;
+        void history?.complete({ type: item.type, metaId: item.id, videoId: resumeId, title: item.name || item.id,
+          watchedAt: new Date(removal.removedAt).toISOString(), watched: true, offsetMs: 0,
+          durationMs: Math.round(duration * 1000), timesWatched: 1 }, captureProgressAdmission()).catch(() => {});
+      } catch { /* File storage must not interrupt playback or its existing progress write. */ }
+    }
     cwSyncPusher?.({ scope, binding, removal });
     if (typeof window !== "undefined") window.dispatchEvent?.(new Event("vortx:progress-removed"));
     return;
@@ -1187,6 +1232,23 @@ const BACKUP_KEYS = [
   "vortx.web.recent.v1",
 ];
 
+// Browser permissions never travel in a backup. Restore only explicit choices from the
+// destination's own settings snapshot. Missing or damaged local values default to off.
+function keepBrowserPermissions(settings: object, previous: string | null = null): void {
+  const target = settings as Record<string, unknown>;
+  let local: Record<string, unknown> = {};
+  if (previous) {
+    try {
+      const saved = JSON.parse(previous);
+      if (saved && typeof saved === "object" && !Array.isArray(saved)) local = saved;
+    } catch { /* No usable local choice. */ }
+  }
+  for (const key of ["onlineSkipSuggestions", "trailerAutoplayAllowed", "trailerAutoplaySound"]) {
+    if (Object.prototype.hasOwnProperty.call(local, key) && typeof local[key] === "boolean") target[key] = local[key];
+    else delete target[key];
+  }
+}
+
 /** Serialize the local data (settings, add-ons, library, continue-watching, recent) to a JSON string.
  *  Metadata API keys (MDBList/TMDB) are REDACTED so the plaintext file is safe to store/share - they are
  *  re-enterable after restore. Add-on transport URLs can also embed debrid keys, so the file is flagged
@@ -1205,6 +1267,7 @@ export function exportBackup(): string {
   let redactedKeys = false;
   const settings = data["vortx.web.settings.v1"];
   if (settings && typeof settings === "object" && !Array.isArray(settings)) {
+    keepBrowserPermissions(settings);
     for (const k of ["mdblistKey", "tmdbKey"] as const) {
       if ((settings as Record<string, unknown>)[k]) {
         (settings as Record<string, unknown>)[k] = "";
@@ -1275,6 +1338,10 @@ export function importBackup(json: string): boolean {
     for (const key of keys) writes[key] = JSON.stringify(data[key]);
     const changes = Object.entries(writes).map(([key, next]) => ({ key, previous: localStorage.getItem(key), next }));
     for (const change of changes) {
+      if (change.key === "vortx.web.settings.v1" && settings && typeof settings === "object") {
+        keepBrowserPermissions(settings, change.previous);
+        change.next = JSON.stringify(settings);
+      }
       touched.push(change);
       localStorage.setItem(change.key, change.next);
     }

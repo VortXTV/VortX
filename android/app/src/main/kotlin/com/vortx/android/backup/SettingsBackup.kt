@@ -158,6 +158,7 @@ object SettingsBackup {
         "vortx.streams.savedQuickFilters.",
         // Measured playback limits are specific to this device, account and profile.
         "vortx.streams.sourceLimits.",
+        "vortx.autoSkipIntro.", "vortx.autoSkipRecap.",
         // Per-profile next episodes this device prepared for Up next (PreparedEpisodePickStore); Apple lists the same.
         "stremiox.preparedEpisodePick.",
     )

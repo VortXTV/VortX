@@ -31,7 +31,8 @@ const hub = read('app/SourcesShared/CollectionsHubModel.swift');
 const models = read('app/SourcesShared/CoreModels.swift');
 const declarations = [block(hub, 'enum HubTarget:'),
   block(read('app/SourcesShared/CatalogPreferences.swift'), 'enum HubCategoryKey'),
-  block(models, 'struct CoreMeta:'), block(models, 'struct CoreLink:')];
+  block(models, 'struct CoreMeta:'), block(models, 'struct CoreLink:'),
+  `enum CoreMetaItem { ${block(models, 'struct Credit: Equatable, Sendable {')} }`];
 const current = read('app/SourcesTV/SearchView.swift');
 writeFileSync(`${dir}/field-model.swift`, `import Combine\nimport Foundation\n@MainActor\n${block(current, 'private final class TVSearchFieldModel:')}\n`);
 for (const variant of baseline ? ['baseline', 'current'] : ['current']) {

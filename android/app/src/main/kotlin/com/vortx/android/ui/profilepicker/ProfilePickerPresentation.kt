@@ -6,8 +6,18 @@ import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -16,17 +26,30 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
+import com.vortx.android.profile.UserProfile
+import com.vortx.android.ui.theme.VortXAccents
+import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXMotion
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.CancellationException
@@ -49,6 +72,74 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+
+/** The badge sits outside the clipped artwork and stays clear of even a compact monogram. */
+@Composable
+internal fun ProfilePickerAvatar(
+    profile: UserProfile,
+    isActive: Boolean,
+    side: Dp,
+    shape: Shape,
+    isTv: Boolean = false,
+) {
+    val accent = VortXAccents.byId(profile.accentID).base
+    val baseAlpha = if (isTv && isActive) 0.72f else 0.48f
+    // A single avatar glyph scales within the face. The name below still uses the viewer's text size.
+    val hero = VortXTheme.type.hero
+    val glyph = with(LocalDensity.current) {
+        hero.copy(
+            fontSize = minOf(hero.fontSize.toDp(), side * 0.40f).toSp(),
+            lineHeight = minOf(hero.lineHeight.toDp(), side * 0.45f).toSp(),
+        )
+    }
+    Box(Modifier.size(side), contentAlignment = Alignment.Center) {
+        Box(
+            modifier = Modifier.matchParentSize().clip(shape)
+                .background(Brush.linearGradient(listOf(accent, accent.copy(alpha = baseAlpha)))),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(profile.avatar, style = glyph, maxLines = 1)
+        }
+        if (profile.hasPin || isActive) {
+            val badge = minOf(if (isTv) 34.dp else 30.dp, side * 0.32f)
+            Icon(
+                if (profile.hasPin) VortXIcons.lock else VortXIcons.checkmarkCircle,
+                contentDescription = if (profile.hasPin) "Locked" else "Active profile",
+                tint = Color.White,
+                modifier = Modifier.align(Alignment.BottomEnd).size(badge)
+                    .clip(CircleShape).background(VortXTheme.colors.canvas).padding(badge * 0.18f),
+            )
+        }
+    }
+}
+
+/** Keep feedback outside the scrollable roster so it never scrolls the focused profile away. */
+@Composable
+internal fun ProfilePickerColumn(
+    error: String?,
+    modifier: Modifier,
+    verticalArrangement: Arrangement.Vertical,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(Modifier.fillMaxSize()) {
+        Column(
+            modifier = modifier.weight(1f),
+            verticalArrangement = verticalArrangement,
+            horizontalAlignment = Alignment.CenterHorizontally,
+            content = content,
+        )
+        error?.let {
+            Text(
+                text = it,
+                style = VortXTheme.type.body.copy(color = Color.White),
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().background(VortXTheme.colors.canvas)
+                    .navigationBarsPadding().padding(horizontal = 24.dp, vertical = 12.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+    }
+}
 
 /**
  * The bounded, public artwork record used before a profile is selected. It intentionally contains no

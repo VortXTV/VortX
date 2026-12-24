@@ -27,9 +27,52 @@ enum SourceSettlementDecision: Equatable, Sendable {
     }
 }
 
+/// Wake a pending Watch request only after the list has committed a rank and its settlement
+/// together. An initial event covers an already-ready page. The 30-second page timeout is
+/// independent of the contributor deadline and never turns an incomplete rank into a receipt.
+@MainActor
+final class SourceSelectionUpdates {
+    private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
+
+    func observe(timeout: Duration = .seconds(30)) -> AsyncStream<Void> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        observers[id] = continuation
+        let deadline = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            self?.observers.removeValue(forKey: id)?.finish()
+        }
+        continuation.onTermination = { [weak self] _ in
+            deadline.cancel()
+            Task { @MainActor in self?.observers[id] = nil }
+        }
+        continuation.yield(())
+        return stream
+    }
+
+    func published() {
+        for observer in observers.values { observer.yield(()) }
+    }
+
+    deinit {
+        for observer in observers.values { observer.finish() }
+    }
+}
+
 enum SourceSettlementPolicy {
     /// Long enough for the measured 9-12 second aggregator tail, while still bounding a hung contributor.
     static let maximumWait: TimeInterval = 20
+
+    /// A saved movie or same-episode request can replace the displayed row in the
+    /// normal resolver, even after the URL, quality hint and progress have expired.
+    /// Match tvOS's broader service check so an invalid slot cannot fall through.
+    static func savedSourceMayOverrideWatch(
+        service: String?, infoHash: String?, url: String, blockedTorrent: Bool,
+        savedVideoID: String, episodeID: String?
+    ) -> Bool {
+        service != nil && infoHash?.isEmpty == false && !blockedTorrent
+            && (episodeID == nil || episodeID == savedVideoID) && URL(string: url)?.isFileURL != true
+    }
 
     static func decide(
         raw: SourceContributorSettlement,

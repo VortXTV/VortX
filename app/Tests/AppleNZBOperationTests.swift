@@ -6,6 +6,14 @@ private final class Owner: @unchecked Sendable {
     func invalidate() { lock.withLock { current = false } }
     func check() -> Bool { lock.withLock { current } }
 }
+#if NZB_OPERATION_FIXTURE && !NZB_WARM_CAPTURE_BASELINE
+private final class ProgressRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var steps = [PlaybackPreparationState.Step]()
+    func append(_ step: PlaybackPreparationState.Step) { lock.withLock { steps.append(step) } }
+    var recorded: [PlaybackPreparationState.Step] { lock.withLock { steps } }
+}
+#endif
 private final class CloseCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var value = 0
@@ -68,6 +76,63 @@ extension UsenetNodeClient {
         #endif
     }
 
+    #if NZB_OPERATION_FIXTURE && !NZB_WARM_CAPTURE_BASELINE
+    static func checkDirectResolution(_ check: (Bool, String) -> Void) async {
+        let cache = FixtureEvidenceCache()
+        let coordinator = CoordinatorFixture()
+        var direct = FixtureStream(usenetURLs: [], usenetServers: [], fileIdx: nil, fileMustInclude: nil)
+        direct.url = "https://fixture.invalid/direct.m3u8"
+        let watch = await coordinator.resolveFirstPlayable(candidates: [direct], cachedHashes: [],
+            labeledBest: direct, confirmedService: nil, permitsProviderCreate: false)
+        let stale = await coordinator.resolveFirstPlayable(candidates: [], cachedHashes: [],
+            labeledBest: direct, confirmedService: nil, permitsProviderCreate: false)
+        check(watch.permitsFallback && !stale.permitsFallback, "Watch still requires the labelled direct row")
+        for manual in [false, true] {
+            let ref = await coordinator.resolvedPlaybackRef(for: direct, providerEvidence: cache.providerEvidence(for: direct),
+                                                             permitsProviderCreate: manual)
+            check(ref == nil, "direct URL remains the player's input for " + (manual ? "manual selection" : "Watch"))
+        }
+        let entries = await coordinator.resolverEntries
+        print("Direct selection: 2 requests, \(entries) coordinator entries, \(cache.snapshotReads) provider snapshots")
+        check(entries == 0 && cache.snapshotReads == 0, "direct selection avoids provider snapshots and coordinator work")
+
+        var torrent = direct
+        torrent.url = nil
+        torrent.infoHash = "CACHED"
+        let evidence = cache.providerEvidence(for: torrent)
+        _ = await coordinator.resolvedPlaybackRef(for: torrent, providerEvidence: evidence)
+        let torrentEntries = await coordinator.resolverEntries
+        check(evidence?.service == .torBox && torrentEntries == entries + 1,
+              "cached torrent retains its exact provider and enters the resolver")
+        _ = await coordinator.resolvedPlaybackRef(for: direct, providerEvidence: evidence)
+        check(await coordinator.resolverEntries == torrentEntries, "mismatched evidence stays rejected at admission")
+
+        func checkBound(_ label: String, _ bind: (inout FixtureStream) -> Void) async {
+            var bound = direct
+            bind(&bound)
+            let before = await coordinator.resolverEntries
+            let evidence = cache.providerEvidence(for: bound)
+            let ref = await coordinator.resolvedPlaybackRef(for: bound, providerEvidence: evidence)
+            let after = await coordinator.resolverEntries
+            check(evidence == nil && ref == nil && after == before + 1, label + " retains normal checks")
+        }
+        await checkBound("mixed URL and hash") { $0.infoHash = "cached" }
+        await checkBound("installed service") { $0.installedServiceID = InstalledDebridAccess.unresolved }
+        await checkBound("server edition") { $0.mediaServerSelectionID = UUID() }
+        await checkBound("server route") { $0.mediaServerPlaybackURL = URL(string: "https://fixture.invalid/server") }
+        await checkBound("provider") { $0.vortxProvider = "jsplugin:fixture" }
+        await checkBound("community grant") { $0.communityPlaybackGrant = UUID() }
+        await checkBound("indexer evidence") { $0.indexerEvidence = .init(scope: Data(), provider: Data(), link: Data()) }
+        let beforeCancel = await coordinator.resolverEntries
+        let cancelled = await Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await coordinator.resolvedPlaybackRef(for: direct)
+        }.value
+        let afterCancel = await coordinator.resolverEntries
+        check(cancelled == nil && afterCancel == beforeCancel + 1, "cancelled direct selection keeps the cancellation check")
+    }
+    #endif
+
     static func main() async throws {
         var failed = 0
         var passed = 0
@@ -75,6 +140,22 @@ extension UsenetNodeClient {
             if value { passed += 1; print("PASS " + name) }
             else { failed += 1; print("FAIL " + name) }
         }
+        #if NZB_OPERATION_FIXTURE && !NZB_WARM_CAPTURE_BASELINE
+        await checkDirectResolution(check)
+        check(!DebridCoordinator.shouldRecordProviderFailure(URLError(.cancelled)),
+              "a stopped URL request does not penalize the provider")
+        check(!DebridCoordinator.shouldRecordProviderFailure(CancellationError()),
+              "cancelling a resolver is not a provider failure")
+        check(!DebridCoordinator.shouldRecordProviderFailure(DebridError.sessionChanged),
+              "a new account is not a provider failure")
+        let countedAfterStop = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return DebridCoordinator.shouldRecordProviderFailure(URLError(.networkConnectionLost))
+        }.value
+        check(!countedAfterStop, "a cancelled resolver ignores a late transport error")
+        check(DebridCoordinator.shouldRecordProviderFailure(URLError(.timedOut)),
+              "a real provider timeout still counts")
+        #endif
         #if !NZB_OPERATION_BASELINE
         let gib: Int64 = 1024 * 1024 * 1024
         check(UsenetDiskAllowance.bytes(stored: nil, freeDisk: 100 * gib) == nil,
@@ -627,7 +708,8 @@ extension UsenetNodeClient {
             let cloudBefore = await FixtureCloudResolver.shared.calls
             let selected = await watch.resolveFirstPlayable(candidates: [peer, row], cachedHashes: [],
                 cachedUsenetURLs: Set(peer.usenetURLs + row.usenetURLs), labeledBest: row,
-                confirmedService: .torBox, permitsProviderCreate: explicit)
+                confirmedService: .torBox, permitsProviderCreate: explicit,
+                tapOwner: UsenetLocalResolver.captureNativeOwner())
             let after = try await creates()
             let cloudAfter = await FixtureCloudResolver.shared.calls
             let allowed = await FixtureCloudResolver.shared.lastAllowCreate
@@ -638,6 +720,33 @@ extension UsenetNodeClient {
                   "Watch retries only its explicitly selected local row after a cloud miss: " + id)
             selected.winner?.ref.nativeUsenetLease?.close()
         }
+        // A queued request must stay with the viewer who pressed Watch, even
+        // when the profile changes before the resolver gets its first turn.
+        let tapOwner = UsenetLocalResolver.captureNativeOwner()
+        let priorProfile = ProfileStore.shared.activeID
+        let localBeforeSwitch = try await creates().count
+        let cloudBeforeSwitch = await FixtureCloudResolver.shared.calls
+        let pendingWatch = Task { @MainActor in
+            await coordinator.resolveFirstPlayable(candidates: [peer], cachedHashes: [],
+                cachedUsenetURLs: Set(peer.usenetURLs), labeledBest: peer,
+                confirmedService: .torBox, permitsProviderCreate: true, tapOwner: tapOwner)
+        }
+        let pendingNZB = Task { @MainActor in
+            await coordinator.resolveExplicitUsenetPlayback(for: peer, tapOwner: tapOwner)
+        }
+        ProfileStore.shared.activeID = UUID()
+        CoreBridge.shared.generation = UUID()
+        let retiredWatch = await pendingWatch.value
+        let retiredNZB = await pendingNZB.value
+        let localAfterSwitch = try await creates().count
+        let cloudAfterSwitch = await FixtureCloudResolver.shared.calls
+        check(retiredWatch.winner == nil && !retiredWatch.permitsFallback, "old Watch cannot resolve for the new viewer")
+        if case .failed = retiredNZB { check(true, "old NZB request is retired") }
+        else { check(false, "old NZB request is retired") }
+        check(localAfterSwitch == localBeforeSwitch && cloudAfterSwitch == cloudBeforeSwitch,
+              "queued requests make no local or cloud calls after a profile switch")
+        ProfileStore.shared.activeID = priorProfile
+        CoreBridge.shared.generation = UUID()
         let watchGate = FixtureWarmGate()
         await ProviderCircuitBreaker.shared.gateAdmission(watchGate)
         let beforeRetiredWatch = try await creates().count
@@ -684,8 +793,10 @@ extension UsenetNodeClient {
         // A stale marker: TorBox acknowledged a download that is still preparing. Own providers still play it.
         await FixtureCloudResolver.shared.setExistingJob(true)
         await FixtureCloudResolver.shared.setError(.notReady)
+        let existingSteps = ProgressRecorder()
         let markedPreparing = await ownProviders.resolveExplicitUsenetPlayback(for: stream, episode: .init(season: 0, episode: 4),
-                                                                               torBoxCachedUsenetURLs: Set(markedReady))
+            torBoxCachedUsenetURLs: Set(markedReady), onProgress: { existingSteps.append($0) })
+        check(existingSteps.recorded == [.existingDownload, .usenet], "the existing job is checked before local recovery")
         await FixtureCloudResolver.shared.setError(nil)
         await FixtureCloudResolver.shared.setExistingJob(false)
         if case .ready(let ref) = markedPreparing {
@@ -714,7 +825,10 @@ extension UsenetNodeClient {
         // after the resolver is rebuilt; later taps never start another download.
         let incompleteStream = FixtureStream(usenetURLs: ["https://fixture.invalid/segment-gap"],
                                           usenetServers: [], fileIdx: nil, fileMustInclude: nil)
-        let firstFallback = await ownProviders.resolveExplicitUsenetPlayback(for: incompleteStream)
+        let fallbackSteps = ProgressRecorder()
+        let firstFallback = await ownProviders.resolveExplicitUsenetPlayback(for: incompleteStream,
+            onProgress: { fallbackSteps.append($0) })
+        check(fallbackSteps.recorded == [.usenet, .checkingTorBox], "one local attempt followed by one TorBox check")
         let firstFallbackAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
         if case .ready(let ref) = firstFallback {
             check(ref.usenetRoute == .torBoxCloud && firstFallbackAllowedCreate == true,

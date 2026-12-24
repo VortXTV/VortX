@@ -58,6 +58,20 @@ class ViewerSubtitleFileTest {
         )
     }
 
+    @Test fun scriptHeadingsAndDialogueInsideATimedCueStayLiteral() {
+        val body = "Dialogue: left --> right\n[Events]\nDialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,quoted"
+        val text = "1\n00:00:01.000 --> 00:00:02.000\n$body"
+        for (prefix in listOf("", "WEBVTT\n\n")) {
+            val file = loaded((prefix + text).toByteArray())
+            assertEquals(if (prefix.isEmpty()) ViewerSubtitleFile.Format.SRT else ViewerSubtitleFile.Format.VTT, file.format)
+            assertEquals(listOf(TimedCue(1000, 2000, body)), file.cues)
+        }
+        assertEquals(ViewerSubtitleFile.Failure.UNREADABLE, refused("Dialogue: left --> right".toByteArray()))
+        val latin = "1\n00:00:01,000 --> 00:00:02,000\nCafé".toByteArray(Charsets.ISO_8859_1)
+        assertEquals(0, latin.size % 2)
+        assertEquals("Café", loaded(latin).cues.single().text)
+    }
+
     @Test fun aWebVttFileIsAcceptedAndEmittedAsPlainSrt() {
         val vtt = """
             WEBVTT Kind: captions
@@ -368,7 +382,9 @@ class ViewerSubtitleFileTest {
         // Opening the picker is not the viewer leaving the player: it never sends the player to picture-in-picture.
         assertTrue(screen.contains("addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION)"))
         // The row is offered only when the very intent the picker launches resolves on this device.
-        assertTrue(screen.contains("OpenableSubtitleDocument.createIntent(context, arrayOf(\"*/*\")).resolveActivity("))
+        val opener = screen.substringAfter("private object OpenableSubtitleDocument").substringBefore("private fun canPickSubtitleDocument")
+        assertTrue(opener.contains(".requireDocumentPicker(context)"))
+        assertTrue(screen.contains("OpenableSubtitleDocument.createIntent(context, arrayOf(\"*/*\"))"))
         assertTrue(screen.contains("rememberLauncherForActivityResult(OpenableSubtitleDocument)"))
         assertTrue(screen.contains("onAddSubtitleFile = if (ownSubtitlePickerAvailable)"))
         assertTrue(screen.contains("ViewerSubtitleFile.readCapped("))

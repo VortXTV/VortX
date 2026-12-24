@@ -2,6 +2,7 @@ package com.vortx.android.iptv
 
 import android.content.Context
 import android.view.KeyEvent
+import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
 import com.vortx.android.profile.LastStreamStore
@@ -86,15 +87,80 @@ object LiveTVLibraryPolicy {
     }
 }
 
-/** Channel numbers: each channel's place in the list, from 1, until a service sends real numbers. */
+/** Only the current lineup can tune a station. Keep missing stations' reservations separate. */
 object LiveChannelNumbers {
-    fun numbers(channels: List<LiveGuideChannel>): Map<String, Int> {
-        val result = LinkedHashMap<String, Int>()
-        channels.forEachIndexed { index, channel -> result.putIfAbsent(channel.key, index + 1) }
-        return result
+    class Lineup(
+        val byKey: Map<String, Int> = emptyMap(),
+        val byNumber: Map<Int, LiveGuideChannel> = emptyMap(),
+        val prefixes: Set<Int> = emptySet(),
+        val conflict: Boolean = false,
+        internal val reserved: Map<String, Int> = emptyMap(),
+    )
+
+    internal fun lineup(
+        channels: List<LiveGuideChannel>, previous: Map<String, Int> = emptyMap(), favourites: List<String> = emptyList(),
+    ): Lineup {
+        val rows = linkedMapOf<String, LiveGuideChannel>()
+        val claims = mutableMapOf<Int, String>()
+        val disputed = mutableSetOf<Int>()
+        val offered = mutableMapOf<String, Int>()
+        for (channel in channels) {
+            val key = channel.key
+            rows.putIfAbsent(key, channel)
+            if (channel.addonBase.isEmpty()) continue
+            for (n in channel.providerNumbers) {
+                if (n !in 1..9999) continue
+                val earlier = offered.put(key, n)
+                if (earlier != null && earlier != n) {
+                    disputed.add(earlier)
+                    disputed.add(n)
+                }
+                val prior = claims.put(n, key)
+                if (prior != null && prior != key) disputed.add(n)
+            }
+        }
+        val used = claims.keys.toMutableSet()
+        val reserved = mutableMapOf<String, Int>()
+        for ((n, key) in claims) if (n !in disputed) reserved[key] = n
+        fun keep(key: String) {
+            val n = previous[key] ?: return
+            if (key !in reserved && used.add(n)) reserved[key] = n
+        }
+        for (key in rows.keys) keep(key)
+        val spare = 9999 - used.size - (rows.size - reserved.size)
+        val capacity = reserved.size + spare.coerceAtLeast(0)
+        for (key in favourites + previous.keys) {
+            if (reserved.size >= capacity) break
+            if (key !in rows) keep(key)
+        }
+        val byKey = mutableMapOf<String, Int>()
+        val byNumber = mutableMapOf<Int, LiveGuideChannel>()
+        val prefixes = mutableSetOf<Int>()
+        var cursor = 1
+        var position = 0
+        for ((key, row) in rows) {
+            position++
+            var n = reserved[key]
+            if (n == null) {
+                while (cursor <= 9999 && cursor in used) cursor++
+                if (cursor > 9999) continue
+                n = if (position <= 9999 && position !in used) position else cursor
+                used.add(n)
+                if (row.addonBase.isNotEmpty()) reserved[key] = n
+            }
+            byKey[key] = n
+            byNumber[n] = row
+            var prefix = n / 10
+            while (prefix > 0) {
+                prefixes.add(prefix)
+                prefix /= 10
+            }
+        }
+        return Lineup(byKey, byNumber, prefixes, disputed.isNotEmpty(), reserved)
     }
 
-    fun channel(number: Int, channels: List<LiveGuideChannel>): LiveGuideChannel? = channels.getOrNull(number - 1)
+    fun numbers(channels: List<LiveGuideChannel>): Map<String, Int> = lineup(channels).byKey
+    fun channel(number: Int, channels: List<LiveGuideChannel>): LiveGuideChannel? = lineup(channels).byNumber[number]
 }
 
 /**
@@ -110,11 +176,12 @@ data class LiveChannelNumberEntry(val digits: String = "", val lastTypedMs: Long
     val isActive: Boolean get() = digits.isNotEmpty()
     val number: Int? get() = digits.toIntOrNull()
 
-    fun type(digit: Int, nowMs: Long, channelCount: Int): Pair<LiveChannelNumberEntry, Step> {
+    fun type(digit: Int, nowMs: Long, channelCount: Int, prefixes: Set<Int>? = null): Pair<LiveChannelNumberEntry, Step> {
         if (digit !in 0..9) return this to Step.Waiting
         val next = LiveChannelNumberEntry((if (digits.length >= MAX_DIGITS) "" else digits) + digit, nowMs)
         val number = next.number ?: return next to Step.Waiting
-        val ready = next.digits.length >= MAX_DIGITS || number.toLong() * 10 > channelCount
+        val finished = if (prefixes == null) number.toLong() * 10 > channelCount else number != 0 && number !in prefixes
+        val ready = next.digits.length >= MAX_DIGITS || finished
         return next to (if (ready) Step.Ready(number) else Step.Waiting)
     }
 
@@ -184,7 +251,8 @@ object LiveReminderPolicy {
     }
 
     /** Only a programme that has not started yet can have a reminder. */
-    fun canRemind(programme: LiveGuideProgramme, nowMs: Long): Boolean = programme.startMs > nowMs
+    fun canRemind(programme: LiveGuideProgramme, nowMs: Long): Boolean =
+        !programme.displayOnly && programme.startMs > nowMs
 
     internal enum class Slot { FREE, SET, AMBIGUOUS }
 
@@ -359,7 +427,9 @@ class LiveTVPreferences(
                     LiveReminderPolicy.id(legacy, it.startMs) == slot }) legacy else channel.key
         }
         private fun slot(key: String, programme: LiveGuideProgramme) =
-            LiveReminderPolicy.slot(reminders, key, programme.startMs, programme.stationKey, programme.occurrence)
+            if (programme.displayOnly || (programme.stationKey != null && key.startsWith("station.") &&
+                    key != "station.${programme.stationKey}")) LiveReminderPolicy.Slot.AMBIGUOUS
+            else LiveReminderPolicy.slot(reminders, key, programme.startMs, programme.stationKey, programme.occurrence)
         fun reminded(key: String, programme: LiveGuideProgramme): Boolean =
             slot(key, programme) == LiveReminderPolicy.Slot.SET
         fun canToggle(key: String, programme: LiveGuideProgramme): Boolean =
@@ -370,6 +440,7 @@ class LiveTVPreferences(
     private var taggedOwner: String? = null
     private var taggedDigest: String? = null
 
+    private var assignments: Map<String, Int>? = null
     private val mutableState = MutableStateFlow(load(profileId, nowMs))
     val state: StateFlow<State> = mutableState.asStateFlow()
 
@@ -382,13 +453,46 @@ class LiveTVPreferences(
     }
 
     /** Reads the memory again when the device owner changed since it was read: another account, or a sign-out. */
+    @Synchronized
     fun refresh(nowMs: Long = System.currentTimeMillis()) = bind(mutableState.value.profileId, nowMs)
+
+    @Synchronized
+    internal fun numbering(expected: State, channels: List<LiveGuideChannel>): LiveChannelNumbers.Lineup {
+        fun admitted() = isCurrent(expected) && storage.read(OWNER_KEY) == expected.ownerTag
+        if (!admitted()) return LiveChannelNumbers.Lineup()
+        val slot = key(NUMBERS_KEY, expected.profileId)
+        val previous = assignments ?: readNumbers(slot)
+        val result = LiveChannelNumbers.lineup(channels, previous, mutableState.value.favourites)
+        if (!admitted()) return LiveChannelNumbers.Lineup()
+        assignments = result.reserved
+        if (previous != result.reserved) storage.write(slot, JSONObject(result.reserved).toString())
+        return result
+    }
+
+    private fun readNumbers(slot: String): Map<String, Int> {
+        val raw = storage.read(slot)?.takeIf { it.length <= 900_000 } ?: return emptyMap()
+        val saved = try { JSONObject(raw) } catch (_: JSONException) { return emptyMap() }
+        if (saved.length() > 9999) return emptyMap()
+        val station = Regex("station[.][a-f0-9]{64}")
+        return buildMap {
+            for (id in saved.keys()) {
+                val number = saved.opt(id) as? Int ?: continue
+                if (number in 1..9999 && station.matches(id)) put(id, number)
+            }
+        }
+    }
 
     fun isFavourite(key: String): Boolean = key in mutableState.value.favourites
 
     @Synchronized
-    fun toggleFavourite(key: String, legacy: String? = null) {
-        val state = owned() ?: return
+    fun toggleFavourite(key: String, legacy: String? = null, expected: State? = null) {
+        // A menu belongs to the viewer who opened it. Never rebind a delayed tap to the next account.
+        val state = if (expected == null) {
+            owned() ?: return
+        } else {
+            if (!isCurrent(expected)) return
+            mutableState.value
+        }
         val favourites = if (legacy != null && legacy in state.favourites) {
             state.favourites.filterNot { it == key || it == legacy }
         } else LiveTVLibraryPolicy.toggled(key, state.favourites)
@@ -424,6 +528,19 @@ class LiveTVPreferences(
     internal fun isCurrent(expected: State): Boolean = expected.binding === mutableState.value.binding &&
         expected.ownerTag != null && expected.ownerTag == currentOwnerTag()
 
+    /** Native scopes identify the account independently of the profile ID shared by all owners.
+     * A local guest or overlay has no native account principal, but still needs confirmed device memory. */
+    @Synchronized
+    internal fun isCurrent(expected: State, publisher: ContinueWatchingOwner?): Boolean {
+        if (publisher == null || publisher.profileId != expected.profileId ||
+            expected.binding !== mutableState.value.binding) return false
+        val confirmed = owner()?.takeIf { it.isNotBlank() } ?: return false
+        if (publisher.usesEngineHistory || publisher.principal.startsWith("account.", ignoreCase = true)) {
+            if (confirmed == "signed-out" || !publisher.principal.equals("account.$confirmed", ignoreCase = true)) return false
+        }
+        return expected.ownerTag == currentOwnerTag(confirmed) && confirmed == owner()
+    }
+
     @Synchronized
     internal fun reconcile(
         expected: State, channel: LiveGuideChannel, programmes: List<LiveGuideProgramme>,
@@ -436,9 +553,12 @@ class LiveTVPreferences(
     }
 
     @Synchronized
-    fun toggleReminder(reminder: LiveReminder, nowMs: Long = System.currentTimeMillis(), expected: State = mutableState.value) {
-        if (!isCurrent(expected) || mutableState.value !== expected) return
-        saveReminders(expected, LiveReminderPolicy.toggled(reminder, expected.reminders, nowMs))
+    fun toggleReminder(reminder: LiveReminder, nowMs: Long = System.currentTimeMillis(), expected: State = mutableState.value): Boolean {
+        if (!isCurrent(expected) || mutableState.value !== expected) return false
+        val updated = LiveReminderPolicy.toggled(reminder, expected.reminders, nowMs)
+        if (updated == LiveReminderPolicy.pruned(expected.reminders, nowMs)) return false
+        saveReminders(expected, updated)
+        return true
     }
 
     @Synchronized
@@ -479,8 +599,8 @@ class LiveTVPreferences(
     }
 
     /** The confirmed owner's digest, or null while no owner is confirmed. */
-    private fun currentOwnerTag(): String? {
-        val current = owner()?.takeIf { it.isNotBlank() } ?: return null
+    private fun currentOwnerTag(confirmed: String? = owner()): String? {
+        val current = confirmed?.takeIf { it.isNotBlank() } ?: return null
         if (current != taggedOwner) {
             taggedDigest = ownerTag(current)
             taggedOwner = current
@@ -500,6 +620,7 @@ class LiveTVPreferences(
     }
 
     private fun load(profileId: String, nowMs: Long): State {
+        assignments = null
         val tag = currentOwnerTag() ?: return State(profileId)
         if (storage.read(OWNER_KEY) != tag) {
             // Another owner's memory (another account, or the signed-out device), or memory that names nobody: none
@@ -533,6 +654,7 @@ class LiveTVPreferences(
         const val FAVOURITES_KEY = "vortx.live.favorites"
         const val RECENTS_KEY = "vortx.live.recents"
         const val REMINDERS_KEY = "vortx.live.reminders"
+        const val NUMBERS_KEY = "vortx.live.numbers"
         /** The digest of the device owner the memory belongs to. */
         const val OWNER_KEY = "vortx.live.owner"
         const val DEFAULT_PROFILE = "default"
@@ -547,7 +669,7 @@ class LiveTVPreferences(
 
         /** Removes one profile's favourites, recent channels and reminders from [storage]. */
         fun forget(storage: LiveTVStorage, profileId: String) {
-            listOf(FAVOURITES_KEY, RECENTS_KEY, REMINDERS_KEY).forEach { storage.write(key(it, profileId), null) }
+            listOf(FAVOURITES_KEY, RECENTS_KEY, REMINDERS_KEY, NUMBERS_KEY).forEach { storage.write(key(it, profileId), null) }
         }
 
         /** A removed profile's Live TV memory goes with it, through the app's store when one is running. */

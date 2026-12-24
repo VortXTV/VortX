@@ -269,6 +269,14 @@ private enum TVAVStartWatchdogPolicyTests {
             ) == .cancel
         )
 
+        for requiresFrame in [true, false] {
+            let obscured = StartPolicy.AVPlayerEvidence(
+                requiresVideoFrame: requiresFrame, renderedVideoFrame: true,
+                settledNativeClockAdvanced: true, outputObscured: true)
+            check("restricted output cannot commit a start using a clock or stale frame",
+                  !StartPolicy.hasStarted(positionSeconds: 15, avPlayerEvidence: obscured))
+        }
+
         let videoWaiting = StartPolicy.AVPlayerEvidence(
             requiresVideoFrame: true, renderedVideoFrame: false, settledNativeClockAdvanced: false)
         let videoRendered = StartPolicy.AVPlayerEvidence(
@@ -373,6 +381,9 @@ private enum TVAVStartWatchdogPolicyTests {
         // Exercise the current engine's synchronous seek-supersession wiring: no periodic tick is
         // delivered while this seek is pending. Its first completed position is a jump, not playback.
         let startupEngineSource = (try? String(contentsOfFile: "app/Sources/Player/AVPlayerEngine.swift", encoding: .utf8)) ?? ""
+        check("picture and start evidence both respect the protected output signal",
+              startupEngineSource.contains("outputObscured: player.isOutputObscuredDueToInsufficientExternalProtection")
+              && startupEngineSource.contains("private func hasProducedPicture(atClock seconds: Double) -> Bool {\n        guard !player.isOutputObscuredDueToInsufficientExternalProtection else { return false }"))
         startupClock.reset(generation: 3)
         startupClock.observe(generation: 3, playerSeconds: 0, transportRunning: true, positionSettled: true)
         if let start = startupEngineSource.range(of: "private func supersedeSeekRequest()"),

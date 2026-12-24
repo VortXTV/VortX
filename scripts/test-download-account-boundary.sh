@@ -408,7 +408,8 @@ const picker = read('app/SourcesiOS/DownloadQualityPickerView.swift');
 const pickerRequest = slice(picker, 'struct DownloadPickerRequest: Identifiable {', '\n}\n');
 check(pickerRequest.includes('    let owner: NativeDownloadOwner\n') && pickerRequest.includes('self.owner = owner'),
   'a picker request carries the owner its sources were listed for');
-check(count(picker, 'meta: request.meta, episode: request.episode, owner: request.owner)') === 1,
+check(count(picker.replace(/\s+/g, ' '), 'DownloadPickCoordinator.startDownload( chosen: chosen, providers: request.providers, '
+  + 'meta: request.meta, episode: request.episode, owner: request.owner, episodeReleaseDate: request.episodeReleaseDate)') === 1,
   'the picker starts a download for the owner its request was built for');
 const pickStart = slice(picker, '    static func startDownload(chosen: CoreStream,', '\n    }\n');
 check(ordered(pickStart, ['owner: NativeDownloadOwner', 'owner.allows(chosen)', 'guard current() else { return false }',
@@ -417,8 +418,12 @@ check(ordered(pickStart, ['owner: NativeDownloadOwner', 'owner.allows(chosen)', 
   'saved.state != .failed && saved.matchesPlayback(meta)']) && !pickStart.includes('NativeDownloadOwner()'),
   'the picker checks the original owner before and after resolution and confirms a saved transfer of the chosen video');
 const ios = read('app/SourcesiOS/iOSDetailView.swift');
-check(count(ios, '@State private var sourcesOwner = NativeDownloadOwner()') === 2 && count(ios, 'sourcesOwner = NativeDownloadOwner()') === 7,
+check(count(ios, '@State private var sourcesOwner = NativeDownloadOwner()') === 2 && count(ios, 'sourcesOwner = NativeDownloadOwner()') === 9,
   'the movie page and the episode page each keep the owner their sources were requested for');
+const recoveredMovie = slice(ios, '    private func adoptRecoveredIMDbID(', '\n    }\n');
+check(ordered(recoveredMovie, ['requestType == "movie"', 'sourcesOwner = NativeDownloadOwner()',
+  'core.loadMeta(type: requestType, id: imdb, streamType: requestType, streamId: imdb)']),
+  'a recovered movie captures the owner before requesting its sources');
 check(ordered(slice(ios, '    private func loadMovieStreamsIfNeeded() {', '\n    }\n'),
   ['sourcesOwner = NativeDownloadOwner()', 'core.loadMeta(type: effectiveType, id: metaRequestID, streamType: effectiveType, streamId: streamId)'])
   && ordered(slice(ios, '    private func refindMovieSources() {', '\n    }\n'), ['sourcesOwner = NativeDownloadOwner()', 'core.refindSources(']),
@@ -427,7 +432,12 @@ const episodeStreams = slice(ios, 'struct iOSEpisodeStreams: View {', '\n}\n\n')
 const episodeLoads = episodeStreams.split('core.loadMeta(type: "series", id: meta.id, streamType: "series", streamId:').length - 1;
 const episodeRefinds = episodeStreams.split('core.refindSources(type: "series"').length - 1;
 const episodeCaptured = episodeStreams.split(/sourcesOwner = NativeDownloadOwner\(\)\n\s+(?:currentVideo = moved\n\s+)?core\.(?:loadMeta\(type: "series", id: meta\.id, streamType: "series", streamId:|refindSources\(type: "series")/).length - 1;
-check(episodeLoads === 2 && episodeRefinds === 1 && episodeCaptured === 3,
+// The manual handoff must acquire its own owner even when the refind feature is off.
+const manualHandoff = slice(episodeStreams, 'if manualEpisodeSourceID == shownVideo.id, !requestedManualSources {', '} else if core.metaDetails');
+check(ordered(manualHandoff, ['requestedManualSources = true', 'if refindEnabled {', 'refindEpisodeSources()', '} else {',
+  'sourcesOwner = NativeDownloadOwner()', 'core.loadMeta(type: "series", id: meta.id, streamType: "series", streamId: shownVideo.id)']),
+  'manual episode recovery refinds sources or requests the shown episode under its current owner');
+check(episodeLoads === 3 && episodeRefinds === 1 && episodeCaptured === episodeLoads + episodeRefinds,
   `the episode page captures the owner right before each request for its sources (loads ${episodeLoads}, refinds ${episodeRefinds}, captured ${episodeCaptured})`);
 for (const handler of ['movieDownloadHandler', 'episodeDownloadHandler', 'episodeDownloadWithAddonHandler']) {
   const body = slice(ios, `    private var ${handler}:`, '\n    }\n');
@@ -437,17 +447,25 @@ for (const handler of ['movieDownloadHandler', 'episodeDownloadHandler', 'episod
 check(slice(ios, '    private func presentMovieDownloadPicker() {', '\n    }\n').includes('owner: sourcesOwner'),
   'the movie picker carries the owner the movie sources were requested for');
 check(ordered(slice(ios, '    private func presentSeriesDownloadPicker(_ video: CoreVideo) async {', '\n    }\n'),
-  ['let owner = NativeDownloadOwner()', 'core.loadMeta(type: "series", id: m.id, streamType: "series", streamId: video.id)', 'owner: owner)']),
+  ['let owner = NativeDownloadOwner()', 'core.loadMeta(type: "series", id: m.id, streamType: "series", streamId: video.id)',
+   'guard downloads.permitsLibrary, owner.isCurrent, !groups.isEmpty else { return }',
+   'downloadPicker = DownloadPickerRequest(', 'owner: owner, episodeReleaseDate: ReleaseAgenda.automaticEpisodeDate(video.released))']),
   'the series picker captures the owner before it requests the episode sources');
 const tv = read('app/SourcesTV/DetailView.swift');
 check(count(tv, '@State private var sourcesOwner = NativeDownloadOwner()') === 1 && !tv.includes('let owner = NativeDownloadOwner()'),
   'the Apple TV source list keeps the owner its sources were requested for and never captures one at the tap');
 check(ordered(tv, ['downloadChip(ready: watchReady) {', 'let owner = sourcesOwner', 'guard owner.ownsDevice else { return }', 'requestDownload { Task { await downloadBest(best, owner: owner) } }']),
   'Apple TV Download best refuses once the owner its list was requested for left');
-check(tv.includes('        .onAppear {\n            sourcesOwner = NativeDownloadOwner()\n            sourceList.bind(core: core, torbox: torboxSearch, singularity: sourceIndex,')
+check(tv.includes('        .onAppear {\n            sourceHandoff.appear()\n            sourcesOwner = NativeDownloadOwner()\n            sourceList.bind(core: core, torbox: torboxSearch, singularity: sourceIndex,')
   && tv.includes('        .onChange(of: SourceRefreshKey(publication: auxiliaryTarget, server: mediaServerTarget), initial: false) { _, _ in\n            sourcesOwner = NativeDownloadOwner()\n')
   && ordered(slice(tv, '    private func refindSources() {', '\n    }\n'), ['sourcesOwner = NativeDownloadOwner()', 'performRefindLoad?()']),
   'the Apple TV source list captures the owner as it requests its sources');
+const tvDownload = slice(tv, 'private func downloadBest(_ best: CoreStream, owner: NativeDownloadOwner) async {', '\n    }\n');
+check(ordered(tvDownload, ['owner.allows(best)', 'guard let pm = meta', 'await DebridCoordinator.shared.resolvedPlaybackRef(',
+  'for: best, episode: hint', 'owner.allows(best)', 'guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration)',
+  'await DownloadManager.shared.download(stream: best, meta: pm, resolvedURL: url,',
+  'nativeUsenetLease: ref?.nativeUsenetLease, nativeOwner: owner,']) && !tvDownload.includes('NativeDownloadOwner()'),
+  'Apple TV keeps the chosen stream, episode and captured owner through resolution and download');
 
 // A transfer held for its account says why it waits, on every row that shows it.
 const heldLine = 'Paused until the account that started it signs in again.';

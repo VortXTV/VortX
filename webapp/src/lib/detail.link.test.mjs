@@ -21,7 +21,7 @@ const mocks = {
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
   "../lib/store": `export const installedUrls=()=>[];
     export const captureProgressAdmission=()=>()=>true;
-    export const cwPosition=(id)=>globalThis.linkFixture.saved[id]??0; export const cwProgress=()=>0;
+    export const cwPosition=(id)=>globalThis.linkFixture.saved[id]??0; export const cwProgressForEpisodes=ids=>ids.map(()=>0);
     export const cwResumeId=()=>null; export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
@@ -394,8 +394,10 @@ test("a link opens through the same title page path as any other open, for the a
   const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
   const opens = main.match(/openDetail\(/g) ?? [];
   assert.equal(opens.length, 1, "one way onto the title page");
-  const detailCase = main.slice(main.indexOf('case "detail": {'));
-  assert.match(detailCase.slice(0, 300), /await openDetail\(host, addons, route\.type, route\.id, undefined, liveChannelLookup\(route\.type, route\.id\)\);/);
+  const start = main.indexOf('case "detail": {');
+  const end = main.indexOf("\n    }", start);
+  assert.ok(start >= 0 && end > start, "Detail route is present");
+  assert.match(main.slice(start, end), /await openDetail\(host, addons, route\.type, route\.id, undefined, liveChannelLookup\(route\.type, route\.id\)\);/);
 });
 
 test("a guarded link lands on the manual chooser and retains its time until a viewer picks a source", async () => {

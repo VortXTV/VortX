@@ -532,6 +532,7 @@ final class OwnerHistorySessionCoordinator {
     }
     /// UI copies are disposable; their decoder must never become a checkpoint writer.
     func acknowledgedSnapshot() throws -> Data { try requireUsable(); return snapshot.bytes }
+    func activeProfileID() throws -> String { try requireUsable(); return try snapshot.activeProfileID }
     func presentationSnapshot() throws -> Data { try requireUsable(); return try snapshot.presentationBytes }
     func acknowledgedHost() throws -> Data {
         try requireUsable()

@@ -1,0 +1,384 @@
+{
+  "rows": [
+    {
+      "type": "movie",
+      "metaId": "magnet:123",
+      "videoId": "magnet:123",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "FILE:foo",
+      "videoId": "FILE:foo",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "http:1",
+      "videoId": "http:1",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "https",
+      "videoId": "https",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "vortx:1",
+      "videoId": "vortx:1",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "stremiox:2",
+      "videoId": "stremiox:2",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "data:3",
+      "videoId": "data:3",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "constructor",
+      "videoId": "constructor",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "test:prototype",
+      "videoId": "test:prototype",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "abc:__proto__",
+      "videoId": "abc:__proto__",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "toString",
+      "videoId": "toString",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "abc:valueOf",
+      "videoId": "abc:valueOf",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "hasOwnProperty",
+      "videoId": "hasOwnProperty",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "toLocaleString",
+      "videoId": "toLocaleString",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "isPrototypeOf",
+      "videoId": "isPrototypeOf",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "propertyIsEnumerable",
+      "videoId": "propertyIsEnumerable",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "z:__defineGetter__",
+      "videoId": "z:__defineGetter__",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "z:__defineSetter__",
+      "videoId": "z:__defineSetter__",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "z:__lookupGetter__",
+      "videoId": "z:__lookupGetter__",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "z:__lookupSetter__",
+      "videoId": "z:__lookupSetter__",
+      "title": "  =2+2",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "tt7",
+      "videoId": "tt7",
+      "title": "file:foo",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "tt7",
+      "videoId": "tt7",
+      "title": "  MAGNET:?xt=urn:example",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "tt7",
+      "videoId": "tt7",
+      "title": "magnet: ?xt",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "tt7",
+      "videoId": "tt7",
+      "title": "magnet:",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "tt7",
+      "videoId": "tt7",
+      "title": "stremiox:watch",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "tt7",
+      "videoId": "tt7",
+      "title": "vortx:watch",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "tt7",
+      "videoId": "tt7",
+      "title": "data:sample",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "tt7",
+      "videoId": "tt7",
+      "title": "http:example",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "tt7",
+      "videoId": "tt7",
+      "title": "text https://example.invalid",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    },
+    {
+      "type": "movie",
+      "metaId": "tt7",
+      "videoId": "tt7",
+      "title": "  ",
+      "watchedAt": "2024-02-27T02:03:04Z",
+      "watched": true,
+      "offsetMs": 0,
+      "durationMs": 5000,
+      "timesWatched": 5
+    }
+  ],
+  "pairs": [
+    [
+      {
+        "type": "series",
+        "metaId": "kitsu:42",
+        "videoId": "kitsu:42:1",
+        "title": "  Tea, \"hot\"  ",
+        "watchedAt": "2024-02-29T02:03:04.123456789Z",
+        "watched": true,
+        "offsetMs": 0,
+        "durationMs": 31536000000,
+        "timesWatched": 0
+      },
+      {
+        "type": "movie",
+        "metaId": "kitsu:42",
+        "videoId": "kitsu:42",
+        "title": "  =2+2",
+        "watchedAt": "2024-02-27T02:03:04Z",
+        "watched": true,
+        "offsetMs": 0,
+        "durationMs": 5000,
+        "timesWatched": 5
+      }
+    ],
+    [
+      {
+        "type": "series",
+        "metaId": "kitsu:42",
+        "videoId": "kitsu:42:1",
+        "title": "  Tea, \"hot\"  ",
+        "watchedAt": "2024-02-29T02:03:04.123456789Z",
+        "watched": true,
+        "offsetMs": 0,
+        "durationMs": 31536000000,
+        "timesWatched": 0
+      },
+      {
+        "type": "movie",
+        "metaId": "kitsu:42:1",
+        "videoId": "kitsu:42:1",
+        "title": "  =2+2",
+        "watchedAt": "2024-02-27T02:03:04Z",
+        "watched": true,
+        "offsetMs": 0,
+        "durationMs": 5000,
+        "timesWatched": 5
+      }
+    ]
+  ]
+}

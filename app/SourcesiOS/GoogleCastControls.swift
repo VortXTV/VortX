@@ -33,6 +33,7 @@ struct GoogleCastActionButton: UIViewRepresentable {
 struct GoogleCastPlaybackOverlay: View {
     @ObservedObject var manager: GoogleCastManager
     let close: () -> Void
+    let chooseSource: (() -> Void)?
     @State private var seekTarget = 0.0
     @State private var scrubbing = false
     var body: some View {
@@ -61,7 +62,7 @@ struct GoogleCastPlaybackOverlay: View {
                 }
                 Spacer()
                 Image(systemName: "tv.and.wifisignal").font(.system(size: 52))
-                Text("Playing on \(manager.state.device)").font(.title2)
+                Text("Casting to \(manager.state.device)").font(.title2)
                 if manager.state.suspended {
                     Text("Reconnecting to receiver…").font(.body)
                 } else {
@@ -79,6 +80,14 @@ struct GoogleCastPlaybackOverlay: View {
                             Image(systemName: "goforward.10").font(.largeTitle).frame(width: 60, height: 60)
                                 .vortxGlassControl(in: Circle())
                         }.accessibilityLabel("Skip forward 10 seconds")
+                    }
+                    if !manager.state.videoReported {
+                        Text("The receiver hasn’t reported a video size. If you hear sound without a picture, try an SDR MP4 with H.264 video and AAC audio.")
+                            .font(.callout).multilineTextAlignment(.center).frame(maxWidth: 440)
+                    }
+                    if let chooseSource {
+                        Button("Stop casting and choose another source", action: chooseSource)
+                            .padding(.horizontal, 16).frame(minHeight: 44).vortxGlassControl(in: Capsule())
                     }
                     switch manager.state.caption {
                     case .off:
@@ -120,6 +129,15 @@ struct GoogleCastPlaybackOverlay: View {
         VStack(spacing: 16) {
             Text("Cast to \(manager.state.device)?").font(.title2.bold())
                 .accessibilityAddTraits(.isHeader)
+            Text("The receiver will fetch this video and use its own audio settings. Closing the player ends casting.")
+            if manager.state.needsHDRSupport {
+                Text("This video needs a receiver and display that support its HDR format. If the picture is missing, try an SDR source.")
+                    .font(.callout.weight(.medium))
+            }
+            if manager.state.phoneHosted {
+                Text("Keep VortX open on this device. This video stops if VortX goes into the background.")
+                    .font(.callout.weight(.medium))
+            }
             if approval.preview != nil {
                 Text("You can also send the address of the public WebVTT file you previewed. The receiver downloads that file separately.")
                 Button {

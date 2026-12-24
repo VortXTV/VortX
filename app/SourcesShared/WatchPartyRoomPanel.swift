@@ -212,10 +212,11 @@ final class WatchPartyPanelModel: ObservableObject {
         let title: String?
     }
     @Published private(set) var preview: Preview?
-    private var approval: (invite: WatchPartyInvite, context: Context, revision: UUID, opened: TimeInterval)?
+    private var approval: (invite: WatchPartyInvite, context: Context, revision: UUID, opened: TimeInterval, openedAt: Date)?
     private let inviteAllowed: @MainActor () -> Bool
     private var localTitle: @MainActor () -> String?
     private let previewTime: @MainActor () -> TimeInterval
+    private let reviewDate: @MainActor () -> Date
     private let client: WatchPartyClientSession
     private let currentAuth: @MainActor () -> Auth?
     private var currentContext: @MainActor () -> Playback?
@@ -243,6 +244,7 @@ final class WatchPartyPanelModel: ObservableObject {
          inviteAllowed: @escaping @MainActor () -> Bool,
          localTitle: @escaping @MainActor () -> String? = { nil },
          previewTime: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         reviewDate: @escaping @MainActor () -> Date = { Date() },
          currentPlaybackSnapshot: @escaping @MainActor () -> WatchPartyWire.Control? = { nil },
          ownerGeneration: @escaping @MainActor () -> UUID,
          ownerWillReconnect: @escaping @MainActor () -> Void = {}) {
@@ -255,6 +257,7 @@ final class WatchPartyPanelModel: ObservableObject {
         self.inviteAllowed = inviteAllowed
         self.localTitle = localTitle
         self.previewTime = previewTime
+        self.reviewDate = reviewDate
         self.currentPlaybackSnapshot = currentPlaybackSnapshot
         self.ownerGeneration = ownerGeneration
         self.ownerWillReconnect = ownerWillReconnect
@@ -863,7 +866,7 @@ final class WatchPartyPanelModel: ObservableObject {
             return
         }
         errorText = nil
-        approval = (invite, context, WatchPartyPendingInvite.shared.revision, previewTime())
+        approval = (invite, context, WatchPartyPendingInvite.shared.revision, previewTime(), reviewDate())
         preview = Preview(title: localTitle())
     }
 
@@ -880,8 +883,13 @@ final class WatchPartyPanelModel: ObservableObject {
     func confirm(_ reviewID: UUID) async {
         guard !isBusy, !isChecking, let preview, preview.id == reviewID, let approval else { return }
         clearReview()
-        let elapsed = previewTime() - approval.opened
-        guard !Task.isCancelled, elapsed.isFinite, elapsed >= 0, elapsed < 120,
+        // Uptime can pause during sleep. Check both clocks around the availability request.
+        func withinReviewWindow() -> Bool {
+            let elapsed = previewTime() - approval.opened
+            let age = reviewDate().timeIntervalSince(approval.openedAt)
+            return elapsed >= 0 && elapsed < 120 && age >= 0 && age < 120
+        }
+        guard !Task.isCancelled, withinReviewWindow(),
               approval.revision == WatchPartyPendingInvite.shared.revision,
               let before = inviteContext(), samePlayback(approval.context, before),
               before.localOwnerGeneration == approval.context.localOwnerGeneration,
@@ -889,8 +897,7 @@ final class WatchPartyPanelModel: ObservableObject {
             show("The review is no longer current. Review the invite again."); return
         }
         guard await checkAvailability(), isAvailable else { return }
-        let age = previewTime() - approval.opened
-        guard age.isFinite, age >= 0, age < 120, self.preview == nil,
+        guard !Task.isCancelled, withinReviewWindow(), self.preview == nil,
               approval.revision == WatchPartyPendingInvite.shared.revision,
               preview.title == localTitle() else {
             show("The invite changed or the review expired. Review it again."); return

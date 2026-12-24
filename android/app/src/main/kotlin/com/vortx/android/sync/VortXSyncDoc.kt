@@ -365,6 +365,7 @@ object VortXSyncDoc {
         vortx: JSONObject,
         local: List<AddonDescriptor>,
         removed: Set<String>,
+        deferImport: (String) -> Boolean = { false },
     ): JSONObject {
         if (local.isEmpty()) return vortx
         val merged = mutableListOf<Any>()
@@ -375,7 +376,7 @@ object VortXSyncDoc {
             val descriptor = (raw as? JSONObject)?.let(::addonDescriptor)
             if (descriptor == null) { merged.add(raw); continue }
             val identity = AddonPublicationProofs.endpoint(descriptor.transportUrl)
-            if (AddonTombstones.normalize(descriptor.transportUrl) in removed) continue
+            if (AddonTombstones.normalize(descriptor.transportUrl) in removed || deferImport(descriptor.transportUrl)) continue
             if (identity !in positions) { positions[identity] = merged.size; merged.add(raw) }
         }
         for (descriptor in local) {

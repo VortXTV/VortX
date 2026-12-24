@@ -406,7 +406,8 @@ final class BatchDownloadCoordinator: ObservableObject {
         let record = await DownloadManager.shared.download(stream: best, meta: pm, resolvedURL: url,
                                                      sourceName: best.name,
                                                      qualityText: StreamRanking.signature(best),
-                                                     nativeUsenetLease: selected.ref?.nativeUsenetLease, nativeOwner: job.downloadOwner)
+                                                     nativeUsenetLease: selected.ref?.nativeUsenetLease, nativeOwner: job.downloadOwner,
+                                                     episodeReleaseDate: ReleaseAgenda.automaticEpisodeDate(job.video.released))
         // download() can refuse synchronously (an HLS source on a device that can't save HLS, a storage
         // shortfall, or a request whose account no longer owns the device): that episode was NOT queued, so
         // report it as skipped, not as a success.

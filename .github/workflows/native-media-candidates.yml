@@ -40,7 +40,7 @@ jobs:
       - name: Verify reviewed recipes
         run: |
           set -euo pipefail
-          printf '%s  %s\n' fe0b596c43ff600dbd138bdc6b20779f5476c64866a68593fb130cb4b9e924ee scripts/native-media-hosted/inputs.sha256 | shasum -a 256 -c -
+          printf '%s  %s\n' 8e9d11364f13b6ebb47bf87d96cbc34e33bda89dba3ef9b8c0266e81d6a1f38d scripts/native-media-hosted/inputs.sha256 | shasum -a 256 -c -
           shasum -a 256 -c scripts/native-media-hosted/inputs.sha256
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,7 +95,7 @@ jobs:
       - name: Verify reviewed recipes
         run: |
           set -euo pipefail
-          printf '%s  %s\n' fe0b596c43ff600dbd138bdc6b20779f5476c64866a68593fb130cb4b9e924ee scripts/native-media-hosted/inputs.sha256 | shasum -a 256 -c -
+          printf '%s  %s\n' 8e9d11364f13b6ebb47bf87d96cbc34e33bda89dba3ef9b8c0266e81d6a1f38d scripts/native-media-hosted/inputs.sha256 | shasum -a 256 -c -
           shasum -a 256 -c scripts/native-media-hosted/inputs.sha256
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,13 +112,13 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y autoconf automake pkgconf libtool ninja-build meson python3-jinja2 gperf nasm cmake python3-venv
-          # Fontconfig 2.18.3 requires Meson >=1.11; keep distro Python/packages untouched.
+          # Fontconfig 2.18.4 requires Meson >=1.11; keep distro Python/packages untouched.
           tools="$RUNNER_TEMP/vortx-native-media-tools"
           [[ ! -e "$tools" && ! -L "$tools" ]] || exit 1
           # Bind the wheel ABI to Ubuntu 24.04's system CPython, not a moving PATH interpreter.
           /usr/bin/python3.12 -I -m venv "$tools"
           "$tools/bin/python" -I -m pip --isolated --disable-pip-version-check install --require-hashes --no-index --no-deps --only-binary=:all: \
-            'https://files.pythonhosted.org/packages/57/99/36cd25f9598eef70db97577440a70a360af505f6f01c2338a18d1556079c/meson-1.12.1-py3-none-any.whl#sha256=930bc7542cbd9f57009e182fd014eba48cf1a0180a7b9006d2d32d8f168d8b02' \
+            'https://files.pythonhosted.org/packages/c3/82/555c6632edbca6b5f76e37f1d82e9120a0bcad0f198a0180b6ed0fdcc10c/meson-1.13.0-py3-none-any.whl#sha256=7a0a42fbad2c72b18cfb78c6149e2005a8c425081380f7c6efdfd724afa389e2' \
             'https://files.pythonhosted.org/packages/62/a1/3d680cbfd5f4b8f15abc1d571870c5fc3e594bb582bc3b64ea099db13e56/jinja2-3.1.6-py3-none-any.whl#sha256=85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67' \
             'https://files.pythonhosted.org/packages/4f/a7/aeedb5140afa41fc74c225e9184ab96723a6e873b6ee1c9fede7283456d8/markupsafe-3.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl#sha256=8e124f974786f831d6043728e38296969d3579db8896fe004682f5758e613581' \
             'https://files.pythonhosted.org/packages/69/90/f63fb5873511e014207a475e2bb4e8b2e570d655b00ac19a9a0ca0a385ee/jsonschema-4.26.0-py3-none-any.whl#sha256=d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce' \

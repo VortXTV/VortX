@@ -5,17 +5,21 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasSetTextAction
@@ -24,8 +28,11 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Density
 import com.vortx.android.profile.UserProfile
+import com.vortx.android.ui.profilepicker.ProfilePickerAvatar
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.vortx.android.ui.theme.VortXTheme
@@ -45,6 +52,47 @@ class WhosWatchingPickerBackRouteTest {
             }
         }
         compose.waitForIdle()
+    }
+
+    @Test
+    fun activeAndLockedBadgesStayInTheCornerAtPhoneAndTvSizes() {
+        val owner = UserProfile(id = UserProfile.OWNER_ID, name = "Main", avatar = "M", isOwner = true)
+        val locked = owner.copy(pin = UserProfile.pinHash("1234", owner.id))
+        var side by mutableStateOf(44.dp)
+        var profile by mutableStateOf(owner)
+        compose.setContent {
+            VortXTheme {
+                val scale = if (side == 44.dp) 2f else 1f
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, scale)) {
+                    Box(Modifier.size(side).testTag("avatar")) {
+                        ProfilePickerAvatar(profile, true, side, RoundedCornerShape(12.dp), isTv = side == 120.dp)
+                    }
+                }
+            }
+        }
+        for (size in listOf(44.dp, 88.dp, 120.dp, 160.dp)) {
+            for (candidate in listOf(owner, locked)) {
+                compose.runOnIdle {
+                    side = size
+                    profile = candidate
+                }
+                val outer = compose.onNodeWithTag("avatar").fetchSemanticsNode().boundsInRoot
+                val label = if (candidate.hasPin) "Locked" else "Active profile"
+                val badge = compose.onNodeWithContentDescription(label).assertIsDisplayed()
+                    .fetchSemanticsNode().boundsInRoot
+                assertTrue(outer.contains(badge.center))
+                assertTrue(badge.top >= outer.center.y)
+                assertTrue(badge.left >= outer.center.x || badge.right <= outer.center.x)
+                val glyph = compose.onNodeWithText("M").fetchSemanticsNode().boundsInRoot
+                val nearest = androidx.compose.ui.geometry.Offset(
+                    badge.center.x.coerceIn(glyph.left, glyph.right),
+                    badge.center.y.coerceIn(glyph.top, glyph.bottom),
+                )
+                assertTrue((badge.center - nearest).getDistance() >= badge.width / 2f)
+                compose.onNodeWithContentDescription(if (candidate.hasPin) "Active profile" else "Locked")
+                    .assertDoesNotExist()
+            }
+        }
     }
 
     @Test

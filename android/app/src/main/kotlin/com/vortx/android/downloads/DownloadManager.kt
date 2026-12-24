@@ -97,8 +97,6 @@ object DownloadManager {
 
     @Volatile
     private var appContext: Context? = null
-    @Volatile
-    private var debridKeys: DebridKeys? = null
 
     /**
      * Most downloads we run at once. Beyond this, new downloads are created [DownloadState.QUEUED] and start
@@ -190,7 +188,6 @@ object DownloadManager {
      */
     fun init(context: Context) {
         appContext = context.applicationContext
-        if (debridKeys == null) debridKeys = DebridKeys(context.applicationContext)
         if (restored) return
         synchronized(lock) {
             if (restored) return
@@ -256,6 +253,7 @@ object DownloadManager {
         requestHeaders: Map<String, String>? = null,
         debridOwnerIdentity: String? = null,
         debridOwnerGeneration: Long? = null,
+        episodeReleaseAtMs: Long? = null,
     ): DownloadRecord = synchronized(lock) {
         if (resolvedUrl == PeerDownload.MARKER || ServerDownloads.requiresConsent(stream) ||
             ServerDownloads.reserved(resolvedUrl, requestHeaders)) {
@@ -280,7 +278,7 @@ object DownloadManager {
                     return@synchronized DownloadRecord(
                         contentId = contentId, videoId = videoId, type = type, name = name,
                         remoteURL = "", localFilename = "", state = DownloadState.FAILED,
-                        errorText = "A different download already exists for this video. Check Downloads to manage it.",
+                        errorText = "A download already exists for this video. Check Downloads to manage it.",
                     )
                 }
                 if (existing.state == DownloadState.COMPLETED) return@synchronized existing
@@ -294,7 +292,19 @@ object DownloadManager {
                     DownloadDebridOwnerPolicy.Status.CURRENT,
                     DownloadDebridOwnerPolicy.Status.UNAVAILABLE,
                     -> {
-                        if (existing.state == DownloadState.PAUSED) resumeLocked(existing, owner)
+                        if (existing.state == DownloadState.PAUSED) {
+                            // Save a stricter release date before queueing or deferring the exact transfer.
+                            val dated = existing.retainingRelease(episodeReleaseAtMs)
+                            val paused = if (dated === existing) existing else DownloadStore.updateIf(
+                                id = existing.id, predicate = { it === existing }, requireDurable = true,
+                            ) { dated }
+                            if (paused == null) return@synchronized DownloadRecord(
+                                contentId = contentId, videoId = videoId, type = type, name = name,
+                                remoteURL = "", localFilename = "", state = DownloadState.FAILED,
+                                errorText = "Could not save the download details. Try again.",
+                            )
+                            resumeLocked(paused, owner)
+                        }
                         return@synchronized DownloadStore.record(existing.id) ?: existing
                     }
                 }
@@ -312,6 +322,7 @@ object DownloadManager {
             val failed = DownloadRecord(
                 id = id, contentId = contentId, videoId = videoId, type = type, name = name, poster = poster,
                 season = season, episode = episode, sourceName = sourceName, qualityText = qualityText,
+                episodeReleaseAtMs = episodeReleaseAtMs,
                 isDolbyVision = isDolbyVision, isAtmos = isAtmos,
                 isTorrent = stream.isTorrent, headers = headers, remoteURL = resolvedUrl,
                 debridOwnerIdentity = debridOwnerIdentity,
@@ -331,6 +342,7 @@ object DownloadManager {
             val failed = DownloadRecord(
                 id = id, contentId = contentId, videoId = videoId, type = type, name = name, poster = poster,
                 season = season, episode = episode, sourceName = sourceName, qualityText = qualityText,
+                episodeReleaseAtMs = episodeReleaseAtMs,
                 isDolbyVision = isDolbyVision, isAtmos = isAtmos,
                 isTorrent = false, headers = headers, remoteURL = resolvedUrl,
                 debridOwnerIdentity = debridOwnerIdentity,
@@ -350,6 +362,7 @@ object DownloadManager {
         val record = DownloadRecord(
             id = id, contentId = contentId, videoId = videoId, type = type, name = name, poster = poster,
             season = season, episode = episode, sourceName = sourceName, qualityText = qualityText,
+            episodeReleaseAtMs = episodeReleaseAtMs,
             isDolbyVision = isDolbyVision, isAtmos = isAtmos,
             isTorrent = stream.isTorrent, headers = headers, remoteURL = resolvedUrl,
             debridOwnerIdentity = debridOwnerIdentity,
@@ -582,7 +595,7 @@ object DownloadManager {
         val fresh = row.copy(state = DownloadState.DOWNLOADING, transferGeneration = generation, peerCheckpoint = null)
         val active = if (stopped != null && proof != null) {
             if (stopped.id in activeGenerations) return@synchronized PeerDownload.RESELECT
-            fresh.copy(id = stopped.id, localFilename = stopped.localFilename,
+            fresh.retainingRelease(stopped.episodeReleaseAtMs).copy(id = stopped.id, localFilename = stopped.localFilename,
                 bytesDone = proof.done, bytesTotal = proof.total)
         } else fresh
         if (storageShortfall(active)) return@synchronized "Not enough storage to save this download. Free up space and try again."
@@ -631,7 +644,7 @@ object DownloadManager {
             bytesDone = proof?.done ?: current.bytesDone, bytesTotal = proof?.total ?: current.bytesTotal)
         val tag = proof?.checkpoint
         val saved = if (tag != null) try {
-            DownloadStore.updateIf(id, predicate = { it === current }, verifyResponse = true) {
+            DownloadStore.updateIf(id, predicate = { it === current }, write = DownloadIndexWrite.VERIFIED) {
                 stopped.copy(peerCheckpoint = tag)
             }
         } catch (_: DownloadWriteException) {
@@ -1145,7 +1158,8 @@ object DownloadManager {
         )
 
     private fun currentDebridOwner(): DownloadDebridOwnerPolicy.Owner? {
-        val token = debridKeys?.readDownloadOwner() ?: return null
+        if (appContext == null) return null
+        val token = DebridKeys.currentDownloadOwner() ?: return null
         return DownloadDebridOwnerPolicy.Owner(token.identity, token.generation)
     }
 
@@ -1194,7 +1208,7 @@ object DownloadManager {
         }
         // Neither the new validator nor the new total may describe the old bytes, even across
         // process death. Commit a neutral row before truncating, then admit the response normally.
-        DownloadStore.updateIf(id, predicate = { it === row }, verifyResponse = true) {
+        DownloadStore.updateIf(id, predicate = { it === row }, write = DownloadIndexWrite.VERIFIED) {
             it.copy(bytesDone = 0L, bytesTotal = 0L, representationETag = null)
         } ?: throw DownloadWriteException("Could not prepare the partial download", null)
         truncate()
@@ -1204,10 +1218,10 @@ object DownloadManager {
      * Publish transfer progress only while both the record and active slot still belong to this generation. The
      * mutation cannot change lifecycle ownership fields.
      */
-    fun handleTransferProgress(
+    internal fun handleTransferProgress(
         id: String,
         generation: String,
-        persistIndex: Boolean = true,
+        write: DownloadIndexWrite = DownloadIndexWrite.CHECKPOINT,
         checkStorage: Boolean = false,
         mutate: (DownloadRecord) -> DownloadRecord,
     ): DownloadRecord? {
@@ -1218,10 +1232,7 @@ object DownloadManager {
                 checkTransferAccessLocked(record, generation) != DownloadTransferAdmission.AUTHORIZED) return null
             return DownloadStore.updateIf(
                 id = id,
-                persistIndex = persistIndex,
-                // Only direct response headers bind a new on-disk representation. Peer prefixes
-                // use fresh approval and a byte digest, and UI progress ticks must stay cheap.
-                verifyResponse = checkStorage && record.remoteURL != PeerDownload.MARKER,
+                write = write,
                 predicate = {
                     it.state == DownloadState.DOWNLOADING &&
                         it.transferGeneration == generation
@@ -1267,19 +1278,35 @@ object DownloadManager {
                 onAuthorized = finalize,
             ) ?: return DownloadTransferAdmission.REJECTED
 
-            releaseActive(id, generation)
-            DownloadStore.updateIf(
-                id = id,
-                predicate = { it.transferGeneration == generation },
-            ) {
-                it.copy(
-                    state = completedState,
-                    transferGeneration = null,
-                    bytesDone = completedBytes,
-                    bytesTotal = completedBytes,
-                    errorText = null,
-                )
+            try {
+                DownloadStore.updateIf(
+                    id = id,
+                    predicate = { it.transferGeneration == generation },
+                    write = DownloadIndexWrite.VERIFIED,
+                ) {
+                    it.copy(
+                        state = completedState,
+                        transferGeneration = null,
+                        bytesDone = completedBytes,
+                        bytesTotal = completedBytes,
+                        errorText = null,
+                    )
+                } ?: return DownloadTransferAdmission.REJECTED
+            } catch (failure: DownloadWriteException) {
+                // Keep the generation live for the worker's normal retry or parking decision.
+                val restored = DownloadStore.restoreUncommittedPartial(current, completedBytes)
+                // A chunked response acquired its final length only at EOF. Preserve that proof for
+                // retry or parking only when we restored the very file the worker validated.
+                if (restored && current.bytesTotal <= 0 && completedBytes > 0 && current.bytesDone == completedBytes &&
+                    current.remoteURL != PeerDownload.MARKER && !ServerDownloads.scoped(current)
+                ) {
+                    DownloadStore.updateIf(id, write = DownloadIndexWrite.MEMORY, predicate = { it === current }) {
+                        it.copy(bytesTotal = completedBytes)
+                    }
+                }
+                throw failure
             }
+            releaseActive(id, generation)
             afterSlotFreed()
             return DownloadTransferAdmission.AUTHORIZED
         }

@@ -75,22 +75,19 @@ import com.vortx.android.ui.theme.VortXTheme
 // obsidian panels rather than borrowing the app's theme tokens (which target the light browse shell).
 private val CastScrim = Color(0xF20E0B0A)
 
-/// The Cast button for the player chrome, mirroring the Apple in-player AirPlay route-picker button. Self-
-/// hides when there is nothing to cast to (no framework, or no receivers on the network), exactly like the
-/// Cast SDK's own `MediaRouteButton`. Shows the connected glyph (ember-tinted) while a session is live.
-/// Tapping it asks the host to open the route chooser.
+/// The active scan belongs to the chooser. A passive scan with no results must not hide its entry point.
 @Composable
 fun CastButton(state: CastPlaybackState, emberAccent: Color, onClick: () -> Unit) {
-    val visible = state.availability != CastAvailability.UNAVAILABLE &&
-        state.availability != CastAvailability.NO_DEVICES
-    if (!visible) return
+    if (!state.availability.offersVideoChooser) return
     val connected = state.isConnected
-    IconButton(onClick = onClick) {
+    TextButton(onClick = onClick, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
         Icon(
             imageVector = if (connected) Icons.Filled.CastConnected else Icons.Filled.Cast,
-            contentDescription = stringResource(R.string.cast_action),
+            contentDescription = null,
             tint = if (connected) emberAccent else Color.White,
         )
+        Spacer(Modifier.width(10.dp))
+        Text(stringResource(R.string.cast_action), color = Color.White)
     }
 }
 
@@ -136,31 +133,38 @@ internal fun CastRouteChooserSheet(
     }
     var shareCaption by remember(caption) { mutableStateOf(false) }
     val context = LocalContext.current
-    val router = remember(context) { runCatching { MediaRouter.getInstance(context) }.getOrNull() }
+    val router = remember(context) { runCatching { MediaRouter.getInstance(context) } }
     val selector = remember {
         MediaRouteSelector.Builder()
             .addControlCategory(CastMediaControlIntent.categoryForCast(CastConfig.RECEIVER_APP_ID))
             .build()
     }
-    var routes by remember { mutableStateOf(castRoutes(router, selector)) }
+    var discovery by remember(router, selector) {
+        mutableStateOf(router.mapCatching { castRoutes(it, selector) })
+    }
+    val routes = discovery.getOrDefault(emptyList())
 
-    DisposableEffect(router) {
-        val activeRouter = router ?: return@DisposableEffect onDispose { }
+    DisposableEffect(router, selector) {
+        val activeRouter = router.getOrNull() ?: return@DisposableEffect onDispose { }
+        fun refresh() {
+            discovery = runCatching { castRoutes(activeRouter, selector) }
+        }
         val callback = object : MediaRouter.Callback() {
             override fun onRouteAdded(r: MediaRouter, route: MediaRouter.RouteInfo) {
-                routes = castRoutes(activeRouter, selector)
+                refresh()
             }
 
             override fun onRouteRemoved(r: MediaRouter, route: MediaRouter.RouteInfo) {
-                routes = castRoutes(activeRouter, selector)
+                refresh()
             }
 
             override fun onRouteChanged(r: MediaRouter, route: MediaRouter.RouteInfo) {
-                routes = castRoutes(activeRouter, selector)
+                refresh()
             }
         }
-        activeRouter.addCallback(selector, callback, MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN)
-        onDispose { activeRouter.removeCallback(callback) }
+        runCatching { activeRouter.addCallback(selector, callback, MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN) }
+            .onFailure { discovery = Result.failure(it) }
+        onDispose { runCatching { activeRouter.removeCallback(callback) } }
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -172,6 +176,11 @@ internal fun CastRouteChooserSheet(
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 16.sp,
                 )
+                Spacer(Modifier.height(12.dp))
+                Text(stringResource(R.string.cast_video_handoff), color = Color.White, fontSize = 14.sp)
+                if (CastEligibility.receiverContentType(playable) in listOf("video/x-matroska", "video/quicktime")) {
+                    Text(stringResource(R.string.cast_format_warning), color = Color.White, fontSize = 14.sp)
+                }
                 Spacer(Modifier.height(12.dp))
                 if (caption != null) {
                     Row(
@@ -188,12 +197,18 @@ internal fun CastRouteChooserSheet(
                 }
                 if (routes.isEmpty()) {
                     Text(
-                        text = stringResource(R.string.cast_searching),
+                        text = stringResource(when (discovery.exceptionOrNull()) {
+                            is SecurityException -> R.string.cast_permission_denied
+                            null -> R.string.cast_searching
+                            else -> R.string.cast_connection_failed
+                        }),
                         color = Color.White.copy(alpha = 0.7f),
                         fontSize = 14.sp,
                     )
                 } else {
                     routes.forEach { route ->
+                        val audioOnly = runCatching { CastDevice.getFromBundle(route.extras)?.canSendVideo() == false }
+                            .getOrDefault(false)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -202,7 +217,7 @@ internal fun CastRouteChooserSheet(
                                         val approval = caption?.takeIf { shareCaption }
                                         val device = runCatching { CastDevice.getFromBundle(route.extras) }.getOrNull()
                                         manager.requestCast(owner, device, route.isSelected, approval) {
-                                            requireNotNull(router).selectRoute(route)
+                                            router.getOrThrow().selectRoute(route)
                                         }
                                     }
                                     onDismiss()
@@ -212,9 +227,13 @@ internal fun CastRouteChooserSheet(
                         ) {
                             Icon(Icons.Filled.Cast, contentDescription = null, tint = Color.White)
                             Spacer(Modifier.width(14.dp))
-                            Text(text = route.name, color = Color.White, fontSize = 15.sp)
+                            Text(text = if (audioOnly) stringResource(R.string.cast_speaker, route.name) else route.name,
+                                color = Color.White, fontSize = 15.sp)
                         }
                     }
+                }
+                TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) {
+                    Text(stringResource(android.R.string.cancel), color = Color.White)
                 }
             }
         }
@@ -235,6 +254,7 @@ fun CastOverlay(
     onSeekBy: (Long) -> Unit,
     onSeekTo: (Long) -> Unit,
     onStop: () -> Unit,
+    onChooseSource: (() -> Unit)?,
     onTrack: (CastReceiverChoice) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -257,6 +277,13 @@ fun CastOverlay(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
         ) {
+            if (!state.videoReported && !state.isBuffering) {
+                Text(stringResource(R.string.cast_unreported_video), color = Color.White,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            }
+            if (onChooseSource != null) {
+                TextButton(onClick = onChooseSource) { Text(stringResource(R.string.cast_other_sources), color = emberAccent) }
+            }
             val panel = state.receiver
             if (panel == null) {
                 Text(stringResource(R.string.cast_receiver_checking), color = Color.White)
@@ -354,20 +381,21 @@ fun CastMiniController(
 ) {
     Column(modifier = modifier.padding(horizontal = 8.dp)) {
         val duration = state.durationMs
+        val seekable = state.canSeek && duration > 0L
         val fraction = if (duration > 0L) (state.positionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
         // Local drag state: while the finger is down the knob follows [dragValue] and NO seek is issued; a
         // single seek is committed on release. Without this the knob fights the receiver's live position and
         // every drag tick floods RemoteMediaClient.seek. Mirrors the local player's scrubber (PlayerChrome).
-        var dragValue by remember { mutableStateOf<Float?>(null) }
+        var dragValue by remember(state.owner, seekable) { mutableStateOf<Float?>(null) }
         Slider(
             value = dragValue ?: fraction,
             onValueChange = { value -> dragValue = value },
             onValueChangeFinished = {
                 val committed = dragValue
-                if (committed != null && duration > 0L) onSeekTo((committed * duration).toLong())
+                if (committed != null && seekable) onSeekTo((committed * duration).toLong())
                 dragValue = null
             },
-            enabled = duration > 0L,
+            enabled = seekable,
             colors = SliderDefaults.colors(
                 thumbColor = emberAccent,
                 activeTrackColor = emberAccent,
@@ -379,14 +407,14 @@ fun CastMiniController(
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = { onSeekBy(-SEEK_STEP_MS) }, enabled = duration > 0L) {
+            IconButton(onClick = { onSeekBy(-SEEK_STEP_MS) }, enabled = seekable) {
                 Icon(
                     Icons.Filled.Replay10,
                     contentDescription = stringResource(R.string.cast_seek_back_10),
-                    tint = Color.White,
+                    tint = if (seekable) Color.White else Color.White.copy(alpha = 0.38f),
                 )
             }
-            IconButton(onClick = onTogglePlay) {
+            IconButton(onClick = onTogglePlay, enabled = state.canTogglePlayback) {
                 Icon(
                     imageVector = if (state.isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
                     contentDescription = if (state.isPaused) {
@@ -394,14 +422,14 @@ fun CastMiniController(
                     } else {
                         stringResource(R.string.cast_pause)
                     },
-                    tint = Color.White,
+                    tint = if (state.canTogglePlayback) Color.White else Color.White.copy(alpha = 0.38f),
                 )
             }
-            IconButton(onClick = { onSeekBy(SEEK_STEP_MS) }, enabled = duration > 0L) {
+            IconButton(onClick = { onSeekBy(SEEK_STEP_MS) }, enabled = seekable) {
                 Icon(
                     Icons.Filled.Forward10,
                     contentDescription = stringResource(R.string.cast_seek_forward_10),
-                    tint = Color.White,
+                    tint = if (seekable) Color.White else Color.White.copy(alpha = 0.38f),
                 )
             }
             IconButton(onClick = onStop) {
@@ -416,9 +444,9 @@ fun CastMiniController(
 }
 
 private fun castRoutes(
-    router: MediaRouter?,
+    router: MediaRouter,
     selector: MediaRouteSelector,
 ): List<MediaRouter.RouteInfo> =
-    router?.routes?.filter { it.matchesSelector(selector) && it.isEnabled && !it.isDefault } ?: emptyList()
+    router.routes.filter { it.matchesSelector(selector) && it.isEnabled && !it.isDefault }
 
 private const val SEEK_STEP_MS = 10_000L

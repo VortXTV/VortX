@@ -1,15 +1,19 @@
 package com.vortx.android.downloads
 
+import android.content.ContextWrapper
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
 import java.io.ByteArrayInputStream
 import java.io.EOFException
+import java.io.File
+import java.nio.file.Files
 import java.net.HttpURLConnection
 import java.net.ProtocolException
 import java.net.URL
 import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
 import kotlin.concurrent.thread
+import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -182,16 +186,16 @@ class DownloadTransferPolicyTest {
                 }
                 assertFalse(discarded)
                 assertEquals(row, DownloadStore.record(row.id))
-                assertNull(DownloadManager.handleTransferProgress(row.id, "stale", checkStorage = true) {
+                assertNull(DownloadManager.handleTransferProgress(row.id, "stale", write = DownloadIndexWrite.VERIFIED) {
                     error("The retired worker cannot touch the record")
                 })
                 assertThrows(DownloadWriteException::class.java) {
-                    DownloadManager.handleTransferProgress(row.id, "matching", checkStorage = true) {
+                    DownloadManager.handleTransferProgress(row.id, "matching", write = DownloadIndexWrite.VERIFIED) {
                         it.copy(bytesDone = 0, bytesTotal = 20, representationETag = "\"different\"")
                     }
                 }
                 assertEquals(row, DownloadStore.record(row.id))
-                assertEquals(7L, DownloadManager.handleTransferProgress(row.id, "matching", persistIndex = false) {
+                assertEquals(7L, DownloadManager.handleTransferProgress(row.id, "matching", write = DownloadIndexWrite.MEMORY) {
                     it.copy(bytesDone = 7)
                 }?.bytesDone)
             } finally {
@@ -199,6 +203,164 @@ class DownloadTransferPolicyTest {
             }
         }
     }
+
+    private fun withUnwritableTransfer(total: Long, test: (DownloadRecord, Map<String, String>) -> Unit) {
+        val id = "6dd90f86-e481-4e0b-b302-87130ac4ccde"
+        val row = DownloadRecord(id = id, contentId = "tt12345", videoId = "tt12345", type = "movie",
+            name = "Film", remoteURL = "https://video.invalid/movie", localFilename = "$id.mp4",
+            state = DownloadState.DOWNLOADING, transferGeneration = "matching", bytesDone = 6, bytesTotal = total,
+            representationETag = saved)
+        @Suppress("UNCHECKED_CAST")
+        val active = DownloadManager::class.java.getDeclaredField("activeGenerations").run {
+            isAccessible = true
+            get(DownloadManager) as MutableMap<String, String>
+        }
+        withPeerIndexRow(row) {
+            check(row.id !in active)
+            active[row.id] = "matching"
+            try { test(row, active) } finally { active.remove(row.id) }
+        }
+    }
+
+    private fun withDownloadDirectory(test: (File) -> Unit) {
+        val root = Files.createTempDirectory("download-transfer").toFile()
+        val context = DownloadStore::class.java.getDeclaredField("appContext").apply { isAccessible = true }
+        val before = context.get(DownloadStore)
+        try {
+            context.set(DownloadStore, object : ContextWrapper(null) {
+                override fun getFilesDir(): File = root
+            })
+            test(DownloadStore.downloadsDirectory().apply { check(mkdirs()) })
+        } finally {
+            context.set(DownloadStore, before)
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun unknownLengthHeaderIsSyncedAndReadBackOnceBeforeMemoryOnlyTicks() =
+        withUnwritableTransfer(0) { row, _ ->
+            withDownloadDirectory { directory ->
+                val index = File(directory, "index.json")
+                var writes = 0
+                var reads = 0
+                fun publish(write: DownloadIndexWrite, bytes: Long) = DownloadStore.updateIf(
+                    id = row.id, write = write, predicate = { it.transferGeneration == "matching" },
+                    writeIndex = { rows, current ->
+                        writes++
+                        val encoded = checkNotNull(DownloadStore.indexBytes(rows))
+                        DownloadReplacement.persistIndex(
+                            expected = encoded, current = checkNotNull(current),
+                            writeAndSync = { index.outputStream().use { it.write(encoded); it.fd.sync() } },
+                            finish = {}, abort = {}, restore = {},
+                            openRead = { reads++; index.inputStream() },
+                        )
+                    },
+                ) { it.copy(bytesDone = bytes, representationETag = "\"bound\"") }
+                assertEquals(6L, publish(DownloadIndexWrite.VERIFIED, 6L)?.bytesDone)
+                assertEquals(1, writes)
+                assertEquals(1, reads)
+                for (bytes in 7L..20L) assertEquals(bytes, publish(DownloadIndexWrite.MEMORY, bytes)?.bytesDone)
+                assertEquals(1, writes)
+                assertEquals(1, reads)
+                val persisted = JSONArray(index.readText()).getJSONObject(0)
+                assertEquals("\"bound\"", persisted.getString("representationETag"))
+                assertEquals(6L, persisted.getLong("bytesDone"))
+                assertEquals(20L, DownloadStore.record(row.id)?.bytesDone)
+            }
+        }
+
+    @Test fun unknownLengthProgressChecksSpaceWithoutRecommittingTheResponse() = withUnwritableTransfer(0) { row, _ ->
+        assertThrows(DownloadWriteException::class.java) {
+            DownloadManager.handleTransferProgress(row.id, "matching", write = DownloadIndexWrite.VERIFIED) { it }
+        }
+        for (bytes in 7L..10L) {
+            val tick = DownloadManager.handleTransferProgress(row.id, "matching", write = DownloadIndexWrite.MEMORY,
+                checkStorage = true) { it.copy(bytesDone = bytes) }
+            assertEquals(row.copy(bytesDone = bytes), tick)
+        }
+        assertNull(DownloadManager.handleTransferProgress(row.id, "stale", write = DownloadIndexWrite.MEMORY,
+            checkStorage = true) { error("Retired generation") })
+        // A mounted directory makes the JVM StatFs stub report zero remaining bytes.
+        withDownloadDirectory {
+            assertThrows(DownloadOutOfSpaceException::class.java) {
+                DownloadManager.handleTransferProgress(row.id, "matching", write = DownloadIndexWrite.MEMORY,
+                    checkStorage = true) { it.copy(bytesDone = 11L) }
+            }
+            assertEquals(10L, DownloadStore.record(row.id)?.bytesDone)
+        }
+    }
+
+    @Test fun failedCompletionCommitNeverPublishesReadyOrRetiresTheWorkerBeforeFailureHandling() =
+        withUnwritableTransfer(10) { row, active ->
+            var installs = 0
+            assertEquals(DownloadTransferAdmission.REJECTED,
+                DownloadManager.handleTransferComplete(row.id, "stale", 10L) { installs++ })
+            assertThrows(DownloadWriteException::class.java) {
+                DownloadManager.handleTransferComplete(row.id, "matching", 10L) { installs++ }
+            }
+            assertEquals(1, installs)
+            assertEquals(row, DownloadStore.record(row.id))
+            assertEquals("matching", active[row.id])
+        }
+
+    @Test fun unknownLengthRollbackRetriesLocallyOnlyForTheRestoredTerminalFile() {
+        for (conflict in listOf(false, true)) withUnwritableTransfer(0) { row, active ->
+            withDownloadDirectory { directory ->
+                val part = DownloadStore.partFileFor(row)
+                val media = DownloadStore.fileFor(row)
+                val original = ByteArray(row.bytesDone.toInt()) { it.toByte() }
+                val newer = ByteArray(original.size) { 42 }
+                part.writeBytes(original)
+                check(File(directory, "index.json").mkdir())
+                assertThrows(DownloadWriteException::class.java) {
+                    DownloadManager.handleTransferComplete(row.id, "matching", row.bytesDone) {
+                        check(part.renameTo(media))
+                        if (conflict) part.writeBytes(newer)
+                    }
+                }
+                val retry = checkNotNull(DownloadStore.record(row.id))
+                assertEquals("matching", active[row.id])
+                assertEquals(!conflict, DownloadTransferPolicy.shouldFinalizeLocalPartial(retry.bytesTotal, part.length()))
+                if (conflict) {
+                    assertEquals(row, retry)
+                    assertTrue(part.readBytes().contentEquals(newer))
+                    assertTrue(media.readBytes().contentEquals(original))
+                } else {
+                    assertEquals(row.copy(bytesTotal = row.bytesDone), retry)
+                    assertFalse(media.exists())
+                    assertTrue(part.readBytes().contentEquals(original))
+                }
+            }
+        }
+    }
+
+    @Test fun rejectedIndexRestoresTheActualManagedFileWithoutReplacingANewerPartial() =
+        withUnwritableTransfer(10) { row, active ->
+            withDownloadDirectory { directory ->
+                val part = DownloadStore.partFileFor(row)
+                val media = DownloadStore.fileFor(row)
+                val original = ByteArray(10) { it.toByte() }
+                part.writeBytes(original)
+                check(File(directory, "index.json").mkdir())
+                for (conflict in listOf(false, true)) {
+                    assertThrows(DownloadWriteException::class.java) {
+                        DownloadManager.handleTransferComplete(row.id, "matching", 10L) {
+                            check(part.renameTo(media))
+                            if (conflict) part.writeText("newer")
+                        }
+                    }
+                    if (conflict) {
+                        assertEquals("newer", part.readText())
+                        assertTrue(media.readBytes().contentEquals(original))
+                    } else {
+                        assertFalse(media.exists())
+                        assertTrue(part.readBytes().contentEquals(original))
+                    }
+                    assertEquals(row, DownloadStore.record(row.id))
+                    assertEquals("matching", active[row.id])
+                }
+            }
+        }
 
     @Test fun contradictoryLengthRangeOrRepresentationFailsBeforeWriting() {
         for (reply in listOf(

@@ -14,7 +14,7 @@ internal object Media3OwnedSubtitleSrtEnvelope {
     const val maximumBytes = 1024 * 1024
     data class Timing(val startMs: Long, val endMs: Long)
 
-    // Same supported timestamp shape as pinned Media3 1.11.1, with our finite range checks below.
+    // Same supported timestamp shape as pinned Media3 1.11.2, with our finite range checks below.
     private val time = "(?:(\\d+):)?(\\d+):(\\d+)(?:,(\\d{3}))?"
     private val timingLine = Regex("\\s*$time\\s*-->\\s*$time\\s*")
 

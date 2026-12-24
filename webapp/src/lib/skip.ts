@@ -1,5 +1,8 @@
 // Title lookups can suggest a manual action. Only the mounted file supplies chapter evidence.
 import type { SkipSegment } from "./playerControls";
+import { readProviderText } from "./responseBytes";
+import { getSettings, onBrowserPermissionsChange } from "./settings";
+import { onSessionAuthority } from "./vault";
 
 const SKIP_HOST = "https://skip.vortx.tv";
 const SKIP_TIMEOUT_MS = 3500;
@@ -22,18 +25,34 @@ export function skipKey(id: string, season?: number, episode?: number): string |
   return `${base}:${season}:${episode}`;
 }
 
-/** The existing keyless read remains off the gesture path. No additional request for chapter cues. */
-export async function fetchSkipSegments(id: string, season?: number, episode?: number): Promise<SkipTimeline> {
+/** A disabled, withdrawn or stale lookup supplies no provider cues. Mounted chapters remain independent. */
+export async function fetchSkipSegments(
+  id: string, season?: number, episode?: number, current?: () => boolean,
+): Promise<SkipTimeline> {
+  const empty = { candidates: [], stories: [] };
   const key = skipKey(id, season, episode);
-  if (key) {
-    try {
-      const res = await fetch(`${SKIP_HOST}/skip?key=${encodeURIComponent(key)}`, {
-        signal: AbortSignal.timeout(SKIP_TIMEOUT_MS),
-      });
-      if (res.ok) return normaliseSkipTimeline((await res.json()).segments);
-    } catch { /* optional provider */ }
+  if (!key || !current || getSettings("permissions").onlineSkipSuggestions !== true) return empty;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const permitted = () => !controller.signal.aborted && current() && getSettings("permissions").onlineSkipSuggestions === true;
+  const offSettings = onBrowserPermissionsChange(next => { if (next.onlineSkipSuggestions !== true) abort(); });
+  const offOwner = onSessionAuthority(abort);
+  const timer = setTimeout(abort, SKIP_TIMEOUT_MS);
+  try {
+    if (!permitted()) return empty;
+    const res = await fetch(`${SKIP_HOST}/skip?key=${encodeURIComponent(key)}`, {
+      signal: controller.signal, credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+    });
+    if (!res.ok || !permitted()) return empty;
+    const data = JSON.parse(await readProviderText(res, controller.signal));
+    return permitted() ? normaliseSkipTimeline(data?.segments) : empty;
+  } catch {
+    return empty;
+  } finally {
+    clearTimeout(timer);
+    offSettings();
+    offOwner();
   }
-  return { candidates: [], stories: [] };
 }
 
 type Cue = SkipSegment["kind"] | "story";

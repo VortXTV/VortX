@@ -228,6 +228,11 @@ enum VXProbeRedaction {
                            + #"[a-z0-9](?:[a-z0-9\-]{0,62}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,62}[a-z0-9])?){0,8}\.[a-z]{2,24}"#) {
             out.append(Rule(tag: "email", regex: r, group: 0))
         }
+        // A converter link also grants access without a manifest suffix, including on /revoke.
+        // The same identifier is part of the local Keychain account name.
+        if let r = compile(#"(?:iptv\.vortx\.tv\.?(?::[0-9]{1,5})?/c/|vortx\.iptv\.cred\.)([a-z0-9_.~%\-]{1,2048})"#) {
+            out.append(Rule(tag: "cfg", regex: r, group: 1))
+        }
         // Add-on configuration in the URL PATH. Add-ons keep their whole setup, debrid keys and login
         // tokens included, between the host and the resource name: `/sort=size|realdebrid=KEY/manifest.json`,
         // `/%7B%22auth_token%22...%7D/manifest.json`, `/enc:BLOB/stream/...`. None of those shapes are hex,

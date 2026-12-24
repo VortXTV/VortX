@@ -220,6 +220,7 @@ struct RootView: View {
     @StateObject private var ambient = AmbientIdleMonitor()
     @Environment(\.scenePhase) private var scenePhase
     @State private var ambientResume: AmbientResumeRoute?
+    @State private var episodeSources: FailedEpisodeSources?
     @State private var pendingAmbientResume: (slide: AmbientSlide, access: RandomPickUIAccess)?
 
     private struct LinkHold: Equatable {
@@ -242,6 +243,7 @@ struct RootView: View {
         case queueDetail(UUID)
         case queueEditor(UUID)
         case ambientResume(UUID)
+        case episodeSources(UUID)
     }
 
     /// One shell-child cover owns all ordinary detail/editor presentations. Typed IDs remain stable while the
@@ -253,6 +255,7 @@ struct RootView: View {
         case queueEditor(UUID)
         /// Select on an ambient Continue Watching slide: the title page, playing as Library Play does.
         case ambientResume(AmbientResumeRoute)
+        case episodeSources(FailedEpisodeSources)
 
         var partyPage: WatchPartyPage? {
             guard case let .deepLink(target, _) = self else { return nil }
@@ -265,6 +268,7 @@ struct RootView: View {
             case .queueDetail(let route): return .queueDetail(route.id)
             case .queueEditor(let id): return .queueEditor(id)
             case .ambientResume(let route): return .ambientResume(route.id)
+            case .episodeSources(let request): return .episodeSources(request.id)
             }
         }
     }
@@ -283,6 +287,7 @@ struct RootView: View {
                     }
                 }
             RootTabView(launchReady: shellVisible)
+                .trailerAutoplayCovered(!shellVisible || presentedShellCover != nil || shellCoverDismissing)
                 .environment(\.ambientShowing, ambient.phase == .showing)
                 // Keep profile/account boundary invalidation mounted while the player covers the shell.
                 .modifier(PlaybackTitleQueueBoundaryObserver())
@@ -326,6 +331,8 @@ struct RootView: View {
                             }
                         case .queueEditor:
                             PlaybackTitleQueueEditor()
+                        case .episodeSources(let request):
+                            NavigationStack { FailedEpisodeSourcePage(request: request) }
                         case .ambientResume(let route):
                             NavigationStack {
                                 DetailView(type: route.type, id: route.contentID,
@@ -383,6 +390,11 @@ struct RootView: View {
                                  core.unloadEnginePlayer()
                                  presenter.close(requestID: req.id)
                              })
+                    .environment(\.chooseEpisodeSources, { request in
+                        guard presenter.request?.id == req.id, episodeSources == nil, request.canPresent else { return false }
+                        episodeSources = request
+                        return true
+                    })
                     .id(req.id)   // clean player teardown per request
             }
         }
@@ -507,6 +519,8 @@ struct RootView: View {
             playbackQueue.dismissRoute(route.id)
         case .queueEditor(let id):
             playbackQueue.dismissEditor(id)
+        case .episodeSources(let request):
+            if episodeSources?.id == request.id { episodeSources = nil }
         case .ambientResume(let route):
             guard ambientResume?.id == route.id else { return }
             route.intent.revoke()
@@ -577,6 +591,11 @@ struct RootView: View {
                 guard shellVisible, playbackQueue.editorID == id else {
                     beginHostDismissal(); return
                 }
+            case .episodeSources(let request):
+                guard shellVisible, episodeSources?.id == request.id, request.canPresent else {
+                    dismissShellCover(presented)
+                    beginHostDismissal(); return
+                }
             case .ambientResume(let route):
                 // Starting playback dismisses this title page, so leaving playback returns to the shell.
                 // A profile or account change also ends this route.
@@ -587,6 +606,10 @@ struct RootView: View {
                 }
             }
             return
+        }
+        if let request = episodeSources, !shellVisible || !request.canPresent {
+            // Never replay an old failed episode after another player, picker or queue takes over.
+            episodeSources = nil
         }
         guard shellVisible else { return }
         let next: ShellCover?
@@ -601,6 +624,8 @@ struct RootView: View {
             next = .queueDetail(route)
         } else if let editorID = playbackQueue.editorID {
             next = .queueEditor(editorID)
+        } else if let request = episodeSources {
+            next = .episodeSources(request)
         } else if let target = router.detailTarget {
             // Decided here, where the title page would be presented, because the profile picker and a PIN have
             // run by now: the link may have arrived before either.
@@ -849,6 +874,7 @@ struct RootTabView: View {
         // entire tab above the notices so Home retains its full scrolling viewport.
         VStack(spacing: 0) {
             browsingTabs
+                .trailerAutoplayCovered(updates.prompt != nil || showSeedingNag)
             offlineBanner
             if launchReady, presenter.request == nil {
                 VStack(spacing: 0) {

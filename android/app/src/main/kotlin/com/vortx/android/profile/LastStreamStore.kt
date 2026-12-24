@@ -8,20 +8,14 @@ import com.vortx.android.model.MediaRef
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
+import com.vortx.android.party.partyDirectMedia
+import java.security.MessageDigest
 import org.json.JSONObject
 
 /**
- * Per-profile last played source, ported for audit R01 so a process restart does not erase direct resume.
- *
- * The record holds a resolved address and debrid identifiers obtained with one account's own keys, and the
- * owner profile id is the same fixed value in every account. So each record names the owner that saved it
- * (the account id, or [SIGNED_OUT_OWNER] when no account is signed in) and only that owner reads it back.
- * Until the session manager confirms who owns the device, and while it cannot read the saved session,
- * nothing is read or written. A record saved before owners were recorded names nobody, so nobody can tell
- * whose keys it was obtained with: no owner reads it, and the first time the store sees it with an owner
- * confirmed, it is deleted.
- * Nothing is erased at sign-out or sign-in: the settings file refuses edits while an account Restore holds
- * it, and a record that cannot be read is replaced by the next owner's first playback.
+ * One release reference per profile and confirmed account. Only a verified public file can
+ * retain its address. Playback always acquires the current row and its current credentials.
+ * Until the session owner is known, no record is read, rewritten or deleted.
  */
 internal class LastStreamStore(
     context: Context,
@@ -45,23 +39,42 @@ internal class LastStreamStore(
         val torrentId: Int?,
         val fileId: Int?,
         val fileIdx: Int?,
-    )
+        val releaseKey: String?,
+    ) {
+        fun matches(source: StreamSource): Boolean =
+            releaseKey != null && releaseKey == releaseKeyFor(source)
+    }
 
     fun load(): Record? {
         val owner = owner() ?: return null
-        val raw = prefs.getString(key(), null) ?: return null
-        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        val storageKey = key()
+        val raw = prefs.getString(storageKey, null) ?: return null
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: run {
+            // As with an ownerless legacy record, no confirmed viewer can claim unknown bytes.
+            if (owner == owner() && storageKey == key() && prefs.getString(storageKey, null) == raw)
+                prefs.edit().remove(storageKey).apply()
+            return null
+        }
         when (json.optStringOrNull(OWNER_FIELD)) {
             owner -> Unit
             // Saved before owners were recorded: nobody can tell whose it is, so it goes unread.
             null -> {
-                prefs.edit().remove(key()).apply()
+                if (owner == owner() && storageKey == key() && prefs.getString(storageKey, null) == raw)
+                    prefs.edit().remove(storageKey).apply()
                 return null
             }
             // Saved by another owner: not this owner's to read or extend.
             else -> return null
         }
-        return decode(json)
+        val record = decode(json)?.let { reference(it, json.optBoolean("publicFile")) }
+        val clean = record?.let { encode(it).put(OWNER_FIELD, owner).toString() }
+        // Never migrate another owner's data or overwrite a newer selection.
+        if (owner != owner() || storageKey != key() || prefs.getString(storageKey, null) != raw) return null
+        if (clean != raw) {
+            if (clean == null) prefs.edit().remove(storageKey).apply()
+            else prefs.edit().putString(storageKey, clean).apply()
+        }
+        return record
     }
 
     fun saveReady(
@@ -74,33 +87,45 @@ internal class LastStreamStore(
         progressOwner: String,
     ) {
         source ?: return
-        if (progressOwner.isBlank()) return
+        if (progressOwner.isBlank() || playable.isTrailer || playable.isLive) return
         val receipt = PositionReceipt(owner() ?: return, activeProfileId(), progressOwner)
         latestPosition = null
         // A server lease is deliberately process-local. Continuing this title needs a fresh
         // authorised lookup. Never let subsequent progress rewrite a prior source for this title.
-        if (source.isMediaServer || playable.playbackLease is com.vortx.android.mediaserver.MediaServerPlayback) {
+        if (source.isMediaServer || source.vortxProvider != null ||
+            playable.playbackLease is com.vortx.android.mediaserver.MediaServerPlayback) {
             if (load()?.mediaId == mediaId) prefs.edit().remove(key()).apply()
             return
         }
-        write(
-            Record(
-                mediaId = mediaId,
-                mediaType = mediaType,
-                title = playable.mediaRef?.title ?: playable.title,
-                url = playable.url,
-                positionMs = playable.startPositionMs,
-                timestampMs = System.currentTimeMillis(),
-                linkSavedAtMs = linkSavedAtMs,
-                mediaRef = playable.mediaRef,
-                source = source,
-                debridService = ref?.service,
-                infoHash = ref?.infoHash,
-                torrentId = ref?.torrentId,
-                fileId = ref?.fileId,
-                fileIdx = ref?.fileIdx,
-            ),
+        val approvedDirect = playable.headers.isEmpty() && !playable.viaStreamingServer &&
+            playable.playbackLease == null && !playable.isTorrent && !source.communityJsTransport &&
+            source.requestHeaders.isEmpty() && source.notWebReady != true &&
+            source.isFeatureCandidate && source.externalUrl == null &&
+            source.nzbUrls.isEmpty() && source.usenetServers.isEmpty() && source.ytId == null
+        val record = Record(
+            mediaId = mediaId,
+            mediaType = mediaType,
+            title = playable.mediaRef?.title ?: playable.title,
+            url = playable.url,
+            positionMs = playable.startPositionMs,
+            timestampMs = System.currentTimeMillis(),
+            linkSavedAtMs = linkSavedAtMs,
+            mediaRef = playable.mediaRef,
+            source = source,
+            debridService = ref?.service,
+            infoHash = ref?.infoHash,
+            torrentId = ref?.torrentId,
+            fileId = ref?.fileId,
+            fileIdx = ref?.fileIdx,
+            releaseKey = releaseKeyFor(source),
         )
+        val saved = reference(record, approvedDirect)
+        if (receipt.account != owner() || receipt.profile != activeProfileId()) return
+        if (saved == null) {
+            prefs.edit().remove(key()).apply()
+            return
+        }
+        write(saved)
         latestPosition = receipt
     }
 
@@ -122,14 +147,50 @@ internal class LastStreamStore(
 
     private fun key(): String = "$KEY_PREFIX${activeProfileId()}"
 
+    private fun reference(record: Record, approvedDirect: Boolean): Record? {
+        if (hint(record.mediaId) == null) return null
+        val row = record.source
+        val direct = record.url.takeIf {
+            approvedDirect && it == row.url && record.debridService == null && record.infoHash == null &&
+                !row.isTorrent && row.infoHash == null && row.nzbUrl == null && row.partyDirectMedia() &&
+                PLAIN_FILE.matches(it.substringAfter("://").substringAfter('/', "")) &&
+                !OPAQUE_PATH.containsMatchIn(it.substringAfter("://").substringAfter('/', ""))
+        }
+        // A source id can itself be a signed URL. The digest is only for matching a single current
+        // row, never playback. Do not retain any transient tokens, subtitle requests or server data.
+        return record.copy(
+            title = hint(record.title).orEmpty(),
+            url = direct.orEmpty(),
+            linkSavedAtMs = null,
+            mediaRef = record.mediaRef?.let { it.copy(imdb = hint(it.imdb), title = hint(it.title)) },
+            infoHash = hashHint(record.infoHash),
+            source = StreamSource(
+                id = record.releaseKey.orEmpty(),
+                addon = hint(row.addon).orEmpty(),
+                title = hint(row.title).orEmpty(),
+                description = hint(row.description),
+                quality = hint(row.quality),
+                isTorrent = row.isTorrent,
+                url = direct,
+                infoHash = hashHint(row.infoHash),
+                fileIdx = row.fileIdx,
+                usenetKnownHash = hashHint(row.usenetKnownHash),
+                bingeGroup = hint(row.bingeGroup),
+            ),
+        )
+    }
+
     private fun encode(record: Record) = JSONObject().apply {
         put("mediaId", record.mediaId)
         put("mediaType", record.mediaType.id)
         put("title", record.title)
-        put("url", record.url)
+        if (record.url.isNotEmpty()) {
+            put("publicFile", true)
+            put("url", record.url)
+        }
+        record.releaseKey?.let { put("releaseKey", it) }
         put("positionMs", record.positionMs)
         put("timestampMs", record.timestampMs)
-        record.linkSavedAtMs?.let { put("linkSavedAtMs", it) }
         put("source", JSONObject().apply {
             put("id", record.source.id)
             put("addon", record.source.addon)
@@ -140,9 +201,7 @@ internal class LastStreamStore(
             record.source.url?.let { put("url", it) }
             record.source.infoHash?.let { put("infoHash", it) }
             record.source.fileIdx?.let { put("fileIdx", it) }
-            record.source.nzbUrl?.let { put("nzbUrl", it) }
             record.source.usenetKnownHash?.let { put("usenetKnownHash", it) }
-            record.source.fileMustInclude?.let { put("fileMustInclude", it) }
             record.source.bingeGroup?.let { put("bingeGroup", it) }
         })
         record.mediaRef?.let { media ->
@@ -170,7 +229,7 @@ internal class LastStreamStore(
             mediaId = json.getString("mediaId"),
             mediaType = MediaType.entries.first { it.id == json.getString("mediaType") },
             title = json.getString("title"),
-            url = json.getString("url"),
+            url = json.optStringOrNull("url").orEmpty(),
             positionMs = json.optLong("positionMs"),
             timestampMs = json.optLong("timestampMs"),
             linkSavedAtMs = json.optLongOrNull("linkSavedAtMs"),
@@ -207,7 +266,11 @@ internal class LastStreamStore(
             torrentId = json.optIntOrNull("torrentId"),
             fileId = json.optIntOrNull("fileId"),
             fileIdx = json.optIntOrNull("debridFileIdx"),
-        )
+            releaseKey = json.optStringOrNull("releaseKey")?.takeIf { RELEASE_KEY.matches(it) },
+        ).let { saved ->
+            if (saved.releaseKey == null && !json.has("releaseKey")) saved.copy(releaseKey = releaseKeyFor(saved.source))
+            else saved
+        }
     }.getOrNull()
 
     private fun JSONObject.optStringOrNull(name: String): String? =
@@ -221,6 +284,30 @@ internal class LastStreamStore(
     private class PositionReceipt(val account: String, val profile: String, val mount: String)
 
     companion object {
+        private val PLAIN_FILE = Regex("""(?i)(?:videos?/|media/|movies?/|public/)?[a-z0-9][a-z0-9_.-]{0,95}\.(mp4|m4v|mov|mkv|webm)""")
+        private val OPAQUE_PATH = Regex("""(?i)token|sign(?:ed|ature)|secret|credential|[a-z0-9]{24,}""")
+        private val REQUEST = Regex("""(?i)://|%3a%2f|(?:bearer|basic)\s+|(?:token|auth(?:orization)?|key|cookie|signature|password|credential)\s*[:=]""")
+        private val HASH = Regex("""(?i)[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}""")
+        private val RELEASE_KEY = Regex("[a-f0-9]{64}")
+
+        private fun hint(raw: String?) = raw?.takeIf { it.length <= 2048 && !REQUEST.containsMatchIn(it) }
+        private fun hashHint(raw: String?) = raw?.takeIf { HASH.matches(it) }
+
+        // Detail's cache badge changes the ranking cache key, never the underlying file identity.
+        internal const val CACHED_ID_SUFFIX = "\u0000cached"
+
+        /** Match the same physical evidence as the prepared-episode path, under the current installation. */
+        private fun releaseKeyFor(row: StreamSource): String? {
+            if (row.isMediaServer || row.vortxProvider != null || !row.isFeatureCandidate ||
+                row.url?.startsWith("file:", ignoreCase = true) == true ||
+                row.url.isNullOrBlank() && row.infoHash.isNullOrBlank() && row.nzbUrl.isNullOrBlank()) return null
+            val id = if (row.infoHash != null) row.id.removeSuffix(CACHED_ID_SUFFIX) else row.id
+            val evidence = listOf(id, row.addon, row.url, row.infoHash, row.fileIdx?.toString(), row.nzbUrl,
+                row.usenetKnownHash, row.fileMustInclude, row.isTorrent.toString())
+            val framed = evidence.joinToString("") { value -> value?.let { "${it.length}:$it" } ?: "-:" }
+            return MessageDigest.getInstance("SHA-256").digest(framed.toByteArray(Charsets.UTF_8)).toHexString()
+        }
+
         @Volatile private var latestPosition: PositionReceipt? = null
 
         private const val KEY_PREFIX = "stremiox.profiles.lastStream."

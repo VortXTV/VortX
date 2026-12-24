@@ -7,6 +7,12 @@ import { fileURLToPath } from "node:url";
 
 // Real detail rendering/actions/ranking/paging; only transport, storage and the video sink are fixtures.
 const mocks = {
+  "../lib/streamRanking": `export * from "${new URL("./streamRanking.ts", import.meta.url)}";
+    import { rankedGroups as rank } from "${new URL("./streamRanking.ts", import.meta.url)}";
+    export function rankedGroups(groups,...args) {
+      globalThis.detailFixture?.ranked?.push(...groups.map(group => group.transportUrl));
+      return rank(groups,...args);
+    }`,
   "../lib/addon": `export const fetchMeta=(a,t,id)=>globalThis.detailFixture.meta(id);
     export const fetchStreams=(a,t,id)=>globalThis.detailFixture.streams(id);
     export const fetchSimilar=async()=>[]; export const fetchSubtitles=async()=>[];`,
@@ -17,7 +23,7 @@ const mocks = {
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
   "../lib/store": `export const installedUrls=()=>globalThis.detailFixture?.installed ?? [];
     export const captureProgressAdmission=()=>()=>true;
-    export const cwPosition=()=>0; export const cwProgress=()=>0; export const cwResumeId=()=>null;
+    export const cwPosition=()=>0; export const cwProgressForEpisodes=ids=>ids.map(()=>0); export const cwResumeId=()=>null;
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
@@ -358,6 +364,67 @@ async function withSettings(patch, run) {
   globalThis.detailSettings = { ...patch };
   try { await run(); } finally { delete globalThis.detailSettings; closeDetail(); }
 }
+
+test("Watch draws and rechecks the winner without sorting providers until a list opens", async () => {
+  await withSettings({ useAddonOrder: false, preferredQuality: 1080 }, async () => {
+    const groups = Array.from({ length: 16 }, (_, i) => titled("p" + i, ["Film 720p", "Film 1080p", "Film 2160p"]));
+    const f = fixture(movie, async () => groups);
+    const host = new Element();
+    f.ranked = [];
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    assert.match(host.innerHTML, /Watch · 1080p/);
+    assert.match(host.innerHTML, /Sources · 48/);
+    assert.deepEqual(f.ranked, [], "a closed panel needs only a count and one winner");
+    globalThis.detailSettings.hideWords = "1080p";
+    await action("play-best");
+    assert.equal(f.played[0].url, groups[0].streams[0].url, "current filters and the first provider break the tie");
+    assert.deepEqual(f.ranked, [], "Watch does not sort the listing again");
+    await action("toggle-sources");
+    assert.deepEqual(f.ranked, groups.map(g => g.transportUrl));
+    assert.equal(rowIds(host.innerHTML)[0], "p0/0");
+    await playRow(host, "p0", 0);
+    assert.equal(f.played[1].url, groups[0].streams[2].url, "the open list keeps its normal ranked order");
+    await action("toggle-sources");
+    f.ranked = [];
+    await action("toggle-picker");
+    assert.deepEqual(f.ranked, groups.map(g => g.transportUrl));
+  });
+});
+
+test("a row click ranks only the selected provider even in a long settled listing", async () => {
+  await withSettings({ useAddonOrder: false }, async () => {
+    const groups = Array.from({ length: 16 }, (_, i) => titled("p" + i, ["Film 720p", "Film 1080p"]));
+    const f = fixture(movie, async () => groups);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    f.ranked = [];
+    await playRow(host, "p11", 0);
+    assert.equal(f.played[0].url, groups[11].streams[1].url);
+    assert.deepEqual(f.ranked, ["p11"]);
+  });
+});
+
+test("provider slots skip unplayable groups, keep empty quick-filter slots and reject a moved duplicate", async () => {
+  await withSettings({ hideWords: "skip" }, async () => {
+    const shared = (id, name) => ({ ...titled(id, [name]), transportUrl: "shared" });
+    const groups = [group("other"), { ...group("shared"), streams: [{ ytId: "clip" }] },
+      shared("hidden", "skip"), shared("first", "1080p HEVC"), shared("chosen", "1080p H264"), shared("later", "720p H264")];
+    const f = fixture(movie, async () => groups);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    await action("filter", { base: "shared" });
+    await action("quick-pick", { menu: "codec", facet: "avc" });
+    assert.deepEqual(rowIds(host.innerHTML), ["shared/0", "shared/0"]);
+    assert.match(rowsOf(host.innerHTML)[0], /data-group="1"/);
+    await playRow(host, "shared", 0);
+    assert.equal(f.played[0].url, groups[4].streams[0].url);
+    globalThis.detailSettings.hideWords = "skip,hevc";
+    await playRow(host, "shared", 0);
+    assert.equal(f.played.length, 1, "a fresh press is required when a different file now occupies the same slot");
+  });
+});
 
 test("separate link and waiting sorts change the list only, never Watch or the next title", async () => {
   await withSettings({}, async () => {

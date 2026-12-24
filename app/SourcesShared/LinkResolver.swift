@@ -36,6 +36,44 @@ enum LinkResolver {
 
     // MARK: Detection
 
+    /// Match the Play action's HTTP fallback, including a host pasted without a scheme.
+    static func directURL(_ text: String) -> URL? {
+        let candidate = !text.contains("://") && text.contains(".") ? "https://" + text : text
+        guard let url = URL(string: candidate), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return nil }
+        return url
+    }
+
+    /// Display only fixed labels. Never echo a path, query, magnet name, tracker or account value.
+    static func playLinkPreview(_ raw: String, torrentsDisabled: Bool, validMagnet: (String) -> Bool) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if text.lowercased().hasPrefix("magnet:") {
+            guard !torrentsDisabled else { return String(localized: "Magnet link · Torrents are turned off") }
+            guard validMagnet(text) else { return String(localized: "Magnet link · Missing or invalid info hash") }
+            return String(localized: "Magnet link · Torrent server · Cache unknown")
+        }
+        switch detect(text) {
+        case .twitch: return String(localized: "Live channel · Twitch")
+        case .youtube: return String(localized: "Video · YouTube")
+        case .unsupported(let note?):
+            return note
+        default:
+            guard let url = directURL(text) else { return nil }
+            if url.pathExtension.lowercased() == "torrent" {
+                return String(localized: "Torrent file · Opens as a direct link · Cache unknown")
+            }
+            let host = url.host?.lowercased() ?? ""
+            func matches(_ domain: String) -> Bool { host == domain || host.hasSuffix("." + domain) }
+            if matches("real-debrid.com") { return String(localized: "Direct link · Real-Debrid · Cache unknown") }
+            if matches("alldebrid.com") { return String(localized: "Direct link · AllDebrid · Cache unknown") }
+            if matches("premiumize.me") { return String(localized: "Direct link · Premiumize · Cache unknown") }
+            if matches("torbox.app") { return String(localized: "Direct link · TorBox · Cache unknown") }
+            if url.pathExtension.lowercased() == "m3u8" { return String(localized: "Direct link · HLS") }
+            return url.scheme?.lowercased() == "https" ? String(localized: "Direct link · HTTPS") : String(localized: "Direct link · HTTP")
+        }
+    }
+
     /// Classify a pasted string. Pure parsing, no network. Unknown input falls to `.unsupported`.
     static func detect(_ raw: String) -> StreamLinkKind {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)

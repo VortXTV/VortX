@@ -10,7 +10,7 @@ diff --git a/demux/demux.c b/demux/demux.c
  #include "cue.h"
  
  // Demuxer list
-@@ -162,6 +164,16 @@
+@@ -162,6 +164,16 @@ const struct m_sub_options demux_conf = {
      .get_sub_options = get_demux_sub_opts,
  };
  
@@ -27,8 +27,8 @@ diff --git a/demux/demux.c b/demux/demux.c
  struct demux_internal {
      struct mp_log *log;
      struct mpv_global *global;
-@@ -187,6 +199,10 @@
-     bool thread_terminate;
+@@ -187,6 +199,10 @@ struct demux_internal {
+     atomic_bool thread_terminate;   // read unlocked by demux_read_interrupted()
      bool threading;
      bool shutdown_async;
 +    // One queued owner-thread request. Its own reference keeps it alive after
@@ -38,7 +38,7 @@ diff --git a/demux/demux.c b/demux/demux.c
      void (*wakeup_cb)(void *ctx);
      void *wakeup_cb_ctx;
  
-@@ -938,6 +954,8 @@
+@@ -975,6 +991,8 @@ void demux_set_ts_offset(struct demuxer *demuxer, double offset)
  {
      struct demux_internal *in = demuxer->in;
      mp_mutex_lock(&in->lock);
@@ -47,7 +47,7 @@ diff --git a/demux/demux.c b/demux/demux.c
      in->ts_offset = offset;
      mp_mutex_unlock(&in->lock);
  }
-@@ -1078,11 +1096,468 @@
+@@ -1115,11 +1133,468 @@ int demux_get_num_stream(struct demuxer *demuxer)
      return r;
  }
  
@@ -516,7 +516,7 @@ diff --git a/demux/demux.c b/demux/demux.c
      if (in->recorder) {
          mp_recorder_destroy(in->recorder);
          in->recorder = NULL;
-@@ -1111,6 +1586,8 @@
+@@ -1148,6 +1623,8 @@ static void demux_shutdown(struct demux_internal *in)
  
  static void demux_dealloc(struct demux_internal *in)
  {
@@ -525,7 +525,7 @@ diff --git a/demux/demux.c b/demux/demux.c
      for (int n = 0; n < in->num_streams; n++)
          talloc_free(in->streams[n]);
      mp_mutex_destroy(&in->lock);
-@@ -1148,6 +1625,8 @@
+@@ -1185,6 +1662,8 @@ struct demux_free_async_state *demux_free_async(struct demuxer *demuxer)
      mp_mutex_lock(&in->lock);
      in->thread_terminate = true;
      in->shutdown_async = true;
@@ -534,7 +534,7 @@ diff --git a/demux/demux.c b/demux/demux.c
      mp_cond_signal(&in->wakeup);
      mp_mutex_unlock(&in->lock);
  
-@@ -1217,6 +1696,8 @@
+@@ -1254,6 +1733,8 @@ void demux_stop_thread(struct demuxer *demuxer)
      if (in->threading) {
          mp_mutex_lock(&in->lock);
          in->thread_terminate = true;
@@ -543,7 +543,7 @@ diff --git a/demux/demux.c b/demux/demux.c
          mp_cond_signal(&in->wakeup);
          mp_mutex_unlock(&in->lock);
          mp_thread_join(in->thread);
-@@ -2521,6 +3002,7 @@
+@@ -2603,6 +3084,7 @@ static void execute_nav_refresh(struct demux_internal *in)
  
  static void execute_seek(struct demux_internal *in)
  {
@@ -551,7 +551,7 @@ diff --git a/demux/demux.c b/demux/demux.c
      int flags = in->seek_flags;
      double pts = in->seek_pts;
      in->eof = false;
-@@ -2666,12 +3148,19 @@
+@@ -2754,12 +3236,19 @@ static MP_THREAD_VOID demux_thread(void *pctx)
      stats_register_thread_cputime(in->stats, "thread");
  
      while (!in->thread_terminate) {
@@ -571,7 +571,7 @@ diff --git a/demux/demux.c b/demux/demux.c
      if (in->shutdown_async) {
          mp_mutex_unlock(&in->lock);
          demux_shutdown(in);
-@@ -3640,6 +4129,7 @@
+@@ -3807,6 +4296,7 @@ void demux_flush(demuxer_t *demuxer)
      mp_assert(demuxer == in->d_user);
  
      mp_mutex_lock(&in->lock);
@@ -579,7 +579,7 @@ diff --git a/demux/demux.c b/demux/demux.c
      clear_reader_state(in, true);
      for (int n = 0; n < in->num_ranges; n++)
          clear_cached_range(in, in->ranges[n]);
-@@ -3931,6 +4421,7 @@
+@@ -4098,6 +4588,7 @@ int demux_seek(demuxer_t *demuxer, double seek_pts, int flags)
  static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
                         bool clear_back_state)
  {
@@ -587,7 +587,7 @@ diff --git a/demux/demux.c b/demux/demux.c
      if (seek_pts == MP_NOPTS_VALUE)
          return false;
  
-@@ -4049,12 +4540,18 @@
+@@ -4216,12 +4707,18 @@ static void initiate_refresh_seek(struct demux_internal *in,
      if (start_ts == MP_NOPTS_VALUE || !seekable)
          return;
  
@@ -611,7 +611,7 @@ diff --git a/demux/demux.c b/demux/demux.c
          for (int n = 0; n < in->num_streams; n++) {
              struct demux_stream *ds = in->streams[n]->ds;
  
-@@ -4134,6 +4631,7 @@
+@@ -4301,6 +4798,7 @@ static bool select_track(struct demux_internal *in,
      struct demux_stream *ds = stream->ds;
      if (ds->selected == selected)
          return false;
@@ -619,7 +619,7 @@ diff --git a/demux/demux.c b/demux/demux.c
      MP_VERBOSE(in, "%sselect track %d\n", selected ? "" : "de", stream->index);
      ds->selected = selected;
      update_stream_selection_state(in, ds);
-@@ -4831,3 +5329,7 @@
+@@ -5074,3 +5572,7 @@ static bool get_demux_sub_opts(int index, const struct m_sub_options **sub)
      *sub = demuxer_list[index]->options;
      return true;
  }
@@ -630,11 +630,10 @@ diff --git a/demux/demux.c b/demux/demux.c
 diff --git a/demux/demux.h b/demux/demux.h
 --- a/demux/demux.h
 +++ b/demux/demux.h
-@@ -326,7 +326,47 @@
- void demux_start_prefetch(struct demuxer *demuxer);
- 
+@@ -348,6 +348,46 @@ void demux_set_stream_codec(struct demuxer *demuxer, struct sh_stream *sh,
  bool demux_cancel_test(struct demuxer *demuxer);
-+
+ bool demux_read_interrupted(struct demuxer *demuxer);
+
 +// Internal native-only source handoff. No public mpv node/Swift ABI is added.
 +// Submit only on the demux consumer thread while demuxer is alive, like other
 +// consumer APIs; never call after demux_free_async() has accepted ownership.
@@ -662,7 +661,7 @@ diff --git a/demux/demux.h b/demux/demux.h
 +void demux_reference_request_cancel(struct demux_reference_request *request);
 +bool demux_reference_request_cancelled(struct demux_reference_request *request);
 +void demux_reference_request_release(struct demux_reference_request **request);
- 
++
 +// Nonblocking poll and one-time move. out must be a zero-initialized native
 +// stream_reference_lease; existing owning outputs are never overwritten.
 +// READY transfers INITIAL_REQUEST_ONLY authority, not current-response/entity,
@@ -681,7 +680,7 @@ diff --git a/demux/demux.h b/demux/demux.h
 diff --git a/demux/demux_lavf.c b/demux/demux_lavf.c
 --- a/demux/demux_lavf.c
 +++ b/demux/demux_lavf.c
-@@ -54,6 +54,7 @@
+@@ -55,6 +55,7 @@
  #include "demux.h"
  #include "dovi_split.h"
  #include "stheader.h"
@@ -689,11 +688,10 @@ diff --git a/demux/demux_lavf.c b/demux/demux_lavf.c
  #include "options/m_config.h"
  #include "options/m_option.h"
  #include "options/options.h"
-@@ -266,7 +267,74 @@
-                            const char *url, int flags, AVDictionary **options);
+@@ -283,6 +284,73 @@ typedef struct lavf_priv {
      int (*default_io_close2)(struct AVFormatContext *s, AVIOContext *pb);
  } lavf_priv_t;
-+
+
 +// Actual lavf owner only. The generic demux queue has already established sole
 +// selected subtitle and exclusion from read/seek/track/close. Explicitly limit
 +// this first reader to exact Matroska/WebM or MOV/MP4 with normal raw timestamps.
@@ -708,7 +706,7 @@ diff --git a/demux/demux_lavf.c b/demux/demux_lavf.c
 +         strcmp(p->avif->name, "mov,mp4,m4a,3gp,3g2,mj2")) ||
 +        p->avif_flags != p->avif->flags ||
 +        (p->avif_flags & (AVFMT_NOFILE | AVFMT_TS_DISCONT | AVFMT_NOTIMESTAMPS)) ||
-+        p->format_hack.no_stream || p->format_hack.detect_charset ||
++        p->format_hack.nested_network || p->format_hack.detect_charset ||
 +        p->format_hack.linearize_audio_ts || p->format_hack.clear_filepos ||
 +        p->format_hack.fully_read || p->format_hack.first_frame_only ||
 +        (p->opts->avopts && p->opts->avopts[0]) || av_dict_count(p->av_opts) ||
@@ -741,7 +739,7 @@ diff --git a/demux/demux_lavf.c b/demux/demux_lavf.c
 +    };
 +    return true;
 +}
- 
++
 +struct mp_reference_reader_job *demux_lavf_reference_capture(
 +    struct demuxer *d, struct sh_stream *sh, double offset, int64_t deadline_ns)
 +{
@@ -1474,7 +1472,7 @@ diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
  #include "options/m_config.h"
  #include "options/m_option.h"
  
-@@ -851,6 +853,133 @@
+@@ -851,6 +853,133 @@ fail:
      return false;
  }
  
@@ -1611,7 +1609,7 @@ diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
 diff --git a/stream/reference_source.h b/stream/reference_source.h
 --- a/stream/reference_source.h
 +++ b/stream/reference_source.h
-@@ -167,3 +167,42 @@
+@@ -167,3 +167,42 @@ void stream_reference_sent_request_release(
  bool stream_reference_source_prepare_prefix_request(
      struct stream *s, const struct stream_reference_sent_request *request,
      uint32_t max_bytes, char **url, struct AVDictionary **options);
@@ -1759,7 +1757,7 @@ new file mode 100644
 diff --git a/meson.build b/meson.build
 --- a/meson.build
 +++ b/meson.build
-@@ -99,6 +99,10 @@
+@@ -100,6 +100,10 @@ sources = files(
      'demux/demux_disc.c',
      'demux/demux_edl.c',
      'demux/demux_lavf.c',
@@ -1809,7 +1807,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
      double origin, video_fps;
      bool visible;
  };
-@@ -46,6 +58,12 @@
+@@ -46,6 +58,12 @@ struct vortx_owned_subtitle {
      bool preparing, closing;
      struct vortx_owned_text *ready;
      struct owned_witness ready_witness, active_witness;
@@ -1822,7 +1820,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
      struct vortx_owned_text *retired[2];
      int retired_count;
      int64_t reaping_tickets[2];
-@@ -61,6 +79,10 @@
+@@ -61,6 +79,10 @@ struct owned_reap {
  };
  
  static void kick_reaper(struct MPContext *mpctx);
@@ -1833,7 +1831,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
  
  static void retire_object(struct vortx_owned_subtitle *s,
                            struct vortx_owned_text *object)
-@@ -78,6 +100,7 @@
+@@ -78,6 +100,7 @@ void mp_vortx_owned_subtitle_retire(struct MPContext *mpctx)
      struct vortx_owned_subtitle *s = mpctx->vortx_owned_subtitle;
      if (!s)
          return;
@@ -1841,13 +1839,13 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
      if (mpctx->osd)
          retire_object(s, osd_vortx_owned_text_exchange(mpctx->osd, NULL));
      retire_object(s, s->ready);
-@@ -115,17 +138,100 @@
+@@ -115,17 +138,100 @@ static bool false_option(struct MPContext *mpctx, const char *name)
      return co && co->data && co->opt->type == CONF_TYPE_BOOL && !*(bool *)co->data;
  }
  
 -static bool capture(struct MPContext *mpctx, struct owned_witness *out)
 +static bool reference_track_id_unique(struct MPContext *mpctx, const struct track *track)
- {
++{
 +    if (!track || track->type != STREAM_SUB || track->user_tid <= 0)
 +        return false;
 +    unsigned matches = 0;
@@ -1923,7 +1921,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
 +
 +static bool capture_base(struct MPContext *mpctx, bool remote,
 +                          struct owned_witness *out)
-+{
+ {
      struct vortx_owned_subtitle *s = mpctx->vortx_owned_subtitle;
      struct MPOpts *o = mpctx->opts;
      struct demuxer *d = mpctx->demuxer;
@@ -1945,7 +1943,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
          !isfinite(d->start_time) || fabs(d->start_time) > 86400 ||
          mpctx->num_option_callbacks || mpctx->num_tracks < 1 || mpctx->num_tracks > 128 ||
          !o->rebase_start_time || o->subs_shared->sub_delay[0] != 0 ||
-@@ -145,18 +251,13 @@
+@@ -145,18 +251,13 @@ static bool capture(struct MPContext *mpctx, struct owned_witness *out)
          return false;
  #endif
      struct track *primary = mpctx->current_track[0][STREAM_SUB];
@@ -1970,7 +1968,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
          return false;
      struct track *video = mpctx->current_track[0][STREAM_VIDEO];
      double fps = video && video->stream && video->stream->codec ?
-@@ -165,18 +266,42 @@
+@@ -165,18 +266,42 @@ static bool capture(struct MPContext *mpctx, struct owned_witness *out)
          return false;
      *out = (struct owned_witness){
          .intent = s->intent, .entry = mpctx->playing->id,
@@ -2015,7 +2013,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
          a->origin == b->origin && a->visible == b->visible &&
          a->play_dir == b->play_dir && a->video_fps == b->video_fps;
  }
-@@ -184,14 +309,34 @@
+@@ -184,12 +309,32 @@ static bool same(const struct owned_witness *a, const struct owned_witness *b)
  static bool args_match(struct mp_cmd_ctx *cmd, int offset,
                         const struct owned_witness *s)
  {
@@ -2033,8 +2031,8 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
 +        flags >= 0 && flags <= 3 && flags == expected &&
 +        (s->primary_sid != 0 || !(flags & INT64_C(1))) &&
 +        cmd->args[offset + 8].v.d == s->origin;
- }
- 
++}
++
 +static void capture_node(struct mpv_node *node, const struct owned_witness *s)
 +{
 +    node_map_add_int64(node, "intent-generation", s->intent);
@@ -2046,12 +2044,10 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
 +    node_map_add_int64(node, "primary-sid", s->primary_sid);
 +    node_map_add_flag(node, "primary-external", s->primary_external);
 +    node_map_add_flag(node, "primary-visible", s->visible);
-+}
-+
+ }
+
  int mp_property_vortx_owned_subtitle(void *p, struct m_property *prop,
-                                     int action, void *arg)
- {
-@@ -207,14 +352,9 @@
+@@ -207,14 +352,9 @@ int mp_property_vortx_owned_subtitle(void *p, struct m_property *prop,
          return M_PROPERTY_NOT_IMPLEMENTED;
      struct mpv_node *r = arg;
      node_init(r, MPV_FORMAT_NODE_MAP, NULL);
@@ -2068,7 +2064,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
      struct vortx_owned_text *active = osd_vortx_owned_text_current(mpctx->osd);
      node_map_add_int64(r, "active-ticket", active ? active->ticket : 0);
      return M_PROPERTY_OK;
-@@ -365,6 +505,8 @@
+@@ -365,6 +505,8 @@ done:
      return decoder;
  }
  
@@ -2077,7 +2073,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
  void cmd_vortx_owned_subtitle_prepare(void *p)
  {
      struct mp_cmd_ctx *cmd = p;
-@@ -387,7 +529,7 @@
+@@ -387,7 +529,7 @@ void cmd_vortx_owned_subtitle_prepare(void *p)
      // spawn_thread's outstanding_async hold keeps mpctx/global/config/log alive.
      // No core/admission/OSD/decoder lock remains held while fonts and cues decode.
      mp_core_unlock(mpctx);
@@ -2086,7 +2082,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
          original.play_dir, original.video_fps, cmd->abort->cancel, deadline);
      struct vortx_owned_text *ready = NULL;
      if (decoder) {
-@@ -409,7 +551,7 @@
+@@ -409,7 +551,7 @@ void cmd_vortx_owned_subtitle_prepare(void *p)
      s->ready = ready;
      s->ready_witness = original;
      node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
@@ -2095,7 +2091,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
      node_map_add_int64(&cmd->result, "ticket", ticket);
      cmd->success = true;
  }
-@@ -433,7 +575,7 @@
+@@ -433,7 +575,7 @@ void cmd_vortx_owned_subtitle_commit(void *p)
      s->ready = NULL;
      s->active_witness = current;
      node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
@@ -2104,7 +2100,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
      node_map_add_int64(&cmd->result, "ticket", ready->ticket);
      node_map_add_flag(&cmd->result, "committed", true);
      cmd->success = true;
-@@ -462,7 +604,7 @@
+@@ -462,7 +604,7 @@ void cmd_vortx_owned_subtitle_revoke(void *p)
          }
      }
      node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
@@ -2113,7 +2109,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
      node_map_add_flag(&cmd->result, "released", released);
      if (released) {
          mp_notify_property(mpctx, "vortx-owned-subtitle-state");
-@@ -478,7 +620,10 @@
+@@ -478,7 +620,10 @@ static void reap_worker(void *p)
      // nor OSD; old render readers finish their complete bitmap copies first.
      osd_vortx_owned_text_wait_quiescent(work->osd);
      for (int n = 0; n < work->count; n++) {
@@ -2125,7 +2121,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
          talloc_free(work->objects[n]);
      }
      struct MPContext *mpctx = work->mpctx;
-@@ -512,10 +657,10 @@
+@@ -512,10 +657,10 @@ static void kick_reaper(struct MPContext *mpctx)
      s->retired_count = 0;
      s->reaping_count = work->count;
      mpctx->outstanding_async++;
@@ -2140,7 +2136,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
      bool queued = mp_thread_pool_queue(mpctx->thread_pool, reap_worker, work);
      mp_assert(queued);
  }
-@@ -525,17 +670,44 @@
+@@ -525,17 +670,44 @@ void mp_vortx_owned_subtitle_updates(struct MPContext *mpctx)
      struct vortx_owned_subtitle *s = mpctx->vortx_owned_subtitle;
      if (!s)
          return;
@@ -2189,7 +2185,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
          mp_vortx_owned_subtitle_retire(mpctx);
      kick_reaper(mpctx);
  }
-@@ -579,7 +751,8 @@
+@@ -579,7 +751,8 @@ void mp_vortx_owned_subtitle_uninit(struct MPContext *mpctx)
          return;
      // mp_shutdown_clients joined outstanding preparation/reaper leases; outputs
      // have joined before command_uninit. Nothing owned may survive into osd_free.
@@ -2202,7 +2198,7 @@ diff --git a/player/owned_subtitle.c b/player/owned_subtitle.c
 diff --git a/player/owned_subtitle.h b/player/owned_subtitle.h
 --- a/player/owned_subtitle.h
 +++ b/player/owned_subtitle.h
-@@ -21,5 +21,13 @@
+@@ -21,5 +21,13 @@ int mp_property_vortx_owned_subtitle(void *p, struct m_property *prop,
  void cmd_vortx_owned_subtitle_prepare(void *p);
  void cmd_vortx_owned_subtitle_commit(void *p);
  void cmd_vortx_owned_subtitle_revoke(void *p);
@@ -2219,7 +2215,7 @@ diff --git a/player/owned_subtitle.h b/player/owned_subtitle.h
 diff --git a/player/command.c b/player/command.c
 --- a/player/command.c
 +++ b/player/command.c
-@@ -4652,6 +4652,8 @@
+@@ -4735,6 +4735,8 @@ static const struct m_property mp_properties_base[] = {
      {"stream-open-filename", mp_property_stream_open_filename},
      {"vortx-original-local-file", mp_property_original_local_file},
      {"vortx-owned-subtitle-state", mp_property_vortx_owned_subtitle},
@@ -2228,7 +2224,7 @@ diff --git a/player/command.c b/player/command.c
      {"file-size", mp_property_file_size},
      {"path", mp_property_path},
      {"media-title", mp_property_media_title},
-@@ -8013,20 +8015,52 @@
+@@ -8221,20 +8223,52 @@ const struct mp_cmd_def mp_cmds[] = {
      { "notify-property", cmd_notify_property, { {"property", OPT_STRING(v.s)} } },
      { "vortx-subtitle-owned-prepare", cmd_vortx_owned_subtitle_prepare, {
          {"intent", OPT_INT64(v.i64)}, {"entry", OPT_INT64(v.i64)},
@@ -2767,7 +2763,7 @@ new file mode 100644
 diff --git a/sub/owned_text_slot.h b/sub/owned_text_slot.h
 --- a/sub/owned_text_slot.h
 +++ b/sub/owned_text_slot.h
-@@ -16,6 +16,13 @@
+@@ -16,6 +16,13 @@ struct dec_sub;
  struct vortx_owned_text {
      int64_t ticket;
      struct dec_sub *decoder;
@@ -2784,7 +2780,7 @@ diff --git a/sub/owned_text_slot.h b/sub/owned_text_slot.h
 diff --git a/sub/osd.c b/sub/osd.c
 --- a/sub/osd.c
 +++ b/sub/osd.c
-@@ -333,6 +333,7 @@
+@@ -334,6 +334,7 @@ static struct sub_bitmaps *vortx_render_primary(struct osd_state *osd,
      bool valid = true;
      if (owned) {
          valid = osd_vortx_owned_text_failed(osd) != ticket &&
@@ -2792,7 +2788,7 @@ diff --git a/sub/osd.c b/sub/osd.c
              sub_refresh_owned_text(selected, NULL,
                  mp_time_ns() + SUB_OWNED_TEXT_MAX_WORK_NS, NULL);
          if (!valid) {
-@@ -349,9 +350,16 @@
+@@ -350,9 +351,16 @@ static struct sub_bitmaps *vortx_render_primary(struct osd_state *osd,
      // A concurrent source/manual retirement or replacement must not return an
      // old bitmap just because rendering/font work started before admission.
      // This does not withdraw a frame already handed to the VO/presentation.
@@ -2813,7 +2809,7 @@ diff --git a/sub/osd.c b/sub/osd.c
 diff --git a/sub/dec_sub.c b/sub/dec_sub.c
 --- a/sub/dec_sub.c
 +++ b/sub/dec_sub.c
-@@ -352,7 +352,7 @@
+@@ -352,7 +352,7 @@ struct dec_sub *sub_create_owned_text(
              cue->length > SUB_OWNED_TEXT_MAX_BYTES - total ||
              cue->start_ms >= cue->end_ms ||
              cue->end_ms > SUB_OWNED_TEXT_MAX_END_MS ||
@@ -2825,7 +2821,7 @@ diff --git a/sub/dec_sub.c b/sub/dec_sub.c
 diff --git a/sub/dec_sub.h b/sub/dec_sub.h
 --- a/sub/dec_sub.h
 +++ b/sub/dec_sub.h
-@@ -88,7 +88,7 @@
+@@ -90,7 +90,7 @@ enum sub_owned_text_error {
      SUB_OWNED_TEXT_INVALID_STATE,
  };
  
@@ -2845,7 +2841,7 @@ diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
  #include <stdbool.h>
  #include <math.h>
  #include <assert.h>
-@@ -58,6 +59,9 @@
+@@ -59,6 +60,9 @@
  #include "dovi_split.h"
  #include "packet_pool.h"
  #include "stheader.h"
@@ -2855,7 +2851,7 @@ diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
  #include "ebml.h"
  #include "matroska.h"
  #include "codec_tags.h"
-@@ -100,6 +104,12 @@
+@@ -101,6 +105,12 @@ typedef struct mkv_content_encoding {
  typedef struct mkv_track {
      int tnum;
      uint64_t uid;
@@ -2868,7 +2864,7 @@ diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
      char *name;
      struct sh_stream *stream;
  
-@@ -238,6 +248,12 @@
+@@ -240,6 +250,12 @@ typedef struct mkv_demuxer {
      int num_packets;
  
      bool probably_webm_dash_init;
@@ -2881,11 +2877,10 @@ diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
  } mkv_demuxer_t;
  
  #define OPT_BASE_STRUCT struct demux_mkv_opts
-@@ -882,6 +898,25 @@
-     struct mkv_track *track = talloc_zero(NULL, struct mkv_track);
+@@ -900,6 +916,25 @@ static void parse_trackentry(struct demuxer *demuxer,
      track->last_index_entry = (size_t)-1;
      track->parser_tmp = talloc_new(track);
-+
+
 +    track->reference_track_number = entry->track_number;
 +    track->reference_number_valid = entry->n_track_number == 1 &&
 +        entry->track_number > 0 && entry->track_number <= INT_MAX;
@@ -2904,10 +2899,11 @@ diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
 +        entry->n_codec_delay <= 1 && entry->n_default_duration <= 1 &&
 +        entry->codec_delay <= 60000000000ULL &&
 +        entry->default_duration <= 3600000000000ULL;
- 
++
      track->tnum = entry->track_number;
      if (track->tnum) {
-@@ -2512,6 +2547,10 @@
+         MP_DBG(demuxer, "|  + Track number: %d\n", track->tnum);
+@@ -2532,6 +2567,10 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
      mkv_d->tc_scale = 1000000;
      mkv_d->a_skip_preroll = 1;
      mkv_d->skip_to_timecode = INT64_MIN;
@@ -2918,7 +2914,7 @@ diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
  
      if (demuxer->params)
          mkv_d->probably_webm_dash_init = demuxer->params->init_fragment.len > 0;
-@@ -3097,7 +3136,13 @@
+@@ -3118,7 +3157,13 @@ static int read_block(demuxer_t *demuxer, int64_t end, struct block_info *block)
  
      if (block->simple)
          block->keyframe = header_flags & 0x80;
@@ -2933,18 +2929,23 @@ diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
      for (int i = 0; i < mkv_d->num_tracks; i++) {
          if (mkv_d->tracks[i]->tnum == num) {
              block->track = mkv_d->tracks[i];
-@@ -3263,6 +3308,10 @@
-             block->duration = ebml_read_uint(s);
-             if (block->duration == EBML_UINT_INVALID)
+@@ -3292,10 +3337,12 @@ static int read_block_group(demuxer_t *demuxer, int64_t end,
+             uint64_t duration;
+             if (!ebml_read_uint(s, &duration))
                  goto error;
-+            if (block->duration > INT64_MAX / mkv_d->tc_scale) {
+-            if (duration <= INT64_MAX / mkv_d->tc_scale) {
+-                block->duration = duration * mkv_d->tc_scale;
+-                block->duration_known = true;
++            if (duration > INT64_MAX / mkv_d->tc_scale) {
 +                mkv_d->reference_timing_invalid = true;
 +                goto error;
-+            }
-             block->duration *= mkv_d->tc_scale;
-             block->duration_known = true;
+             }
++            block->duration = duration * mkv_d->tc_scale;
++            block->duration_known = true;
              break;
-@@ -3317,6 +3366,38 @@
+
+         case MATROSKA_ID_DISCARDPADDING:
+@@ -3347,6 +3394,38 @@ error:
      return -1;
  }
  
@@ -2983,12 +2984,13 @@ diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
  static int read_next_block_into_queue(demuxer_t *demuxer)
  {
      mkv_demuxer_t *mkv_d = (mkv_demuxer_t *) demuxer->priv;
-@@ -3328,56 +3409,95 @@
+@@ -3358,57 +3437,96 @@ static int read_next_block_into_queue(demuxer_t *demuxer)
              int64_t start_filepos = stream_tell(s);
              switch (ebml_read_id(s)) {
              case MATROSKA_ID_TIMECODE: {
--                uint64_t num = ebml_read_uint(s);
--                if (num == EBML_UINT_INVALID)
+-                uint64_t num;
+-                // Block timestamps add up to INT16_MAX ticks to this.
+-                if (!ebml_read_uint(s, &num) || num > INT64_MAX / mkv_d->tc_scale - INT16_MAX)
 -                    goto find_next_cluster;
 +                if (mkv_d->reference_cluster_timestamp_seen) {
 +                    mkv_d->reference_timing_invalid = true;
@@ -2999,7 +3001,8 @@ diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
 +                    mkv_d->reference_timing_invalid = true;
 +                    goto reject_cluster;
 +                }
-+                if (num > INT64_MAX / mkv_d->tc_scale) {
++                // Reserve the full positive relative block timestamp range.
++                if (num > INT64_MAX / mkv_d->tc_scale - INT16_MAX) {
 +                    mkv_d->reference_timing_invalid = true;
 +                    goto reject_cluster;
 +                }
@@ -3069,14 +3072,12 @@ diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
 +                    goto reject_cluster;
                  break;
              }
--        }
--
 +            if (mkv_d->reference_cluster_known_end && stream_tell(s) > mkv_d->cluster_end) {
 +                mkv_d->reference_timing_invalid = true;
 +                goto reject_cluster;
 +            }
-+        }
-+
+         }
+
 +        goto find_next_cluster; // natural boundary or actual external seek
 +    reject_cluster:
 +        mkv_d->reference_timing_invalid = true;
@@ -3090,7 +3091,7 @@ diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
          for (;;) {
              mkv_d->cluster_start = stream_tell(s);
              uint32_t id = ebml_read_id(s);
-@@ -3402,14 +3522,36 @@
+@@ -3433,14 +3551,36 @@ static int read_next_block_into_queue(demuxer_t *demuxer)
              }
          }
      next_cluster:
@@ -3131,7 +3132,7 @@ diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
      index_block(demuxer, &block);
      MP_TARRAY_APPEND(mkv_d, mkv_d->blocks, mkv_d->num_blocks, block);
      return 1;
-@@ -3589,6 +3731,13 @@
+@@ -3628,6 +3768,13 @@ static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
  {
      mkv_demuxer_t *mkv_d = demuxer->priv;
      int64_t old_pos = stream_tell(demuxer->stream);
@@ -3145,7 +3146,7 @@ diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
      uint64_t v_tnum = -1;
      uint64_t a_tnum = -1;
      bool st_active[STREAM_TYPE_COUNT] = {0};
-@@ -3628,8 +3777,14 @@
+@@ -3667,8 +3814,14 @@ static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
                  index = seek_with_cues(demuxer, -1, target_timecode, flags);
          }
  
@@ -3160,9 +3161,9 @@ diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
 +            mkv_d->reference_cluster_timestamp_seen = old_seen;
 +        }
  
-         if (flags & SEEK_FORWARD) {
+         if (flags & SEEK_FORWARD)
              mkv_d->skip_to_timecode = target_timecode;
-@@ -3759,7 +3914,11 @@
+@@ -3794,7 +3947,11 @@ static void probe_first_timestamp(struct demuxer *demuxer)
      if (!mkv_d->opts->probe_start_time)
          return;
  
@@ -3175,7 +3176,7 @@ diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
  
      demuxer->start_time = mkv_d->cluster_tc / 1e9;
  
-@@ -3793,3 +3952,236 @@
+@@ -3828,3 +3985,236 @@ bool demux_matroska_uid_cmp(struct matroska_segment_uid *a,
      return (!memcmp(a->segment, b->segment, 16) &&
              a->edition == b->edition);
  }
@@ -3482,7 +3483,7 @@ diff --git a/demux/reference_mkv_reader.c b/demux/reference_mkv_reader.c
 new file mode 100644
 --- /dev/null
 +++ b/demux/reference_mkv_reader.c
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,348 @@
 +/* Proposed private native-MKV worker; source only, UNCOMPILED/UNRUN.
 + * Uses the actual MPV MKV parser, fresh config/global and one bounded stream.
 + * No original owner/global/stream/AVIO/options or packet is borrowed. */
@@ -3757,8 +3758,10 @@ new file mode 100644
 +        if (io.failed || mkv_reference_interrupt(&io) ||
 +            value.packets_seen >= MKV_REFERENCE_PACKET_LIMIT)
 +            goto done;
-+        dp = demux_read_any_packet(d); // real non-threaded native demux/cache
-+        if (io.failed || mkv_reference_interrupt(&io) ||
++        // A stream discovered mid-read changes the original selection and is never EOF.
++        bool new_streams = false;
++        dp = demux_read_any_packet(d, &new_streams);
++        if (new_streams || io.failed || mkv_reference_interrupt(&io) ||
 +            demux_mkv_reference_find_duplicate(d, spec, spec_size) != selected)
 +            goto done;
 +        if (!dp) {

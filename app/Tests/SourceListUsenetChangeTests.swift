@@ -22,6 +22,13 @@ import Foundation
     @Published var addons: [String] = []
     private let streamsEpoch = CurrentValueSubject<Int, Never>(0)
     var streamsEpochPublisher: AnyPublisher<Int, Never> { streamsEpoch.eraseToAnyPublisher() }
+    private(set) var hasReadyStreamRows = false
+    private(set) var ordinaryStreamsComplete = false
+    func publish(rows: Bool, complete: Bool = false) {
+        hasReadyStreamRows = rows
+        ordinaryStreamsComplete = complete
+        streamsEpoch.send(streamsEpoch.value + 1)
+    }
 }
 
 @MainActor final class TorBoxSearchSource {
@@ -68,7 +75,7 @@ typealias FileHits = [String: (service: DebridService, files: [DebridFile])]
     private weak var jsProvider: JSProviderSource?
     private var subscriptions: Set<AnyCancellable> = []
     private let trigger = PassthroughSubject<Void, Never>()
-    private static let coalesceMs = 250
+    static var coalesceMs = 250
 
     private(set) var rebuilds = 0
     private(set) var rebuildsOffMain = 0
@@ -91,7 +98,72 @@ private enum SourceListUsenetChangeTests {
         if condition { print("PASS: \(name)") } else { failures += 1; print("FAIL: \(name)") }
     }
 
+    /// Give the normal throttle a long interval so this checks delivery order without a timing race.
+    static func firstResults() async {
+        SourceListModel.coalesceMs = 60_000
+        defer { SourceListModel.coalesceMs = 250 }
+        let core = CoreBridge(), model = SourceListModel()
+        let torbox = TorBoxSearchSource(), singularity = SourceIndexServeSource()
+        let mediaServers = MediaServerSource(), debridCache = DebridCacheAwareness()
+        model.bind(core: core, torbox: torbox, singularity: singularity, mediaServers: mediaServers,
+                   debridCache: debridCache)
+        func drain() async {
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        }
+        await drain()
+        let startup = model.rebuilds
+        core.publish(rows: false)
+        await drain()
+        check(model.rebuilds == startup, "loading does not bypass the coalescer")
+        core.publish(rows: true)
+        await drain()
+        check(model.rebuilds == startup + 1, "first rows wake ranking within the startup interval")
+        for _ in 0..<21 { core.publish(rows: true) }
+        await drain()
+        check(model.rebuilds == startup + 1, "later replies still share the trailing window")
+        core.publish(rows: false)
+        core.publish(rows: true)
+        await drain()
+        check(model.rebuilds == startup + 2, "clearing the sources re-arms the next first result")
+        var before = model.rebuilds
+        core.publish(rows: true, complete: true)
+        await drain()
+        check(model.rebuilds == before + 1, "the last add-on wakes ranking even with rows already visible")
+        before = model.rebuilds
+        for _ in 0..<21 { core.publish(rows: true, complete: true) }
+        await drain()
+        check(model.rebuilds == before, "repeated terminal snapshots share the trailing window")
+        core.publish(rows: true)
+        await drain()
+        check(model.rebuilds == before, "a pending retry with resident rows stays coalesced")
+        core.publish(rows: true, complete: true)
+        await drain()
+        check(model.rebuilds == before + 1, "a retry re-arms the final reply")
+        before = model.rebuilds
+        core.publish(rows: false)
+        core.publish(rows: false, complete: true)
+        await drain()
+        check(model.rebuilds == before + 1, "a terminal empty list wakes ranking")
+        before = model.rebuilds
+        core.publish(rows: false)
+        core.publish(rows: true, complete: true)
+        await drain()
+        check(model.rebuilds == before + 1, "a combined first and final reply wakes ranking only once")
+        before = model.rebuilds
+        core.publish(rows: true)
+        core.publish(rows: true, complete: true)
+        core.publish(rows: false)
+        await drain()
+        check(model.rebuilds == before, "a replaced generation drops its queued terminal wake")
+        core.publish(rows: true)
+        core.publish(rows: true, complete: true)
+        await drain()
+        check(model.rebuilds == before + 1, "back-to-back first and final replies wake the current rank once")
+        check(model.rebuildsOffMain == 0, "early ranks stay on the main queue")
+    }
+
     static func main() async {
+        await firstResults()
         let suite = "usenet-release-memory-tests.source-list"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)

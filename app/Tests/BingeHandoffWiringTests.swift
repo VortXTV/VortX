@@ -66,7 +66,7 @@ private enum BingeHandoffWiringTests {
                 && commit.contains("committedAdvanceResume = pending.requestedResume"),
             "the first-frame commit keeps the advanced episode's start as the episode origin"
         )
-        let load = region(player, from: "let requestedResumeOrigin = live ? 0 : (", to: "if pendingAdvance != nil {\n            pendingAdvance?.loadToken = issuedToken")
+        let load = region(player, from: "let requestedResumeOrigin = live ? 0 : (", to: "return issuedToken")
         expect(
             load.contains("resumeOrigin ?? avSurfaceResumeOrigin ?? (hasStartedPlaying ? currentTime : episodeResumeOrigin)")
                 && precedes(load, "let priorSurfaceResumeOrigin = avSurfaceResumeOrigin", "avSurfaceResumeOrigin = requestedResumeOrigin")
@@ -141,7 +141,7 @@ private enum BingeHandoffWiringTests {
         let eof = region(player, from: "} else if canNextEpisode, let i = episodeIndex, !skipEditActive {", to: "} else if hasNext, !skipEditActive {")
         expect(precedes(eof, "} else {\n                    BingeHandoff.recorder.armAtEOF()", "goToEpisode(allEpisodeRefs[i + 1].id, autoAdvance: true)"),
                "an end-of-episode auto-advance arms the handoff summary")
-        let bind = region(player, from: "if pendingAdvance != nil {\n            pendingAdvance?.loadToken = issuedToken", to: "return issuedToken")
+        let bind = region(player, from: "if let issuedToken, pendingAdvance != nil {", to: "return issuedToken")
         expect(bind.contains("BingeHandoff.recorder.bind(owner: issuedToken, transport: opensFinalTransport ? .final : .addon)"),
                "an issued advance load binds the handoff with the transport it opened")
         let frame = region(player, from: "format: \"first frame position=%.3fs", to: "hasStartedPlaying = true\n")
@@ -160,6 +160,22 @@ private enum BingeHandoffWiringTests {
                    && preparer.components(separatedBy: "receipt.logFields").count == 3,
                "iOS and macOS log the receipt of the prepare warm, the rewarm and the near-credits refresh")
         let tv = source(root, "app/SourcesTV/TVPlayerView.swift")
+        for (name, view) in [("iOS and macOS", player), ("tvOS", tv)] {
+            let issue = region(view, from: "private func loadIntoPlayer(", to: "return issuedToken")
+            let accepted = region(issue, from: "if let issuedToken, pendingAdvance != nil {", to: "} else if let issuedToken {")
+            expect(accepted.contains("pendingAdvance?.loadToken = issuedToken")
+                   && accepted.contains("pendingAdvance?.issued = true")
+                   && accepted.contains("pendingAdvance?.terminal = false")
+                   && issue.components(separatedBy: "pendingAdvance?.loadToken =").count == 2
+                   && !issue.contains("pendingAdvance?.issued = issuedToken != nil"),
+                   "A rejected retry on \(name) keeps the pending episode and its token")
+            let change = region(view, from: "private func switchStream(", to: "pendingAdvance?.loadToken = issuedToken")
+            let refusal = region(change, from: "guard let issuedToken else {", to: "presentTerminalLoadFailure()")
+            expect(precedes(refusal, "if restoreSupersededAdvance()", "canRetryMountedFile(")
+                   && refusal.contains("pendingURL: previous.url, mountedURL: curURL")
+                   && precedes(refusal, "previous.terminal = true", "pendingAdvance = previous"),
+                   "A refused source switch on \(name) retains the failed incoming file without reviving it")
+        }
         expect(tv.contains("\"preload warm receipt target=") && tv.contains("receipt.logFields"),
                "tvOS logs the receipt of its next-episode warm")
 

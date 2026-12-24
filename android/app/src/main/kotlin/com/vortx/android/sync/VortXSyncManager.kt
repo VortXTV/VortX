@@ -4104,6 +4104,8 @@ class VortXSyncManager internal constructor(
             }
             try {
                 operationJob?.ensureActive()
+                exported.checkGenericUpload?.invoke(rawCandidate)
+                operationJob?.ensureActive()
                 deriveBackup(lease, withProviders, pulled, gateway, exportMount, rawCandidate, acknowledgment, currency)
             }
             finally { rawCandidate.fill(0) }
@@ -4307,6 +4309,8 @@ class VortXSyncManager internal constructor(
                     vortx = vortx,
                     local = localAddons,
                     removed = addonTombstones.all(),
+                    // Prefix ambiguity may postpone hydration but cannot erase a prior descriptor.
+                    deferImport = addonTombstones.defersImport(includeAmbiguous = false),
                 )
                 VortXSyncDoc.mergeLocalOwnerLibrary(vortx, localOwnerLibrary?.filterNot { it.historyOnly }, libraryTombstones.all())
                 VortXSyncDoc.mergeLocalOwnerHistory(vortx, localOwnerLibrary.orEmpty())
@@ -4539,6 +4543,7 @@ class VortXSyncManager internal constructor(
     ): Boolean {
         val gateway = addonGateway ?: return false
         val removed = addonTombstones.all()
+        val deferImport = addonTombstones.defersImport()
         val nativeLease = gateway.captureAccountAddonLease() ?: return false
         if (!isSyncLeaseCurrent(lease)) return false
         val installed = gateway.accountAddonSnapshot(nativeLease)
@@ -4547,7 +4552,8 @@ class VortXSyncManager internal constructor(
         var changed = false
         for (descriptor in parsed.addons) {
             val identity = AddonTombstones.normalize(descriptor.transportUrl)
-            if (identity.isEmpty() || identity in removed || AddonPublicationProofs.endpoint(descriptor.transportUrl) in present) continue
+            if (identity.isEmpty() || identity in removed || deferImport(descriptor.transportUrl) ||
+                AddonPublicationProofs.endpoint(descriptor.transportUrl) in present) continue
             if (!isSyncLeaseCurrent(lease)) return false
             if (gateway.installAccountAddon(nativeLease, descriptor, syncLeaseAdmission(lease))) changed = true
             if (!isSyncLeaseCurrent(lease)) return false
@@ -4555,7 +4561,9 @@ class VortXSyncManager internal constructor(
         val native = gateway.nativeAddonOwner(nativeLease)
         if (native != null) {
             val post = gateway.accountAddonSnapshot(nativeLease)
-            val authorized = parsed.addons.filter { AddonTombstones.normalize(it.transportUrl) !in removed }
+            val authorized = parsed.addons.filter {
+                AddonTombstones.normalize(it.transportUrl) !in removed && !deferImport(it.transportUrl)
+            }
             val witnessed = authorized.mapNotNull { expected ->
                 post.singleOrNull { AddonPublicationProofs.matchesInstalled(expected, it) }?.let { it to expected }
             }

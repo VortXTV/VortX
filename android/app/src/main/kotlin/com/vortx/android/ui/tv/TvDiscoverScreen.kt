@@ -130,7 +130,8 @@ fun TvDiscoverScreen(
         target = null
         false
     }) {
-        TvAmbientHero(enriched, modifier = Modifier.fillMaxWidth().height(heroHeight))
+        TvAmbientHero(enriched, modifier = Modifier.fillMaxWidth().height(heroHeight),
+            trailerVisible = !showAdvancedFilters)
         TvDiscoverFilters(
             filters = filters,
             advancedFilterCount = advancedFilters.activeCount,

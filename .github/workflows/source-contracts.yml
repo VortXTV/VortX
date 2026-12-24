@@ -17,6 +17,8 @@ on:
       - "android/app/src/main/res/values/strings.xml"
       - "android/app/src/main/kotlin/com/vortx/android/player/PlayerChrome.kt"
       - "scripts/test-apple-playback-recovery.sh"
+      - "scripts/test-community-js-providers.sh"
+      - "scripts/jsproviders/cheerio/**"
       - "scripts/test-playback-title-queue.sh"
       - "scripts/test-native-qr-join.cjs"
       - "scripts/native-migration-supervisor.cjs"
@@ -215,6 +217,7 @@ on:
       - "scripts/test-series-sticky-ownership.sh"
       - "scripts/test-loopback-playback-assertion.sh"
       - "scripts/test-addon-stream-publication.sh"
+      - "scripts/test-apple-detail-sources.sh"
       - "scripts/test-native-preference-acknowledgement.sh"
       - "scripts/test-binge-language-continuity.sh"
       - "scripts/test-series-subtitle-continuity.sh"
@@ -287,6 +290,8 @@ on:
       - "android/app/src/main/res/values/strings.xml"
       - "android/app/src/main/kotlin/com/vortx/android/player/PlayerChrome.kt"
       - "scripts/test-apple-playback-recovery.sh"
+      - "scripts/test-community-js-providers.sh"
+      - "scripts/jsproviders/cheerio/**"
       - "scripts/test-playback-title-queue.sh"
       - "scripts/test-native-qr-join.cjs"
       - "scripts/native-migration-supervisor.cjs"
@@ -485,6 +490,7 @@ on:
       - "scripts/test-series-sticky-ownership.sh"
       - "scripts/test-loopback-playback-assertion.sh"
       - "scripts/test-addon-stream-publication.sh"
+      - "scripts/test-apple-detail-sources.sh"
       - "scripts/test-native-preference-acknowledgement.sh"
       - "scripts/test-binge-language-continuity.sh"
       - "scripts/test-series-subtitle-continuity.sh"
@@ -803,6 +809,8 @@ jobs:
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-addon-stream-publication.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-apple-detail-sources.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-native-preference-acknowledgement.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-apple-parity-contracts.sh
@@ -913,6 +921,9 @@ jobs:
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-source-badges-apple.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-community-js-providers.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+        timeout-minutes: 5
       - run: bash scripts/test-source-row-views.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: python3 -B scripts/tests/test_source_badges_contract.py

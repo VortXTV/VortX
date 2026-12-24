@@ -1,3 +1,4 @@
+diff --git a/stream/stream.h b/stream/stream.h
 --- a/stream/stream.h
 +++ b/stream/stream.h
 @@ -20,6 +20,7 @@
@@ -8,7 +9,7 @@
  #include <stdio.h>
  #include <string.h>
  #include <inttypes.h>
-@@ -170,6 +171,14 @@
+@@ -334,6 +335,14 @@ typedef struct stream {
  
      struct mp_cancel *cancel;   // cancellation notification
  
@@ -23,19 +24,20 @@
      // Read statistic for fill_buffer calls. All bytes read by fill_buffer() are
      // added to this. The user can reset this as needed.
      uint64_t total_unbuffered_read_bytes;
-@@ -230,6 +239,9 @@
- int stream_peek(stream_t *s, int forward_size);
+@@ -395,6 +404,9 @@ int stream_peek(stream_t *s, int forward_size);
  int stream_read_peek(stream_t *s, void *buf, int buf_size);
  void stream_drop_buffers(stream_t *s);
+ void stream_rebase_position(stream_t *s);
 +void stream_request_seek_interrupt(stream_t *s);
 +void stream_begin_io(stream_t *s);
 +bool stream_io_interrupted(stream_t *s);
  int64_t stream_get_size(stream_t *s);
  
  struct mpv_global;
+diff --git a/stream/stream.c b/stream/stream.c
 --- a/stream/stream.c
 +++ b/stream/stream.c
-@@ -354,6 +354,7 @@
+@@ -362,6 +362,7 @@ static int stream_create_instance(const stream_info_t *sinfo,
      }
  
      stream_t *s = talloc_zero(NULL, stream_t);
@@ -43,7 +45,7 @@
      s->global = args->global;
      struct stream_opts *opts = mp_get_config_group(s, s->global, &stream_conf);
      if (flags & STREAM_SILENT) {
-@@ -498,6 +499,29 @@
+@@ -509,6 +510,29 @@ stream_t *open_output_stream(const char *filename, struct mpv_global *global)
      return s;
  }
  
@@ -73,7 +75,7 @@
  // Read function bypassing the local stream buffer. This will not write into
  // s->buffer, but into buf[0..len] instead.
  // Returns 0 on error or EOF, and length of bytes read on success.
-@@ -704,7 +728,7 @@
+@@ -724,7 +748,7 @@ void stream_rebase_position(stream_t *s)
  // Seek function bypassing the local stream buffer.
  static bool stream_seek_unbuffered(stream_t *s, int64_t newpos)
  {
@@ -82,29 +84,30 @@
          MP_VERBOSE(s, "stream level seek from %" PRId64 " to %" PRId64 "\n",
                     s->pos, newpos);
  
-@@ -741,6 +765,11 @@
-         MP_ERR(s, "Invalid seek to negative position %lld!\n", (long long)pos);
+@@ -762,6 +786,11 @@ bool stream_seek(stream_t *s, int64_t pos)
          pos = 0;
      }
-+
+
 +    // A cancelled HTTP AVIO cannot satisfy a same-offset/short seek by
 +    // retaining its socket or poisoned EOF/error state.
 +    if (s->recover_io)
 +        return stream_seek_unbuffered(s, pos);
- 
++
      if (pos <= s->pos) {
          int64_t x = pos - (s->pos - (int)s->buf_end);
+         if (x >= (int)s->buf_start) {
+diff --git a/demux/demux.c b/demux/demux.c
 --- a/demux/demux.c
 +++ b/demux/demux.c
-@@ -2356,6 +2356,7 @@
-     in->reading = true;
+@@ -2426,6 +2426,7 @@ static bool read_packet(struct demux_internal *in)
+     in->nav_pump = false;
      in->after_seek = false;
      in->after_seek_to_start = false;
 +    stream_begin_io(in->d_thread->stream);
      mp_mutex_unlock(&in->lock);
  
      struct demuxer *demux = in->d_thread;
-@@ -2538,6 +2539,7 @@
+@@ -2620,6 +2621,7 @@ static void execute_seek(struct demux_internal *in)
      if (in->recorder)
          mp_recorder_mark_discontinuity(in->recorder);
  
@@ -112,7 +115,7 @@
      mp_mutex_unlock(&in->lock);
  
      MP_VERBOSE(in, "execute seek (to %f flags %d)\n", pts, flags);
-@@ -3973,6 +3975,11 @@
+@@ -4140,6 +4142,11 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
          in->seek_pts = seek_pts;
      }
  
@@ -124,9 +127,10 @@
      for (int n = 0; n < in->num_streams; n++) {
          struct demux_stream *ds = in->streams[n]->ds;
  
+diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
 --- a/stream/stream_lavf.c
 +++ b/stream/stream_lavf.c
-@@ -54,16 +54,82 @@
+@@ -54,16 +54,82 @@ static const char *const http_like[] =
  static int open_f(stream_t *stream);
  static struct mp_tags *read_icy(stream_t *stream);
  
@@ -212,7 +216,7 @@
      avio_write(avio, buffer, len);
      avio_flush(avio);
      if (avio->error)
-@@ -73,22 +139,28 @@
+@@ -73,22 +139,28 @@ static int write_buffer(stream_t *s, void *buffer, int len)
  
  static int seek(stream_t *s, int64_t newpos)
  {
@@ -246,7 +250,7 @@
      /* NOTE: As of 2011 write streams must be manually flushed before close.
       * Currently write_buffer() always flushes them after writing.
       * avio_close() could return an error, but we have no way to return that
-@@ -96,11 +168,13 @@
+@@ -96,11 +168,13 @@ static void close_f(stream_t *stream)
       */
      if (avio)
          avio_close(avio);
@@ -261,7 +265,7 @@
      switch(cmd) {
      case STREAM_CTRL_AVSEEK: {
          struct stream_avseek *c = arg;
-@@ -148,7 +222,7 @@
+@@ -148,7 +222,7 @@ static int control(stream_t *s, int cmd, void *arg)
  static int interrupt_cb(void *ctx)
  {
      struct stream *stream = ctx;
@@ -270,7 +274,7 @@
  }
  
  static const char * const prefix[] = { "lavf://", "ffmpeg://" };
-@@ -330,6 +404,7 @@
+@@ -330,6 +404,7 @@ static char *normalize_url(void *ta_parent, const char *filename)
  
  static int open_f(stream_t *stream)
  {
@@ -278,7 +282,7 @@
      AVIOContext *avio = NULL;
      int res = STREAM_ERROR;
      AVDictionary *dict = NULL;
-@@ -395,6 +470,18 @@
+@@ -409,6 +484,18 @@ static int open_f(stream_t *stream)
          av_dict_set(&dict, "timeout", "0", 0);
      }
  
@@ -297,7 +301,7 @@
      int err = avio_open2(&avio, filename, flags, &cb, &dict);
      if (err < 0) {
          if (err == AVERROR_PROTOCOL_NOT_FOUND)
-@@ -413,8 +500,10 @@
+@@ -433,8 +520,10 @@ static int open_f(stream_t *stream)
          }
      }
  
@@ -309,7 +313,7 @@
      stream->seek = stream->seekable ? seek : NULL;
      stream->fill_buffer = fill_buffer;
      stream->write_buffer = write_buffer;
-@@ -428,6 +517,8 @@
+@@ -448,6 +537,8 @@ static int open_f(stream_t *stream)
      res = STREAM_OK;
  
  out:
@@ -318,7 +322,7 @@
      av_dict_free(&dict);
      talloc_free(temp);
      return res;
-@@ -435,7 +526,8 @@
+@@ -455,7 +546,8 @@ out:
  
  static struct mp_tags *read_icy(stream_t *s)
  {
@@ -328,9 +332,10 @@
  
      if (!avio->av_class)
          return NULL;
+diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
 --- a/demux/demux_mkv.c
 +++ b/demux/demux_mkv.c
-@@ -1082,6 +1082,12 @@
+@@ -1100,6 +1100,12 @@ static int demux_mkv_read_cues(demuxer_t *demuxer)
      struct ebml_parse_ctx parse_ctx = {demuxer->log};
      if (ebml_read_element(s, &parse_ctx, &cues, &ebml_cues_desc) < 0)
          return -1;
@@ -343,7 +348,7 @@
  
      for (int i = 0; i < cues.n_cue_point; i++) {
          struct ebml_cue_point *cuepoint = &cues.cue_point[i];
-@@ -1521,8 +1527,16 @@
+@@ -1538,8 +1544,16 @@ static void read_deferred_cues(demuxer_t *demuxer)
      for (int n = 0; n < mkv_d->num_headers; n++) {
          struct header_elem *elem = &mkv_d->headers[n];
  
@@ -361,7 +366,7 @@
      }
  }
  
-@@ -3465,6 +3479,8 @@
+@@ -3496,6 +3510,8 @@ static int create_index_until(struct demuxer *demuxer, int64_t timecode)
      struct stream *s = demuxer->stream;
  
      read_deferred_cues(demuxer);

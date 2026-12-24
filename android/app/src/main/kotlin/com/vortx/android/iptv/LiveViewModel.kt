@@ -44,16 +44,26 @@ class LiveViewModel internal constructor(
 
     private val scope: CoroutineScope get() = scopeOverride ?: viewModelScope
     private var collectJob: Job? = null
-    @Volatile private var boardOwner: ContinueWatchingOwner? = null
+    // StateFlow can coalesce equal row lists across a viewer change. Observe their publisher separately.
+    private val publisher = MutableStateFlow<ContinueWatchingOwner?>(null)
+    internal val boardOwner = publisher.asStateFlow()
+
+    internal fun isCurrentBoard(
+        expected: UiState<List<Catalog>>, owner: ContinueWatchingOwner?, profileId: String,
+    ): Boolean {
+        if (expected !is UiState.Success || owner == null || owner.profileId != profileId) return false
+        fun current() = state.value === expected && boardOwner.value == owner
+        return current() && repo.continueWatchingOwner() == owner && current()
+    }
 
     internal fun channelVisit(item: MetaItem, generation: Long, key: String? = null): LiveChannelVisit? {
         val epoch = PlaybackOwnerEpoch.capture() ?: return null
         val board = state.value as? UiState.Success ?: return null
-        val owner = boardOwner ?: return null
+        val owner = boardOwner.value ?: return null
         val channel = LiveGuidePolicy.channels(board.data).singleOrNull {
             it.id == item.id && it.type == item.type.id && (key == null || it.key == key)
         } ?: return null
-        val onBoard = { boardOwner == owner && state.value === board && PlaybackOwnerEpoch.isCurrent(epoch) }
+        val onBoard = { boardOwner.value == owner && state.value === board && PlaybackOwnerEpoch.isCurrent(epoch) }
         val station = LiveStationSelection(owner, channel, onBoard)
         if (board.data.none { row -> station.belongsTo(row) && row.items.any { it === item } } ||
             repo.continueWatchingOwner() != owner || !onBoard()) return null
@@ -86,7 +96,7 @@ class LiveViewModel internal constructor(
 
     fun load() {
         collectJob?.cancel()
-        boardOwner = null
+        publisher.value = null
         _state.value = UiState.Loading
         collectJob = scope.launch {
             val reducer = HomeUpdateReducer()
@@ -111,7 +121,7 @@ class LiveViewModel internal constructor(
                     // sign-out clear), so reaching here means the board has content to classify.
                     val reduced = reducer.reduce(update) ?: return@collect
                     val liveRows = (reduced as UiState.Success).data.filter(::isLiveRow)
-                    boardOwner = update.owner.takeIf { liveRows.isNotEmpty() && it.profileId == update.profileId }
+                    publisher.value = update.owner.takeIf { liveRows.isNotEmpty() && it.profileId == update.profileId }
                     when {
                         liveRows.isNotEmpty() -> _state.value = UiState.Success(liveRows)
                         // Empty live set is a real, settled answer only once the WHOLE board has loaded

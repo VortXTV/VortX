@@ -43,7 +43,7 @@ def save(path, data):
 # The dependency-upgrade receipt is deliberately separate from the existing
 # shipping/source profile.  The coordinator seals the profile and manifest
 # literals after rebasing this recovery-only delta onto the next carrier.
-NATIVE_UPGRADES_PROFILE = 'native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7'
+NATIVE_UPGRADES_PROFILE = 'native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8'
 SHADERC_WRAPPER_VERSION = '2026.1.0'
 SHADERC_SOURCE_SPECS = (
     ('libshaderc.zip', 124322785,
@@ -77,19 +77,19 @@ SHADERC_XC_LINKS = {
     SHADERC_XC_MAC_FRAMEWORK + '/Versions/Current': 'A',
 }
 
-OPENSSL_BOM_PROFILE = 'openssl-4.1.0-source-v1'
+OPENSSL_BOM_PROFILE = 'openssl-4.1.1-source-v1'
 OPENSSL_SOURCE = {
     'repository': 'https://github.com/openssl/openssl',
-    'tag': 'openssl-4.1.0',
-    'commit': '2f4e3a5fec05394068cfa7379890ab552483a8a6',
-    'version': '4.1.0',
+    'tag': 'openssl-4.1.1',
+    'commit': 'e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39',
+    'version': '4.1.1',
 }
 OPENSSL_GITLINKS = {
     'cloudflare-quiche': '7ab6a55cfe471267d61e4d28ba43d41defcd87e0',
     'gost-engine': '74b1f4fddbc2d6de969815b1992ddc1ae7c643fe',
-    'krb5': '784c38f50e70a739400cdd3f2620bac2e2788e6c',
+    'krb5': 'f5bee90a501da6c351b3db46c1ae837b033a714c',
     'oqs-provider': 'c5fb439e4ffd947f24c139232fb04fd71fe3c29e',
-    'pkcs11-provider': 'eb157e48066fdb2b5735f6f327ed7ae65c51eb6f',
+    'pkcs11-provider': 'b55b94344af87a058fd84d6e15390760a5585b1d',
     'pyca-cryptography': 'e83bbe58e373536636baaa7c33a64a6e8f04c953',
     'python-ecdsa': '4096fa01715929e08b97e73f3173aee9d57f2a3f',
     'fuzz/corpora': '7e3fb43a75c55275759e8bdb5c32de4b50978eab',
@@ -97,7 +97,7 @@ OPENSSL_GITLINKS = {
     'tlslite-ng': '77ef321dde1a9e6bcf94d73c80f8789a770d8031',
     'wycheproof': '3fa63dd0344abb611f1fb1d77e119938603ea230',
 }
-OPENSSL_ROOT = 'openssl-4.1.0-2f4e3a5f'
+OPENSSL_ROOT = 'openssl-4.1.1-e6d19b7e'
 OPENSSL_OUTPUT_ROOT = 'openssl'
 OPENSSL_CONFIGURE_FLAGS = ('no-async', 'no-shared', 'no-dso', 'no-tests', 'no-apps', 'no-docs')
 OPENSSL_PKG_LIBRARIES = ('libmpv', 'FFmpeg', 'libshaderc', 'vulkan', 'lcms2', 'libdovi',
@@ -132,8 +132,8 @@ OPENSSL_MATRIX = (
 OPENSSL_MAX_RECEIPT = 4 * 1024 * 1024
 OPENSSL_MAX_TARGET_CONFIG = 1024 * 1024
 
-CRYPTO_SOURCE_PROFILE = 'gmp630-nettle400-gnutls3813-release-sources-v1'
-CRYPTO_CHAIN_PROFILE = 'native-upgrades-crypto-chain-v1'
+CRYPTO_SOURCE_PROFILE = 'gmp630-nettle400-gnutls3814-release-sources-v2'
+CRYPTO_CHAIN_PROFILE = 'native-upgrades-crypto-chain-v2'
 CRYPTO_CHAIN_OUTPUT = 'apple-crypto-chain.json'
 CRYPTO_SOURCE_OUTPUTS = (
     {
@@ -153,11 +153,11 @@ CRYPTO_SOURCE_OUTPUTS = (
         'output': 'apple-crypto-source-nettle.tar.gz',
     },
     {
-        'id': 'gnutls', 'version': '3.8.13', 'archiveRoot': 'gnutls-3.8.13',
-        'filename': 'gnutls-3.8.13.tar.xz', 'compression': 'xz', 'bytes': 7275324,
-        'sha256': 'ffed8ec1bf09c2426d4f14aae377de4753b53e537d685e604e99a8b16ca9c97e',
-        'sourceRoot': 'gnutls-3.8.13-ffed8ec1',
-        'url': 'https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.13.tar.xz',
+        'id': 'gnutls', 'version': '3.8.14', 'archiveRoot': 'gnutls-3.8.14',
+        'filename': 'gnutls-3.8.14.tar.xz', 'compression': 'xz', 'bytes': 7375044,
+        'sha256': '7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a',
+        'sourceRoot': 'gnutls-3.8.14-7e2d2580',
+        'url': 'https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz',
         'output': 'apple-crypto-source-gnutls.tar.xz',
     },
 )
@@ -173,39 +173,39 @@ CRYPTO_MAX_MTIME = 4102444800
 CRYPTO_MAX_MTIME_NS = CRYPTO_MAX_MTIME * 1000000000
 CRYPTO_INSTALLED_HELPERS = {
     'Sources/BuildScripts/crypto-release-sources.py':
-        '3c310499d446eed72eb16521b27c16f718f23e7ab1472dec1fad79cc40ed1537',
+        'c2d16a1d6380e3bf0d2bf41acded9b4a22b2ae03bd9cff75f68a4d3c1396adba',
     'Sources/BuildScripts/crypto-chain-gate.py':
-        '69a180d417c8295d723ec3eb904d93414d668e55e15d9902f93718bdcfbe0485',
+        '05c1861adfe66038f17589bc6cb593569d29f56daa80cccb10943987aaf6f0b4',
 }
 
-SUBTITLE_SOURCE_PROFILE = 'unibreak800-fribidi1017-harfbuzz1500-bluray150-freetype2150-release-sources-v4-pax-ns'
+SUBTITLE_SOURCE_PROFILE = 'unibreak801-fribidi1018-harfbuzz1520-bluray150-freetype2150-release-sources-v5-pax-ns'
 SUBTITLE_SOURCE_OUTPUTS = (
     {
-        'id': 'libunibreak', 'version': '8.0', 'archiveRoot': 'libunibreak-8.0',
-        'filename': 'libunibreak-8.0.tar.gz', 'compression': 'gz', 'bytes': None,
+        'id': 'libunibreak', 'version': '8.0.1', 'archiveRoot': 'libunibreak-8.0.1',
+        'filename': 'libunibreak-8.0.1.tar.gz', 'compression': 'gz', 'bytes': 1110719,
         'maximumBytes': 8 * 1024 * 1024, 'entryPoint': 'configure',
-        'sha256': '9c4fad6e517338a098373acc9f35579ae2c325e6446666fb9ac2666ba15ceba4',
-        'sourceRoot': 'libunibreak-8.0-9c4fad6e',
+        'sha256': 'ac0dcc96c395bc86ff7f86f6b91d8b45bc8c39db775f3f1e73f947a11520737b',
+        'sourceRoot': 'libunibreak-8.0.1-ac0dcc96',
         'url': ('https://github.com/adah1972/libunibreak/releases/download/'
-                'libunibreak_8_0/libunibreak-8.0.tar.gz'),
+                'libunibreak_8_0_1/libunibreak-8.0.1.tar.gz'),
         'output': 'apple-subtitle-source-unibreak.tar.gz',
     },
     {
-        'id': 'libfribidi', 'version': '1.0.17', 'archiveRoot': 'fribidi-1.0.17',
-        'filename': 'fribidi-1.0.17.tar.xz', 'compression': 'xz', 'bytes': 1203284,
+        'id': 'libfribidi', 'version': '1.0.18', 'archiveRoot': 'fribidi-1.0.18',
+        'filename': 'fribidi-1.0.18.tar.xz', 'compression': 'xz', 'bytes': 1222656,
         'maximumBytes': 8 * 1024 * 1024, 'entryPoint': 'meson.build',
-        'sha256': '6949dcde27d41cebad1fd741fcafc36d55a1020d2d872d4a6eb3914caabbada2',
-        'sourceRoot': 'libfribidi-1.0.17-6949dcde',
-        'url': 'https://github.com/fribidi/fribidi/releases/download/v1.0.17/fribidi-1.0.17.tar.xz',
+        'sha256': '1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f',
+        'sourceRoot': 'libfribidi-1.0.18-1de5e807',
+        'url': 'https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz',
         'output': 'apple-subtitle-source-fribidi.tar.xz',
     },
     {
-        'id': 'libharfbuzz', 'version': '15.0.0', 'archiveRoot': 'harfbuzz-15.0.0',
-        'filename': 'harfbuzz-15.0.0.tar.xz', 'compression': 'xz', 'bytes': 20396372,
+        'id': 'libharfbuzz', 'version': '15.2.0', 'archiveRoot': 'harfbuzz-15.2.0',
+        'filename': 'harfbuzz-15.2.0.tar.xz', 'compression': 'xz', 'bytes': 20761992,
         'maximumBytes': 32 * 1024 * 1024, 'entryPoint': 'meson.build',
-        'sha256': '968536e9abd782f07f7954044c0c4020199fcdd39b41d221ec42d2a3be4a44df',
-        'sourceRoot': 'libharfbuzz-15.0.0-968536e9',
-        'url': 'https://github.com/harfbuzz/harfbuzz/releases/download/15.0.0/harfbuzz-15.0.0.tar.xz',
+        'sha256': 'e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb',
+        'sourceRoot': 'libharfbuzz-15.2.0-e2ec4909',
+        'url': 'https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz',
         'output': 'apple-subtitle-source-harfbuzz.tar.xz',
     },
     {
@@ -233,7 +233,7 @@ SUBTITLE_CAPTURE_RECEIPT_OUTPUT = 'apple-subtitle-release-sources.json'
 SUBTITLE_BUILD_OUTPUT = 'apple-subtitle-builds.json'
 SUBTITLE_INSTALLED_HELPERS = {
     'Sources/BuildScripts/subtitle-release-sources.py':
-        'd09496535e49241575093692846de60b9e5948819d6540c4002047d12b5d37f3',
+        'ecf02d851bcfbdc464cd8bb27b419a654e6ee80a84465c7e0ddab2615d5fe348',
 }
 SUBTITLE_MATRIX = (
     ('ios', 'arm64', 'ios-arm64'),
@@ -246,11 +246,11 @@ SUBTITLE_MATRIX = (
     ('macos', 'arm64', 'macos-arm64_x86_64'),
     ('macos', 'x86_64', 'macos-arm64_x86_64'),
 )
-SUBTITLE_VERSIONS = {'libunibreak': '8.0', 'libfribidi': '1.0.17',
-                     'libharfbuzz': '15.0.0', 'libbluray': '1.5.0'}
-SUBTITLE_SELECTORS = {'libunibreak': '8.0-9c4fad6e',
-                      'libfribidi': '1.0.17-6949dcde',
-                      'libharfbuzz': '15.0.0-968536e9', 'libbluray': '1.5.0-f676408e'}
+SUBTITLE_VERSIONS = {'libunibreak': '8.0.1', 'libfribidi': '1.0.18',
+                     'libharfbuzz': '15.2.0', 'libbluray': '1.5.0'}
+SUBTITLE_SELECTORS = {'libunibreak': '8.0.1-ac0dcc96',
+                      'libfribidi': '1.0.18-1de5e807',
+                      'libharfbuzz': '15.2.0-e2ec4909', 'libbluray': '1.5.0-f676408e'}
 SUBTITLE_ROUTES = {'libunibreak': 'release-autoconf',
                    'libfribidi': 'release-meson',
                    'libharfbuzz': 'release-meson', 'libbluray': 'release-meson'}
@@ -2069,9 +2069,9 @@ def _subtitle_compile_command(row, arch, sdk_root, target, minimum, fribidi_role
 
 
 def _subtitle_fribidi_compile_commands(commands, build, arch, sdk_root, target, minimum):
-    # Exact pinned 1.0.17 gen.tab/meson.build: one native executable plus
+    # Exact pinned 1.0.18 gen.tab/meson.build: one native executable plus
     # six native table generators, each with its own source and packtab.c.
-    root = '../../../../libfribidi-1.0.17-6949dcde/'
+    root = '../../../../libfribidi-1.0.18-1de5e807/'
     expected = {}
     for program in ('gen-unicode-version', 'gen-bidi-type-tab',
                     'gen-joining-type-tab', 'gen-arabic-shaping-tab',
@@ -2168,7 +2168,7 @@ def _subtitle_header(body, library):
             raise ValueError('Unibreak installed header version differs')
     elif library == 'libfribidi':
         expected = {'FRIBIDI_MAJOR_VERSION': '1', 'FRIBIDI_MINOR_VERSION': '0',
-                    'FRIBIDI_MICRO_VERSION': '17'}
+                    'FRIBIDI_MICRO_VERSION': '18'}
         for name, version in expected.items():
             definitions = re.findall(r'^[ \t]*#[ \t]*define[ \t]+' +
                                      re.escape(name) + r'\b[^\r\n]*$', text, re.M)
@@ -2182,10 +2182,10 @@ def _subtitle_header(body, library):
         versions = re.findall(
             r'^[ \t]*#[ \t]*define[ \t]+FRIBIDI_VERSION[ \t]+"([^"]+)"[ \t]*$',
                               text, re.M)
-        if len(definitions) != 1 or versions != ['1.0.17']:
+        if len(definitions) != 1 or versions != ['1.0.18']:
             raise ValueError('FriBidi installed header version differs')
     elif library == 'libharfbuzz':
-        expected = {'HB_VERSION_MAJOR': '15', 'HB_VERSION_MINOR': '0',
+        expected = {'HB_VERSION_MAJOR': '15', 'HB_VERSION_MINOR': '2',
                     'HB_VERSION_MICRO': '0'}
         for name, version in expected.items():
             definitions = re.findall(r'^[ \t]*#[ \t]*define[ \t]+' +
@@ -2199,7 +2199,7 @@ def _subtitle_header(body, library):
         strings = re.findall(
             r'^[ \t]*#[ \t]*define[ \t]+HB_VERSION_STRING[ \t]+"([^"]+)"[ \t]*$',
                              text, re.M)
-        if len(definitions) != 1 or strings != ['15.0.0']:
+        if len(definitions) != 1 or strings != ['15.2.0']:
             raise ValueError('HarfBuzz installed header string version differs')
 
 
@@ -2512,7 +2512,7 @@ def _subtitle_record_contract(record, work, library, platform, arch, budget):
         assignments = {
             'CC': record['environment']['CC'], 'CFLAGS': record['environment']['CFLAGS'],
             'CPPFLAGS': cflags, 'LDFLAGS': ldflags,
-            'PACKAGE_VERSION': '8.0', 'prefix': str(prefix),
+            'PACKAGE_VERSION': '8.0.1', 'prefix': str(prefix),
         }
         for name, expected in assignments.items():
             modifier_lines = re.findall(
@@ -2583,7 +2583,7 @@ def _subtitle_record_contract(record, work, library, platform, arch, budget):
 
 
 def _subtitle_release_boundary(work):
-    state = work / 'dist' / 'subtitle-sources-v4'
+    state = work / 'dist' / 'subtitle-sources-v5'
     archive_directory = state / 'archives'
     if (state.is_symlink() or not state.is_dir() or state.resolve() != state.absolute()
             or archive_directory.is_symlink() or not archive_directory.is_dir()
@@ -2604,7 +2604,7 @@ def _subtitle_release_boundary(work):
     if (not _crypto_exact_equal(_crypto_strict_json(body), expected)
             or body != _crypto_canonical(expected)):
         raise ValueError('subtitle helper receipt differs from retained raw archives')
-    return {'path': 'dist/subtitle-sources-v4/receipt.json', 'bytes': len(body),
+    return {'path': 'dist/subtitle-sources-v5/receipt.json', 'bytes': len(body),
             'sha256': hashlib.sha256(body).hexdigest()}
 
 
@@ -2818,7 +2818,7 @@ DOVI_POLICY_SHA = 'f46c891c881f05c904acaf8b36e3127935905c23e9f66706fede0548c5a7d
 DOVI_BOOTSTRAP_OPERATOR_SHA = 'fc88799a93fb674a535fc51895b27d9b67c14fda57a05261ce6dcd35218f1906'
 # These functions are embedded independently in the producer and consumer.
 # Neither maintained reader imports or executes the native producer helper.
-DOVI_PROFILE = 'native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7'
+DOVI_PROFILE = 'native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8'
 DOVI_SOURCE_PROFILE = 'native-upgrades-libdovi340-v1'
 DOVI_SOURCE_VERSION = '3.4.0'
 DOVI_SOURCE_COMMIT = 'd1abe0e27ff2c7ab3339614d06db9f8a058af6b2'
@@ -2895,7 +2895,7 @@ DOVI_MATRIX = (
 def dv_require_composition():
     # Presence/selection guard only. The separate five-family/45-record FT
     # reader and nine-row dovi reader must still validate their actual bodies.
-    dv_need(SUBTITLE_SOURCE_PROFILE == 'unibreak800-fribidi1017-harfbuzz1500-bluray150-freetype2150-release-sources-v4-pax-ns' and
+    dv_need(SUBTITLE_SOURCE_PROFILE == 'unibreak801-fribidi1018-harfbuzz1520-bluray150-freetype2150-release-sources-v5-pax-ns' and
             len(SUBTITLE_VERSIONS)==5 and SUBTITLE_VERSIONS.get('libfreetype')=='2.15.0',
             'joint FreeType source reader/selection is not composed')
 
@@ -3370,7 +3370,7 @@ def dv_fat(body, expected):
     return result
 
 
-DOVI_INSTALLED_HELPERS = {'Sources/BuildScripts/dovi-source-build.py': '58b4c20d66fdd6b4f9d2958e12be76f5c078820fda4330053fe5e663bdcadf14', 'Sources/BuildScripts/dovi-source-map.json': '7662a50dee5cf02f35f5da56bed11808fa0e6a7f04c46ddbff05bab8557a30d3', 'Sources/BuildScripts/dovi-source-policy.json': 'f46c891c881f05c904acaf8b36e3127935905c23e9f66706fede0548c5a7de90'}
+DOVI_INSTALLED_HELPERS = {'Sources/BuildScripts/dovi-source-build.py': '42c0cea1b6ff2dfd64a26d3b5078654910dbca4d10ec786c8f14a85179ce1984', 'Sources/BuildScripts/dovi-source-map.json': '7662a50dee5cf02f35f5da56bed11808fa0e6a7f04c46ddbff05bab8557a30d3', 'Sources/BuildScripts/dovi-source-policy.json': 'f46c891c881f05c904acaf8b36e3127935905c23e9f66706fede0548c5a7de90'}
 PLACEBO_INSTALLED_HELPERS = {'Sources/BuildScripts/placebo-source-build.py': 'ed2b5b2c2fd45b6c03b6cf0ea5fc707b080f05bdb6f40dd270594ae2acdca617'}
 
 def _dovi_file(path, logical, maximum=16*1024**2):
@@ -3788,6 +3788,11 @@ def android(out, upstream, sdk, *, readelf=None):
                                               'dynsymTextSHA256': hashlib.sha256(dynamic.encode('utf-8')).hexdigest(),
                                               'symbols': reference})
                     if library == 'libmpv.so':
+                        tags = run(str(readelf), '--dynamic', '--wide', str(target))
+                        flags = re.findall(r'(?m)^\s*0x[0-9a-fA-F]+[ \t]+\(FLAGS\)[ \t]+(.+)$', tags)
+                        if (len(flags) != 1 or 'SYMBOLIC' not in flags[0].split() or
+                                '(RPATH)' in tags or '(RUNPATH)' in tags):
+                            raise ValueError(f'invalid installed libmpv link flags: {name}')
                         full = run(str(readelf), '--symbols', '--wide', str(target))
                         private = required_private_elf_functions(full, PRIVATE_MPV_FUNCTIONS)
                         private_records.append({'abi': abi, 'library': library,
@@ -3817,7 +3822,7 @@ def android(out, upstream, sdk, *, readelf=None):
 # Exact source-evidence profile for FUTURE successful native candidates. This
 # carries source bytes, including new/untracked patch outputs, rather than
 # substituting tracked diffs for a complete corresponding-source snapshot.
-CURRENT_SOURCE_PROFILE = 'original-http-sparse-native-reference-reader-v2-dependencies-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-candidate'
+CURRENT_SOURCE_PROFILE = 'original-http-sparse-native-reference-reader-v2-dependencies-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-candidate'
 CURRENT_RECIPE_PATHS = {
     'scripts/assemble-mpvkit-dvfel.sh', 'scripts/build-mpvkit-dvfel.sh',
     'scripts/ffmpeg-response-witness.patch', 'scripts/ffmpeg-response-generation.patch',
@@ -3825,14 +3830,14 @@ CURRENT_RECIPE_PATHS = {
     'scripts/ffmpeg-sent-request-evidence.patch', 'scripts/mpv-sent-request-evidence.patch',
     'scripts/mpv-bounded-prefix-request.patch',
     'scripts/ffmpeg-original-transport-evidence.patch', 'scripts/mpv-original-transport-evidence.patch',
-    'scripts/ffmpeg-finite-reference-reader.patch', 'scripts/mpv-finite-reference-reader.patch',
+    'scripts/ffmpeg-finite-reference-reader.patch', 'scripts/ffmpeg-http-completeness.patch', 'scripts/mpv-finite-reference-reader.patch',
+    'scripts/mpv-android-build-rpath.patch',
     'scripts/mpv-avfoundation-feed-backoff.patch',
     'scripts/mpv-coreaudio-hotplug-lifecycle.patch', 'scripts/mpv-http-seek-interrupt.patch',
     'scripts/mpv-moltenvk-resize.patch', 'scripts/mpv-original-http-reference-recipe.patch',
     'scripts/mpv-original-http-cancel-lifetime.patch', 'scripts/mpv-original-local-file-witness.patch',
     'scripts/mpv-owned-subtitle-constructor.patch', 'scripts/mpv-owned-subtitle-publication.patch',
-    'scripts/mpv-upstream-audio-layout-bounds.patch', 'scripts/mpv-upstream-edition-title-lifetime.patch',
-    'scripts/mpv-upstream-gpu-next-seek-reset.patch', 'scripts/mpvkit-dvfel.patch',
+    'scripts/mpvkit-dvfel.patch',
     'scripts/native-media-hosted/android-assembly.patch',
     'scripts/native-media-hosted/android/buildscripts/include/depinfo.sh',
     'scripts/native-media-hosted/android/buildscripts/include/download-deps.sh',
@@ -3844,25 +3849,25 @@ CURRENT_RECIPE_PATHS = {
     'scripts/native-media-hosted/build.sh', 'scripts/native-media-hosted/evidence.py',
     'scripts/verify-mpvkit-dvfel-apple-tls.sh', 'scripts/verify-mpvkit-dvfel-artifacts.sh',
 }
-CURRENT_NATIVE_PINS = {'mpv': '8c67647b50059406c5c0444903597281b81516cf',
-                       'ffmpeg': '946fcce07b6dcd0331c8cc609192aeff5e1924f8',
+CURRENT_NATIVE_PINS = {'mpv': 'b0841e8c4d156b8403dc1876c4cbd9011eb583f3',
+                       'ffmpeg': '74e4393595cf2b5857f0da925c4e0dd74ea306e5',
                        'libplacebo': '275f7dea27924cdd34ab2e6c20e448b6bc4fab65'}
 # Full-file postcomposition hashes retain cancellation plus owned observation.
 CURRENT_CANCEL_FILES = {
     'misc/thread_tools.c': '151102f6fc8584e119317e3526502bbae492353b1c312ae4a8f3aecaee8bdab9',
     'misc/thread_tools.h': '62c7ea467ef911d9665cc4d7ffe28b2b09ea03f152326964056f62dab24acc7f',
-    'stream/stream_lavf.c': '650bf7b94771e70a6b934b21e362bc77f66ceb1d23ee684d2b169c6e694544a5',
+    'stream/stream_lavf.c': 'becaef445d66e7944fdcd4b5f58a3b362af042aae591b01be0b67699d2283be1',
     'stream/reference_source.h': '1f606a977b55f18fdb9f9fc7f5e4549b5774bef10a06c33b06ab945531909b29',
                      'stream/vortx_http_request.h': 'd7730cc3492f6eaf6f6f1134fa50331c13e251fb1ddab8e577e1b912b8679dc9',
 }
 CURRENT_RESPONSE_FILES = {
-    'libavformat/http.c': 'd1301474b4389256f9862565a399a8888366a68d2e3630338848289fe8a9c831',
-    'libavformat/url.h': '14e3acc5a6715d48edb3dadb2f5248deaa38c36b30ff763e9be4b89edf2b1a0c',
-    'libavformat/avio.c': '16bf38abc7a5b5586268c71723041df2b90b7b99a8fbaeb06c8b20926534fe7a',
+    'libavformat/http.c': '86b00312739e8cde6de4e59b98fc4f881d07e868305da02ac1f30f946a6d3dc1',
+    'libavformat/url.h': 'd6550a6eed6f0737f3d5eb30a35172fd16ad3b60131105c0aba185ca103e8d13',
+    'libavformat/avio.c': '08afc970c1bc636c6a1e3997349fb8b182106398cf1202f07fa034686466f70c',
     'libavformat/tcp.c': 'cc9c11534ff5017d5931bb06788f95f10e9809953e5ec1cc03114a3a877cdcce',
     'libavformat/tls.c': '0f07be92b62cefb53c6db5552951c658c756fac36ce22b03ccca8a044f1911f2',
-    'libavformat/tls.h': '257c76932de48ed84bf849a44ca9ea6fe85adb93a26bb4f7112b19000084ff19',
-    'libavformat/tls_securetransport.c': 'b04fb28df85f1ef3883b4927d0bfab4477f400128c122f794ff13b4b9c85bebc',
+    'libavformat/tls.h': 'bbde2968fa89c0fc5933ba8e366ac67783767eff80bc1038d1858a0c2d409255',
+    'libavformat/tls_securetransport.c': '3df90e29c83d353a302014ba08969e80b621273412a9e059a7a9d03cd5b046ae',
 }
 CURRENT_READER_FFMPEG_CREATED = {
     'libavformat/vortx_reference_reader.inc': 'a8c74f929942423550dba65f738fd4d2ad2d63d975665f64e6da1b00f5001645',
@@ -3872,15 +3877,15 @@ CURRENT_READER_FFMPEG_CREATED = {
     'libavformat/vortx_reference_sparse.inc': '0e3201c26657765a1e6e7a15fe9db1bcac5cf96a8cb7e9d691533e0f4bf3f15f',
 }
 CURRENT_READER_MPV_FILES = {
-    'demux/demux.c': 'f5a4cd7bf4e29902ef965e43027755c19ded1423129a3fbe9808ad89e64c0e1c',
-    'demux/demux.h': 'bee52b38477ce7c8efd9a50e778f720ea8c9eec577afab29998682c26ffe75e2',
-    'demux/demux_lavf.c': 'd945ae1699d383c3d645d2ab963abb166fd0c19f10a4ab144505e7fbfb0408fb',
+    'demux/demux.c': 'c9fa0d57ff5aef513cea5b1037398624888b9ef13d65c2380d2a8ab845aba849',
+    'demux/demux.h': '110c9aa0f898d126a5dceeb803fcd2c8b7d29c6f23017f571a1d7663822898be',
+    'demux/demux_lavf.c': 'df6861e43945f5228e09fa4389f5db00b10c5adfef31d060e418bab90440e655',
     'demux/reference_reader.c': '222ec8920d38971d386470d8172e45a89a52350eb352124ddf954be9409b792b',
     'demux/reference_reader.h': '59d669fb370bc12f01856031b8f9d908eb1d50a927d955ecb1fe0b4484c2407d',
     'demux/reference_reader_internal.h': 'ded5dc02785e98934a966de87df4337e4c6aed0275bce26da2017883917f4c8d',
-    'demux/demux_mkv.c': '1b7cc4d40efa0620bd10669dc44a7d6b32d0236e2ae2be3510a3bac0829e39c2',
+    'demux/demux_mkv.c': '092ebb86c000764be223526b31fd461bdc922fce934191f70bad1e188934220b',
     'demux/reference_mkv.h': '38df7814efc3aa7434e5afe269406a989ab6a5fa22a200aa28149a3ab68e46d9',
-    'demux/reference_mkv_reader.c': '3ac442e8ff489d11f4a5df6b86f8d964457753f66ce5f3eb530d7db3746b6f7c',
+    'demux/reference_mkv_reader.c': '8059cd92571f6d4ee0a0bb141c2b5c610573c4447123b0e1d59da11e9bd6db02',
     'demux/reference_mkv_sparse.h': '4b013b6e794257a576bc01f6becb9d120cb878e0851b2e0bdd2225dcf7b18df2',
     'demux/reference_mkv_sparse_planner.c': 'e36c6a879138b26e125f647c9254b41674b22b338ab12838376fe8d38bdae056',
     'demux/reference_mkv_sparse_planner.h': 'c88597a42186ceb81f45f1f44b3734469cf06889ea3bf91e4853b861943e84fe',
@@ -3891,61 +3896,60 @@ CURRENT_READER_MPV_FILES = {
     'stream/vortx_reference_reader_stream.h': 'adaeb9d58c20ba3305bce4784205c20d6276ba67a758a9ec7207c850c7ba8d87',
     'player/owned_subtitle.c': '014b93845488ef873a4d29c4c8dd4ada69d244626e7a7b38bac82809989c6b29',
     'player/owned_subtitle.h': '8d2f0ee5c972d1da69213cd80fbe249bcf3f19d9de8a2ef87e241d2f08f06284',
-    'player/command.c': 'e7a19f392bb69e9d208382f157234ac3c908d22a0d4afee5f372ee8f9d33dade',
+    'player/command.c': '50f21728b79f4a2ee1a9a7248271b6b493a7505fe8aae967897152aec66a3020',
     'player/reference_owned.inc': '23ac96bfedefcab2234afa2a6f329a36fac6735effca6798b4043d777b060217',
     'sub/owned_text_slot.h': '63c498dd4bdc9fa9c6d128f1be8f37d7cdf377c853888342897f6639601662f6',
-    'sub/osd.c': '9b57ccd08e5777e2bc644cbf8001df0301552edf5cf24e36185a54f4cd667195',
+    'sub/osd.c': '92fb7a7d7d5d8497dad82b5b091e9765b43c405ce7b94022add92d85ecb61fff',
     'sub/dec_sub.c': '6e2137b90fe7f2915a528bdd83426448afbd099229f65342dbfd85d1ba1d347b',
-    'sub/dec_sub.h': 'cb9b5af7c3f87a8dda584617c1f20a90a9331182d54a50c7e5fb8e64e74b384f',
+    'sub/dec_sub.h': '6606f2627f28b934a385be54bbf1f6a1b8a8fc8ecd903b6784ed705b61edb6c5',
 }
 # Both maintained source lanes retain SENT/PREFIX's seven Android-conditional
 # roots; only the Apple source includes MPVKit's MoltenVK configuration block.
 CURRENT_READER_MPV_MESON = {
-    'apple': 'c2abd8f89a772717fdd4bcdbb4a2236d9fb28eca029acfe84bf12f7333df5a55',
-    'android': '32c9a1321883f6a980652173061c9c01727ef83b7a0dfe6e8e3a22364b753d47',
+    'apple': '7755216e0da88e9cb209ba113746d872cd155822a05a4cb54bb076e93ccca42d',
+    'android': '0718687edaa9004652b7dcbb361d92c7e0116fed4f18b710dddb1ff92915955c',
 }
-CURRENT_MBEDTLS_FILES = {'apple': '77d72cb88fc662b984f051335b356abc3e76e97ce39302dde6961ecdbba7a332',
-                         'android': '7099664b2c15a784db38a0db7956f718862201ef6c02d27779b2fc654b44aeac'}
+CURRENT_MBEDTLS_FILES = {'apple': '98cf5fa43b0c4e3aab366c0927d1220fc199abd80af84d54e4264b2d4ff4c76f',
+                         'android': '8ba2b789fd04c7e2771a82908d310d0049426831197f43dc94af96db3b993fe3'}
 CURRENT_SOURCE_ROOTS = {'android': {'_native-publisher': 'fcf6745703dc1265bca88f12fee8fc355ddf251e',
-             'dav1d': '54706fc6bc0cdecab7e9593974a4039cc038fca7',
-             'ffmpeg': '946fcce07b6dcd0331c8cc609192aeff5e1924f8',
-             'fontconfig': '0f236723a3c26bd9745e32ba2b3ee21e5f809295',
-             'freetype': '0a0221a1347e2f1e07c395263540026e9a0aa7c7',
-             'fribidi': 'b93119f5fdc7ea47672cc304c1455ffa6dfe7536',
-             'harfbuzz': '35f656a1a2bab548ea7f54a6dd3fba2b09680d14',
+             'dav1d': '6c7bee685677fd997a431302be4fea8ea4017606',
+             'ffmpeg': '74e4393595cf2b5857f0da925c4e0dd74ea306e5',
+             'fontconfig': 'fbe1d59967aabb7b05e785c7a86704a1ece8fa6f',
+             'freetype': '37515cf56ba3349656049edbed89ffc6f6466f2d',
+             'fribidi': '15393e4937aa95bcf865d92143735746aeb654fa',
+             'harfbuzz': 'ed51d202cfd0c29372d3ee056eb0dc715688a410',
              'libass': '4a05d8127f525943ebf45fdc6497c9e665947f0d',
              'libplacebo': '275f7dea27924cdd34ab2e6c20e448b6bc4fab65',
              'libxml2': '96498992efa48d52b0e8b83058bd88dbdaf153c1',
-             'mbedtls': '068ff080b369adfac81509f9b57b2afabaf82dc5',
-             'mpv': '8c67647b50059406c5c0444903597281b81516cf'},
- 'apple': {'FFmpeg-9.0.2-946fcce0': '946fcce07b6dcd0331c8cc609192aeff5e1924f8',
+             'mbedtls': '82e69999f91126589a28b70dd75b69fbcabe2711',
+             'mpv': 'b0841e8c4d156b8403dc1876c4cbd9011eb583f3'},
+ 'apple': {'FFmpeg-9.1-74e43935': '74e4393595cf2b5857f0da925c4e0dd74ea306e5',
            '_native-mpvkit': '2103893078c5e339073b11737b86f7f22b9c4491',
-           'libmpv-master-8c67647b': '8c67647b50059406c5c0444903597281b81516cf',
+           'libmpv-0.42.0-b0841e8c': 'b0841e8c4d156b8403dc1876c4cbd9011eb583f3',
            'libplacebo-7.387.0-275f7dea': '275f7dea27924cdd34ab2e6c20e448b6bc4fab65',
-           'lcms2-2.20rc1-13154341': '1315434113566bcf3eb46c2485fcc1c0a56ab806',
-           'libdav1d-1.5.4-54706fc6': '54706fc6bc0cdecab7e9593974a4039cc038fca7',
-           'openssl-4.1.0-2f4e3a5f': '2f4e3a5fec05394068cfa7379890ab552483a8a6'}}
-CURRENT_UNTRACKED_FILES = {'android': {'_native-publisher': {'buildscripts/include/download-libunibreak.sh': '34ce1ee52187a287ff7da6e18efd7368e5671ac77cc7da5c5a8027a3c63a0418',
-                                   'buildscripts/patches/ffmpeg/0006-finite-reference-reader.patch': 'a06f4b8b9eadc12eace93b1b340e0555116061188d0674f063698ea75d953abd',
-                                   'buildscripts/patches/mpv/0014-finite-reference-reader.patch': '42c020f9f6550af5072a8eff1b5860249bb9df5f9418855cb4636cd15854f7f2',
-                                   'buildscripts/patches/ffmpeg/0005-original-transport-evidence.patch': '480302686b9fff135cd0665e7af76d635fc21d83f54ee0096578ddd6bd6d83e5',
+           'lcms2-2.20-7717fce0': '7717fce0d85447ef3b2df0cca2e99207c15eeecd',
+           'libdav1d-1.5.5-6c7bee68': '6c7bee685677fd997a431302be4fea8ea4017606',
+           'openssl-4.1.1-e6d19b7e': 'e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39'}}
+CURRENT_UNTRACKED_FILES = {'android': {'_native-publisher': {'buildscripts/include/download-libunibreak.sh': '4d0813d8f57d47097bb33548eebd1e007b1ade0117397eb9a79109a524f3079b',
+                                   'buildscripts/patches/ffmpeg/0006-finite-reference-reader.patch': '3aa3f61998bba077e956938e4a9443d3725a1e9ea73c95d7d87f7ebd2a6e95cc',
+                                   'buildscripts/patches/ffmpeg/0007-http-completeness.patch': '96857ca067657e4619ad836ca41014e3b947ee82b13aee081fd823c9f5120dcc',
+                                   'buildscripts/patches/mpv/0015-android-build-rpath.patch': '1da7f472c5c303a14ae87c32ed0161af76663a25a9e75dc386e611b2015c497d',
+                                   'buildscripts/patches/mpv/0014-finite-reference-reader.patch': '1c61080c31c219b261912930a18950fb231bf4ccbac0a712e594b8034dbd0da2',
+                                   'buildscripts/patches/ffmpeg/0005-original-transport-evidence.patch': '15c5231c606ef4f7d4367e38db1e087cb364c3699b138af2c6cb5cb06eaa2e10',
                                    'buildscripts/patches/mpv/0013-original-transport-evidence.patch': 'dad7f2d20ea14eb4661ef853978be78806e1b01fce67653e3ffec9b57d4a0e82',
                                    'buildscripts/include/download-lua.sh': 'bdfb58aa6fc85ec4dabd095bf11c760482fbbff86b94abbe835044ea49f06f93',
-                                   'buildscripts/patches/ffmpeg/0004-sent-request-evidence.patch': '085b66cb5623ed8087481d3217b65da587b2970cd345a45896e7e87823dec9c9',
+                                   'buildscripts/patches/ffmpeg/0004-sent-request-evidence.patch': 'a46d2fdf098ec499f7fe8f12d66d6b159c1d49e68b81e3c876ff2c737f73f10c',
                                    'buildscripts/patches/mpv/0011-sent-request-evidence.patch': 'e3840084725be1f4948fb90c6fec87c35d55665f8310854713ebff496e1358bf',
                                    'buildscripts/patches/mpv/0012-bounded-prefix-request.patch': 'edcfdc7d9d8da7f8a44b19d326a809de844be968cc8061b80744229da801331e',
                                    'buildscripts/patches/ffmpeg/0003-response-generation.patch': 'ddfb68b5d7ed3779cfa69a75a28e9d4b17bd4f28529cccf26a005e790da03098',
                                    'buildscripts/patches/mpv/0010-completed-response-observation.patch': 'c038924be4c9b0ef187e1e9336d201b866dfa6f13457817c6e8c2d484e882e8e',
-                                   'buildscripts/patches/ffmpeg/0002-response-witness.patch': '6a2bf6d0feff31280470ac46e9c56b2e0a4522513959784dcb04aaf196334b9b',
+                                   'buildscripts/patches/ffmpeg/0002-response-witness.patch': 'c92c5107957c9c57eb1f665e294c76026803a4860ff96c6efd8875d6c73dca37',
                                    'buildscripts/patches/ffmpeg/0001-emudhra-spki-distrust.patch': 'b36837784dc5b8e80e98c0f606fa7baf6e05031c91b5ab4e90b608a0a2d19714',
-                                   'buildscripts/patches/mpv/0001-http-seek-interrupt.patch': '3687df5112f6cdcc22fed61dec6a5e16dcff89d54a7174edcefefbddd3054c92',
-                                   'buildscripts/patches/mpv/0002-upstream-audio-layout-bounds.patch': 'db5d356912fb0f2b3d83378c05d4bc20c0d68a752148484a4545c31dbbe444c6',
-                                   'buildscripts/patches/mpv/0003-upstream-gpu-next-seek-reset.patch': '5b41fd8e830caf37a17c23877742b19df74b76dd7d8d649feaed0dca11940f65',
-                                   'buildscripts/patches/mpv/0004-original-local-file-witness.patch': 'a91a8ef61c513ad41ef9501d04e03017094aa581ed8aa31d2668129ea500e480',
-                                   'buildscripts/patches/mpv/0005-upstream-edition-title-lifetime.patch': 'c2b8e1524a384e9a9de92ffc061991590a7220bd80b3f951e52073af9f39cb7a',
-                                   'buildscripts/patches/mpv/0006-owned-subtitle-constructor.patch': '21140def002aa67849aa1e502d38e0da0c560b1dd0e90bcf04181fe57bad750f',
-                                   'buildscripts/patches/mpv/0007-owned-subtitle-publication.patch': '54b29e4101e4cf7ef95d450462725beb8ac44c2733f7a444961f66b41df78341',
-                                   'buildscripts/patches/mpv/0008-original-http-reference-recipe.patch': '7d4eaa5236fa8b1b7fb2bd1500ff71aac48fa79fca9e790dfab0dee6d3f0023e',
+                                   'buildscripts/patches/mpv/0001-http-seek-interrupt.patch': '3ffb528a1915541ddc87a09213721d9a3c79cf5fb4fa52e7c19bf165464ed62f',
+                                   'buildscripts/patches/mpv/0004-original-local-file-witness.patch': '22b714c15b72664fdace665ef1336aa60a1fbcce1568545a692648b962280d21',
+                                   'buildscripts/patches/mpv/0006-owned-subtitle-constructor.patch': '83df8cb176fe58431c4b8bb73d1384cd95bb7fe1ee9fbdbb5ccb78c09d6ac5df',
+                                   'buildscripts/patches/mpv/0007-owned-subtitle-publication.patch': '8b5d66455a604a80beef7ca0bd7d636fb883f4a7072d57ad043ff61cbaaa267b',
+                                   'buildscripts/patches/mpv/0008-original-http-reference-recipe.patch': '3275a2c722f8b42e41d1a83758a6afee6fe1e00b0e72aad19b077e3ff067378c',
                                    'buildscripts/patches/mpv/0009-original-http-cancel-lifetime.patch': '778b58c05129e397ed2f90408718f6b3a3feca84492485657d89e784bbee5722'},
              'dav1d': {},
              'ffmpeg': {**CURRENT_READER_FFMPEG_CREATED,
@@ -3976,32 +3980,30 @@ CURRENT_UNTRACKED_FILES = {'android': {'_native-publisher': {'buildscripts/inclu
                      'stream/reference_source.h': CURRENT_CANCEL_FILES['stream/reference_source.h'],
                      'stream/vortx_http_request.h': 'd7730cc3492f6eaf6f6f1134fa50331c13e251fb1ddab8e577e1b912b8679dc9',
                      'sub/owned_text_slot.h': CURRENT_READER_MPV_FILES['sub/owned_text_slot.h']}},
- 'apple': {'FFmpeg-9.0.2-946fcce0': {**CURRENT_READER_FFMPEG_CREATED,
+ 'apple': {'FFmpeg-9.1-74e43935': {**CURRENT_READER_FFMPEG_CREATED,
                                   'libavformat/vortx_http_request.h': 'd7730cc3492f6eaf6f6f1134fa50331c13e251fb1ddab8e577e1b912b8679dc9'},
            '_native-mpvkit': {**CRYPTO_INSTALLED_HELPERS, **SUBTITLE_INSTALLED_HELPERS,
-                              'Sources/BuildScripts/patch/FFmpeg/0003-sent-request-evidence.patch': '085b66cb5623ed8087481d3217b65da587b2970cd345a45896e7e87823dec9c9',
-                              'Sources/BuildScripts/patch/FFmpeg/0005-finite-reference-reader.patch': 'a06f4b8b9eadc12eace93b1b340e0555116061188d0674f063698ea75d953abd',
-                              'Sources/BuildScripts/patch/libmpv/0019-finite-reference-reader.patch': '42c020f9f6550af5072a8eff1b5860249bb9df5f9418855cb4636cd15854f7f2',
-                              'Sources/BuildScripts/patch/libmpv/0020-avfoundation-feed-backoff.patch': '0b75d155c046e83ebed37e056aee3b4f6d4a1c4e0e21c398251439b88de36784',
-                              'Sources/BuildScripts/patch/FFmpeg/0004-original-transport-evidence.patch': '480302686b9fff135cd0665e7af76d635fc21d83f54ee0096578ddd6bd6d83e5',
+                              'Sources/BuildScripts/patch/FFmpeg/0003-sent-request-evidence.patch': 'a46d2fdf098ec499f7fe8f12d66d6b159c1d49e68b81e3c876ff2c737f73f10c',
+                              'Sources/BuildScripts/patch/FFmpeg/0005-finite-reference-reader.patch': '3aa3f61998bba077e956938e4a9443d3725a1e9ea73c95d7d87f7ebd2a6e95cc',
+                              'Sources/BuildScripts/patch/FFmpeg/0006-http-completeness.patch': '96857ca067657e4619ad836ca41014e3b947ee82b13aee081fd823c9f5120dcc',
+                              'Sources/BuildScripts/patch/libmpv/0019-finite-reference-reader.patch': '1c61080c31c219b261912930a18950fb231bf4ccbac0a712e594b8034dbd0da2',
+                              'Sources/BuildScripts/patch/libmpv/0020-avfoundation-feed-backoff.patch': '0a004d7dcba076987eebec2d3b72c2e208870e80f56252a536153640aa2de776',
+                              'Sources/BuildScripts/patch/FFmpeg/0004-original-transport-evidence.patch': '15c5231c606ef4f7d4367e38db1e087cb364c3699b138af2c6cb5cb06eaa2e10',
                               'Sources/BuildScripts/patch/libmpv/0018-original-transport-evidence.patch': 'dad7f2d20ea14eb4661ef853978be78806e1b01fce67653e3ffec9b57d4a0e82',
                               'Sources/BuildScripts/patch/libmpv/0016-sent-request-evidence.patch': 'e3840084725be1f4948fb90c6fec87c35d55665f8310854713ebff496e1358bf',
                               'Sources/BuildScripts/patch/libmpv/0017-bounded-prefix-request.patch': 'edcfdc7d9d8da7f8a44b19d326a809de844be968cc8061b80744229da801331e',
                               'Sources/BuildScripts/patch/FFmpeg/0002-response-generation.patch': 'ddfb68b5d7ed3779cfa69a75a28e9d4b17bd4f28529cccf26a005e790da03098',
                               'Sources/BuildScripts/patch/libmpv/0015-completed-response-observation.patch': 'c038924be4c9b0ef187e1e9336d201b866dfa6f13457817c6e8c2d484e882e8e',
-                              'Sources/BuildScripts/patch/FFmpeg/0001-response-witness.patch': '6a2bf6d0feff31280470ac46e9c56b2e0a4522513959784dcb04aaf196334b9b',
+                              'Sources/BuildScripts/patch/FFmpeg/0001-response-witness.patch': 'c92c5107957c9c57eb1f665e294c76026803a4860ff96c6efd8875d6c73dca37',
                               'Sources/BuildScripts/patch/libmpv/0004-moltenvk-context-check-events-resize.patch': 'c88bd8e3db721953559138dbf3cc4814cff89e71527cf667ed7b6e8c1b3e1e7d',
-                              'Sources/BuildScripts/patch/libmpv/0005-coreaudio-hotplug-lifecycle.patch': '01079c34bc8dba62af7e6f5a724063d288a96f2c4b5d2fb75b1993f6085a5ec5',
-                              'Sources/BuildScripts/patch/libmpv/0006-http-seek-interrupt.patch': '3687df5112f6cdcc22fed61dec6a5e16dcff89d54a7174edcefefbddd3054c92',
-                              'Sources/BuildScripts/patch/libmpv/0007-upstream-audio-layout-bounds.patch': 'db5d356912fb0f2b3d83378c05d4bc20c0d68a752148484a4545c31dbbe444c6',
-                              'Sources/BuildScripts/patch/libmpv/0008-upstream-gpu-next-seek-reset.patch': '5b41fd8e830caf37a17c23877742b19df74b76dd7d8d649feaed0dca11940f65',
-                              'Sources/BuildScripts/patch/libmpv/0009-original-local-file-witness.patch': 'a91a8ef61c513ad41ef9501d04e03017094aa581ed8aa31d2668129ea500e480',
-                              'Sources/BuildScripts/patch/libmpv/0010-upstream-edition-title-lifetime.patch': 'c2b8e1524a384e9a9de92ffc061991590a7220bd80b3f951e52073af9f39cb7a',
-                              'Sources/BuildScripts/patch/libmpv/0011-owned-subtitle-constructor.patch': '21140def002aa67849aa1e502d38e0da0c560b1dd0e90bcf04181fe57bad750f',
-                              'Sources/BuildScripts/patch/libmpv/0012-owned-subtitle-publication.patch': '54b29e4101e4cf7ef95d450462725beb8ac44c2733f7a444961f66b41df78341',
-                              'Sources/BuildScripts/patch/libmpv/0013-original-http-reference-recipe.patch': '7d4eaa5236fa8b1b7fb2bd1500ff71aac48fa79fca9e790dfab0dee6d3f0023e',
+                              'Sources/BuildScripts/patch/libmpv/0005-coreaudio-hotplug-lifecycle.patch': '61e9ebf605c47159ea2cf5d7eb4952dc36a38ba12f928e53a099c32c0e01cc7f',
+                              'Sources/BuildScripts/patch/libmpv/0006-http-seek-interrupt.patch': '3ffb528a1915541ddc87a09213721d9a3c79cf5fb4fa52e7c19bf165464ed62f',
+                              'Sources/BuildScripts/patch/libmpv/0009-original-local-file-witness.patch': '22b714c15b72664fdace665ef1336aa60a1fbcce1568545a692648b962280d21',
+                              'Sources/BuildScripts/patch/libmpv/0011-owned-subtitle-constructor.patch': '83df8cb176fe58431c4b8bb73d1384cd95bb7fe1ee9fbdbb5ccb78c09d6ac5df',
+                              'Sources/BuildScripts/patch/libmpv/0012-owned-subtitle-publication.patch': '8b5d66455a604a80beef7ca0bd7d636fb883f4a7072d57ad043ff61cbaaa267b',
+                              'Sources/BuildScripts/patch/libmpv/0013-original-http-reference-recipe.patch': '3275a2c722f8b42e41d1a83758a6afee6fe1e00b0e72aad19b077e3ff067378c',
                               'Sources/BuildScripts/patch/libmpv/0014-original-http-cancel-lifetime.patch': '778b58c05129e397ed2f90408718f6b3a3feca84492485657d89e784bbee5722'},
-           'libmpv-master-8c67647b': {'player/owned_subtitle.c': CURRENT_READER_MPV_FILES['player/owned_subtitle.c'],
+           'libmpv-0.42.0-b0841e8c': {'player/owned_subtitle.c': CURRENT_READER_MPV_FILES['player/owned_subtitle.c'],
                                       'player/owned_subtitle.h': CURRENT_READER_MPV_FILES['player/owned_subtitle.h'],
                                       'player/reference_owned.inc': CURRENT_READER_MPV_FILES['player/reference_owned.inc'],
                                       'demux/reference_reader.c': CURRENT_READER_MPV_FILES['demux/reference_reader.c'],
@@ -4020,9 +4022,9 @@ CURRENT_UNTRACKED_FILES = {'android': {'_native-publisher': {'buildscripts/inclu
                                       'sub/owned_text_slot.h': CURRENT_READER_MPV_FILES['sub/owned_text_slot.h'],
                                       'video/out/vulkan/context_moltenvk.m': '00d2842ddb0dca5070feaf890c0190a0fe62beef9b29ec36e94e329d29a3da5e'},
            'libplacebo-7.387.0-275f7dea': {},
-           'lcms2-2.20rc1-13154341': {},
-           'libdav1d-1.5.4-54706fc6': {},
-           'openssl-4.1.0-2f4e3a5f': {}}}
+           'lcms2-2.20-7717fce0': {},
+           'libdav1d-1.5.5-6c7bee68': {},
+           'openssl-4.1.1-e6d19b7e': {}}}
 
 CURRENT_SOURCE_ROOTS['apple'][DOVI_SOURCE_ROOT] = DOVI_SOURCE_COMMIT
 CURRENT_UNTRACKED_FILES['apple'][DOVI_SOURCE_ROOT] = {}
@@ -4056,7 +4058,7 @@ LP_SOURCE_ROOT = 'libplacebo-7.387.0-275f7dea'
 LP_SOURCE_COMMIT = '275f7dea27924cdd34ab2e6c20e448b6bc4fab65'
 LP_FULL_VIEW_PROOF_SHA256 = '73e23b6a486ddf6970cecc1e82b0120022ef137bc92c66bd0e7d8f7849280d0d'
 LP_FULL_VIEW_DRIVER_SHA256 = 'fbd0f51fd49e9ef1b0fda7cf59f60a84668e0be7e7d05ed31d445eb1e25ee7e9'  # Immutable historical proof73 only.
-LP_BUILD_DRIVER_SHA256 = '8d8ef2075dd16115db2ee729eb98796b8c5a647cb285e719776219a9b50593bd'  # Current live/raw source-0 binding.
+LP_BUILD_DRIVER_SHA256 = '6753d12495fc4d2768b5b0ed416b660c3176b1cad85cca5fc87277a9df5ff880'  # Current live/raw source-0 binding.
 LP_SOURCE_MAP_SHA256 = 'e3dcbfce9b8c53ed2a3a19a0e5bca6d509f097dd20a505420c4bf86176b3d692'
 LP_PARENT_PROOF_SHA256 = '64835c27dff03c3d3ebd282a9d0a483d1a62c7d9db298e8ee5f7dfeef5db27b3'
 LP_ACQUIRED_PROOF_SHA256 = 'c8a06528a1d3463812daa35ff57d705a14f33dba839ed319fed8913e43418a18'
@@ -4662,7 +4664,7 @@ def source_paths(root, allowed_untracked):
         for name in filter(None, source_git(tree, 'ls-files', '--others', '--exclude-standard', '-z').decode().split('\0')):
             relative = source_name(prefix + source_name(name))
             if relative not in allowed_untracked:
-                raise ValueError('unapproved untracked native source path')
+                raise ValueError(f'unapproved untracked native source path: {root.name!r}/{relative!r}')
             paths.append(relative)
     visit(root)
     if set(paths) - tracked != set(allowed_untracked):
@@ -5393,7 +5395,7 @@ def capture_current_source_evidence(lane, out, upstream, roots, legacy, staged, 
             raise ValueError('duplicate or malformed recipe hash')
         inputs[source_name(name)] = value
     if set(inputs) != CURRENT_RECIPE_PATHS:
-        raise ValueError('not the exact 37-input finite-reference-reader/dovi source family')
+        raise ValueError('recipe inputs differ from the reviewed native media profile')
     names = sorted(inputs | {'scripts/native-media-hosted/inputs.sha256': digest(manifest),
                              '.github/workflows/native-media-candidates.yml': None})
     entries = []
@@ -5494,8 +5496,8 @@ def capture_current_source_evidence(lane, out, upstream, roots, legacy, staged, 
     required_pins = dict(CURRENT_NATIVE_PINS)
     if lane == 'apple':
         required_pins['libdovi-3.4.0-source'] = DOVI_SOURCE_COMMIT
-        required_pins['lcms2-prerelease-candidate'] = '1315434113566bcf3eb46c2485fcc1c0a56ab806'
-        required_pins['openssl-4.1.0-source'] = '2f4e3a5fec05394068cfa7379890ab552483a8a6'
+        required_pins['lcms2-prerelease-candidate'] = '7717fce0d85447ef3b2df0cca2e99207c15eeecd'
+        required_pins['openssl-4.1.1-source'] = 'e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39'
     for name, pin in required_pins.items():
         if len([row for row in groups if row['commit'] == pin]) != 1:
             raise ValueError('missing/ambiguous required native source pin: ' + name)

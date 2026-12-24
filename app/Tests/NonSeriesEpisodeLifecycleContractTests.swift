@@ -21,26 +21,56 @@ import Foundation
 enum DebridService: String { case torBox }
 struct DebridEpisode { let season: Int; let episode: Int }
 
+@MainActor
 enum LastStreamStore {
+    static func record(libraryId: String, entry: Entry, profileID: UUID?,
+                       isCurrent: @escaping @MainActor () -> Bool) {
+        preconditionFailure("The lifecycle fixture must never persist playback")
+    }
+
     struct Entry {
         let videoId: String
-        let url: String
+        var url: String
         let type: String
-        let debridService: String?
-        let infoHash: String?
-        let linkSavedAt: Date?
-        let debridTorrentId: Int?
-        let debridFileId: Int?
+        var debridService: String?
+        var infoHash: String?
+        var linkSavedAt: Date?
+        var debridTorrentId: Int?
+        var debridFileId: Int?
+        var debridOrigin: String? = nil
+        var headers: [String: String]? = nil
+        var approvedPublicFile: Bool? = nil
         let fileIdx: Int?
         let season: Int?
         let episode: Int?
     }
 }
 
+enum CoreBridge {
+    struct Bridge { func restoredDebridID(slot: String?, service: DebridService) -> UUID? { nil } }
+    static let shared = Bridge()
+}
+enum WatchPartyCatalog {
+    static func directMedia(_ stream: CoreStream, episode: Bool) -> URL? { nil }
+}
+struct CredentialScopeRegistry {
+    static let shared = Self()
+    struct Capture {}
+    func capture() -> Capture { Capture() }
+    func isCurrent(_ owner: Capture) -> Bool { false }
+}
+enum InstalledDebridAccess {
+    struct Access {
+        func permits(_ id: UUID?, _ service: DebridService) -> Bool { id == nil }
+        func selection(_ id: UUID) -> DebridService? { nil }
+    }
+    static let shared = Access()
+}
+
 actor DebridCoordinator {
     static let shared = DebridCoordinator()
     func reresolve(service: DebridService, infoHash: String, torrentId: Int?, fileId: Int?, fileIdx: Int?,
-                   episode: DebridEpisode? = nil, requiresSemanticSelection: Bool) async throws -> (url: URL, torrentId: Int?, fileId: Int?) {
+                   episode: DebridEpisode? = nil, requiresSemanticSelection: Bool, installedServiceID: UUID?) async throws -> (url: URL, torrentId: Int?, fileId: Int?) {
         throw StubError.unavailable
     }
 }
@@ -62,6 +92,7 @@ struct CommunityStreamGateway: Sendable {
 
 final class DebridKeys: Sendable {
     static let shared = DebridKeys()
+    let revision = 0
     func isConfigured(_ service: DebridService) -> Bool { false }
 }
 
@@ -431,6 +462,17 @@ private struct NonSeriesEpisodeLifecycleContractTests {
                 resumeSeconds: seconds, progress: progress, isUpNext: isUpNext
             ) == nil, "offline resume requires unfinished exact current local playback")
         }
+        let airTime = Date(timeIntervalSince1970: 1_800_000_000)
+        var futureDownload = seriesDownload
+        futureDownload.episodeReleaseDate = airTime
+        let persisted = try! JSONDecoder().decode(DownloadRecord.self, from: JSONEncoder().encode(futureDownload))
+        expect(persisted.episodeReleaseDate == airTime && seriesDownload.episodeReleaseDate == nil,
+               "the optional release instant survives an offline restart")
+        expect(DownloadRecord.playableSuccessor(after: e1.playbackMeta, in: [e3, persisted],
+                now: airTime.addingTimeInterval(-1), fileExists: { _ in true }) == nil &&
+               DownloadRecord.playableSuccessor(after: e1.playbackMeta, in: [e3, persisted],
+                now: airTime, fileExists: { _ in true })?.id == persisted.id,
+               "no automatic advance past an unaired local copy, including across a restart")
         expect(DownloadRecord.playableSuccessor(
             after: e1.playbackMeta, in: [e3, seriesDownload], fileExists: { _ in true }
         )?.id == seriesDownload.id, "download autoplay chooses immediate E+1")
@@ -499,6 +541,11 @@ private struct NonSeriesEpisodeLifecycleContractTests {
         let rollback = try! JSONDecoder().decode([LegacyIdentity].self, from: upgradedIndex)
         expect(upgraded[0].seasonBoundary == proof && rollback.map(\.videoId) == [finale.videoId, following.videoId],
                "valid proof round-trips; rollback readers ignore the additive key")
+        var futurePremiere = following
+        futurePremiere.episodeReleaseDate = airTime
+        expect(DownloadRecord.playableSuccessor(after: finale.playbackMeta, seasonBoundary: proof,
+               in: [futurePremiere], now: airTime.addingTimeInterval(-1), fileExists: { _ in true }) == nil,
+               "season proof does not override the premiere date")
         expect(DownloadRecord.playableSuccessor(after: finale.playbackMeta, seasonBoundary: proof,
             in: [following], fileExists: { _ in true })?.id == following.id,
             "a proven season boundary can launch the exact local successor")

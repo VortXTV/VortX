@@ -70,13 +70,15 @@ actor TraktService {
     func scrobbleStop(
         item: TraktScrobbleItem,
         progress: Double,
-        expectedSession: TraktSessionID
+        expectedSession: TraktSessionID,
+        beforeDispatch: (@Sendable () throws -> Void)? = nil
     ) async throws -> TraktScrobbleResponse {
         try await scrobble(
             path: "/scrobble/stop",
             item: item,
             progress: progress,
-            expectedSession: expectedSession
+            expectedSession: expectedSession,
+            beforeDispatch: beforeDispatch
         )
     }
 
@@ -84,14 +86,16 @@ actor TraktService {
         path: String,
         item: TraktScrobbleItem,
         progress: Double,
-        expectedSession: TraktSessionID
+        expectedSession: TraktSessionID,
+        beforeDispatch: (@Sendable () throws -> Void)? = nil
     ) async throws -> TraktScrobbleResponse {
         let body = ScrobbleBody(item: item, progress: clampProgress(progress))
         let (data, status) = try await sendSessionBound(
             path: path,
             method: "POST",
             body: body,
-            expectedSession: expectedSession
+            expectedSession: expectedSession,
+            beforeDispatch: beforeDispatch
         )
         if status == 422 { throw TraktServiceError.ignored }
         try expectSuccess(status)
@@ -366,7 +370,7 @@ actor TraktService {
         try Task.checkCancellation()
         guard await auth.sessionID == expectedSession else { throw TraktAuthError.sessionChanged }
         if result.1 == 401 {
-            await auth.signOut(ifCurrent: expectedSession)
+            await auth.signOut(ifCurrent: expectedSession, rejectedToken: token)
         }
         return result
     }
@@ -377,13 +381,15 @@ actor TraktService {
         path: String,
         method: String,
         body: Body,
-        expectedSession: TraktSessionID
+        expectedSession: TraktSessionID,
+        beforeDispatch: (@Sendable () throws -> Void)? = nil
     ) async throws -> (Data, Int) {
         try await sendSessionBound(
             path: path,
             method: method,
             bodyData: try JSONEncoder().encode(body),
-            expectedSession: expectedSession
+            expectedSession: expectedSession,
+            beforeDispatch: beforeDispatch
         )
     }
 
@@ -404,11 +410,12 @@ actor TraktService {
         path: String,
         method: String,
         bodyData: Data?,
-        expectedSession: TraktSessionID
+        expectedSession: TraktSessionID,
+        beforeDispatch: (@Sendable () throws -> Void)? = nil
     ) async throws -> (Data, Int) {
         let transport = transport
         let viewer = try await TrackerViewer.traktWrite(path: path, method: method)
-        let result: (Data, Int) = try await auth.performSessionBoundWrite(
+        let result: (Data, Int, String?) = try await auth.performSessionBoundWrite(
             expectedSession: expectedSession
         ) { token in
             guard let url = URL(string: TraktAuth.apiBase + path) else {
@@ -426,21 +433,33 @@ actor TraktService {
             if let viewer {
                 guard try await TrackerViewer.traktWrite(path: path, method: method) == viewer else { throw TraktAuthError.sessionChanged }
             }
+            try beforeDispatch?()
+            // The durable claim can wait for a storage flush. A viewer change during
+            // that wait is a known non-send, unlike a lost response after dispatch.
+            if beforeDispatch != nil {
+                guard let viewer, (try? await TrackerViewer.traktWrite(path: path, method: method)) == viewer else {
+                    throw AuthenticatedHTTPTransportError.requestNotSent
+                }
+            }
             do {
                 let response = try await transport.send(
                     request,
                     allowedHosts: ["api.trakt.tv"],
-                    maxResponseBytes: AuthenticatedHTTPTransport.controlResponseLimit
+                    maxResponseBytes: AuthenticatedHTTPTransport.controlResponseLimit,
+                    reportNotSent: beforeDispatch != nil
                 )
-                return (response.data, response.statusCode)
+                return (response.data, response.statusCode, response.statusCode == 401 ? token : nil)
+            } catch AuthenticatedHTTPTransportError.requestNotSent {
+                throw AuthenticatedHTTPTransportError.requestNotSent
             } catch {
                 throw TraktServiceError.transport("Trakt request failed.")
             }
         }
-        if result.1 == 401 {
-            await auth.signOut(ifCurrent: expectedSession)
+        // Release the write lease before entering the credential boundary.
+        if let rejectedToken = result.2 {
+            await auth.signOut(ifCurrent: expectedSession, rejectedToken: rejectedToken)
         }
-        return result
+        return (result.0, result.1)
     }
 
     private func perform(
@@ -551,7 +570,7 @@ enum TraktServiceError: LocalizedError, Sendable, Equatable {
     var errorDescription: String? {
         switch self {
         case .badURL: return "The Trakt service URL is invalid."
-        case .unauthorized: return "Your Trakt session has expired. Please reconnect."
+        case .unauthorized: return "Trakt could not authorize this request. Try again, or reconnect if you're signed out."
         case .rateLimited: return "Trakt is rate limiting requests. Please try again shortly."
         case .ignored: return "Too little was watched to record on Trakt."
         // Deliberately time-less: the expiry reads as a wall-clock time only after formatting in the

@@ -36,7 +36,7 @@ const mocks = {
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|preparedEpisodeVideo|usenetReleaseMemory|subtitleCues|subtitleFile|subtitleTiming|seriesSubtitles|streamSubtitles|addon|liveGuide|nativeProfileEvents|store|profiles|settings|themeFile)\.ts$/.test(context.parentURL ?? "")) {
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|preparedEpisodeVideo|usenetReleaseMemory|subtitleCues|subtitleFile|subtitleTiming|seriesSubtitles|streamSubtitles|addon|liveGuide|nativeProfileEvents|watchHistoryDevice|skip|store|profiles|settings|themeFile)\.ts$/.test(context.parentURL ?? "")) {
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
   return next(specifier, context);
@@ -224,6 +224,34 @@ test("a load gets its grace: a source that never starts is not left in its first
   stallFor(1);
   await settle();
   assert.equal(current().src, CHAIN[2]);
+}));
+
+test("a stalled Detail start returns to Sources once without switching an unmeasured release", withClock(async () => {
+  for (const action of ["wait", "pause", "retire", "disable"]) {
+    let currentOwner = true, retry = true;
+    const choices = [];
+    await player.play(CHAIN[0], "Movie", {
+      fallbacks: CHAIN, sourceFacts: CHAIN_FACTS, badSourceAutoRetry: () => retry,
+      continuity: { minimumHeight: null, minimumFloor: null, current: () => currentOwner, automatic: () => true,
+        measured() { assert.fail("no picture yet"); }, audioChanged() {}, choose(reason) { choices.push(reason); } },
+    });
+    const first = current();
+    first.duration = NaN;
+    stallFor(44);
+    assert.deepEqual(choices, []);
+    if (action === "pause") first.pause();
+    if (action === "retire") currentOwner = false;
+    if (action === "disable") retry = false;
+    stallFor(1);
+    await settle();
+    const expected = action === "wait" ? ["stall"] : [];
+    assert.deepEqual(choices, expected, action);
+    stallFor(60);
+    assert.deepEqual(choices, expected, action);
+    assert.equal(current(), first);
+    assert.equal(first.src, CHAIN[0]);
+    player.close();
+  }
 }));
 
 test("a seek is a new load with its own grace", withClock(async () => {

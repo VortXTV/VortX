@@ -83,6 +83,8 @@ class VortxNativeSessionTest {
         }
         override fun hydrate(snapshot: String): Long = (++next).also { values[it] = JSONObject(snapshot).toString() }
         var stateReads = 0
+        var playbackReads = 0
+        var playbackSnapshot: JSONObject? = null
         override fun state(handle: Long) = values[handle].also { stateReads++ }
         override fun delta(handle: Long): String? = error("Session must checkpoint full state, not drain deltas")
         override fun resolve(handle: Long, request: String): String {
@@ -92,9 +94,12 @@ class VortxNativeSessionTest {
                 return JSONObject().put("kind", "resume_point").put("resume", if (query.getString("id") == state.optString("fixtureVideoId"))
                     JSONObject().put("offsetMs", state.getLong("fixtureProgress")) else JSONObject.NULL).toString()
             }
-            if (query.getString("kind") == "profile_playback") return JSONObject().put("kind", "profile_playback")
-                .put("profileId", query.getString("profileId")).put("continueWatching", JSONArray()).put("history", JSONArray())
-                .put("watchedVideoIdsByTitle", JSONObject()).put("watchedTitles", JSONObject()).toString()
+            if (query.getString("kind") == "profile_playback") {
+                playbackReads++
+                return (playbackSnapshot ?: JSONObject().put("kind", "profile_playback")
+                    .put("profileId", query.getString("profileId")).put("continueWatching", JSONArray()).put("history", JSONArray())
+                    .put("watchedVideoIdsByTitle", JSONObject()).put("watchedTitles", JSONObject())).toString()
+            }
             if (query.getString("kind") != "installed_addons") return "{\"kind\":\"error\"}"
             val id = query.getString("profileId")
             val records = JSONObject(values[handle]!!).getJSONObject("nativeSync").getJSONObject("addons").optJSONObject(id)?.optJSONObject("records") ?: JSONObject()
@@ -445,13 +450,60 @@ class VortxNativeSessionTest {
             session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")), owner)
             transport.release.countDown()
             assertTrue(old.await().isFailure); assertFalse(session.accepts(owner))
+            assertFalse(session.acceptsSourceOwner(owner))
+            val guest = session.playbackOwner()
+            assertTrue(session.acceptsSourceOwner(guest))
+            session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", owner.profileID)), guest)
+            val returned = session.playbackOwner()
+            assertEquals(owner.profileID, returned.profileID)
+            assertTrue(session.acceptsSourceOwner(returned))
+            assertFalse(session.acceptsSourceOwner(owner))
+            assertFalse(session.acceptsSourceOwner(guest))
             assertTrue(runCatching { session.dispatch(listOf(JSONObject().put("type", "get_state")), owner) }.isFailure)
         }
     }
+    @Test fun switchedProfileRevokesSourceBeforeRetirementCallbacksEvenOnFailure() {
+        for (failure in listOf("none", "hook", "retirement")) {
+            val runtime = Runtime()
+            var retired: (() -> Unit)? = null
+            val bindings = object : VortxRuntimeBindings by runtime {
+                override fun free(handle: Long) {
+                    runtime.free(handle)
+                    retired?.invoke()
+                }
+            }
+            var notify: (() -> Unit)? = null
+            VortxNativeSession.open(scope, "Owner", bindings, Store(), Transport(), true,
+                beforeOwnerChange = { notify?.invoke() }).use { session ->
+                val owner = session.read().owner
+                val stale = mutableListOf<Boolean>()
+                fun reenter() {
+                    stale += session.acceptsSourceOwner(owner)
+                    stale += session.retainsPlaybackOwner(owner)
+                    stale += runCatching { session.playbackResumeMs(owner, "tt-fixture") }.isSuccess
+                }
+                retired = { reenter(); check(failure != "retirement") { "Retirement failed" } }
+                notify = { reenter(); check(failure != "hook") { "Hook failed" } }
+                val result = runCatching {
+                    session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")), owner)
+                }
+                retired = null
+                notify = null
+                assertEquals(failure, failure == "none", result.isSuccess)
+                assertTrue(failure, stale.isNotEmpty())
+                assertFalse("Stale profile accepted during $failure: $stale", stale.any { it })
+                assertFalse(session.acceptsSourceOwner(owner))
+                assertFalse(session.retainsPlaybackOwner(owner))
+            }
+        }
+    }
+
     @Test fun `authenticated account revocation fences reads even without repository reacquisition`() {
         var current = true
         VortxNativeSession.open(scope, "Owner", Runtime(), Store(), Transport(), true) { current }.use { session ->
             val owner = session.read().owner; current = false
+            assertFalse(session.acceptsSourceOwner(owner))
+            assertTrue(runCatching { session.playbackOwner() }.isFailure)
             assertFalse(session.accepts(owner)); assertTrue(runCatching { session.read() }.isFailure)
         }
     }
@@ -489,14 +541,18 @@ class VortxNativeSessionTest {
         assertEquals("https://addon.example/config%2Fsecret%3Fvalue/manifest.json", repo.normalizedAddonUrl("https://ADDON.example/config%2Fsecret%3Fvalue/"))
         assertNull(repo.normalizedAddonUrl("https://addon.example/manifest.json?token=never-forward"))
     }
-    private fun catalogFixture(transport: Transport, hidden: Set<String> = emptySet(), secondProvider: String? = null): VortxNativeSession {
-        val runtime = Runtime(); val store = Store(); open(runtime, store).close()
+    private fun catalogFixture(
+        transport: Transport, hidden: Set<String> = emptySet(), secondProvider: String? = null, catalogs: JSONArray? = null,
+        runtime: Runtime = Runtime(),
+    ): VortxNativeSession {
+        val store = Store(); open(runtime, store).close()
         val state = JSONObject(store.value!!)
         val addon = JSONObject().put("transportUrl", "https://fixture.invalid/manifest.json").put("flags", JSONObject()).put("manifest", JSONObject()
             .put("id", "fixture").put("name", "Fixture").put("catalogs", JSONArray().put(JSONObject().put("type", "series").put("id", "popular")
                 .put("extra", JSONArray().put(JSONObject().put("name", "search")).put(JSONObject().put("name", "skip"))))).put("resources", JSONArray(listOf("catalog", "meta", "stream", "subtitles"))))
         addon.getJSONObject("manifest").getJSONArray("catalogs").put(JSONObject().put("type", "series").put("id", "broken")
             .put("extra", JSONArray().put(JSONObject().put("name", "search"))))
+        if (catalogs != null) addon.getJSONObject("manifest").put("catalogs", catalogs)
         state.getJSONObject("nativeSync").getJSONObject("addons").put("owner", JSONObject().put("records", JSONObject().put(addon.getString("transportUrl"), JSONObject()
             .put("addedAt", 1).put("removedAt", 0).put("valueAt", 1).put("value", addon))).put("order", JSONObject().put("ids", JSONArray())))
         if (secondProvider != null) {
@@ -574,6 +630,125 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun libraryFileImportCannotAdoptAReplacementSessionOnTheIoHop() = runBlocking {
+        open().use { original ->
+            open().use { replacement ->
+                val active = java.util.concurrent.atomic.AtomicReference(original)
+                val entering = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                val source = NativeCatalogRepository { original }.libraryTransferOwner()
+                val expected = source.identity
+                val repo = NativeCatalogRepository {
+                    entering.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                    active.get()
+                }
+                val item = MetaItem("tt123", MediaType.MOVIE, "Synthetic")
+                val pending = async(Dispatchers.Default) { repo.addToLibrary(item, expected) { true } }
+                try {
+                    assertTrue(entering.await(5, TimeUnit.SECONDS))
+                    active.set(replacement)
+                } finally {
+                    release.countDown()
+                }
+                assertTrue(pending.await().isFailure)
+                assertTrue(repo.libraryPortableItems("fixture", expected).isFailure)
+                for (session in listOf(original, replacement)) {
+                    assertEquals(0, session.read().state.getJSONObject("libraries")
+                        .getJSONObject("owner").getJSONArray("items").length())
+                }
+            }
+        }
+    }
+
+    @Test fun libraryFileImportRechecksAccessAfterCandidateDispatchBeforeCheckpoint() = runBlocking {
+        val runtime = Runtime()
+        val store = Store()
+        open(runtime, store).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val selection = repo.libraryTransferOwner()
+            val expected = selection.identity
+            val prior = store.value
+            val before = runtime.dispatched
+            val title = MetaItem("tt123", MediaType.MOVIE, "Synthetic")
+            val refused = repo.addToLibrary(title, expected) { runtime.dispatched == before }
+            assertTrue(runtime.dispatched > before)
+            assertTrue(refused.isFailure)
+            assertEquals(prior, store.value)
+            assertEquals(0, session.read().state.getJSONObject("libraries")
+                .getJSONObject("owner").getJSONArray("items").length())
+
+            val rows = listOf("tt123", "kitsu:1", "tmdb:123").map {
+                com.vortx.android.model.LibraryPortability.Item(it, "series", "Synthetic", lastWatched = "")
+            }
+            val result = com.vortx.android.library.LibraryTransfer.importLibraryItems(repo, null, rows, selection) { true }
+            assertTrue(selection.current())
+            fun resume(id: String) = JSONObject().put("metaId", "tt123").put("videoId", id)
+                .put("offsetMs", 42_000).put("durationMs", 60_000)
+            runtime.playbackSnapshot = JSONObject().put("kind", "profile_playback").put("profileId", "owner")
+                .put("continueWatching", JSONArray().put(resume("tt123:1:3")).put(resume("tt123:1:2")))
+                .put("watchedVideoIdsByTitle", JSONObject().put("tt123", JSONArray(listOf("tt123:1:1", "tt123:1:1"))))
+                .put("watchedTitles", JSONObject())
+            val beforeExport = runtime.playbackReads
+            val exported = repo.libraryPortableItems("fixture", expected).getOrThrow()
+            assertEquals(beforeExport + 1, runtime.playbackReads)
+            val resumed = exported.single { it.metaId == "tt123" }
+            assertEquals("tt123:1:3", resumed.videoId)
+            assertEquals(42_000, resumed.timeOffsetMs)
+            assertEquals(60_000, resumed.durationMs)
+            assertEquals(listOf("tt123:1:1"), resumed.watchedVideoIds)
+            assertEquals(setOf("tt123", "tmdb:123"), exported.map { it.metaId }.toSet())
+            assertEquals(2, result.applied)
+            assertEquals(1, result.skipped)
+            assertEquals(2, session.read().state.getJSONObject("libraries")
+                .getJSONObject("owner").getJSONArray("items").length())
+        }
+    }
+
+    @Test fun libraryFilesRejectProfilesWithAMaturityCeilingEvenWithKidsModeOff() = runBlocking {
+        val runtime = Runtime()
+        val store = Store()
+        open(runtime, store).close()
+        val state = JSONObject(checkNotNull(store.value))
+        state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner")
+            .getJSONObject("parental").put("kids", false).put("maturityCeiling", 12)
+        store.value = state.toString()
+        open(runtime, store).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val owner = repo.continueWatchingOwner()
+            val before = store.value
+            assertTrue(runCatching { repo.libraryTransferOwner() }.isFailure)
+            assertTrue(repo.libraryPortableItems("fixture", owner).isFailure)
+            val title = MetaItem("tt123", MediaType.MOVIE, "Synthetic")
+            assertTrue(repo.addToLibrary(title, owner) { true }.isFailure)
+            assertEquals(before, store.value)
+        }
+    }
+
+    @Test fun libraryExportWritesNothingIfOnlyTheNativeRevisionChangesDuringOpen() {
+        val runtime = Runtime()
+        open(runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val admitted = repo.libraryTransferOwner()
+            val reads = runtime.stateReads
+            repeat(4) { assertTrue(admitted.current()) }
+            assertEquals(reads, runtime.stateReads)
+            val output = java.io.ByteArrayOutputStream()
+            val write = runCatching {
+                com.vortx.android.library.LibraryTransfer.writeExport(byteArrayOf(1), admitted::current) {
+                    session.dispatch(listOf(JSONObject().put("type", "reorder_addons")))
+                    output
+                }
+            }
+            val after = repo.libraryTransferOwner().identity
+            assertNotEquals(admitted.identity.revision, after.revision)
+            assertEquals(admitted.identity.copy(revision = after.revision), after)
+            assertFalse(admitted.current())
+            assertTrue(write.isFailure)
+            assertEquals(0, output.size())
+        }
+    }
+
     @Test fun `Search suggests saved titles locally with folded names and the exact admitted profile policy`() = runBlocking {
         val transport = Transport()
         catalogFixture(transport, setOf("private")).use { session ->
@@ -626,6 +801,59 @@ class VortxNativeSessionTest {
             }
             assertEquals("Search viewer changed", result.exceptionOrNull()?.message)
             assertTrue(transport.catalogVisits.isEmpty())
+        }
+    }
+
+    @Test fun `restored Discover genre must still be declared by the refreshed provider`() = runBlocking {
+        fun genres(value: String) = JSONArray().put(JSONObject().put("type", "movie").put("id", "browse")
+            .put("extra", JSONArray().put(JSONObject().put("name", "genre").put("options", JSONArray(listOf(value))))))
+        val saved = catalogFixture(Transport(), catalogs = genres("Drama")).use { session ->
+            NativeCatalogRepository { session }.discover().getOrThrow().filters.genres.single().requestJson
+        }
+        val transport = Transport()
+        catalogFixture(transport, catalogs = genres("Comedy")).use { session ->
+            val repo = NativeCatalogRepository { session }
+            assertTrue(repo.discover(saved).isFailure)
+            assertTrue(transport.catalogVisits.isEmpty())
+            val current = repo.discover().getOrThrow().filters.genres.single()
+            assertEquals("Comedy", current.label)
+            assertTrue(repo.discover(current.requestJson).getOrThrow().filters.genres.single().selected)
+        }
+    }
+
+    @Test fun `required only Search reaches eligible providers without inventing filters or paging`() = runBlocking {
+        val file = listOf(".", "..", "../..").map { File(it, "tests/fixtures/catalog-required-search.json") }.first { it.isFile }
+        val cases = JSONObject(file.readText())
+        val expected = cases.getJSONArray("search").let { ids -> (0 until ids.length()).map(ids::getString) }
+        val transport = Transport().apply {
+            catalogPage = { skip -> if (skip == null) catalogTitles("movie:bird", "movie:owl") else catalogTitles("movie:hawk") }
+        }
+        catalogFixture(transport, catalogs = cases.getJSONArray("catalogs")).use { session ->
+            val repo = NativeCatalogRepository { session }
+            assertTrue(repo.searchUpdates("  ").toList().single().first.isEmpty())
+            assertTrue(transport.catalogVisits.isEmpty())
+            val requests = Channel<SearchPageAction>(Channel.UNLIMITED)
+            val updates = Channel<SearchPageSnapshot>(Channel.UNLIMITED)
+            val observing = launch { repo.searchPagesForDisplay(" bird ", requests.receiveAsFlow()).collect { updates.send(it) } }
+            suspend fun settled() = withTimeout(3000) {
+                var value = updates.receive()
+                while (value.loading) value = updates.receive()
+                value
+            }
+            try {
+                val result = settled()
+                assertEquals(expected.sorted(), transport.catalogVisits.map { it.first }.sorted())
+                assertTrue(transport.catalogVisits.all { it.second == null })
+                assertEquals(List(expected.size) { "bird" }, transport.catalogQueries)
+                assertEquals(cases.getJSONArray("pageable").length(), result.actions.size)
+                assertTrue(result.actions.none { it.retry })
+                val bounded = result.actions.single { it.title.contains("Bounded") }
+                requests.send(bounded)
+                assertEquals(result.actions - bounded, settled().actions)
+                assertEquals("bounded" to "2", transport.catalogVisits.last())
+                assertEquals(expected.size + 1, transport.catalogVisits.size)
+                assertEquals("bird", transport.catalogQueries.last())
+            } finally { observing.cancel() }
         }
     }
 
@@ -941,11 +1169,12 @@ class VortxNativeSessionTest {
         val selected = "https://second.invalid/configured/manifest.json"
         val transport = Transport()
         val requests = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String>>())
-        transport.observeRequest = { call ->
+        val recordRequest: (JSONObject) -> Unit = { call ->
             val addons = call.getJSONArray("addons")
             for (i in 0 until addons.length()) requests += call.getJSONObject("request").getString("resource") to
                 addons.getJSONObject(i).getString("transportUrl")
         }
+        transport.observeRequest = recordRequest
         transport.fixture.put("meta", JSONObject().put("meta", JSONObject().put("id", "same").put("type", "tv").put("name", "Second")))
         transport.fixture.put("stream", JSONObject().put("streams", JSONArray().put(JSONObject().put("url", "https://media.invalid/live.m3u8"))))
         catalogFixture(transport, secondProvider = selected).use { session ->
@@ -963,8 +1192,108 @@ class VortxNativeSessionTest {
             assertTrue(repo.liveMeta(MediaType.TV, "same", choice).isFailure)
             assertTrue(runCatching { repo.liveStationStreams(MediaType.TV, "same", choice).toList() }.isFailure)
             assertTrue(requests.isEmpty())
+            // An unscoped lookup can finish on the first usable response. Let both fake
+            // providers record their requests before either can win that race.
+            val bothStarted = CountDownLatch(2)
+            transport.observeRequest = { call ->
+                recordRequest(call)
+                repeat(call.getJSONArray("addons").length()) { bothStarted.countDown() }
+                check(bothStarted.await(5, TimeUnit.SECONDS)) { "Expected both unscoped providers" }
+            }
             repo.meta(MediaType.TV, "same").getOrThrow()
-            assertEquals(2, requests.map { it.second }.distinct().size)
+            assertEquals(setOf("meta" to "https://fixture.invalid/manifest.json", "meta" to selected),
+                synchronized(requests) { requests.toSet() })
+        }
+    }
+
+    @Test fun metadataUsesFreshSavedAndPlaybackStateFromTheReturningOwner() = runBlocking {
+        val runtime = Runtime()
+        val transport = Transport()
+        catalogFixture(transport, runtime = runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val id = "tt-fixture"
+            val episode = "$id:1:2"
+            transport.observeRequest = {
+                val handle = runtime.values.keys.single()
+                val state = JSONObject(runtime.values.getValue(handle))
+                state.getJSONObject("libraries").getJSONObject("owner").getJSONArray("items")
+                    .put(JSONObject().put("kind", "standard").put("type", "series").put("id", id).put("name", "Saved"))
+                runtime.values[handle] = state.toString()
+                runtime.playbackSnapshot = JSONObject().put("kind", "profile_playback").put("profileId", "owner")
+                    .put("continueWatching", JSONArray().put(JSONObject().put("metaId", id).put("videoId", episode)
+                        .put("offsetMs", 42_000).put("durationMs", 60_000)))
+                    .put("watchedVideoIdsByTitle", JSONObject().put(id, JSONArray(listOf("$id:1:1"))))
+                    .put("watchedTitles", JSONObject())
+            }
+            val before = runtime.stateReads
+            val detail = repo.meta(MediaType.SERIES, id).getOrThrow()
+            val saved = checkNotNull(detail.libraryItem)
+            assertTrue(saved.savedToLibrary)
+            assertEquals(episode, saved.videoId)
+            assertEquals(42_000L, saved.timeOffsetMs)
+            assertEquals(setOf("$id:1:1"), detail.watchedVideoIds)
+            assertEquals("One opening read and one current presentation after the fetch", 2, runtime.stateReads - before)
+        }
+    }
+
+    @Test fun metadataCannotPublishWhenTheActiveProfileChangesDuringFetch() = runBlocking {
+        val runtime = Runtime()
+        val transport = Transport()
+        catalogFixture(transport, runtime = runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            transport.observeRequest = {
+                val handle = runtime.values.keys.single()
+                runtime.values[handle] = JSONObject(runtime.values.getValue(handle)).put("activeProfileId", "guest").toString()
+            }
+            assertTrue(repo.meta(MediaType.SERIES, "tt-fixture").isFailure)
+            assertEquals(0, runtime.playbackReads)
+            assertNull(repo.peekMeta(MediaType.SERIES, "tt-fixture"))
+        }
+    }
+
+    @Test fun providerReceiptsDoNotRebuildTheAccountForEveryLeg() = runBlocking {
+        val runtime = Runtime()
+        open(runtime).use { session ->
+            val owner = session.read().owner
+            val stream = VortxResourceRequest(VortxResourceRequest.Resource.STREAM, "series", "tt-fixture:1:2")
+            suspend fun readCount(size: Int): Int {
+                val legs = List(size) { index ->
+                    NativeProviderLeg(stream, VortxResourceAddon("p$index", "https://p$index.invalid/manifest.json", "{}"))
+                }
+                val before = runtime.stateReads
+                var reports = 0
+                session.loadProviders("streams", owner, legs) { update, ticket ->
+                    session.publishIfLatestReceipt("streams", owner, update.pages, ticket) {
+                        assertEquals(++reports, update.pages.size)
+                        true
+                    }
+                }
+                assertEquals(size, reports)
+                return runtime.stateReads - before
+            }
+            val single = readCount(1)
+            val many = readCount(22)
+            assertEquals("Full account reads for 1 vs 22 providers", single, many)
+            assertEquals("The batch already owns an admitted profile", 0, single)
+        }
+    }
+
+    @Test fun directPicksCheckOwnershipWithoutRepeatingFullAccountReads() = runBlocking {
+        val runtime = Runtime()
+        catalogFixture(Transport(), runtime = runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val initial = runtime.stateReads
+            val selected = repo.streams(MediaType.SERIES, "tt-fixture", "tt-fixture:1:2").getOrThrow()
+                .flatMap { it.streams }.first { it.url != null }
+            val episode = Episode("tt-fixture:1:2", "Episode", 1, 2)
+            val before = runtime.stateReads
+            val manual = repo.resolveExplicitPick(selected, episode).getOrThrow()
+            val middle = runtime.stateReads
+            val auto = repo.resolve(selected, episode).getOrThrow()
+            assertEquals(manual.url, auto.url)
+            assertEquals("Manual play snapshots", 0, middle - before)
+            assertEquals("Automatic play snapshots", 0, runtime.stateReads - middle)
+            assertEquals("One admitted source context", 1, before - initial)
         }
     }
 
@@ -1144,12 +1473,90 @@ class VortxNativeSessionTest {
         }
     }
 
-    @Test fun `native stats projects only supplied native profile history and resume`() {
-        val library = JSONObject("""{"items":[{"kind":"standard","id":"tt1","type":"series","name":"Fixture"}],"history":[{"id":"tt1","videoId":"tt1:1:1","watchedAt":100}],"resume":{"tt1:1:2":{"offsetSecs":15,"durationSecs":100,"updatedAt":200}},"watchContexts":{"tt1:1:1":{"metaId":"tt1","videoId":"tt1:1:1","name":"Fixture","durationMs":100000,"updatedAt":100},"tt1:1:2":{"metaId":"tt1","videoId":"tt1:1:2","name":"Fixture","durationMs":100000,"updatedAt":200}}}""")
-        val records = NativeWatchStatsProjection.records(library)
-        assertEquals(1, records.size); assertEquals(115.0, records.single().watchSeconds, 0.0)
-        assertEquals(1, records.single().plays); assertEquals(200L, records.single().lastWatched!!.epochSecond)
-        assertTrue(NativeWatchStatsProjection.records(Runtime().library()).isEmpty())
+    @Test fun `native stats keeps each unit date until the viewer selects a year`() = runBlocking {
+        val runtime = Runtime()
+        open(runtime).use { session ->
+            val model = WatchStatsModel(NativeCatalogRepository { session })
+            model.load()
+            assertNull(model.state.value.error)
+            assertTrue(model.state.value.stats!!.topTitles.isEmpty())
+            val start = 1_735_689_600L
+            fun unit(id: String, at: Long, watched: Boolean) = JSONObject().put("metaId", "tt1")
+                .put("videoId", id).put("name", "Fixture").put("type", "series").put("durationMs", 100_000)
+                .put("updatedAt", at).put("watched", watched).put("offsetMs", if (watched) 0 else 15_000)
+            runtime.playbackSnapshot = JSONObject().put("kind", "profile_playback").put("profileId", "owner")
+                .put("history", JSONArray().put(unit("tt1:1:1", start - 1, true)))
+                .put("continueWatching", JSONArray().put(unit("tt1:1:2", start, false)))
+            model.load()
+            val reads = runtime.playbackReads
+            val stateReads = runtime.stateReads
+            assertNull(model.state.value.error)
+            assertEquals(listOf(2025, 2024), model.state.value.availableYears)
+            val all = model.state.value.stats!!
+            assertEquals(115.0, all.topTitles.single().seconds, 0.0)
+            assertEquals(1, all.episodesCount)
+            model.selectYear(2024)
+            assertEquals(100.0, model.state.value.stats!!.totalWatchSeconds, 0.0)
+            model.selectYear(2025)
+            assertEquals(0, model.state.value.stats!!.episodesCount)
+            assertEquals(15.0, model.state.value.stats!!.totalWatchSeconds, 0.0)
+            model.selectYear(null)
+            assertEquals(all, model.state.value.stats)
+            assertEquals(reads, runtime.playbackReads)
+            assertEquals(stateReads, runtime.stateReads)
+            session.close()
+            model.selectYear(2024)
+            assertNull(model.state.value.stats)
+            assertTrue(model.state.value.availableYears.isEmpty())
+        }
+    }
+
+    @Test fun `history preview cannot revive a linked position after a newer reset`() {
+        val runtime = Runtime()
+        open(runtime).use { session ->
+            val handle = runtime.values.keys.single()
+            val state = JSONObject(runtime.values.getValue(handle))
+            val library = state.getJSONObject("libraries").getJSONObject("owner")
+            val before = 1_735_689_600L
+            library.put("resumeVault", JSONObject().put("aliases", JSONObject()
+                .put("tmdb:123", "tt123").put("kitsu:1:2", "tt123:1:1")))
+            library.put("watchLog", JSONObject().put("tt123:1:1", JSONObject().put("reset_at", before)))
+            runtime.values[handle] = state.toString()
+            val transfer = NativeCatalogRepository { session }.watchHistoryTransfer { error("Preview must never commit") }
+            fun pause(id: String, at: Long) = WatchHistoryFile.Entry(
+                "series", id, "$id:1:1", "Fixture", at, false, 2500, 120_000, 0,
+            )
+            fun preview(vararg rows: WatchHistoryFile.Entry) = transfer.prepareImport(
+                WatchHistoryFile.encode(rows.toList(), WatchHistoryFile.Format.JSON).inputStream(),
+            )
+            assertEquals(0, preview(pause("tmdb:123", before - 1)).count)
+            val newest = pause("tt123", before + 2)
+            for (entries in listOf(listOf(newest, pause("tmdb:123", before + 1)), listOf(pause("tmdb:123", before + 1), newest))) {
+                val result = preview(*entries.toTypedArray())
+                assertEquals(newest, result.entries.single())
+                assertEquals(1, result.skipped)
+            }
+            runtime.playbackSnapshot = JSONObject().put("kind", "profile_playback").put("profileId", "owner")
+                .put("history", JSONArray().put(JSONObject().put("metaId", "tt123").put("videoId", "tt123:1:1")
+                    .put("type", "series").put("name", "Fixture").put("watched", true).put("offsetMs", 0)
+                    .put("durationMs", 120_000).put("updatedAt", before + 5).put("timesWatched", 1)))
+                .put("continueWatching", JSONArray())
+            val older = pause("kitsu:1", before + 3).copy(videoId = "kitsu:1:2")
+            val other = pause("tt456", before + 5)
+            assertEquals(other, preview(older, other).entries.single())
+        }
+    }
+
+    @Test fun `stats refuses the wrong playback owner`() = runBlocking {
+        val runtime = Runtime()
+        open(runtime).use { session ->
+            val model = WatchStatsModel(NativeCatalogRepository { session })
+            runtime.playbackSnapshot = JSONObject().put("kind", "profile_playback")
+                .put("history", JSONArray()).put("continueWatching", JSONArray()).put("profileId", "someone-else")
+            model.load()
+            assertNull(model.state.value.stats)
+            assertTrue(model.state.value.availableYears.isEmpty())
+        }
     }
 
     @Test fun `unknown host profile fields survive known edits and known optional removal`() {

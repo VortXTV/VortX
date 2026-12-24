@@ -12,6 +12,10 @@ mkdir -p deps && cd deps
     echo "mbedTLS source does not match the reviewed maintenance pin; refusing reuse" >&2
     exit 1
 }
+[ "$(git -C mbedtls/framework rev-parse HEAD)" = "$v_mbedtls_framework_sha" ] || {
+    echo "mbedTLS framework does not match the reviewed submodule pin; refusing reuse" >&2
+    exit 1
+}
 
 # dav1d
 [ ! -d dav1d ] && git clone --depth 1 --branch $v_dav1d https://code.videolan.org/videolan/dav1d.git dav1d
@@ -29,6 +33,18 @@ mkdir -p deps && cd deps
 
 # freetype2
 [ ! -d freetype ] && git clone --depth 1 --branch VER-$v_freetype https://gitlab.freedesktop.org/freetype/freetype.git freetype
+[ "$(git -C freetype rev-parse HEAD)" = "$v_freetype_sha" ] || {
+    echo "FreeType source does not match the reviewed stable pin; refusing reuse" >&2
+    exit 1
+}
+# The Android source receipt includes each tracked Gitlink, even with debug logging off.
+if [ ! -e freetype/subprojects/dlg/.git ]; then
+    git -C freetype submodule update -q --init --depth 1 -- subprojects/dlg
+fi
+[ "$(git -C freetype/subprojects/dlg rev-parse HEAD)" = "$v_freetype_dlg_sha" ] || {
+    echo "FreeType dlg does not match the reviewed submodule pin; refusing reuse" >&2
+    exit 1
+}
 
 # fribidi
 [ ! -d fribidi ] && git clone --depth 1 --branch v$v_fribidi https://github.com/fribidi/fribidi.git fribidi

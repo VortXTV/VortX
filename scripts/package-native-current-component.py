@@ -24,9 +24,9 @@ import zipfile
 
 CHUNK, MIB = 1024 * 1024, 1024 * 1024
 GIT = Path("/usr/bin/git")  # Do not execute a producer-controlled/PATH-selected command.
-PROFILE = "original-http-sparse-native-reference-reader-v2-dependencies-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-candidate"
-PROFILE_MANIFEST_SHA256 = "fe0b596c43ff600dbd138bdc6b20779f5476c64866a68593fb130cb4b9e924ee"
-NATIVE_UPGRADES_PROFILE = "native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7"
+PROFILE = "original-http-sparse-native-reference-reader-v2-dependencies-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-candidate"
+PROFILE_MANIFEST_SHA256 = "8e9d11364f13b6ebb47bf87d96cbc34e33bda89dba3ef9b8c0266e81d6a1f38d"
+NATIVE_UPGRADES_PROFILE = "native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8"
 SHADERC_WRAPPER_VERSION = "2026.1.0"
 SHADERC_REMOTE_URL = "https://github.com/mpvkit/libshaderc-build/releases/download/2026.1.0/Libshaderc_combined.xcframework.zip"
 SHADERC_SOURCE_SPECS = (
@@ -46,18 +46,18 @@ SHADERC_MATRIX = (
     ("macos-arm64_x86_64", "arm64", "macos"),
     ("macos-arm64_x86_64", "x86_64", "macos"),
 )
-OPENSSL_BOM_PROFILE = "openssl-4.1.0-source-v1"
-OPENSSL_SOURCE_VERSION = "4.1.0"
-OPENSSL_SOURCE_SHA = "2f4e3a5fec05394068cfa7379890ab552483a8a6"
-OPENSSL_SOURCE_TAG = "openssl-4.1.0"
-OPENSSL_ROOT = "openssl-4.1.0-2f4e3a5f"
+OPENSSL_BOM_PROFILE = "openssl-4.1.1-source-v1"
+OPENSSL_SOURCE_VERSION = "4.1.1"
+OPENSSL_SOURCE_SHA = "e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39"
+OPENSSL_SOURCE_TAG = "openssl-4.1.1"
+OPENSSL_ROOT = "openssl-4.1.1-e6d19b7e"
 OPENSSL_OUTPUT_ROOT = "openssl"
 OPENSSL_GITLINKS = {
     "cloudflare-quiche": "7ab6a55cfe471267d61e4d28ba43d41defcd87e0",
     "gost-engine": "74b1f4fddbc2d6de969815b1992ddc1ae7c643fe",
-    "krb5": "784c38f50e70a739400cdd3f2620bac2e2788e6c",
+    "krb5": "f5bee90a501da6c351b3db46c1ae837b033a714c",
     "oqs-provider": "c5fb439e4ffd947f24c139232fb04fd71fe3c29e",
-    "pkcs11-provider": "eb157e48066fdb2b5735f6f327ed7ae65c51eb6f",
+    "pkcs11-provider": "b55b94344af87a058fd84d6e15390760a5585b1d",
     "pyca-cryptography": "e83bbe58e373536636baaa7c33a64a6e8f04c953",
     "python-ecdsa": "4096fa01715929e08b97e73f3173aee9d57f2a3f",
     "fuzz/corpora": "7e3fb43a75c55275759e8bdb5c32de4b50978eab",
@@ -99,14 +99,13 @@ scripts/mpv-completed-response-observation.patch
 scripts/ffmpeg-sent-request-evidence.patch scripts/mpv-sent-request-evidence.patch
 scripts/mpv-bounded-prefix-request.patch
 scripts/ffmpeg-original-transport-evidence.patch scripts/mpv-original-transport-evidence.patch
-scripts/ffmpeg-finite-reference-reader.patch scripts/mpv-finite-reference-reader.patch
-scripts/mpv-avfoundation-feed-backoff.patch
+scripts/ffmpeg-finite-reference-reader.patch scripts/ffmpeg-http-completeness.patch scripts/mpv-finite-reference-reader.patch
+scripts/mpv-android-build-rpath.patch scripts/mpv-avfoundation-feed-backoff.patch
 scripts/mpv-coreaudio-hotplug-lifecycle.patch scripts/mpv-http-seek-interrupt.patch
 scripts/mpv-moltenvk-resize.patch scripts/mpv-original-http-cancel-lifetime.patch
 scripts/mpv-original-http-reference-recipe.patch scripts/mpv-original-local-file-witness.patch
 scripts/mpv-owned-subtitle-constructor.patch scripts/mpv-owned-subtitle-publication.patch
-scripts/mpv-upstream-audio-layout-bounds.patch scripts/mpv-upstream-edition-title-lifetime.patch
-scripts/mpv-upstream-gpu-next-seek-reset.patch scripts/mpvkit-dvfel.patch
+scripts/mpvkit-dvfel.patch
 scripts/native-media-hosted/android-assembly.patch
 scripts/native-media-hosted/android/buildscripts/include/depinfo.sh
 scripts/native-media-hosted/android/buildscripts/include/download-deps.sh
@@ -134,33 +133,33 @@ OUTPUTS = {"apple": {"apple-candidate.tar.gz", "apple-original-library-zips.tar"
                       "apple-subtitle-release-sources.json", "apple-subtitle-builds.json", "apple-dovi-builds.json", "apple-dovi-vendor-crates.tar"},
            "android": {"libmpv-release-candidate.aar", "android-artifact-evidence.json",
                        "android-corresponding-sources.tar.gz", "android-build-configs.tar.gz"}}
-PINS = {"mpv": "8c67647b50059406c5c0444903597281b81516cf",
-        "ffmpeg": "946fcce07b6dcd0331c8cc609192aeff5e1924f8",
+PINS = {"mpv": "b0841e8c4d156b8403dc1876c4cbd9011eb583f3",
+        "ffmpeg": "74e4393595cf2b5857f0da925c4e0dd74ea306e5",
         "libplacebo": "275f7dea27924cdd34ab2e6c20e448b6bc4fab65"}
-ANDROID_PINS = dict(PINS, mbedtls="068ff080b369adfac81509f9b57b2afabaf82dc5",
-                    dav1d="54706fc6bc0cdecab7e9593974a4039cc038fca7",
-                    freetype="0a0221a1347e2f1e07c395263540026e9a0aa7c7",
-                    fribidi="b93119f5fdc7ea47672cc304c1455ffa6dfe7536",
-                    harfbuzz="35f656a1a2bab548ea7f54a6dd3fba2b09680d14",
+ANDROID_PINS = dict(PINS, mbedtls="82e69999f91126589a28b70dd75b69fbcabe2711",
+                    dav1d="6c7bee685677fd997a431302be4fea8ea4017606",
+                    freetype="37515cf56ba3349656049edbed89ffc6f6466f2d",
+                    fribidi="15393e4937aa95bcf865d92143735746aeb654fa",
+                    harfbuzz="ed51d202cfd0c29372d3ee056eb0dc715688a410",
                     libxml2="96498992efa48d52b0e8b83058bd88dbdaf153c1",
-                    fontconfig="0f236723a3c26bd9745e32ba2b3ee21e5f809295",
+                    fontconfig="fbe1d59967aabb7b05e785c7a86704a1ece8fa6f",
                     libass="4a05d8127f525943ebf45fdc6497c9e665947f0d")
 WRAPPER = {"apple": "2103893078c5e339073b11737b86f7f22b9c4491",
            "android": "fcf6745703dc1265bca88f12fee8fc355ddf251e"}
 # Full-file postcomposition hashes retain cancellation plus owned observation.
 CANCEL = {"misc/thread_tools.c": "151102f6fc8584e119317e3526502bbae492353b1c312ae4a8f3aecaee8bdab9",
           "misc/thread_tools.h": "62c7ea467ef911d9665cc4d7ffe28b2b09ea03f152326964056f62dab24acc7f",
-          "stream/stream_lavf.c": "650bf7b94771e70a6b934b21e362bc77f66ceb1d23ee684d2b169c6e694544a5",
+          "stream/stream_lavf.c": "becaef445d66e7944fdcd4b5f58a3b362af042aae591b01be0b67699d2283be1",
           "stream/reference_source.h": "1f606a977b55f18fdb9f9fc7f5e4549b5774bef10a06c33b06ab945531909b29",
           "stream/vortx_http_request.h": "d7730cc3492f6eaf6f6f1134fa50331c13e251fb1ddab8e577e1b912b8679dc9"}
 RESPONSE = {
-    "libavformat/http.c": "d1301474b4389256f9862565a399a8888366a68d2e3630338848289fe8a9c831",
-    "libavformat/url.h": "14e3acc5a6715d48edb3dadb2f5248deaa38c36b30ff763e9be4b89edf2b1a0c",
-    "libavformat/avio.c": "16bf38abc7a5b5586268c71723041df2b90b7b99a8fbaeb06c8b20926534fe7a",
+    "libavformat/http.c": "86b00312739e8cde6de4e59b98fc4f881d07e868305da02ac1f30f946a6d3dc1",
+    "libavformat/url.h": "d6550a6eed6f0737f3d5eb30a35172fd16ad3b60131105c0aba185ca103e8d13",
+    "libavformat/avio.c": "08afc970c1bc636c6a1e3997349fb8b182106398cf1202f07fa034686466f70c",
     "libavformat/tcp.c": "cc9c11534ff5017d5931bb06788f95f10e9809953e5ec1cc03114a3a877cdcce",
     "libavformat/tls.c": "0f07be92b62cefb53c6db5552951c658c756fac36ce22b03ccca8a044f1911f2",
-    "libavformat/tls.h": "257c76932de48ed84bf849a44ca9ea6fe85adb93a26bb4f7112b19000084ff19",
-    "libavformat/tls_securetransport.c": "b04fb28df85f1ef3883b4927d0bfab4477f400128c122f794ff13b4b9c85bebc",
+    "libavformat/tls.h": "bbde2968fa89c0fc5933ba8e366ac67783767eff80bc1038d1858a0c2d409255",
+    "libavformat/tls_securetransport.c": "3df90e29c83d353a302014ba08969e80b621273412a9e059a7a9d03cd5b046ae",
 }
 READER_FFMPEG_CREATED = {
     "libavformat/vortx_reference_reader.inc": "a8c74f929942423550dba65f738fd4d2ad2d63d975665f64e6da1b00f5001645",
@@ -170,15 +169,15 @@ READER_FFMPEG_CREATED = {
     "libavformat/vortx_reference_sparse.inc": "0e3201c26657765a1e6e7a15fe9db1bcac5cf96a8cb7e9d691533e0f4bf3f15f",
 }
 READER_MPV = {
-    "demux/demux.c": "f5a4cd7bf4e29902ef965e43027755c19ded1423129a3fbe9808ad89e64c0e1c",
-    "demux/demux.h": "bee52b38477ce7c8efd9a50e778f720ea8c9eec577afab29998682c26ffe75e2",
-    "demux/demux_lavf.c": "d945ae1699d383c3d645d2ab963abb166fd0c19f10a4ab144505e7fbfb0408fb",
+    "demux/demux.c": "c9fa0d57ff5aef513cea5b1037398624888b9ef13d65c2380d2a8ab845aba849",
+    "demux/demux.h": "110c9aa0f898d126a5dceeb803fcd2c8b7d29c6f23017f571a1d7663822898be",
+    "demux/demux_lavf.c": "df6861e43945f5228e09fa4389f5db00b10c5adfef31d060e418bab90440e655",
     "demux/reference_reader.c": "222ec8920d38971d386470d8172e45a89a52350eb352124ddf954be9409b792b",
     "demux/reference_reader.h": "59d669fb370bc12f01856031b8f9d908eb1d50a927d955ecb1fe0b4484c2407d",
     "demux/reference_reader_internal.h": "ded5dc02785e98934a966de87df4337e4c6aed0275bce26da2017883917f4c8d",
-    "demux/demux_mkv.c": "1b7cc4d40efa0620bd10669dc44a7d6b32d0236e2ae2be3510a3bac0829e39c2",
+    "demux/demux_mkv.c": "092ebb86c000764be223526b31fd461bdc922fce934191f70bad1e188934220b",
     "demux/reference_mkv.h": "38df7814efc3aa7434e5afe269406a989ab6a5fa22a200aa28149a3ab68e46d9",
-    "demux/reference_mkv_reader.c": "3ac442e8ff489d11f4a5df6b86f8d964457753f66ce5f3eb530d7db3746b6f7c",
+    "demux/reference_mkv_reader.c": "8059cd92571f6d4ee0a0bb141c2b5c610573c4447123b0e1d59da11e9bd6db02",
     "demux/reference_mkv_sparse.h": "4b013b6e794257a576bc01f6becb9d120cb878e0851b2e0bdd2225dcf7b18df2",
     "demux/reference_mkv_sparse_planner.c": "e36c6a879138b26e125f647c9254b41674b22b338ab12838376fe8d38bdae056",
     "demux/reference_mkv_sparse_planner.h": "c88597a42186ceb81f45f1f44b3734469cf06889ea3bf91e4853b861943e84fe",
@@ -189,19 +188,19 @@ READER_MPV = {
     "stream/vortx_reference_reader_stream.h": "adaeb9d58c20ba3305bce4784205c20d6276ba67a758a9ec7207c850c7ba8d87",
     "player/owned_subtitle.c": "014b93845488ef873a4d29c4c8dd4ada69d244626e7a7b38bac82809989c6b29",
     "player/owned_subtitle.h": "8d2f0ee5c972d1da69213cd80fbe249bcf3f19d9de8a2ef87e241d2f08f06284",
-    "player/command.c": "e7a19f392bb69e9d208382f157234ac3c908d22a0d4afee5f372ee8f9d33dade",
+    "player/command.c": "50f21728b79f4a2ee1a9a7248271b6b493a7505fe8aae967897152aec66a3020",
     "player/reference_owned.inc": "23ac96bfedefcab2234afa2a6f329a36fac6735effca6798b4043d777b060217",
     "sub/owned_text_slot.h": "63c498dd4bdc9fa9c6d128f1be8f37d7cdf377c853888342897f6639601662f6",
-    "sub/osd.c": "9b57ccd08e5777e2bc644cbf8001df0301552edf5cf24e36185a54f4cd667195",
+    "sub/osd.c": "92fb7a7d7d5d8497dad82b5b091e9765b43c405ce7b94022add92d85ecb61fff",
     "sub/dec_sub.c": "6e2137b90fe7f2915a528bdd83426448afbd099229f65342dbfd85d1ba1d347b",
-    "sub/dec_sub.h": "cb9b5af7c3f87a8dda584617c1f20a90a9331182d54a50c7e5fb8e64e74b384f",
+    "sub/dec_sub.h": "6606f2627f28b934a385be54bbf1f6a1b8a8fc8ecd903b6784ed705b61edb6c5",
 }
 READER_MPV_MESON = {
-    "apple": "c2abd8f89a772717fdd4bcdbb4a2236d9fb28eca029acfe84bf12f7333df5a55",
-    "android": "32c9a1321883f6a980652173061c9c01727ef83b7a0dfe6e8e3a22364b753d47",
+    "apple": "7755216e0da88e9cb209ba113746d872cd155822a05a4cb54bb076e93ccca42d",
+    "android": "0718687edaa9004652b7dcbb361d92c7e0116fed4f18b710dddb1ff92915955c",
 }
-MBEDTLS = {"apple": "77d72cb88fc662b984f051335b356abc3e76e97ce39302dde6961ecdbba7a332",
-           "android": "7099664b2c15a784db38a0db7956f718862201ef6c02d27779b2fc654b44aeac"}
+MBEDTLS = {"apple": "98cf5fa43b0c4e3aab366c0927d1220fc199abd80af84d54e4264b2d4ff4c76f",
+           "android": "8ba2b789fd04c7e2771a82908d310d0049426831197f43dc94af96db3b993fe3"}
 GITLINKS = {"3rdparty/Vulkan-Headers": "74d8a6cb930c68ef617b202c3ff3c59d919e086b",
             "3rdparty/fast_float": "97b54ca9e75f5303507699d27c6b4f4efe4641a1",
             "3rdparty/glad": "73db193f853e2ee079bf3ca8a64aa2eaf6459043",
@@ -213,8 +212,8 @@ UNSUFFIXED_LIBRARIES = frozenset(("Libplacebo", "lcms2", "Libdav1d", "Libssl", "
                                   "gmp", "nettle", "hogweed", "gnutls", "Libsmbclient",
                                   "Libunibreak", "Libfribidi", "Libharfbuzz", "Libbluray", "Libfreetype", "Libdovi"))
 
-CRYPTO_SOURCE_PROFILE = "gmp630-nettle400-gnutls3813-release-sources-v1"
-CRYPTO_CHAIN_PROFILE = "native-upgrades-crypto-chain-v1"
+CRYPTO_SOURCE_PROFILE = "gmp630-nettle400-gnutls3814-release-sources-v2"
+CRYPTO_CHAIN_PROFILE = "native-upgrades-crypto-chain-v2"
 CRYPTO_PACKAGE_POLICY = "assembled-mpvkit-relative-artifact-closure-v1"
 CRYPTO_SOURCE_OUTPUTS = (
     {"id": "gmp", "version": "6.3.0", "archiveRoot": "gmp-6.3.0",
@@ -227,11 +226,11 @@ CRYPTO_SOURCE_OUTPUTS = (
      "sha256": "3addbc00da01846b232fb3bc453538ea5468da43033f21bb345cb1e9073f5094",
      "sourceRoot": "nettle-4.0-3addbc00", "url": "https://ftp.gnu.org/gnu/nettle/nettle-4.0.tar.gz",
      "output": "apple-crypto-source-nettle.tar.gz"},
-    {"id": "gnutls", "version": "3.8.13", "archiveRoot": "gnutls-3.8.13",
-     "filename": "gnutls-3.8.13.tar.xz", "compression": "xz", "bytes": 7275324,
-     "sha256": "ffed8ec1bf09c2426d4f14aae377de4753b53e537d685e604e99a8b16ca9c97e",
-     "sourceRoot": "gnutls-3.8.13-ffed8ec1",
-     "url": "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.13.tar.xz",
+    {"id": "gnutls", "version": "3.8.14", "archiveRoot": "gnutls-3.8.14",
+     "filename": "gnutls-3.8.14.tar.xz", "compression": "xz", "bytes": 7375044,
+     "sha256": "7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a",
+     "sourceRoot": "gnutls-3.8.14-7e2d2580",
+     "url": "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz",
      "output": "apple-crypto-source-gnutls.tar.xz"},
 )
 CRYPTO_CAPTURE_TAR_OUTPUT = "apple-crypto-release-sources.tar"
@@ -265,9 +264,9 @@ CRYPTO_OPEN_GATES = (
 )
 CRYPTO_INSTALLED_HELPERS = {
     "Sources/BuildScripts/crypto-release-sources.py":
-        "3c310499d446eed72eb16521b27c16f718f23e7ab1472dec1fad79cc40ed1537",
+        "c2d16a1d6380e3bf0d2bf41acded9b4a22b2ae03bd9cff75f68a4d3c1396adba",
     "Sources/BuildScripts/crypto-chain-gate.py":
-        "69a180d417c8295d723ec3eb904d93414d668e55e15d9902f93718bdcfbe0485",
+        "05c1861adfe66038f17589bc6cb593569d29f56daa80cccb10943987aaf6f0b4",
 }
 CRYPTO_MATRIX = (
     ("ios", "arm64", "ios-arm64"),
@@ -288,20 +287,20 @@ CRYPTO_LIBRARIES = (
     ("Libsmbclient", "libsmbclient", "libsmbclient.a", "Libsmbclient"),
 )
 CRYPTO_VERSIONS = {"gmp": "6.3.0", "nettle": "4.0", "hogweed": "4.0",
-                   "gnutls": "3.8.13", "Libsmbclient": "4.15.13-2512"}
+                   "gnutls": "3.8.14", "Libsmbclient": "4.15.13-2512"}
 CRYPTO_SOURCE_PINS = {
     "gmp": {"archive": "gmp-6.3.0.tar.xz",
             "sha256": "a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898"},
-    "gnutls": {"tag": "3.8.13", "commit": "b390d80208ed60f1b33ad899475951a8efb40ccd",
-               "archive": "gnutls-3.8.13.tar.xz",
-               "sha256": "ffed8ec1bf09c2426d4f14aae377de4753b53e537d685e604e99a8b16ca9c97e"},
+    "gnutls": {"tag": "3.8.14", "commit": "6542d6fc9e05a7fd5370da0832dbbc6bbd7a54db",
+               "archive": "gnutls-3.8.14.tar.xz",
+               "sha256": "7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a"},
     "nettle": {"tag": "nettle_4.0_release_20260205",
                "commit": "bf13ee9e5024014cfa6d2fc097923afe087e63ba",
                "archive": "nettle-4.0.tar.gz",
                "sha256": "3addbc00da01846b232fb3bc453538ea5468da43033f21bb345cb1e9073f5094"},
 }
 CRYPTO_SELECTORS = {"gmp": "6.3.0-a3c2b802", "nettle": "4.0-3addbc00",
-                    "gnutls": "3.8.13-ffed8ec1"}
+                    "gnutls": "3.8.14-7e2d2580"}
 CRYPTO_PKG_LIBRARIES = OPENSSL_PKG_LIBRARIES
 CRYPTO_DEFAULT_PATH = OPENSSL_DEFAULT_PATH
 CRYPTO_PLATFORMS = {
@@ -363,29 +362,29 @@ CRYPTO_SMB_HEADERS = {
     "samba/version.h": (421, "d601401634a789612aab95d50295c69713af8fb4ac5addf39dffcc402e978554"),
 }
 
-SUBTITLE_SOURCE_PROFILE = "unibreak800-fribidi1017-harfbuzz1500-bluray150-freetype2150-release-sources-v4-pax-ns"
+SUBTITLE_SOURCE_PROFILE = "unibreak801-fribidi1018-harfbuzz1520-bluray150-freetype2150-release-sources-v5-pax-ns"
 SUBTITLE_SOURCE_OUTPUTS = (
-    {"id": "libunibreak", "version": "8.0", "archiveRoot": "libunibreak-8.0",
-     "filename": "libunibreak-8.0.tar.gz", "compression": "gz", "bytes": None,
+    {"id": "libunibreak", "version": "8.0.1", "archiveRoot": "libunibreak-8.0.1",
+     "filename": "libunibreak-8.0.1.tar.gz", "compression": "gz", "bytes": 1110719,
      "maximumBytes": 8 * MIB, "entryPoint": "configure",
-     "sha256": "9c4fad6e517338a098373acc9f35579ae2c325e6446666fb9ac2666ba15ceba4",
-     "sourceRoot": "libunibreak-8.0-9c4fad6e",
+     "sha256": "ac0dcc96c395bc86ff7f86f6b91d8b45bc8c39db775f3f1e73f947a11520737b",
+     "sourceRoot": "libunibreak-8.0.1-ac0dcc96",
      "url": ("https://github.com/adah1972/libunibreak/releases/download/"
-             "libunibreak_8_0/libunibreak-8.0.tar.gz"),
+             "libunibreak_8_0_1/libunibreak-8.0.1.tar.gz"),
      "output": "apple-subtitle-source-unibreak.tar.gz"},
-    {"id": "libfribidi", "version": "1.0.17", "archiveRoot": "fribidi-1.0.17",
-     "filename": "fribidi-1.0.17.tar.xz", "compression": "xz", "bytes": 1203284,
+    {"id": "libfribidi", "version": "1.0.18", "archiveRoot": "fribidi-1.0.18",
+     "filename": "fribidi-1.0.18.tar.xz", "compression": "xz", "bytes": 1222656,
      "maximumBytes": 8 * MIB, "entryPoint": "meson.build",
-     "sha256": "6949dcde27d41cebad1fd741fcafc36d55a1020d2d872d4a6eb3914caabbada2",
-     "sourceRoot": "libfribidi-1.0.17-6949dcde",
-     "url": "https://github.com/fribidi/fribidi/releases/download/v1.0.17/fribidi-1.0.17.tar.xz",
+     "sha256": "1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f",
+     "sourceRoot": "libfribidi-1.0.18-1de5e807",
+     "url": "https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz",
      "output": "apple-subtitle-source-fribidi.tar.xz"},
-    {"id": "libharfbuzz", "version": "15.0.0", "archiveRoot": "harfbuzz-15.0.0",
-     "filename": "harfbuzz-15.0.0.tar.xz", "compression": "xz", "bytes": 20396372,
+    {"id": "libharfbuzz", "version": "15.2.0", "archiveRoot": "harfbuzz-15.2.0",
+     "filename": "harfbuzz-15.2.0.tar.xz", "compression": "xz", "bytes": 20761992,
      "maximumBytes": 32 * MIB, "entryPoint": "meson.build",
-     "sha256": "968536e9abd782f07f7954044c0c4020199fcdd39b41d221ec42d2a3be4a44df",
-     "sourceRoot": "libharfbuzz-15.0.0-968536e9",
-     "url": "https://github.com/harfbuzz/harfbuzz/releases/download/15.0.0/harfbuzz-15.0.0.tar.xz",
+     "sha256": "e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb",
+     "sourceRoot": "libharfbuzz-15.2.0-e2ec4909",
+     "url": "https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz",
      "output": "apple-subtitle-source-harfbuzz.tar.xz"},
     {"id": "libbluray", "version": "1.5.0", "archiveRoot": "libbluray-1.5.0",
      "filename": "libbluray-1.5.0.tar.xz", "compression": "xz", "bytes": 473072,
@@ -410,14 +409,14 @@ SUBTITLE_CAPTURE_RECEIPT_OUTPUT = "apple-subtitle-release-sources.json"
 SUBTITLE_BUILD_OUTPUT = "apple-subtitle-builds.json"
 SUBTITLE_INSTALLED_HELPERS = {
     "Sources/BuildScripts/subtitle-release-sources.py":
-        "d09496535e49241575093692846de60b9e5948819d6540c4002047d12b5d37f3",
+        "ecf02d851bcfbdc464cd8bb27b419a654e6ee80a84465c7e0ddab2615d5fe348",
 }
 SUBTITLE_MATRIX = CRYPTO_MATRIX
-SUBTITLE_VERSIONS = {"libunibreak": "8.0", "libfribidi": "1.0.17",
-                     "libharfbuzz": "15.0.0", "libbluray": "1.5.0"}
-SUBTITLE_SELECTORS = {"libunibreak": "8.0-9c4fad6e",
-                      "libfribidi": "1.0.17-6949dcde",
-                      "libharfbuzz": "15.0.0-968536e9", "libbluray": "1.5.0-f676408e"}
+SUBTITLE_VERSIONS = {"libunibreak": "8.0.1", "libfribidi": "1.0.18",
+                     "libharfbuzz": "15.2.0", "libbluray": "1.5.0"}
+SUBTITLE_SELECTORS = {"libunibreak": "8.0.1-ac0dcc96",
+                      "libfribidi": "1.0.18-1de5e807",
+                      "libharfbuzz": "15.2.0-e2ec4909", "libbluray": "1.5.0-f676408e"}
 SUBTITLE_ROUTES = {"libunibreak": "release-autoconf",
                    "libfribidi": "release-meson", "libharfbuzz": "release-meson", "libbluray": "release-meson"}
 SUBTITLE_ARGUMENTS = {
@@ -549,10 +548,7 @@ PATCH_COPIES = [
     ("0004-moltenvk-context-check-events-resize.patch", None, "mpv-moltenvk-resize.patch"),
     ("0005-coreaudio-hotplug-lifecycle.patch", None, "mpv-coreaudio-hotplug-lifecycle.patch"),
     ("0006-http-seek-interrupt.patch", "0001-http-seek-interrupt.patch", "mpv-http-seek-interrupt.patch"),
-    ("0007-upstream-audio-layout-bounds.patch", "0002-upstream-audio-layout-bounds.patch", "mpv-upstream-audio-layout-bounds.patch"),
-    ("0008-upstream-gpu-next-seek-reset.patch", "0003-upstream-gpu-next-seek-reset.patch", "mpv-upstream-gpu-next-seek-reset.patch"),
     ("0009-original-local-file-witness.patch", "0004-original-local-file-witness.patch", "mpv-original-local-file-witness.patch"),
-    ("0010-upstream-edition-title-lifetime.patch", "0005-upstream-edition-title-lifetime.patch", "mpv-upstream-edition-title-lifetime.patch"),
     ("0011-owned-subtitle-constructor.patch", "0006-owned-subtitle-constructor.patch", "mpv-owned-subtitle-constructor.patch"),
     ("0012-owned-subtitle-publication.patch", "0007-owned-subtitle-publication.patch", "mpv-owned-subtitle-publication.patch"),
     ("0013-original-http-reference-recipe.patch", "0008-original-http-reference-recipe.patch", "mpv-original-http-reference-recipe.patch"),
@@ -562,6 +558,7 @@ PATCH_COPIES = [
     ("0017-bounded-prefix-request.patch", "0012-bounded-prefix-request.patch", "mpv-bounded-prefix-request.patch"),
     ("0018-original-transport-evidence.patch", "0013-original-transport-evidence.patch", "mpv-original-transport-evidence.patch"),
     ("0019-finite-reference-reader.patch", "0014-finite-reference-reader.patch", "mpv-finite-reference-reader.patch"),
+    (None, "0015-android-build-rpath.patch", "mpv-android-build-rpath.patch"),
     ("0020-avfoundation-feed-backoff.patch", None, "mpv-avfoundation-feed-backoff.patch")]
 
 
@@ -569,7 +566,7 @@ def untracked(lane, row, recipe):
     if row["commit"] == WRAPPER[lane]:
         prefix = "Sources/BuildScripts/patch/libmpv/" if lane == "apple" else "buildscripts/patches/mpv/"
         result = {prefix + (apple if lane == "apple" else android): recipe["scripts/" + source]
-                  for apple, android, source in PATCH_COPIES if lane == "apple" or android is not None}
+                  for apple, android, source in PATCH_COPIES if (apple if lane == "apple" else android) is not None}
         response_path = ("Sources/BuildScripts/patch/FFmpeg/0001-response-witness.patch" if lane == "apple"
                          else "buildscripts/patches/ffmpeg/0002-response-witness.patch")
         result[response_path] = recipe["scripts/ffmpeg-response-witness.patch"]
@@ -585,6 +582,9 @@ def untracked(lane, row, recipe):
         reader_path = ("Sources/BuildScripts/patch/FFmpeg/0005-finite-reference-reader.patch" if lane == "apple"
                        else "buildscripts/patches/ffmpeg/0006-finite-reference-reader.patch")
         result[reader_path] = recipe["scripts/ffmpeg-finite-reference-reader.patch"]
+        completeness_path = ("Sources/BuildScripts/patch/FFmpeg/0006-http-completeness.patch" if lane == "apple"
+                             else "buildscripts/patches/ffmpeg/0007-http-completeness.patch")
+        result[completeness_path] = recipe["scripts/ffmpeg-http-completeness.patch"]
         if lane == "apple":
             result.update(CRYPTO_INSTALLED_HELPERS)
             result.update(SUBTITLE_INSTALLED_HELPERS)
@@ -1611,7 +1611,7 @@ LP_SOURCE_ROOT = 'libplacebo-7.387.0-275f7dea'
 LP_SOURCE_COMMIT = '275f7dea27924cdd34ab2e6c20e448b6bc4fab65'
 LP_FULL_VIEW_PROOF_SHA256 = '73e23b6a486ddf6970cecc1e82b0120022ef137bc92c66bd0e7d8f7849280d0d'
 LP_FULL_VIEW_DRIVER_SHA256 = 'fbd0f51fd49e9ef1b0fda7cf59f60a84668e0be7e7d05ed31d445eb1e25ee7e9'  # Immutable historical proof73 only.
-LP_BUILD_DRIVER_SHA256 = '8d8ef2075dd16115db2ee729eb98796b8c5a647cb285e719776219a9b50593bd'  # Current live/raw source-0 binding.
+LP_BUILD_DRIVER_SHA256 = '6753d12495fc4d2768b5b0ed416b660c3176b1cad85cca5fc87277a9df5ff880'  # Current live/raw source-0 binding.
 LP_SOURCE_MAP_SHA256 = 'e3dcbfce9b8c53ed2a3a19a0e5bca6d509f097dd20a505420c4bf86176b3d692'
 LP_PARENT_PROOF_SHA256 = '64835c27dff03c3d3ebd282a9d0a483d1a62c7d9db298e8ee5f7dfeef5db27b3'
 LP_ACQUIRED_PROOF_SHA256 = 'c8a06528a1d3463812daa35ff57d705a14f33dba839ed319fed8913e43418a18'
@@ -2518,8 +2518,8 @@ def crypto_public_header(target, body):
     elif target == "gnutls":
         need(tuple(crypto_macro(text, key) for key in
                    ("GNUTLS_VERSION_MAJOR", "GNUTLS_VERSION_MINOR", "GNUTLS_VERSION_PATCH")) ==
-             (3, 8, 13) and
-             len(re.findall(r'^\s*#\s*define\s+GNUTLS_VERSION\s+"3\.8\.13"\s*$', text, re.M)) == 1,
+             (3, 8, 14) and
+             len(re.findall(r'^\s*#\s*define\s+GNUTLS_VERSION\s+"3\.8\.14"\s*$', text, re.M)) == 1,
              "Mixed GnuTLS public header version")
     return body
 
@@ -2744,6 +2744,12 @@ def crypto_zip_row(catalog, target, package_path):
     return {"path": package_path, "bytes": row["bytes"], "sha256": row["sha256"]}, archive_name
 
 
+def framework_binary_path(framework, binary_name, slice_name):
+    # The ZIP contains link entries, not a filesystem that resolves Versions/Current.
+    # Check their targets separately in crypto_framework_layout.
+    return framework.rstrip("/") + ("/Versions/A/" if slice_name.startswith("macos-") else "/") + binary_name
+
+
 def crypto_framework_layout(target, binary_name, slice_name, catalog):
     if not slice_name.startswith("macos-"):
         return {"kind": "shallow"}
@@ -2845,7 +2851,7 @@ def crypto_chain_receipt(body, zip_bodies, archive_sources,
          "Crypto release-source boundary metadata")
     source_receipt = archive_sources["capture"]["receipt"]
     release_boundary = {
-        "path": "dist/crypto-sources/receipt.json",
+        "path": "dist/crypto-sources-v2/receipt.json",
         "bytes": source_receipt["bytes"], "sha256": source_receipt["sha256"],
     }
     crypto_plain_row(value["releaseSourceBoundary"], release_boundary["path"],
@@ -2937,9 +2943,7 @@ def crypto_chain_receipt(body, zip_bodies, archive_sources,
 
             framework = ("artifacts/" + target + ".xcframework/" + slice_name + "/" +
                          binary_name + ".framework")
-            packaged_path = (framework + "/Versions/A/" + binary_name
-                             if slice_name.startswith("macos-") else
-                             framework + "/" + binary_name)
+            packaged_path = framework_binary_path(framework, binary_name, slice_name)
             packaged_expected, packaged_archive_name = crypto_zip_row(
                 catalog, target, packaged_path)
             packaged = crypto_plain_row(library["packaged"], packaged_path)
@@ -3326,8 +3330,8 @@ def subtitle_compile_command(row, arch, sdk_root, target, minimum, fribidi_role=
 
 
 def subtitle_fribidi_compile_commands(commands, build, arch, sdk_root, target, minimum):
-    # Exact pinned 1.0.17 gen.tab/meson.build: 1 + 6*2 native objects.
-    root = "../../../../libfribidi-1.0.17-6949dcde/"
+    # Exact pinned 1.0.18 gen.tab/meson.build: 1 + 6*2 native objects.
+    root = "../../../../libfribidi-1.0.18-1de5e807/"
     expected = {}
     for program in ("gen-unicode-version", "gen-bidi-type-tab",
                     "gen-joining-type-tab", "gen-arabic-shaping-tab",
@@ -3423,7 +3427,7 @@ def subtitle_header(body, library):
              "Unibreak installed header version")
     elif library == "libfribidi":
         expected = {"FRIBIDI_MAJOR_VERSION": "1", "FRIBIDI_MINOR_VERSION": "0",
-                    "FRIBIDI_MICRO_VERSION": "17"}
+                    "FRIBIDI_MICRO_VERSION": "18"}
         for name, version in expected.items():
             definitions = re.findall(r"^[ \t]*#[ \t]*define[ \t]+" +
                                      re.escape(name) + r"\b[^\r\n]*$", text, re.M)
@@ -3437,10 +3441,10 @@ def subtitle_header(body, library):
         strings = re.findall(
             r'^[ \t]*#[ \t]*define[ \t]+FRIBIDI_VERSION[ \t]+"([^"]+)"[ \t]*$',
                              text, re.M)
-        need(len(definitions) == 1 and strings == ["1.0.17"],
+        need(len(definitions) == 1 and strings == ["1.0.18"],
              "FriBidi installed header string version")
     elif library == "libharfbuzz":
-        expected = {"HB_VERSION_MAJOR": "15", "HB_VERSION_MINOR": "0",
+        expected = {"HB_VERSION_MAJOR": "15", "HB_VERSION_MINOR": "2",
                     "HB_VERSION_MICRO": "0"}
         for name, version in expected.items():
             definitions = re.findall(r"^[ \t]*#[ \t]*define[ \t]+" +
@@ -3455,7 +3459,7 @@ def subtitle_header(body, library):
         strings = re.findall(
             r'^[ \t]*#[ \t]*define[ \t]+HB_VERSION_STRING[ \t]+"([^"]+)"[ \t]*$',
                              text, re.M)
-        need(len(definitions) == 1 and strings == ["15.0.0"],
+        need(len(definitions) == 1 and strings == ["15.2.0"],
              "HarfBuzz installed header string version")
 
 
@@ -3768,7 +3772,7 @@ def subtitle_record_contract(record, work, library, platform, arch, budget):
                 "\n" + subtitle_text(generated["config.log"], "libunibreak config.log"))
         assignments = {"CC": record["environment"]["CC"], "CFLAGS": record["environment"]["CFLAGS"],
                        "CPPFLAGS": cflags, "LDFLAGS": ldflags,
-                       "PACKAGE_VERSION": "8.0", "prefix": str(prefix)}
+                       "PACKAGE_VERSION": "8.0.1", "prefix": str(prefix)}
         for name, expected in assignments.items():
             modifier_lines = re.findall(
                 r"^[ \t]*(?:(?:override|export|private|unexport)[ \t]+)+" +
@@ -3920,7 +3924,7 @@ def subtitle_builds_receipt(body, zip_bodies, subtitle_archive_sources):
          0 < source_receipt["bytes"] <= CRYPTO_MAX_RECEIPT,
          "Subtitle source receipt metadata")
     digest(source_receipt["sha256"])
-    expected_boundary = {"path": "dist/subtitle-sources-v4/receipt.json",
+    expected_boundary = {"path": "dist/subtitle-sources-v5/receipt.json",
                          "bytes": source_receipt["bytes"],
                          "sha256": source_receipt["sha256"]}
     keys(value["releaseSourceBoundary"], "path bytes sha256")
@@ -3948,7 +3952,8 @@ def subtitle_builds_receipt(body, zip_bodies, subtitle_archive_sources):
                 need(exact_equal(ft_arch,bluray['freetypeArchive']), 'Bluray/newFT exact archive provider')
                 for name, header in [('freetypeHeader',SUBTITLE_INSTALLED[library][0]),('freetypePC',SUBTITLE_INSTALLED[library][-1])]:
                     need(exact_equal({x:bluray[name][x] for x in ('bytes','sha256','bodyBase64')},record['installedIdentity'][header]), 'Bluray/newFT header/PC provider')
-                binary_path = 'artifacts/Libfreetype.xcframework/' + slice_name + '/Libfreetype.framework/Libfreetype'
+                framework = 'artifacts/Libfreetype.xcframework/' + slice_name + '/Libfreetype.framework/'
+                binary_path = framework_binary_path(framework, 'Libfreetype', slice_name)
                 _, binary_member = crypto_zip_row(catalog,'Libfreetype',binary_path)
                 binary = crypto_zip_file(catalog,'Libfreetype',binary_member)
                 expected_arches = {a for _,a,sl in SUBTITLE_MATRIX if sl == slice_name}
@@ -3992,7 +3997,7 @@ DOVI_POLICY_SHA = 'f46c891c881f05c904acaf8b36e3127935905c23e9f66706fede0548c5a7d
 DOVI_BOOTSTRAP_OPERATOR_SHA = 'fc88799a93fb674a535fc51895b27d9b67c14fda57a05261ce6dcd35218f1906'
 # These functions are embedded independently in the producer and consumer.
 # Neither maintained reader imports or executes the native producer helper.
-DOVI_PROFILE = 'native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7'
+DOVI_PROFILE = 'native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8'
 DOVI_SOURCE_PROFILE = 'native-upgrades-libdovi340-v1'
 DOVI_SOURCE_VERSION = '3.4.0'
 DOVI_SOURCE_COMMIT = 'd1abe0e27ff2c7ab3339614d06db9f8a058af6b2'
@@ -4069,7 +4074,7 @@ DOVI_MATRIX = (
 def dv_require_composition():
     # Presence/selection guard only. The separate five-family/45-record FT
     # reader and nine-row dovi reader must still validate their actual bodies.
-    dv_need(SUBTITLE_SOURCE_PROFILE == 'unibreak800-fribidi1017-harfbuzz1500-bluray150-freetype2150-release-sources-v4-pax-ns' and
+    dv_need(SUBTITLE_SOURCE_PROFILE == 'unibreak801-fribidi1018-harfbuzz1520-bluray150-freetype2150-release-sources-v5-pax-ns' and
             len(SUBTITLE_VERSIONS)==5 and SUBTITLE_VERSIONS.get('libfreetype')=='2.15.0',
             'joint FreeType source reader/selection is not composed')
 
@@ -4544,7 +4549,7 @@ def dv_fat(body, expected):
     return result
 
 
-DOVI_INSTALLED_HELPERS = {'Sources/BuildScripts/dovi-source-build.py': '58b4c20d66fdd6b4f9d2958e12be76f5c078820fda4330053fe5e663bdcadf14', 'Sources/BuildScripts/dovi-source-map.json': '7662a50dee5cf02f35f5da56bed11808fa0e6a7f04c46ddbff05bab8557a30d3', 'Sources/BuildScripts/dovi-source-policy.json': 'f46c891c881f05c904acaf8b36e3127935905c23e9f66706fede0548c5a7de90'}
+DOVI_INSTALLED_HELPERS = {'Sources/BuildScripts/dovi-source-build.py': '42c0cea1b6ff2dfd64a26d3b5078654910dbca4d10ec786c8f14a85179ce1984', 'Sources/BuildScripts/dovi-source-map.json': '7662a50dee5cf02f35f5da56bed11808fa0e6a7f04c46ddbff05bab8557a30d3', 'Sources/BuildScripts/dovi-source-policy.json': 'f46c891c881f05c904acaf8b36e3127935905c23e9f66706fede0548c5a7de90'}
 PLACEBO_INSTALLED_HELPERS = {'Sources/BuildScripts/placebo-source-build.py': 'ed2b5b2c2fd45b6c03b6cf0ea5fc707b080f05bdb6f40dd270594ae2acdca617'}
 
 def dovi_builds_receipt(body, zip_bodies, vendor_tar, native_archive, native_group, package_text):
@@ -4583,11 +4588,12 @@ def dovi_builds_receipt(body, zip_bodies, vendor_tar, native_archive, native_gro
     for row,identity in zip(value['rows'],DOVI_MATRIX,strict=True):
         platform,arch,_,_,_,_,_,slice_name,_=identity
         framework='Libdovi.xcframework/'+slice_name+'/Libdovi.framework/'
-        binary=crypto_zip_file(catalog,'Libdovi',framework+'Libdovi')
+        binary=crypto_zip_file(catalog,'Libdovi',framework_binary_path(framework,'Libdovi',slice_name))
         arches={entry[1] for entry in DOVI_MATRIX if entry[7]==slice_name}; thin=dv_fat(binary,arches)[arch]
         dv_row(row,pins,policy,work,identity,budget,thin)
         consumer_framework='Libplacebo.xcframework/'+slice_name+'/Libplacebo.framework/'
-        consumer_binary=crypto_zip_file(catalog,'Libplacebo',consumer_framework+'Libplacebo')
+        consumer_binary=crypto_zip_file(catalog,'Libplacebo',framework_binary_path(consumer_framework,'Libplacebo',slice_name))
+        crypto_framework_layout('Libplacebo','Libplacebo',slice_name,catalog)
         consumer_thin=dv_fat(consumer_binary,arches)[arch]
         dv_need(row['consumerArchive']['bytes']==len(consumer_thin) and row['consumerArchive']['sha256']==dv_hash(consumer_thin),'actual rebuilt Libplacebo/provider selection archive')
         _,_,_,sdk_name,_,floor,_,_,platform_id=identity
@@ -4609,7 +4615,7 @@ def apple(archive, native, captured, recipe, archive_sources,
           subtitle_archive_sources, source_groups):
     gate = read(archive, "apple-artifact-gate.txt", MIB).decode("utf-8")
     need("TLS VERIFY PASSED: 5 Apple slices and 9 architectures use SecureTransport" in gate.splitlines() and
-         "MPVKit-DVFEL ARTIFACT VERIFY PASSED: FFmpeg 9.0.2 (libavcodec/libavformat 63.1.102), dovi_split, and Apple TLS gates" in gate.splitlines() and
+         "MPVKit-DVFEL ARTIFACT VERIFY PASSED: FFmpeg 9.1 (libavcodec 63.24.100, libavformat 63.16.100), mpv 0.42.0, dovi_split, and Apple TLS gates" in gate.splitlines() and
          "PASS dependency-profile " + NATIVE_UPGRADES_PROFILE in gate.splitlines() and
          "PASS openssl-profile " + OPENSSL_BOM_PROFILE in gate.splitlines() and
          "PASS apple-openssl-receipt" in gate.splitlines() and
@@ -4715,6 +4721,38 @@ def apple(archive, native, captured, recipe, archive_sources,
     need(candidate == expected, "Apple assembled/original ZIP/native source byte correspondence")
 
 
+def check_apple_helper_python(value):
+    """Validate the hosted runner's isolated Python capability record without using its paths."""
+    keys(value, "schema executable executableSHA256 version tomllibOrigin tomllibSHA256 "
+                "isolated minimumVersion targetHelpersImported")
+    need(value["schema"] == "vortx-apple-native-python-capability-v1" and
+         value["isolated"] is True and value["targetHelpersImported"] is False and
+         exact_equal(value["minimumVersion"], [3, 11]), "Apple helper Python isolation")
+    version = value["version"]
+    need(type(version) is list and len(version) == 3 and
+         all(type(n) is int and n >= 0 for n in version) and version[:2] >= [3, 11],
+         "Apple helper Python version")
+    for field in ("executable", "tomllibOrigin"):
+        name = value[field]
+        need(isinstance(name, str) and name.startswith("/"), "Absolute runner helper path")
+        path(name[1:])
+    digest(value["executableSHA256"])
+    digest(value["tomllibSHA256"])
+    need(value["tomllibOrigin"].endswith("/tomllib/__init__.py") and
+         value["tomllibOrigin"] != value["executable"], "Apple helper tomllib origin")
+
+
+def reviewed_recipe(reviewed):
+    recipe = {}
+    for line in reviewed.decode("ascii").splitlines():
+        need(re.fullmatch(r"[0-9a-f]{64}  [^ ]+", line), "Reviewed manifest row")
+        checksum, name = line.split("  ")
+        need(name not in recipe, "Duplicate reviewed input")
+        recipe[path(name)] = checksum
+    need(set(recipe) == RECIPE_PATHS, "Exact reviewed recipe identities")
+    return recipe
+
+
 def package(args):
     need(re.fullmatch(r"[0-9a-f]{40}", args.source_commit) and re.fullmatch(r"[1-9][0-9]*", args.run_id) and
          re.fullmatch(r"[1-9][0-9]*", args.attempt), "Expected producer identity")
@@ -4740,6 +4778,11 @@ def package(args):
             expected = common | OUTPUTS[args.lane] | {f"source-{n}.patch" for n in range(len(sources))}
             if args.lane == "android":
                 expected |= {"python-toolchain.json", "ffmpeg-applied.patch", "tls_mbedtls_vortx_distrust.h"}
+            else:
+                # The direct workflow and its reusable source-contracts caller
+                # both produce this check before the native output is captured.
+                expected.add("apple-python-capability.json")
+                check_apple_helper_python(load(read(archive, "apple-python-capability.json", 16 * 1024)))
             manifest = load(read(archive, "artifact-sha256.json"))
             need(set(inputs) == expected and type(manifest) is dict and set(manifest) == expected - {"artifact-sha256.json", "build.log"}, "Exact original artifact membership/coverage")
             need(all(digest(value) == inputs[name]["sha256"] for name, value in manifest.items()), "Original manifest content")
@@ -4750,15 +4793,9 @@ def package(args):
                  meta["legacyReceiptSHA256"] == manifest["result.json"], "Exact v2 metadata identity")
             reviewed = read(archive, "reviewed-inputs.sha256", 4 * MIB)
             need(sha(reviewed) == meta["recipeManifestSHA256"] == PROFILE_MANIFEST_SHA256, "Reviewed exact profile manifest")
-            recipe = {}
-            for line in reviewed.decode("ascii").splitlines():
-                need(re.fullmatch(r"[0-9a-f]{64}  [^ ]+", line), "Reviewed manifest row")
-                checksum, name = line.split("  ")
-                need(name not in recipe, "Duplicate reviewed input")
-                recipe[path(name)] = checksum
-            need(set(recipe) == RECIPE_PATHS and len(recipe) == 38, "Exact 38 reviewed recipe identities")
+            recipe = reviewed_recipe(reviewed)
             producer = declared(meta["producerFiles"], "producer")
-            need(set(producer) == {"producer/" + name for name in RECIPE_PATHS | {INPUT_MANIFEST, WORKFLOW}}, "Exact 40 producer files")
+            need(set(producer) == {"producer/" + name for name in RECIPE_PATHS | {INPUT_MANIFEST, WORKFLOW}}, "Exact producer files from recipe plus manifest and workflow")
             for name, row in producer.items():
                 need(row == git_blob(args.repo, args.source_commit, name.removeprefix("producer/")) and row["kind"] == "file", "Immutable producer Git blob/mode")
                 relative = name.removeprefix("producer/")
@@ -4782,10 +4819,10 @@ def package(args):
                 links = validate_native_gitlinks(row, files)
                 if row["commit"] == PINS["libplacebo"]:
                     need(all(links.get(name) == commit for name, commit in GITLINKS.items()), "Pinned libplacebo Gitlinks")
-            known = {"libmpv-master-8c67647b": PINS["mpv"], "FFmpeg-9.0.2-946fcce0": PINS["ffmpeg"],
+            known = {"libmpv-0.42.0-b0841e8c": PINS["mpv"], "FFmpeg-9.1-74e43935": PINS["ffmpeg"],
                      "libplacebo-7.387.0-275f7dea": PINS["libplacebo"],
-                     "lcms2-2.20rc1-13154341": "1315434113566bcf3eb46c2485fcc1c0a56ab806",
-                     "libdav1d-1.5.4-54706fc6": "54706fc6bc0cdecab7e9593974a4039cc038fca7",
+                     "lcms2-2.20-7717fce0": "7717fce0d85447ef3b2df0cca2e99207c15eeecd",
+                     "libdav1d-1.5.5-6c7bee68": "6c7bee685677fd997a431302be4fea8ea4017606",
                      OPENSSL_ROOT: OPENSSL_SOURCE_SHA, DOVI_SOURCE_ROOT: DOVI_SOURCE_COMMIT} if args.lane == "apple" else dict(ANDROID_PINS)
             known["_native-mpvkit" if args.lane == "apple" else "_native-publisher"] = WRAPPER[args.lane]
             need(set(groups) == set(known) and sources[0]["commit"] == WRAPPER[args.lane] and
@@ -4869,10 +4906,12 @@ def package(args):
                           "originalZIP": outputs["original-ci.zip"], "toolSHA256": sha(tool), "gitEntrypoint": git_tool, "sourceKitContent": content,
                           "sourceKitExcludedBinaryCarriers": {name: {key: inputs[name][key] for key in ("bytes", "sha256")} for name in sorted(excluded)},
                           "outputs": outputs, "nativeRebuilt": False, "independentBinaryInspection": False,
-                          "sourceCaptureScope": ("seven strict Git roots plus seven independently reindexed archive-backed crypto and subtitle/bluray release roots"
+                          "sourceCaptureScope": ("Strict Git roots and wrapper plus independently reindexed archive-backed crypto, subtitle, Blu-ray and FreeType release roots"
                                                  if args.lane == "apple" else
                                                  "cached/nonignored native files and recursive Gitlinks; Android original full deps/config archives also retained"),
-                          "archiveSourceRootCount": 7 if args.lane == "apple" else 0,
+                          "archiveSourceRootCount": (len(expected_archive_sources["roots"]) +
+                                                     len(expected_subtitle_archive_sources["roots"])
+                                                     if args.lane == "apple" else 0),
                           "unresolvedExternalSourceObligations": True,
                           "externalCIauthenticationRequired": True,
                           "originalCIReclassified": False,

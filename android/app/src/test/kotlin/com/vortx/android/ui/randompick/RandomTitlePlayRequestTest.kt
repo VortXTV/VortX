@@ -111,6 +111,21 @@ class RandomTitlePlayRequestTest {
         assertFalse(request.sameIntent(request.copy(owner = owner.copy(revision = 8L))))
     }
 
+    @Test fun `server settlement after manual cancellation cannot replay a queued phone request`() {
+        val observer = request.copy(providerGesture = { true })
+        assertTrue(observer.canConsume(observer))
+        val live = observer.copy(consumed = true)
+        assertFalse(observer.canConsume(live))
+        assertTrue(observer.sameIntent(live) && accepts(value = live))
+        assertFalse(live.canConsume(observer))
+        assertFalse(observer.canConsume(null))
+        assertFalse(observer.canConsume(observer.copy(detailGeneration = 6L)))
+        val app = uiSource("VortXApp.kt")
+        val callback = app.substringAfter("onAutoWatchConsumed = {").substringBefore("onAutoWatchCancelled = {")
+        assertTrue(callback.substringBefore("val admitted = randomTitlePlayIsCurrent()")
+            .contains("if (randomRequestForDetail.canConsume(pendingRandomTitlePlayRequest))"))
+    }
+
     @Test fun `manual cancellation gates the action and keeps the current detail`() {
         val source = tvSource()
         assertTrue(source.contains("onAutoWatchCancelled = {"))
@@ -152,9 +167,11 @@ class RandomTitlePlayRequestTest {
             !rejection.contains("retireLibraryPlayRoute()") && !rejection.contains("abandonPlaybackRoute()")
     }
 
-    private fun tvSource(): String = listOf(
-            File("src/main/kotlin/com/vortx/android/ui/tv/TvApp.kt"),
-            File("app/src/main/kotlin/com/vortx/android/ui/tv/TvApp.kt"),
-            File("android/app/src/main/kotlin/com/vortx/android/ui/tv/TvApp.kt"),
-        ).firstOrNull(File::isFile)?.readText() ?: error("Could not locate TvApp.kt")
+    private fun tvSource(): String = uiSource("tv/TvApp.kt")
+
+    private fun uiSource(file: String): String = listOf(
+            File("src/main/kotlin/com/vortx/android/ui/$file"),
+            File("app/src/main/kotlin/com/vortx/android/ui/$file"),
+            File("android/app/src/main/kotlin/com/vortx/android/ui/$file"),
+        ).firstOrNull(File::isFile)?.readText() ?: error("Could not locate $file")
 }

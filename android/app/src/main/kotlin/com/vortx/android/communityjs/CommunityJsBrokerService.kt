@@ -42,7 +42,10 @@ class CommunityJsBrokerService : Service() {
                         override fun isCancelled(): Boolean = cancelledFlag.get() || runCatching { callback.isCancelled(token) }.getOrDefault(true)
                     }
                     val envelope = runCatching {
-                        CommunityJsNative.evaluate(host, code, tmdbId, mediaType, settingsJson, season, episode, timeoutMs, memoryLimitBytes)
+                        CommunityJsNative.evaluate(
+                            host, code, tmdbId, mediaType, settingsJson, season, episode, timeoutMs, memoryLimitBytes,
+                            this@CommunityJsBrokerService.assets,
+                        )
                     }.getOrDefault(FAILURE_ENVELOPE)
                     completeSafely(callback, token, communityJsBoundedEnvelope(envelope))
                 }

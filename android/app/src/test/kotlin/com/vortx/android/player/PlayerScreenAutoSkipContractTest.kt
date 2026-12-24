@@ -12,6 +12,14 @@ class PlayerScreenAutoSkipContractTest {
         val screen = source("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt")
 
         assertTrue(screen.contains("AutoSkipCountdownPolicy.advance("))
+        assertTrue(screen.contains("activeSegment?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds)"))
+        assertTrue(screen.contains("skipKindPrefs.registerOnSharedPreferenceChangeListener(listener)"))
+        assertTrue(screen.contains("skipKindPrefs.unregisterOnSharedPreferenceChangeListener(listener)"))
+        for (path in listOf("screens/PlaybackSettingsScreen", "tv/TvSettingsScreen")) {
+            val settings = source("src/main/kotlin/com/vortx/android/ui/$path.kt")
+            assertTrue(settings.contains("autoSkipKinds.copy(intro ="))
+            assertTrue(settings.contains("autoSkipKinds.copy(recap ="))
+        }
         assertTrue(screen.contains("AutoSkipCountdownPolicy.isCurrent("))
         assertTrue(screen.contains("AutoSkipCountdownPolicy.completeIfCurrent("))
         assertTrue(screen.contains("val nextCountdown = autoSkipCountdown.detachedCopy()"))
@@ -125,11 +133,27 @@ class PlayerScreenAutoSkipContractTest {
         assertTrue(screen.contains("SkipSegments.manualTarget(latestSkipSegments"))
     }
 
+    @Test fun onlyChangesToTheCurrentMarkersDelayRestartTheCountdown() {
+        val screen = source("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt")
+        val change = screen.substringAfter("DisposableEffect(autoSkipPreferences,")
+            .substringBefore("autoSkipPreferences.registerOnSharedPreferenceChangeListener")
+        assertTrue(change.contains("activeSkipSegment(latestSkipSegments, positionMs)"))
+        assertTrue(change.contains("fun currentDelay(): Double = active?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds) ?: 0.0"))
+        val previous = change.indexOf("val previousDelay = currentDelay()")
+        assertTrue(previous in 0 until change.indexOf("autoSkipKinds = updated"))
+        assertTrue(previous < change.indexOf("autoSkipDelaySeconds = PlaybackBehaviorSettings.autoSkipDelaySeconds"))
+        val compare = change.indexOf("if (currentDelay() != previousDelay)")
+        assertTrue(compare > change.indexOf("autoSkipKinds = updated"))
+        assertTrue(compare > change.indexOf("autoSkipDelaySeconds = PlaybackBehaviorSettings.autoSkipDelaySeconds"))
+        assertTrue(compare in 0 until change.indexOf("invalidateAutoSkipPending(positionMs)"))
+    }
+
     @Test fun tvDismissalAndCountdownUseTheSameFullMarker() {
         val screen = source("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt")
         assertFalse(screen.contains("dismissedSkipStart"))
         assertTrue(screen.contains("key(playbackSessionKey, engine, skipSeekRevision, visibleSkip.kind)"))
-        assertTrue(screen.contains("remember(playbackSessionKey, visibleSkip?.kind, skipSeekRevision, autoSkipDelaySeconds)"))
+        assertTrue(screen.contains("val visibleSkipDelay = visibleSkip?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds)"))
+        assertTrue(screen.contains("remember(playbackSessionKey, visibleSkip?.kind, skipSeekRevision, visibleSkipDelay)"))
         assertTrue(screen.contains("countdownState.isSuppressed(active)"))
         assertTrue(screen.contains("!autoSkipCountdown.isSuppressed(activeSkip)"))
     }

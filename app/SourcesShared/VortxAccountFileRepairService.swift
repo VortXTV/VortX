@@ -193,7 +193,8 @@ enum VortxAccountFileRepairService {
               let plaintext = VortXSyncCrypto.openDocument(dataKey: context.dataKey,
                 stored: inspection.document, accountId: context.accountID, version: inspection.version),
               try manifest.text("candidatePlaintextSHA256") == digest(plaintext) else { throw Failure.repairedCopyChanged }
-        _ = try VortxProfileOverlayWitness.decodeObject(json: plaintext)
+        guard plaintext.count <= VortxAccountBackupRepair.maximumPlaintextBytes else { throw VortxAccountBackupRepair.Failure.tooLarge }
+        _ = try VortxProfileOverlayWitness.decodeAccountObject(json: plaintext)
         try VortxAccountBackupRepair.requireConservation(original: Exact.Object(originalPlaintext),
                                                         candidate: Exact.Object(plaintext))
         try fence.check()

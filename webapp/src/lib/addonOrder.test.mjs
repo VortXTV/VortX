@@ -54,9 +54,9 @@ const vault = await import("./vault.ts");
 vault.startSessionAuthority();
 const { renderAddons, wireAddons } = await import("../views/addons.ts");
 const { renderBoardShell, loadBoard, disposeFeatured } = await import("../views/board.ts");
-const { renderDiscoverShell, loadDiscover, loadMoreDiscover } = await import("../views/discover.ts");
-const { renderSearchShell, bindSearchForm, loadSearch, loadMoreSearch, updateSearchSuggestions } = await import("../views/search.ts");
-const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
+const { disposeDiscover, renderDiscoverShell, loadDiscover, loadMoreDiscover } = await import("../views/discover.ts");
+const { renderSearchShell, bindSearchForm, disposeSearch, loadSearch, loadMoreSearch, updateSearchSuggestions } = await import("../views/search.ts");
+const { openDetail, closeDetail, handleDetailClick, refreshDesktopSources } = await import("../views/detail.ts");
 const store = await import("./store.ts"), profiles = await import("./profiles.ts");
 const host = document.body.appendChild(document.createElement("main"));
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -117,6 +117,52 @@ beforeEach(() => {
   host.innerHTML="";
 });
 afterEach(() => { closeDetail(); });
+
+// Exercise guest handover before the account cases deliberately retire guest authority.
+test("Live opens the lineup for a guest created in another tab without replacing the owner", async t => {
+  const selectedBefore = profiles.activeProfileId();
+  let next = false;
+  const page = await livePaging(t, [make("Guest", "tv")], async (_, path) =>
+    path.includes("/meta/") ? Response.json({}) : Response.json({ metas: [
+      { type: "tv", id: "station", name: next ? "New station" : "Old station", channelNumber: 7 },
+    ] }));
+  assert.equal(vault.sessionOwner().mode, "guest");
+  const live = await import("../views/live.ts");
+  t.after(live.observeLiveStorage(async () => {
+    if (profiles.selectedStorageProfile()) await page.open();
+  }));
+  const previous = saved.get(rosterKey);
+  const guest = { id: "third", name: "Third", avatar: "🍿", look: {} };
+  t.after(() => {
+    saved.set(selected, selectedBefore);
+    profiles.deleteProfile(guest.id);
+    saved.set(rosterKey, previous);
+  });
+  saved.set(selected, guest.id);
+  for (const invalid of [[...roster, guest, guest], [roster[1], roster[0], guest],
+    [{ ...roster[0], kids: true }, roster[1], guest], [...roster, { ...guest, restricted: true }]]) {
+    saved.set(rosterKey, JSON.stringify(invalid));
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: rosterKey }));
+    await tick();
+    assert.equal(profiles.selectedStorageProfile(), null);
+    assert.equal(profiles.profiles().length, 2, "ambiguous or changed ownership cannot extend the roster");
+  }
+  const appended = JSON.stringify([...JSON.parse(previous), guest]);
+  next = true;
+  saved.set(rosterKey, appended);
+  saved.set(sessionKey, session("other"));
+  try {
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: selected }));
+    assert.equal(profiles.selectedStorageProfile(), null, "a pending account switch cannot extend the local roster");
+  } finally { saved.delete(sessionKey); }
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: selected }));
+  await tick(); await tick();
+  assert.equal(profiles.activeProfileId(), guest.id, "a locally created viewer can take over in the receiving tab");
+  assert.equal(profiles.selectedStorageProfile()?.owner, false);
+  assert.equal(saved.get(rosterKey), appended, "refresh never rewrites the other tab's roster");
+  assert.equal(page.cards()[0].getAttribute("title"), "New station");
+  assert.equal(saved.has("vortx.live.numbers.third"), true);
+});
 
 test("guest orders stay independent on reload with opaque installation IDs, keyboard focus and per-task reset", () => {
   const original = saved.get(installed);
@@ -546,6 +592,613 @@ async function film() {
 }
 const allBackups = () => find('[data-action="all-backups"]');
 
+async function coldDesktop(t, fields = {}, episode = false, additional = []) {
+  const desktop = await import("./desktop.ts");
+  const location = globalThis.location, bridge = Promise.withResolvers(), commands = [];
+  globalThis.location = { ...location, origin: "https://web.vortx.tv" };
+  globalThis.__TAURI__ = { core: { invoke: async command => {
+    commands.push(command);
+    return command === "server_base_url" ? bridge.promise : null;
+  } } };
+  const ready = desktop.primeTorrentServer();
+  globalThis.episodePlays = [];
+  wait("bravo", "charlie");
+  let opened;
+  t.after(async () => {
+    closeDetail();
+    bridge.resolve(null);
+    await ready;
+    await finish("bravo", "charlie");
+    await opened;
+    delete globalThis.__TAURI__;
+    globalThis.location = location;
+    assert.deepEqual(commands, ["server_base_url"]);
+  });
+  streamReply = id => Response.json({ streams: id === "alpha"
+    ? [{ name: "Movie 1080p", infoHash: "a".repeat(40), fileIdx: 0, ...fields }, ...additional] : [direct(id)] });
+  if (episode) {
+    await openDetail(host, base, "series", "tt123", null);
+    opened = handleDetailClick(find('[data-action="open-episode"]'));
+    await tick();
+  } else await film();
+  assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+  if (!additional.length) assert.equal(find('[data-action="play-best"]'), null);
+  return async (supported = true) => {
+    bridge.resolve({ contract: 1, base: "http://127.0.0.1:48223",
+      methods: supported ? ["mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative", "mpv_status"] : [] });
+    assert.equal(await ready, supported);
+    refreshDesktopSources();
+    assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+    assert.equal(requests.some(([, path]) => path.endsWith("/create")), false);
+    assert.equal(episodePlays.length, 0);
+  };
+}
+
+for (const [reason, fields, episode] of [
+  ["bad hash", { infoHash: "bad" }],
+  ["negative index", { fileIdx: -1 }],
+  ["out-of-range index", { fileIdx: 4096 }],
+  ["movie sample", { behaviorHints: { filename: "sample.mkv" } }],
+  ["missing episode index", { fileIdx: undefined }, true],
+  ["wrong episode", { behaviorHints: { filename: "Show.S01E02.mkv" } }, true],
+]) {
+  test("desktop preview leaves the next provider eligible after " + reason, async t => {
+    const wake = await coldDesktop(t, fields, episode);
+    await wake();
+    assert.equal(!!find('[data-action="play-best"]'), false);
+    await finish("bravo");
+    await handleDetailClick(find('[data-action="toggle-sources"]'));
+    assert.equal(find('[data-action="play-stream"]')?.dataset.base, B.transportUrl);
+    assert.match(host.textContent, /Still finding more sources/);
+    assert.equal(episodePlays.length, 0);
+  });
+}
+
+for (const episode of [false, true]) {
+  test("desktop preview allows a checkable " + (episode ? "episode" : "unindexed movie"), async t => {
+    const wake = await coldDesktop(t, episode ? { fileIdx: 1 } : { fileIdx: undefined }, episode);
+    await wake();
+    assert.ok(find('[data-action="play-best"]'));
+    assert.match(host.textContent, /Still finding more sources/);
+  });
+}
+
+test("desktop cold start exposes the waiting torrent before a slow sibling without starting it", async t => {
+  const wake = await coldDesktop(t);
+  await wake();
+  assert.ok(find('[data-action="play-best"]'));
+  assert.match(host.textContent, /Still finding more sources/);
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.equal(find('[data-action="play-stream"]')?.dataset.base, A.transportUrl);
+  await finish("charlie", "bravo");
+  assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), base.map(a => a.transportUrl));
+  assert.doesNotMatch(host.textContent, /Still finding/);
+  assert.equal(episodePlays.length, 0);
+});
+
+test("desktop cold start checks the chosen file only on a click and keeps conflicting quality behind confirmation", async t => {
+  const wake = await coldDesktop(t);
+  await wake();
+  const original = globalThis.fetch, checks = [], infoHash = "a".repeat(40);
+  globalThis.fetch = async (url, init) => {
+    if (!url.endsWith("/create")) return original(url, init);
+    checks.push([url, init.method]);
+    const response = Response.json({ infoHash, files: [{ name: "Movie.720p.mp4", length: 1000000 }] });
+    return Object.defineProperty(response, "url", { value: url });
+  };
+  t.after(() => { globalThis.fetch = original; });
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  await handleDetailClick(find('[data-action="play-stream"]'));
+  assert.deepEqual(checks, [[`http://127.0.0.1:48223/${infoHash}/create`, "POST"]]);
+  await finish("bravo", "charlie");
+  const confirm = find('[data-action="choose-movie-file"]');
+  assert.ok(confirm);
+  await handleDetailClick(find('[data-action="cancel-torrent-file"]'));
+  assert.equal(find('[data-action="choose-movie-file"]'), null);
+  await handleDetailClick(confirm);
+  assert.equal(checks.length, 1);
+  assert.equal(episodePlays.length, 0);
+});
+
+test("desktop preview keeps the visible direct choice when the same provider also offers a torrent", async t => {
+  const { getSettings, updateSettings } = await import("./settings.ts");
+  const prior = getSettings().sourceOrder;
+  updateSettings({ sourceOrder: ["torrent", "debrid", "usenet", "direct"] });
+  t.after(() => updateSettings({ sourceOrder: prior }));
+  const directMovie = { name: "Film 720p", url: "https://media.invalid/alpha.mp4" };
+  const wake = await coldDesktop(t, {}, false, [directMovie]);
+  const watch = find('[data-action="play-best"]');
+  assert.ok(watch);
+  assert.match(watch.textContent, /720p/);
+  await wake();
+  assert.equal(find('[data-action="play-best"]'), watch);
+  await handleDetailClick(watch);
+  assert.equal(requests.some(([, path]) => path.endsWith("/create")), false);
+  assert.equal(episodePlays[0]?.fallbacks[0], directMovie.url);
+});
+
+test("desktop cold start retains a direct preview selected while another provider is pending", async t => {
+  const wake = await coldDesktop(t);
+  await finish("bravo");
+  const watch = find('[data-action="play-best"]');
+  assert.ok(watch);
+  await wake();
+  assert.equal(find('[data-action="play-best"]'), watch);
+  await handleDetailClick(watch);
+  await finish("charlie");
+  assert.equal(episodePlays.length, 1);
+  assert.equal(episodePlays[0].fallbacks[0], direct("bravo").url);
+  assert.equal(requests.some(([, path]) => path.endsWith("/create")), false);
+});
+
+for (const reason of ["Back", "profile switch", "removed add-on", "failed capability", "new filter", "protected reply"]) {
+  test("desktop cold start cannot publish a waiting torrent after " + reason, async t => {
+    const wake = await coldDesktop(t, reason === "protected reply" ? { drm: true } : {});
+    if (reason === "Back") closeDetail();
+    if (reason === "removed add-on") allow([B, C]);
+    if (reason === "profile switch") {
+      saved.set(selected, "two");
+      window.dispatchEvent(Object.assign(new Event("storage"), { key: selected }));
+    }
+    if (reason === "new filter") {
+      const { getSettings, updateSettings } = await import("./settings.ts");
+      const prior = getSettings().directLinksOnly;
+      updateSettings({ directLinksOnly: true });
+      t.after(() => updateSettings({ directLinksOnly: prior }));
+    }
+    await wake(reason !== "failed capability");
+    assert.equal(find('[data-action="play-best"]'), null);
+    assert.equal(find('[data-action="toggle-sources"]'), null);
+  });
+}
+
+test("the first useful stream can play before the last response and late arrivals cannot replace its listing", async () => {
+  globalThis.episodePlays = [];
+  wait("bravo", "charlie");
+  streamReply = id => Response.json({ streams: [direct(id)] });
+  try {
+    await film();
+    assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+    assert.match(host.textContent, /Still finding more sources/);
+    await handleDetailClick(find('[data-action="toggle-sources"]'));
+    const early = find('[data-action="play-stream"]');
+    assert.equal(early?.dataset.base, A.transportUrl);
+    await handleDetailClick(early);
+    assert.equal(episodePlays.length, 1);
+    assert.equal(episodePlays[0].fallbacks[0], direct("alpha").url);
+    assert.equal(episodePlays[0].subtitleChoiceCurrent(), true);
+  } finally { await finish("bravo", "charlie"); }
+  assert.equal(episodePlays.length, 1);
+  assert.equal(episodePlays[0].subtitleChoiceCurrent(), true);
+  assert.doesNotMatch(host.textContent, /Still finding/);
+  assert.equal(find('[data-action="refresh-sources"]').disabled, false);
+});
+
+test("a late higher-priority provider restores the final order without moving focus to another file", async () => {
+  globalThis.episodePlays = [];
+  const delayed = Promise.withResolvers();
+  let preview;
+  streamReply = async id => {
+    if (id === "alpha") await delayed.promise;
+    return Response.json({ streams: id === "charlie" ? [] : [direct(id)] });
+  };
+  try {
+    await film();
+    preview = find('[data-action="play-best"]');
+    assert.ok(preview);
+    await handleDetailClick(find('[data-action="toggle-sources"]'));
+    const early = find('[data-action="play-stream"]');
+    assert.equal(early?.dataset.base, B.transportUrl);
+    early.focus();
+  } finally { delayed.resolve(); await tick(); }
+  assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), [A.transportUrl, B.transportUrl]);
+  assert.equal(document.activeElement.dataset.base, B.transportUrl);
+  assert.match(retrySource(2).textContent, /no sources/i);
+  assert.doesNotMatch(host.textContent, /Still finding/);
+  await handleDetailClick(preview);
+  assert.equal(episodePlays.length, 0, "a retired Watch press cannot select a different file");
+  await handleDetailClick(find('[data-action="play-best"]'));
+  assert.equal(episodePlays[0].fallbacks[0], direct("alpha").url);
+});
+
+test("filtered and protected-only replies cannot occupy the early playable slot", async () => {
+  const { getSettings, updateSettings } = await import("./settings.ts");
+  const old = getSettings().hideWords;
+  wait("bravo", "charlie");
+  streamReply = id => Response.json({ streams: id === "alpha" ? [
+    { ...direct(id), name: "1080p avoid" }, { ...direct(id), drm: true },
+  ] : [direct(id)] });
+  try {
+    updateSettings({ hideWords: "avoid" });
+    await film();
+    assert.equal(find('[data-action="toggle-sources"]'), null);
+    await finish("bravo");
+    await handleDetailClick(find('[data-action="toggle-sources"]'));
+    assert.equal(find('[data-action="play-stream"]')?.dataset.base, B.transportUrl);
+  } finally {
+    await finish("bravo", "charlie");
+    updateSettings({ hideWords: old });
+  }
+});
+
+test("closing Detail aborts active stream reads and retires queued installations before dispatch", async t => {
+  const all = [...base, make("Delta"), make("Echo"), make("Foxtrot")];
+  allow(all);
+  const original = globalThis.fetch, signals = [], delayed = Promise.withResolvers();
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname.includes("/stream/")) {
+      signals.push(init.signal);
+      await delayed.promise;
+    }
+    return original(url, init);
+  };
+  try {
+    await openDetail(host, all, "movie", "tt123", null);
+    assert.equal(signals.length, 4);
+    closeDetail();
+    assert.ok(signals.every(signal => signal.aborted));
+  } finally { delayed.resolve(); await tick(); }
+  assert.equal(signals.length, 4);
+  assert.equal(find('[data-action="play-best"]'), null);
+});
+
+test("a primary result is usable while backups run, and changing viewer retires it and the pending wave", async () => {
+  useBackups(3);
+  wait("bravo");
+  try {
+    await film();
+    assert.deepEqual(streamHosts(), ["alpha", "charlie", "bravo"]);
+    assert.ok(find('[data-action="play-best"]'));
+    saved.set(selected, "two");
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: selected }));
+  } finally { await finish("bravo"); }
+  assert.equal(find('[data-action="play-best"]'), null);
+  assert.equal(find('[data-action="toggle-sources"]'), null);
+});
+
+// Reading the final DOM alone misses an intermediate page built with the last episode's rows.
+function recordEpisodeRenders(t) {
+  const draws = [];
+  const property = Object.getOwnPropertyDescriptor(dom.FakeElement.prototype, "innerHTML");
+  Object.defineProperty(host, "innerHTML", {
+    configurable: true, get: property.get,
+    set(html) {
+      draws.push(html);
+      property.set.call(this, html);
+    },
+  });
+  t.after(() => { delete host.innerHTML; });
+  return draws;
+}
+
+test("opening an episode goes straight to loading without drawing an empty result first", async t => {
+  await openDetail(host, base, "series", "tt123", null);
+  await tick();
+  const draws = recordEpisodeRenders(t);
+  wait("alpha", "bravo", "charlie");
+  const opened = handleDetailClick(find('[data-action="open-episode"]'));
+  try {
+    assert.equal(draws.some(html => html.includes("No playable sources")), false);
+    assert.equal(draws.length, 1);
+    assert.match(draws[0], /Finding the best source/);
+  } finally {
+    await finish("alpha", "bravo", "charlie");
+    await opened;
+  }
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+for (const prepared of [false, true]) {
+  test((prepared ? "pending" : "cold") + " Next never draws a new episode with the previous episode's Watch choice", async t => {
+    globalThis.episodePlays = [];
+    streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });
+    await openDetail(host, base, "series", "tt123", null);
+    await handleDetailClick(find('[data-action="open-episode"]'));
+    await handleDetailClick(find('[data-action="play-best"]'));
+    const [play] = episodePlays;
+    play.continuity.measured(1920, 1080);
+    requests.length = 0;
+    wait("alpha", "bravo", "charlie");
+    try {
+      if (prepared) { play.onPrepareNextEpisode(); await tick(); }
+      const draws = recordEpisodeRenders(t);
+      play.onNextEpisode();
+      assert.equal(draws.some(html => html.includes('data-action="play-best"')), false);
+      assert.equal(draws.length, 1);
+      assert.match(draws[0], /Finding the best source/);
+      assert.equal(episodePlays.length, 1);
+    } finally { await finish("alpha", "bravo", "charlie"); }
+    assert.equal(episodePlays.length, 2);
+    assert.equal(episodePlays[1].fallbacks[0], direct("alpha", 2).url);
+    assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+  });
+}
+
+for (const preparing of [false, true]) {
+  test((preparing ? "pending" : "cold") + " Next can use the watched installation before unrelated providers finish", async () => {
+    globalThis.episodePlays = [];
+    streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });
+    await openDetail(host, base, "series", "tt123", null);
+    await handleDetailClick(find('[data-action="open-episode"]'));
+    await handleDetailClick(find('[data-action="play-best"]'));
+    const [play] = episodePlays;
+    play.continuity.measured(1920, 1080);
+    requests.length = 0;
+    wait("bravo", "charlie");
+    try {
+      if (preparing) { play.onPrepareNextEpisode(); await tick(); }
+      assert.equal(episodePlays.length, 1);
+      play.onNextEpisode();
+      await tick();
+      assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
+    } finally { await finish("bravo", "charlie"); }
+    assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+    assert.equal(episodePlays.length, 2);
+    assert.equal(episodePlays[1].subtitleChoiceCurrent(), true);
+  });
+}
+
+async function watchFirstEpisode(providers = base) {
+  globalThis.episodePlays = [];
+  streamReply = id => Response.json({ streams: [direct(id, 1)] });
+  await openDetail(host, providers, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="play-best"]'));
+  const [play] = episodePlays;
+  assert.equal(play.fallbacks[0], direct("alpha", 1).url);
+  play.continuity.measured(1920, 1080);
+  requests.length = 0;
+  streamReply = id => Response.json({ streams: [direct(id, 2)] });
+  return play;
+}
+
+for (const prepared of [false, true]) {
+  test("the six-minute preload uses the watched reply " +
+    (prepared ? "already received while the rest load" : "as soon as it arrives"), async () => {
+    const play = await watchFirstEpisode();
+    wait("alpha", "bravo", "charlie");
+    try {
+      if (prepared) {
+        play.onPrepareNextEpisode();
+        await finish("alpha");
+      }
+      let offer;
+      const reading = play.onPreloadNextEpisode().then(value => { offer = value; });
+      if (!prepared) await finish("alpha");
+      await tick();
+      assert.equal(offer?.url, direct("alpha", 2).url);
+      assert.ok(offer.current());
+      assert.equal(episodePlays.length, 1);
+      await reading;
+      if (prepared) {
+        await finish("bravo", "charlie");
+        assert.ok(offer.current(), "the final ordered result retains that object");
+      }
+      let validAtHandoff;
+      episodePlays.push = function (options) {
+        validAtHandoff = offer.current();
+        return Array.prototype.push.call(this, options);
+      };
+      play.onNextEpisode();
+      await tick();
+      assert.equal(episodePlays.length, 2);
+      assert.ok(validAtHandoff, "the actual transfer can take the waiting video");
+      assert.equal(episodePlays[1].preloadedRow, offer.row);
+      assert.equal(episodePlays[1].fallbacks[0], offer.url);
+      assert.equal(offer.current(), false);
+      if (prepared) {
+        assert.equal(episodePlays[1].onShowSources(), true);
+        assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), base.map(a => a.transportUrl));
+      }
+    } finally { await finish("alpha", "bravo", "charlie"); }
+    assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+  });
+}
+
+test("a matched preload cannot survive a profile change or a higher decoded floor", async () => {
+  for (const profile of [false, true]) {
+    const play = await watchFirstEpisode();
+    wait("bravo", "charlie");
+    try {
+      let offer;
+      void play.onPreloadNextEpisode().then(value => { offer = value; });
+      await tick();
+      assert.ok(offer?.current());
+      if (profile) saved.set(selected, "two");
+      else play.continuity.measured(3840, 2160);
+      assert.equal(offer.current(), false);
+    } finally { await finish("bravo", "charlie"); }
+    assert.equal(episodePlays.length, 1);
+    closeDetail();
+  }
+});
+
+test("early preload waits for the exact installation and rejects changed, protected and lower releases", async () => {
+  for (const mismatch of [
+    { name: "720p English H.264 AAC" }, { drm: "widevine" }, { behaviorHints: { bingeGroup: "different" } },
+    { url: direct("alpha", 1).url }, { behaviorHints: { bingeGroup: "same", notWebReady: true } },
+  ]) {
+    const play = await watchFirstEpisode();
+    streamReply = id => Response.json({ streams: [{ ...direct(id, 2), ...(id === "alpha" ? mismatch : {}) }] });
+    wait("alpha", "charlie");
+    try {
+      let offer;
+      const reading = play.onPreloadNextEpisode().then(value => { offer = value; });
+      await tick();
+      assert.equal(offer, undefined, "bravo alone is ineligible");
+      await finish("alpha");
+      assert.ok(!offer);
+      await finish("charlie");
+      await reading;
+      assert.equal(offer, null);
+      assert.equal(episodePlays.length, 1);
+    } finally { await finish("alpha", "charlie"); }
+    closeDetail();
+  }
+});
+
+for (const [reason, resource, preload] of [
+  ["movie-only", { name: "stream", types: ["movie"] }, false],
+  ["different ID prefix", { name: "stream", types: ["series"], idPrefixes: ["tmdb:"] }, true],
+]) {
+  test("Next skips the wait for unrelated providers when the configured backup cannot serve this episode: " + reason, async () => {
+    useBackups(1);
+    const provider = { ...B, manifest: { ...B.manifest, resources: ["meta", resource] } };
+    const play = await watchFirstEpisode([A, provider, C]);
+    wait("charlie");
+    try {
+      let offer;
+      if (preload) {
+        void play.onPreloadNextEpisode().then(value => { offer = value; });
+        await tick();
+        assert.equal(offer?.url, direct("alpha", 2).url);
+        assert.ok(offer.current());
+      }
+      play.onNextEpisode();
+      await tick();
+      assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
+      if (offer) assert.equal(episodePlays[1].preloadedRow, offer.row);
+    } finally { await finish("charlie"); }
+    assert.equal(episodePlays.length, 2);
+    assert.deepEqual(streamHosts(), ["alpha", "charlie"]);
+  });
+}
+
+test("Next retains all installations in order when the watched backup finishes last and no primary serves the episode", async () => {
+  show(); pick("stream"); backup(0); backup(2);
+  const play = await watchFirstEpisode([A, withPrefix(B, "tmdb:"), C]);
+  wait("alpha");
+  try {
+    play.onNextEpisode();
+    await tick();
+    assert.equal(episodePlays.length, 1, "the other installation cannot stand in for the watched one");
+  } finally { await finish("alpha"); }
+  assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
+  assert.equal(episodePlays[1].onShowSources(), true);
+  assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), [A.transportUrl, C.transportUrl]);
+});
+
+test("an inactive backup cannot revive a watched reply for a retired viewer", async () => {
+  useBackups();
+  const play = await watchFirstEpisode([A, withPrefix(B, "tmdb:"), C]);
+  wait("alpha", "charlie");
+  try {
+    const offer = play.onPreloadNextEpisode();
+    await tick();
+    saved.set(selected, "two");
+    await finish("alpha");
+    closeDetail();
+    await finish("charlie");
+    assert.equal(await offer, null);
+    assert.equal(episodePlays.length, 1);
+    assert.deepEqual(streamHosts(), ["alpha", "charlie"]);
+  } finally { await finish("alpha", "charlie"); }
+});
+
+test("preload still waits for the configured primary wave with backup providers", async () => {
+  useBackups(1);
+  const play = await watchFirstEpisode();
+  wait("charlie");
+  try {
+    let offer;
+    const reading = play.onPreloadNextEpisode().then(value => { offer = value; });
+    await tick();
+    assert.equal(offer, undefined);
+    await finish("charlie");
+    await reading;
+    assert.ok(offer?.current());
+    assert.deepEqual(streamHosts(), ["alpha", "charlie"]);
+  } finally { await finish("charlie"); }
+});
+
+test("leaving Detail retires pending preload and a later reply with the same URL", async () => {
+  const play = await watchFirstEpisode();
+  wait("alpha", "charlie");
+  const reading = play.onPreloadNextEpisode();
+  await tick();
+  closeDetail();
+  await finish("alpha", "charlie");
+  assert.equal(await reading, null);
+  assert.equal(episodePlays.length, 1);
+});
+
+test("Next gives the watched installation a slot even behind four slow providers", async () => {
+  const last = make("Echo"), list = [...base, make("Delta"), last];
+  allow(list);
+  globalThis.episodePlays = [];
+  streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });
+  await openDetail(host, list, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  await handleDetailClick(host.querySelectorAll(".stream").find(row => row.dataset.base === last.transportUrl));
+  const [play] = episodePlays;
+  assert.equal(play.fallbacks[0], direct("echo", 1).url);
+  play.continuity.measured(1920, 1080);
+  requests.length = 0;
+  const slow = ["alpha", "bravo", "charlie", "delta"];
+  wait(...slow);
+  try {
+    play.onNextEpisode();
+    await tick();
+    assert.equal(episodePlays[1]?.fallbacks[0], direct("echo", 2).url);
+  } finally { await finish(...slow); }
+  assert.equal(streamHosts().filter(id => id === "echo").length, 1);
+  assert.equal(episodePlays.length, 2);
+});
+
+test("when the watched provider finishes last, Next retains the complete list in saved order", async () => {
+  globalThis.episodePlays = [];
+  streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });
+  await openDetail(host, base, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="play-best"]'));
+  const [play] = episodePlays;
+  play.continuity.measured(1920, 1080);
+  wait("alpha");
+  play.onNextEpisode();
+  await tick();
+  await finish("alpha");
+  assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
+  assert.equal(episodePlays[1].onShowSources(), true);
+  assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), base.map(addon => addon.transportUrl));
+});
+
+for (const reason of ["different release", "lower picture", "protected", "changed picture", "viewer left"]) {
+  test("a pending Next cannot start early (" + reason + ")", async () => {
+    globalThis.episodePlays = [];
+    streamReply = (id, path) => {
+      const next = path.endsWith(":2.json");
+      const row = direct(id, next ? 2 : 1);
+      if (next && id === "alpha") {
+        if (reason === "different release") row.behaviorHints.bingeGroup = "new-edition";
+        if (reason === "lower picture") row.name = row.name.replace("1080p", "720p");
+        if (reason === "protected") row.drm = true;
+      }
+      return Response.json({ streams: [row] });
+    };
+    await openDetail(host, base, "series", "tt123", null);
+    await handleDetailClick(find('[data-action="open-episode"]'));
+    await handleDetailClick(find('[data-action="play-best"]'));
+    const [play] = episodePlays;
+    play.continuity.measured(1920, 1080);
+    wait("bravo", "charlie");
+    try {
+      play.onPrepareNextEpisode();
+      await tick();
+      if (reason === "changed picture") play.continuity.measured(3840, 2160);
+      if (reason === "viewer left") saved.set(selected, "two");
+      play.onNextEpisode();
+      await tick();
+      assert.equal(episodePlays.length, 1);
+    } finally {
+      closeDetail();
+      await finish("bravo", "charlie");
+    }
+    assert.equal(episodePlays.length, 1);
+  });
+}
+
 test("backup roles belong to the exact installation, viewer and stream task alone", async () => {
   const other = make("Alpha");other.transportUrl="https://second.invalid/private/manifest.json";
   const list=[A,other,B];allow(list);show(list);
@@ -684,9 +1337,9 @@ for (const mode of ["matching","wrong episode","provider change","no measurement
     const expected=mode==="matching"?["alpha","charlie"]:["alpha","charlie","bravo"];
     assert.deepEqual(streamHosts(),expected);
     play.onNextEpisode();await tick();await tick();
-    const relisted = mode === "provider change";
+    const relisted = ["provider change", "wrong episode", "conflicting labels"].includes(mode);
     assert.deepEqual(streamHosts(), relisted ? [...expected, ...expected] : expected);
-    if (relisted) assert.equal(episodePlays.length, 1, "re-finding cannot relax the release requirement");
+    if (relisted) assert.equal(episodePlays.length, 1, "re-finding cannot relax the episode or release requirements");
     if (mode==="matching") {
       assert.equal(episodePlays[1]?.item.resumeId,"tt123:1:2");
       assert.ok(allBackups());
@@ -883,18 +1536,18 @@ test("a playing channel uses its admitted guide order and opens only adjacent de
   globalThis.fetch = async (url, init) => {
     if (String(url).includes("/meta/tv/centre") && location.hash === "#/live") {
       const start = Math.floor(Date.now() / 1000) * 1000;
-      return Response.json({ meta:{ id:"centre", type:"tv", videos:[
+      return guideReply(url, { id:"centre", type:"tv", videos:[
         { id:"news", title:"Headlines", released:new Date(start - 60000).toISOString() },
         { id:"weather", title:"Weather", released:new Date(start + 60000).toISOString() },
-      ] } });
+      ] });
     }
     if (String(url).includes("/meta/tv/next%2Fone")) {
       requests.push(["guide", "schedule"]);
       const start = Math.floor(Date.now() / 1000) * 1000;
-      return Response.json({ meta:{ id:"next/one", type:"tv", videos:[
+      return guideReply(url, { id:"next/one", type:"tv", videos:[
         { id:"noon", title:"Noon bulletin", released:new Date(start - 60000).toISOString().replace(".000Z", ".0001Z") },
         { id:"next", title:"Forecast", released:new Date(start + 60000).toISOString() },
-      ] } });
+      ] });
     }
     if (!String(url).includes("/catalog/")) return original(url, init);
     return Response.json({ metas: [
@@ -1034,6 +1687,91 @@ test("a persistently failing source cannot strand a healthy Search cursor", asyn
   } finally { globalThis.fetch = fetch; }
 });
 
+test("required-only Search admits only satisfiable catalogues and keeps declared paging", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { catalogPages, searchableRefs } = await import("./addon.ts");
+  const cases = JSON.parse(readFileSync(new URL("../../../tests/fixtures/catalog-required-search.json", import.meta.url), "utf8"));
+  const addon = make("Alpha");
+  for (const def of cases.catalogs) {
+    addon.manifest.catalogs = [def];
+    const [ref] = searchableRefs([addon], ["movie"], "bird");
+    assert.equal(!!ref, cases.search.includes(def.id), def.id);
+    if (!ref) continue;
+    const cursor = catalogPages(ref, "bird");
+    requests.length = 0;
+    await cursor.read(() => true);
+    assert.equal(cursor.done, !cases.pageable.includes(def.id));
+    await cursor.read(() => true);
+    const basePath = "/secret-Alpha/catalog/movie/" + def.id + "/search=bird";
+    assert.deepEqual(requests.map(([, path]) => path), cases.pageable.includes(def.id)
+      ? [basePath + ".json", basePath + "&skip=2.json"] : [basePath + ".json"]);
+  }
+});
+
+test("required-only Search picks a provider by option value and never moves its continuation", async () => {
+  const primary = make("Alpha"), fallback = make("Bravo");
+  primary.manifest.catalogs[0].extra = [{ name: "search", options: ["owl"] }];
+  fallback.manifest.catalogs[0].extra = [{ name: "skip", options: ["2"] }];
+  const addons = [primary, fallback];
+  allow(addons);
+  renderSearchShell(host, "bird");
+  await updateSearchSuggestions(addons, "bird");
+  await loadSearch(addons, "bird", false);
+  await loadMoreSearch();
+  await loadMoreSearch();
+  const first = ["bravo", "/secret-Bravo/catalog/movie/Bravo/search=bird.json"];
+  assert.deepEqual(requests, [first, first, ["bravo", "/secret-Bravo/catalog/movie/Bravo/search=bird&skip=2.json"]]);
+  assert.doesNotMatch(find("#search-more-wrap").textContent, /Load more/);
+  await loadSearch(addons, "owl", false);
+  assert.deepEqual(requests.at(-1), ["alpha", "/secret-Alpha/catalog/movie/Alpha/search=owl.json"]);
+});
+
+test("a query outside the installed catalogue options offers a different search", async () => {
+  const provider = make("Alpha");
+  provider.manifest.catalogs[0].extra = [{ name: "search", options: ["owl"] }];
+  allow([provider]);
+  renderSearchShell(host, "bird");
+  await loadSearch([provider], "bird", false);
+  assert.match(find("#search-grid").textContent, /try a different search/i);
+  await loadSearch([], "bird", false);
+  assert.match(find("#search-grid").textContent, /add one on the add-ons page/i);
+  assert.deepEqual(requests, []);
+});
+
+test("required-only Search direct reads reject absent and disallowed values", async () => {
+  const { catalogPages, fetchSearchPage } = await import("./addon.ts");
+  const addon = make("Alpha");
+  const ref = { addon, def: { id: "legacy", type: "movie", extraRequired: ["search"] } };
+  assert.deepEqual(await fetchSearchPage(ref, "bird", 2), []);
+  ref.def.extra = [{ name: "search", options: ["bird"] }, { name: "skip", options: ["2"] }];
+  assert.deepEqual(await fetchSearchPage(ref, "owl"), []);
+  assert.deepEqual(await fetchSearchPage(ref, "bird", 3), []);
+  assert.equal(await catalogPages(ref, "owl").read(() => true), null);
+  assert.deepEqual(requests, []);
+  await fetchSearchPage(ref, "bird", 2);
+  assert.deepEqual(requests, [["alpha", "/secret-Alpha/catalog/movie/legacy/search=bird&skip=2.json"]]);
+});
+
+test("required-only movie Search remains visible beside a browsable series feed", async () => {
+  const movie = make("Alpha"), series = make("Bravo", "series");
+  movie.manifest.catalogs[0] = { id: "required", type: "movie", extraRequired: ["search"] };
+  delete series.manifest.catalogs[0].extraSupported;
+  const addons = [movie, series];
+  allow(addons);
+  show(addons);
+  assert.deepEqual(names(), ["Bravo"]);
+  pick("search");
+  assert.deepEqual(names(), ["Alpha"]);
+  renderSearchShell(host, "bird");
+  requests.length = 0;
+  await loadSearch(addons, "  ", false);
+  assert.deepEqual(requests, []);
+  await loadSearch(addons, "bird", false);
+  assert.deepEqual(requests, [["alpha", "/secret-Alpha/catalog/movie/required/search=bird.json"]]);
+  assert.equal(find("#search-grid").querySelectorAll("a").length, 2);
+  assert.doesNotMatch(find("#search-more-wrap").textContent, /Load more/);
+});
+
 test("Search will not issue a partial request to a catalogue that also requires genre", async () => {
   const { searchableRefs } = await import("./addon.ts");
   const primary = make("required");
@@ -1044,6 +1782,36 @@ test("Search will not issue a partial request to a catalogue that also requires 
   delete catalogue.extraRequired;
   catalogue.extra = [{ name: "genre", isRequired: true }];
   assert.deepEqual(searchableRefs([primary, fallback], ["movie"]).map(ref => ref.addon), [fallback]);
+});
+
+test("an explicit empty genre list blocks reads and retires held recommendations", async () => {
+  const { fetchSimilar, fetchTopPicks } = await import("./addon.ts");
+  const provider = make("Alpha");
+  const extra = { name: "genre", options: [] };
+  provider.manifest.catalogs[0].extra = [extra];
+  provider.manifest.catalogs[0].extraSupported = ["genre"];
+  const meta = { id: "tt123", type: "movie", name: "Film", genres: ["Drama"] };
+  const read = () => fetchSimilar(meta, [provider], {
+    signal: new AbortController().signal, current: () => true, owner: url => url === provider.transportUrl,
+  });
+  assert.deepEqual(await read(), []);
+  assert.equal(requests.length, 0, "a legacy name does not override empty options");
+  await fetchTopPicks([provider], [meta], new Set(), () => true, () => {}, {
+    signal: new AbortController().signal, current: () => true, owner: url => url === provider.transportUrl,
+  });
+  assert.equal(requests.length, 0, "an ineligible seed must not start a metadata request");
+
+  extra.options = ["Drama"];
+  wait("alpha");
+  const held = read();
+  try {
+    await tick();
+    assert.equal(requests.length, 1);
+    extra.options = [];
+  } finally { await finish("alpha"); }
+  assert.deepEqual(await held, [], "options were withdrawn while the response was pending");
+  delete extra.options;
+  assert.equal((await read()).length, 2, "an omitted option list still accepts the genre");
 });
 
 test("Detail recommendations require the installed genre catalogue, and retire with its grant", async () => {
@@ -1167,7 +1935,116 @@ test("catalogue and stream readers share four slots and a retired queued owner s
 
 const retrySource = index => find(`[data-action="retry-provider"][data-provider="${index}"]`);
 
-test("Detail distinguishes a failed provider from no results and retries only that installation", async () => {
+test("leaving Home releases four blocked rails for Detail and retires the queued rail", async t => {
+  const list = [...base, make("Delta"), make("Echo")];
+  allow(list);
+  const original = globalThis.fetch, gate = Promise.withResolvers(), signals = [];
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname.includes("/catalog/")) {
+      const { signal } = init;
+      signals.push(signal);
+      await Promise.race([gate.promise, new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      })]);
+    }
+    return original(url, init);
+  };
+  const board = loadBoard(list, renderBoardShell(host, list));
+  try {
+    assert.equal(signals.length, 4);
+    disposeFeatured();
+    await film();
+    assert.ok(find('[data-action="play-best"]'), "Watch is available before any old Home reply");
+    assert.ok(signals.every(signal => signal.aborted));
+    assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+  } finally {
+    gate.resolve();
+    await board;
+    await tick();
+  }
+  assert.equal(signals.length, 4);
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+test("replacing Home cancels its stalled body without cancelling another reader of the same catalogue", async t => {
+  const { catalogPages } = await import("./addon.ts");
+  const original = globalThis.fetch, gate = Promise.withResolvers(), signals = [];
+  t.after(() => { disposeFeatured(); globalThis.fetch = original; });
+  let body, cancelled = false;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname.includes("/catalog/")) {
+      signals.push(init.signal);
+      if (signals.length === 1) return new Response(new ReadableStream({
+        start(controller) { body = controller; },
+        cancel() { cancelled = true; },
+      }));
+      if (signals.length === 2) await gate.promise;
+    }
+    return original(url, init);
+  };
+  const first = loadBoard([A], renderBoardShell(host, [A]));
+  const other = catalogPages({ addon: A, def: A.manifest.catalogs[0] }).read(() => true);
+  try {
+    await tick();
+    await loadBoard([A], renderBoardShell(host, [A]));
+    assert.equal(cancelled, true);
+    assert.deepEqual(signals.map(signal => signal.aborted), [true, false, false]);
+  } finally {
+    if (!cancelled) body.close();
+    gate.resolve();
+    await first;
+  }
+  assert.equal((await other).length, 2);
+  assert.match(find("#rail-body-0").innerHTML, /alpha/);
+});
+
+test("an aborted catalogue read leaves the same page available for retry", async () => {
+  const { catalogPages } = await import("./addon.ts");
+  const cursor = catalogPages({ addon: A, def: A.manifest.catalogs[0] });
+  const controller = new AbortController();
+  const read = cursor.read(() => true, controller.signal);
+  controller.abort();
+  assert.equal(await read, null);
+  assert.equal(cursor.failed, false);
+  assert.equal((await cursor.read(() => true)).length, 2);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1], requests[0]);
+});
+
+test("a foreground listing takes the next free reader ahead of a waiting catalogue without increasing the cap", async t => {
+  const { catalogPages } = await import("./addon.ts");
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  const events = [], gates = Array.from({ length: 5 }, () => Promise.withResolvers());
+  let i = 0;
+  globalThis.fetch = async (url, init) => {
+    const kind = new URL(url).pathname.match(/\/(catalog|stream)\//)?.[1];
+    if (kind) events.push(kind);
+    if (kind === "catalog") await gates[i++].promise;
+    return original(url, init);
+  };
+  const reads = gates.map(() => catalogPages({ addon: A, def: A.manifest.catalogs[0] }).read(() => true));
+  try {
+    await film();
+    assert.deepEqual(events, Array(4).fill("catalog"));
+    gates[0].resolve();
+    await tick();
+    assert.equal(events[4], "stream");
+    assert.ok(find('[data-action="play-best"]'));
+  } finally {
+    for (const gate of gates) gate.resolve();
+    await Promise.all(reads);
+  }
+});
+
+test("Detail distinguishes a failed provider from no results and retries only that installation", async t => {
+  const original = globalThis.fetch, reads = [];
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = (url, init) => {
+    if (String(url).includes("/stream/")) reads.push(init?.cache);
+    return original(url, init);
+  };
   globalThis.episodePlays = [];
   streamReply = id => id === "alpha" ? new Response("", { status: 503 }) :
     Response.json({ streams: id === "bravo" ? [] : [direct(id)] });
@@ -1202,6 +2079,7 @@ test("Detail distinguishes a failed provider from no results and retries only th
   assert.ok(retrySource(1));
   await handleDetailClick(stale);
   assert.equal(streamHosts().length, 4);
+  assert.deepEqual(reads, ["default", "default", "default", "reload"]);
 });
 
 test("a retry cannot outlive its profile or dispatch for a removed installation", async () => {
@@ -1352,14 +2230,16 @@ test("an expired queue slot does not dispatch or consume a second budget", async
       signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
     } }));
   };
-  const active = fetchStreams([...base, make("Delta")], "movie", "tt123", { current: () => true });
+  const active = fetchStreams([...base, make("Delta"), make("Echo")], "movie", "tt123", { current: () => true });
   const cursor = catalogPages({ addon: A, def: A.manifest.catalogs[0] });
   const queued = cursor.read(() => true);
   await tick();
   t.mock.timers.tick(12000);
-  assert.equal((await active).filter(group => /timed out/.test(group.issue)).length, 4);
+  const groups = await active;
+  assert.deepEqual(groups.slice(0, 4).map(g => g.issue), Array(4).fill("Request timed out"));
+  assert.equal(groups[4].issue, "VortX was busy. Try again to send this request.");
   assert.deepEqual(await queued, []);
-  assert.match(cursor.issue, /timed out/i);
+  assert.equal(cursor.issue, groups[4].issue);
   assert.equal(calls, 4);
   globalThis.fetch = fetch;
   assert.equal((await cursor.read(() => true)).length, 2);
@@ -1481,7 +2361,7 @@ test("an overdue reader cannot start between timer tasks or accept a body ahead 
   await tick();
   assert.equal(calls, 4);
   assert.deepEqual(await queued, []);
-  assert.match(cursor.issue, /timed out/i);
+  assert.equal(cursor.issue, "VortX was busy. Try again to send this request.");
   globalThis.fetch = async () => new Response(new ReadableStream({
     pull(controller) {
       now += 12001;
@@ -1490,7 +2370,7 @@ test("an overdue reader cannot start between timer tasks or accept a body ahead 
     },
   }));
   assert.deepEqual(await cursor.read(() => true), []);
-  assert.match(cursor.issue, /timed out/i);
+  assert.equal(cursor.issue, "Request timed out");
   assert.equal(cursor.done, false);
 });
 
@@ -1623,10 +2503,10 @@ test("overlapping Live listings keep the chosen provider, guide times and neighb
     }
     assert.match(String(url), /\/meta\/tv\/same/);
     if (location.hash !== "#/live") requested.push(second ? "meta-east" : "meta-west");
-    return Response.json({ meta:{id:"same", type:"tv", name:second ? "East" : "West", videos:[
+    return guideReply(url, { id:"same", type:"tv", name:second ? "East" : "West", videos:[
       { id:second ? "east" : "west", title:"Today", released:new Date(start-60000).toISOString() },
       { id:"next", title:"Tomorrow", released:new Date(start+60000).toISOString() },
-    ] } });
+    ] });
   };
   location.hash = "#/live";
   renderLive(host, providers);
@@ -1719,6 +2599,12 @@ test("a sole catalogue station can still use independent metadata and streams un
   assert.equal(globalThis.episodePlays?.length ?? 0, before, "no stale shared source can play after the listing leaves");
 });
 
+function guideReply(url, meta, redirected = false) {
+  return Object.defineProperties(Response.json({ meta }), {
+    url: { value: url ? new URL(url).href : "" }, redirected: { value: redirected },
+  });
+}
+
 async function openRetryGuide(t, fetchGuide, providers = [C]) {
   const { renderLive, loadLive, liveChannelLookup } = await import("../views/live.ts");
   const original = { fetch: globalThis.fetch, hash: location.hash, interval: window.setInterval,
@@ -1751,6 +2637,73 @@ async function openRetryGuide(t, fetchGuide, providers = [C]) {
     open, liveChannelLookup,
   };
 }
+
+for (const issue of ["missing id", "missing type", "no URL", "other provider", "redirect"]) {
+  test("Live guide display rows cannot grant reminders or restart with " + issue, async t => {
+    const guide = await openRetryGuide(t, async url => {
+      if (String(url).includes("/catalog/")) return Response.json({ metas: [{ type: "tv", id: "one", name: "Station" }] });
+      const meta = { type: "tv", id: "one", videos: [
+        { id: "morning", title: "Morning", released: "2027-01-15T08:00:00Z" },
+        { id: "next", title: "Weather", released: "2027-01-15T08:30:00Z" },
+      ] };
+      if (issue === "missing id") delete meta.id;
+      if (issue === "missing type") delete meta.type;
+      return guideReply(issue === "no URL" ? "" : issue === "other provider" ? "https://other.invalid/meta/tv/one.json" : url,
+        meta, issue === "redirect");
+    });
+    assert.match(find(".live-track").textContent, /Weather/);
+    assert.equal(find('[data-action="live-remind"]'), null);
+    // Even a stale button arriving through the delegated click handler must fail closed.
+    const cell = host.querySelectorAll('[data-action="live-open"]').find(node => Number(node.dataset.start) > Date.now());
+    const before = saved.get("vortx.live.reminders.one");
+    cell.setAttribute("data-action", "live-remind");
+    cell.setAttribute("aria-pressed", "false");
+    cell.click();
+    assert.equal(saved.get("vortx.live.reminders.one"), before);
+    location.hash = "#/detail/tv/one";
+    assert.equal(guide.liveChannelLookup("tv", "one").programme(C.transportUrl, Date.now()), null);
+  });
+}
+
+test("Live guide allows a verified manual slot without inventing an event ID", async t => {
+  const css = globalThis.CSS;
+  globalThis.CSS = { escape: value => String(value) };
+  t.after(() => { if (css) globalThis.CSS = css; else delete globalThis.CSS; });
+  await openRetryGuide(t, async url => {
+    if (String(url).includes("/catalog/")) return Response.json({ metas: [{ type: "tv", id: "one", name: "Station" }] });
+    return guideReply(url, { type: "tv", id: "one", videos: [
+      { title: "Weather", released: "2027-01-15T08:30:00Z" },
+      { id: "repeat", title: "News", released: "2027-01-15T09:00:00Z" },
+      { id: "repeat", title: "News", released: "2027-01-15T09:30:00Z" },
+    ] });
+  });
+  const buttons = '[data-action="live-remind"]';
+  assert.equal(host.querySelectorAll(buttons).length, 3);
+  for (const index of [0, 1]) {
+    host.querySelectorAll(buttons)[index].click();
+    const [slot] = JSON.parse(saved.get("vortx.live.reminders.one"));
+    assert.equal(slot.event, undefined);
+    assert.equal(host.querySelectorAll(buttons)[index].getAttribute("aria-pressed"), "true");
+    host.querySelectorAll(buttons)[index].click();
+    assert.equal(saved.has("vortx.live.reminders.one"), false);
+  }
+});
+
+test("a partial Live schedule is retried without caching or displaying its rows", async t => {
+  let reads = 0;
+  const guide = await openRetryGuide(t, async url => {
+    if (String(url).includes("/catalog/")) return Response.json({ metas: [{ type: "tv", id: "one", name: "Station" }] });
+    const partial = ++reads === 1;
+    return Response.json({ meta: { type: "tv", id: "one", videos: [
+      { id: "show", title: partial ? "Partial row" : "Fresh row", released: "2027-01-15T08:00:00Z" },
+    ] } }, { status: partial ? 206 : 200 });
+  });
+  assert.doesNotMatch(find(".live-track").textContent, /Partial row/);
+  guide.after(30_000);
+  await tick();
+  assert.equal(reads, 2);
+  assert.match(find(".live-track").textContent, /Fresh row/);
+});
 
 test("Live guide retries a failed visible station from completion without disturbing a duplicate provider", async t => {
   const reads = [], slow = Promise.withResolvers();
@@ -1930,6 +2883,72 @@ async function livePaging(t, providers, reply) {
   return { open, reads, lookup: api.liveChannelLookup, buttons: () => find("#live-more-wrap")?.querySelectorAll("button") ?? [],
     cards: () => find("#live-all")?.closest("section")?.querySelectorAll("a") ?? [] };
 }
+
+test("Live removes the old guide and pending digits before binding a replacement viewer", async t => {
+  const holding = Promise.withResolvers();
+  const selectedBefore = profiles.activeProfileId();
+  let next = false;
+  const page = await livePaging(t, [make("Switch", "tv")], async (_, path) => {
+    if (path.includes("/meta/")) return Response.json({});
+    if (path.includes("skip=")) {
+      await holding.promise;
+      return Response.json({ metas: [{ type: "tv", id: "late", name: "Late station" }] });
+    }
+    return Response.json({ metas: [
+      { type: "tv", id: "short", name: next ? "New station" : "Old station", channelNumber: 7 },
+      { type: "tv", id: "long", name: "Other", channelNumber: 701 },
+    ] });
+  });
+  t.after(async () => { holding.resolve(); await tick(); profiles.setActiveProfile(selectedBefore); });
+  click('[data-action="live-view"][data-view="guide"]');
+  await tick();
+  assert.match(find("#live-body").textContent, /Old station/);
+  document.body.dispatchEvent(keydown("7"));
+  assert.match(find("#live-number").textContent, /Old station/);
+  page.buttons()[0].click();
+  const before = saved.get("vortx.live.numbers.two");
+  profiles.setActiveProfile("two");
+  assert.equal(profiles.activeProfileId(), "two");
+  assert.doesNotMatch(find("#live-body").textContent, /Old station/);
+  assert.equal(find("#live-number").textContent, "");
+  assert.equal(page.buttons().length, 0);
+  holding.resolve();
+  await tick();
+  assert.doesNotMatch(find("#live-body").textContent, /Old station|Late station/);
+  assert.equal(saved.get("vortx.live.numbers.two"), before, "the old lineup made no reservations for viewer two");
+  next = true;
+  await page.open();
+  assert.equal(page.cards()[0].getAttribute("title"), "New station");
+  click('[data-action="live-view"][data-view="guide"]');
+  document.body.dispatchEvent(keydown("7"));
+  assert.match(find("#live-number").textContent, /New station/, "the new remote still works");
+  const live = await import("../views/live.ts");
+  const ready = Promise.withResolvers();
+  let reloads = 0;
+  const stop = live.observeLiveStorage(async () => {
+    reloads++;
+    await ready.promise;
+    await page.open();
+  });
+  t.after(stop);
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: "unrelated" }));
+  assert.equal(reloads, 0);
+  next = false;
+  saved.set(selected, selectedBefore);
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: selected }));
+  assert.doesNotMatch(find("#live-body").textContent, /New station/);
+  assert.equal(find("#live-number").textContent, "");
+  assert.equal(reloads, 1);
+  ready.resolve();
+  await tick(); await tick();
+  assert.equal(page.cards()[0].getAttribute("title"), "Old station", "the receiving tab reloads its own guide");
+  click('[data-action="live-view"][data-view="guide"]');
+  document.body.dispatchEvent(keydown("7"));
+  assert.match(find("#live-number").textContent, /Old station/, "remote input works after the handover");
+  location.hash = "#/library";
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: selected }));
+  assert.equal(reloads, 1, "a stale Live shell cannot reopen after navigation");
+});
 
 test("Live paging uses raw offsets once per chosen catalogue without moving stations or borrowing metadata", async t => {
   const first = make("West", "tv"), second = make("East", "tv");
@@ -2186,4 +3205,753 @@ test("archive descriptors retain ordinal and member facts without exposing a sec
     for(const row of denied.slice(5,13)) assert.match(row.description,/conflict/i);
     for(const row of denied.slice(13)) assert.match(row.description,/invalid/i);
   }
+});
+
+test("aborting a stalled catalogue or community body releases even an uncooperative reader", async t => {
+  const { communityListings, fetchStreams, catalogPages } = await import("./addon.ts");
+  const original = globalThis.fetch;
+  const held = new Set();
+  t.after(() => {
+    globalThis.fetch = original;
+    for (const item of held) { try { item.close(); } catch {} }
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let stopped = 0;
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    start(controller) { held.add(controller); },
+    cancel() { stopped++; },
+  }));
+  const current = new AbortController();
+  const browse = communityListings(current.signal).catch(() => null);
+  const active = fetchStreams([...base, make("Delta")], "movie", "tt123");
+  await tick();
+  assert.equal(held.size, 5);
+  current.abort();
+  t.mock.timers.tick(12000);
+  await tick();
+  assert.equal(stopped, 5);
+  assert.equal(await browse, null);
+  assert.ok((await active).every(g => g.issue === "Request timed out"));
+  globalThis.fetch = original;
+  assert.equal((await catalogPages({ addon: A, def: A.manifest.catalogs[0] }).read(() => true)).length, 2);
+});
+
+test("a streamed byte limit also bounds retained fragments and never falls back to a whole read", async () => {
+  const { readCappedBytes } = await import("./responseBytes.ts");
+  let i = 0;
+  const shared = new Uint8Array(1);
+  const body = new ReadableStream({
+    pull(controller) {
+      if (i === 8200) return controller.close();
+      shared[0] = i++ % 127;
+      controller.enqueue(shared);
+    },
+  }, { highWaterMark: 0 });
+  const bytes = await readCappedBytes(new Response(body), 8201);
+  assert.deepEqual(bytes, Uint8Array.from({ length: 8200 }, (_, index) => index % 127));
+  assert.equal(bytes.buffer.byteLength, 8200);
+  let whole = 0;
+  assert.equal(await readCappedBytes({
+    headers: new Headers(), body: null, arrayBuffer: async () => { whole++; return new ArrayBuffer(0); },
+  }, 1024), null);
+  assert.equal(whole, 0);
+});
+
+const aliasMovie = (id = "tmdb:123", hint = "tt700001") =>
+  ({ type:"movie", id, name:"Movie", behaviorHints:{ defaultVideoId:hint } });
+const withPrefix = (addon, prefix) => ({ ...addon, manifest:{ ...addon.manifest,
+  resources:["meta", {name:"stream", types:["movie"], idPrefixes:[prefix]}] } });
+const movieReads = () => requests.filter(([,path]) => path.includes("/stream/"))
+  .map(([name, path]) => [name, decodeURIComponent(path.split("/").at(-1).slice(0, -5))]);
+
+test("Movie stream ID uses provider prefixes on open, retry and refresh without moving progress", async () => {
+  globalThis.episodePlays = [];
+  customMeta = aliasMovie();
+  const providers = [A, withPrefix(B, "tt"), withPrefix(C, "tmdb:")];
+  let failed = true;
+  streamReply = id => failed && id === "bravo" ? new Response("", {status:503}) :
+    Response.json({streams:[direct(id)]});
+  await openDetail(host, providers, "movie", customMeta.id, null);
+  await tick(); await tick();
+  const first = [["alpha","tt700001"],["bravo","tt700001"],["charlie","tmdb:123"]];
+  assert.deepEqual(movieReads(), first);
+  failed = false;
+  await handleDetailClick(retrySource(1));
+  assert.deepEqual(movieReads(), [...first, first[1]]);
+  await handleDetailClick(find('[data-action="refresh-sources"]'));
+  await tick();
+  assert.deepEqual(movieReads(), [...first, first[1], ...first]);
+  await handleDetailClick(find('[data-action="play-best"]'));
+  assert.equal(episodePlays[0]?.item.id, "tmdb:123");
+  assert.equal(episodePlays[0]?.item.resumeId, "tmdb:123");
+});
+
+test("Movie stream ID keeps a configured IMDb backup deferred and requests it on demand", async () => {
+  useBackups(1);
+  customMeta = aliasMovie("tmdb:movie:123");
+  await openDetail(host, [A, withPrefix(B,"tt"), C], "movie", customMeta.id, null);
+  await tick(); await tick();
+  assert.deepEqual(movieReads(), [["alpha","tt700001"],["charlie","tt700001"]]);
+  assert.ok(allBackups());
+  await handleDetailClick(allBackups());
+  assert.deepEqual(movieReads().at(-1), ["bravo","tt700001"]);
+});
+
+test("Movie stream ID leaves an explicit IMDb title, live schedule, episode inventory and malformed hints alone", async () => {
+  for (const data of [
+    aliasMovie("tt99881"), aliasMovie("tmdb:tv:123"), aliasMovie("tmdb:123:1:1"), aliasMovie("custom:123"),
+    { ...aliasMovie(), live:true }, { ...aliasMovie(), behaviorHints:{defaultVideoId:"tt512",hasScheduledVideos:true} },
+    { ...aliasMovie(), videos:[{id:"tt512:1:1",season:1,episode:1}] },
+    ...["", "tt12:1:2", "tt0", "tt12345678901", "tt123\n", "https://other.invalid", 123, ["tt123"]]
+      .map(value => aliasMovie("tmdb:123", value)),
+  ]) {
+    customMeta = data;
+    requests.length = 0;
+    await openDetail(host, [A], "movie", data.id, null);
+    await tick(); await tick();
+    assert.deepEqual(movieReads(), [["alpha",data.id]]);
+    closeDetail();
+  }
+});
+
+test("Movie stream ID selects only a single matching, unscheduled movie video and valid catalog namespaces", async () => {
+  const { movieVideoID } = await import("./series.ts");
+  const { streamRequestID } = await import("./addon.ts");
+  const id = "tmdb:123", hint = "tt0012345", plain = aliasMovie(id, hint);
+  const target = (videos, meta = plain) => movieVideoID("movie",id,{...meta,videos},null,false);
+  assert.equal(target([{id:hint}]), hint);
+  assert.equal(streamRequestID(withPrefix(A, "tt"), "movie", id, hint), hint);
+  assert.equal(streamRequestID(withPrefix(A, "tmdb:"), "movie", id, hint), id);
+  assert.equal(streamRequestID(withPrefix(A, "xyz:"), "movie", id, hint), undefined);
+  for (const videos of [[{id:"other"}], [{id:hint},{id:hint}], [{id:hint, episode:1}],
+    [{id:hint,season:1}], [{id:hint,isLive:true}], [null], {}]) assert.equal(target(videos), undefined);
+  assert.equal(target([], { ...plain, id:"tmdb:999" }), undefined);
+  assert.equal(movieVideoID("movie",id,plain,null,true), undefined);
+  assert.equal(movieVideoID("series",id,{ ...plain, type:"series" },{id:"tt998:1:2"},false), undefined);
+  for (const title of ["tmdb:movie:123","kitsu:45","mal:12","anilist:11","anidb:15"]) {
+    assert.equal(movieVideoID("movie",title,aliasMovie(title,hint),null,false),hint);
+  }
+});
+
+test("An empty movie reply can recover on the same provider's catalog ID exactly once", async () => {
+  const {fetchStreams} = await import("./addon.ts");
+  const events = [];
+  const listing = {current: () => true, movieVideoID:"tt700001", onGroup: (g, n) => events.push([g.addonName, n])};
+  streamReply = (provider, path) => Response.json({
+    streams: provider === "alpha" && decodeURIComponent(path).endsWith("/tmdb:123.json") ? [direct(provider)] : [],
+  });
+  const groups = await fetchStreams([A, withPrefix(B, "tt"), C], "movie", "tmdb:123", listing);
+  assert.deepEqual(movieReads().filter(([id]) => id === "alpha"), [["alpha","tt700001"],["alpha","tmdb:123"]]);
+  assert.deepEqual(movieReads().filter(([id]) => id === "bravo"), [["bravo","tt700001"]]);
+  assert.deepEqual(movieReads().filter(([id]) => id === "charlie"), [["charlie","tt700001"],["charlie","tmdb:123"]]);
+  assert.deepEqual(groups.map(g => g.streams.length), [1,0,0]);
+  assert.equal(groups[0].transportUrl, A.transportUrl);
+  assert.deepEqual(events.map(([name]) => name), ["Alpha"]);
+});
+
+test("Movie fallback shares the initial deadline and cannot revive obsolete or malformed results", async t => {
+  const {fetchStreams} = await import("./addon.ts");
+  let current = true;
+  const read = () => fetchStreams([A], "movie", "tmdb:123", {current: () => current, movieVideoID:"tt700001"});
+  streamReply = () => Response.json({streams:"broken"});
+  assert.equal((await read())[0].issue, "Invalid response");
+  assert.deepEqual(movieReads(), [["alpha","tt700001"]]);
+  requests.length = 0;
+  streamReply = () => { current = false; return Response.json({streams:[]}); };
+  assert.deepEqual(await read(), []);
+  assert.deepEqual(movieReads(), [["alpha","tt700001"]]);
+
+  current = true;
+  const priorFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = priorFetch; });
+  let now = 0, calls = 0;
+  t.mock.method(performance, "now", () => now);
+  globalThis.fetch = async () => {
+    now = ++calls === 1 ? 11_900 : 12_001;
+    return Response.json({streams:calls === 1 ? [] : [direct("alpha")]});
+  };
+  const [late] = await read();
+  assert.equal(calls, 2);
+  assert.equal(late.issue, "Request timed out");
+  assert.deepEqual(late.streams, []);
+});
+
+// Run the real reload, route paint and initial router subscription with out-of-order manifest replies.
+async function openingAtBoot(t, route) {
+  const { stripTypeScriptTypes } = await import("node:module");
+  const { readFileSync } = await import("node:fs");
+  const source = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+  const part = (start, end) => {
+    const from = source.indexOf(start), to = source.indexOf(end, from);
+    assert.ok(from >= 0 && to > from);
+    return source.slice(from, to);
+  };
+  const declarations = part("let addons: Addon[]", "const APP_SHELL =") +
+    part("function setDetailVisible(", "/** Wire the search box:");
+  const endOfStart = part("  const generation = ++addonReloadGeneration;\n  const initialAddons", "\n}\n\nvoid start();");
+  const noop = () => {}, loads = [], renders = [];
+  let notify, playing = false;
+  const env = {
+    el: () => host, closeDetail,
+    disposeLogin: noop, disposeApprove: noop, disposeSettingsHistory: noop,
+    markActiveNav: noop, disposeFeatured: noop, disposeSearch, disposeDiscover, liveChannelLookup: noop,
+    isPlayerOpen: () => playing, closePlayer: () => assert.fail("boot closed playback"),
+    parseRoute: () => ({ ...route }),
+    onRouteChange: fn => { assert.equal(notify, undefined, "only one router subscription"); notify = fn; fn({ ...route }); },
+    loadInstalledAddons: () => { const gate = Promise.withResolvers(); loads.push(gate); return gate.promise; },
+    mainHost: () => host, renderLogin: () => renders.push("login"), renderApprove: () => renders.push("approve"),
+    openDetail: (...args) => { renders.push(args[3]); return openDetail(...args); },
+  };
+  const code = stripTypeScriptTypes(declarations + "\nasync function boot() {\n" + endOfStart + "\n}");
+  const app = Function(...Object.keys(env), code + "\nreturn { reloadAddonsAndRender, boot };")(...Object.values(env));
+  const boot = app.boot();
+  t.after(() => { for (const gate of loads) gate.resolve([]); });
+  return {
+    renders, reload: () => app.reloadAddonsAndRender(true),
+    async finish(index, providers = [A]) { loads[index].resolve(providers); await tick(); await tick(); },
+    notify: () => notify?.({ ...route }), play: () => { playing = true; }, boot,
+  };
+}
+
+test("Detail startup accepts navigation and Back while the obsolete manifest load is still pending", async t => {
+  const route = { name: "detail", type: "movie", id: "tt123" };
+  const app = await openingAtBoot(t, route);
+  const sync = app.reload();
+  await app.finish(1);
+  await sync;
+  route.id = "tt456";
+  customMeta = { id: route.id, type: "movie", name: "Second" };
+  app.notify();
+  await tick();
+  assert.deepEqual(app.renders, ["tt123", "tt456"]);
+  assert.ok(requests.some(([, path]) => path.endsWith("/stream/movie/tt456.json")));
+  route.id = "tt123";
+  customMeta = null;
+  app.notify();
+  await tick();
+  assert.deepEqual(app.renders, ["tt123", "tt456", "tt123"]);
+  await app.finish(0, [B]);
+  await app.boot;
+  assert.deepEqual(app.renders, ["tt123", "tt456", "tt123"]);
+  assert.deepEqual(streamHosts(), ["alpha", "alpha", "alpha"]);
+});
+
+test("Detail startup keeps the sync render when the older boot read finishes last", async t => {
+  const route = { name: "detail", type: "movie", id: "tt123" };
+  const app = await openingAtBoot(t, route);
+  const sync = app.reload();
+  await app.finish(1);
+  await sync;
+  const reads = () => requests.filter(([,path]) => /\/(meta|stream)\//.test(path)).map(([id,path]) => [id, path.split("/")[2]]);
+  assert.deepEqual(reads(), [["alpha","meta"], ["alpha","stream"]]);
+  await app.finish(0, [B]);
+  await app.boot;
+  assert.deepEqual(reads(), [["alpha","meta"], ["alpha","stream"]]);
+  assert.ok(find('[data-action="play-best"]'));
+  app.notify();
+  await tick();
+  assert.equal(app.renders.length, 2, "a later route notification remains effective");
+});
+
+for (const change of ["link", "profile", "generation", "playback", "no reload"]) {
+  test("Detail startup respects " + change + " when the boot load finishes", async t => {
+    const route = { name: "detail", type: "movie", id: "tt123" };
+    const app = await openingAtBoot(t, route);
+    if (change !== "no reload") {
+      const sync = app.reload();
+      await app.finish(1);
+      await sync;
+    }
+    // Navigation and profile events are now delivered before the obsolete boot reply.
+    if (change === "link") { route.startSeconds = 42; app.notify(); await tick(); }
+    if (change === "profile") {
+      saved.set(selected, "two");
+      const fresh = app.reload();
+      await app.finish(2, [B]);
+      await fresh;
+    }
+    const pending = change === "generation" ? app.reload() : null;
+    if (change === "playback") app.play();
+    await app.finish(0, [C]);
+    await app.boot;
+    if (pending) {
+      assert.deepEqual(app.renders, ["tt123"], "a stale load cannot paint while a newer generation is pending");
+      await app.finish(2, [B]);
+      await pending;
+    }
+    assert.equal(app.renders.length, change === "playback" || change === "no reload" ? 1 : 2);
+    if (change === "profile" || pending) assert.deepEqual(streamHosts(), ["alpha", "bravo"]);
+  });
+}
+
+test("an obsolete boot reply cannot start routing before the current profile's manifests resolve", async t => {
+  const route = { name: "detail", type: "movie", id: "tt123" };
+  const app = await openingAtBoot(t, route);
+  const sync = app.reload();
+  await app.finish(0);
+  await app.boot;
+  app.notify();
+  assert.deepEqual(requests, []);
+  assert.deepEqual(app.renders, []);
+  await app.finish(1, [B]);
+  await sync;
+  assert.deepEqual(app.renders, ["tt123"]);
+  assert.deepEqual(streamHosts(), ["bravo"]);
+});
+
+for (const name of ["login", "approve"]) {
+  test("startup sync opens " + name + " once and leaves its active form alone", async t => {
+    const app = await openingAtBoot(t, { name });
+    const sync = app.reload();
+    await app.finish(1);
+    await sync;
+    assert.deepEqual(app.renders, [name]);
+    const later = app.reload();
+    await app.finish(2);
+    await later;
+    await app.finish(0);
+    await app.boot;
+    assert.deepEqual(app.renders, [name]);
+    assert.deepEqual(requests, []);
+  });
+}
+
+function holdManualReads(t, providerRetries = 0) {
+  const original = globalThis.fetch, gate = Promise.withResolvers(), held = [], reloads = [];
+  t.after(() => { gate.resolve(); globalThis.fetch = original; });
+  globalThis.fetch = async (url, init) => {
+    if (!new URL(url).pathname.includes("/stream/")) return original(url, init);
+    // A provider Retry and a full Refresh both bypass cache. Hold the first
+    // wave of individual retries until Refresh cancels their signals.
+    if (held.length < providerRetries) assert.equal(init.cache, "reload");
+    else if (init.cache === "reload") {
+      reloads.push(init.signal);
+      return original(url, init);
+    }
+    const { signal } = init;
+    held.push(signal);
+    await Promise.race([gate.promise, new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    })]);
+    return Response.json({ streams: [direct("stale")] });
+  };
+  return { held, reloads, release: gate.resolve };
+}
+
+test("Detail Refresh releases all four manual retry slots before a stalled provider replies", async t => {
+  const list = [...base, make("Delta")];
+  allow(list);
+  streamReply = () => new Response("", { status: 503 });
+  await openDetail(host, list, "movie", "tt123", null);
+  await tick();
+  const { held, reloads, release } = holdManualReads(t, list.length);
+  const retries = list.map((_, index) => handleDetailClick(retrySource(index)));
+  await tick();
+  assert.equal(held.length, 4);
+  streamReply = id => Response.json({ streams: [direct(id)] });
+  const refresh = handleDetailClick(find('[data-action="refresh-sources"]'));
+  try {
+    await tick();
+    assert.equal(reloads.length, 4, "every fresh request started while the retired requests were blocked");
+    assert.ok(held.every(signal => signal.aborted));
+    assert.ok(reloads.every(signal => !signal.aborted));
+  } finally {
+    release();
+    await Promise.all([...retries, refresh]);
+  }
+  assert.ok(find('[data-action="play-best"]'));
+  assert.equal(retrySource(0), null);
+});
+
+for (const retire of ["Refresh", "close", "Watch"]) {
+  test("Detail " + retire + " cancels the active manual backup read", async t => {
+    globalThis.episodePlays = [];
+    useBackups();
+    await film();
+    const { held, reloads, release } = holdManualReads(t);
+    const pendingRead = handleDetailClick(allBackups());
+    try {
+      await tick();
+      assert.equal(held.length, 1);
+      if (retire === "close") closeDetail();
+      else if (retire === "Refresh") await handleDetailClick(find('[data-action="refresh-sources"]'));
+      else await handleDetailClick(find('[data-action="play-best"]'));
+      assert.ok(held[0].aborted);
+      assert.equal(reloads.length, retire === "Refresh" ? 2 : 0);
+      assert.equal(episodePlays.length, retire === "Watch" ? 1 : 0);
+    } finally {
+      release();
+      await pendingRead;
+    }
+  });
+}
+
+test("Detail close cancels the backup read after a prepared Next becomes current", async t => {
+  useBackups(1);
+  globalThis.episodePlays = [];
+  streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });
+  await openDetail(host, base, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="play-best"]'));
+  const [play] = episodePlays;
+  play.continuity.measured(1920, 1080);
+  requests.length = 0;
+  play.onPrepareNextEpisode();
+  await tick();
+  await tick();
+  assert.deepEqual(streamHosts(), ["alpha", "charlie"]);
+  play.onSourceOutcome(direct("alpha", 1).url, { kind: "failed" });
+  const { held, release } = holdManualReads(t);
+  try {
+    play.onNextEpisode();
+    await tick();
+    assert.equal(held.length, 1);
+    assert.equal(held[0].aborted, false);
+    closeDetail();
+    assert.ok(held[0].aborted);
+  } finally {
+    release();
+    await tick();
+  }
+  assert.equal(episodePlays.length, 1);
+});
+
+test("Detail starts admitted movie requests before its single loading draw", async t => {
+  const draws = recordEpisodeRenders(t);
+  const read = globalThis.fetch, release = Promise.withResolvers(), starts = [];
+  t.after(() => { release.resolve(); globalThis.fetch = read; });
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname.includes("/stream/")) {
+      starts.push(draws.length);
+      await release.promise;
+    }
+    return read(url, init);
+  };
+  await openDetail(host, base, "movie", "tt123", null);
+  assert.match(draws[0], /Loading/);
+  assert.deepEqual(starts, [1, 1, 1]);
+  assert.equal(draws.length, 2);
+  assert.match(draws[1], /Finding the best source/);
+  assert.equal(find('[data-action="play-best"]'), null);
+  release.resolve();
+  await tick();
+  assert.ok(find('[data-action="play-best"]'));
+  assert.equal(starts.length, 3);
+});
+
+for (const outcome of ["missing", "replaced"]) {
+  test("Detail waits for movie metadata approval when the title is " + outcome, async () => {
+    wait("alpha");
+    if (outcome === "missing") customMeta = { type: "movie", id: "tt999", name: "Other" };
+    const opened = openDetail(host, base, "movie", "tt123", null);
+    await tick();
+    assert.deepEqual(streamHosts(), []);
+    if (outcome === "replaced") closeDetail();
+    await finish("alpha");
+    await opened;
+    await tick();
+    assert.deepEqual(streamHosts(), []);
+    assert.equal(find('[data-action="play-best"]'), null);
+  });
+}
+
+function holdCatalogs(t, shouldHold) {
+  const original = globalThis.fetch, release = Promise.withResolvers(), calls = [];
+  t.after(async () => {
+    release.resolve();
+    globalThis.fetch = original;
+    await tick();
+  });
+  globalThis.fetch = async (url, init) => {
+    const { hostname, pathname } = new URL(url);
+    if (pathname.includes("/catalog/") && shouldHold(pathname)) {
+      const { signal } = init;
+      calls.push({ hostname, pathname, signal });
+      await Promise.race([release.promise, new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      })]);
+    }
+    return original(url, init);
+  };
+  return { calls, release: release.resolve };
+}
+
+test("Search readers retire the old grid and let a new result reach Watch before stalled replies", async t => {
+  const page = deferredSearch(t);
+  const held = holdCatalogs(t, path => path.includes("search=first") || !path.includes("/movie/"));
+  page.invoke(220);
+  await tick();
+  const first = held.calls.slice();
+  page.input.value = "second";
+  page.input.dispatchEvent(new FakeEvent("input"));
+  page.invoke(220);
+  await tick();
+  assert.ok(find("#search-grid").querySelector("a.poster"));
+  assert.ok(first.length > 0 && first.every(x => x.signal.aborted));
+  assert.ok(held.calls.some(x => x.pathname.includes("search=second") && !x.signal.aborted));
+  const app = await openingAtBoot(t, { name: "detail", type: "movie", id: "tt123" });
+  await app.finish(0, base);
+  await app.boot;
+  assert.ok(find('[data-action="play-best"]'));
+  assert.ok(held.calls.every(x => x.signal.aborted));
+  assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+  held.release();
+  await tick();
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+test("Search readers share typed pages, preserve catalogue order and keep the grid after blur", async t => {
+  const page = deferredSearch(t);
+  const held = holdCatalogs(t, () => true);
+  page.invoke(220);
+  await tick();
+  assert.deepEqual(held.calls.map(x => x.hostname), ["alpha.invalid", "bravo.invalid", "charlie.invalid"]);
+  page.input.dispatchEvent(new FakeEvent("blur"));
+  page.invoke(150);
+  assert.ok(held.calls.every(x => !x.signal.aborted));
+  held.release();
+  await tick();
+  assert.equal(find("#search-suggest").hidden, true);
+  assert.equal(find("#search-grid").querySelectorAll("a.poster").length, 4);
+  assert.equal(held.calls.length, 3);
+});
+
+test("Search readers do not ask providers twice for typeahead and the same grid", async t => {
+  const page = deferredSearch(t);
+  page.invoke(220);
+  await tick();
+  assert.deepEqual(requests.map(([name]) => name), ["alpha", "bravo", "charlie"]);
+  assert.match(find("#search-suggest").textContent, /alpha.*bravo/s);
+  assert.doesNotMatch(find("#search-suggest").textContent, /charlie/);
+  assert.match(find("#search-grid").textContent, /charlie/);
+  await loadMoreSearch();
+  assert.ok(requests.slice(3).every(([, path]) => path.endsWith("&skip=2.json")));
+  assert.equal(requests.length, 6);
+});
+
+test("Search readers cancel focused suggestions separately from active grid or paging reads", async t => {
+  const { hideSuggestions } = await import("../views/search.ts");
+  renderSearchShell(host, "sample");
+  await loadSearch(base, "sample");
+  const held = holdCatalogs(t, () => true);
+  const next = loadMoreSearch();
+  const hint = updateSearchSuggestions(base, "example");
+  assert.equal(held.calls.length, 4);
+  hideSuggestions();
+  assert.deepEqual(held.calls.map(x => x.signal.aborted), [false, false, false, true]);
+  const replacement = loadSearch(base, "second", false);
+  assert.ok(held.calls.every(x => x.signal.aborted));
+  held.release();
+  await Promise.all([next, hint, replacement]);
+  assert.doesNotMatch(find("#search-grid").innerHTML, /alpha-more/);
+  assert.equal(find("#search-suggest").hidden, true);
+  assert.equal(held.calls.filter(x => x.pathname.includes("search=example")).length, 1);
+});
+
+test("Search readers cancel a cleared typed query with no stale cards or paging actions", async t => {
+  const page = deferredSearch(t);
+  const held = holdCatalogs(t, () => true);
+  page.invoke(220);
+  page.input.value = " ";
+  page.input.dispatchEvent(new FakeEvent("input"));
+  page.invoke(220);
+  assert.ok(held.calls.length > 0 && held.calls.every(x => x.signal.aborted));
+  held.release();
+  await tick();
+  assert.doesNotMatch(find("#search-grid").innerHTML, /Searching for|a class="poster/);
+  assert.equal(find("#search-more-wrap").textContent, "");
+});
+
+test("Search readers ignore pending timers and input from a retained form below Detail", async t => {
+  const page = deferredSearch(t);
+  const { disposeSearch } = await import("../views/search.ts");
+  disposeSearch?.();
+  page.invoke(220);
+  location.hash = "#/detail/movie/tt123";
+  page.input.dispatchEvent(new FakeEvent("focus"));
+  page.input.dispatchEvent(new FakeEvent("input"));
+  page.invoke(220);
+  await tick();
+  assert.deepEqual(page.writes, []);
+  assert.deepEqual(requests, []);
+  assert.equal(location.hash, "#/detail/movie/tt123");
+});
+
+async function guardedPreview(t) {
+  const { sourcePreferenceEditor, sourcePreferences } = await import("./sourcePreferences.ts");
+  assert.equal(sourcePreferences().guardAutoQuality, false);
+  sourcePreferenceEditor().toggle("guardAutoQuality");
+  assert.ok(sourcePreferences().guardAutoQuality);
+  globalThis.episodePlays = [];
+  t.after(() => {
+    if (sourcePreferences().guardAutoQuality) sourcePreferenceEditor().toggle("guardAutoQuality");
+  });
+}
+
+const manualMovie = id => ({ ...direct(id), name: "Movie 480p", behaviorHints: { filename: "Movie.480p.mp4" } });
+
+for (const delayed of ["alpha", "bravo"]) {
+  test("Guarded preview keeps manual rows and offers Watch before the slowest catalogue with " + delayed + " delayed", async t => {
+    await guardedPreview(t);
+    const early = delayed === "alpha" ? B : A;
+    const later = Promise.withResolvers(), last = Promise.withResolvers();
+    streamReply = async id => {
+      if (id === delayed) await later.promise;
+      if (id === "charlie") await last.promise;
+      return Response.json({ streams: [id === delayed ? direct(id) : manualMovie(id)] });
+    };
+    try {
+      await film();
+      assert.equal(find('[data-action="play-best"]'), null);
+      await handleDetailClick(find('[data-action="toggle-sources"]'));
+      const manual = find('[data-action="play-stream"]');
+      assert.equal(manual.dataset.base, early.transportUrl);
+      manual.focus();
+      later.resolve();
+      await tick();
+      assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), [A.transportUrl, B.transportUrl]);
+      assert.equal(document.activeElement.dataset.base, early.transportUrl);
+      const watch = find('[data-action="play-best"]');
+      assert.ok(watch);
+      assert.match(host.textContent, /Still finding/);
+      assert.deepEqual(episodePlays, []);
+      await handleDetailClick(watch);
+      assert.equal(episodePlays.length, 1);
+      assert.equal(episodePlays[0].fallbacks[0], direct(delayed).url);
+    } finally { later.resolve(); last.resolve(); await tick(); }
+    assert.equal(episodePlays.length, 1);
+  });
+}
+
+for (const rejected of ["protected", "manual", "filtered"]) {
+  test("Guarded preview ignores an extra " + rejected + " result until an eligible one arrives", async t => {
+    await guardedPreview(t);
+    const { updateSettings, getSettings } = await import("./settings.ts");
+    const old = getSettings().hideWords;
+    if (rejected === "filtered") updateSettings({ hideWords: "skipthis" });
+    streamReply = id => Response.json({ streams: id === "alpha" ? [manualMovie(id)] : id === "charlie" ? [direct(id)] :
+      rejected === "protected" ? [{ ...direct(id), drm: true }, manualMovie(id)] :
+      rejected === "filtered" ? [{ ...direct(id), name: "1080p skipthis" }] : [manualMovie(id)] });
+    wait("bravo", "charlie");
+    try {
+      await film();
+      const choice = find('[data-action="toggle-sources"]');
+      await finish("bravo");
+      assert.ok(choice && choice === find('[data-action="toggle-sources"]'));
+      assert.equal(find('[data-action="play-best"]'), null);
+      assert.deepEqual(episodePlays, []);
+    } finally {
+      await finish("bravo", "charlie");
+      if (rejected === "filtered") updateSettings({ hideWords: old });
+    }
+  });
+}
+
+test("Guarded preview leaves a usable Watch stable while higher-ranked results are pending", async t => {
+  await guardedPreview(t);
+  const later = Promise.withResolvers(), last = Promise.withResolvers();
+  streamReply = async id => {
+    if (id === "alpha") await later.promise;
+    if (id === "charlie") await last.promise;
+    return Response.json({ streams: [direct(id)] });
+  };
+  try {
+    await film();
+    const watch = find('[data-action="play-best"]');
+    later.resolve();
+    await tick();
+    assert.ok(watch && watch === find('[data-action="play-best"]'));
+    await handleDetailClick(watch);
+    assert.equal(episodePlays[0].fallbacks[0], direct("bravo").url);
+  } finally { later.resolve(); last.resolve(); await tick(); }
+});
+
+for (const scenario of ["torrent then direct", "same provider", "two torrents"]) {
+  test("Guarded preview keeps the desktop Watch candidate alongside manual choices, " + scenario, async t => {
+    await guardedPreview(t);
+    const fields = scenario === "two torrents" ? { name: "Film 480p" } : {};
+    const wake = await coldDesktop(t, fields, false, scenario === "same provider" ? [manualMovie("alpha")] : []);
+    if (scenario !== "same provider") {
+      streamReply = id => Response.json({ streams: scenario === "two torrents"
+        ? [{ name: "Movie 1080p", infoHash: "b".repeat(40), fileIdx: 1 }] : [manualMovie(id)] });
+      await finish("bravo");
+    }
+    assert.equal(find('[data-action="play-best"]'), null);
+    await wake();
+    assert.match(find('[data-action="play-best"]')?.textContent ?? "", /1080p/);
+    assert.match(host.textContent, /Still finding/);
+    await handleDetailClick(find('[data-action="toggle-sources"]'));
+    assert.equal(host.querySelectorAll(".stream").length, 2);
+    assert.equal(episodePlays.length, 0);
+  });
+}
+
+test("Discover readers release superseded catalogues and let Detail reach Watch", async t => {
+  const { selectDiscoverCatalog } = await import("../views/discover.ts");
+  const list = ["First", "Second", "Third", "Fourth"].map(name => make(name));
+  allow(list);
+  renderDiscoverShell(host, list, "movie");
+  const held = holdCatalogs(t, () => true);
+  const reads = [loadDiscover(list, "movie")];
+  await tick();
+  for (const addon of list.slice(1)) {
+    reads.push(selectDiscoverCatalog(addon.transportUrl + "|movie|" + addon.manifest.name));
+    await tick();
+  }
+  assert.equal(held.calls.length, 4);
+  assert.deepEqual(held.calls.map(x => x.signal.aborted), [true, true, true, false]);
+  const app = await openingAtBoot(t, { name: "detail", type: "movie", id: "tt123" });
+  await app.finish(0, list);
+  await app.boot;
+  assert.ok(held.calls.every(x => x.signal.aborted));
+  assert.ok(find('[data-action="play-best"]'));
+  await Promise.all(reads);
+  held.release();
+  await tick();
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+test("Discover readers retire a pending Load more when the grid is replaced", async t => {
+  show([A]);
+  renderDiscoverShell(host, [A], "movie");
+  await loadDiscover([A], "movie");
+  const held = holdCatalogs(t, path => path.includes("skip="));
+  const old = find('[data-action="discover-more"]');
+  const page = loadMoreDiscover(old);
+  await tick();
+  assert.equal(held.calls.length, 1);
+  assert.equal(held.calls[0].signal.aborted, false);
+  renderDiscoverShell(host, [A], "movie");
+  assert.ok(held.calls[0].signal.aborted);
+  await page;
+  await loadDiscover([A], "movie");
+  await loadMoreDiscover(old);
+  assert.equal(held.calls.length, 1);
+  assert.ok(find("#discover-grid").querySelector("a.poster"));
+  assert.doesNotMatch(find("#discover-grid").innerHTML, /alpha-more/);
+  held.release();
+  await loadMoreDiscover(find('[data-action="discover-more"]'));
+  assert.match(find("#discover-grid").innerHTML, /alpha-more/);
+});
+
+test("Discover readers ignore old catalogue chips below Detail without changing Back", async t => {
+  const { selectDiscoverCatalog } = await import("../views/discover.ts");
+  const list = [make("Rails"), make("Shorts")];
+  allow(list);
+  renderDiscoverShell(host, list, "movie");
+  await loadDiscover(list, "movie");
+  const key = list[1].transportUrl + "|movie|Shorts";
+  const app = await openingAtBoot(t, { name: "detail", type: "movie", id: "tt123" });
+  await app.finish(0, list);
+  await app.boot;
+  const reads = () => requests.filter(([, path]) => path.includes("/catalog/")).map(([id]) => id);
+  assert.deepEqual(reads(), ["rails"]);
+  await selectDiscoverCatalog(key);
+  assert.deepEqual(reads(), ["rails"]);
+  closeDetail();
+  renderDiscoverShell(host, list, "movie");
+  await loadDiscover(list, "movie");
+  assert.deepEqual(reads(), ["rails", "rails"]);
+  await selectDiscoverCatalog(key);
+  assert.deepEqual(reads(), ["rails", "rails", "shorts"]);
 });

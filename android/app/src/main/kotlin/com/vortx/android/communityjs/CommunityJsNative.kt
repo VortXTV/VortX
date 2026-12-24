@@ -1,5 +1,7 @@
 package com.vortx.android.communityjs
 
+import android.content.res.AssetManager
+
 /** Narrow JNI contract. All calls run from [CommunityJsRuntime] on a worker dispatcher. */
 internal object CommunityJsNative {
     init {
@@ -16,5 +18,6 @@ internal object CommunityJsNative {
         episode: Int,
         timeoutMs: Long,
         memoryLimitBytes: Long,
+        assets: AssetManager,
     ): String
 }

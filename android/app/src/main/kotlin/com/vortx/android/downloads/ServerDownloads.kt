@@ -115,7 +115,14 @@ internal object ServerDownloads {
             digestPattern.matches(row.serverOriginal.owner) && digestPattern.matches(row.serverOriginal.edition)) {
             return row.copy(representationETag = row.representationETag?.takeIf(digestPattern::matches), poster = null)
         }
-        if (!declared && row.serverOriginal == null && !reserved(row.remoteURL, row.headers)) return row
+        // Classify protected originals before dropping request evidence. A plain completed row
+        // needs a nonblank marker for the canonical index, never a usable transport or validator.
+        if (!declared && row.serverOriginal == null && !reserved(row.remoteURL, row.headers)) {
+            if (row.state != DownloadState.COMPLETED) return row
+            val marker = if (row.remoteURL == PeerDownload.MARKER) PeerDownload.MARKER else "vortx-local:completed"
+            if (row.remoteURL == marker && row.headers == null && row.representationETag == null) return row
+            return row.copy(remoteURL = marker, headers = null, representationETag = null)
+        }
         return row.copy(remoteURL = UNBOUND, headers = null, poster = null, sourceName = null, qualityText = null,
             serverOriginal = null, debridOwnerIdentity = null, debridOwnerGeneration = null,
             transferGeneration = null, representationETag = null, taskIdentifier = null, retryNote = null,
@@ -141,8 +148,10 @@ internal object ServerDownloads {
         val id = previous?.id ?: UUID.randomUUID().toString()
         val version = hit.editionLabel?.substringBefore(" · ")?.takeIf { it.matches(Regex("Version [1-9][0-9]{0,3}")) }
         val quality = listOfNotNull(version, hit.resolution?.let { "${it}p" }, file.container.uppercase()).joinToString(" · ")
-        val row = previous ?: DownloadRecord(id = id, contentId = contentId, videoId = videoId,
+        val row = previous?.retainingRelease(episode?.automaticReleaseAtMs) ?: DownloadRecord(
+            id = id, contentId = contentId, videoId = videoId,
             type = if (episode == null) "movie" else "series", season = file.season, episode = file.episode,
+            episodeReleaseAtMs = episode?.automaticReleaseAtMs,
             name = name, sourceName = "Server original", qualityText = quality, remoteURL = MARKER, serverOriginal = ref,
             localFilename = "$id.${file.container}", bytesTotal = file.bytes)
         val grant = ServerDownloadGrant(file, ref, token, snapshot.generation, config.id)

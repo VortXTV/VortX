@@ -7,6 +7,7 @@ import { icon } from "../lib/icons";
 import { continueWatching, hiddenRailCount, isRailHidden, libraryText, retirePosterSaves, savedPosterItems } from "../lib/store";
 import { catalogLayout } from "./catalogLayout";
 import { personaliseBoard } from "./homePersonalisation";
+import { previewFeatured } from "./featuredTrailer";
 import { canDisplaySavedPosters, onSessionAuthority, sessionOwner } from "../lib/vault";
 
 // The Home board: one poster rail per loadable catalog across the installed add-ons (the same shape as
@@ -146,8 +147,13 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
   };
   if (!current()) { retire(); return; }
   order.layout?.bind(current, railTitle);
-  const board = personaliseBoard(metadata, refs, current, posterCard, pool => mountFeatured(pool, current), retire);
-  releaseBoard = board.dispose;
+  const board = personaliseBoard(metadata, refs, current, posterCard, pool => mountFeatured(pool, current, () => order.bound), retire);
+  // Retire this board's queued and active rails immediately. Detail may still share its metadata.
+  const rails = new AbortController();
+  releaseBoard = () => {
+    rails.abort();
+    board.dispose();
+  };
   await Promise.all(
     refs.map(async (ref, i) => {
       const body = document.getElementById(`rail-body-${i}`);
@@ -161,7 +167,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
       async function advance(pressed?: HTMLButtonElement) {
         if (!mounted() || !body || (pressed && pressed.parentNode !== body)) return;
         if (!pending.length) {
-          const rows = await pages.read(mounted);
+          const rows = await pages.read(mounted, rails.signal);
           if (!rows || !mounted()) return;
           const metas = rows.filter(item => libraryText(item.id) && libraryText(item.type));
           if (!painted && metas.length) board.offer(i, metas);
@@ -265,7 +271,7 @@ function featuredMeta(item: MetaItem): string {
 }
 
 /** Paint the existing Home or Discover pool. A change of viewer, source or route retires this mount. */
-export function mountFeatured(pool: MetaItem[], current: () => boolean = () => true): void {
+export function mountFeatured(pool: MetaItem[], current: () => boolean = () => true, canPreview: () => boolean = () => true): void {
   releaseFeatured?.();
   releaseFeatured = undefined;
   const host = document.getElementById("featured");
@@ -273,8 +279,12 @@ export function mountFeatured(pool: MetaItem[], current: () => boolean = () => t
   if (!pool.length) { host.innerHTML = ""; host.hidden = true; return; }
   let index = 0;
   host.hidden = false;
-  host.innerHTML = featuredHero(pool[index]);
-  if (pool.length < 2) return;
+  const show = () => {
+    host.innerHTML = featuredHero(pool[index]);
+    return previewFeatured(host, pool[index], () => current() && canPreview());
+  };
+  let stopPreview = show();
+  if (pool.length < 2) { releaseFeatured = stopPreview; return; }
 
   const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
   let timer: number | undefined;
@@ -287,8 +297,9 @@ export function mountFeatured(pool: MetaItem[], current: () => boolean = () => t
     document.getElementById("featured") === host && !host.contains?.(document.activeElement) &&
     !document.getElementById("discover-preview") && document.getElementById("player")?.getAttribute("aria-hidden") !== "false";
   const paint = (step: number) => {
+    stopPreview();
     index = (index + step + pool.length) % pool.length;
-    host.innerHTML = featuredHero(pool[index]);
+    stopPreview = show();
   };
   const pause = () => {
     revision++;
@@ -389,6 +400,7 @@ export function mountFeatured(pool: MetaItem[], current: () => boolean = () => t
   host.addEventListener("touchcancel", cancel);
   releaseFeatured = () => {
     retired = true;
+    stopPreview();
     finger = undefined;
     pause();
     host.classList.remove("featured-swipe");

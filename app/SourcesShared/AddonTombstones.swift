@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Local reconciliation receipts belong to one account, not to whichever account signs in next.
@@ -38,20 +39,10 @@ enum AddonOwnerStorage {
             defaults.set(data, forKey: claimKey)
             guard defaults.data(forKey: claimKey) == data else { return false }
         }
-        for legacy in legacyKeys {
+        guard AddonTombstones.migrateLegacyReceipts(namespace: namespace, defaults: defaults) else { return false }
+        for legacy in legacyKeys where !legacy.hasPrefix("stremiox.addons.") {
             let target = key(legacy, namespace: namespace)
-            if legacy.hasSuffix("removedAt") || legacy.hasSuffix("addedAt") {
-                var merged = finiteMap(defaults.dictionary(forKey: target) ?? [:])
-                for (url, time) in finiteMap(defaults.dictionary(forKey: legacy) ?? [:]) {
-                    merged[url] = max(merged[url] ?? 0, time)
-                }
-                TombstonePersistence.setMapIfChanged(merged, forKey: target, defaults: defaults)
-                guard finiteMap(defaults.dictionary(forKey: target) ?? [:]) == merged else { return false }
-            } else if legacy.hasSuffix("deleted") {
-                let merged = Set((defaults.stringArray(forKey: target) ?? []) + (defaults.stringArray(forKey: legacy) ?? []))
-                    .map(AddonTombstones.normalize).filter { !$0.isEmpty && $0.count <= 2048 }.sorted()
-                TombstonePersistence.setArrayIfChanged(Array(Set(merged)).sorted(), forKey: target, defaults: defaults)
-            } else if defaults.object(forKey: target) == nil, let value = defaults.object(forKey: legacy) {
+            if defaults.object(forKey: target) == nil, let value = defaults.object(forKey: legacy) {
                 defaults.set(value, forKey: target)
                 guard let actual = defaults.object(forKey: target),
                       (actual as AnyObject).isEqual(value) else { return false }
@@ -60,12 +51,12 @@ enum AddonOwnerStorage {
         return true
     }
 
-    private static func finiteMap(_ raw: [String: Any]) -> [String: Double] {
+    fileprivate static func finiteMap(_ raw: [String: Any]) -> [String: Double] {
         var result: [String: Double] = [:]
         for (rawURL, value) in raw {
             let url = AddonTombstones.normalize(rawURL)
             guard !url.isEmpty, url.count <= 2048, let number = value as? NSNumber,
-                  number.doubleValue.isFinite, number.doubleValue >= 0 else { continue }
+                  CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite, number.doubleValue >= 0 else { continue }
             result[url] = max(result[url] ?? 0, number.doubleValue)
         }
         return result
@@ -128,6 +119,8 @@ enum AddonTombstones {
     /// Bound the stores so an oversized peer doc can never grow them without limit. `maxEntries` counts
     /// distinct URLs; oversized URLs are dropped by `maxIDLength`.
     private static let maxEntries = 10_000
+    private static let boundaryKey = "addonImportBoundary.v1"
+    private static let maxFingerprints = 4096
     private static let maxIDLength = 2048
 
     /// Normalize a transportUrl for tombstone identity: trim + lowercase. The engine keys add-ons by the
@@ -143,6 +136,13 @@ enum AddonTombstones {
     /// same authority.
     static func all(defaults: UserDefaults = .standard) -> Set<String> {
         effectiveRemoved(load(defaults: defaults))
+    }
+
+    /// A compact receipt only gates incoming descriptors. Never pass it to local uninstall or sync.
+    static func defersImport(defaults: UserDefaults = .standard, includeAmbiguous: Bool = true) -> (String) -> Bool {
+        let state = load(defaults: defaults)
+        guard !state.boundary.isEmpty else { return { _ in false } }
+        return { state.evicted(normalize($0), includeAmbiguous: includeAmbiguous) > 0 }
     }
 
     /// The per-url timestamp map for the wire (`doc.vortx.deletedAddonsTs`). Carries BOTH stamps for every
@@ -188,7 +188,9 @@ enum AddonTombstones {
         var state = load(defaults: defaults)
         let wasRemoved = isRemoved(key, in: state)
         // Move the removal high-water mark forward so this removal out-races an older install on any peer.
-        state.removedAt[key] = max(state.removedAt[key] ?? 0, nowMs())
+        let stamp = nowMs()
+        guard stamp > abs(state.evicted(key)) else { return false }
+        state.removedAt[key] = max(state.removedAt[key] ?? 0, stamp)
         save(state)
         return !wasRemoved && isRemoved(key, in: state)
     }
@@ -212,7 +214,9 @@ enum AddonTombstones {
         var state = load(defaults: defaults)
         let wasRemoved = isRemoved(key, in: state)
         // Move the install high-water mark forward so this install out-races an older removal on any peer.
-        state.addedAt[key] = max(state.addedAt[key] ?? 0, nowMs())
+        let stamp = nowMs()
+        guard state.admitsInstall(stamp, for: key) else { return false }
+        state.addedAt[key] = max(state.addedAt[key] ?? 0, stamp)
         save(state)
         return wasRemoved && !isRemoved(key, in: state)
     }
@@ -250,13 +254,17 @@ enum AddonTombstones {
         for (rawURL, rawEntry) in stampsRaw {
             let url = normalize(rawURL)
             guard !url.isEmpty, url.count <= maxIDLength, let entry = rawEntry as? [String: Any] else { continue }
+            // Only an exact identity match permits the normal install-wins tie rule.
+            let boundary = abs(state.evicted(url))
             var applied = false
-            if let r = (entry["removedAt"] as? NSNumber)?.doubleValue, r.isFinite {
+            if let r = (entry["removedAt"] as? NSNumber)?.doubleValue, r.isFinite, boundary == 0 || r > boundary {
                 if r > futureThresholdMs { maxFutureSeen = max(maxFutureSeen, r) }
                 state.removedAt[url] = max(state.removedAt[url] ?? 0, r)
                 applied = true
             }
-            if let a = (entry["addedAt"] as? NSNumber)?.doubleValue, a.isFinite {
+            if let value = entry["addedAt"] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+               value.doubleValue.isFinite, state.admitsInstall(value.doubleValue, for: url) {
+                let a = value.doubleValue
                 if a > futureThresholdMs { maxFutureSeen = max(maxFutureSeen, a) }
                 state.addedAt[url] = max(state.addedAt[url] ?? 0, a)
                 applied = true
@@ -268,7 +276,7 @@ enum AddonTombstones {
         }
         for rawURL in legacyIDs {
             let url = normalize(rawURL)
-            guard !url.isEmpty, url.count <= maxIDLength, !stamped.contains(url) else { continue }
+            guard !url.isEmpty, url.count <= maxIDLength, !stamped.contains(url), state.evicted(url) == 0 else { continue }
             state.removedAt[url] = max(state.removedAt[url] ?? 0, migrationEpochMs)
         }
         for rawURL in webIDs {
@@ -280,15 +288,15 @@ enum AddonTombstones {
             // known local install (addedAt) would uninstall an add-on the user installed after the web removal.
             // Per the sanctioned design a stamp-less removal folds below any real install and never uninstalls it;
             // a genuine web removal of an installed add-on takes effect once the web lane emits stamps via stampsRaw.
-            guard !stamped.contains(url), state.removedAt[url] == nil, state.addedAt[url] == nil else { continue }
+            guard !stamped.contains(url), state.removedAt[url] == nil, state.addedAt[url] == nil, state.evicted(url) == 0 else { continue }
             state.removedAt[url] = nowMs()
         }
 
-        save(state)
+        let saved = save(state)
         if maxFutureSeen > 0 {
             DiagnosticsLog.log("sync", "add-on tombstone fold saw a stamp \(Int(maxFutureSeen)) beyond now+48h (peer clock skew)")
         }
-        return effectiveRemoved(state) != before
+        return effectiveRemoved(saved) != before
     }
 
     // MARK: - State
@@ -298,6 +306,25 @@ enum AddonTombstones {
         let defaults: UserDefaults
         var removedAt: [String: Double]
         var addedAt: [String: Double]
+        // Positive winner = removal, negative = install. Never store transport URLs in overflow.
+        var boundary: [String: Double]
+
+        func fingerprint(_ url: String) -> String {
+            Data(SHA256.hash(data: Data((namespace + "\0" + url).utf8))).base64EncodedString()
+        }
+
+        func admitsInstall(_ stamp: Double, for url: String) -> Bool {
+            let old = evicted(url)
+            return old == 0 || stamp > abs(old)
+                || (old > 0 && stamp == old && evicted(url, includeAmbiguous: false) == old)
+        }
+
+        func evicted(_ url: String, includeAmbiguous: Bool = true) -> Double {
+            guard !boundary.isEmpty, removedAt[url] == nil, addedAt[url] == nil else { return 0 }
+            let key = fingerprint(url)
+            if let exact = boundary[key] { return exact }
+            return includeAmbiguous ? (boundary[String(key.prefix(2))] ?? 0) : 0
+        }
     }
 
     private static func nowMs() -> Double {
@@ -317,8 +344,37 @@ enum AddonTombstones {
         return out
     }
 
-    private static func load(defaults: UserDefaults = .standard) -> State {
-        let namespace = CredentialScopeRegistry.shared.capture().namespace
+    /// Merge the two maps and compatibility IDs in memory before the same bounded, owner-scoped
+    /// save used by sync. A retry must never publish a temporary over-cap map or redate a flat list.
+    fileprivate static func migrateLegacyReceipts(namespace: String, defaults: UserDefaults) -> Bool {
+        func scoped(_ key: String) -> String { AddonOwnerStorage.key(key, namespace: namespace) }
+        func clocks(_ key: String) -> [String: Double] {
+            AddonOwnerStorage.finiteMap(defaults.dictionary(forKey: key) ?? [:])
+        }
+        var state = State(namespace: namespace, defaults: defaults, removedAt: clocks(scoped(removedAtKey)),
+                          addedAt: clocks(scoped(addedAtKey)), boundary: loadMap(scoped(boundaryKey), defaults: defaults))
+        for (url, time) in clocks(removedAtKey) {
+            let old = abs(state.evicted(url))
+            if old == 0 || time > old { state.removedAt[url] = max(state.removedAt[url] ?? 0, time) }
+        }
+        for (url, time) in clocks(addedAtKey) where state.admitsInstall(time, for: url) {
+            state.addedAt[url] = max(state.addedAt[url] ?? 0, time)
+        }
+        for key in [scoped(legacyDeletedKey), legacyDeletedKey] {
+            for raw in defaults.stringArray(forKey: key) ?? [] {
+                let url = normalize(raw)
+                guard !url.isEmpty, url.count <= maxIDLength, state.evicted(url) == 0 else { continue }
+                state.removedAt[url] = max(state.removedAt[url] ?? 0, migrationEpochMs)
+            }
+        }
+        let saved = save(state)
+        return clocks(scoped(removedAtKey)) == saved.removedAt && clocks(scoped(addedAtKey)) == saved.addedAt
+            && loadMap(scoped(boundaryKey), defaults: defaults) == saved.boundary
+            && defaults.stringArray(forKey: scoped(legacyDeletedKey)) == TombstonePersistence.canonicalLegacy(effectiveRemoved(saved))
+    }
+
+    private static func load(namespace: String = CredentialScopeRegistry.shared.capture().namespace,
+                             defaults: UserDefaults = .standard) -> State {
         var removedAt = loadMap(AddonOwnerStorage.key(removedAtKey, namespace: namespace), defaults: defaults)
         let addedAt = loadMap(AddonOwnerStorage.key(addedAtKey, namespace: namespace), defaults: defaults)
         // Fold this OWNER's compatibility array at the migration epoch. Unowned pre-upgrade arrays are
@@ -330,11 +386,18 @@ enum AddonTombstones {
                 removedAt[url] = max(removedAt[url] ?? 0, migrationEpochMs)
             }
         }
-        return State(namespace: namespace, defaults: defaults, removedAt: removedAt, addedAt: addedAt)
+        let boundary = loadMap(AddonOwnerStorage.key(boundaryKey, namespace: namespace), defaults: defaults)
+        return State(namespace: namespace, defaults: defaults, removedAt: removedAt, addedAt: addedAt, boundary: boundary)
     }
 
-    private static func save(_ state: State) {
+    @discardableResult
+    private static func save(_ state: State) -> State {
         let bounded = capped(state)
+        // Write the compact winner before discarding either full timestamp.
+        if !bounded.boundary.isEmpty {
+            TombstonePersistence.setMapIfChanged(bounded.boundary,
+                forKey: AddonOwnerStorage.key(boundaryKey, namespace: bounded.namespace), defaults: bounded.defaults)
+        }
         TombstonePersistence.setMapIfChanged(bounded.removedAt, forKey: AddonOwnerStorage.key(removedAtKey, namespace: bounded.namespace), defaults: bounded.defaults)
         TombstonePersistence.setMapIfChanged(bounded.addedAt, forKey: AddonOwnerStorage.key(addedAtKey, namespace: bounded.namespace), defaults: bounded.defaults)
         // Keep the compatibility array within this owner scope. The old unowned keys stay quarantined;
@@ -343,6 +406,7 @@ enum AddonTombstones {
             TombstonePersistence.canonicalLegacy(effectiveRemoved(bounded)),
             forKey: AddonOwnerStorage.key(legacyDeletedKey, namespace: bounded.namespace), defaults: bounded.defaults
         )
+        return bounded
     }
 
     /// One-shot baseline used on the first b172 run: stamp `addedAt = now` for a set of currently-installed
@@ -362,6 +426,7 @@ enum AddonTombstones {
             // install-intent over a genuine wall-clock removal a b172 peer folded in, or that peer's deletion is
             // resurrected. Skip any url whose folded removedAt is a real, post-epoch removal.
             if let removed = state.removedAt[url], removed > migrationEpochMs { continue }
+            if state.evicted(url) > 0 { continue }
             state.addedAt[url] = max(state.addedAt[url] ?? 0, now)
         }
         save(state)
@@ -386,14 +451,39 @@ enum AddonTombstones {
         let keep = Set(urls.sorted { lhs, rhs in
             let l = max(state.removedAt[lhs] ?? 0, state.addedAt[lhs] ?? 0)
             let r = max(state.removedAt[rhs] ?? 0, state.addedAt[rhs] ?? 0)
-            return l > r
+            return l == r ? lhs.utf16.lexicographicallyPrecedes(rhs.utf16) : l > r
         }.prefix(maxEntries))
-        var removedAt: [String: Double] = [:]
-        var addedAt: [String: Double] = [:]
-        for url in keep {
-            if let v = state.removedAt[url] { removedAt[url] = v }
-            if let v = state.addedAt[url] { addedAt[url] = v }
+        var bounded = state
+        for url in urls.subtracting(keep) {
+            let removed = bounded.removedAt.removeValue(forKey: url) ?? 0
+            let added = bounded.addedAt.removeValue(forKey: url) ?? 0
+            let key = state.fingerprint(url)
+            let winner = removed > added ? removed : -added
+            let prior = bounded.boundary[key] ?? 0
+            if abs(winner) > abs(prior) || (prior > 0 && winner == -prior) { bounded.boundary[key] = winner }
         }
-        return State(namespace: state.namespace, defaults: state.defaults, removedAt: removedAt, addedAt: addedAt)
+        // Bound even repeated oversized imports. Beyond the exact window retain only a high-water
+        // clock per 12-bit digest prefix. An ambiguous match can defer, never uninstall or mint.
+        if bounded.boundary.count > maxFingerprints {
+            // A newer install that resolves a removal prefix needs its exact exemption even
+            // when unrelated clocks are newer. An install-only prefix never defers an import.
+            let reinstalls = Set(bounded.boundary.compactMap { key, value in
+                value < 0 && (bounded.boundary[String(key.prefix(2))] ?? 0) > 0 ? key : nil
+            })
+            let keys = bounded.boundary.keys.filter { $0.count > 2 }.sorted {
+                if reinstalls.contains($0) != reinstalls.contains($1) { return reinstalls.contains($0) }
+                let l = abs(bounded.boundary[$0]!), r = abs(bounded.boundary[$1]!)
+                return l == r ? $0 < $1 : l > r
+            }
+            for key in keys.dropFirst(maxFingerprints) {
+                let prefix = String(key.prefix(2))
+                let winner = bounded.boundary.removeValue(forKey: key)!
+                let old = bounded.boundary[prefix] ?? 0
+                // Prefix sign records any removal. Magnitude covers every writer, including installs.
+                let ceiling = max(abs(old), abs(winner))
+                bounded.boundary[prefix] = old > 0 || winner > 0 ? ceiling : -ceiling
+            }
+        }
+        return bounded
     }
 }

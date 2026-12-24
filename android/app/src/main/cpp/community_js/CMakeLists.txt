@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(vortx_community_js C)
 
+# App storage has no interpreter or player dependencies. Keep its JNI symbol in a separate library.
+add_library(vortx_storage SHARED ../first_file_install.c)
+target_compile_options(vortx_storage PRIVATE -Wall -Wextra -Werror -fvisibility=hidden -fstack-protector-strong)
+
 # Official QuickJS 2026-06-04 source release from bellard.org. The SHA-256 is pinned so a changed
 # archive fails configuration instead of silently compiling different untrusted-code semantics.
 include(FetchContent)
@@ -21,10 +25,13 @@ add_library(quickjs_runtime STATIC
 target_include_directories(quickjs_runtime PUBLIC ${quickjs_source_SOURCE_DIR})
 target_compile_definitions(quickjs_runtime PRIVATE CONFIG_VERSION="2026-06-04" _GNU_SOURCE)
 target_compile_options(quickjs_runtime PRIVATE -Wno-sign-compare -Wno-missing-field-initializers)
+# Unoptimised parser frames exhaust the 256 KiB stack on the bundled Cheerio module.
+# Optimise only the interpreter in Debug. Keep host debugging and Release flags intact.
+target_compile_options(quickjs_runtime PRIVATE $<$<CONFIG:Debug>:-O1>)
 
 add_library(vortx_community_js SHARED vortx_community_js.c)
 target_include_directories(vortx_community_js PRIVATE ${quickjs_source_SOURCE_DIR})
-target_link_libraries(vortx_community_js quickjs_runtime log m)
+target_link_libraries(vortx_community_js quickjs_runtime android log m)
 target_compile_options(vortx_community_js PRIVATE -fvisibility=hidden -fstack-protector-strong)
 # The interpreter is an implementation detail. Keep only the Android loader entry point in the dynamic
 # symbol table so no other process component can bind an unintended QuickJS surface.

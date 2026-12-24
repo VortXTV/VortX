@@ -17,8 +17,8 @@ internal object NativeWebsiteRosterAdmission {
         checkCurrent()
         require(scope.ownerProfileID == UserProfile.OWNER_ID)
         checkCurrent()
-        val snapshot = nativeWatchedDocumentSnapshot(NativeProfileOverlayWitness.parseAccountDocument(projected))
-        val document = try { NativeProfileOverlayWitness.parseDocument(snapshot) } finally { snapshot.fill(0) }
+        val snapshot = nativeAccountSnapshot(NativeProfileOverlayWitness.parseAccountDocument(projected))
+        val document = try { NativeProfileOverlayWitness.parseWebsiteSnapshot(snapshot) } finally { snapshot.fill(0) }
         val parsed = VortXSyncDoc.parse(document)
         require(parsed.rosterIsLossless)
         val resolved = SettingsBackup.resolveRosterForPull(document.opt("settings"),
@@ -30,7 +30,7 @@ internal object NativeWebsiteRosterAdmission {
 
         // Shared with ordinary applyDocumentLocked: source credentials cannot be silently
         // stripped from an immutable add-on/library/watch source to make import succeed.
-        val archive = nativeLegacySourceArchive(document)
+        val archive = nativeLegacySourceArchive(document, scope = scope)
         val archived = archive.getJSONObject("document")
         val watchlists = nativeLegacyWatchlists(document, roster.map { it.id }.toSet())
         archived.put("nativeWatchlistMigrationPending", watchlists.pending)
@@ -40,7 +40,7 @@ internal object NativeWebsiteRosterAdmission {
         // This route has no prior local source archive and never fetches provider metadata.
         // Enumerate with the real producer's source reader; a nonempty opaque watched source
         // is unresolved evidence, not permission to substitute an empty inventory.
-        val source = WatchedSource(scope, null, nativeWatchedDocumentSnapshot(materialDocument), null)
+        val source = WatchedSource(scope, null, nativeAccountSnapshot(materialDocument), null)
         if (source.rows(roster).isNotEmpty()) throw MetadataRequired()
         val watched = NativeWatchedMigrationProducer(fetch = { throw MetadataRequired() }).prepare(
             scope, materialDocument, roster, isCurrent = { checkCurrent(); true })
@@ -48,12 +48,12 @@ internal object NativeWebsiteRosterAdmission {
         val prepared = prepareNativeLegacyMaterial(materialDocument, roster, resolved.modifiedSeconds,
             accountScope = scope, watchedMigration = watched)
         val material = prepared.material
-        NativeHostDocument.requireCredentialFree(material)
+        NativeHostDocument.requireMaterialCredentialFree(material, scope)
         archived.put("nativeLegacyMembershipPending", nativeLegacyMembershipJournal(scope, null,
             prepared.pendingMembershipReceipts, roster.map { it.id }.toSet()))
         mergeNativeWatchedArchive(scope, null, archived, watched.storage())
         archived.put("nativeOwnAccountPending", JSONObject())
-        nativeWatchedDocumentSnapshot(archived).fill(0)
+        nativeAccountSnapshot(archived).fill(0)
         val host = NativeHostProfiles.fromDocument(archived, roster, resolved.modifiedSeconds)
         val action = JSONObject().put("type", "import_legacy_sync").put("scope", scope.accountID)
             .put("ownerProfileId", scope.ownerProfileID).put("material", material)
@@ -115,7 +115,8 @@ internal object NativeWebsiteRosterAdmission {
 
 /** The exact source-only credential/archive preparation used by ordinary account apply. Keeping
  * this shared avoids a weaker detached credential policy or a second source-field inventory. */
-internal fun nativeLegacySourceArchive(document: JSONObject, holdUnreadableSettings: Boolean = false): JSONObject {
+internal fun nativeLegacySourceArchive(document: JSONObject, holdUnreadableSettings: Boolean = false,
+                                       scope: VortxAccountScope? = null): JSONObject {
     val sourceFields = JSONObject()
     for (key in listOf("addons", "library", "addonOrder", "webAddonRemovals", "webProgress", "webAddonEdits"))
         if (document.has(key)) sourceFields.put(key, document.get(key))
@@ -125,9 +126,13 @@ internal fun nativeLegacySourceArchive(document: JSONObject, holdUnreadableSetti
             "deletedLibraryTs", "deletedLibrary", "deletedProfiles")) if (original.has(key)) fields.put(key, original.get(key))
         sourceFields.put("vortx", fields)
     }
-    NativeHostDocument.requireCredentialFree(sourceFields)
-    val archive = if (holdUnreadableSettings) NativeHostDocument.accountRestoreArchive(document)
-        else NativeHostDocument.archive(document)
+    if (scope != null) NativeHostDocument.requireAccountCredentialFree(sourceFields, scope)
+    else NativeHostDocument.requireCredentialFree(sourceFields)
+    val archive = when {
+        scope != null -> NativeHostDocument.archiveAccount(document, scope, holdUnreadableSettings)
+        holdUnreadableSettings -> NativeHostDocument.accountRestoreArchive(document)
+        else -> NativeHostDocument.archive(document)
+    }
     nativeMigrationSidecars.forEach(archive.getJSONObject("document")::remove)
     return archive
 }

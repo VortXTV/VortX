@@ -1,6 +1,6 @@
 /** Same monotone install/remove receipts as Apple's AddonTombstones. Hydration must never
  * turn an old flat removal list into a fresh removal that defeats an explicit reinstall. */
-export function effectiveAddonRemovals(doc: Record<string, unknown>): Set<string> {
+function addonReceipts(doc: Record<string, unknown>) {
   const object = (value: unknown): Record<string, unknown> =>
     value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const normalize = (value: string) => value.trim().toLowerCase();
@@ -30,7 +30,74 @@ export function effectiveAddonRemovals(doc: Record<string, unknown>): Set<string
       if (typeof url === "string" && !stamped.has(normalize(url))) put(removed, url, 1);
     }
   }
-  return new Set([...removed].filter(([url, time]) => time > (added.get(url) ?? 0)).map(([url]) => url));
+  const effective = new Set([...removed].filter(([url, time]) => time > (added.get(url) ?? 0)).map(([url]) => url));
+  return { removed, added, effective };
+}
+
+export function effectiveAddonRemovals(doc: Record<string, unknown>): Set<string> {
+  return addonReceipts(doc).effective;
+}
+
+/** Legacy website pulls replace the previous document wholesale. Remember observed winners before
+ * the next, potentially capped snapshot. Deferred URLs restrict imports only, never local pruning. */
+export function addonImportAdmission(doc: Record<string, unknown>, urls: string[], owner: string | undefined,
+  digest: (value: string) => string, storage?: Pick<Storage, "getItem" | "setItem">) {
+  const { removed, added, effective } = addonReceipts(doc);
+  const deferred = new Set<string>();
+  if (!owner) return { removed: effective, deferred };
+  const slot = "vortx.sync.addonImportBoundary.v1." + digest(owner);
+  const history = new Map<string, number>();
+  try {
+    const raw = (storage ?? localStorage).getItem(slot);
+    const stored: unknown = raw && JSON.parse(raw);
+    if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+      for (const [key, clock] of Object.entries(stored)) {
+        if (/^(?:[a-f0-9]{64}|[a-f0-9]{3})$/.test(key) && typeof clock === "number" && Number.isFinite(clock))
+          history.set(key, clock);
+      }
+    }
+  } catch { /* Blocked or malformed local storage cannot invalidate the current document. */ }
+  const candidates = new Set(urls.map(url => url.trim().toLowerCase()));
+  let changed = false;
+  for (const url of new Set([...candidates, ...removed.keys(), ...added.keys()])) {
+    if (!url || url.length > 2048) continue;
+    const key = digest(JSON.stringify([owner, url]));
+    const exact = history.get(key);
+    const prior = exact ?? history.get(key.slice(0, 3)) ?? 0;
+    const r = removed.get(url) ?? 0, a = added.get(url) ?? 0;
+    // Positive values are removals, negative values explicit installations. Never recreate
+    // a removal from history, or let an old flat list defeat an observed newer install.
+    if ((prior < 0 || exact === undefined) && r <= Math.abs(prior)) effective.delete(url);
+    const winner = r > a ? r : -a;
+    // A tied explicit install wins over a known exact removal, never over a prefix alone.
+    if (Math.abs(winner) > Math.abs(prior) || (exact !== undefined && exact > 0 && winner === -exact)) {
+      history.set(key, winner);
+      changed = true;
+    } else if (prior > 0 && candidates.has(url) && !effective.has(url)) {
+      deferred.add(url);
+    }
+  }
+  if (changed) {
+    // One full native receipt window, then bounded high-water clocks per 12-bit digest prefix.
+    const keys = [...history.keys()].filter(key => key.length === 64);
+    if (keys.length > 10_000) {
+      // Keep exact reinstalls that settled a removal prefix. A prefix with only older
+      // additions must not become removal evidence, even when many receipts age out together.
+      const reinstalls = new Set(keys.filter(key => history.get(key)! < 0 && (history.get(key.slice(0, 3)) ?? 0) > 0));
+      keys.sort((a, b) => Number(reinstalls.has(b)) - Number(reinstalls.has(a)) ||
+        Math.abs(history.get(b)!) - Math.abs(history.get(a)!) || (a < b ? -1 : a > b ? 1 : 0));
+      for (const key of keys.slice(10_000)) {
+        const prefix = key.slice(0, 3), winner = history.get(key)!, old = history.get(prefix) ?? 0;
+        // Prefix sign records any removal. Magnitude covers every writer, including installs.
+        const ceiling = Math.max(Math.abs(old), Math.abs(winner));
+        history.set(prefix, old > 0 || winner > 0 ? ceiling : -ceiling);
+        history.delete(key);
+      }
+    }
+    try { (storage ?? localStorage).setItem(slot, JSON.stringify(Object.fromEntries(history))); }
+    catch { /* Still apply this pull when browser storage is unavailable. */ }
+  }
+  return { removed: effective, deferred };
 }
 
 /** Explicit website user intent writes the same timestamp receipts the apps consume.

@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
+import com.vortx.android.ui.components.TraktHomeBadges
 import com.vortx.android.ui.components.showEmptyCatalogContinuation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -148,32 +149,34 @@ fun TvHomeScreen(
                     modifier = modifier,
                 )
             } else {
-                TvHomeContent(
-                    catalogs = s.data,
-                    contentOwnerGeneration = contentOwnerGeneration,
-                    catalogLayout = catalogLayout,
-                    collections = collections,
-                    collectionsHubOrder = hubOrder,
-                    collectionsHubHidden = hubHidden,
-                    onCollection = viewModel::openCollection,
-                    onRetryCollections = viewModel::retryCollectionsHub,
-                    onImportedCollections = onImportedCollections,
-                    importedReturnSignal = importedReturnSignal,
-                    onItem = { item ->
-                        if (item.continueWatchingPermit == null || viewModel.isContinueWatchingTapCurrent(item)) onItem(item)
-                    },
-                    onLocalResume = { item -> viewModel.localContinueWatchingResume(item)?.let(onLocalResume) },
-                    onRemoveFromContinueWatching = viewModel::removeFromContinueWatching,
-                    captureContinueWatchingAdmission = viewModel::captureContinueWatchingAdmission,
-                    onLoadRowPage = viewModel::loadNextPage,
-                    onLoadMoreRows = viewModel::loadMoreRows,
-                    reselectSignal = reselectSignal,
-                    modifier = modifier,
-                    forYouShowInvite = forYouUi.showInvite,
-                    onTuneForYou = { openInterests(false) },
-                    onSurprise = { viewModel.pickHomeSurprise()?.let { onItem(it); true } ?: false },
-                    partyRoom = partyRoom,
-                )
+                TraktHomeBadges(viewModel, s.data) {
+                    TvHomeContent(
+                        catalogs = s.data,
+                        contentOwnerGeneration = contentOwnerGeneration,
+                        catalogLayout = catalogLayout,
+                        collections = collections,
+                        collectionsHubOrder = hubOrder,
+                        collectionsHubHidden = hubHidden,
+                        onCollection = viewModel::openCollection,
+                        onRetryCollections = viewModel::retryCollectionsHub,
+                        onImportedCollections = onImportedCollections,
+                        importedReturnSignal = importedReturnSignal,
+                        onItem = { item ->
+                            if (item.continueWatchingPermit == null || viewModel.isContinueWatchingTapCurrent(item)) onItem(item)
+                        },
+                        onLocalResume = { item -> viewModel.localContinueWatchingResume(item)?.let(onLocalResume) },
+                        onRemoveFromContinueWatching = viewModel::removeFromContinueWatching,
+                        captureContinueWatchingAdmission = viewModel::captureContinueWatchingAdmission,
+                        onLoadRowPage = viewModel::loadNextPage,
+                        onLoadMoreRows = viewModel::loadMoreRows,
+                        reselectSignal = reselectSignal,
+                        modifier = modifier,
+                        forYouShowInvite = forYouUi.showInvite,
+                        onTuneForYou = { openInterests(false) },
+                        onSurprise = { viewModel.pickHomeSurprise()?.let { onItem(it); true } ?: false },
+                        partyRoom = partyRoom,
+                    )
+                }
             }
     }
 }
@@ -293,7 +296,8 @@ private fun TvHomeContent(
     Column(modifier = Modifier.fillMaxSize().focusProperties { canFocus = browseCatalogId == null }) {
         // Hook site: the living-backdrop cinematic hero (backdrop crossfade + Ken Burns + ambient trailer +
         // metadata overlay) lives in TvAmbientHero.kt. It follows the enriched focus-driven hero item.
-        TvAmbientHero(enrichedHeroItem, modifier = Modifier.fillMaxWidth().height(heroHeight))
+        TvAmbientHero(enrichedHeroItem, modifier = Modifier.fillMaxWidth().height(heroHeight),
+            trailerVisible = browseCatalogId == null)
         // Outside the lazy rail list: existing row indices and D-pad focus recovery stay unchanged.
         TvHomeQuickActions(partyRoom, onSurprise)
         if (catalogLayout == HomeCatalogLayout.WALL) {
@@ -507,6 +511,7 @@ private fun TvCatalogRow(
                         )
                     } else TvPosterCard(
                         item = item,
+                        showTraktHistory = !tvIsContinueWatchingCatalog(catalog),
                         onClick = { onClickItem(item) },
                         onFocused = {
                             onFocused(item)
@@ -616,6 +621,7 @@ private fun TvCatalogWall(
                         val menu = posterMenuFor(catalog)
                         TvPosterCard(
                             item = item,
+                            showTraktHistory = !tvIsContinueWatchingCatalog(catalog),
                             onClick = {
                                 if (tvUsesLocalContinueWatchingResume(catalog)) onLocalResume(item) else onItem(item)
                             },

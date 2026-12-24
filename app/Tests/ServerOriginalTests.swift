@@ -10,11 +10,26 @@ final class ServerOriginalFixture: URLProtocol, @unchecked Sendable {
         var body: String
         var length: Int?
         var location: String?
+        var tag: String?
+        var range: String?
+        var encoding: String?
+        var interrupted = false
+        var suspendResponse = false
     }
     private static let lock = NSLock()
     nonisolated(unsafe) private static var pending: [Reply] = []
     nonisolated(unsafe) private static var sent: [URLRequest] = []
     static func load(_ replies: [Reply]) { lock.withLock { pending = replies; sent = [] } }
+    // Wait for the real file delegate to consume the prefix. Failing synchronously
+    // lets URLSession drop undelivered data and exercises a zero-byte disconnect.
+    nonisolated(unsafe) private static var held: ServerOriginalFixture?
+    static var awaitingRelease: Bool { lock.withLock { held != nil } }
+    static func disconnect(completed: Bool = false) {
+        let delayed = lock.withLock { let value = held; held = nil; return value }
+        guard let delayed else { preconditionFailure("No interrupted transfer in flight") }
+        if completed { delayed.client?.urlProtocolDidFinishLoading(delayed) }
+        else { delayed.client?.urlProtocol(delayed, didFailWithError: URLError(.networkConnectionLost)) }
+    }
     static var requests: [URLRequest] { lock.withLock { sent } }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -27,14 +42,20 @@ final class ServerOriginalFixture: URLProtocol, @unchecked Sendable {
         let body = Data(reply.body.utf8)
         var fields = ["Content-Type": reply.type, "Content-Length": String(reply.length ?? body.count)]
         fields["Location"] = reply.location
+        fields["ETag"] = reply.tag
+        fields["Content-Range"] = reply.range
+        fields["Content-Encoding"] = reply.encoding
         let response = HTTPURLResponse(url: request.url!, statusCode: reply.status, httpVersion: nil, headerFields: fields)!
         if let location = reply.location {
             client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: URL(string: location)!), redirectResponse: response)
             return
         }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if reply.interrupted || reply.suspendResponse { Self.lock.withLock { precondition(Self.held == nil); Self.held = self } }
         client?.urlProtocol(self, didLoad: body)
-        client?.urlProtocolDidFinishLoading(self)
+        if !reply.interrupted && !reply.suspendResponse {
+            client?.urlProtocolDidFinishLoading(self)
+        }
     }
 }
 
@@ -102,6 +123,12 @@ final class ServerOriginalFixture: URLProtocol, @unchecked Sendable {
             precondition(!plex.matches(Data(pms.replacingOccurrences(of: before, with: after).utf8), at: 0))
         }
         typealias Reply = ServerOriginalFixture.Reply
+        precondition(jelly.supportsResume && emby.supportsResume && !plex.supportsResume)
+        for tag in [nil, "", "plain", "\"\"", #"W/"part""#, #""one", "two""#, "\"bad\r\nvalue\"",
+                    "\"" + String(repeating: "x", count: 300) + "\""] as [String?] {
+            precondition(ServerOriginal.validator(tag) == nil)
+        }
+        precondition(ServerOriginal.validator(#""strong-v1""#)?.count == 64)
         let good = Reply(type: "video/x-matroska", body: "abcdefgh")
         for (selected, pages, endpoint) in [
             (jelly, [parent, child], "/Items/\(alternate)/Download"),

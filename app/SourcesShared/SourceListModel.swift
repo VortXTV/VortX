@@ -68,11 +68,12 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     /// Computed once per off-main rebuild so the detail bodies stop re-ranking on every body eval.
     @Published private var publishedTiers: [String] = []
     /// Best playable stream per resolution label (forward-compat: the player's resolution dropdown).
-    /// Computed alongside `tiers` on the same off-main pass.
+    /// Published with the tiers when scoring finishes, using the same snapshot as the rows.
     @Published private var publishedResolutionOptions: [(label: String, stream: CoreStream)] = []
     /// Published in the same main-actor transaction as the ranked rows it describes. Auto-pick reads this
     /// receipt instead of independently polling one subset of contributors.
     @Published private var publishedSettlement: SourceSettlementDecision = .waiting
+    let selectionUpdates = SourceSelectionUpdates()
     /// Session-scoped audio-language filter (ISO codes) chosen in the pre-play picker. Non-nil overrides the
     /// persisted `TrackPreferences.audioLanguages` for RANKING only (the profile preference is never mutated).
     /// Setting it changes `inputsHash`, which retriggers the detached rank with the override installed as a
@@ -199,6 +200,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     }
 
     deinit {
+        qualityWork?.cancel()
         quickFilterWork?.cancel()
         waitingExpiryTask?.cancel()
     }
@@ -219,6 +221,34 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         publishedIdentity == outputIdentity(for: context) ? publishedSettlement : .waiting
     }
     var isSettled: Bool { settlement.isSettled }
+
+    /// Score the first add-on-ordered menu after Watch is available. This task cannot publish a
+    /// selection or change settlement. Every rebuild, re-find and page retirement cancels it.
+    private func prepareQualityMenu(tiers: [String],
+                                    options: @escaping @Sendable () -> [(label: String, stream: CoreStream)],
+                                    current: @escaping @MainActor @Sendable () -> Bool) {
+        let gen = generation
+        guard let signature = publishedSignature else { return }
+        qualityWork = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let choices = options()
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard !Task.isCancelled, let self, generation == gen,
+                      publishedSignature == signature, pendingSignature == nil else { return }
+                qualityWork = nil
+                guard current() else {
+                    // Inputs can change and revert before the coalesced rebuild. Even an identical
+                    // signature needs another pass when this batch never received its menu.
+                    publishedSignature = nil
+                    trigger.send()
+                    return
+                }
+                publishedResolutionOptions = choices
+                publishedTiers = tiers
+            }
+        }
+    }
 
     // BEGIN RANDOM PLAY SOURCE RECEIPT
     struct PlaybackReceipt: Equatable {
@@ -298,6 +328,136 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     }
     // END RANDOM PLAY SOURCE RECEIPT
 
+    /// Match the winner to its original native row and exact configured transport.
+    /// Checking a candidate must never issue or renew an installation ID.
+    nonisolated static func allowsInstalledWatch(_ stream: CoreStream, in ranked: [CoreStreamSourceGroup],
+                                                raw: [CoreStreamSourceGroup], slots: [UUID: String],
+                                                profile: UUID?, namespace: String) -> Bool {
+        guard let id = stream.installedServiceID, let slot = slots[id], let profile,
+              let origin = SourceOrigin.current(for: stream, clicked: nil, groups: ranked),
+              let transport = origin.engineBase,
+              SourceOrigin.current(for: stream, clicked: origin, groups: ranked) == origin,
+              let native = SourceOrigin.current(for: stream, clicked: origin, groups: raw),
+              native.id.utf8.elementsEqual(transport.utf8) else { return false }
+        return slot == InstalledDebridAccess.slot(namespace: namespace, profile: profile, transport: transport)
+    }
+
+    /// An explicit Watch press can use one already displayed direct link. This never
+    /// grants a playback receipt, changes settlement or authorizes unattended playback.
+    struct EarlyWatch {
+        let generation: Int
+        fileprivate let owner: UUID
+        fileprivate let metaID: String
+        fileprivate let episodeID: String?
+        fileprivate let signature: Signature
+        fileprivate let profile: UUID?
+        fileprivate let viewer: CredentialScopeRegistry.Capture
+        fileprivate let audioLanguages: [String]
+        let stream: CoreStream
+        fileprivate let origin: SourceOrigin
+        // A settled, fresh Watch may offer a ready link in place of a raw NZB.
+        fileprivate var replacing: CoreStream? = nil
+    }
+    private let watchOwner = UUID()
+    private var earlyWatch: EarlyWatch?
+
+    private func publishWatch(_ offer: EarlyWatch?) {
+        // A service edit or installation change may have overtaken detached ranking.
+        if let offer, offer.replacing?.installedServiceID != nil, !owns(offer) {
+            earlyWatch = nil
+        } else {
+            earlyWatch = offer
+        }
+    }
+
+    private func owns(_ offer: EarlyWatch) -> Bool {
+        guard offer.owner == watchOwner, offer.metaID == context.metaId, offer.episodeID == context.streamId,
+              offer.profile == ProfileStore.shared.activeID, publishedIdentity == outputIdentity(for: context),
+              let selected = core?.metaDetails?.selected, selected.liveProvider == nil,
+              selected.metaPath.id == context.metaId,
+              selected.metaPath.type == (context.streamId == nil ? "movie" : "series"),
+              selected.streamPath?.type == selected.metaPath.type,
+              selected.streamPath?.id == (context.streamId ?? context.metaId) else { return false }
+        if let id = offer.replacing?.installedServiceID {
+            guard InstalledDebridAccess.shared.selection(id)?.services == Set(DebridService.allCases) else { return false }
+        }
+        return CredentialScopeRegistry.shared.isCurrent(offer.viewer)
+    }
+
+    private func stillUnconfirmed(_ descriptor: CoreStream) -> Bool {
+        guard let cache = debridCache?.confirmedCacheSnapshot else { return false }
+        return !descriptor.usenetURLs.contains(where: cache.usenetURLs.contains)
+    }
+
+    /// Capture the displayed choice in the button closure, before the task can yield.
+    var earlyWatchOffer: EarlyWatch? {
+        guard let earlyWatch, earlyWatch.signature == publishedSignature, owns(earlyWatch) else { return nil }
+        if let original = earlyWatch.replacing {
+            guard isSettled, original == best, stillUnconfirmed(original) else { return nil }
+            return earlyWatch
+        }
+        guard !isSettled else { return nil }
+        if let pendingSignature {
+            guard generation == earlyWatch.generation &+ 1,
+                  pendingSignature.isNativeUpdate(of: earlyWatch.signature) else { return nil }
+        } else if generation != earlyWatch.generation { return nil }
+        return earlyWatch
+    }
+
+    /// Movie Watch and tvOS episode Watch may renew an older request. Check the
+    /// active profile both when displaying the button and when admitting its tap.
+    func watchCanSkipRenewal(for libraryID: String, episodeID: String? = nil) -> Bool {
+        guard let entry = LastStreamStore.entry(for: libraryID, profileID: ProfileStore.shared.activeID) else { return true }
+        return !SourceSettlementPolicy.savedSourceMayOverrideWatch(
+            service: entry.debridService, infoHash: entry.infoHash, url: entry.url,
+            blockedTorrent: PlaybackSettings.torrentsDisabled && entry.torrent == true,
+            savedVideoID: entry.videoId, episodeID: episodeID)
+    }
+
+    /// A last reply can invalidate the displayed rank between rendering Watch and
+    /// receiving its tap. Join at most one normal rebuild. Never select raw rows.
+    func awaitEarlyWatchRank(_ offer: EarlyWatch, pin: ResolvedPin?) async {
+        guard !Task.isCancelled, offer.replacing == nil, publishedSignature == offer.signature, owns(offer),
+              core?.streamsEpoch != offer.signature.streamsEpoch,
+              let live = currentPlaybackSignature(context: livePlaybackContext(pin: pin)),
+              live.isNativeUpdate(of: offer.signature) else { return }
+        if generation == offer.generation, pendingSignature == nil { rebuild() }
+        guard generation == offer.generation &+ 1, pendingSignature == live else { return }
+        for await _ in selectionUpdates.observe(timeout: .milliseconds(600)) {
+            guard !Task.isCancelled, generation == offer.generation &+ 1, pendingSignature == live else { return }
+        }
+    }
+
+    /// Even a settled replacement must still admit the exact displayed direct
+    /// stream, with its original headers and unique installation. No substitutions.
+    func admittedEarlyWatchOrigin(_ stream: CoreStream, offer: EarlyWatch, pin: ResolvedPin?) -> SourceOrigin? {
+        guard !Task.isCancelled, pendingSignature == nil, owns(offer),
+              let current = earlyWatch, current.generation == generation, owns(current),
+              current.signature == publishedSignature, current.origin == offer.origin,
+              current.stream == stream, stream == offer.stream, current.replacing == offer.replacing,
+              current.audioLanguages == offer.audioLanguages else { return nil }
+        if let original = current.replacing {
+            guard isSettled, generation == offer.generation, current.signature == offer.signature,
+                  best == original, stillUnconfirmed(original) else { return nil }
+        } else if stream != best {
+            return nil
+        } else if generation == offer.generation {
+            guard !isSettled, current.signature == offer.signature else { return nil }
+        } else {
+            guard generation == offer.generation &+ 1,
+                  current.signature.isNativeUpdate(of: offer.signature) else { return nil }
+        }
+        if isSettled {
+            guard playbackReceipt(pin: pin) != nil else { return nil }
+        } else {
+            guard current.signature == currentPlaybackSignature(context: livePlaybackContext(pin: pin)) else { return nil }
+        }
+        let languages = TrackPreferences.$audioLanguagesOverride.withValue(sessionAudioLanguages) {
+            TrackPreferences.current.audioLanguages
+        }
+        return current.audioLanguages == languages ? current.origin : nil
+    }
+
     // MARK: Context (the view-owned ranking inputs, set from body, equality-guarded)
 
     /// The small per-screen inputs the assembly needs from the view. Set via `setContext` from `body`
@@ -324,7 +484,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     /// O(1) rebuild signature: epochs + one hash. Equal signature = the published output is already
     /// correct, skip the whole assembly.
     fileprivate struct Signature: Equatable {
-        let streamsEpoch: Int
+        var streamsEpoch: Int
         let torboxEpoch: Int
         let searchOwner: UUID?
         let singularityEpoch: Int
@@ -337,6 +497,13 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let settlementDeadlineExpired: Bool
         let refusals: UsenetIndexerRefusals.Snapshot
         let inputsHash: Int
+
+        func isNativeUpdate(of original: Self) -> Bool {
+            guard streamsEpoch != original.streamsEpoch else { return false }
+            var normalized = self
+            normalized.streamsEpoch = original.streamsEpoch
+            return normalized == original
+        }
     }
 
     /// Capture the viewer before the worker hop. Read the complete saved
@@ -378,7 +545,13 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     private var context = Context()
     private var subscriptions: Set<AnyCancellable> = []
     private let trigger = PassthroughSubject<Void, Never>()
-    private var generation = 0
+    private var qualityWork: Task<Void, Never>?
+    private var generation = 0 {
+        didSet {
+            qualityWork?.cancel()
+            qualityWork = nil
+        }
+    }
 
     /// A stable per-instance discriminator for the shared health log ONLY. When two SourceListModel instances
     /// exist for one title (a detail page re-created while the old one is still tearing down), their
@@ -401,9 +574,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         self.settlementMaximumWait = max(0, settlementMaximumWait)
     }
 
-    /// The coalescing window. At most ~4 rebuilds/sec while an engine burst streams sources in; the
-    /// `[sing] merged` log below fires once per rebuild, so >4 lines/sec on a loading title means
-    /// this coalescer is broken (the log's frequency is the health metric).
+    /// Intermediate replies share a window of about four rebuilds per second.
+    /// The first rows and final ordinary reply can each wake ranking once outside it.
     private static let coalesceMs = 250
 
     /// Wire the model to its per-screen sources and start the coalesced rebuild pipeline. Idempotent:
@@ -470,8 +642,26 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             events.append(jsProvider.$groups.map { _ in () }.eraseToAnyPublisher())         // JS provider groups replaced
             events.append(jsProvider.$settlementEpoch.map { _ in () }.eraseToAnyPublisher()) // including empty/error terminal
         }
+        // Bind paints the current snapshot. Wake the normal rank on either rising edge,
+        // even when the last add-on returns no rows. Never infer settlement here.
+        let streamMilestones = core.streamsEpochPublisher
+            .scan((rows: false, complete: false, wake: false)) { [weak core] prior, _ in
+                let rows = core?.hasReadyStreamRows == true
+                let complete = core?.ordinaryStreamsComplete == true
+                return (rows, complete, (rows && !prior.rows) || (complete && !prior.complete))
+            }
+            .dropFirst()
+            .filter { $0.wake }
+            .receive(on: DispatchQueue.main)
+            .filter { [weak core] edge in
+                // A clear, retry or final reply can supersede a queued wake in this turn.
+                guard let core, edge.complete == core.ordinaryStreamsComplete else { return false }
+                return edge.complete || core.hasReadyStreamRows
+            }
+            .map { _ in () }
         Publishers.MergeMany(events)
             .throttle(for: .milliseconds(Self.coalesceMs), scheduler: DispatchQueue.main, latest: true)
+            .merge(with: streamMilestones)
             .sink { [weak self] in MainActor.assumeIsolated { self?.rebuild() } }
             .store(in: &subscriptions)
         // Paint immediately on first bind (back-navigation can arrive with streams already resident).
@@ -639,6 +829,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         pendingSignature = signature
         generation &+= 1
         let gen = generation
+        let followsEarlyWatch = !isSettled && earlyWatch.map {
+            gen == $0.generation &+ 1 && signature.isNativeUpdate(of: $0.signature)
+        } == true
         let retainsQuickFilters = quickFilterIdentity == outputIdentity(for: ctx)
             && quickFilterProfileID == ProfileStore.shared.activeID
             && quickFilterCacheCapture.map { CredentialScopeRegistry.shared.isCurrent($0) } == true
@@ -721,6 +914,12 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         // worker entry accepts only these checked values, never a TaskLocal
         // branch that can fall back to a live actor/profile singleton.
         let prefsSnapshot = SourcePreferences.shared.snapshot()
+        let watchSlots = prefsSnapshot.useAddonOrder && ctx.pin == nil && sticky == nil && ctx.continuity == nil
+            && (!hasPendingContributor || signature.settlementDeadlineExpired)
+            ? InstalledDebridAccess.shared.unrestrictedWatchSlots : [:]
+        // The first add-on-ordered list can start playback before its menu is scored.
+        // Keep existing menus populated as later providers arrive.
+        let canDeferQuality = prefsSnapshot.useAddonOrder && groups.isEmpty
         let workerPreferences = StreamRanking.WorkerPreferences(
             source: prefsSnapshot,
             audioLanguages: TrackPreferences.$audioLanguagesOverride.withValue(ctx.sessionAudioLanguages) {
@@ -787,7 +986,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 orderRows = nil
             }
             var comparison: SourceOrderComparison.Batch?
-            let (ranked, rankedBest, rankedTiers, rankedResOpts) =
+            let (ranked, rankedBest, rankedTiers, prepareQuality) =
                 StreamRanking.capturedPresentation(assembled, preferences: workerPreferences,
                     continuity: ctx.continuity, pin: ctx.pin, sticky: sticky,
                     providerPenalty: providerPenalty, debridCachedHashes: cachedHashes,
@@ -799,7 +998,35 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                             cachedHashes: cachedHashes, episode: ctx.streamId != nil)
                     } : nil)
             let sample = comparison
+            // Require a unique native add-on occurrence. Leave complete-set decisions to
+            // the normal path for server versions, title fallbacks and remembered releases.
+            // Compute a separate, labelled choice for an explicit fresh Watch. Leave the
+            // complete-set winner used by Resume, Live, downloads and auto-play alone.
+            let alternative = settlement.isSettled && !serverSettlement.isUnsettled && ctx.titleMatchThreshold == 0
+                ? StreamRanking.orderedWatchLink(in: ranked, insteadOf: rankedBest, preferences: workerPreferences,
+                    continuity: ctx.continuity, pin: ctx.pin, sticky: sticky,
+                    manualOnlyGroups: manualOnlyGroups, providerPenalty: providerPenalty,
+                    allowsInstalled: { stream in
+                        Self.allowsInstalledWatch(stream, in: ranked, raw: raw, slots: watchSlots,
+                            profile: lookupProfile, namespace: lookupViewer.namespace)
+                    }) : nil
+            let watchStream = alternative ?? rankedBest
+            let watchOrigin = watchStream.flatMap { stream -> SourceOrigin? in
+                guard !serverSettlement.isUnsettled, ctx.titleMatchThreshold == 0, ctx.continuity == nil, sticky == nil,
+                      alternative != nil || ((!settlement.isSettled || followsEarlyWatch) &&
+                          StreamRanking.canWatchWhileLoading(stream, preferences: workerPreferences,
+                              debridCachedHashes: cachedHashes)),
+                      let origin = SourceOrigin.current(for: stream, clicked: nil, groups: ranked),
+                      origin.engineBase != nil, !providerPenalty(origin.addon),
+                      SourceOrigin.current(for: stream, clicked: origin, groups: ranked) == origin else { return nil }
+                if let pin = ctx.pin, !SourcePinStore.matches(stream, addon: origin.addon, groupID: origin.id, pin: pin) {
+                    return nil
+                }
+                return origin
+            }
             let streamCount = ranked.reduce(0) { $0 + $1.streams.count }
+            let deferQuality = canDeferQuality && streamCount > 1 && !rankedTiers.isEmpty
+            let rankedResOpts = deferQuality ? [] : prepareQuality()
             let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,
                 includeReportedTags: includeReportedTags, reportedTags: StreamRanking.flavorTags, searchLabel: StreamRanking.qualityLabel)
             if quickFilterSearchTyped { quickFilterIndex.prepareSearch() }
@@ -859,13 +1086,20 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 publicationOwner.pendingSignature = nil
                 publicationOwner.publishedSignature = signature
                 publicationOwner.publishedIdentity = publicationOwner.outputIdentity(for: ctx)
-                // HEALTH METRIC: one line per rebuild. More than ~4/sec on a loading title means the
-                // 250 ms coalescer is broken (this used to fire per body eval, thousands of lines).
+                if let watchOrigin, let watchStream {
+                    publicationOwner.publishWatch(EarlyWatch(generation: gen, owner: publicationOwner.watchOwner,
+                        metaID: ctx.metaId, episodeID: ctx.streamId, signature: signature, profile: lookupProfile,
+                        viewer: lookupViewer, audioLanguages: workerPreferences.audioLanguages,
+                        stream: watchStream, origin: watchOrigin, replacing: alternative == nil ? nil : rankedBest))
+                } else {
+                    publicationOwner.earlyWatch = nil
+                }
+                // Only the first rows and final ordinary reply bypass the 250 ms window.
                 VXProbe.log("sing", "merged rebuild inst=\(publicationOwner.instanceID) meta=\(metaToken) groups=\(ranked.count) streams=\(streamCount) torbox=\(torboxStreams.count) singularity=\(singularityStreams.count) gen=\(gen)")
                 publicationOwner.publishedGroups = ranked
                 publicationOwner.installQuickFilterIndex(quickFilterIndex)
                 publicationOwner.publishedBest = rankedBest
-                publicationOwner.publishedTiers = rankedTiers
+                publicationOwner.publishedTiers = deferQuality ? [] : rankedTiers
                 publicationOwner.publishedResolutionOptions = rankedResOpts
                 if publicationOwner.publishedSettlement != settlement {
                     let pending = auxiliarySettlement.filter { $0 == .pending }.count
@@ -875,9 +1109,19 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                     )
                 }
                 publicationOwner.publishedSettlement = settlement
+                publicationOwner.selectionUpdates.published()
                 if settlement == .settledAll {
                     publicationOwner.settlementDeadlineTask?.cancel()
                     publicationOwner.settlementDeadlineTask = nil
+                }
+                if deferQuality, publicationOwner.generation == gen {
+                    publicationOwner.prepareQualityMenu(tiers: rankedTiers, options: prepareQuality) { [weak publicationOwner] in
+                        guard let model = publicationOwner, model.context == ctx,
+                              let core = model.core, ObjectIdentifier(core) == originalCoreIdentity,
+                              ProfileStore.shared.activeID == lookupProfile,
+                              CredentialScopeRegistry.shared.isCurrent(lookupViewer) else { return false }
+                        return signature == model.currentPlaybackSignature(context: model.livePlaybackContext(pin: ctx.pin))
+                    }
                 }
                 if let sample, let comparisonOwner, let comparisonTarget {
                     SourceOrderComparison.start(sample, mode: comparisonOwner.mode, current: { [weak publicationOwner] in

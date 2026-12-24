@@ -2836,7 +2836,7 @@ final class VortXSyncManager: ObservableObject {
     /// pushes from other devices and triggers a pull within ~1s.
     private var ws: URLSessionWebSocketTask?
     private var wsCapture: CredentialScopeRegistry.Capture?
-    private var wsBackoff: TimeInterval = 1          // reconnect delay, doubled per failure (capped)
+    private var wsBackoff = RealtimeReconnectBackoff()
     private var wsReconnect: Task<Void, Never>?      // pending reconnect attempt
     private var wsKeepAlive: Task<Void, Never>?      // periodic "ping" so the room never idles us out
     private var pollTask: Task<Void, Never>?         // while-active fallback poll
@@ -2871,7 +2871,6 @@ final class VortXSyncManager: ObservableObject {
         nativeReceiveReceipt = .init(capture: capture, target: target, key: key, version: version)
     }
     private var realtimeActive = false               // true between startRealtime() and stopRealtime()
-    private let wsMaxBackoff: TimeInterval = 30
     private let pollIntervalNanos: UInt64 = 3_000_000_000    // bounded native fallback while active
     private let keepAliveNanos: UInt64 = 30_000_000_000      // 30s ping to hold the room open
 
@@ -5459,8 +5458,10 @@ final class VortXSyncManager: ObservableObject {
             addonList.append(entry)
         }
         if !mirrorReplaceAddons, let prior = (existingVortx?["addons"] as? [[String: Any]]) {
+            // A digest prefix alone cannot justify dropping another device's descriptor.
+            let deferImport = AddonTombstones.defersImport(includeAmbiguous: false)
             for entry in prior {
-                guard let url = entry["transportUrl"] as? String, !url.isEmpty,
+                guard let url = entry["transportUrl"] as? String, !url.isEmpty, !deferImport(url),
                       !removedAddons.contains(AddonTombstones.normalize(url)),
                       seenAddonURLs.insert(AddonTombstones.normalize(url)).inserted else { continue }
                 addonList.append(entry)
@@ -6642,8 +6643,10 @@ final class VortXSyncManager: ObservableObject {
         // deletedAddons subset was already folded into this local set on syncDown; we read the local set so
         // even a doc that predates the removal is honored. Same normalized transportUrl the set is keyed by.
         let removedAddons = AddonTombstones.all()
+        let deferImport = AddonTombstones.defersImport()
         func add(_ a: VortXOwnedAddon) {
-            guard !removedAddons.contains(AddonTombstones.normalize(a.transportUrl)) else { return }
+            guard !removedAddons.contains(AddonTombstones.normalize(a.transportUrl)),
+                  !deferImport(a.transportUrl) else { return }
             // First sight wins both the order slot AND the descriptor, so the app/engine-owned set (added
             // first below) defines the order spine and its richer descriptor is kept for a shared URL.
             if byUrl[a.transportUrl] == nil { order.append(a.transportUrl); byUrl[a.transportUrl] = a }
@@ -7710,7 +7713,7 @@ final class VortXSyncManager: ObservableObject {
             stopRealtime()
         }
         realtimeActive = true
-        wsBackoff = 1
+        wsBackoff.reset()
         connectWebSocket()
         startPoll()
         // Catch up immediately on the way in (matches the scenePhase foreground pull), so a change made
@@ -7788,7 +7791,7 @@ final class VortXSyncManager: ObservableObject {
                 case .success(let message):
                     self.wsHeardAt = Date()
                     self.handle(message, credentialCapture: capture)
-                    self.wsBackoff = 1   // a clean message means the link is healthy; reset backoff
+                    self.wsBackoff.reset()
                     self.receiveNext()
                 case .failure:
                     self.scheduleReconnect()
@@ -7823,12 +7826,10 @@ final class VortXSyncManager: ObservableObject {
         wsHeardAt = nil
         wsKeepAlive?.cancel(); wsKeepAlive = nil
         guard realtimeActive, isSignedIn else { return }
-        let delay = wsBackoff
-        wsBackoff = min(wsBackoff * 2, wsMaxBackoff)
+        let delay = wsBackoff.nextMilliseconds()
         wsReconnect?.cancel()
         wsReconnect = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            if Task.isCancelled { return }
+            guard await RealtimeReconnectBackoff.wait(milliseconds: delay), !Task.isCancelled else { return }
             guard let self, self.isCurrent(capture), self.realtimeActive else { return }
             self.connectWebSocket()
         }

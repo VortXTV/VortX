@@ -125,6 +125,80 @@ test("missing, malformed and conflicting audio proof requires a manual choice", 
   assert.equal(proof(row("A 1080p"), "hi"), null);
 });
 
+test("a standalone track before the pack needs the exact episode file, even with a second matching add-on name", () => {
+  const episode = { id: "next", season: 1, episode: 2 };
+  const member = "Harbour.S01E02.2160p.WEB-DL.mkv";
+  const pack = "Harbour.S01E01-E10";
+  const candidate = row("A 2160p WEB-DL", {
+    description: ["Audio: ENG", pack, member].join("\n"),
+    behaviorHints: { filename: member, bingeGroup: "edition" },
+  });
+  const select = (v, target = episode) => bingePick([group("b", row("B 2160p BluRay")), group("a", v)],
+    watched(3840, 2160), 0, undefined, EMPTY_RELEASES, "", target);
+  assert.equal(select(candidate), candidate);
+  for (const label of ["Audio: English", "Audio: 🇬🇧", "Audio: [ENG]", "Audio: en"]) {
+    const good = { ...candidate, description: [pack, label, member].join("\n") };
+    assert.equal(select(good), good, label);
+  }
+  assert.equal(select(candidate, null), undefined);
+  assert.equal(select(candidate, { season: 1, episode: 3 }), undefined);
+  assert.equal(select(candidate, { season: 2, episode: 2 }), undefined);
+  assert.equal(select({ ...candidate, behaviorHints: { bingeGroup: "edition" } }), undefined);
+  assert.equal(select({ ...candidate, url: "https://media.invalid/Harbour.S01E03.mkv" }), undefined);
+  for (const title of ["Harbour S01E03", "Harbour 1x03", "🎧 Audio: Japanese", "Audio - Japanese / ENG",
+    "Audio: UND", "Audio: ENG / JPN", "Audio: AAC 5.1 / JPN", "Subtitles: Japanese", "Trailer"]) {
+    assert.equal(select({ ...candidate, title }), undefined, title);
+  }
+  for (const bad of ["Audio: Japanese / ENG", "Audio: ENG / UND", "Audio: ENG Commentary", "Audio: JPN", "ENG",
+    "Subtitles: English", "Audio: en-US / ENG", "Audio: ENG\nAudio: Japanese"]) {
+    assert.equal(select({ ...candidate, description: [bad, pack, member].join("\n") }), undefined, bad);
+  }
+  for (const bad of ["Harbour.S01E03-E10", "Other.S01E01-E10", "Harbour.S02E01-E10", "Harbour.S01E03",
+    "Harbour.S01E01-E10\nHarbour.S01E03", "Harbour.S01E03-E01"]) {
+    assert.equal(select({ ...candidate, description: ["Audio: ENG", bad, member].join("\n") }), undefined, bad);
+  }
+  for (const file of ["Harbour.S01E02-E03.mkv", "Harbour.S01E02.Sample.mkv", "Harbour.S01E02E03.mkv",
+    "Other.S01E02.2160p.WEB-DL.mkv", "Harbour.S01E02.JPN.2160p.WEB-DL.mkv"]) {
+    assert.equal(select({ ...candidate, behaviorHints: { ...candidate.behaviorHints, filename: file },
+      description: ["Audio: ENG", pack, file].join("\n") }), undefined, file);
+  }
+});
+
+test("common codec and bitrate fields preserve a separately proven episode language", () => {
+  for (const description of ["Audio: AAC 2.0 128 kbps", "Audio: EAC3 5.1", "English Audio 5.1", "Audio: DTS-HD MA 7.1"]) {
+    const stream = row("A 2160p English WEB-DL", { description });
+    assert.equal(bingePick([group("a", stream)], watched(), 0, undefined, EMPTY_RELEASES, "",
+      { season: 1, episode: 2 }), stream, description);
+  }
+});
+
+test("neither a labelled track nor a technical language badge can override contrary episode evidence", () => {
+  const file = "Harbour.S01E02.2160p.WEB-DL.mkv";
+  for (const [member, title, url, description] of [
+    [file.replace("E02", "E02_E03")],
+    [file.replace("E02", "E02.E03")],
+    [file.replace("E02", "E02 - 03")],
+    [file.replace("E02", "E03")],
+    [file.replace("E02", "E03"), "", undefined, "English"],
+    [file, "Language: Tamil"],
+    [file, "Language: Japanese", undefined, file],
+    [file, "Languages: ENG / JPN", undefined, file],
+    [file, "Language: UND"],
+    [file, "Audio: AAC 2.0 128 kbps / JPN"],
+    [file, "", "https://media.invalid/Harbour.S01.E03.2160p.mkv"],
+    [file, "", "https://media.invalid/S01E03/" + file],
+    [file, "", "https://media.invalid/Harbour.Episode.03.2160p.mkv"],
+  ]) {
+    for (const name of ["A 2160p WEB-DL", "A 2160p English WEB-DL"]) {
+      const stream = row(name, { title, url: url ?? "https://media.invalid/next",
+        behaviorHints: { filename: member, bingeGroup: "edition" },
+        description: description ?? ["Audio: ENG", "Harbour.S01E01-E10", member].join("\n") });
+      assert.equal(bingePick([group("a", stream)], watched(), 0, undefined, EMPTY_RELEASES, "",
+        { season: 1, episode: 2 }), undefined, [name, member, title, url].join(" / "));
+    }
+  }
+});
+
 test("blank and non-string release evidence never anchors the next episode", () => {
   for (const bingeGroup of [null, "", "   ", 5, {}]) {
     assert.equal(proof(row("A 1080p", { behaviorHints: { bingeGroup } })), null);

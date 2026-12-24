@@ -284,6 +284,25 @@ import os
         embeddedOnly["metaStreams"] = embeddedOnly["streams"]; embeddedOnly["streams"] = .array([])
         try accept(embeddedOnly)
         check(probe.streamAddonStates().isEmpty, "status scope remains stream-resource rows, not embedded sources")
+        // These tags can all decode to the same typed .err. Their original presentation
+        // must stay paired with the right provider, including between healthy replies.
+        let mixed: [VortxJSON] = [
+            ready, err("http", .integer(429)), .object(["type": .string("UnknownState")]),
+            .object(["type": .string("Ready"), "content": .array([.object(["url": .integer(42)])])]),
+            .object(["type": .string("Err"), "content": .null]), .object(["type": .string("Err")]),
+            .object(["type": .string("Err"), "content": .string("legacy failure")]), .null, ready
+        ]
+        multiple["streams"] = .array(mixed.enumerated().map { index, content in
+            wire(content, provider: "https://provider-\(index).invalid/manifest.json")["streams"]!.array![0]
+        })
+        try accept(multiple)
+        let states = probe.streamAddonStates()
+        check(states.map(\.base) == mixed.indices.map { "https://provider-\($0).invalid/manifest.json" } &&
+              states.map(\.ready) == [1, 0, 0, 0, 0, 0, 0, 0, 1] &&
+              states.map(\.loading) == [false, false, true, false, false, false, false, true, false] &&
+              states.map(\.error) == [nil, "Add-on rate limited (HTTP 429). Try again later.", nil,
+                  "Unreadable add-on response", "error", "error", "legacy failure", nil, nil],
+              "mixed groups retain exact raw statuses, typed counts and provider order")
         for field in ["base", "resource", "type", "id"] {
             try accept(timeout)
             let previous = probe.statusPublications
@@ -691,6 +710,53 @@ import os
             Double(tailElapsed) / 1_000_000, Double(tailElapsed) / Double(iterations) / 1_000_000))
     }
 
+    static func correctedMovieChecks(meta: [String: Any], redirect: [String: Any],
+                                     row: [String: Any], base: String) throws {
+        let id = "synthetic-title"
+        let video = "tt999"
+        let title = ["resource": "meta", "type": "movie", "id": id]
+        let selection = ["metaPath": title,
+                         "streamPath": ["resource": "stream", "type": "movie", "id": video]]
+        var failed = redirect
+        failed["content"] = ["type": "Err"]
+        var fallback = meta
+        fallback["request"] = ["base": base, "path": title]
+        func covers(_ content: [String: Any], metadata: [[String: Any]]? = nil,
+                    probe: String = "synthetic-title", groupID: String = "tt999",
+                    isLive: Bool = false, embedded: [[String: Any]] = []) throws -> Bool {
+            let path = ["resource": "stream", "type": "movie", "id": groupID]
+            let group: [String: Any] = ["request": ["base": base, "path": path], "content": content]
+            let wire: [String: Any] = ["selected": selection, "metaItems": metadata ?? [failed, fallback],
+                                      "metaStreams": embedded, "streams": [group]]
+            let details = try JSONDecoder().decode(CoreMetaDetails.self, from: JSONSerialization.data(withJSONObject: wire))
+            return details.coversMovieLookup(for: id, type: "movie", streamID: probe, isLive: isLive)
+        }
+        let pending = ["type": "Loading"]
+        let ready: [String: Any] = ["type": "Ready", "content": [row]]
+        check(try covers(pending), "preferred metadata failed, keep the corrected request in flight")
+        check(try covers(ready), "preferred metadata failed, keep the corrected playable result")
+        check(try covers(ready, metadata: [redirect], probe: video), "honor an existing explicit target")
+        check(try !covers(ready, probe: "tt998"), "a different explicit target can still load")
+        check(try !covers(ready, groupID: "tt998"), "another group's path cannot hold the selection")
+        check(try !covers(ready, isLive: true), "live playback is independent of movie correction")
+        check(try !covers(["type": "Err"]), "a failed corrected lookup allows a fallback")
+        check(try !covers(["type": "Ready", "content": []]), "an empty corrected lookup allows a fallback")
+        let empty: [String: Any] = ["type": "Ready", "content": []]
+        func inline(_ groupID: String, _ content: [String: Any]) -> [[String: Any]] {
+            let path = ["resource": "stream", "type": "movie", "id": groupID]
+            return [["request": ["base": base, "path": path], "content": content]]
+        }
+        for result in [empty, ["type": "Err"]] {
+            check(try covers(result, embedded: inline(video, ready)), "keep a usable link embedded in the corrected video")
+            check(try !covers(result, embedded: inline(video, empty)), "empty inline links allow a fallback")
+            check(try !covers(result, embedded: inline("tt998", ready)), "another video's link cannot hold this selection")
+        }
+        var reset = meta
+        reset["content"] = ["type": "Ready", "content": ["id": id, "name": "Synthetic", "type": "movie",
+                                                          "behaviorHints": ["defaultVideoId": id]]]
+        check(try !covers(ready, metadata: [reset]), "an explicit return to the catalog ID takes priority")
+    }
+
     static func sourceOriginChecks() throws {
         let a = "https://provider.invalid/config/manifest.json?quality=4k&account=A"
         let b = "https://provider.invalid/config/manifest.json?quality=4k&account=B"
@@ -730,14 +796,107 @@ import os
         let meta: [String: Any] = ["request": ["base": a,
             "path": ["resource": "meta", "type": "movie", "id": "synthetic-title"]],
             "content": ["type": "Ready", "content": ["id": "synthetic-title", "type": "movie", "name": "Synthetic"]]]
+        func inlineMovie(_ embedded: [[String: Any]], ordinary: [[String: Any]] = [],
+                         metadata: [[String: Any]]? = nil, selectedStream: Bool = false) throws -> String? {
+            let path = ["resource": "meta", "type": "movie", "id": "synthetic-title"]
+            var selection: [String: Any] = ["metaPath": path]
+            if selectedStream { selection["streamPath"] = ["resource": "stream", "type": "movie", "id": "synthetic-title"] }
+            let wire: [String: Any] = ["selected": selection, "metaItems": metadata ?? [meta],
+                "streams": ordinary, "metaStreams": embedded]
+            let decoded = try JSONDecoder().decode(CoreMetaDetails.self, from: JSONSerialization.data(withJSONObject: wire))
+            return AddonPublicationProbe.emptyInlineMovieID(in: decoded)
+        }
+        let emptyInline = [group(a, [])]
+        check(try inlineMovie(emptyInline) == "synthetic-title", "empty inline movie needs its first ordinary lookup")
+        check(try inlineMovie([group(a, [row])]) == nil, "usable inline movie stays immediately playable")
+        check(try inlineMovie(emptyInline, selectedStream: true) == nil, "an already selected ordinary path cannot repeat")
+        var peer = meta
+        peer["content"] = ["type": "Loading"]
+        check(try inlineMovie(emptyInline, metadata: [meta, peer]) == nil, "a sibling metadata request can still supply inline links")
+        peer["content"] = ["type": "Err"]
+        check(try inlineMovie(emptyInline, metadata: [meta, peer]) == "synthetic-title", "last sibling failure releases empty inline lookup")
+        check(try inlineMovie(emptyInline + [group(b, [row])]) == nil, "a late usable inline link prevents the ordinary lookup")
+        for status in ["Loading", "Err", "Ready"] {
+            var existing = group(a, [])
+            if status != "Ready" { existing["content"] = ["type": status] }
+            check(try inlineMovie(emptyInline, ordinary: [existing]) == nil, "ordinary \(status) is never reissued")
+        }
+        var redirect = meta
+        redirect["content"] = ["type": "Ready", "content": ["id": "synthetic-title", "type": "movie",
+            "name": "Synthetic", "behaviorHints": ["defaultVideoId": "tt999"]]]
+        check(try inlineMovie(emptyInline, metadata: [redirect]) == "synthetic-title",
+              "a late default video also wakes the observer for the selected catalog title")
+        check(try inlineMovie([group(a, [row])], metadata: [redirect]) == nil,
+              "a late correction does not replace a usable inline source")
+        check(try inlineMovie(emptyInline, metadata: [redirect], selectedStream: true) == nil,
+              "a correction cannot issue a second ordinary lookup")
+        try correctedMovieChecks(meta: meta, redirect: redirect, row: row, base: b)
+        // The same installation can supply embedded rows and a separate stream response.
+        // Only later exact repeats disappear. Existing duplicates and response order survive.
+        let torrent: [String: Any] = ["infoHash": String(repeating: "a", count: 40), "fileIdx": 4]
+        var episode = torrent
+        episode["fileIdx"] = 5
+        var differentGroup = row
+        differentGroup["behaviorHints"] = ["proxyHeaders": ["request": ["X-Synthetic": "same"]],
+                                            "bingeGroup": "other-release"]
+        let overlap: [String: Any] = [
+            "metaItems": [meta], "metaStreams": [group(a, [row, row, torrent])],
+            "streams": [group(a, [torrent, differentHeaders, episode, row, differentGroup, episode]),
+                        group(b, [row])]
+        ]
+        let merged = AddonPublicationProbe()
+        merged.accept(try JSONDecoder().decode(CoreMetaDetails.self, from: JSONSerialization.data(withJSONObject: overlap)))
+        let byBase = merged.groups()
+        let combined = byBase.first { $0.id == a }?.streams ?? []
+        check(combined.count == 6 && Array(combined.prefix(2)) == [selected, selected]
+              && combined.map(\.fileIdx) == [nil, nil, 4, nil, 5, nil]
+              && combined[3] == other && combined[5].behaviorHints?.bingeGroup == "other-release",
+              "same installation keeps first-list duplicates, distinct headers, episodes and hints in order")
+        check(byBase.count == 2 && byBase.first { $0.id == b }?.streams == [selected],
+              "an equal row on a different installation remains selectable")
+        check(merged.groups(streamID: "unrelated-episode").isEmpty,
+              "neither list contributes rows for a different episode")
+
         let object: [String: Any] = ["metaItems": [meta], "streams": [group(a, [row]), group(b, [row])]]
         let probe = try SourceOriginBindingProbe(object)
+        let empty = try SourceOriginBindingProbe(["streams": [group(a, [])]])
+        let loading = try SourceOriginBindingProbe(["streams": [["content": ["type": "Loading"]]]])
+        check(VortxResourceProjection.hasStreamRows(probe.metadata)
+              && !VortxResourceProjection.hasStreamRows(loading.metadata)
+              && !VortxResourceProjection.hasStreamRows(empty.metadata),
+              "the first-row signal requires a nonempty Ready group")
+        let mixed = try SourceOriginBindingProbe(["streams": [group(a, [row]), ["content": ["type": "Loading"]]]])
+        let failed = try SourceOriginBindingProbe(["streams": [group(a, [row]), ["content": ["type": "Err"]]]])
+        check(!VortxResourceProjection.ordinaryStreamsComplete(.object(["streams": .array([])]))
+              && !VortxResourceProjection.ordinaryStreamsComplete(loading.metadata)
+              && !VortxResourceProjection.ordinaryStreamsComplete(mixed.metadata),
+              "zero registered groups and pending peers keep the final-reply signal quiet")
+        check(VortxResourceProjection.ordinaryStreamsComplete(probe.metadata)
+              && VortxResourceProjection.ordinaryStreamsComplete(empty.metadata)
+              && VortxResourceProjection.ordinaryStreamsComplete(failed.metadata),
+              "rows, empty replies and errors can all finish the ordinary request")
         check(probe.loadEnginePlayer(for: selected, sourceGroupID: b),
               "the actual production movie attribution method dispatches the clicked second instance")
         let action = probe.dispatched.last?["args"] as? [String: Any]
         let selection = action?["args"] as? [String: Any]
         let request = selection?["streamRequest"] as? [String: Any]
         check(request?["base"] as? String == b, "the dispatched source request binds B rather than first-equal A")
+        // A non-encodable sentinel in an unrelated leg would fail any attempt to round-trip
+        // the complete metadata snapshot. Only the selected provider record needs encoding.
+        var exact = row
+        exact["providerExtension"] = ["retain": "verbatim"]
+        let unrelated = (0..<2000).map { ["url": "https://media.invalid/other-\($0)"] as [String: Any] }
+        let large = try SourceOriginBindingProbe(["metaItems": [meta], "streams": [group(b, unrelated + [exact])]])
+        guard case .object(var snapshot) = large.metadata else { preconditionFailure("fixture snapshot") }
+        snapshot["unrelated"] = .number(.nan)
+        let tail = SourceOriginBindingProbe(snapshot: .object(snapshot))
+        check(tail.loadEnginePlayer(for: selected, sourceGroupID: b) && tail.dispatched.count == 1,
+              "an explicit pick behind 2000 unrelated streams binds without encoding the full snapshot")
+        let tailAction = tail.dispatched.last?["args"] as? [String: Any]
+        let tailSelection = tailAction?["args"] as? [String: Any]
+        let tailStream = tailSelection?["stream"] as? [String: Any]
+        check((tailStream?["providerExtension"] as? [String: String])?["retain"] == "verbatim",
+              "selection retains unmodeled provider metadata in the engine request")
         let missing = try SourceOriginBindingProbe(object)
         check(!missing.loadEnginePlayer(for: selected, sourceGroupID: b + "-missing") && missing.dispatched.isEmpty,
               "missing explicit movie origin does not dispatch or borrow another ready instance")
@@ -747,6 +906,10 @@ import os
               "full-record mismatch at clicked B never falls back to matching A")
         let embedded = try SourceOriginBindingProbe(["metaItems": [meta], "metaStreams": [group(b, [row])],
             "streams": [group(a, [row])]])
+        let embeddedOnly = try SourceOriginBindingProbe(["metaStreams": [group(b, [row])]])
+        check(VortxResourceProjection.hasStreamRows(embeddedOnly.metadata), "embedded-only streams also wake the first result")
+        check(!VortxResourceProjection.ordinaryStreamsComplete(embeddedOnly.metadata),
+              "embedded-only rows never signal ordinary add-on completion")
         check(embedded.loadEnginePlayer(for: selected, sourceGroupID: b),
               "an explicitly clicked meta-embedded source retains its actual instance attribution")
         let local = try SourceOriginBindingProbe(object)

@@ -116,6 +116,7 @@ object DiagnosticsLog {
 
     internal fun accountRecoveryExportBody(header: String, alwaysOnContents: String): String = buildString {
         append("Account recovery diagnostics\n").append(header).append('\n')
+        append("This limited report excludes detailed activity even when diagnostic logging is on.\n")
         // Map known events back to constants. Never copy line arguments, message text or timestamps
         // from retained logs into this limited export, even when those logs were already scrubbed.
         val events = alwaysOnContents.lineSequence().mapNotNull { line ->
@@ -141,7 +142,24 @@ object DiagnosticsLog {
                     "The account backup could not be admitted on this device"
                 event == "native-account] restore result=failed stage=account_create" ->
                     "A new account backup could not be created"
-                // The exception class after the stage is a retained argument and is never copied.
+                // Exact, allowlisted signals only. Treat extra arguments as unknown.
+                event == "native-account] sync result=failed stage=account_apply error=NativeAccountLimitExceeded" ||
+                    event == "native-account] sync result=failed stage=sync_up error=NativeAccountLimitExceeded" ||
+                    event == "native-account] sync result=failed stage=sync_down error=NativeAccountLimitExceeded" ->
+                    "The account backup exceeded this device's restore limits"
+                event == "native-account] sync result=failed stage=account_apply error=NativeAccountDocumentRejected" ->
+                    "The backup did not provide a usable profile roster"
+                event == "native-account] sync result=failed stage=account_apply error=UnreadablePreference" ->
+                    "A saved preference could not be read"
+                event == "native-account] sync result=failed stage=account_apply error=LegacyReconciliationRequired" ->
+                    "Some older account data needs reconciliation"
+                event == "native-account] sync result=failed stage=sync_up error=MetadataRequired" ||
+                    event == "native-account] sync result=failed stage=sync_down error=MetadataRequired" ->
+                    "The original episode information is required to restore watch history"
+                event == "native-account] sync result=failed stage=account_apply error=JSONException" ->
+                    "The backup contains an unreadable account field"
+                event == "native-account] sync result=failed stage=account_apply error=IllegalArgumentException" ->
+                    "The backup failed account data validation"
                 event.startsWith("native-account] sync result=failed stage=account_apply ") ->
                     "Synced account data could not be applied on this device"
                 event.startsWith("native-account] sync result=failed stage=sync_up ") ->

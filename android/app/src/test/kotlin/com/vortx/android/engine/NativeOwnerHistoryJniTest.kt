@@ -109,6 +109,18 @@ class NativeOwnerHistoryJniTest {
 
     @Test fun strictUtf8BoundsAndRealCanonicalReceiptAreEnforced() {
         load()
+        // JNI strings use modified UTF-8. The byte-oriented verifier below uses strict UTF-8.
+        val name = "Ren\u00e9e \uD83D\uDE80"
+        val config = JSONObject().put("ownerId", "unicode").put("ownerName", name)
+        val engine = VortxCore.nativeInitRuntime(config.toString())
+        assertNotEquals(0L, engine)
+        try {
+            val state = JSONObject(requireNotNull(VortxCore.nativeGetStateJson(engine)))
+            assertEquals(name, state.getJSONObject("roster").getJSONObject("profiles")
+                .getJSONObject("unicode").getString("name"))
+        } finally {
+            VortxCore.nativeEngineFree(engine)
+        }
         assertEquals(0L, VortxCore.nativeOwnerHistoryOpen(byteArrayOf(0xc0.toByte(), 0xaf.toByte()), accept))
         assertNull(VortxCore.nativeOwnerHistoryCanonicalize(byteArrayOf(0xed.toByte(), 0xa0.toByte(), 0x80.toByte())))
         assertNull(VortxCore.nativeOwnerHistoryCanonicalize(ByteArray(NativeOwnerHistoryRuntime.MAX_BYTES + 1) { 32 }))
@@ -372,8 +384,13 @@ class NativeOwnerHistoryJniTest {
                 cold.receiveOwnerHistory(exported, authority, NativeOwnerHistoryJniBindings, remoteHost = playlistCloudHost)
                 assertTrue(cold.hasOwnerHistory())
                 assertFalse(cold.accepts(playlistOwner))
+                assertFalse(cold.acceptsSourceOwner(playlistOwner))
+                val activeOwner = cold.read().owner
+                assertTrue(cold.acceptsSourceOwner(activeOwner))
                 assertTrue(cold.withPlaylistReceiptEpoch(receiptScope.first, receiptScope.second) { true })
                 authority.active = false
+                assertFalse(runCatching { cold.acceptsSourceOwner(activeOwner) }.getOrDefault(false))
+                assertTrue(runCatching { cold.playbackOwner() }.isFailure)
                 assertTrue(runCatching {
                     cold.withPlaylistReceiptEpoch(receiptScope.first, receiptScope.second) { error("Retired account admitted") }
                 }.exceptionOrNull()?.message == "Playlist receipt session unavailable")
@@ -397,6 +414,8 @@ class NativeOwnerHistoryJniTest {
                 authority.active = true
                 assertTrue(failedCheckpoint.isFailure)
                 assertTrue(cold.requiresRecovery())
+                assertFalse(cold.acceptsSourceOwner(failureOwner))
+                assertTrue(runCatching { cold.playbackOwner() }.isFailure)
                 assertEquals("Playlist receipt session unavailable", runCatching {
                     cold.withPlaylistReceiptEpoch(receiptScope.first, receiptScope.second) { error("Recovering receipt admitted") }
                 }.exceptionOrNull()?.message)

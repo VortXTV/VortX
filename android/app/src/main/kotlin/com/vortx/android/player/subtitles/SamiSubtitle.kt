@@ -16,7 +16,7 @@ internal object SamiSubtitle {
     private val sync = Regex("""(?i)sync\s+start\s*=\s*(["']?)([0-9]{1,10})\1""")
     private val paragraph = Regex("""(?i:p)(?:\s+(?i:class)\s*=\s*(["']?)([a-zA-Z0-9_-]{1,32})\1)?""")
     private val style = Regex("""(?i)<style(?:\s+type\s*=\s*(["']?)text/css\1)?>""")
-    private val rule = Regex("""\.([a-zA-Z0-9_-]{1,32})\s*\{([^{}]{1,1024})}""")
+    private val rule = Regex("""\.([a-zA-Z0-9_-]{1,32})\s*\{([^{}]{1,1024})\}""")
     private val language = Regex("""[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8}){0,3}""")
     private val name = Regex("""[\p{L}\p{M}\p{N} _()-]{1,32}""")
     private val whitespace = Regex("""\s+""")

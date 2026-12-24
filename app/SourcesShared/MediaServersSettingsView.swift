@@ -302,7 +302,7 @@ private struct MSPlexAddFlow: View {
                 guard !Task.isCancelled, owner == MediaServerOwner.current else { return }
                 if found.count == 1 { pick(found[0]); return }
                 candidates = found; pin = nil; qr = nil; status = ""
-                if found.isEmpty { errorMessage = "No Plex Media Server was found on your account." }
+                if found.isEmpty { errorMessage = "Could not verify a Plex Media Server. Check that it is online and try again." }
             } catch {
                 guard !Task.isCancelled, owner == MediaServerOwner.current else { return }
                 errorMessage = (error as? MediaServerAuthError)?.errorDescription
@@ -312,7 +312,7 @@ private struct MSPlexAddFlow: View {
     }
 
     private func pick(_ c: PlexServerCandidate) {
-        guard owner == MediaServerOwner.current else { return }
+        guard task?.isCancelled == false, owner == MediaServerOwner.current else { return }
         let record = MediaServerRecord(name: c.name, kind: .plex, urls: c.urls, userId: "", machineId: c.machineId)
         guard MediaServerStore.shared.add(record, token: c.accessToken, plexAccountToken: accountToken) else {
             errorMessage = "Could not securely save this server. Please sign in again."

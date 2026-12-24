@@ -15,8 +15,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -32,8 +33,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -49,6 +52,7 @@ import com.vortx.android.profile.ContinueWatchingOwnerGate
 import com.vortx.android.profile.ProfileSelectionRequest
 import com.vortx.android.profile.captureProfileSelection
 import com.vortx.android.profile.UserProfile
+import com.vortx.android.ui.components.SingleLineFormField
 import com.vortx.android.ui.screens.profiles.normalizeCustomAvatar
 import com.vortx.android.ui.theme.VortXAccents
 import com.vortx.android.ui.theme.VortXShapes
@@ -275,7 +279,6 @@ internal fun TvProfileManagement(
     }
 }
 
-/** Remote controls use TV Surfaces; text fields open the platform keyboard, as TV Settings already does. */
 @Composable
 private fun TvProfileEditor(
     gateway: TvProfileGateway,
@@ -286,8 +289,8 @@ private fun TvProfileEditor(
     onBack: () -> Unit,
     modifier: Modifier,
 ) {
-    var name by remember(original.id) { mutableStateOf(original.name) }
-    var avatar by remember(original.id) { mutableStateOf(original.avatar) }
+    val name = remember(original.id) { TextFieldState(original.name) }
+    val avatar = remember(original.id) { TextFieldState(original.avatar) }
     var accent by remember(original.id) { mutableStateOf(original.accentID) }
     var oled by remember(original.id) { mutableStateOf(original.oled) }
     var kids by remember(original.id) { mutableStateOf(original.isKids) }
@@ -302,7 +305,8 @@ private fun TvProfileEditor(
     val list = rememberLazyListState()
     val canDelete = !adding && !original.isOwner && gateway.read().profiles.size > 1
     fun save() {
-        var draft = original.copy(name = name.trim(), avatar = avatar, accentID = accent, oled = oled, isKids = !original.isOwner && kids)
+        var draft = original.copy(name = name.text.toString().trim(), avatar = avatar.text.toString().ifEmpty { original.avatar },
+            accentID = accent, oled = oled, isKids = !original.isOwner && kids)
         draft = when {
             removePin -> draft.copy(pin = null)
             pin.length == 4 -> draft.copy(pin = UserProfile.pinHash(pin, original.id))
@@ -316,14 +320,20 @@ private fun TvProfileEditor(
         if (!confirming) LazyColumn(state = list, modifier = Modifier.fillMaxSize().padding(TvDimens.edge).testTag("tv-profile-editor-list"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item { Text(if (adding) "New profile" else "Edit profile", style = VortXTheme.type.sectionTitle) }
             item {
-                OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true,
-                    colors = profileFieldColors(),
-                    modifier = Modifier.fillMaxWidth().focusRequester(nameFocus).testTag("tv-profile-name"))
+                SingleLineFormField(name, "Name", tv = true,
+                    modifier = Modifier.focusRequester(nameFocus).testTag("tv-profile-name"), colors = profileFieldColors())
             }
             item {
-                OutlinedTextField(avatar, { normalizeCustomAvatar(it)?.let { value -> avatar = value } }, label = { Text("Avatar · emoji or letter") }, singleLine = true,
-                    colors = profileFieldColors(),
-                    modifier = Modifier.fillMaxWidth().testTag("tv-profile-avatar"))
+                SingleLineFormField(avatar, "Avatar · emoji or letter", tv = true,
+                    modifier = Modifier.testTag("tv-profile-avatar").onFocusChanged {
+                        // A new visit replaces the single glyph, including after the first edit.
+                        if (it.isFocused) avatar.edit { selection = TextRange(0, length) }
+                    },
+                    colors = profileFieldColors(), input = InputTransformation {
+                        val text = asCharSequence().toString()
+                        val glyph = normalizeCustomAvatar(text)
+                        if (glyph != null && glyph != text) replace(0, length, glyph)
+                    })
             }
             item { Text("Accent", style = VortXTheme.type.cardTitle) }
             items(VortXAccents.curated, key = { it.id }) { option ->
@@ -347,11 +357,11 @@ private fun TvProfileEditor(
             if (original.hasPin) item { TvProfileButton("Remove PIN", dialog = true, onClick = { removePin = true; pin = "" }) }
             item { Text("A new profile shares this account and keeps its own history. This editor keeps existing account bindings.", style = VortXTheme.type.label) }
             error?.let { item { Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger)) } }
-            item { TvProfileButton("Save", enabled = name.trim().isNotEmpty() && (pin.isEmpty() || pin.length == 4), modifier = Modifier.testTag("tv-profile-save"), dialog = true, onClick = ::save) }
+            item { TvProfileButton("Save", enabled = name.text.isNotBlank() && (pin.isEmpty() || pin.length == 4), modifier = Modifier.testTag("tv-profile-save"), dialog = true, onClick = ::save) }
             if (canDelete) item {
                 TvProfileButton("Delete profile", modifier = Modifier.focusRequester(deleteFocus).testTag("tv-profile-delete"), dialog = true, onClick = { confirming = true })
             } else if (!adding) item { Text("The main or last profile cannot be deleted.", style = VortXTheme.type.label) }
-            item { TvProfileButton("Cancel", onClick = onBack) }
+            item { TvProfileButton("Cancel", modifier = Modifier.testTag("tv-profile-cancel"), onClick = onBack) }
         }
         if (confirming) {
             Box(Modifier.fillMaxSize().background(VortXTheme.colors.canvas), contentAlignment = Alignment.Center) {
@@ -399,8 +409,8 @@ internal fun TvProfileButton(
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
         border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(if (dialog) 3.dp else 2.dp, action?.ink ?: colors.accentBright), shape = VortXShapes.control))) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
-            Text(label, style = VortXTheme.type.body.copy(color = ink), maxLines = if (dialog) 2 else 1, overflow = TextOverflow.Ellipsis)
-            detail?.let { Text(it, style = VortXTheme.type.label.copy(color = action?.ink ?: colors.textSecondary), maxLines = 2, overflow = TextOverflow.Ellipsis) }
+            Text(label, style = VortXTheme.type.body.copy(color = ink, shadow = VortXGlass.shadowForInk(ink)), maxLines = if (dialog) 2 else 1, overflow = TextOverflow.Ellipsis)
+            detail?.let { Text(it, style = VortXTheme.type.label.copy(color = action?.ink ?: colors.textSecondary, shadow = VortXGlass.shadowForInk(ink)), maxLines = 2, overflow = TextOverflow.Ellipsis) }
         }
     }
 }

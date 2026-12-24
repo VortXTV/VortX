@@ -86,6 +86,86 @@ private final class NativeFieldNotifications: @unchecked Sendable {
         print("PASS owner connect and refresh reject stale backups and reconcile the matching revision")
     }
 
+    static func historyTransfer() async throws {
+        struct Budget: VortxProspectiveCheckpointValidator {
+            let accepts: Bool
+            func validate(native: VortxJSON, host: VortxJSON, profileEditResults: VortxJSON) throws {
+                guard accepts else { throw VortxNativeError.superseded }
+            }
+            func withActive(_ operation: () throws -> Void) throws { try operation() }
+        }
+        struct Active: VortxMutationAuthority {
+            let valid: Bool
+            func withActive(_ operation: () throws -> Void) throws {
+                guard valid else { throw VortxNativeError.superseded }
+                try operation()
+            }
+        }
+        let scope = VortxAccountScope(account: "history-fixture", ownerProfileID: "history-owner")
+        let directory = URL(fileURLWithPath: CommandLine.arguments[3]).appendingPathComponent("portable-history")
+        let store = try VortxEncryptedCheckpointStore(directory: directory, key: SymmetricKey(size: .bits256))
+        func open(_ create: Bool) async throws -> (VortxNativeSession, VortxNativeCoreFacade) {
+            let session = try VortxNativeSession(scope: scope, ownerName: "Fixture", abi: VortxCABI(), store: store,
+                                                 transport: VortxCResourceTransport(), allowNewAccount: create)
+            return (session, try await VortxNativeCoreFacade.create(session: session, registry: [], changed: { _ in }))
+        }
+        let (session, facade) = try await open(true)
+        let owner = facade.watchlistBinding!
+        let csv = """
+        type,metaId,videoId,title,watchedAt,watched,offsetMs,durationMs,timesWatched
+        series,tt0903747,tt0903747:1:2,Example,2020-05-05T13:05:07Z,true,0,2600000,1
+        movie,tt0123456,tt0123456,Test,2020-06-05T13:05:07Z,false,525000,5600000,0
+        """
+        let data = try PortableWatchHistory.read(Data(csv.utf8), as: .csv)
+        func transfer(_ file: PortableWatchHistory, valid: Bool, accepts: Bool = true) async throws -> Bool {
+            let document = try JSONDecoder().decode(VortxJSON.self, from: file.document())
+            return await facade.applyHistoryFile(document, expected: owner, source: Active(valid: valid),
+                                                 checkpointValidator: Budget(accepts: accepts),
+                                                 matches: { _ in true })
+        }
+        let before = facade.historyFileSnapshot(expected: owner)
+        check(before?.usesRetainedAccount == false)
+        check(try await !transfer(data, valid: false))
+        check(try await !transfer(data, valid: true, accepts: false))
+        check(facade.historyFileSnapshot(expected: owner) == before)
+        check(facade.playbackSnapshot(expected: owner)?["history"]?.array?.isEmpty == true)
+        check(try await transfer(data, valid: true))
+        check(facade.historyFileSnapshot(expected: owner) != before)
+        let pending = try JSONDecoder().decode(VortxJSON.self, from: data.document())
+        let stale = await facade.applyHistoryFile(pending, expected: owner, source: Active(valid: true),
+                                                  checkpointValidator: Budget(accepts: true)) { _ in
+            facade.historyFileSnapshot(expected: owner) == before
+        }
+        check(!stale)
+        check(try await transfer(data, valid: true))
+        let older = csv.replacingOccurrences(of: "2020-", with: "2019-").replacingOccurrences(of: "525000", with: "121000")
+        check(try await transfer(PortableWatchHistory.read(Data(older.utf8), as: .csv), valid: true))
+        let shared = try PortableWatchHistory.read(
+            Data(contentsOf: URL(fileURLWithPath: "tests/fixtures/portable-history/shared-valid.csv")), as: .csv)
+        check(try await transfer(shared, valid: true))
+        let olderEpisodes = """
+        type,metaId,videoId,title,watchedAt,watched,offsetMs,durationMs,timesWatched
+        series,tt8,tt8:0:2,Another episode,2020-02-01T13:05:07Z,false,500,6000,0
+        series,tt8,tt8:0:3,Earliest episode,2020-01-01T13:05:07Z,false,400,6000,0
+        """
+        let partials = try PortableWatchHistory.read(Data(olderEpisodes.utf8), as: .csv)
+        check(try await transfer(partials, valid: true))
+        await session.close()
+        let (reopened, second) = try await open(false)
+        let state = second.historyFileSnapshot(expected: second.watchlistBinding!)!
+        let snapshot = try PortableWatchHistory.Snapshot(playback: JSONEncoder().encode(state.playback),
+                                                        library: JSONEncoder().encode(state.library))
+        let roundTrip = try snapshot.export()
+        let expected = data.entries + shared.entries + partials.entries
+        check(roundTrip.entries.sorted { $0.videoId < $1.videoId } == expected.sorted { $0.videoId < $1.videoId })
+        let plan = try snapshot.plan(shared)
+        check(plan.count == 0 && plan.unchanged == shared.entries.count)
+        check(second.historyFileSnapshot(expected: owner) == nil)
+        check(try await !transfer(data, valid: true))
+        await reopened.close()
+        print("PASS history import is scoped, repeatable, preserves newer progress and survives reopening")
+    }
+
     static func changedFieldNotifications(addon: VortxResourceAddon) async throws {
         let scope = VortxAccountScope(account: "notification-fixture", ownerProfileID: "notification-owner")
         let checkpoint = try VortxEncryptedCheckpointStore(directory: URL(fileURLWithPath: CommandLine.arguments[3]).appendingPathComponent("notifications"), key: SymmetricKey(size: .bits256))
@@ -199,6 +279,7 @@ private final class NativeFieldNotifications: @unchecked Sendable {
             actor: "00000000-0000-0000-0000-000000000001")
         print("Apple host preference equivalence and conflict diagnostics: verified")
         try shortUnwatchedEpisode()
+        try await historyTransfer()
         try OwnerHistorySwiftLiveABICases.run(checkpointDirectory: URL(fileURLWithPath: CommandLine.arguments[3]))
         let runtime = try VortxNativeRuntime(abi: VortxCABI(), ownerID: "fixture-owner", ownerName: "Fixture")
         let add = try runtime.dispatch(#"{"type":"add_profile","id":"fixture-kid","name":"Kid"}"#, now: 1000)

@@ -24,6 +24,7 @@ import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.StreamSubtitle
 import com.vortx.android.profile.ContinueWatchingDedupe
+import com.vortx.android.person.CastMember
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
@@ -514,6 +515,10 @@ internal object EngineState {
     /// live in `streams: [{ request, content: Loadable<[stream]> }]` grouped by the source add-on.
     fun parseMetaDetail(json: String, appliedAddonOrder: List<String> = emptyList()): MetaDetail? {
         val root = json.toJsonObjectOrNull() ?: return null
+        return projectedMetaDetail(root, appliedAddonOrder)
+    }
+
+    internal fun projectedMetaDetail(root: JSONObject, appliedAddonOrder: List<String> = emptyList()): MetaDetail? {
         val metaItems = root.optJSONArray("metaItems") ?: return null
         // #144: choose the ready meta by the user's applied ADD-ON ORDER, not the engine's raw
         // `profile.addons` order (which a reorder never rewrites). Collect every add-on that returned a
@@ -530,6 +535,8 @@ internal object EngineState {
         }
         val metaObj = AddonOrder.pickByAddonOrder(ready, appliedAddonOrder) ?: return null
         val type = MediaType.fromId(metaObj.optString("type", "movie"))
+        val youtube = parseTrailerYouTubeId(metaObj)
+        val cast = parseCredits(metaObj, "cast", "actors", "actor")
         return MetaDetail(
             id = metaObj.optString("id"),
             type = type,
@@ -544,14 +551,17 @@ internal object EngineState {
             // no top-level `imdbRating`, so the old top-level read decoded null every time.
             imdbRating = parseImdbRating(metaObj),
             genres = parseGenres(metaObj),
-            cast = parseCredits(metaObj, "cast", "actors", "actor"),
-            directors = parseCredits(metaObj, "director", "directors"),
-            writers = parseCredits(metaObj, "writer", "writers"),
+            cast = cast.map { it.name },
+            castCredits = cast,
+            directors = parseCredits(metaObj, "director", "directors").map { it.name },
+            writers = parseCredits(metaObj, "writer", "writers").map { it.name },
             videos = parseVideos(metaObj),
             libraryItem = parseLibraryItemInfo(root.optJSONObject("libraryItem")),
             watchedVideoIds = parseWatchedVideoIds(root),
-            trailerYouTubeId = parseTrailerYouTubeId(metaObj),
+            trailerYouTubeId = youtube,
+            directTrailer = if (youtube == null) com.vortx.android.trailer.DirectTrailer.from(metaObj, type, archiveKeys.keys) else null,
             relations = parseRelations(metaObj),
+            movieVideoId = VortxResourceProjection.movieVideoId(metaObj),
         )
     }
 
@@ -617,6 +627,10 @@ internal object EngineState {
         // payload with only `metaStreams` (no `streams`) is now surfaced instead of dropped.
         val groups = parseStreamGroupArray(root.optJSONArray("metaStreams"), streamId) +
             parseStreamGroupArray(root.optJSONArray("streams"), streamId)
+        return mergeStreamGroups(groups)
+    }
+
+    internal fun mergeStreamGroups(groups: List<StreamGroup>): List<StreamGroup> {
         val result = mutableListOf<StreamGroup>()
         val indexByBase = mutableMapOf<String, Int>()
         val merges = mutableMapOf<String, Pair<MutableList<StreamSource>, MutableSet<StreamSource>>>()
@@ -676,7 +690,7 @@ internal object EngineState {
     /// One pass over a `[{ request, content: Loadable<[stream]> }]` array into [StreamGroup]s, dropping
     /// still-loading/empty entries. Shared by the metaStreams and streams passes so both decode
     /// identically.
-    private fun parseStreamGroupArray(array: JSONArray?, streamId: String?): List<StreamGroup> {
+    internal fun parseStreamGroupArray(array: JSONArray?, streamId: String?): List<StreamGroup> {
         if (array == null) return emptyList()
         val groups = mutableListOf<StreamGroup>()
         for (i in 0 until array.length()) {
@@ -870,6 +884,14 @@ internal object EngineState {
     /// `imdbRating`/`genres` are read from `links` (the engine emits no top-level rating/genres for a
     /// preview -- category "imdb" carries the rating in its name, category "Genres" carries each genre).
     private fun parseMetaPreview(obj: JSONObject): MetaItem = MetaItem(
+        providerNumbers = listOf(obj.opt("channelNumber"), obj.opt("tvg-chno")).mapNotNull { field ->
+            when (field) {
+                is String -> field.takeIf { it.length in 1..4 && it.all { digit -> digit in '0'..'9' } }
+                    ?.toIntOrNull()?.takeIf { it > 0 }
+                is Number -> field.toDouble().takeIf { it in 1.0..9999.0 && it == it.toInt().toDouble() }?.toInt()
+                else -> null
+            }
+        }.toSet(),
         id = obj.optString("_id").ifEmpty { obj.optString("id") },
         type = MediaType.fromId(obj.optString("type", "movie")),
         name = obj.optString("name"),
@@ -1065,22 +1087,41 @@ internal object EngineState {
         return null
     }
 
-    /// Credits (cast/director/writer) come from the same `links` array as [parseGenres] -- each named
-    /// person is one categorized link, the engine's own convention (mirrors Apple `CoreMetaItem.cast`/
-    /// `.directors`/`.writers`). [categories] accepts singular and plural spellings since add-ons
-    /// differ; no extra network call (TMDB headshot enrichment is a later, separate addition -- see
-    /// this session's report).
-    private fun parseCredits(meta: JSONObject, vararg categories: String): List<String> {
-        val links = meta.optJSONArray("links") ?: return emptyList()
-        val wanted = categories.toSet()
-        val out = mutableListOf<String>()
-        for (i in 0 until links.length()) {
-            val link = links.optJSONObject(i) ?: continue
-            if (link.optString("category").lowercase() in wanted) {
-                link.optStringOrNull("name")?.let { out += it }
-            }
+    private val unsafeCredit = Regex("""^[A-Za-z][A-Za-z0-9+.-]*:|[<>@\\\p{Cc}\p{Cf}]""")
+
+    private fun creditText(raw: Any?): String? {
+        if (raw !is String || raw.length > 160 || raw.toByteArray().size > 160) return null
+        return raw.trim().takeUnless {
+            it.isEmpty() || it.equals("null", ignoreCase = true) || it.startsWith("/") ||
+                "://" in it || unsafeCredit.containsMatchIn(it)
         }
-        return out
+    }
+
+    // Read only the selected item's display fields. Its IDs and photos never become person actions.
+    private fun parseCredits(meta: JSONObject, vararg categories: String): List<CastMember> {
+        val people = linkedMapOf<String, CastMember>()
+        fun add(raw: Any?) {
+            val row = raw as? JSONObject
+            val name = creditText(row?.opt("name") ?: raw) ?: return
+            val prior = people[name]
+            if (prior?.character != null || (prior == null && people.size >= 64)) return
+            val character = creditText(row?.opt("character")) ?: creditText(row?.opt("role"))
+                ?: creditText(row?.optJSONArray("roles")?.optJSONObject(0)?.opt("character"))
+            people[name] = CastMember(prior?.id ?: -(people.size + 1), name, character, null)
+        }
+        for (key in categories) {
+            val raw = meta.opt(key)
+            if (raw is JSONArray) {
+                for (i in 0 until minOf(128, raw.length())) add(raw.opt(i))
+            } else add(raw)
+        }
+        val links = meta.optJSONArray("links")
+        if (links != null) for (i in 0 until minOf(256, links.length())) {
+            val row = links.optJSONObject(i) ?: continue
+            val category = row.opt("category") as? String ?: continue
+            if (category.lowercase() in categories) add(row)
+        }
+        return people.values.toList()
     }
 
     private val archiveKeys = mapOf("rarUrls" to "RAR", "zipUrls" to "ZIP", "7zipUrls" to "7z",

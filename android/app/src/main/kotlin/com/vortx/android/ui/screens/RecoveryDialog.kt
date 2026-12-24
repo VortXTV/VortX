@@ -25,10 +25,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.vortx.android.downloads.RecoveryOffer
+import com.vortx.android.ui.isDocumentPicker
+import com.vortx.android.ui.requireDocumentPicker
 import com.vortx.android.usenet.RecoveryInput
 import com.vortx.android.usenet.RepairOptIn
 import kotlinx.coroutines.Dispatchers
@@ -51,7 +54,7 @@ private fun ActivityResult.documents(multiple: Boolean = false): List<Uri>? {
 }
 
 internal fun localRecoveryPicker(context: Context): Boolean =
-    runCatching { recoveryDocument().resolveActivity(context.packageManager) != null }.getOrDefault(false)
+    runCatching { recoveryDocument().resolveActivity(context.packageManager).isDocumentPicker() }.getOrDefault(false)
 
 /** Deliberately not saveable. A new screen cannot inherit document access or confirmation. */
 @Composable
@@ -66,6 +69,7 @@ private fun RecoveryForm(
     offer: RecoveryOffer, dismiss: () -> Unit, confirm: suspend (Uri, List<Uri>, String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val permission = remember(offer) { RepairOptIn.local.state.value }
     var raw by remember { mutableStateOf<Uri?>(null) }
     var parity by remember { mutableStateOf<List<Uri>?>(null) }
@@ -113,8 +117,8 @@ private fun RecoveryForm(
                     return@launch dismiss()
                 }
                 if (busy || lifecycle.currentState != Lifecycle.State.RESUMED) return@launch
-                val request = recoveryDocument()
                 try {
+                    val request = recoveryDocument().requireDocumentPicker(context)
                     when {
                         original -> chooseRaw.launch(request)
                         !multiple -> chooseParity.launch(request)

@@ -15,17 +15,18 @@ import { initCardMenu } from "./lib/cardmenu";
 import { disposeFeatured, initSavedPosters, loadBoard, renderBoardShell } from "./views/board";
 import {
   discoverTypes,
+  disposeDiscover,
   loadDiscover,
   loadMoreDiscover,
   renderDiscoverShell,
   selectDiscoverCatalog,
 } from "./views/discover";
-import { bindSearchForm, loadMoreSearch, loadSearch, renderSearchShell } from "./views/search";
+import { bindSearchForm, disposeSearch, loadMoreSearch, loadSearch, renderSearchShell } from "./views/search";
 import { renderAddons, wireAddons } from "./views/addons";
 import { renderLibrary } from "./views/library";
-import { liveChannelLookup, loadLive, renderLive } from "./views/live";
+import { liveChannelLookup, loadLive, observeLiveStorage, renderLive } from "./views/live";
 import { closeDetail, handleDetailClick, openDetail, refreshDesktopSources } from "./views/detail";
-import { handleSettingsClick, renderSettings } from "./views/settings";
+import { disposeSettingsHistory, handleSettingsClick, renderSettings } from "./views/settings";
 import { handleLoginClick, renderLogin, disposeLogin } from "./views/login";
 import { renderApprove, handleApproveClick, disposeApprove } from "./views/approve";
 import { initLocalTheme } from "./lib/localTheme";
@@ -44,6 +45,8 @@ import { setReleaseAccount, setReleaseScope } from "./lib/usenetReleaseMemory";
 
 let addons: Addon[] = [];
 let addonReloadGeneration = 0;
+// The first current manifest load owns the initial route, even if it came from a sync reload.
+let startRouting: (() => void) | undefined;
 
 const APP_SHELL = `
   <a class="skip-link" href="#main">Skip to content</a>
@@ -122,7 +125,7 @@ function pageTitle(route: Route): string {
 
 /** Render a route. Async surfaces paint a shell synchronously, then stream content in. */
 async function renderRoute(route: Route): Promise<void> {
-  disposeLogin(); disposeApprove();
+  disposeLogin(); disposeApprove(); disposeSettingsHistory();
   // A route change (e.g. browser back/forward) while the player overlay is open means the user navigated
   // away from playback, so tear the player down: otherwise it stays on top of the new route, the video
   // keeps playing audio, and its global key handler keeps capturing keystrokes.
@@ -137,6 +140,9 @@ async function renderRoute(route: Route): Promise<void> {
   // Stop the Home featured-hero rotation before painting any route; the Home case re-arms it. Without
   // this the rotation interval keeps firing against a detached DOM after the user navigates away.
   disposeFeatured();
+  // Detail can cover still-mounted lists. Free their readers before starting the next route.
+  disposeSearch();
+  disposeDiscover();
 
   switch (route.name) {
     case "home": {
@@ -202,6 +208,7 @@ async function reloadAddonsAndRender(preservePlayback = false, checked?: Addon):
   const loaded = await loadInstalledAddons(checked);
   if (generation !== addonReloadGeneration) return;
   addons = loaded;
+  if (startRouting) return startRouting();
   if (preservePlayback && isPlayerOpen()) return;
   const route = parseRoute();
   // An account pull can finish while Login owns a pending adoption/recovery surface.
@@ -367,6 +374,7 @@ async function start(): Promise<void> {
   initControllerInput(); // game controllers; reads nothing until Settings > Game controller is turned on
 
   // Install receiving listeners before the first async load so a fast account GET cannot be missed.
+  observeLiveStorage(() => void reloadAddonsAndRender(true));
   window.addEventListener("vortx:addons-changed", () => void reloadAddonsAndRender(true));
   window.addEventListener("vortx:watchlist-changed", () => { if (parseRoute().name === "library") renderLibrary(mainHost()); });
   window.addEventListener("vortx:profile-changed", (event) => {
@@ -421,16 +429,22 @@ async function start(): Promise<void> {
     discover();
   }
   const generation = ++addonReloadGeneration;
-  const initialAddons = await loadInstalledAddons();
-  if (generation === addonReloadGeneration) addons = initialAddons;
-  // Registering routing immediately emits the current route. A newer sync reload may already
-  // have rendered it and started playback while the original boot load was pending.
-  let initialRouteNotification = true;
-  onRouteChange((route) => {
-    const preservePlayback = initialRouteNotification && isPlayerOpen();
-    initialRouteNotification = false;
-    if (!preservePlayback) void renderRoute(route);
-  });
+  const initialAddons = loadInstalledAddons();
+  startRouting = () => {
+    startRouting = undefined;
+    let first = true;
+    onRouteChange((route) => {
+      // The immediate subscription notification must not tear down active playback.
+      const initial = first;
+      first = false;
+      if (initial && isPlayerOpen()) return;
+      void renderRoute(route);
+    });
+  };
+  const loaded = await initialAddons;
+  if (generation !== addonReloadGeneration) return;
+  addons = loaded;
+  startRouting();
 }
 
 void start();

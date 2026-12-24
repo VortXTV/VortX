@@ -8,7 +8,9 @@ import com.vortx.android.player.subtitles.SubtitleTimingContract
 import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.UserProfile
+import com.vortx.android.skip.AutoSkipKinds
 import com.vortx.android.sync.SessionOwnerSnapshot
+import com.vortx.android.trailer.TrailerAutoplay
 import java.security.MessageDigest
 
 /**
@@ -243,8 +245,44 @@ class TrackPreferencesStore internal constructor(
             prefs.edit().putString(KEY_MATCH_AUDIO_SUB, if (value) "1" else "0").apply()
         }
 
+    internal val skipKindPrefs by lazy {
+        context.applicationContext.getSharedPreferences(AUTO_SKIP_KINDS_FILE, Context.MODE_PRIVATE)
+    }
+
+    // Store only opt-outs, separately from the legacy delay, backups and synced settings.
+    internal var autoSkipKinds: AutoSkipKinds
+        get() {
+            val key = viewer?.takeIf { it == currentViewer() }?.key ?: return AutoSkipKinds()
+            val manual = runCatching { skipKindPrefs.getStringSet(key, null) }.getOrNull().orEmpty()
+            return AutoSkipKinds(intro = "intro" !in manual, recap = "recap" !in manual)
+        }
+        set(value) {
+            val key = viewer?.takeIf { it == currentViewer() }?.key ?: return
+            val manual = buildSet {
+                if (!value.intro) add("intro")
+                if (!value.recap) add("recap")
+            }
+            skipKindPrefs.edit().putStringSet(key, manual.takeIf { it.isNotEmpty() }).apply()
+        }
+
+    // Keep sound consent and spoiler controls out of the device-wide backup. A retired screen must
+    // neither read another viewer's preferences nor save its switches against a new mount.
+    internal val trailerPrefs by lazy {
+        context.applicationContext.getSharedPreferences(TRAILER_AUTOPLAY_FILE, Context.MODE_PRIVATE)
+    }
+
+    internal var trailerAutoplay: TrailerAutoplay
+        get() {
+            val key = viewer?.takeIf { it == currentViewer() }?.key ?: return TrailerAutoplay()
+            return TrailerAutoplay.decode(trailerPrefs.getString(key, null))
+        }
+        set(value) {
+            val key = viewer?.takeIf { it == currentViewer() }?.key ?: return
+            trailerPrefs.edit().putString(key, value.encode()).apply()
+        }
+
     /**
-     * Whether the ambient hero trailer may autoplay (muted, over the still backdrop). Mirrors Apple
+     * Whether the TV hero trailer may autoplay over the still backdrop. Mirrors Apple
      * `stremiox.autoplayTrailers` (iOSSettingsView.swift:155), default ON. The ambient-trailer surface
      * (DET-5 / hero) is a separate Android item; this key persists on Apple's exact string so the choice
      * syncs and gates that surface once it lands.
@@ -303,10 +341,16 @@ class TrackPreferencesStore internal constructor(
         const val KEY_REJECT = "stremiox.tracks.reject"
         // Separate from the flat settings projection, native sync and portable settings backup.
         internal const val PRIORITIES_FILE = "vortx_track_priorities"
+        internal const val TRAILER_AUTOPLAY_FILE = "vortx_trailer_autoplay"
+        internal const val AUTO_SKIP_KINDS_FILE = "vortx_auto_skip_kinds"
 
         internal fun forgetPriorities(context: Context, owner: String?, profile: String) {
             if (owner.isNullOrBlank() || profile.isBlank()) return
             context.getSharedPreferences(PRIORITIES_FILE, Context.MODE_PRIVATE).edit()
+                .remove(trackViewerKey(owner, profile)).apply()
+            context.getSharedPreferences(TRAILER_AUTOPLAY_FILE, Context.MODE_PRIVATE).edit()
+                .remove(trackViewerKey(owner, profile)).apply()
+            context.getSharedPreferences(AUTO_SKIP_KINDS_FILE, Context.MODE_PRIVATE).edit()
                 .remove(trackViewerKey(owner, profile)).apply()
         }
         const val KEY_SUB_ONLY_PREFERRED = "stremiox.tracks.subOnlyPreferred"

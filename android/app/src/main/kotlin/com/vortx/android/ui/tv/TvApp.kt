@@ -561,15 +561,17 @@ fun TvApp(
         }
         val queuePolicyForComposition = queuePolicyEpoch
         val queueProfileForComposition = profileStore?.active
-        fun queueOwnerIsSelected(owner: ContinueWatchingOwner): Boolean {
+        fun matchesQueueProfile(owner: ContinueWatchingOwner): Boolean {
             if (fileRecoveryPausedNow()) return false
             val store = profileStore ?: return false
             return !store.needsPicker && store.active?.id == owner.profileId &&
-                store.active == queueProfileForComposition && queuePolicyEpoch == queuePolicyForComposition &&
-                repo.continueWatchingOwner() == owner
+                store.active == queueProfileForComposition && queuePolicyEpoch == queuePolicyForComposition
         }
+        // Capture once per composition. A later action still has to prove the same live account and revision.
+        fun queueOwnerIsSelected(owner: ContinueWatchingOwner): Boolean =
+            matchesQueueProfile(owner) && repo.continueWatchingOwner() == owner
         val currentQueueOwner = repo.continueWatchingOwner()
-        val selectedQueueOwner = currentQueueOwner.takeIf { queueOwnerIsSelected(it) }
+        val selectedQueueOwner = currentQueueOwner.takeIf { matchesQueueProfile(it) }
         val visibleQueueState = rememberPlaybackQueuePresentation(
             source = queueState,
             repo = repo,
@@ -706,7 +708,7 @@ fun TvApp(
                 playerVm?.playerSourceOptions().orEmpty()
             }
             val playerQualityOptions = remember(playerVm, playerSourceState) {
-                playerVm?.playerQualityOptions().orEmpty()
+                playerVm?.playerQualityOptions()
             }
             val playerEpisodeOptions = remember(playerVm, playerSourceState) {
                 playerVm?.playerEpisodeOptions().orEmpty()
@@ -1414,6 +1416,7 @@ internal class TvPlaybackHistorySession(
 /// download (a `file://` URL) and a loopback with no extractable hash share nothing. Mirrors Apple's in-player
 /// `shareLink`, which is what the TV player's QR row encodes.
 private fun tvStreamShareLink(playable: Playable): String? {
+    if (playable.isTrailer) return null
     val url = playable.url
     if (playable.isTorrent) {
         val hash = TV_INFO_HASH_REGEX.find(url)?.value ?: return null
