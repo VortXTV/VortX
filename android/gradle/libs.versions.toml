@@ -5,7 +5,7 @@
 # KGP's published Gradle 9.6 variant does not certify this Gradle and AGP combination.
 # Keep the hosted composition gate for both variants.
 # Compile against API 37.2 for Compose. Keep targetSdk 36 and minSdk 26 fixed.
-# Media3 1.11.1 is already selected independently; this wave does not change it.
+# Keep the player, streaming formats, UI and session on one stable Media3 version.
 # The libmpv AAR is still full-only. Updating the source-built seam's NDK does not rebuild its
 # precompiled FFmpeg/mbedTLS payload. Security Crypto 1.1.0 is deprecated but remains the latest
 # stable compatibility reader; replacing encrypted preferences requires a separate data migration.
@@ -23,7 +23,7 @@ coreKtx = "1.20.0"
 coreSplashscreen = "1.2.0"
 lifecycle = "2.11.1"
 coroutines = "1.11.0"
-media3 = "1.11.1"
+media3 = "1.11.2"
 guava = "33.8.0-android"
 securityCrypto = "1.1.0"
 tink = "1.24.0"

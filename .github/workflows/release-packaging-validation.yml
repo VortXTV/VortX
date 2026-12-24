@@ -507,7 +507,7 @@ jobs:
 
   apple-shell-packaging:
     name: Apple tvOS/iOS/macOS shell packaging (secretless)
-    # AetherEngine 7.84.0 needs Xcode 27, which only the arm64 xcode-27 image carries; no Intel image
+    # AetherEngine 7.85.0 needs Xcode 27, which only the arm64 xcode-27 image carries; no Intel image
     # has it. The x86_64 tvOS simulator slices are still cross-built here and checked with lipo, nm and
     # the link probe; only the host changed.
     runs-on: xcode-27
@@ -605,7 +605,7 @@ jobs:
       # published C API patch (applied to a fresh copy; the pristine source stays clean and both
       # the patch and the patched tree are bound in the receipts), preserving the other upstream
       # bytes. All original universal/explicit-x86 shell gates remain.
-      # Hold the selected AetherEngine 7.84.0 graph to reviewed repositories, versions and commits.
+      # Hold the selected AetherEngine 7.85.0 graph to reviewed repositories, versions and commits.
       # The app pins FFmpegBuild 4.2.2, LibDovi 2.2.0 and SMBClient 0.3.1 within the upstream ranges.
       # LibTrueHD may resolve only at its reviewed pin and must stay out of the linked product.
       - name: Resolve Aether packages into this job's owned directory
@@ -614,8 +614,8 @@ jobs:
           LOCK=app/VortX.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
           xcodebuild -resolvePackageDependencies -project app/VortX.xcodeproj -scheme VortXTVLite \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/aether-packages"
-          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/AetherEngine" rev-parse HEAD)" = da31ca6ab0286ae2363c6a53b728f7379e81bd76 ||
-            { echo "::error::AetherEngine checkout is missing or not at the reviewed 7.84.0 commit da31ca6ab0286ae2363c6a53b728f7379e81bd76"; exit 1; }
+          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/AetherEngine" rev-parse HEAD)" = 7e0235fae75e58f2ba6c9ff0fa9aefaca74a5c66 ||
+            { echo "::error::AetherEngine checkout is missing or not at the reviewed 7.85.0 commit 7e0235fae75e58f2ba6c9ff0fa9aefaca74a5c66"; exit 1; }
           test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/FFmpegBuild" rev-parse HEAD)" = 1d079deaf86e1bc54e223951a77920bcb266db05 ||
             { echo "::error::FFmpegBuild checkout is missing or not at the reviewed 4.2.2 commit 1d079deaf86e1bc54e223951a77920bcb266db05"; exit 1; }
           test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/LibDovi" rev-parse HEAD)" = caff700968700467c089a3f38c8b4180620518b5 ||
@@ -647,7 +647,7 @@ jobs:
           jq -e '([.pins[] | select(.identity == "aetherengine" or .identity == "ffmpegbuild" or
                     .identity == "libdovi" or .identity == "smbclient") |
                   [.identity, (.location | sub("\\.git$"; "")), .state.version, .state.revision]] | sort) == [
-            ["aetherengine", "https://github.com/superuser404notfound/AetherEngine", "7.84.0", "da31ca6ab0286ae2363c6a53b728f7379e81bd76"],
+            ["aetherengine", "https://github.com/superuser404notfound/AetherEngine", "7.85.0", "7e0235fae75e58f2ba6c9ff0fa9aefaca74a5c66"],
             ["ffmpegbuild", "https://github.com/superuser404notfound/FFmpegBuild", "4.2.2", "1d079deaf86e1bc54e223951a77920bcb266db05"],
             ["libdovi", "https://github.com/superuser404notfound/LibDovi", "2.2.0", "caff700968700467c089a3f38c8b4180620518b5"],
             ["smbclient", "https://github.com/kishikawakatsumi/SMBClient", "0.3.1", "e636c2b2458930770932a36d311ec9d478575b90"]

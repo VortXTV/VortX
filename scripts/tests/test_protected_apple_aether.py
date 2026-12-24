@@ -2,7 +2,7 @@
 
 0.5.8 Beta 1 and Beta 2 candidate.1 retain the AetherEngine 7.53.0 graph.
 Beta 2 candidates .2 to .6 and Beta 3 retain their 7.82.0 graph.
-The development project and packaging checks now select 7.84.0 without registering a release ref.
+The development project and packaging checks now select 7.85.0 without registering a release ref.
 
 Synthetic SwiftPM locks and checkouts only; no xcodebuild, network or GitHub context.
 """
@@ -104,7 +104,7 @@ LINKED_782 = {key: row for key, row in PINS_782.items() if key != "libtruehd"}
 # Independent expected pins for the development project and packaging lane only.
 SELECTED_PINS = {
     **PINS_782,
-    "aetherengine": ("AetherEngine", UPSTREAM + "AetherEngine", "7.84.0", "da31ca6ab0286ae2363c6a53b728f7379e81bd76"),
+    "aetherengine": ("AetherEngine", UPSTREAM + "AetherEngine", "7.85.0", "7e0235fae75e58f2ba6c9ff0fa9aefaca74a5c66"),
     "ffmpegbuild": ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "4.2.2", "1d079deaf86e1bc54e223951a77920bcb266db05"),
 }
 SELECTED_LINKED = {key: row for key, row in SELECTED_PINS.items() if key != "libtruehd"}
@@ -939,7 +939,7 @@ class SourceTreeContracts(unittest.TestCase):
         _, location, version, _ = VERIFIER.CURRENT_PACKAGES["aetherengine"]
         self.assertEqual((match.group(1), match.group(2)), (location, version))
         self.assertEqual(VERIFIER.CURRENT_PACKAGES, SELECTED_PINS)
-        self.assertIs(VERIFIER.CURRENT_PACKAGES, VERIFIER.AETHER_7_84)
+        self.assertIs(VERIFIER.CURRENT_PACKAGES, VERIFIER.AETHER_7_85)
         self.assertEqual(VERIFIER.AETHER_7_82, PINS_782)
         self.assertNotIn(VERIFIER.CURRENT_PACKAGES, VERIFIER.PACKAGES_BY_REF.values())
         for ref, packages in VERIFIER.PACKAGES_BY_REF.items():
@@ -1001,7 +1001,7 @@ class SourceTreeContracts(unittest.TestCase):
         # No other engine map is defined anywhere in the verifier, so none can be wired to a ref later by accident.
         maps = [name for name, value in vars(VERIFIER).items()
                 if isinstance(value, dict) and "aetherengine" in value]
-        self.assertEqual(maps, ["AETHER_7_53", "AETHER_7_53_GRAPH", "AETHER_7_82", "AETHER_7_84", "CURRENT_PACKAGES"])
+        self.assertEqual(maps, ["AETHER_7_53", "AETHER_7_53_GRAPH", "AETHER_7_82", "AETHER_7_85", "CURRENT_PACKAGES"])
 
     def test_packaging_lane_binds_the_current_graph(self):
         workflow = (ROOT / ".github/workflows/release-packaging-validation.yml").read_text()

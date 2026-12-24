@@ -1234,7 +1234,7 @@ node --test "$REPO_ROOT/scripts/tests/engine-cache-scope.test.mjs"
 node --test "$REPO_ROOT/scripts/tests/pinned-ripgrep.test.mjs"
 node --test "$REPO_ROOT/scripts/tests/android-feed-055-alias.test.mjs"
 # Protected release refs keep their reviewed graphs. Packaging checks the selected
-# AetherEngine 7.84.0 and FFmpegBuild 4.2.2 pair, with LibTrueHD absent or exact.
+# AetherEngine 7.85.0 and FFmpegBuild 4.2.2 pair, with LibTrueHD absent or exact.
 # Unlisted release, beta and candidate refs must fail before resolving.
 python3 -B "$REPO_ROOT/scripts/tests/test_protected_apple_aether.py"
 # The hosted beta checker itself: every protected tag's gates, the raw transport capability probe and the

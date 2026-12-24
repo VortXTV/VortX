@@ -1,8 +1,8 @@
 AetherEngine and the libraries it ships with in VortX for Apple TV, iPhone, iPad and Mac
 
-AetherEngine 7.84.0 (Vincent Herbst), LGPL-3.0 with an App Store / DRM exception:
+AetherEngine 7.85.0 (Vincent Herbst), LGPL-3.0 with an App Store / DRM exception:
   AetherEngine-LICENSE.txt, which refers to the GNU GPL in GPL-3.0.txt.
-  Source: https://github.com/superuser404notfound/AetherEngine (tag 7.84.0)
+  Source: https://github.com/superuser404notfound/AetherEngine (tag 7.85.0)
 
 FFmpegBuild 4.2.2, the AetherLib* frameworks:
   FFmpeg (libavcodec, libavformat, libavutil, libswresample, libswscale, libavfilter) under

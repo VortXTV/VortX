@@ -127,7 +127,7 @@ packages:
   # FFmpeg in the same link would answer the engine's av* calls (AetherEngine docs/api.md, "One FFmpeg").
   AetherEngine:
     url: https://github.com/superuser404notfound/AetherEngine
-    exactVersion: "7.84.0"
+    exactVersion: "7.85.0"
   # AetherEngine allows newer patches. On a fresh resolve, request the same versions
   # whose commits we verify. Only AetherEngine should link these packages.
   FFmpegBuild:
