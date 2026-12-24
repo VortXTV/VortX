@@ -15,7 +15,7 @@ const buildCommand = "corepack install && corepack npm ci && corepack npm run bu
 const buildOutput = "dist";
 const skipInstall = "SKIP_DEPENDENCY_INSTALL=1";
 // The tools that build (vite) and deploy (wrangler) the Pages site, pinned exactly.
-const toolchainPins = { vite: "8.4.5", wrangler: "4.176.0" };
+const toolchainPins = { vite: "8.4.5", wrangler: "4.177.0" };
 // Published advisories no locked copy may fall inside. Each range is [introduced, first fixed).
 const advisories = [
   {
