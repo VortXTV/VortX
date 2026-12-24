@@ -61,6 +61,7 @@ import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Share
@@ -313,6 +314,9 @@ internal fun PlayerChrome(
     /// Current-season episodes for the in-player EPISODES sheet (series only). Empty hides the control
     /// (movies, trailers, ad-hoc links). Picking one switches in place via [onSwitchEpisode].
     episodeOptions: List<Episode> = emptyList(),
+    browseHost: PlayerBrowseHost? = null,
+    onBrowseEpisode: (Episode) -> Unit = {},
+    onBrowseTitle: (com.vortx.android.model.MetaItem) -> Unit = {},
     currentSource: StreamSource? = null,
     queueCount: Int = 0,
     onShowQueue: (() -> Unit)? = null,
@@ -661,6 +665,10 @@ internal fun PlayerChrome(
             isTvPlayer = isTvPlayer,
             tvTransportFocus = tvTransportFocus,
             tvHeaderFocus = tvChromeFocus,
+            onBrowse = if (browseHost != null && openSheet == ControlSheet.NONE) ({
+                onInteraction()
+                openSheetFromControl(ControlSheet.BROWSE, tvTransportFocus)
+            }) else null,
             modifier = Modifier
                 .fillMaxWidth()
                 .captionClearance(onCaptionTransportHeight)
@@ -851,6 +859,17 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
+            ControlSheet.BROWSE -> {
+                if (browseHost == null || sourceSwitching || state.hasError) {
+                    LaunchedEffect(Unit) { if (openSheet == ControlSheet.BROWSE) openSheet = ControlSheet.NONE }
+                } else {
+                    PlayerBrowserSheet(
+                        host = browseHost, playable = playable, tv = isTvPlayer, accent = emberAccent,
+                        onEpisode = onBrowseEpisode, onTitle = onBrowseTitle,
+                        dismiss = { if (openSheet == ControlSheet.BROWSE) openSheet = ControlSheet.NONE },
+                    )
+                }
+            }
             ControlSheet.EPISODES -> ControlSelectionSheet(
                 title = stringResource(R.string.player_episodes),
                 options = buildList {
@@ -1281,7 +1300,8 @@ internal fun PlayerChrome(
             ControlSheet.MORE -> {
                 val overflowPlacement = playerChromeActionPlacement(
                     hasQualityChoices = qualityChoices.size > 1,
-                    hasEpisodes = episodeChoices.size > 1,
+                    hasEpisodes = episodeChoices.size > 1 || failedEpisode != null || episodeSwitchPending ||
+                        browseHost?.vm?.routeType == com.vortx.android.model.MediaType.SERIES,
                     hasChapters = chapters.isNotEmpty(),
                     canShare = PlayerHandoff.canRouteExternally(playable),
                     hasPip = onEnterPip != null,
@@ -1353,7 +1373,7 @@ internal fun PlayerChrome(
                     if (PlayerChromeOverflowAction.EPISODES in overflowPlacement.overflow) {
                         add(SheetOption(stringResource(R.string.player_episodes), false, showChevron = true,
                             detail = playerCount(R.plurals.player_episode_count, episodeChoices.size), onPick = {
-                                openMoreSubsheet(ControlSheet.EPISODES)
+                                openMoreSubsheet(episodeControlSheet(browseHost != null, episodeSwitchPending, failedEpisode))
                             }, dismissOnPick = false))
                     }
                     add(
@@ -1878,6 +1898,9 @@ private fun prevChapterTargetMs(chapters: List<PlayerChapter>, positionMs: Long)
 private fun nextChapterTargetMs(chapters: List<PlayerChapter>, positionMs: Long): Long? =
     chapters.map { it.startMs }.sorted().firstOrNull { it > positionMs + 500L }
 
+internal fun episodeControlSheet(browser: Boolean, switching: Boolean, failure: Episode?): ControlSheet =
+    if (browser && !switching && failure == null) ControlSheet.BROWSE else ControlSheet.EPISODES
+
 internal enum class ControlSheet {
     NONE,
     SOURCES,
@@ -1885,6 +1908,7 @@ internal enum class ControlSheet {
     QUALITY,
     EPISODES,
     VIDEO,
+    BROWSE,
     AUDIO,
     VOLUME,
     SUBTITLE,
@@ -3246,7 +3270,7 @@ private fun PlayerErrorOverlay(
 /// While the user is dragging, the slider follows the finger locally; on release it seeks the engine, so
 /// a mid-drag position update from the engine does not fight the gesture.
 @Composable
-private fun TransportBar(
+internal fun TransportBar(
     scrubOwner: Any,
     state: PlayerState,
     emberAccent: Color,
@@ -3271,8 +3295,10 @@ private fun TransportBar(
     isTvPlayer: Boolean = false,
     tvTransportFocus: FocusRequester? = null,
     tvHeaderFocus: FocusRequester? = null,
+    onBrowse: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    var timeTrackFocused by remember { mutableStateOf(false) }
     var scrubbing by remember(scrubOwner) { mutableStateOf(false) }
     var scrubValue by remember(scrubOwner) { mutableStateOf(0f) }
     // On TV the scrubber's Left and Right seek, so the time label after it is reached with Down.
@@ -3305,7 +3331,17 @@ private fun TransportBar(
         modifier = modifier
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(horizontal = 12.dp, vertical = 8.dp)
-            .then(if (isTvPlayer) Modifier.focusGroup() else Modifier),
+            .then(if (isTvPlayer) Modifier.focusGroup() else Modifier)
+            .onPreviewKeyEvent { event ->
+                if (!isTvPlayer || onBrowse == null || scrubbing || event.key != Key.DirectionDown ||
+                    event.type != KeyEventType.KeyDown || !event.nativeKeyEvent.hasNoModifiers() ||
+                    event.nativeKeyEvent.repeatCount > 0 || (timeTrackFocused && duration > 0L)) {
+                    false
+                } else {
+                    onBrowse()
+                    true
+                }
+            },
     ) {
         // Scrub preview, drawn ABOVE the transport row so it never covers the slider the finger is on.
         // Present only while dragging a title that actually has a community sheet; otherwise the row is
@@ -3468,6 +3504,7 @@ private fun TransportBar(
                     .weight(1f)
                     .height(30.dp)
                     .then(tvTransportControlModifier(isTvPlayer, tvHeaderFocus))
+                    .onFocusChanged { timeTrackFocused = it.hasFocus }
                     .then(tvTimeLabelEntryModifier(isTvPlayer && tvHeaderFocus != null && duration > 0L, tvTimeLabelFocus)),
             )
             // Total, Time left or Ends at; pressing it (Select on a remote) switches and remembers the choice.
@@ -3480,6 +3517,15 @@ private fun TransportBar(
                 onInteraction = onInteraction,
                 modifier = tvTransportControlModifier(isTvPlayer, tvHeaderFocus, requester = tvTimeLabelFocus),
             )
+        }
+        if (!isTvPlayer && onBrowse != null) {
+            PlaybackIconButton(
+                onClick = onBrowse,
+                modifier = Modifier.align(Alignment.CenterHorizontally).size(44.dp),
+            ) {
+                GlassIcon(imageVector = Icons.Default.ExpandLess, contentDescription = "Browse episodes and related titles",
+                    size = 23.dp, tint = Color.White)
+            }
         }
     }
 }

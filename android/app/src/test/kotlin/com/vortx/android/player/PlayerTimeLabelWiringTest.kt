@@ -33,7 +33,7 @@ class PlayerTimeLabelWiringTest {
     }
 
     @Test fun `the transport label cycles the modes, stores the choice and follows the playing speed`() {
-        val bar = body(chrome, "private fun TransportBar(")
+        val bar = body(chrome, "fun TransportBar(")
         assertTrue(bar.contains("PlayerTimeLabelButton("))
         assertTrue(bar.contains("rate = rate,"))
         assertTrue(bar.contains("skipBands = skipBands,"))
@@ -52,7 +52,7 @@ class PlayerTimeLabelWiringTest {
     }
 
     @Test fun `on TV the label is a focus target below the scrubber, and Up still leads to the header`() {
-        val bar = body(chrome, "private fun TransportBar(")
+        val bar = body(chrome, "fun TransportBar(")
         assertTrue(bar.contains("val tvTimeLabelFocus = remember { FocusRequester() }"))
         assertTrue(bar.contains(".then(tvTimeLabelEntryModifier(isTvPlayer && tvHeaderFocus != null && duration > 0L, tvTimeLabelFocus))"))
         assertTrue(bar.contains("tvTransportControlModifier(isTvPlayer, tvHeaderFocus, requester = tvTimeLabelFocus)"))

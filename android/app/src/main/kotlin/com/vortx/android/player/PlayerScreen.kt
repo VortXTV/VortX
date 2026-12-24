@@ -262,6 +262,7 @@ fun PlayerScreen(
     /// Current-season episodes for the in-player EPISODES picker (series only). Empty keeps the control
     /// hidden. Picking one switches in place via [onSwitchEpisode].
     episodeOptions: List<Episode> = emptyList(),
+    browseHost: PlayerBrowseHost? = null,
     currentSource: StreamSource? = null,
     watchPartyRoom: WatchPartyRoom? = null,
     partySource: (Playable) -> StreamSource? = { null },
@@ -1826,9 +1827,10 @@ fun PlayerScreen(
         sleepMinutes = null
     }
 
-    DisposableEffect(lifecycleOwner, partySession) {
+    DisposableEffect(lifecycleOwner, partySession, controlSheet) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
+                if (controlSheet.value == ControlSheet.BROWSE) controlSheet.value = ControlSheet.NONE
                 partyPanelOwner = null
                 partySession?.cancelConnecting()
                 partySession?.pauseChat()
@@ -4244,8 +4246,34 @@ fun PlayerScreen(
                 },
         )
 
+        val browseAllowed = browseHost != null && !isLocalSession && !currentPlayable.isTrailer &&
+            !currentPlayable.isLive && !controlsLocked && !pip.isInPip && !stillWatchingPrompt &&
+            !showSkipEditor && !castChooserOpen && subtitleTimingUi.ear == null &&
+            canObserveLocalBuffering(partyUi?.phase, partyPanelOpen) && evidenceActive()
+        fun ownsBrowser() = browseAllowed && evidenceActive() && controlSheet.value == ControlSheet.BROWSE &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            !castManager.state.value.let { it.isConnected && it.owner == castOwner } &&
+            sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && sourceSwitchState.playable === currentPlayable &&
+            canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
+            browseHost?.current() == true
         PlayerChrome(
             playable = currentPlayable,
+            browseHost = browseHost?.takeIf { browseAllowed },
+            onBrowseEpisode = { episode ->
+                if (ownsBrowser()) {
+                    requestEpisodeSwitch(episode)
+                    // A successful switch replaces this session. Until then keep failure and Retry reachable.
+                    if (sourceSwitchState.pendingEpisodeSwitch?.episode == episode) {
+                        controlSheet.value = ControlSheet.EPISODES
+                    }
+                }
+            },
+            onBrowseTitle = { item ->
+                if (ownsBrowser()) {
+                    exitPlayer()
+                    browseHost?.open?.invoke(item)
+                }
+            },
             scrubOwner = remember(playbackSessionKey, engine) { Any() },
             beginExternalHandoff = handoff@{
                 val source = sourceSwitchState

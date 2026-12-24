@@ -1,0 +1,159 @@
+package com.vortx.android.player
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.vortx.android.catalog.CollectionClient
+import com.vortx.android.model.Episode
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaDetail
+import com.vortx.android.model.MetaItem
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class PlayerBrowserDeviceTest {
+    @get:Rule val compose = createComposeRule()
+
+    private val show = MetaDetail(
+        "local", MediaType.SERIES, "Test series", videos = (1..30).map { i ->
+            val season = 1 + (i - 1) / 10
+            val number = 1 + (i - 1) % 10
+            Episode("item-$i", "Hidden title", season, number, overview = "Preview $i has five words and a twist")
+        },
+    )
+    private val index = PlayerBrowseIndex.build(show, "item-10", null, null)
+    private val first = MetaItem("tt123456", MediaType.MOVIE, "First movie")
+    private val second = MetaItem("tt234567", MediaType.MOVIE, "Second movie")
+    private val similar = MetaItem("tt345678", MediaType.MOVIE, "Related movie")
+    private val titles = PlayerBrowseTitles(null, listOf(similar), false)
+    private var played: String? = null
+    private var opened: String? = null
+    private var closing = false
+    private var admitted = true
+
+    private fun mount(tv: Boolean = false, movie: Boolean = false, extras: PlayerBrowseTitles = titles) {
+        val detail = if (movie) show.copy(type = MediaType.MOVIE, videos = emptyList()) else show
+        var showing by mutableStateOf(true)
+        compose.setContent {
+            if (showing) PlayerBrowseDrawer(
+                detail, if (movie) PlayerBrowseIndex(emptyList(), null, 0) else index, extras, emptyMap(),
+                null, true, tv, Color.Yellow, { admitted }, { played = it.id }, { opened = it.id },
+                { closing = true; showing = false },
+            )
+        }
+        compose.waitForIdle()
+    }
+
+    private fun press(key: Key) {
+        compose.onNode(isDialog()).performKeyInput { pressKey(key) }
+        compose.waitForIdle()
+    }
+
+    private lateinit var inputMode: InputModeManager
+
+    private fun transport(tv: Boolean): FocusRequester {
+        val play = FocusRequester()
+        val header = FocusRequester()
+        val owner = Any()
+        compose.setContent {
+            inputMode = LocalInputModeManager.current
+            TransportBar(
+                scrubOwner = owner, state = PlayerState(durationMs = 30_000L), emberAccent = Color.Yellow,
+                onTogglePause = { fail("Playback changed") }, onSeek = { fail("Seek") }, onSeekBy = { fail("Seek") },
+                isTvPlayer = tv, tvTransportFocus = play, tvHeaderFocus = header, onBrowse = { opened = "browse" },
+            )
+        }
+        compose.waitForIdle()
+        return play
+    }
+
+    @Test fun touchTransportOpensFromTheBottomArrow() {
+        transport(tv = false)
+        compose.onNodeWithContentDescription("Browse episodes and related titles").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals("browse", opened) }
+    }
+
+    @Test fun remoteDownFromTransportOpensWithoutPlayingOrSeeking() {
+        val play = transport(tv = true)
+        compose.onNodeWithContentDescription("Browse episodes and related titles").assertDoesNotExist()
+        compose.runOnIdle { assertTrue(inputMode.requestInputMode(InputMode.Keyboard)) }
+        compose.runOnIdle { play.requestFocus() }
+        compose.onNode(isFocused()).assertIsDisplayed()
+        compose.onRoot().performKeyInput { pressKey(Key.DirectionDown) }
+        compose.runOnIdle { assertEquals("browse", opened) }
+    }
+
+    @Test fun touchRevealsOnlyTheTappedEpisodeBeforePlay() {
+        mount()
+        compose.onNodeWithText("S2 E1").assertIsDisplayed()
+        compose.onNodeWithText("Preview 11 has five words…").assertDoesNotExist()
+        compose.onNodeWithText("S2 E1").performClick()
+        compose.onNodeWithText("Preview 11 has five words…").assertIsDisplayed()
+        assertNull(played)
+        compose.onNodeWithText("S2 E2").performClick()
+        compose.onNodeWithText("Preview 11 has five words…").assertDoesNotExist()
+        compose.onNodeWithText("Preview 12 has five words…").assertIsDisplayed()
+        assertNull(played)
+        compose.onNodeWithText("S2 E2").performClick()
+        compose.runOnIdle { assertTrue(closing); assertEquals("item-12", played) }
+    }
+
+    @Test fun remoteLeftRightDownReconcealsAndSeasonJumpIsNotPlay() {
+        mount(tv = true)
+        compose.onNodeWithText("Preview 11 has five words…").assertIsDisplayed()
+        press(Key.DirectionLeft)
+        compose.onNodeWithText("S1 E10").assertIsDisplayed()
+        compose.onNodeWithText("Preview 11 has five words…").assertDoesNotExist()
+        press(Key.DirectionRight)
+        press(Key.DirectionDown)
+        compose.onNodeWithText("Season 2").assertIsDisplayed()
+        compose.onNodeWithText("Preview 11 has five words…").assertDoesNotExist()
+        press(Key.DirectionRight)
+        press(Key.DirectionCenter)
+        compose.onNodeWithText("Preview 21 has five words…").assertIsDisplayed()
+        assertNull(played)
+        press(Key.DirectionUp)
+        compose.runOnIdle { assertTrue(closing); assertNull(played) }
+    }
+
+    @Test fun staleOwnerCannotPlayOrOpenRelatedTitle() {
+        mount(tv = true)
+        admitted = false
+        press(Key.DirectionCenter)
+        assertNull(played)
+        press(Key.DirectionDown)
+        press(Key.DirectionDown)
+        press(Key.DirectionCenter)
+        compose.runOnIdle { assertNull(opened); assertFalse(closing) }
+    }
+
+    @Test fun collectionOpensDetails() {
+        val collection = CollectionClient.MovieCollection(1, "Two movies", listOf(first, second), first.id)
+        mount(tv = true, movie = true, extras = titles.copy(collection = collection))
+        compose.onNodeWithText("Two movies").assertIsDisplayed()
+        press(Key.DirectionRight)
+        press(Key.DirectionCenter)
+        compose.runOnIdle { assertEquals(second.id, opened); assertNull(played) }
+    }
+
+    @Test fun standaloneFilmHasOnlySimilarTitles() {
+        mount(movie = true)
+        compose.onNodeWithText("Episodes").assertDoesNotExist()
+        compose.onNodeWithText("Seasons").assertDoesNotExist()
+        compose.onNodeWithText("More like this").assertIsDisplayed()
+        compose.onNodeWithText(similar.name).performClick()
+        compose.runOnIdle { assertEquals(similar.id, opened); assertNull(played) }
+    }
+}

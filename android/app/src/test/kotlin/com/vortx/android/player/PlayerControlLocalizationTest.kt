@@ -37,7 +37,7 @@ class PlayerControlLocalizationTest {
 
     @Test fun transportButtonsAndCustomActionsDescribeTheSameActualSeeks() {
         val chrome = source("PlayerChrome")
-        val transport = chrome.substringAfter("private fun TransportBar(").substringBefore("\n}\n")
+        val transport = chrome.substringAfter("fun TransportBar(").substringBefore("\n}\n")
         for ((label, step, direction) in listOf(Triple("backLabel", "backStepMs", "back"),
             Triple("forwardLabel", "seekStepMs", "forward"))) {
             assertTrue(transport.contains("val $label = playerCount(R.plurals.player_seek_$direction, ($step / 1000L).toInt())"))

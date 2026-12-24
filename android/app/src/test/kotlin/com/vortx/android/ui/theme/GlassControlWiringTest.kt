@@ -43,7 +43,7 @@ class GlassControlWiringTest {
 
     @Test fun playerLeavesTheBottomOfThePictureClear() {
         val chrome = source("player/PlayerChrome")
-        val transport = chrome.substringAfter("private fun TransportBar(").substringBefore("private fun tvHeaderControlModifier(")
+        val transport = chrome.substringAfter("fun TransportBar(").substringBefore("private fun tvHeaderControlModifier(")
         assertFalse("No strip behind the scrubber", "Gradient(" in transport || ".background(" in transport)
         assertTrue(chrome.substringAfter("private fun PlaybackIconButton(").substringBefore("private fun ChromeIcon(")
             .contains("VortXGlass.playerControlFillAlpha"))

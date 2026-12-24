@@ -129,6 +129,7 @@ import com.vortx.android.player.PlayerEngineRouter
 import com.vortx.android.player.PlayerEpisodeHistoryIdentity
 import com.vortx.android.player.PlayerLaunchPolicy
 import com.vortx.android.player.PlayerScreen
+import com.vortx.android.player.PlayerBrowseHost
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.player.queue.PlaybackQueueState
 import com.vortx.android.player.queue.PlaybackQueueToken
@@ -1352,6 +1353,22 @@ fun VortXApp(
                     sourceOptions = playerSourceOptions,
                     qualityOptions = playerQualityOptions,
                     episodeOptions = playerEpisodeOptions,
+                    browseHost = advanceVm?.takeIf {
+                        queueProfileForComposition?.isKids == false && !retryingSource && !manualSourcePick &&
+                            (it.routeType == MediaType.MOVIE || it.routeType == MediaType.SERIES) &&
+                            pendingQueueToken == null
+                    }?.let { vm ->
+                        PlayerBrowseHost(vm, current = {
+                            ownsReplacement() && !retryingSource && !manualSourcePick &&
+                                pendingQueueToken == null &&
+                                historyOwnerToken != null && queueOwnerIsSelected(historyOwnerToken)
+                        }, open = { target ->
+                            // PlayerScreen performs normal teardown first, including the final progress write.
+                            if (playing == null && historyOwnerToken != null && queueOwnerIsSelected(historyOwnerToken)) {
+                                if (openDetail(target)) detailGeneration++
+                            }
+                        })
+                    },
                     currentSource = advanceVm?.currentPlayerSource(),
                     automaticSwitches = { _ ->
                         if (ownsReplacement() && !retryingSource && !manualSourcePick) {

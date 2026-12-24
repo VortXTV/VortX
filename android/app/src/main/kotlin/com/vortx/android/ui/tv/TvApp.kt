@@ -68,6 +68,7 @@ import com.vortx.android.player.PlayerEngineRouter
 import com.vortx.android.player.PlayerEpisodeHistoryIdentity
 import com.vortx.android.player.PlayerLaunchPolicy
 import com.vortx.android.player.PlayerScreen
+import com.vortx.android.player.PlayerBrowseHost
 import com.vortx.android.player.PlayerEpisodeHandoffRequest
 import com.vortx.android.player.advancePlayerEpisodeHistory
 import com.vortx.android.profile.ProfileStore
@@ -869,6 +870,22 @@ fun TvApp(
                 sourceOptions = playerSourceOptions,
                 qualityOptions = playerQualityOptions,
                 episodeOptions = playerEpisodeOptions,
+                browseHost = playerVm?.takeIf {
+                    queueProfileForComposition?.isKids == false && !retryingSource && !manualSourcePick &&
+                        (it.routeType == MediaType.MOVIE || it.routeType == MediaType.SERIES) &&
+                        !advancingEpisode && pendingQueuePlay == null
+                }?.let { vm ->
+                    PlayerBrowseHost(vm, current = {
+                        ownsReplacement() && !retryingSource && !manualSourcePick &&
+                            !advancingEpisode && pendingQueuePlay == null &&
+                            queueOwnerIsSelected(historyOwnerToken)
+                    }, open = { target ->
+                        // PlayerScreen performs normal teardown first, including the final progress write.
+                        if (playing == null && queueOwnerIsSelected(historyOwnerToken)) {
+                            openDetail(target)
+                        }
+                    })
+                },
                 currentSource = playerVm?.currentPlayerSource(),
                 automaticSwitches = { _ ->
                     if (ownsReplacement() && !retryingSource && !advancingEpisode) {
