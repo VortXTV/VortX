@@ -64,9 +64,11 @@ const IPC_RESPONSE_LIMIT: usize = 64 * 1024;
 /// App-owned media trust policy. These arguments are passed after ordinary playback tuning and are
 /// never sourced from user configuration. If a packaged mpv does not recognize one, mpv exits
 /// instead of silently continuing with unknown certificate behavior.
-const REQUIRED_MPV_SECURITY_ARGS: [&str; 7] = [
+const REQUIRED_MPV_SECURITY_ARGS: [&str; 8] = [
     "--no-config",
     "--load-scripts=no",
+    // The built-in download hook is independent of external scripts. VortX supplies media URLs.
+    "--no-ytdl",
     "--resume-playback=no",
     "--tls-verify=yes",
     "--stream-lavf-o=tls_verify=1,reconnect=1,reconnect_streamed=1,reconnect_delay_max=7",
@@ -1318,6 +1320,7 @@ mod tests {
         let expected_security = [
             "--no-config",
             "--load-scripts=no",
+            "--no-ytdl",
             "--resume-playback=no",
             "--tls-verify=yes",
             "--stream-lavf-o=tls_verify=1,reconnect=1,reconnect_streamed=1,reconnect_delay_max=7",
@@ -1341,6 +1344,11 @@ mod tests {
                 .count(),
             1
         );
+        assert!(!args.iter().any(|argument| {
+            argument == "--ytdl"
+                || argument.starts_with("--ytdl=")
+                || argument.starts_with("--no-ytdl=")
+        }));
         assert!(args.iter().any(|argument| argument == "--idle=once"));
         assert!(args.iter().any(|argument| argument == "--wid=42"));
     }
