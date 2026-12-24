@@ -1169,11 +1169,12 @@ class VortxNativeSessionTest {
         val selected = "https://second.invalid/configured/manifest.json"
         val transport = Transport()
         val requests = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String>>())
-        transport.observeRequest = { call ->
+        val recordRequest: (JSONObject) -> Unit = { call ->
             val addons = call.getJSONArray("addons")
             for (i in 0 until addons.length()) requests += call.getJSONObject("request").getString("resource") to
                 addons.getJSONObject(i).getString("transportUrl")
         }
+        transport.observeRequest = recordRequest
         transport.fixture.put("meta", JSONObject().put("meta", JSONObject().put("id", "same").put("type", "tv").put("name", "Second")))
         transport.fixture.put("stream", JSONObject().put("streams", JSONArray().put(JSONObject().put("url", "https://media.invalid/live.m3u8"))))
         catalogFixture(transport, secondProvider = selected).use { session ->
@@ -1191,8 +1192,17 @@ class VortxNativeSessionTest {
             assertTrue(repo.liveMeta(MediaType.TV, "same", choice).isFailure)
             assertTrue(runCatching { repo.liveStationStreams(MediaType.TV, "same", choice).toList() }.isFailure)
             assertTrue(requests.isEmpty())
+            // An unscoped lookup can finish on the first usable response. Let both fake
+            // providers record their requests before either can win that race.
+            val bothStarted = CountDownLatch(2)
+            transport.observeRequest = { call ->
+                recordRequest(call)
+                repeat(call.getJSONArray("addons").length()) { bothStarted.countDown() }
+                check(bothStarted.await(5, TimeUnit.SECONDS)) { "Expected both unscoped providers" }
+            }
             repo.meta(MediaType.TV, "same").getOrThrow()
-            assertEquals(2, requests.map { it.second }.distinct().size)
+            assertEquals(setOf("meta" to "https://fixture.invalid/manifest.json", "meta" to selected),
+                synchronized(requests) { requests.toSet() })
         }
     }
 
