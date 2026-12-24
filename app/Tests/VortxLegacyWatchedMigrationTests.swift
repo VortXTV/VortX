@@ -26,6 +26,7 @@ enum VortxLegacyWatchedMigrationTests {
     static func main() async throws {
         try await capturesAndMergesFreshOwnerEvidence()
         try await rejectsCancellationAfterFetchReturnsSuccess()
+        try await savedOnlyLibraryNeedsNoBitmapLookups()
         try await enforcesSourceRowIndexArchiveBoundary()
         try await coldArchiveReplayIsBoundAndNetworkFree()
         try await historicalOwnerHistoryMapsToResolvedOwner()
@@ -168,6 +169,19 @@ enum VortxLegacyWatchedMigrationTests {
         } catch {
             preconditionFailure("cancelled preparation failed with the wrong error: \(error)")
         }
+    }
+
+    private static func savedOnlyLibraryNeedsNoBitmapLookups() async throws {
+        let library: [Object] = (0..<15_900).map { index in
+            ["id": "tt\(index)", "type": "movie", "name": "Film \(index)", "poster": "",
+             "t": 0, "d": 0, "v": "", "lastWatched": ""]
+        }
+        let document = try JSONSerialization.data(withJSONObject: ["vortx": ["library": library]])
+        let migrated = try await prepare(document: document) { _ in
+            preconditionFailure("Saved-only rows cannot initiate a metadata lookup")
+        }
+        check(migrated.rows.isEmpty && migrated.archives.isEmpty,
+              "Saved-only libraries over the bitmap index limit do not need migration")
     }
 
     private static func enforcesSourceRowIndexArchiveBoundary() async throws {

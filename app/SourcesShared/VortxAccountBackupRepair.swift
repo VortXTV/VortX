@@ -102,7 +102,7 @@ enum VortxAccountBackupRepair {
         for key in ["profileEdits", "profileEditEvents", "webAddonEdits"] where raw[key] != nil {
             throw Failure.queuedEditsRequireLiveReconciliation
         }
-        _ = try VortxProfileOverlayWitness.decodeObject(json: plaintext)
+        _ = try VortxProfileOverlayWitness.decodeAccountObject(json: plaintext)
         let roster = try resolvedRoster(raw, expectedOwner: context.expectedOwnerProfileID)
         guard !roster.profiles.contains(where: { $0.usesOwnAccount }) else {
             throw Failure.independentAccountUnsupported
@@ -144,6 +144,7 @@ enum VortxAccountBackupRepair {
         let repaired = try OwnerHistoryAccountExport(completeAccountPlaintext: plaintext)
             .replacingOwned(["nativeSync": nativeBytes])
         let next = try repaired.validatedPlaintext(writeV2: true)
+        guard next.count <= maximumPlaintextBytes else { throw Failure.tooLarge }
         try requireConservation(original: raw, candidate: Exact.Object(next))
         guard let sealed = VortXSyncCrypto.sealDocument(dataKey: context.dataKey, plaintext: next,
             accountId: context.accountID, version: fileVersion, writeV2: true),
@@ -230,7 +231,7 @@ enum VortxAccountBackupRepair {
         guard plaintext.count <= maximumPlaintextBytes else { throw Failure.tooLarge }
         let raw = try Exact.Object(plaintext)
         try requireLegacyOnlyKeys(Set(raw.fields.keys))
-        _ = try VortxProfileOverlayWitness.decodeObject(json: plaintext)
+        _ = try VortxProfileOverlayWitness.decodeAccountObject(json: plaintext)
         let roster = try resolvedRoster(raw, expectedOwner: nil)
         guard let owner = roster.profiles.first(where: \.isOwner) else { throw Failure.rosterUnavailable }
         return owner.id

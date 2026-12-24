@@ -9,6 +9,8 @@ enum VortxProfileOverlayWitness {
     private static let maximumNodes = 100_000
     // A cloud account can contain several profiles plus account-wide native history.
     private static let maximumAccountNodes = 250_000
+    private static let maximumAccountNodesWithHistory = 1_000_000
+    private enum Document { case standalone, account, retainedBaseline }
     private static let maximumDepth = 64
     private indirect enum Value { case null, bool(Bool), number(Double), string(String), array([Value]), object([(String, Value)]) }
 
@@ -22,35 +24,142 @@ enum VortxProfileOverlayWitness {
     /// A Unicode-equivalent Swift dictionary collision is refused rather than silently dropping a
     /// byte-distinct JSON key.
     static func decodeObject(json: Data) throws -> [String: Any] {
-        try decodeObject(json: json, account: false)
+        try decodeObject(json: json, document: .standalone)
     }
 
     static func decodeAccountObject(json: Data) throws -> [String: Any] {
-        try decodeObject(json: json, account: true)
+        try decodeObject(json: json, document: .account)
     }
 
-    private static func decodeObject(json: Data, account: Bool) throws -> [String: Any] {
-        var parser = try Parser(json, maximumNodes: account ? maximumAccountNodes : maximumNodes)
+    /// Only for prepared legacy material and the legacyImport.baseline detached at account bootstrap.
+    static func decodeRetainedBaseline(json: Data) throws -> [String: Any] {
+        try decodeObject(json: json, document: .retainedBaseline)
+    }
+
+    private static func decodeObject(json: Data, document: Document) throws -> [String: Any] {
+        let ordinaryLimit = document == .account ? maximumAccountNodes : maximumNodes
+        let ceiling = document == .standalone ? maximumNodes : maximumAccountNodesWithHistory
+        var parser = try Parser(json, maximumNodes: ceiling)
         let value = try parser.value()
         try parser.finish()
+        if parser.nodes > ordinaryLimit {
+            let recognised = historyNodes(value, baselineOnly: document == .retainedBaseline)
+            guard parser.nodes - recognised <= ordinaryLimit else { throw Failure.malformed }
+        }
+        if document == .account { try validateAccountOverlayBudgets(value) }
         // Parsing bounds raw input, while framing also accounts for type tags and length words.
         // Exercise the writer here as well so ingress cannot accept a document that the witness
         // codec would reject solely because its aggregate framed representation is too large.
         var writer = Writer()
         try writer.append(contentsOf: Array("vortx.profile-overlay/1".utf8) + [0])
         try writer.write(value)
-        if account { try validateAccountOverlayBudgets(value) }
         guard case .object(let pairs) = value, let object = try materialize(value) as? [String: Any], object.count == pairs.count else {
             throw Failure.malformed
         }
         return object
     }
 
-    private static func validateAccountOverlayBudgets(_ root: Value) throws {
-        func member(_ key: String, of value: Value?) -> Value? {
-            guard case .object(let pairs)? = value else { return nil }
-            return pairs.first { $0.0 == key }?.1
+    private static func member(_ key: String, of value: Value?) -> Value? {
+        guard case .object(let pairs)? = value else { return nil }
+        return pairs.first { $0.0 == key }?.1
+    }
+
+    /// Repeated title projections can dominate the document. Count only known scalar columns at
+    /// their exact paths. Extensions, nested values, unrecognised rows and profile overlays still
+    /// consume the ordinary budget. These are allocation limits, never import or owner authority.
+    private static func historyNodes(_ root: Value, baselineOnly: Bool) -> Int {
+        func validID(_ string: String) -> Bool {
+            string.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+                && string.rangeOfCharacter(from: .controlCharacters) == nil
         }
+        func text(_ key: String, _ value: Value) -> String? {
+            guard case .string(let string)? = member(key, of: value), validID(string) else { return nil }
+            return string
+        }
+        func pairs(_ value: Value?) -> [(String, Value)] {
+            guard case .object(let pairs)? = value else { return [] }
+            return pairs
+        }
+        func profiles(_ value: Value?) -> [Value] {
+            pairs(value).compactMap { UUID(uuidString: $0.0) == nil ? nil : $0.1 }
+        }
+        let strings: Set<String> = ["id", "metaId", "videoId", "type", "name", "kind", "poster", "lastWatched", "v"]
+        let flags: Set<String> = ["removed", "temp", "watched", "currentVideoWatched"]
+        func columns(_ row: Value, _ keys: Set<String>) -> Int {
+            var nodes = 0
+            for (key, value) in pairs(row) where keys.contains(key) {
+                switch value {
+                case .null: break
+                case .string where strings.contains(key) || key == "watched": break
+                case .bool where flags.contains(key): break
+                case .number where !strings.contains(key) && !flags.contains(key): break
+                default: continue
+                }
+                nodes += 2 // one key and one value
+            }
+            return nodes
+        }
+        let library: Set<String> = ["id", "type", "name", "kind", "poster", "lastWatched", "t", "d", "v",
+                                    "removed", "temp", "watched", "timesWatched", "currentVideoWatched"]
+        let events: Set<String> = ["metaId", "videoId", "type", "name", "poster", "positionMs", "durationMs",
+                                   "lastPlayedAtMs", "timesWatched", "watched", "markedAtMs", "resetAtMs", "removedAtMs", "updatedAt"]
+        let clocks: Set<String> = ["removed_at", "resume_at", "times_watched", "resume_ms", "watched_at", "reset_at"]
+        let stamps: Set<String> = ["addedAt", "valueAt", "removedAt"]
+        func mediaType(_ row: Value) -> String? {
+            guard let type = text("type", row), type == "movie" || type == "series" else { return nil }
+            return type
+        }
+        func title(_ row: Value) -> Int {
+            guard text("id", row) != nil, mediaType(row) != nil else { return 0 }
+            return 1 + columns(row, library)
+        }
+        func event(_ row: Value) -> Int {
+            guard mediaType(row) != nil, text("metaId", row) != nil, text("videoId", row) != nil else { return 0 }
+            return 1 + columns(row, events)
+        }
+        func rows(_ value: Value?, _ count: (Value) -> Int) -> Int {
+            guard case .array(let values)? = value else { return 0 }
+            return values.reduce(0) { $0 + count($1) }
+        }
+        let native = baselineOnly ? nil : member("nativeSync", of: root)
+        let baseline = baselineOnly ? root : member("baseline", of: member("legacyImport", of: native))
+        var count = 0
+        if !baselineOnly {
+            let vx = member("vortx", of: root)
+            count += rows(member("library", of: root), title) + rows(member("library", of: vx), title)
+            for (_, row) in pairs(member("ownerWatched", of: vx)) {
+                guard text("t", row) != nil, text("v", row) != nil, text("a", row) != nil,
+                      case .bool? = member("w", of: row), case .number(let at)? = member("u", of: row), at > 0 else { continue }
+                count += 11 // row and the five checked fields
+            }
+        }
+        for bucket in profiles(member("libraries", of: native)) {
+            var matched = Set<String>()
+            for (key, record) in pairs(member("records", of: bucket)) {
+                guard let row = member("value", of: record), let id = text("id", row), let type = mediaType(row),
+                      key == type + ":" + id else { continue }
+                count += 1 + columns(row, library) + columns(record, stamps)
+                matched.insert(key)
+            }
+            if case .array(let ids)? = member("ids", of: member("order", of: bucket)) {
+                for case .string(let id) in ids where matched.remove(id) != nil { count += 1 }
+            }
+        }
+        for bucket in profiles(member("watches", of: native)) {
+            for (key, row) in pairs(member("contexts", of: bucket)) where text("videoId", row) == key {
+                count += event(row)
+            }
+            for (key, row) in pairs(member("log", of: bucket)) where validID(key) {
+                guard case .number? = member("resume_ms", of: row) else { continue }
+                count += columns(row, clocks)
+            }
+        }
+        for bucket in profiles(member("libraries", of: baseline)) { count += rows(member("items", of: bucket), title) }
+        for bucket in profiles(member("watches", of: baseline)) { count += rows(bucket, event) }
+        return count
+    }
+
+    private static func validateAccountOverlayBudgets(_ root: Value) throws {
         func nodeCount(_ value: Value) -> Int {
             switch value {
             case .object(let pairs): return pairs.reduce(1) { $0 + 1 + nodeCount($1.1) }
@@ -162,7 +271,7 @@ enum VortxProfileOverlayWitness {
             case .object(let pairs):
                 try append(111)
                 try count(pairs.count)
-                for (key, value) in pairs.sorted(by: { Array($0.0.utf8).lexicographicallyPrecedes(Array($1.0.utf8)) }) {
+                for (key, value) in pairs.sorted(by: { $0.0.utf8.lexicographicallyPrecedes($1.0.utf8) }) {
                     try string(key)
                     try write(value)
                 }
@@ -224,13 +333,17 @@ enum VortxProfileOverlayWitness {
         mutating func string() throws -> String {
             let start = index
             index += 1
-            var escaped = false
+            var escaped = false, plainASCII = true
             while index < raw.count {
                 let byte = raw[index]
                 index += 1
                 if escaped { escaped = false; continue }
-                if byte == 92 { escaped = true; continue }
+                if byte == 92 { plainASCII = false; escaped = true; continue }
+                if byte >= 128 { plainASCII = false }
                 if byte == 34 {
+                    // Most keys and identifiers need neither escape processing nor a Foundation
+                    // JSON round trip. Control characters are checked in the same scan below.
+                    if plainASCII { return String(decoding: raw[(start + 1)..<(index - 1)], as: UTF8.self) }
                     let literal = Data(raw[start..<index])
                     guard let value = try? JSONSerialization.jsonObject(with: Data([91]) + literal + Data([93])) as? [String],
                           let string = value.first,

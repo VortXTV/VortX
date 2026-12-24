@@ -2694,7 +2694,7 @@ actor VortxNativeSession {
         }
     }
     private static func strictJSONObject(_ data: Data) throws -> VortxJSON {
-        let object = try VortxProfileOverlayWitness.decodeObject(json: data)
+        let object = try VortxProfileOverlayWitness.decodeRetainedBaseline(json: data)
         return try JSONDecoder().decode(VortxJSON.self,
                                        from: JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]))
     }

@@ -219,8 +219,28 @@ private enum VortxAccountBackupRepairTests {
                 expected: .existingNativeRequiresTypedValidation)
         }
     }
+    static func largeMaterialReplay(_ abi: VortxCABI) throws {
+        // The standalone replay material alone has over 100,000 nodes, before the
+        // current account and its original library are counted.
+        let rows = (0..<11_200).map { i in
+            ["id": "tt\(1_000_000 + i)", "type": "movie", "name": "Film \(i)"]
+        }
+        var root = try Exact.Object(source())
+        var vx = try Exact.Object(root.required("vortx"))
+        vx.set("library", try JSONSerialization.data(withJSONObject: rows))
+        root.set("vortx", try vx.encoded())
+        let result = try Repair.convert(file(root.encoded()), context: context(), abi: abi, isCurrent: { true })
+        let encrypted = try Exact.Object(result.file).text("document")
+        let plaintext = VortXSyncCrypto.openDocument(dataKey: key, stored: encrypted, accountId: accountID, version: 12)!
+        let object = try JSONSerialization.jsonObject(with: plaintext) as! [String: Any]
+        let native = object["nativeSync"] as! [String: Any]
+        let baseline = (native["legacyImport"] as! [String: Any])["baseline"] as! [String: Any]
+        let library = (baseline["libraries"] as! [String: [String: Any]])[owner.id.uuidString]!
+        check((library["items"] as? [Any])?.count == rows.count, "the full detached large material passes real receipt replay")
+    }
     static func main() throws {
         let abi = VortxCABI()
+        try largeMaterialReplay(abi)
         try nativeOutputAssertions(abi: abi)
         try rosterAdmissionCases(realABI: abi)
         let plaintext = try source(), original = try file(plaintext)
