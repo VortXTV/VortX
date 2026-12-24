@@ -488,6 +488,9 @@ android {
             // "player"), so exclude libplayer.so instead of packaging an opaque binary nothing can
             // reach. The dev.jdtech.mpv classes.jar still ships inside the APK but is unreferenced.
             excludes += "**/libplayer.so"
+            // cargo-ndk also emits the standalone engine. Android uses the copy linked
+            // into the JNI bridge, so keep only the bridge in both APKs and app bundles.
+            excludes += "**/libvortx_engine.so"
         }
         resources {
             // smbj's BouncyCastle (bcprov) and jspecify both ship this multi-release OSGi manifest, which

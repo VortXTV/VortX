@@ -64,6 +64,10 @@ def main():
               "exactly one libvortx_ffi.so")
         check(archive("legacy-payload.apk", "lib", contents, ("lib/arm64-v8a/libstremiox_core.so", contents["arm64-v8a"])),
               "still contains legacy")
+        for suffix, prefix in (("apk", "lib"), ("aab", "base/lib")):
+            check(archive(f"extra-engine.{suffix}", prefix, contents,
+                          (f"{prefix}/arm64-v8a/libvortx_engine.so", contents["arm64-v8a"])),
+                  "unexpected standalone libvortx_engine.so")
         # The new normal SDK must expose every real owner-history JNI function on EACH ABI.
         # Mutate only a copied ELF's .dynstr spelling; do not compile a fake native library or
         # replace the actual callable-export predicate with text fixtures.

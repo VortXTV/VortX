@@ -100,6 +100,10 @@ verify_native_only() {
         echo "native-only artifact still contains legacy libstremiox_core.so: $artifact" >&2
         return 1
     fi
+    if grep -Eq '(^|/)libvortx_engine\.so$' "$listing"; then
+        echo "native-only artifact contains unexpected standalone libvortx_engine.so: $artifact" >&2
+        return 1
+    fi
 
     for abi in arm64-v8a armeabi-v7a x86_64; do
         entry="$prefix/$abi/libvortx_ffi.so"
