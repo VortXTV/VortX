@@ -8,10 +8,166 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 
+internal class NativeAccountLimitExceeded(message: String) : IllegalArgumentException(message)
+
+/** A synced title can be present in the old library, import baseline and current register.
+ * Credit just the flat fields in those row slots, never an arbitrary sibling array, nested
+ * settings or encoded payload. Every value still goes through the same credential inspection. */
+internal object NativeAccountRows {
+    const val TOTAL = 1_000_000
+    const val OTHER = 250_000
+    private val profileID = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+    enum class Scan { SNAPSHOT, ARCHIVE, FILE }
+
+    // A cold kernel state contains the validated register and one additional
+    // presentation of its rows. Unrelated host fields earn no extra native work.
+    class FileLimits(document: JSONObject, scope: VortxAccountScope) {
+        private val rows = allowance(JSONObject().put("nativeSync", document.optJSONObject("nativeSync")), Scan.FILE, scope)
+        val native = minOf(TOTAL, 100_000 + rows)
+        val projected = minOf(TOTAL, 100_000 + 2 * rows)
+    }
+
+    private val text = setOf("id", "metaId", "videoId", "type", "name", "kind", "poster", "lastWatched", "v")
+    private val flags = setOf("removed", "temp", "watched", "currentVideoWatched")
+    private val library = setOf("id", "type", "name", "kind", "poster", "lastWatched", "t", "d", "v",
+        "removed", "temp", "watched", "timesWatched", "currentVideoWatched")
+    private val events = setOf("metaId", "videoId", "type", "name", "poster", "positionMs", "durationMs",
+        "lastPlayedAtMs", "timesWatched", "watched", "markedAtMs", "resetAtMs", "removedAtMs", "updatedAt")
+    private val clocks = setOf("removed_at", "resume_at", "times_watched", "resume_ms", "watched_at", "reset_at")
+    private val stamps = setOf("addedAt", "valueAt", "removedAt")
+
+    private fun id(row: JSONObject, key: String) = (row.opt(key) as? String)?.takeIf {
+        it.isNotBlank() && it.none(Char::isISOControl)
+    }
+
+    // The importer keys episodes by video ID. A movie may only have its title ID.
+    fun watchKey(row: JSONObject): String? {
+        val meta = id(row, "metaId") ?: return null
+        if (row.opt("type") == "movie" && !row.has("videoId")) return meta
+        return if (row.opt("type") == "movie" || row.opt("type") == "series") id(row, "videoId") else null
+    }
+
+    fun allowance(document: JSONObject, scan: Scan, scope: VortxAccountScope? = null, material: Boolean = false): Int {
+        var nodes = 0
+        fun isTitle(row: JSONObject) = row.opt("type") == "movie" || row.opt("type") == "series"
+        // The parser visits keys too. The archive makes an extra probe for encoded strings.
+        fun cost(value: Any) = when (scan) {
+            Scan.SNAPSHOT -> 2
+            Scan.ARCHIVE -> if (value !is String) 1 else when (value.firstOrNull { !it.isWhitespace() }) {
+                '{', '[', '"' -> 1
+                else -> 2
+            }
+            Scan.FILE -> 1
+        }
+        fun columns(row: JSONObject, known: Set<String>) {
+            row.keys().forEach { key ->
+                if (key !in known) return@forEach
+                val value = row.get(key)
+                val typed = when (value) {
+                    JSONObject.NULL -> true
+                    is String -> key in text || key == "watched"
+                    is Boolean -> key in flags
+                    is Number -> key !in text && key !in flags
+                    else -> false
+                }
+                if (typed) nodes += cost(value)
+            }
+        }
+        fun title(row: JSONObject) {
+            if (isTitle(row) && id(row, "id") != null) {
+                nodes++
+                columns(row, library)
+            }
+        }
+        fun event(row: JSONObject, context: String? = null) {
+            val key = watchKey(row) ?: return
+            if (context == null || context == key) {
+                nodes++
+                columns(row, events)
+            }
+        }
+        fun rows(values: JSONArray?, visit: (JSONObject) -> Unit) {
+            if (values != null) for (i in 0 until values.length()) values.optJSONObject(i)?.let(visit)
+        }
+        fun profiles(root: JSONObject, key: String, visit: (Any) -> Unit) {
+            val buckets = root.optJSONObject(key) ?: return
+            buckets.keys().forEach { if (profileID.matches(it)) visit(buckets.get(it)) }
+        }
+        fun baseline(root: JSONObject) {
+            profiles(root, "libraries") { rows((it as? JSONObject)?.optJSONArray("items"), ::title) }
+            profiles(root, "watches") { rows(it as? JSONArray) { row -> event(row) } }
+        }
+        if (material) {
+            if (document.opt("roster") is JSONArray && document.opt("identityLinks") is JSONObject) baseline(document)
+            return nodes
+        }
+        val legacy = document.optJSONObject("vortx")
+        rows(document.optJSONArray("library"), ::title)
+        rows(legacy?.optJSONArray("library"), ::title)
+        legacy?.optJSONObject("ownerWatched")?.let { history ->
+            history.keys().forEach { key ->
+                val row = history.optJSONObject(key) ?: return@forEach
+                if (id(row, "t") != null && id(row, "v") != null && id(row, "a") != null &&
+                    row.opt("w") is Boolean && (row.opt("u") as? Number)?.toDouble()?.let { it > 0 } == true) {
+                    nodes += 1 + cost(row.get("t")) + cost(row.get("v")) + cost(row.get("a")) +
+                        cost(row.get("w")) + cost(row.get("u"))
+                }
+            }
+        }
+        val native = document.optJSONObject("nativeSync") ?: return nodes
+        val schema = native.opt("schemaVersion")
+        if (schema !is Number || schema.toString() !in setOf("1", "2", "3", "4", "5", "6") ||
+            native.opt("scope") !is String || !profileID.matches(native.optString("ownerProfileId")) ||
+            scope != null && (native.opt("scope") != scope.accountID || native.opt("ownerProfileId") != scope.ownerProfileID))
+            return nodes
+        native.optJSONObject("legacyImport")?.optJSONObject("baseline")?.let(::baseline)
+        profiles(native, "libraries") { bucket ->
+            if (bucket !is JSONObject) return@profiles
+            val records = bucket.optJSONObject("records") ?: return@profiles
+            val matched = hashSetOf<String>()
+            records.keys().forEach { key ->
+                val record = records.optJSONObject(key) ?: return@forEach
+                val value = record.optJSONObject("value") ?: return@forEach
+                val identity = id(value, "id") ?: return@forEach
+                if (isTitle(value) && key == value.getString("type") + ":" + identity) {
+                    nodes++
+                    columns(value, library)
+                    columns(record, stamps)
+                    matched.add(key)
+                }
+            }
+            bucket.optJSONObject("order")?.optJSONArray("ids")?.let { ids ->
+                for (i in 0 until ids.length()) {
+                    val key = ids.opt(i) as? String ?: continue
+                    if (matched.remove(key)) nodes += if (scan == Scan.ARCHIVE) cost(key) else 1
+                }
+            }
+        }
+        profiles(native, "watches") { bucket ->
+            if (bucket !is JSONObject) return@profiles
+            bucket.optJSONObject("contexts")?.let { contexts ->
+                contexts.keys().forEach { key ->
+                    val row = contexts.optJSONObject(key) ?: return@forEach
+                    event(row, key)
+                }
+            }
+            bucket.optJSONObject("log")?.let { log ->
+                log.keys().forEach { key ->
+                    val row = log.optJSONObject(key) ?: return@forEach
+                    if (key.isNotBlank() && row.opt("resume_ms") is Number) columns(row, clocks)
+                }
+            }
+        }
+        return minOf(nodes, TOTAL)
+    }
+}
+
 /** Shared overlay-only v1 framing. Never use ordinary JSON serialization as this digest's input.
  * Raw JSON must pass [parse] BEFORE Android's org.json can round an unsafe original number. */
 internal object NativeProfileOverlayWitness {
-    private const val LIMIT = 16_777_216
+    const val MAX_BYTES = 16_777_216
+
     private val domain = "vortx.profile-overlay/1\u0000".toByteArray(Charsets.US_ASCII)
 
     fun digest(value: JSONObject): String = digestBytes(encode(value))
@@ -25,7 +181,42 @@ internal object NativeProfileOverlayWitness {
     fun parseDocument(bytes: ByteArray): JSONObject = parse(bytes) as? JSONObject ?: error("Account document must be an object")
     /** Actual decrypted native-account ingress. Preflight scoped overlay values while numeric
      * lexemes are still exact; later platform JSONObject copies cannot bless rounded overflow. */
-    fun parseAccountDocument(bytes: ByteArray): JSONObject = parseAccount(bytes).also { document ->
+    fun parseAccountDocument(bytes: ByteArray): JSONObject = parseAccount(bytes).also(::checkOverlays)
+
+    /** Only whole accounts get a collection allowance. Small overlays and standalone
+     * inputs retain their independent byte, depth and key/value limits. */
+    fun parseAccountSnapshot(bytes: ByteArray, preflight: Boolean = false, retainedScope: VortxAccountScope? = null): JSONObject =
+        parseSnapshot(bytes, preflight, NativeAccountRows.OTHER, retainedScope)
+
+    // A first website roster has no native history yet. Keep its stricter limit
+    // on everything except recognized title rows, including the new owner row.
+    fun parseWebsiteSnapshot(bytes: ByteArray): JSONObject = parseSnapshot(bytes, false, 100_000)
+
+    private fun parseSnapshot(bytes: ByteArray, preflight: Boolean, otherLimit: Int, retainedScope: VortxAccountScope? = null): JSONObject {
+        // Only a local checkpoint can hold both an admitted watched journal and a full
+        // account. Allow at most one 7 MiB base64 cloud payload's decoded size in addition
+        // to the journal. Neither ordinary documents nor the journal can exceed 16 MiB.
+        val limit = if (retainedScope == null) MAX_BYTES else MAX_BYTES + 7 * 1024 * 1024 / 4 * 3
+        if (bytes.size > limit) throw NativeAccountLimitExceeded("Account exceeds byte limit")
+        val parser = reader(bytes, NativeAccountRows.TOTAL, limit)
+        val document = parser.read() as? JSONObject ?: error("Account snapshot must be an object")
+        val source = if (preflight) document.getJSONObject("hostArchive").getJSONObject("document") else document
+        if (parser.nodes > otherLimit &&
+            parser.nodes - NativeAccountRows.allowance(source, NativeAccountRows.Scan.SNAPSHOT) > otherLimit)
+            throw NativeAccountLimitExceeded("Account structure exceeds limit")
+        if (bytes.size > MAX_BYTES) {
+            // Only the exact, digest-checked pool for this account and owner earns space.
+            // Inline, orphaned, malformed or foreign records never extend the budget.
+            NativeWatchedMigrationStorage.read(source).requireScope(requireNotNull(retainedScope))
+            val pool = source.optJSONObject(NativeWatchedMigrationStorage.SOURCES)
+            val pooledBytes = pool?.keys()?.asSequence()?.sumOf { pool.getString(it).length } ?: 0
+            if (bytes.size - pooledBytes > MAX_BYTES) throw NativeAccountLimitExceeded("Retained account exceeds byte limit")
+        }
+        checkOverlays(source)
+        return document
+    }
+
+    private fun checkOverlays(document: JSONObject) {
         fun member(parent: JSONObject?, key: String): JSONObject? = if (parent == null || !parent.has(key)) null
             else parent.optJSONObject(key) ?: error("Malformed account overlay branch")
         val profiles = member(member(document, "vortx"), "byProfile")
@@ -63,18 +254,20 @@ internal object NativeProfileOverlayWitness {
             }
         }
     }
-    internal fun parse(bytes: ByteArray): Any {
-        require(bytes.size <= LIMIT) { "Overlay JSON exceeds limit" }
+    internal fun parse(bytes: ByteArray): Any = reader(bytes, 100_000).read()
+
+    private fun reader(bytes: ByteArray, nodeLimit: Int, byteLimit: Int = MAX_BYTES): Parser {
+        require(bytes.size <= byteLimit) { "Overlay JSON exceeds limit" }
         val text = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
-        return Parser(text).read()
+        return Parser(text, maxNodes = nodeLimit)
     }
 
     internal fun encode(value: Any?): ByteArray {
         val output = ByteArrayOutputStream()
         var nodes = 0
         fun bytes(bytes: ByteArray) {
-            require(output.size().toLong() + bytes.size <= LIMIT) { "Overlay encoding exceeds limit" }
+            require(output.size().toLong() + bytes.size <= MAX_BYTES) { "Overlay encoding exceeds limit" }
             output.write(bytes)
         }
         fun tag(tag: Char) = bytes(byteArrayOf(tag.code.toByte()))
@@ -128,7 +321,7 @@ internal object NativeProfileOverlayWitness {
                 char.isLowSurrogate() -> error("Invalid Unicode scalar")
                 else -> 3
             }
-            require(size <= LIMIT) { "Overlay text exceeds limit" }
+            require(size <= MAX_BYTES) { "Overlay text exceeds limit" }
         }
         return value.toByteArray(Charsets.UTF_8)
     }
@@ -172,7 +365,8 @@ internal object NativeProfileOverlayWitness {
 
     private class Parser(private val text: String, private val maxDepth: Int = 64, private val maxNodes: Int = 100_000) {
         private var position = 0
-        private var nodes = 0
+        var nodes = 0
+            private set
         fun read(): Any {
             val value = value(0); whitespace()
             require(position == text.length) { "Trailing overlay JSON" }
@@ -182,8 +376,11 @@ internal object NativeProfileOverlayWitness {
         private fun take(expected: Char) {
             whitespace(); require(position < text.length && text[position++] == expected) { "Malformed overlay JSON" }
         }
+        private fun visit(depth: Int) {
+            if (depth > maxDepth || ++nodes > maxNodes) throw NativeAccountLimitExceeded("JSON structure exceeds limit")
+        }
         private fun value(depth: Int): Any {
-            require(depth <= maxDepth && ++nodes <= maxNodes) { "JSON structure exceeds limit" }
+            visit(depth)
             whitespace(); require(position < text.length) { "Missing overlay JSON value" }
             return when (text[position]) {
                 '{' -> {
@@ -191,7 +388,7 @@ internal object NativeProfileOverlayWitness {
                     if (position < text.length && text[position] == '}') { position++; result }
                     else {
                         while (true) {
-                            require(++nodes <= maxNodes && depth + 1 <= maxDepth)
+                            visit(depth + 1)
                             whitespace(); val key = string(); require(names.add(key)) { "Duplicate overlay JSON key" }
                             take(':'); result.put(key, value(depth + 1)); whitespace()
                             if (position < text.length && text[position] == '}') { position++; break }

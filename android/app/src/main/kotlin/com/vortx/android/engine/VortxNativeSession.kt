@@ -32,6 +32,9 @@ import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
+private val nativeCredentialFields = setOf("token", "auth", "authkey", "datakey", "password",
+    "authorization", "bearer", "apikey", "apikeys", "credentials")
+
 /** Identity only. Account bearer/password/debrid credentials never enter this boundary. */
 internal data class VortxAccountScope(val accountID: String, val ownerProfileID: String) {
     init { require(accountID.isNotBlank() && ownerProfileID.isNotBlank() && '\u0000' !in accountID && '\u0000' !in ownerProfileID) }
@@ -39,14 +42,13 @@ internal data class VortxAccountScope(val accountID: String, val ownerProfileID:
     val digest: String get() = MessageDigest.getInstance("SHA-256").digest(authenticatedData).joinToString("") { "%02x".format(it) }
 
     fun validateSnapshot(snapshot: String, requireSync: Boolean = true): JSONObject =
-        validateLocalPresentation(snapshot, requireSync, ownerHistory = false)
+        validateLocalPresentation(JSONObject(snapshot), requireSync, ownerHistory = false)
 
     /** Presentation only, after the typed coordinator has replayed the original raw sources. */
     internal fun validateOwnerHistoryPresentation(snapshot: String): JSONObject =
-        validateLocalPresentation(snapshot, requireSync = true, ownerHistory = true)
+        validateLocalPresentation(JSONObject(snapshot), requireSync = true, ownerHistory = true)
 
-    private fun validateLocalPresentation(snapshot: String, requireSync: Boolean, ownerHistory: Boolean): JSONObject {
-        val state = JSONObject(snapshot)
+    internal fun validateLocalPresentation(state: JSONObject, requireSync: Boolean, ownerHistory: Boolean): JSONObject {
         val profiles = state.getJSONObject("roster").getJSONObject("profiles")
         val owner = profiles.getJSONObject(ownerProfileID)
         require(owner.getBoolean("owner") && !owner.getBoolean("deleted")) { "Invalid native snapshot owner" }
@@ -107,11 +109,14 @@ internal data class VortxAccountScope(val accountID: String, val ownerProfileID:
         when (value) {
             is JSONObject -> value.keys().forEach { key ->
                 val field = key.lowercase().replace("_", "").replace("-", "")
-                val urlKey = runCatching { java.net.URI(key) }.getOrNull()
-                val transportIdentity = urlKey?.scheme?.lowercase() in setOf("https", "http") && !urlKey?.host.isNullOrBlank()
-                require(transportIdentity || (field !in setOf("token", "auth", "authkey", "datakey", "password", "authorization", "bearer", "apikey", "apikeys", "credentials") &&
-                    !field.endsWith("token") && !field.endsWith("password") && !field.endsWith("secret"))) {
-                    "Credentials are not native state"
+                // Only a rejected key can need the configured transport URL exception.
+                // Ordinary library fields must not allocate a URI and two sets per visit.
+                if (field in nativeCredentialFields || field.endsWith("token") ||
+                    field.endsWith("password") || field.endsWith("secret")) {
+                    val url = runCatching { java.net.URI(key) }.getOrNull()
+                    require((url?.scheme.equals("https", true) || url?.scheme.equals("http", true)) && !url?.host.isNullOrBlank()) {
+                        "Credentials are not native state"
+                    }
                 }
                 rejectCredentials(value.get(key))
             }
@@ -936,7 +941,11 @@ internal class VortxNativeSession private constructor(
                 // carriers. Inspect BEFORE hydrate; rejection leaves the original encrypted file
                 // untouched. Newer stored prefs must not bypass sanitized incoming preferences.
                 for (field in listOf("hostProfilePreferences", "legacyImportMaterial", "hostDocument", "nativeHostPreferenceState", "legacyWebsiteBootstrap", "websiteProfileEditPending", "websiteAddonEditPending")) {
-                    retained.optJSONObject(field)?.let(NativeHostDocument::requireCredentialFree)
+                    retained.optJSONObject(field)?.let {
+                        if (field == "hostDocument") NativeHostDocument.requireAccountCredentialFree(it, scope)
+                        else if (field == "legacyImportMaterial") NativeHostDocument.requireMaterialCredentialFree(it, scope)
+                        else NativeHostDocument.requireCredentialFree(it)
+                    }
                 }
                 val core = JSONObject(stored).also {
                     it.remove("hostProfilePreferences"); it.remove("legacyImportMaterial")
@@ -1033,7 +1042,9 @@ internal class VortxNativeSession private constructor(
                     store.commit(scope, snapshot)
                     null
                 }
-                check(store.read(scope) == snapshot) { "Native checkpoint readback failed" }
+                // Compare the authenticated read to the exact snapshot validated above. Parsing
+                // another full checkpoint here retains a second tree beside the open transaction.
+                check(store.readRetained(scope) == snapshot) { "Native checkpoint readback failed" }
                 check(isAccountCurrent()) { "Native account changed" }
                 return VortxNativeSession(scope, bindings, store, transport, runtime, isAccountCurrent, JSONObject(hostProfiles.toString()), hostPending, hostState,
                     legacyMaterial?.let { JSONObject(it.toString()) }, archive?.let { JSONObject(it.toString()) },
@@ -1133,15 +1144,21 @@ internal class VortxNativeSession private constructor(
         check(!closed) { "Native session closed" }
         check(isAccountCurrent()) { "Native account changed" }
         admittedOwner = null
-        val state = validatePresentation(JSONObject(runtime.stateJson()).put("hostProfilePreferences", hostProfilePreferences)
+        // The native presentation is already a detached JSON tree. Copy the mutable host
+        // fields individually so a read never serializes and parses the entire library twice.
+        fun copy(value: JSONObject?) = value?.let { JSONObject(it.toString()) }
+        val state = JSONObject(runtime.stateJson())
+            .put("hostProfilePreferences", copy(hostProfilePreferences))
             .put("hostProfileSyncPending", hostProfileSyncPending)
-            .put("nativeHostPreferenceState", nativeHostPreferenceState)
-            .put("legacyImportMaterial", legacyImportMaterial).put("hostDocument", hostDocumentArchive?.getJSONObject("document"))
-            .put("excludedCredentialPaths", hostDocumentArchive?.getJSONArray("excludedCredentialPaths"))
-            .put("legacyWebsiteBootstrap", legacyWebsiteBootstrap)
-            .put("websiteProfileEditPending", websiteProfileEditPending)
-            .put("websiteProfileEditCertificates", websiteProfileEditCertificates)
-            .put("websiteAddonEditPending", websiteAddonEditPending).toString())
+            .put("nativeHostPreferenceState", copy(nativeHostPreferenceState))
+            .put("legacyImportMaterial", copy(legacyImportMaterial))
+            .put("hostDocument", copy(hostDocumentArchive?.getJSONObject("document")))
+            .put("excludedCredentialPaths", hostDocumentArchive?.getJSONArray("excludedCredentialPaths")?.let { JSONArray(it.toString()) })
+            .put("legacyWebsiteBootstrap", copy(legacyWebsiteBootstrap))
+            .put("websiteProfileEditPending", copy(websiteProfileEditPending))
+            .put("websiteProfileEditCertificates", copy(websiteProfileEditCertificates))
+            .put("websiteAddonEditPending", copy(websiteAddonEditPending))
+        scope.validateLocalPresentation(state, requireSync = true, ownerHistory = runtime.isTyped)
         val owner = VortxNativeOwner(scope, state.getString("activeProfileId"), revision)
         admittedOwner = owner
         return VortxNativeRead(owner, state)
@@ -1369,22 +1386,27 @@ internal class VortxNativeSession private constructor(
         override fun close() { active = false; local.fill(0); source.fill(0); projection.fill(0); native.fill(0) }
     }
     @Synchronized internal fun <T> withRawHostExport(owner: VortxNativeOwner, source: ByteArray,
-        projection: ByteArray, sourceCurrent: () -> Boolean, action: (RawHostExport) -> T): T =
-        withCompleteAccountExportOwner(owner, true) { read ->
+        projection: ByteArray, sourceCurrent: () -> Boolean, action: (RawHostExport) -> T): T {
+        val snapshot = withCompleteAccountExportOwner(owner, true) { read ->
             check(!runtime.isTyped && sourceCurrent()) { "Generic raw host export unavailable" }
             NativeXperienceWrite.requireClocks(rawNativeHostPreferenceState)
             val checkpoint = checkNotNull(captureGenericPlaylistCheckpoint(owner))
             val native = read.state.getJSONObject("nativeSync").toString().toByteArray(Charsets.UTF_8)
-            val snapshot = RawHostExport(rawHostExportIssuer, this, owner, runtime, checkpoint,
-                xperienceContext(read), sourceCurrent, rawNativeHostPreferenceState, source, projection, native)
-            native.fill(0)
-            try { action(snapshot) } finally { snapshot.close() }
+            try {
+                RawHostExport(rawHostExportIssuer, this, owner, runtime, checkpoint,
+                    xperienceContext(read), sourceCurrent, rawNativeHostPreferenceState, source, projection, native)
+            } finally { native.fill(0) }
         }
+        // Keep the session lock, but release the full detached presentation before composition.
+        return try { action(snapshot) } finally { snapshot.close() }
+    }
     private fun requireRawHostExport(snapshot: RawHostExport) {
         snapshot.requireActive()
         check(snapshot.issuedBy(rawHostExportIssuer) && snapshot.session === this && snapshot.runtime === runtime &&
-            accepts(snapshot.owner) && snapshot.matchesLocal(rawNativeHostPreferenceState) &&
-            acknowledgedCheckpoint === snapshot.checkpoint && xperienceContext(read()) == snapshot.context &&
+            !closed && !requiresRecovery() && isAccountCurrent() && snapshot.matchesLocal(rawNativeHostPreferenceState) &&
+            acknowledgedCheckpoint === snapshot.checkpoint) { "Original raw host export changed" }
+        val current = read()
+        check(current.owner == snapshot.owner && xperienceContext(current) == snapshot.context &&
             snapshot.sourceCurrent()) { "Original raw host export changed" }
         store.requireCurrentCheckpoint(scope, snapshot.checkpoint)
     }
@@ -1857,8 +1879,18 @@ internal class VortxNativeSession private constructor(
             checkNotNull(genericCheckpoint ?: checkpointCASOnly).also {
                 check(acknowledgedCheckpoint === it) { "Original playlist checkpoint changed" }
                 store.requireCurrentCheckpoint(scope, it)
+            } else if (!runtime.isTyped && hostArchive != null && store.supportsCheckpointAuthority) {
+                // The merged account is validated below as one exact serialized snapshot.
+                // Use its existing readback authority so a concurrent write cannot be lost
+                // and the store need not deserialize the full history again to compare it.
+                checkNotNull(acknowledgedCheckpoint)
             } else null
-        val before = originalRuntime.stateJson()
+        val prior = run {
+            val before = originalRuntime.stateJson()
+            val prior = JSONObject(before)
+            prior.dropHistoryProjections()
+            prior
+        }
         if (xperienceOperation != null) {
             requireXperienceOperation(xperienceOperation)
             check(requireCompleteAccountExportBudget && xperienceReplacement != null && typedAdmission != null &&
@@ -1909,19 +1941,21 @@ internal class VortxNativeSession private constructor(
             } else NativeRawHostPreferences.reconcile(scope, rawNativeHostPreferenceState, hostState,
                 remoteHostPreferences, if (remoteHostPreferences != null) rawHostMerge else null)
             if (xperienceOperation == null) preferences = NativeHostPreferences.projectProfiles(hostState, preferences,
-                JSONObject(candidate.stateJson()).getJSONObject("roster").getJSONObject("profiles"))
+                liveRoster)
             NativeHostPreferences.validateProjectedProfiles(preferences)
             val retained = legacyImportMaterial ?: actions.firstOrNull { it !== heldAction && it.getString("type") in setOf("import_legacy_sync", "reconcile_legacy_sync") }?.getJSONObject("material")
             val archive = hostArchive ?: hostDocumentArchive
-            val updatedProjection = JSONObject(candidate.stateJson()).put("hostProfilePreferences", preferences).put("hostProfileSyncPending", pendingPreferences).put("legacyImportMaterial", retained)
-                .put("nativeHostPreferenceState", hostState)
-                .put("hostDocument", archive?.getJSONObject("document")).put("excludedCredentialPaths", archive?.getJSONArray("excludedCredentialPaths"))
-                .put("legacyWebsiteBootstrap", legacyWebsiteBootstrap)
-                .put("websiteProfileEditPending", websiteProfileEditPending).put("websiteProfileEditCertificates", websiteProfileEditCertificates)
-                .put("websiteAddonEditPending", websiteAddonEditPending).toString()
-            val updated = NativeRawHostPreferences.snapshot(updatedProjection, rawHostState)
+            val updated = run {
+                val updatedProjection = JSONObject(candidate.stateJson()).put("hostProfilePreferences", preferences).put("hostProfileSyncPending", pendingPreferences).put("legacyImportMaterial", retained)
+                    .put("nativeHostPreferenceState", hostState)
+                    .put("hostDocument", archive?.getJSONObject("document")).put("excludedCredentialPaths", archive?.getJSONArray("excludedCredentialPaths"))
+                    .put("legacyWebsiteBootstrap", legacyWebsiteBootstrap)
+                    .put("websiteProfileEditPending", websiteProfileEditPending).put("websiteProfileEditCertificates", websiteProfileEditCertificates)
+                    .put("websiteAddonEditPending", websiteAddonEditPending).toString()
+                NativeRawHostPreferences.snapshot(updatedProjection, rawHostState)
+            }
             val state = validatePresentation(updated)
-            val prior = JSONObject(before)
+            if (originalCheckpoint == null || !requireCompleteAccountExportBudget) state.dropHistoryProjections()
             val playbackState = PlaybackCheckpointState(originalRuntime, originalRevision, candidate, updated, prior, state)
             val needsPreview = (originalCheckpoint != null && requireCompleteAccountExportBudget) || preparedCheckpoint != null
             val prospectiveRawHost = if (needsPreview) NativeRawHostPreferences.reconcile(scope, rawHostState,
@@ -2007,6 +2041,20 @@ internal class VortxNativeSession private constructor(
                  else genericWriteStarted)) enterCheckpointUncertainty()
             throw failure
         } finally { if (!installed) candidate.close() }
+    }
+    // These are detached display trees. Checkpoint bytes, authenticated archives and the
+    // runtime stay intact. Only roster, bindings, active profile and add-ons participate
+    // in the post-validation comparisons while the store reads back the full account.
+    private fun JSONObject.dropHistoryProjections() {
+        remove("libraries")
+        remove("watches")
+        remove("legacyImportMaterial")
+        remove("hostDocument")
+        getJSONObject("nativeSync").apply {
+            remove("libraries")
+            remove("watches")
+            remove("legacyImport")
+        }
     }
     /** Same-UID relinks still change credential authority. Dormant slot merges do not revoke
      * playback, but every actual selection transaction does, including remote A→B→A. */

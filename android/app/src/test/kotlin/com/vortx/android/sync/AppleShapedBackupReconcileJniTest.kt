@@ -160,6 +160,41 @@ class AppleShapedBackupReconcileJniTest {
                 }
             }
         }
+        // This expands past both the legacy 2 MiB source limit and the standalone object
+        // budget when the first device adds the native library, history and import baseline.
+        checkLargeLibrary(count = 3_200)
+    }
+
+    private fun checkLargeLibrary(count: Int) {
+        val source = applePreNativeDocument()
+        source.getJSONObject("vortx").put("library", playedReconcileLibrary(count))
+        val server = ReconcileBackupServer(source.toString().toByteArray())
+        choose(server) { importThisDeviceLibraryAndPush(it) }
+        val published = server.plaintext()
+        assertTrue(published.size > 2 * 1024 * 1024)
+        fun checkRows(account: JSONObject) {
+            val native = account.getJSONObject("nativeSync")
+            val library = native.getJSONObject("libraries").getJSONObject(UserProfile.OWNER_ID)
+            val records = library.getJSONObject("records")
+            assertEquals(count, records.length())
+            val last = "movie:tt" + (1_000_000 + count - 1)
+            assertEquals("Film " + (count - 1), records.getJSONObject(last).getJSONObject("value").getString("name"))
+            val baseline = native.getJSONObject("legacyImport").getJSONObject("baseline")
+            assertEquals(count, baseline.getJSONObject("libraries").getJSONObject(UserProfile.OWNER_ID).getJSONArray("items").length())
+            assertEquals(count, native.getJSONObject("watches").getJSONObject(UserProfile.OWNER_ID)
+                .getJSONObject("contexts").length())
+        }
+        checkRows(JSONObject(String(published, Charsets.UTF_8)))
+        val scope = VortxAccountScope(namespace, UserProfile.OWNER_ID)
+        AccountFileHostAdmission.requireCandidate(published, scope, reconcileJniBindings()) { }
+        ReconcileJniDevice(server) { null }.use { device ->
+            runBlocking {
+                val signedIn = device.signInToExistingBackup()
+                assertTrue(device.manager.mergeBoth(signedIn))
+                assertNull(device.manager.syncProblem.value)
+            }
+            checkRows(device.persistedAccount(scope))
+        }
     }
 
     @Test fun `fresh apple account seed opens on a fresh android device`() = withMain {

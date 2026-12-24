@@ -67,9 +67,9 @@ internal object NativeWebsiteRosterProjection {
      * Credential/source archive, material and native-kernel admission are still separately owed. */
     private fun requireOrdinaryRoster(projected: ByteArray, expectedOwner: UserProfile) {
         val incoming = NativeProfileOverlayWitness.parseAccountDocument(projected)
-        val snapshot = nativeWatchedDocumentSnapshot(incoming)
+        val snapshot = nativeAccountSnapshot(incoming)
         try {
-            val document = NativeProfileOverlayWitness.parseDocument(snapshot)
+            val document = NativeProfileOverlayWitness.parseWebsiteSnapshot(snapshot)
             val parsed = VortXSyncDoc.parse(document)
             require(parsed.rosterIsLossless) { "Projected full roster required" }
             val resolved = SettingsBackup.resolveRosterForPull(document.opt("settings"),

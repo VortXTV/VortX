@@ -15,7 +15,9 @@ internal data class NativeAccountExport(val nativeSync: JSONObject, val roster: 
     /** Actual source-only JNI projection paired with the retained authenticated generic GET. */
     val genericSourceNativeProjection: ByteArray? = null,
     /** Detached original/derived raw host document. Read provenance only, never a write permit. */
-    val rawHostPreferences: ByteArray? = null)
+    val rawHostPreferences: ByteArray? = null,
+    /** Valid only inside withUploadExport. Inspects bytes without rewriting the upload. */
+    val checkGenericUpload: ((ByteArray) -> Unit)? = null)
 
 /** Opaque current mount and mutation generation; contains no account document or credentials. */
 internal data class NativeAccountMountToken(val installation: Any, val revision: Long)

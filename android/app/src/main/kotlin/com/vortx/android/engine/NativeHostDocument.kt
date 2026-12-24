@@ -41,6 +41,20 @@ internal object NativeHostDocument {
     fun accountRestoreArchive(document: JSONObject): JSONObject =
         Sanitizer(holdUnreadableSettings = true).archive(document)
 
+    fun archiveAccount(document: JSONObject, scope: VortxAccountScope, holdUnreadableSettings: Boolean): JSONObject =
+        Sanitizer(accountBudget(document, scope), holdUnreadableSettings, scope).archive(document)
+
+    private fun accountBudget(document: JSONObject, scope: VortxAccountScope, material: Boolean = false) =
+        minOf(NativeAccountRows.TOTAL, 100_000 + NativeAccountRows.allowance(document, NativeAccountRows.Scan.ARCHIVE, scope, material))
+
+    fun requireMaterialCredentialFree(material: JSONObject, scope: VortxAccountScope) =
+        requireCredentialFree(material, accountBudget(material, scope, material = true))
+
+    fun requireAccountCredentialFree(document: JSONObject, scope: VortxAccountScope) {
+        requireArchive(archiveAccount(document, scope, false).getJSONArray("excludedCredentialPaths").length() == 0,
+            "Credential-bearing retained native host material requires reconciliation")
+    }
+
     /** Validation only: never silently sanitize retained import input or rewrite an old checkpoint. */
     fun requireCredentialFree(document: JSONObject, maximumNodes: Int = 100_000) =
         validate(document, maximumNodes, HostRole.ORDINARY)
@@ -58,19 +72,24 @@ internal object NativeHostDocument {
             "Credential-bearing retained native host material requires reconciliation")
     }
 
-    private class Sanitizer(private val maximumNodes: Int = 100_000, private val holdUnreadableSettings: Boolean = false) {
+    private class Sanitizer(private val maximumNodes: Int = 100_000, private val holdUnreadableSettings: Boolean = false,
+                            private val scope: VortxAccountScope? = null) {
         private val excluded = mutableListOf<String>()
         private var nodes = 0
         private var inspectedBytes = 0L
 
         fun archive(document: JSONObject, role: HostRole = HostRole.ORDINARY): JSONObject {
             val clean = json(document, "", 0, root = role == HostRole.ORDINARY, hostRole = role) as JSONObject
-            if (NativeWatchedMigrationStorage.KEYS.any(clean::has)) nativeWatchedDocumentSnapshot(clean)
+            if (NativeWatchedMigrationStorage.KEYS.any(clean::has)) {
+                if (scope == null) nativeWatchedDocumentSnapshot(clean) else nativeAccountSnapshot(clean, retainedScope = scope)
+            }
             return JSONObject().put("document", clean).put("excludedCredentialPaths", JSONArray(excluded.distinct().sorted()))
         }
 
         private fun budget(depth: Int) {
-            requireArchive(depth <= 64 && ++nodes <= maximumNodes, "Host document exceeds inspection limits")
+            if (depth > 64 || ++nodes > maximumNodes) {
+                throw NativeAccountLimitExceeded(archiveError("Host document exceeds inspection limits"))
+            }
         }
 
         private fun excluded(key: String, path: String): Boolean {
@@ -190,6 +209,7 @@ internal object NativeHostDocument {
                     validateNativeOwnAccountCandidates(child as? JSONObject ?: reject("Malformed pending account candidates"))
                 else if (root && key == "settings" && child != JSONObject.NULL)
                     settings(child, childPath, depth + 1)
+
                 else json(child, childPath, depth + 1, root = retainedDocument, hostRole = childRole))
             }
         }
@@ -253,7 +273,7 @@ internal object NativeHostDocument {
                 if (parent == HostRole.WATCHES && profileID.matches(key) ||
                     parent == HostRole.SLOT && key == "watch") return HostRole.WATCH
                 if (parent == HostRole.WATCH && key == "contexts") return HostRole.CONTEXTS
-                if (parent == HostRole.CONTEXTS && key.isNotBlank() && key == child.opt("metaId")) return HostRole.WATCH_ROW
+                if (parent == HostRole.CONTEXTS && key == NativeAccountRows.watchKey(child)) return HostRole.WATCH_ROW
             }
             if (key == "name" && child is String) {
                 if ((root || parent == HostRole.PROFILE_ROW) && profileID.matches(row.optString("id")) &&

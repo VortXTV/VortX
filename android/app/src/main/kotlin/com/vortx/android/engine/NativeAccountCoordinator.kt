@@ -234,7 +234,7 @@ internal class NativeAccountCoordinator(
         val pending = checkNotNull(pendingImport) { "No authenticated migration is pending" }
         check(pending.isCurrent() && accountCurrent(pending.account))
         return MigrationTarget(pending.account, pending.preflight.scope,
-            NativeProfileOverlayWitness.parseDocument(nativeWatchedDocumentSnapshot(pending.document)), null, null, null, pending.id)
+            nativeAccountCopy(pending.document, pending.preflight.scope), null, null, null, pending.id)
     }
     private fun migrationTargetCurrent(target: MigrationTarget): Boolean = accountCurrent(target.account) &&
         if (target.session != null) mounted.get()?.let { it.account == target.account && it.session === target.session } == true &&
@@ -246,14 +246,14 @@ internal class NativeAccountCoordinator(
         val current = { operationJob?.isActive != false && migrationTargetCurrent(target) }
         check(current()) { "Migration target changed" }
         val history = watchedProducer.retryPending(target.scope, NativeWatchedMigrationStorage.read(target.document), current)
-        val retained = NativeProfileOverlayWitness.parseDocument(nativeWatchedDocumentSnapshot(target.document))
+        val retained = nativeAccountCopy(target.document, target.scope)
         history.storage().writeTo(retained)
         check(current()) { "Migration target changed" }
         // Retrying A never grants authority to import A into a changed B. Current B gets its own
         // capture/batch; historical A evidence is only retained for exact source-bound replay.
         val sources = pendingImport?.takeIf { it.id == target.pendingID }?.sources.orEmpty()
         val applied = applyDocumentLocked(target.account, target.document, { accountCurrent(target.account) }, sources, retained,
-            operationCurrent = current)
+            operationCurrent = current, retainedScope = target.scope)
         val session = target.session
         if (applied && session != null) {
             // Rebind only the active, previously unlocked profile and the exact pending binding.
@@ -1022,7 +1022,7 @@ internal class NativeAccountCoordinator(
         val source = ownProducer.fetch(capture, JSONObject(), witnessedOverlay = false)
         check(pendingImport === pending && pending.isCurrent() && accountCurrent(target.account))
         val applied = applyDocumentLocked(target.account, pending.document, pending.isCurrent,
-            pending.sources.filterNot { it.profileID == target.profile.id } + source)
+            pending.sources.filterNot { it.profileID == target.profile.id } + source, retainedScope = pending.preflight.scope)
         if (applied) onMutation(target.account)
         applied
     }
@@ -1454,8 +1454,7 @@ internal class NativeAccountCoordinator(
         val exact = NativeOwnerHistoryAccount(raw)
         // Retain the original register bytes BEFORE decoding the account presentation.
         val originalHostPreferences = exact.raw("nativeHostPreferences")
-        val document = NativeProfileOverlayWitness.parseAccountDocument(raw)
-        require(nativeMigrationSidecars.none(document::has) && !document.has("websiteAddonEditPending")) { "Device-local evidence is not a cloud source" }
+
         val namespace = "account.${UUID.fromString(account.id).toString().lowercase()}"
         val located = checkpoints.discover(namespace)
         val current = mounted.get()?.takeIf { it.account == account && !it.session.requiresRecovery() }
@@ -1464,8 +1463,12 @@ internal class NativeAccountCoordinator(
         } == true
         val incoming = exact.raw("nativeSync")?.let { OHJson.Obj(it) }
         val schema = incoming?.let { OHJson.integer(it.raw("schemaVersion")) }
-        if (schema != 6L && exact.raw(NativeOwnerHistoryAccount.ARCHIVE) == null && !localTyped)
-            return@withNativeWriter applyDocumentLocked(account, document, isCurrent,
+        val generic = schema != 6L && exact.raw(NativeOwnerHistoryAccount.ARCHIVE) == null && !localTyped
+        val document = if (generic) NativeProfileOverlayWitness.parseAccountSnapshot(raw)
+            else NativeProfileOverlayWitness.parseAccountDocument(raw)
+        require(nativeMigrationSidecars.none(document::has) && !document.has("websiteAddonEditPending")) { "Device-local evidence is not a cloud source" }
+        if (generic)
+            return@withNativeWriter applyDocumentLocked(account, document, isCurrent, detachedFromRaw = true,
                 originalHostPreferences = originalHostPreferences, holdUnreadableSettings = captured != null).let { applied ->
                 if (!applied) return@let false
                 // The primary sync apply has already succeeded. Baseline retention is optional and
@@ -1603,14 +1606,17 @@ internal class NativeAccountCoordinator(
                                            operationCurrent: () -> Boolean = isCurrent,
                                            originalHostPreferences: ByteArray? = null,
                                            onInstalled: ((Mounted) -> Unit)? = null,
-                                           holdUnreadableSettings: Boolean = false): Boolean {
+                                           holdUnreadableSettings: Boolean = false,
+                                           detachedFromRaw: Boolean = false,
+                                           retainedScope: VortxAccountScope? = null): Boolean {
         check(account.id !in uncertainHistoryAccounts) { "Owner history writer retirement unconfirmed" }
         check(isCurrent() && operationCurrent() && accountCurrent(account)) { "Native account changed" }
         // All callers share this transaction helper. Revoke the old authenticated baseline before
         // it can dispatch or checkpoint any native mutation, including calls outside raw sync apply.
         mounted.get()?.takeIf { it.account == account }?.clearRead()
         val operationJob = currentCoroutineContext()[Job]
-        val document = NativeProfileOverlayWitness.parseDocument(nativeWatchedDocumentSnapshot(incomingDocument))
+        // A fresh strict parse already belongs exclusively to this transaction.
+        val document = if (detachedFromRaw) incomingDocument else nativeAccountCopy(incomingDocument, retainedScope)
         val parsed = VortXSyncDoc.parse(document)
         val resolved = SettingsBackup.resolveRosterForPull(document.opt("settings"),
             parsed.roster.takeIf { parsed.rosterIsLossless }, parsed.rosterModifiedSeconds, parsed.rosterIsLossless)
@@ -1621,6 +1627,7 @@ internal class NativeAccountCoordinator(
         require(roster.map { it.id }.distinct().size == roster.size)
         val namespace = "account.${UUID.fromString(account.id).toString().lowercase()}"
         val scope = VortxAccountScope(namespace, owner.id)
+        require(retainedScope == null || retainedScope == scope) { "Retained migration account changed" }
         checkpoints.discover(namespace)?.let { require(it == scope) { "Native account owner changed" } }
         val remoteHost = document.optJSONObject("nativeHostPreferences")
         if (document.has("nativeHostPreferences")) requireNotNull(remoteHost) { "Invalid native host preferences" }
@@ -1642,12 +1649,27 @@ internal class NativeAccountCoordinator(
         // Credentials in host-only settings may be excluded from the sealed archive. Immutable
         // library/add-on/watch source values may not: stripping a nested encoded secret there
         // would bless a different descriptor or migration receipt than the authenticated input.
-        val archive = nativeLegacySourceArchive(document, holdUnreadableSettings)
+        val archive = nativeLegacySourceArchive(document, holdUnreadableSettings, scope)
         val watchlists = nativeLegacyWatchlists(document, roster.map { it.id }.toSet())
         archive.getJSONObject("document").put("nativeWatchlistMigrationPending", watchlists.pending)
-        val materialDocument = nativeMigrationSourceDocument(archive.getJSONObject("document")).also { it.remove("profileEdits") }
+        // The sanitizer owns this tree. Projection only needs to hide top-level sidecars
+        // and pending edits, and never writes to the original nested source fields.
+        val materialDocument = nativeMigrationSourceView(archive.getJSONObject("document")).also { it.remove("profileEdits") }
         val old = mounted.get()
-        val capturedRead = old?.takeIf { it.account == account && it.session.scope == scope && !it.session.requiresRecovery() }?.session?.read()
+        // Keep only the merge inputs across metadata suspension. The runtime also returns
+        // full presentation copies of the active library and watch history.
+        val capturedRead = old?.takeIf { it.account == account && it.session.scope == scope && !it.session.requiresRecovery() }
+            ?.session?.withCurrentRead { read ->
+                val retained = JSONObject()
+                for (key in listOf("legacyImportMaterial", "hostDocument", "roster", "websiteAddonEditPending")) {
+                    if (read.state.has(key)) retained.put(key, read.state.get(key))
+                }
+                // A remote document already carries its verified legacy receipt. Only
+                // own-account admission needs a second complete native baseline here.
+                if (remote == null || roster.any { it.usesOwnAccount })
+                    retained.put("nativeSync", read.state.getJSONObject("nativeSync"))
+                VortxNativeRead(read.owner, retained)
+            }
         val capturedUpdate = capturedRead?.let { old.session.updates.value }
         val retained = capturedRead?.state
             ?: checkpoints.read(scope)?.let(scope::validateSnapshot)
@@ -1712,7 +1734,7 @@ internal class NativeAccountCoordinator(
                 remote?.optJSONObject("profiles")?.keys()?.asSequence()?.toSet().orEmpty()))
         // Full descriptors may contain encoded custom strings. Retain exact typed input only if it
         // is credential-free; sanitizing it would silently change the shared kernel's receipt input.
-        material?.let(NativeHostDocument::requireCredentialFree)
+        material?.let { NativeHostDocument.requireMaterialCredentialFree(it, scope) }
         val hasReceipt = remote?.optJSONObject("legacyImport") != null || retained?.optJSONObject("nativeSync")?.optJSONObject("legacyImport") != null
         val replay = material?.let { JSONObject().put("type", if (hasReceipt) "reconcile_legacy_sync" else "import_legacy_sync")
             .put("scope", namespace).put("ownerProfileId", owner.id).put("material", it).also { action ->
@@ -1730,7 +1752,7 @@ internal class NativeAccountCoordinator(
         priorArchive?.optJSONObject("nativeOwnAccountCandidates")?.let {
             archivedDocument.put("nativeOwnAccountCandidates", validateNativeOwnAccountCandidates(it))
         }
-        mergeNativeWatchedArchive(scope, priorArchive, archivedDocument, watched.storage())
+        watched.writeCombinedTo(archivedDocument)
         val archivedSources = retainedSources?.let { JSONObject(it.toString()) } ?: JSONObject()
         sources.forEach { source -> archivedSources.put(source.profileID, JSONObject().put("verifiedStreamingUid", source.verifiedUID)
             .put("sourceDocumentBase64", source.archiveBase64())) }
@@ -1755,7 +1777,7 @@ internal class NativeAccountCoordinator(
             pending.put(id, record)
         } })
         // Admission applies to the complete retained host, not just its compact watched journal.
-        nativeWatchedDocumentSnapshot(archivedDocument)
+        nativeAccountSnapshot(archivedDocument, retainedScope = scope).fill(0)
         if (!hasNative && material == null) {
             // Preserve setup across a restart, but do not create a native runtime, publish a
             // checkpoint locator, acknowledge the legacy receipt, or drop unresolved originals.
@@ -1782,19 +1804,21 @@ internal class NativeAccountCoordinator(
         }
         val baselineHost = NativeHostProfiles.fromDocument(archive.getJSONObject("document"), roster, resolved.modifiedSeconds)
         if (old != null && old.account == account && old.session.scope == scope && !old.session.requiresRecovery()) {
-            val read = old.session.owned(checkNotNull(capturedRead).owner) { old.session.read().also {
-                check(NativeHostPreferences.equal(it.state.optJSONObject("hostDocument"), capturedRead.state.optJSONObject("hostDocument"))) {
+            val expected = checkNotNull(capturedRead)
+            val host = old.session.withCurrentRead { read ->
+                check(read.owner == expected.owner) { "Native owner changed" }
+                check(NativeHostPreferences.equal(read.state.optJSONObject("hostDocument"), expected.state.optJSONObject("hostDocument"))) {
                     "Native migration archive changed during metadata capture"
                 }
-            } }
-            val host = read.state.getJSONObject("hostProfilePreferences")
+                read.state.getJSONObject("hostProfilePreferences")
+            }
             val nextHost = if ((resolved.modifiedSeconds ?: 0.0) > host.optDouble("modifiedSeconds", 0.0)) {
                 baselineHost
             } else host
-            old.session.owned(read.owner) { withNativeOwnAccountSources(sources) {
+            old.session.owned(expected.owner) { withNativeOwnAccountSources(sources) {
                 withAccountAdmission(account, migrationCurrent) { check(withMountedSession(old.session, account) {
                     old.session.withRawHostMerge(originalHostPreferences) {
-                        old.session.dispatch(syncActions, read.owner, nextHost, notifyMutation = false, hostArchive = archive,
+                        old.session.dispatch(syncActions, expected.owner, nextHost, notifyMutation = false, hostArchive = archive,
                             remoteHostPreferences = remoteHost, baselineHostProfiles = baselineHost, verifyCandidate = verifySources,
                             beforeCommit = { operationJob?.ensureActive(); check(migrationCurrent()) { "Native migration changed before commit" } },
                             legacyWatchlists = watchlists.profiles)
@@ -2154,7 +2178,24 @@ internal class NativeAccountCoordinator(
             var result: Result<T>? = null
             check(originalAdmission {
                 result = runCatching {
-                    val exported = exportDocument(current, read)
+                    val snapshotExport = exportDocument(current, read)
+                    // The frozen upload already owns nativeSync. Retain just the local journal
+                    // fields for its size check, not the other copies of the entire account.
+                    val prior = read.state.optJSONObject("hostDocument")?.let { document ->
+                        JSONObject().also { sidecars ->
+                            for (key in nativeMigrationSidecars) if (document.has(key)) sidecars.put(key, document.get(key))
+                        }
+                    }
+                    val scope = read.owner.scope
+                    val exported = if (snapshotExport.rawAccount != null) snapshotExport else snapshotExport.copy(
+                        checkGenericUpload = { candidate ->
+                            requireGenericAccountFits(candidate, scope, snapshotExport.roster, prior)
+                        },
+                    )
+                    read.state.remove("libraries")
+                    read.state.remove("watches")
+                    read.state.remove("legacyImportMaterial")
+                    read.state.remove("hostDocument")
                     val mount = NativeAccountMountToken(current, current.session.updates.value)
                     if (exported.rawAccount != null) action(exported, mount, null, null, currency) // Separate typed path.
                     else if (legacySource) action(exported, mount, null, null, currency) // Legacy bootstrap merge.

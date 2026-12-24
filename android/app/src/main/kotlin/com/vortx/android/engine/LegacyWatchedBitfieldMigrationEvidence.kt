@@ -18,6 +18,7 @@ import kotlinx.coroutines.ensureActive
  */
 internal object LegacyWatchedBitfieldMigrationEvidence {
     private const val OWNER_PROFILE_ID = "00000000-0000-0000-0000-00000000A11C"
+    const val MAX_SOURCE_BYTES = 2 * 1024 * 1024
     class Failure(message: String) : IllegalArgumentException(message)
 
     data class Scope(val accountID: String, private val suppliedProfileID: String, val verifiedStreamingUID: String?, private val suppliedOwnerProfileID: String) {
@@ -69,15 +70,26 @@ internal object LegacyWatchedBitfieldMigrationEvidence {
 
     /** Immutable strict source capture shared by every row from the same authenticated source.
      * Public byte getters are defensive; no caller can mutate a retained evidence source. */
-    class SourceMaterial(source: ByteArray) {
+    class SourceMaterial(source: ByteArray, account: Scope? = null) {
         private val snapshot = source.copyOf()
-        private val tree = StrictJson.value(snapshot)
+        private val tree = if (snapshot.size <= MAX_SOURCE_BYTES) StrictJson.value(snapshot) else {
+            // A shared row is bound to the complete authenticated account, not just its
+            // episode metadata. Never use this allowance for an independent provider.
+            require(account != null && account.verifiedStreamingUID == null) { "Watched source exceeds limit" }
+            NativeProfileOverlayWitness.parseAccountSnapshot(snapshot)
+            StrictJson.value(snapshot, NativeProfileOverlayWitness.MAX_BYTES)
+        }
+        private fun row(scope: Scope, locator: SourceRowLocator): SourceRow {
+            // Sources can be pooled by digest across several rows. Recheck every use.
+            require(scope.verifiedStreamingUID == null || snapshot.size <= MAX_SOURCE_BYTES) { "Own source exceeds limit" }
+            return validatedSourceRow(tree, scope, locator)
+        }
         val sha256: String = sha256(snapshot)
         val base64: String by lazy { Base64.getEncoder().encodeToString(snapshot) }
         fun bytes(): ByteArray = snapshot.copyOf()
         fun sameSource(other: SourceMaterial): Boolean = this === other || snapshot.contentEquals(other.snapshot)
-        fun validate(scope: Scope, locator: SourceRowLocator) { validatedSourceRow(tree, scope, locator) }
-        fun metaID(scope: Scope, locator: SourceRowLocator) = validatedSourceRow(tree, scope, locator).metaID
+        fun validate(scope: Scope, locator: SourceRowLocator) { row(scope, locator) }
+        fun metaID(scope: Scope, locator: SourceRowLocator) = row(scope, locator).metaID
         fun addons(locator: SourceRowLocator): List<AuthorizedAddon> {
             if (isOwn(locator)) requireOwnEnvelope(tree)
             return descriptorValues(tree, locator).map { value ->
@@ -90,7 +102,7 @@ internal object LegacyWatchedBitfieldMigrationEvidence {
             currentCoroutineContext().ensureActive()
             require(isCurrent()) { "Migration account admission revoked" }
             val addonSnapshot = AuthorizedAddon(addon.transportURL, addon.manifest)
-            val row = validatedSourceRow(tree, scope, locator)
+            val row = row(scope, locator)
             requireOriginalAddon(tree, locator, addonSnapshot)
             val request = MetadataRequest(scope, addonSnapshot, "series", row.metaID)
             val response = fetch(request)
@@ -103,7 +115,7 @@ internal object LegacyWatchedBitfieldMigrationEvidence {
                    metadata: ByteArray, isCurrent: () -> Boolean): Evidence {
             require(isCurrent()) { "Migration account admission revoked" }
             val addonSnapshot = AuthorizedAddon(addon.transportURL, addon.manifest)
-            val row = validatedSourceRow(tree, scope, locator)
+            val row = row(scope, locator)
             requireOriginalAddon(tree, locator, addonSnapshot)
             val metadataSnapshot = metadata.copyOf()
             val inventory = inventory(metadataSnapshot, row.metaID)
@@ -331,9 +343,15 @@ internal object LegacyWatchedBitfieldMigrationEvidence {
 
     private val FULL_UUID = Regex("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
 
+    fun requireSafeKey(key: String) {
+        val normalized = key.lowercase().filter(Char::isLetterOrDigit)
+        require(normalized !in StrictJson.credentialNames && !normalized.contains("secret") &&
+            !normalized.contains("credential")) { "Raw source is credential-bearing" }
+    }
+
     /** Strict bounded raw ingress before org.json projection; rejects duplicate keys and malformed JSON. */
     private object StrictJson {
-        const val MAX_BYTES = 2 * 1024 * 1024
+        const val MAX_BYTES = MAX_SOURCE_BYTES
         val credentialNames = setOf("auth", "authkey", "password", "apikey", "apikeys", "authorization", "bearer", "datakey", "token", "accesstoken", "refreshtoken", "authtoken", "clientsecret", "credentials")
         sealed class Value {
             data class Object(val values: Map<String, Value>) : Value()
@@ -364,18 +382,16 @@ internal object LegacyWatchedBitfieldMigrationEvidence {
             return render(value).toByteArray(Charsets.UTF_8)
         }
         fun validate(bytes: ByteArray) { value(bytes) }
-        fun value(bytes: ByteArray): Value {
-            require(bytes.isNotEmpty() && bytes.size <= MAX_BYTES) { "JSON source is not bounded UTF-8" }
+        fun value(bytes: ByteArray, limit: Int = MAX_BYTES): Value {
+            require(bytes.isNotEmpty() && bytes.size <= limit) { "JSON source is not bounded UTF-8" }
             val text = runCatching { Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString() }
                 .getOrElse { throw Failure("JSON source is not bounded UTF-8") }
             val parser = Parser(text); val result = parser.value(0); parser.whitespace()
             require(parser.atEnd()) { "Trailing JSON data" }
-            require(parser.credentialKeys.isEmpty()) { "Raw source is credential-bearing" }
             return result
         }
         private class Parser(private val text: String) {
             var index = 0
-            val credentialKeys = mutableSetOf<String>()
             fun atEnd() = index == text.length
             fun whitespace() { while (index < text.length && text[index] in charArrayOf(' ', '\t', '\n', '\r')) index += 1 }
             fun value(depth: Int): Value {
@@ -392,8 +408,7 @@ internal object LegacyWatchedBitfieldMigrationEvidence {
                 while (true) {
                     whitespace(); require(index < text.length && text[index] == '"') { "Object key is missing" }
                     val key = string(); require(keys.add(key)) { "Duplicate JSON key" }
-                    val normalized = key.lowercase().filter(Char::isLetterOrDigit)
-                    if (normalized in StrictJson.credentialNames || normalized.contains("secret") || normalized.contains("credential")) credentialKeys += normalized
+                    requireSafeKey(key)
                     whitespace(); require(take(':')) { "Object colon is missing" }; values[key] = value(depth); whitespace()
                     if (take('}')) return Value.Object(values)
                     require(take(',')) { "Object separator is missing" }

@@ -4104,6 +4104,8 @@ class VortXSyncManager internal constructor(
             }
             try {
                 operationJob?.ensureActive()
+                exported.checkGenericUpload?.invoke(rawCandidate)
+                operationJob?.ensureActive()
                 deriveBackup(lease, withProviders, pulled, gateway, exportMount, rawCandidate, acknowledgment, currency)
             }
             finally { rawCandidate.fill(0) }

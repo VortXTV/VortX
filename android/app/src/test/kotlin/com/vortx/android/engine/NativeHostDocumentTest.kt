@@ -157,6 +157,33 @@ class NativeHostDocumentTest {
         .put("name", title).put("poster", "").put("v", "").put("t", 120).put("d", 600)
         .put("lastWatched", "2026-01-01T00:00:00.123Z")
 
+    @Test fun `watch context names and row budgets require the actual movie or episode identity`() {
+        val profile = "10000000-0000-0000-0000-000000000001"
+        fun document(key: String, row: JSONObject): JSONObject {
+            val watch = JSONObject().put("contexts", JSONObject().put(key, row))
+            val native = JSONObject().put("schemaVersion", 3).put("scope", "account.fixture")
+                .put("ownerProfileId", profile).put("watches", JSONObject().put(profile, watch))
+            return JSONObject().put("nativeSync", native)
+        }
+        fun allowance(source: JSONObject) = NativeAccountRows.allowance(source, NativeAccountRows.Scan.FILE)
+        val episode = JSONObject().put("metaId", "tt1").put("videoId", "tt1:1:2").put("type", "series").put("name", "It")
+        val movie = JSONObject().put("metaId", "tt2").put("type", "movie").put("name", "Interstellar")
+        for ((key, row) in listOf("tt1:1:2" to episode, "tt2" to movie)) {
+            val source = document(key, row)
+            NativeHostDocument.requireCredentialFree(source)
+            assertEquals(1 + row.length(), allowance(source))
+        }
+        for (bad in listOf(document("tt1", episode), document("tt3", movie),
+            document("tt2", JSONObject(movie.toString()).put("videoId", JSONObject.NULL)),
+            document("tt2", JSONObject(movie.toString()).put("videoId", "")),
+            document("tt2", JSONObject(movie.toString()).put("type", "series")))) {
+            assertEquals(0, allowance(bad))
+            assertTrue(runCatching { NativeHostDocument.requireCredentialFree(bad) }.isFailure)
+        }
+        val hidden = document("tt1:1:2", episode.put("extra", JSONObject().put("token", "synthetic-hidden")))
+        assertTrue(runCatching { NativeHostDocument.requireCredentialFree(hidden) }.isFailure)
+    }
+
     @Test fun `movie names survive account credential inspection exactly`() {
         val child = "10000000-0000-0000-0000-000000000001"
         for (name in listOf("Film", "Interstellar", "Inception", "Iron Man", "It", "It: Chapter Two", "Wyatt Earp",
@@ -356,6 +383,24 @@ class NativeHostDocumentTest {
         for (source in unreadable) {
             assertThrows(IllegalArgumentException::class.java) { NativeHostDocument.accountRestoreArchive(source) }
         }
+    }
+
+    @Test fun `large title lists retain every row but never shield credentials or untyped siblings`() {
+        val scope = VortxAccountScope("account.test", "00000000-0000-0000-0000-000000000001")
+        val titles = JSONArray()
+        repeat(15_000) { titles.put(JSONObject().put("type", "movie").put("id", "tt$it").put("name", "Film $it")) }
+        val source = JSONObject().put("vortx", JSONObject().put("library", titles))
+        failure(source, "inspection limits")
+        val retained = NativeHostDocument.archiveAccount(source, scope, false)
+        val library = retained.getJSONObject("document").getJSONObject("vortx").getJSONArray("library")
+        assertEquals(15_000, library.length())
+        assertEquals("Film 14999", library.getJSONObject(14_999).getString("name"))
+        val last = titles.getJSONObject(14_999)
+        last.put("password", "fixture")
+        assertThrows(IllegalArgumentException::class.java) { NativeHostDocument.requireAccountCredentialFree(source, scope) }
+        last.remove("password")
+        last.put("extra", JSONArray().apply { repeat(100_000) { put(JSONObject.NULL) } })
+        assertThrows(IllegalArgumentException::class.java) { NativeHostDocument.archiveAccount(source, scope, true) }
     }
 
     @Test fun `account restore still rejects ambiguous credentials and inspection limit failures`() {

@@ -589,6 +589,25 @@ class NativeWebsiteRosterGatewayJniTest {
     }
 
 
+    @Test fun largeRootLibraryRetainsExactRowsThroughDetachedWebsiteAdmission() = runBlocking {
+        val rows = org.json.JSONArray()
+        repeat(6_100) { index ->
+            rows.put(JSONObject().put("id", "tt${1_000_000 + index}").put("type", "movie").put("name", "Film $index")
+                .put("poster", "").put("v", "").put("t", 0).put("d", 0).put("lastWatched", ""))
+        }
+        val library = rows.toString().toByteArray()
+        val raw = OHJson.Obj(source()).set("library", library).set("note", OHJson.quote(".".repeat(1_500_000))).encoded()
+        assertTrue(raw.size > 2 * 1024 * 1024)
+        val projected = requireNotNull(NativeWebsiteRosterProjection.project(raw))
+        assertArrayEquals(library, OHJson.Obj(projected).raw("library"))
+        val bindings = Bindings()
+        NativeWebsiteRosterAdmission.requireAdmissible(
+            VortxAccountScope("account.${account.id}", UserProfile.OWNER_ID), projected, bindings) {}
+        assertTrue(bindings.created > 0)
+        assertEquals(bindings.created, bindings.freed)
+        assertTrue(bindings.live.isEmpty())
+    }
+
     @Test fun `real complete admission stays detached and ordinary receive starts only after callback release`() = runBlocking {
         Fixture().use { fixture ->
             val raw = source(); val before = raw.copyOf(); val capture = fixture.read(raw)
