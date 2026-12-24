@@ -1466,7 +1466,52 @@ fun PlayerScreen(
         }
     }
 
-    val stallError = rememberPlaybackStall(engine, playbackSessionKey, playerState, afrHolder)
+    // Every transport and history path uses the mounted source/episode owner, not receiver connectivity.
+    val castManager = rememberCastManager()
+    val castState by castManager.state.collectAsStateWithLifecycle()
+    val castOwner = remember(playbackSessionKey) { java.util.UUID.randomUUID().toString() }
+    val currentCastOwner by rememberUpdatedState(castOwner)
+    val castOwned = castState.isConnected && castState.owner == castOwner
+
+    var partyPanelOwner by remember(watchPartyRoom, engine, playbackSessionKey, sourceSwitchState.revision, subtitleSyncManager) {
+        mutableStateOf<WatchPartyOwnerStamp?>(null)
+    }
+    val partyPanelOpen = partyPanelOwner != null
+    val partySession = watchPartyRoom?.session
+    val partyUi = partySession?.state?.collectAsStateWithLifecycle()?.value
+    var castChooserOpen by remember(playbackSessionKey) { mutableStateOf(false) }
+    val observedSeek = skipSeekRevision
+    val observedSpeed = speed
+    val watchRepeated = !isLocalSession && !currentPlayable.isLive && !currentPlayable.isTrailer &&
+        !currentPlayable.isTorrent && !currentPlayable.viaStreamingServer &&
+        (currentPlayable.url.startsWith("https://", true) || currentPlayable.url.startsWith("http://", true)) &&
+        sourceSwitchState.currentSource != null && !sourceSwitchState.isSwitching && !playerExitRequested &&
+        !castOwned && !castChooserOpen && !stillWatchingPrompt && canObserveLocalBuffering(partyUi?.phase, partyPanelOpen) &&
+        controlSheet.value == ControlSheet.NONE &&
+        !showSkipEditor && playerState.canSampleRepeatedBuffering()
+    val window = remember(engine, playbackSessionKey, watchRepeated, skipSeekRevision, playerState.seekLoad,
+        playerState.seekRevision, speed) { if (watchRepeated) RepeatedBufferingWindow() else null }
+    val stallError = rememberPlaybackStall(engine, playbackSessionKey, playerState, afrHolder, window, speed,
+        intent = { playbackIntent.snapshot() },
+        onRepeated = { sample ->
+            // Reuse the existing owner-fenced, position-aware retry ladder. A forced pick keeps playing.
+            if (engineHolder.get() !== engine || sourceSwitchState.sessionKey != playbackSessionKey ||
+                sourceSwitchState.isSwitching || playerExitRequested || !currentPlayable.providerIsCurrent() ||
+                !engine.state.value.confirmsStarvation(sample) || observedSeek != skipSeekRevision || observedSpeed != speed ||
+                showSkipEditor || castChooserOpen || stillWatchingPrompt || controlSheet.value != ControlSheet.NONE ||
+                !canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) ||
+                castManager.state.value.let { it.isConnected && it.owner == castOwner }) {
+                null
+            } else if (!currentPlayable.userForcedSource && currentOnSourceFailed != null) {
+                DiagnosticsLog.log("playback", "repeated buffering with very little progress")
+                true
+            } else {
+                android.widget.Toast.makeText(context, "This source keeps buffering. Try another in Sources.",
+                    android.widget.Toast.LENGTH_LONG).show()
+                false
+            }
+        },
+    )
     // RUNTIME-MISMATCH = BAD SOURCE (the trust fix). "The file ended" must not mean "the episode was
     // watched": a removed/not-in-debrid episode often resolves to a ~10s junk/sample file that plays
     // cleanly to EOF, which used to mark the episode watched and auto-advance past it. The ground
@@ -1560,12 +1605,6 @@ fun PlayerScreen(
         }
     }
 
-    // Every transport and history path uses the mounted source/episode owner, not receiver connectivity.
-    val castManager = rememberCastManager()
-    val castState by castManager.state.collectAsStateWithLifecycle()
-    val castOwner = remember(playbackSessionKey) { java.util.UUID.randomUUID().toString() }
-    val currentCastOwner by rememberUpdatedState(castOwner)
-    val castOwned = castState.isConnected && castState.owner == castOwner
     val progressTimeline = remember(castOwner) {
         PlayerProgressTimeline(castOwner, originalPlaybackOwner,
             admitted = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } &&
@@ -1579,7 +1618,6 @@ fun PlayerScreen(
                     engine.state.value else null
             })
     }
-    var castChooserOpen by remember(playbackSessionKey) { mutableStateOf(false) }
     val streamCastable = CastEligibility.isCastable(currentPlayable)
     var castReturnPending by remember(castOwner) { mutableStateOf(false) }
     // The receiver can confirm and disconnect while the lifecycle collector is stopped or
@@ -1737,10 +1775,6 @@ fun PlayerScreen(
             else WatchPartyChat.Access(if (television) WatchPartyChat.Device.TV else WatchPartyChat.Device.PHONE, lifetime)
         },
     )
-    var partyPanelOwner by remember(watchPartyRoom, engine, playbackSessionKey, sourceSwitchState.revision, subtitleSyncManager) {
-        mutableStateOf<WatchPartyOwnerStamp?>(null)
-    }
-    val partyPanelOpen = partyPanelOwner != null
     // Dispatch only after the session consumed an authenticated command on the original host socket.
     // This reuses the player's local intent and seek paths, including publication to the other viewers.
     val applyPhoneCommand by rememberUpdatedState<(WatchPartyOwnerStamp, String) -> Boolean>(
@@ -1769,7 +1803,6 @@ fun PlayerScreen(
                 }
         },
     )
-    val partySession = watchPartyRoom?.session
     val partyPlayer = remember(partyGeneration, partySession, playbackIntent) {
         WatchPartyPlayer(
             owner = { currentPartyOwner() },
@@ -3042,7 +3075,7 @@ fun PlayerScreen(
         mutableStateOf(false)
     }
 
-    val followingPartyHost = partySession?.state?.collectAsStateWithLifecycle()?.value?.followingHost == true
+    val followingPartyHost = partyUi?.followingHost == true
     var skipWasFollowing by remember(autoSkipIdentity) { mutableStateOf(false) }
     // Advance only from real engine telemetry. A paused, buffering, terminal, replacing, cast, PiP,
     // locked, errored, or exiting player cannot spend countdown time. The decision is retained as Compose
@@ -3717,7 +3750,7 @@ fun PlayerScreen(
         }
     }
     if (jellyfinVideo != null) {
-        val party = partySession?.state?.collectAsStateWithLifecycle()?.value?.phase
+        val party = partyUi?.phase
         val blocked = pip.isInPip || !evidenceActive() || party == WatchPartyClientSession.UiState.Phase.CONNECTING ||
             party == WatchPartyClientSession.UiState.Phase.CONNECTED
         DisposableEffect(jellyfinVideo, lifecycleOwner, routeChangedAtMs, blocked) {
@@ -3785,7 +3818,7 @@ fun PlayerScreen(
         }
     }
     if (jellyfinText != null) {
-        val phase = partySession?.state?.collectAsStateWithLifecycle()?.value?.phase
+        val phase = partyUi?.phase
         RetireJellyfinText(jellyfinText, lifecycleOwner, pip.isInPip || !evidenceActive() ||
             phase == WatchPartyClientSession.UiState.Phase.CONNECTING || phase == WatchPartyClientSession.UiState.Phase.CONNECTED)
     }
@@ -5254,8 +5287,16 @@ private fun rememberPlaybackStall(
     playbackSessionKey: PlayerPlaybackSessionKey,
     playerState: PlayerState,
     afrHolder: AtomicReference<AfrController?>,
+    window: RepeatedBufferingWindow?,
+    speed: Float,
+    intent: () -> PlaybackIntentState,
+    onRepeated: (PlayerState) -> Boolean?,
 ): Boolean {
     val latestState by rememberUpdatedState(playerState)
+    val latestWindow by rememberUpdatedState(window)
+    val latestSpeed by rememberUpdatedState(speed)
+    val latestIntent by rememberUpdatedState(intent)
+    val latestOnRepeated by rememberUpdatedState(onRepeated)
     // STALL / START WATCHDOG (engine-agnostic). Neither engine has a timeout of its own for a source
     // that connects but never delivers (or stops delivering) data: mpv's `paused-for-cache` can sit
     // true forever with no error event, which used to mean an infinite silent black frame. This loop
@@ -5272,19 +5313,30 @@ private fun rememberPlaybackStall(
         var lastPositionMs = -1L
         var lastProgressAt = SystemClock.elapsedRealtime()
         var everAdvanced = false
+        var repeatedHandled = false
+        var lastViewerRevision = latestIntent().viewerIntentRevision
         while (true) {
             delay(WATCHDOG_POLL_MS)
             val s = latestState
             val now = SystemClock.elapsedRealtime()
-            if (s.hasError || s.hasEnded || s.isPaused) {
+            val intentState = latestIntent()
+            val viewerChanged = lastViewerRevision != intentState.viewerIntentRevision
+            lastViewerRevision = intentState.viewerIntentRevision
+            if (s.hasError || s.hasEnded || s.isPaused || afrHolder.get()?.isSettling() == true) {
+                latestWindow?.reset()
                 lastProgressAt = now
                 continue
             }
-            // AFR SETTLE GATE (audit 05.6): during a display-mode relock no new frames arrive; that is
-            // hardware transition, not a dead source. Hold the clock open instead of tripping the bound.
-            if (afrHolder.get()?.isSettling() == true) {
-                lastProgressAt = now
-                continue
+            if (viewerChanged || !intentState.shouldPlay || !s.canSampleRepeatedBuffering()) {
+                latestWindow?.reset()
+            } else if (!repeatedHandled && everAdvanced &&
+                latestWindow?.record(now, s.positionMs, s.isBuffering, latestSpeed) == true) {
+                val retry = latestOnRepeated(s)
+                repeatedHandled = retry != null
+                if (retry == true) {
+                    stallError = true
+                    continue
+                }
             }
             if (s.positionMs != lastPositionMs) {
                 // First sample just seeds the baseline; only a CHANGE from a real prior sample proves
