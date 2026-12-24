@@ -4109,43 +4109,36 @@ final class CoreBridge: ObservableObject {
         }
     }
 
-    /// Normalize only the stream-resource rows this UI already exposes, preserving order and exact
-    /// request identity. Ready counts reuse the typed decode from the same buffer, not another
-    /// per-stream parse. Unknown fields remain raw-owned and do not invalidate presentation.
-    private static func streamAddonStatusProjection(data: Data, details: CoreMetaDetails?) throws -> StreamAddonStatusProjection? {
+    /// Pair raw tags from the captured receipt with its typed rows. Malformed Ready, Err and
+    /// unknown tags all decode to .err but have different presentation and loading states.
+    private static func streamAddonStatusProjection(value: VortxJSON, details: CoreMetaDetails?) throws -> StreamAddonStatusProjection? {
         guard let details else { return nil }
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let groups = object["streams"] as? [[String: Any]], groups.count == details.streams.count else {
+        guard let groups = value["streams"]?.array, groups.count == details.streams.count else {
             throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Inconsistent metadata status rows"))
         }
         var rows: [StreamAddonStatusRow] = []
         rows.reserveCapacity(groups.count)
         for (raw, decoded) in zip(groups, details.streams) {
-            let content = raw["content"] as? [String: Any]
+            let content = raw["content"]
             let ready: Int, loading: Bool, error: String?
-            switch content?["type"] as? String {
+            switch content?["type"]?.stringValue {
             case "Ready":
-                let count = Self.currentReadyStreamCount(raw, decoded: decoded)
+                let count = decoded.content?.ready?.count
                 ready = count ?? 0; loading = false
                 error = count == nil ? "Unreadable add-on response" : nil
             case "Err":
-                ready = 0; loading = false; error = Self.describeResourceError(content?["content"])
+                // Preserve the existing Foundation error normalization without bridging the
+                // full cumulative response and all healthy providers' streams a second time.
+                let payload = try content?["content"].map {
+                    try JSONSerialization.jsonObject(with: JSONEncoder().encode($0), options: .fragmentsAllowed)
+                }
+                ready = 0; loading = false; error = Self.describeResourceError(payload)
             default:
                 ready = 0; loading = true; error = nil
             }
             rows.append(.init(request: decoded.request, ready: ready, loading: loading, error: error))
         }
         return .init(selected: details.selected, rows: rows)
-    }
-
-    /// The accepted projection passes its already-decoded exact current row. The raw default
-    /// remains available without borrowing a previous episode's Ready value.
-    private static func currentReadyStreamCount(_ group: [String: Any], decoded: CoreStreamGroup? = nil) -> Int? {
-        if let decoded { return decoded.content?.ready?.count }
-        guard let data = try? JSONSerialization.data(withJSONObject: group),
-              let current = try? JSONDecoder().decode(CoreStreamGroup.self, from: data),
-              let streams = current.content?.ready else { return nil }
-        return streams.count
     }
 
     /// Flatten stremio-core's `ResourceError` / `EnvError` JSON into a short human string. Returns nil
@@ -8743,7 +8736,7 @@ extension CoreBridge {
                 try Task.checkCancellation()
                 let details = try JSONDecoder().decode(CoreMetaDetails?.self, from: data)
                 try Task.checkCancellation()
-                let status = try Self.streamAddonStatusProjection(data: data, details: details)
+                let status = try Self.streamAddonStatusProjection(value: value, details: details)
                 try Task.checkCancellation()
                 await receiver.publish(.init(details: details, status: status), operation: operation)
             } catch is CancellationError { return }

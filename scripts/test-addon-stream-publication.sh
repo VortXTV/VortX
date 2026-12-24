@@ -190,7 +190,7 @@ if (guarded) {
   const contractHelper = {exports:{}};
   Function('module', 'exports', read('test/metadata-frame-source-contracts.cjs'))(contractHelper, contractHelper.exports);
   const sourceContract = contractHelper.exports.frameSourceContracts(core,
-    read('app/SourcesShared/VortxNativeCoreFacade.swift'), helper.exports.exact, slices);
+    read('app/SourcesShared/VortxNativeCoreFacade.swift'), helper.exports.exact, slices, ref !== 'working-tree');
   if (sourceContract.ok !== true) throw Error('Current frame source contract failed: ' + JSON.stringify(sourceContract));
   if (ref === 'working-tree' || core.includes('static func emptyInlineMovieID('))
     declarations.push('extension CoreBridge {\n' + block(core, 'static func emptyInlineMovieID(') + '\n}');

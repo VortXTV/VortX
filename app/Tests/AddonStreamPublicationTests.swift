@@ -284,6 +284,25 @@ import os
         embeddedOnly["metaStreams"] = embeddedOnly["streams"]; embeddedOnly["streams"] = .array([])
         try accept(embeddedOnly)
         check(probe.streamAddonStates().isEmpty, "status scope remains stream-resource rows, not embedded sources")
+        // These tags can all decode to the same typed .err. Their original presentation
+        // must stay paired with the right provider, including between healthy replies.
+        let mixed: [VortxJSON] = [
+            ready, err("http", .integer(429)), .object(["type": .string("UnknownState")]),
+            .object(["type": .string("Ready"), "content": .array([.object(["url": .integer(42)])])]),
+            .object(["type": .string("Err"), "content": .null]), .object(["type": .string("Err")]),
+            .object(["type": .string("Err"), "content": .string("legacy failure")]), .null, ready
+        ]
+        multiple["streams"] = .array(mixed.enumerated().map { index, content in
+            wire(content, provider: "https://provider-\(index).invalid/manifest.json")["streams"]!.array![0]
+        })
+        try accept(multiple)
+        let states = probe.streamAddonStates()
+        check(states.map(\.base) == mixed.indices.map { "https://provider-\($0).invalid/manifest.json" } &&
+              states.map(\.ready) == [1, 0, 0, 0, 0, 0, 0, 0, 1] &&
+              states.map(\.loading) == [false, false, true, false, false, false, false, true, false] &&
+              states.map(\.error) == [nil, "Add-on rate limited (HTTP 429). Try again later.", nil,
+                  "Unreadable add-on response", "error", "error", "legacy failure", nil, nil],
+              "mixed groups retain exact raw statuses, typed counts and provider order")
         for field in ["base", "resource", "type", "id"] {
             try accept(timeout)
             let previous = probe.statusPublications
