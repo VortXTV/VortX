@@ -90,7 +90,13 @@ struct PlayerEpisodeRef: Identifiable, Equatable {
     let episode: Int?
     let released: String?
 
-    init(id: String, label: String, season: Int? = nil, episode: Int? = nil, released: String? = nil) {
+    let thumbnail: String?
+    let overview: String?
+
+    init(id: String, label: String, season: Int? = nil, episode: Int? = nil, released: String? = nil,
+         thumbnail: String? = nil, overview: String? = nil) {
+        self.thumbnail = thumbnail
+        self.overview = overview
         self.id = id
         self.label = label
         self.season = season
@@ -2922,6 +2928,8 @@ struct PlayerScreen: View {
     /// that exact episode, not reload the outgoing episode's URL or offer its stale source list.
     @State private var failedEpisodeResolutionID: String?
     @Environment(\.chooseEpisodeSources) private var chooseEpisodeSources
+    @Environment(\.choosePlayerTitle) private var choosePlayerTitle
+    @State private var playerBrowser: PlayerBrowseMenu?
     @State private var failedEpisodeSources: FailedEpisodeSources?
     /// A manual Next/Previous press can arrive while a Continue Watching player still has only a partial
     /// series list. It is consumed once, only by the same physical playback after its inventory is accepted.
@@ -3539,11 +3547,19 @@ struct PlayerScreen: View {
         .onValueChange(of: subtitleTiming.fits) { _ in refreshAddonSubtitleRows() }
         // Panels and the failure screen list sources, so they follow every engine change.
         .onValueChange(of: panel != nil || loadFailed) { listsSources in engineChanges.followAll(listsSources) }
+        .onValueChange(of: browserExpired) { invalid in
+            guard invalid else { return }
+            if panel != .episodes || loadFailed { playerBrowser = nil }
+            else { closePlayerBrowser() }
+        }
         // A first frame, remote resume or dismissed dialog re-arms a visible bar. The original
         // one-shot timer could expire during loading/pausing and never run again until another tap.
         .onValueChange(of: controlsAutoHideEligible) { _ in refreshControlsAutoHide() }
         .onValueChange(of: core.streamsEpoch) { _ in
             establishSubtitleTimingScopeIfAvailable()
+        }
+        .onValueChange(of: authoritativeSeriesEpisodes?.rows) { _ in
+            if playerBrowser != nil && !openPlayerBrowser(refreshing: true) { closePlayerBrowser() }
         }
         .onValueChange(of: allEpisodeRefs) { _ in
             consumePendingManualEpisodeNavigationIfReady()
@@ -4002,6 +4018,10 @@ struct PlayerScreen: View {
             // returns to the error, and a failed Next never offers the old file.
             if loadFailed && (failedEpisodeResolutionID != nil || panel?.isSourcePicker != true) {
                 loadErrorOverlay
+            } else if panel == .episodes, playerBrowser != nil {
+                PlayerBrowserView(menu: $playerBrowser, activate: activatePlayerCard, close: closePlayerBrowser)
+                    .id(playerBrowser?.id)
+                    .zIndex(45)
             } else if let panel {
                 selectionSheet(panel)
             }
@@ -10209,7 +10229,7 @@ struct PlayerScreen: View {
                         loadedSeriesEpisodes = candidate
                         loadedSeriesVideoMetadata = loaded.videos ?? []
                         authoritativeSeriesEpisodes = (loaded.id, loaded.type, candidate)
-                        if panel == .episodes { panelRows = rows(for: .episodes) }
+                        if panel == .episodes && playerBrowser == nil { panelRows = rows(for: .episodes) }
                         return
                     }
                     guard attempt < 15 else { return }
@@ -10270,7 +10290,8 @@ struct PlayerScreen: View {
             PlayerEpisodeRef(id: $0.id,
                              label: "S\($0.season ?? 1)E\($0.episode ?? 0) · \($0.episodeTitle)",
                              season: $0.season,
-                             episode: $0.episode, released: $0.released)
+                             episode: $0.episode, released: $0.released,
+                             thumbnail: $0.thumbnail, overview: $0.overview)
         }
         guard let launch = seriesInventory(from: episodes, authority: .launch) else {
             return episodes.isEmpty ? candidate : nil
@@ -11805,7 +11826,24 @@ struct PlayerScreen: View {
                 Spacer()
                 PlayerLayer { centerTransport }
                 Spacer()
-                PlayerLayer { bottomBar }
+                VStack(spacing: 0) {
+                    PlayerLayer { bottomBar }
+                    if mayBrowsePlayer {
+                        Button {
+                            if !openPlayerBrowser(), isEpisodePlaybackContext { openPanel(.episodes) }
+                        } label: {
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 15).padding(.vertical, 5)
+                                .background(Color.black.opacity(0.68), in: Capsule())
+                                .shadow(color: .black.opacity(0.6), radius: 5, y: 3)
+                                .frame(width: 56, height: 44).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isEpisodePlaybackContext ? "Browse episodes and similar titles" : "Browse related movies")
+                    }
+                }
                     .background {
                         GeometryReader { geometry in
                             Color.clear.preference(key: PlayerBottomBarHeightKey.self,
@@ -12785,7 +12823,9 @@ struct PlayerScreen: View {
             aspect: controlButton("aspectratio", PlayerTimeChrome.control("Aspect")) { openPanel(.video) },
             quality: StreamRanking.hasMultipleResolutions(sourceGroups) ? controlButton("4k.tv", PlayerTimeChrome.control("Quality")) { openPanel(.quality) } : nil,
             sources: PlayerSourceAvailability.hasAlternates(sourceGroups, playable: { canPickSource($0) }) ? controlButton("rectangle.stack", PlayerTimeChrome.control("Sources")) { openPanel(.sources) } : nil,
-            episodes: isEpisodePlaybackContext ? controlButton("list.bullet", PlayerTimeChrome.control("Episodes")) { openPanel(.episodes) } : nil,
+            episodes: isEpisodePlaybackContext ? controlButton("list.bullet", PlayerTimeChrome.control("Episodes")) {
+                if !openPlayerBrowser() { openPanel(.episodes) }
+            } : nil,
             chapters: hasChapters ? controlButton("list.bullet.below.rectangle", PlayerTimeChrome.control("Chapters")) { openPanel(.chapters) } : nil,
             watchParty: !partyAvailable
                 ? nil : controlButton("person.2.fill", PlayerTimeChrome.control("Watch Party")) { beginWatchParty() },
@@ -15793,6 +15833,9 @@ struct PlayerScreen: View {
             }
         case .playerSettings:
             var rows: [Row] = []
+            if isEpisodePlaybackContext {
+                rows.append(Row(label: "Episode list & refresh  ›") { openPanel(.episodes) })
+            }
             if isLive, !isTrailer, watchPartyPanelModel == nil {
                 if let offer = liveProgrammeOffer {
                     rows.append(Row(label: offer.label, detail: offer.programme?.title ?? "") { seekLiveProgramme(offer) })
@@ -16323,8 +16366,78 @@ struct PlayerScreen: View {
         subBackground = id; coordinator.player?.applySubtitleStyle(); schedulePlaybackPrefsSave()
     }
 
+    private var browserExpired: Bool {
+        guard let menu = playerBrowser else { return false }
+        return loadFailed || panel != .episodes || !mayBrowsePlayer ||
+            !menu.matches(curMeta, episode: episodeSwitchGeneration, source: sourceSwitchGeneration)
+    }
+
+    private var mayBrowsePlayer: Bool {
+        guard let meta = curMeta, !isTrailer, downloadedPlayback == nil, !watchPartySleepHold,
+              !playbackExited && !effectivelyLive && !castOwnsPlayback && watchPartyPanelModel?.connected != true,
+              PlayerBrowseMenu.viewerReady else { return false }
+        return meta.usesSeriesLifecycle || (meta.type == "movie" && choosePlayerTitle != nil &&
+            playbackQueueToken == nil && PlayerBrowseMenu.catalogID(for: meta) != nil)
+    }
+
+    @discardableResult
+    private func openPlayerBrowser(refreshing: Bool = false) -> Bool {
+        if refreshing && (playerBrowser == nil || browserExpired) { return false }
+        guard mayBrowsePlayer, acceptsPlayerCommand(withPanel: refreshing), let meta = curMeta else { return false }
+        let inventory = allEpisodeRefs
+        let current = episodeIndex.flatMap { inventory.indices.contains($0) ? inventory[$0].id : nil } ?? meta.videoId
+        func episode(_ ref: PlayerEpisodeRef) -> PlayerBrowsePolicy.Episode? {
+            guard let number = ref.episode else { return nil }
+            return .init(id: ref.id, season: ref.season ?? 1, number: number, thumbnail: ref.thumbnail,
+                         overview: ref.overview, released: ReleaseAgenda.automaticEpisodeDate(ref.released))
+        }
+        let ordered = inventory.compactMap(episode)
+        let rows = authoritativeSeriesEpisodes.map {
+            PlayerBrowsePolicy.enriched(ordered, refreshed: $0.rows.compactMap(episode), launch: episodes.compactMap(episode))
+        } ?? ordered
+        guard !meta.usesSeriesLifecycle || !rows.isEmpty else { return false }
+        guard let menu = PlayerBrowseMenu(meta: meta, rows: rows, current: current,
+            viewer: playbackMutationTarget, account: account, episodeGeneration: episodeSwitchGeneration,
+            sourceGeneration: sourceSwitchGeneration, remote: false,
+            canOpenTitles: choosePlayerTitle != nil && playbackQueueToken == nil) else { return false }
+        playerBrowser = menu
+        hideTask?.cancel(); hideTask = nil
+        panelRows = []
+        panel = .episodes
+        return true
+    }
+
+    private func closePlayerBrowser() {
+        guard playerBrowser != nil else { return }
+        playerBrowser = nil
+        panel = nil
+        scheduleHide()
+    }
+
+    private func activatePlayerCard(_ request: UUID, _ cell: PlayerBrowsePolicy.Cell) {
+        guard panel == .episodes, playerBrowser?.id == request else { return }
+        guard mayBrowsePlayer, acceptsPlayerCommand(withPanel: true),
+              playerBrowser?.matches(curMeta, episode: episodeSwitchGeneration, source: sourceSwitchGeneration) == true
+        else { closePlayerBrowser(); return }
+        guard let pick = playerBrowser?.pick(cell) else { return }
+        switch pick {
+        case .current:
+            closePlayerBrowser()
+        case .episode(let target):
+            guard episodeHasAired(target) else { return }
+            guard allEpisodeRefs.contains(where: { $0.id == target }) else { return }
+            closePlayerBrowser()
+            goToEpisode(target)
+        case .title(let destination):
+            guard playbackQueueToken == nil, choosePlayerTitle?(destination) == true else { return }
+            playerBrowser = nil
+            leavePlayback()
+        }
+    }
+
     private func openPanel(_ p: Panel) {
         if panel?.isSourcePicker == true, panel != p { movieFiles.cancel() }
+        playerBrowser = nil
         hideTask?.cancel(); hideTask = nil
         refreshTracks()
         if p == .info { infoRows = coordinator.player?.playbackStats() ?? [] }
@@ -16336,6 +16449,7 @@ struct PlayerScreen: View {
     }
     private func close() {
         movieFiles.cancel()
+        playerBrowser = nil
         refreshTask?.cancel()   // a debounced refresh keyed to the now-closing panel must not fire (#20)
         withAnimation(.easeInOut(duration: 0.15)) { panel = nil }
         scheduleHide()

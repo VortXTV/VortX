@@ -189,6 +189,11 @@ struct PlayerScreen {
     func issueSeek(to time: Double, reason: String) { effects.seek(to: time); effects.events.append(reason) }
     func reportSeek(_ time: Double) { effects.events.append("report:\(time)") }
     func scheduleHide() { effects.events.append("hide") }
+    var canBrowse = false
+    func openPlayerBrowser() -> Bool {
+        if canBrowse { effects.events.append("browser") }
+        return canBrowse
+    }
     func openPanel(_ panel: ProbePanel) { effects.events.append(panel.rawValue) }
     func grabFrame() { effects.events.append("grab") }
     final class TestPartyLobby {
@@ -516,6 +521,10 @@ enum PlayerBottomBarConstructionProbe {
         buttons.forEach { $0.action() }
         precondition(screen.effects.events == ["speed", "subtitles", "audio", "video", "quality", "sources", "episodes", "chapters", "grab", "sleep"])
         screen.effects.events = []
+        var withBrowser = PlayerScreen()
+        withBrowser.canBrowse = true
+        withBrowser.bottomTransportToolbar.episodes?.action()
+        precondition(withBrowser.effects.events == ["browser"])
         let track = screen.bottomTimeline.track(CGSize(width: 720, height: 24))
         track.onHoverPreviewChanged(0.5)
         precondition(screen.hoverPreviewTime == 1_350 && screen.hoverPreviewRatio == 0.5)

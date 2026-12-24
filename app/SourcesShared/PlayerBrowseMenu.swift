@@ -1,0 +1,282 @@
+import SwiftUI
+
+/// A title tap stages navigation after playback teardown. No source URL or
+/// entitlement is carried from the outgoing movie into the new detail page.
+struct PlayerTitleRequest: Identifiable {
+    let id = UUID()
+    let title: MetaPreview
+    let viewer: PlaybackMutationTarget
+    let owner: EpisodeSourceOwner
+
+    @MainActor var canPresent: Bool {
+        let queue = PlaybackTitleQueue.shared
+        return owner.isCurrent && viewer.stillOwnsCurrentContext(core: .shared)
+            && PlayerBrowseMenu.viewerReady && queue.route == nil && queue.editorID == nil
+    }
+}
+
+private enum ChoosePlayerTitleKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (PlayerTitleRequest) -> Bool)? = nil
+}
+
+extension EnvironmentValues {
+    var choosePlayerTitle: (@MainActor (PlayerTitleRequest) -> Bool)? {
+        get { self[ChoosePlayerTitleKey.self] }
+        set { self[ChoosePlayerTitleKey.self] = newValue }
+    }
+}
+
+enum PlayerDestination: Identifiable {
+    case sources(FailedEpisodeSources)
+    case title(PlayerTitleRequest)
+
+    var id: UUID {
+        switch self {
+        case .sources(let request): return request.id
+        case .title(let request): return request.id
+        }
+    }
+
+    @MainActor var canPresent: Bool {
+        switch self {
+        case .sources(let request): return request.canPresent
+        case .title(let request): return request.canPresent
+        }
+    }
+
+    @ViewBuilder @MainActor var page: some View {
+        switch self {
+        case .sources(let request):
+            FailedEpisodeSourcePage(request: request)
+        case .title(let request):
+            if request.canPresent {
+                #if os(tvOS)
+                DetailView(type: request.title.type, id: request.title.id,
+                           autoPlayOnAppear: false, suppressPreferenceAutoPlay: true)
+                #else
+                iOSDetailView(id: request.title.id, type: request.title.type,
+                              title: request.title.name, seedBackdrop: request.title.poster, autoPlayOnAppear: false)
+                #endif
+            }
+        }
+    }
+}
+
+extension PlayerBrowsePolicy.Episode {
+    init?(_ video: CoreVideo) {
+        guard let number = video.episode else { return nil }
+        self.init(id: video.id, season: video.season ?? 1, number: number, thumbnail: video.thumbnail,
+                  overview: video.overview, released: ReleaseAgenda.automaticEpisodeDate(video.released))
+    }
+}
+
+/// A short-lived snapshot owned by the active player. Metadata may enrich the
+/// rows, but never supplies a new playback target or changes Next ordering.
+@MainActor
+struct PlayerBrowseMenu {
+    typealias Cell = PlayerBrowsePolicy.Cell
+    typealias Row = PlayerBrowsePolicy.Row
+
+    var id: UUID { policy.id }
+    let meta: PlaybackMeta
+    let viewer: PlaybackMutationTarget
+    let owner: EpisodeSourceOwner
+    let episodeGeneration: Int
+    let sourceGeneration: Int
+    let remote: Bool
+    let catalog: CoreMetaItem?
+    let catalogID: String?
+    let allowsTitles: Bool
+    var policy: PlayerBrowsePolicy
+    var posters = [Int: String]()
+    var ratings = [Int: [Int: Double]]()
+    var collection = [MetaPreview]()
+    var collectionTitle = ""
+    var currentMovieID: String?
+    var similar = [MetaPreview]()
+    var loading = true
+    var imdb: String?
+
+    static var viewerReady: Bool {
+        let profiles = ProfileStore.shared
+        return profiles.active?.isKids == false && !profiles.needsPicker &&
+            profiles.pickerPresentation().pinChallenge == nil
+    }
+
+    static func catalogID(for meta: PlaybackMeta) -> String? {
+        if PlayerBrowsePolicy.publicID(meta.libraryId, type: meta.type) { return meta.libraryId }
+        guard let item = CoreBridge.shared.metaDetails?.meta, item.id == meta.libraryId, item.type == meta.type,
+              let key = item.behaviorHints?.defaultVideoId, key.hasPrefix("tt"),
+              PlayerBrowsePolicy.publicID(key, type: meta.type) else { return nil }
+        return key
+    }
+
+    init?(meta: PlaybackMeta, rows: [PlayerBrowsePolicy.Episode], current: String,
+          viewer: PlaybackMutationTarget, account: StremioAccount, episodeGeneration: Int,
+          sourceGeneration: Int, remote: Bool, canOpenTitles: Bool) {
+        let core = CoreBridge.shared
+        let owner = EpisodeSourceOwner(core: core, account: account)
+        guard Self.viewerReady, viewer.stillOwnsCurrentContext(core: core), owner.isCurrent else { return nil }
+        self.meta = meta
+        self.viewer = viewer
+        self.owner = owner
+        self.episodeGeneration = episodeGeneration
+        self.sourceGeneration = sourceGeneration
+        self.remote = remote
+        let details = core.metaDetails.flatMap {
+            $0.meta?.id == meta.libraryId && $0.meta?.type == meta.type ? $0 : nil
+        }
+        catalog = details?.meta
+        let canonical = catalog?.behaviorHints?.defaultVideoId
+        let lookup = canonical.flatMap { $0.hasPrefix("tt") && PlayerBrowsePolicy.publicID($0, type: meta.type) ? $0 : nil }
+            ?? Self.catalogID(for: meta)
+        catalogID = lookup
+        allowsTitles = canOpenTitles && lookup != nil && ["movie", "series"].contains(meta.type)
+        let profiles = ProfileStore.shared
+        let watched = profiles.activeUsesEngineHistory
+            ? details.map { core.effectiveWatchedVideoIDs(for: $0) } ?? []
+            : profiles.watchedVideoIds(forMeta: meta.libraryId)
+        let protect = (UserDefaults.standard.object(forKey: "vortx.detail.spoilerSafe") as? Bool ?? true)
+            || SpoilerBlurSetting.isEnabled
+        policy = PlayerBrowsePolicy(ordered: meta.usesSeriesLifecycle ? rows : [], current: current,
+                                    watched: watched, protect: protect, now: Date())
+        guard !policy.episodes.isEmpty || allowsTitles else { return nil }
+        if remote { seedRemoteFocus() }
+    }
+
+    var isCurrent: Bool {
+        owner.isCurrent && viewer.stillOwnsCurrentContext(core: .shared) && Self.viewerReady
+    }
+
+    func matches(_ current: PlaybackMeta?, episode: Int, source: Int) -> Bool {
+        current == meta && episode == episodeGeneration && source == sourceGeneration && isCurrent
+    }
+
+    var counts: [(Row, Int)] {
+        [(.episodes, policy.episodes.count), (.seasons, policy.seasons.count > 1 ? policy.seasons.count : 0),
+         (.collection, collection.count), (.related, similar.count)]
+    }
+
+    mutating func restoreRemoteSelection(from previous: Self) -> Bool {
+        guard remote, previous.remote, previous.meta == meta,
+              policy.restoreRemoteSelection(from: previous.policy) else { return false }
+        if !previous.loading {
+            similar = previous.similar
+            collection = previous.collection
+            collectionTitle = previous.collectionTitle
+            currentMovieID = previous.currentMovieID
+            imdb = previous.imdb
+            loading = false
+        }
+        return policy.focus.map(contains) ?? true
+    }
+
+    mutating func seedRemoteFocus() {
+        guard remote, policy.focus == nil else { return }
+        _ = policy.move(horizontal: 0, vertical: 0, counts: counts)
+    }
+
+    func contains(_ cell: Cell) -> Bool {
+        counts.contains { $0.0 == cell.row && (0..<$0.1).contains(cell.index) }
+    }
+
+    func title(_ cell: Cell) -> MetaPreview? {
+        guard contains(cell), allowsTitles else { return nil }
+        switch cell.row {
+        case .collection: return collection[cell.index]
+        case .related: return similar[cell.index]
+        default: return nil
+        }
+    }
+
+    func label(_ cell: Cell) -> String {
+        guard contains(cell) else { return "" }
+        switch cell.row {
+        case .episodes:
+            let episode = policy.episodes[cell.index]
+            return "S\(episode.season) E\(episode.number)"
+        case .seasons: return "Season \(policy.seasons[cell.index])"
+        case .collection, .related: return title(cell)?.name ?? ""
+        }
+    }
+
+    func caption(_ cell: Cell) -> String {
+        guard cell.row == .episodes, contains(cell), !policy.concealed(cell.index) else { return "" }
+        return PlayerBrowsePolicy.teaser(policy.episodes[cell.index].overview)
+    }
+
+    func score(_ cell: Cell) -> String? {
+        guard cell.row == .episodes, contains(cell) else { return nil }
+        let item = policy.episodes[cell.index]
+        guard let rating = ratings[item.season]?[item.number], rating.isFinite, rating > 0, rating <= 10 else { return nil }
+        return String(format: "%.1f", rating)
+    }
+
+    func spoken(_ cell: Cell) -> String {
+        var text = [label(cell)]
+        if let score = score(cell) { text.append("\(score) out of 10") }
+        if cell.row == .episodes, contains(cell) {
+            if policy.concealed(cell.index) { text.append("Preview hidden") }
+            else { text.append(caption(cell)) }
+        }
+        return text.filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+
+    // Keep the virtual remote accessible for long-running shows without
+    // materialising hundreds of descriptions on every transport tick.
+    var cells: [Cell] {
+        counts.flatMap { row, n -> [Cell] in
+            let anchor = row == .episodes ? policy.episodeStart ?? 0 : 0
+            let range = row == .episodes ? max(0, anchor - 12)..<min(n, anchor + 13) : 0..<n
+            return range.map { Cell(row: row, index: $0) }
+        }
+    }
+
+    func accessibilityID(_ cell: Cell) -> String { "\(cell.key).\(id)" }
+
+    mutating func installCollection(_ result: TMDBClient.CollectionChronology?) {
+        guard allowsTitles, meta.type == "movie", let result else { return }
+        let id = "tmdb:\(result.currentTMDBID)"
+        let titles = result.collection.parts.filter { $0.type == "movie" && PlayerBrowsePolicy.publicID($0.id, type: $0.type) }
+        guard titles.count > 1, titles.contains(where: { $0.id == id }) else { return }
+        collectionTitle = TMDBClient.collectionRowTitle(result.collection.name)
+        currentMovieID = id
+        collection = titles
+        seedRemoteFocus()
+    }
+
+    mutating func installSimilar(_ items: [MetaPreview]) {
+        var seen = Set([meta.libraryId, currentMovieID, imdb].compactMap { $0 })
+        seen.formUnion(collection.map(\.id))
+        similar = PlayerBrowsePolicy.related(items, excluding: seen)
+        loading = false
+        seedRemoteFocus()
+    }
+
+    enum Pick {
+        case episode(String)
+        case title(PlayerTitleRequest)
+        case current
+    }
+
+    mutating func pick(_ cell: Cell) -> Pick? {
+        guard contains(cell), isCurrent else { return nil }
+        switch cell.row {
+        case .seasons:
+            policy.jump(to: policy.seasons[cell.index], focusEpisode: remote)
+            return nil
+        case .episodes:
+            if policy.concealed(cell.index) {
+                policy.focus(cell)
+                return nil
+            }
+            let episode = policy.episodes[cell.index]
+            guard (episode.released ?? .distantPast) <= Date() else { return nil }
+            return episode.id == policy.current ? .current : .episode(episode.id)
+        case .collection, .related:
+            guard let title = title(cell) else { return nil }
+            if title.id == currentMovieID { return .current }
+            return .title(PlayerTitleRequest(title: title, viewer: viewer, owner: owner))
+        }
+    }
+}

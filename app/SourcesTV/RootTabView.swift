@@ -220,7 +220,7 @@ struct RootView: View {
     @StateObject private var ambient = AmbientIdleMonitor()
     @Environment(\.scenePhase) private var scenePhase
     @State private var ambientResume: AmbientResumeRoute?
-    @State private var episodeSources: FailedEpisodeSources?
+    @State private var episodeSources: PlayerDestination?
     @State private var pendingAmbientResume: (slide: AmbientSlide, access: RandomPickUIAccess)?
 
     private struct LinkHold: Equatable {
@@ -255,7 +255,7 @@ struct RootView: View {
         case queueEditor(UUID)
         /// Select on an ambient Continue Watching slide: the title page, playing as Library Play does.
         case ambientResume(AmbientResumeRoute)
-        case episodeSources(FailedEpisodeSources)
+        case episodeSources(PlayerDestination)
 
         var partyPage: WatchPartyPage? {
             guard case let .deepLink(target, _) = self else { return nil }
@@ -332,7 +332,7 @@ struct RootView: View {
                         case .queueEditor:
                             PlaybackTitleQueueEditor()
                         case .episodeSources(let request):
-                            NavigationStack { FailedEpisodeSourcePage(request: request) }
+                            NavigationStack { request.page }
                         case .ambientResume(let route):
                             NavigationStack {
                                 DetailView(type: route.type, id: route.contentID,
@@ -392,7 +392,12 @@ struct RootView: View {
                              })
                     .environment(\.chooseEpisodeSources, { request in
                         guard presenter.request?.id == req.id, episodeSources == nil, request.canPresent else { return false }
-                        episodeSources = request
+                        episodeSources = .sources(request)
+                        return true
+                    })
+                    .environment(\.choosePlayerTitle, { request in
+                        guard presenter.request?.id == req.id, episodeSources == nil, request.canPresent else { return false }
+                        episodeSources = .title(request)
                         return true
                     })
                     .id(req.id)   // clean player teardown per request

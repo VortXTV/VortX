@@ -12,6 +12,11 @@ episode_test_dir=$(mktemp -d app/build/episode-source-isolation.XXXXXX)
           /^struct SourceOrigin: Equatable, Sendable {$/,/^}$/p' app/SourcesShared/CoreModels.swift
 } > "$episode_test_dir/SourceOrigin.swift"
 xcrun swiftc --version
+sed -n '/^struct MetaPreview:/,/^}$/p' app/SourcesShared/Addon.swift > "$episode_test_dir/MetaPreview.swift"
+xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
+  "$episode_test_dir/MetaPreview.swift" app/SourcesShared/PlayerBrowsePolicy.swift app/Tests/PlayerBrowsePolicyTests.swift \
+  -o "$episode_test_dir/player-browser"
+"$episode_test_dir/player-browser"
 xcodebuild -version
 sw_vers -productVersion
 uname -m

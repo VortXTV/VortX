@@ -1323,7 +1323,7 @@ struct iOSDetailView: View {
         } message: {
             Text(moviePlaybackMessage ?? "")
         }
-        .platformFullScreenPlayerCover(item: $presentation) { item in
+        .episodePlayerCover(item: $presentation) { item in
             switch item {
             case .player(let launch):
                 PlayerScreen(
@@ -6402,7 +6402,8 @@ struct iOSEpisodeStreams: View {
                         PlayerEpisodeRef(id: $0.id,
                                          label: "S\($0.season ?? 1)E\($0.episodeNumber) · \($0.episodeTitle)",
                                          season: $0.season,
-                                         episode: $0.episode, released: $0.released)
+                                         episode: $0.episode, released: $0.released,
+                                         thumbnail: $0.thumbnail, overview: $0.overview)
                     } : [],
                     // Detail metadata is a launch/current-season view, not proof of a settled full-title
                     // CoreMetaDetails aggregation. Terminal refresh may upgrade this only from its exact

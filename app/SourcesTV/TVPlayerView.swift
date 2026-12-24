@@ -1106,6 +1106,8 @@ struct TVPlayerView: View {
     @State private var episodeResolutionAdmitted = false
     @State private var failedEpisodeResolutionTarget: CoreVideo?
     @Environment(\.chooseEpisodeSources) private var chooseEpisodeSources
+    @Environment(\.choosePlayerTitle) private var choosePlayerTitle
+    @State private var playerBrowser: PlayerBrowseMenu?
     @State private var failedEpisodeSources: FailedEpisodeSources?
     private static let episodeResolutionDeadlineSeconds = EpisodeResolutionBudget.maximumDuration
     // Bounded terminal (EOF) fallback (diag-22). When the EOF handler cannot advance or exit because the
@@ -1412,7 +1414,10 @@ struct TVPlayerView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             if showInfo && !showOptions && !loadFailed { controlBar }
-            if showOptions {
+            if showOptions && panelKind == .episodes && playerBrowser != nil {
+                PlayerBrowserView(menu: $playerBrowser, activate: activatePlayerCard, close: closePlayerBrowser)
+                    .id(playerBrowser?.id)
+            } else if showOptions {
                 TVPlayerLayer { optionsPanel }
                     .transition(accessibilityReduceMotion ? .identity : .move(edge: .trailing))
             }
@@ -1743,6 +1748,11 @@ struct TVPlayerView: View {
         }
         // The options panel and the failure screen list sources, so they follow every engine change.
         .onChange(of: showOptions || loadFailed) { _, listsSources in engineChanges.followAll(listsSources) }
+        .onChange(of: browserExpired) { _, invalid in
+            guard invalid else { return }
+            if !showOptions || panelKind != .episodes || loadFailed { playerBrowser = nil }
+            else { closePlayerBrowser() }
+        }
         .onChange(of: core.streamsEpoch) {
             refreshSourceOptionCounts()
             refreshOpenSourcePanel()
@@ -1758,6 +1768,9 @@ struct TVPlayerView: View {
             invalidateNextEpisodePreparation(reason: "stream sources changed")
             refreshSourceOptionCounts()
             refreshOpenSourcePanel()
+        }
+        .onChange(of: authoritativeSeriesEpisodes?.rows) { _, _ in
+            if playerBrowser != nil && !openPlayerBrowser(refreshing: true) { closePlayerBrowser() }
         }
         .onChange(of: episodeSnapshot.ids) {
             consumePendingManualEpisodeNavigationIfReady()
@@ -3679,6 +3692,24 @@ struct TVPlayerView: View {
             handleEarBarPress(type)
             return
         }
+        if showOptions, panelKind == .episodes, let menu = playerBrowser {
+            guard menu.matches(curMeta, episode: episodeSwitchGeneration, source: sourceSwitchGeneration),
+                  mayBrowsePlayer else { closePlayerBrowser(); return }
+            switch type {
+            case .menu: closePlayerBrowser()
+            case .select:
+                if let cell = menu.policy.focus { activatePlayerCard(menu.id, cell) }
+            case .playPause: toggle()
+            case .leftArrow, .rightArrow, .upArrow, .downArrow:
+                let dx = type == .leftArrow ? -1 : type == .rightArrow ? 1 : 0
+                let dy = type == .upArrow ? -1 : type == .downArrow ? 1 : 0
+                if playerBrowser?.policy.move(horizontal: dx, vertical: dy, counts: menu.counts) == false {
+                    closePlayerBrowser()
+                }
+            default: break
+            }
+            return
+        }
         if showOptions {
             if timingLinePicker != nil {
                 handleLinePickerPress(type)
@@ -3862,6 +3893,7 @@ struct TVPlayerView: View {
         case .scrub: row = .scrub
         default: row = .buttons
         }
+        if row == .buttons, d > 0, openPlayerBrowser() { return }
         switch PlayerTVBarRow.vertical(from: row, direction: d, live: isCurrentLiveStream,
                                        labelShown: timeLabelShown) {
         case .close: selected = .close
@@ -3901,7 +3933,8 @@ struct TVPlayerView: View {
         case .subs:     openPanel(.subtitles)
         case .aspect:   openPanel(.aspect)
         case .playback: openPanel(.playback)
-        case .episodes: openPanel(.episodes)
+        case .episodes:
+            if !openPlayerBrowser() { openPanel(.episodes) }
         case .chapters: openPanel(.chapters)
         case .sources:  openPanel(.sources)
         case .quality:  openPanel(.quality)
@@ -5469,6 +5502,9 @@ struct TVPlayerView: View {
 
     private func playerSettingsRows() -> [OptionRow] {
         var rows: [OptionRow] = []
+        if isEpisodePlaybackContext {
+            rows.append(OptionRow(label: "Episode list & refresh  ›") { openPanel(.episodes) })
+        }
         if let row = pictureInPictureRow() { rows.append(row) }
         if isCurrentLiveStream, !isTrailer, watchPartyModel == nil {
             if let offer = liveProgrammeOffer {
@@ -6903,9 +6939,78 @@ struct TVPlayerView: View {
         return rows[optionRow].skipField
     }
 
+    private var browserExpired: Bool {
+        guard let menu = playerBrowser else { return false }
+        return loadFailed || !showOptions || panelKind != .episodes || !mayBrowsePlayer ||
+            !menu.matches(curMeta, episode: episodeSwitchGeneration, source: sourceSwitchGeneration)
+    }
+
+    private var mayBrowsePlayer: Bool {
+        guard let meta = curMeta, !isTrailer, downloadedPlayback == nil, !watchPartySleepHold,
+              !leftPlayback && !isCurrentLiveStream && !showWatchParty && watchPartyModel?.connected != true,
+              PlayerBrowseMenu.viewerReady else { return false }
+        return meta.usesSeriesLifecycle || (meta.type == "movie" && choosePlayerTitle != nil &&
+            playbackQueueToken == nil && PlayerBrowseMenu.catalogID(for: meta) != nil)
+    }
+
+    @discardableResult
+    private func openPlayerBrowser(refreshing: Bool = false) -> Bool {
+        if refreshing && (playerBrowser == nil || browserExpired) { return false }
+        guard mayBrowsePlayer, acceptsPlayerCommand(withPanel: refreshing), let meta = curMeta else { return false }
+        let inventory = allEpisodes
+        let current = episodeIndex.flatMap { inventory.indices.contains($0) ? inventory[$0].id : nil } ?? meta.videoId
+        let ordered = inventory.compactMap(PlayerBrowsePolicy.Episode.init)
+        let rows = authoritativeSeriesEpisodes.map {
+            PlayerBrowsePolicy.enriched(ordered, refreshed: $0.rows.compactMap(PlayerBrowsePolicy.Episode.init),
+                                        launch: episodes.compactMap(PlayerBrowsePolicy.Episode.init))
+        } ?? ordered
+        guard !meta.usesSeriesLifecycle || !rows.isEmpty else { return false }
+        guard var menu = PlayerBrowseMenu(meta: meta, rows: rows, current: current,
+            viewer: playbackMutationTarget, account: account, episodeGeneration: episodeSwitchGeneration,
+            sourceGeneration: sourceSwitchGeneration, remote: true,
+            canOpenTitles: choosePlayerTitle != nil && playbackQueueToken == nil) else { return false }
+        if refreshing, let previous = playerBrowser, !menu.restoreRemoteSelection(from: previous) { return false }
+        playerBrowser = menu
+        panelKind = .episodes
+        panelRows = []
+        showOptions = true
+        scheduleHide()
+        return true
+    }
+
+    private func closePlayerBrowser() {
+        guard playerBrowser != nil else { return }
+        playerBrowser = nil
+        showOptions = false
+        if !buttonRow.contains(selected) { selected = .play }
+        flashControls()
+    }
+
+    private func activatePlayerCard(_ request: UUID, _ cell: PlayerBrowsePolicy.Cell) {
+        guard showOptions, panelKind == .episodes, playerBrowser?.id == request else { return }
+        guard mayBrowsePlayer, acceptsPlayerCommand(withPanel: true),
+              playerBrowser?.matches(curMeta, episode: episodeSwitchGeneration, source: sourceSwitchGeneration) == true
+        else { closePlayerBrowser(); return }
+        guard let pick = playerBrowser?.pick(cell) else { return }
+        switch pick {
+        case .current:
+            closePlayerBrowser()
+        case .episode(let target):
+            guard episodeHasAired(target) else { return }
+            guard let video = allEpisodes.first(where: { $0.id == target }) else { return }
+            closePlayerBrowser()
+            play(episode: video)
+        case .title(let destination):
+            guard playbackQueueToken == nil, choosePlayerTitle?(destination) == true else { return }
+            playerBrowser = nil
+            leavePlayback()
+        }
+    }
+
     private func openPanel(_ kind: PanelKind, preferredAccessibilityID: String? = nil) {
         // Cancelling a claimed Next can roll back to another episode. Discard the old submenu tap.
         if showOptions && panelKind != kind && cancelPanelSelection() { return }
+        playerBrowser = nil
         let sourcePanel = kind == .sources || kind == .quality || kind == .sourceAudio
         guard !refinding, !loadFailed || (failedEpisodeResolutionTarget == nil && sourcePanel) else { return }
         panelKind = kind
@@ -6933,6 +7038,7 @@ struct TVPlayerView: View {
         withAnimation(accessibilityReduceMotion ? nil : .easeOut(duration: 0.2)) { showOptions = true }
     }
     private func closePanel() {
+        if playerBrowser != nil { closePlayerBrowser(); return }
         withAnimation(accessibilityReduceMotion ? nil : .easeOut(duration: 0.2)) { showOptions = false }
         cancelPanelSelection()
         showInfo = true; selected = .play; scheduleHide()
@@ -12484,7 +12590,7 @@ struct TVPlayerView: View {
                               terminalRefreshTargetIsCurrent(target, loadToken: loadToken) else { return }
                         loadedEpisodes = candidate
                         authoritativeSeriesEpisodes = (loaded.id, loaded.type, candidate)
-                        if showOptions { refreshPanelRowsPreservingAccessibilityFocus() }
+                        if showOptions && playerBrowser == nil { refreshPanelRowsPreservingAccessibilityFocus() }
                         plog.info("episode inventory refreshed behind direct resume: \(candidate.count)")
                         return
                     }
@@ -16178,6 +16284,14 @@ struct TVPlayerView: View {
     /// state and call the same activation functions as the Siri Remote, so accessibility never forks behavior.
     private var remoteAccessibilityItems: [RemoteCatcher.AccessibilityItem] {
         guard !showWatchParty else { return [] }
+        if showOptions, panelKind == .episodes, !stillWatching, !showingFailure, !showStreamQR, !refinding,
+           let menu = playerBrowser {
+            let back = RemoteCatcher.AccessibilityItem(id: "browse.close", label: "Return to playback controls")
+            return [back] + menu.cells.map { cell in
+                RemoteCatcher.AccessibilityItem(id: menu.accessibilityID(cell), label: menu.spoken(cell),
+                    traits: menu.policy.focus == cell ? [.button, .selected] : .button)
+            }
+        }
         if showingFailure || refinding { return failureAccessibilityItems }
         if stillWatching {
             return [
@@ -16259,7 +16373,9 @@ struct TVPlayerView: View {
                 ? [.init(id: "status.clock", label: PlayerTimeChrome.deviceClock(now: Date()).accessibility,
                          traits: .staticText, isEnabled: false)]
                 : []
-            return clock + controls.map { control in
+            let browse: [RemoteCatcher.AccessibilityItem] = mayBrowsePlayer
+                ? [.init(id: "browse.open", label: "Browse episodes and related titles")] : []
+            let buttons: [RemoteCatcher.AccessibilityItem] = controls.map { control in
                 var traits: UIAccessibilityTraits = control == .scrub ? .adjustable : .button
                 if selected == control { traits.insert(.selected) }
                 let hint: String?
@@ -16278,6 +16394,7 @@ struct TVPlayerView: View {
                     isAdjustable: control == .scrub
                 )
             }
+            return clock + buttons + browse
         }
 
         return [
@@ -16305,6 +16422,9 @@ struct TVPlayerView: View {
         if showingFailure || refinding { return failureAction.id }
         if stillWatching { return stillWatchingWantsStop ? "still-watching.stop" : "still-watching.continue" }
         if showStreamQR { return "stream-qr.close" }
+        if showOptions, panelKind == .episodes, let menu = playerBrowser {
+            return menu.policy.focus.map(menu.accessibilityID) ?? "browse.close"
+        }
         if showOptions, let picker = timingLinePicker { return SubtitleLinePickerRemote.focusedElement(picker) }
         if showOptions, panelRows.indices.contains(optionRow) {
             return "option.\(panelRows[optionRow].accessibilityID)"
@@ -16393,6 +16513,11 @@ struct TVPlayerView: View {
         guard !showWatchParty else { return }
         // Delayed accessibility callbacks cannot regain controls hidden by a newer overlay.
         guard remoteAccessibilityItems.contains(where: { $0.id == identity && $0.isEnabled }) else { return }
+        if showOptions, panelKind == .episodes, let menu = playerBrowser, identity.hasPrefix("browse.") {
+            let target = menu.cells.first { menu.accessibilityID($0) == identity }
+            if menu.policy.focus != target { playerBrowser?.policy.focus(target) }
+            return
+        }
         if showStreamQR && !stillWatching { return } // The sole QR target is already highlighted.
         if showOptions, let picker = timingLinePicker {
             // VoiceOver on a line moves the remote's focus there, through a search's matches only.
@@ -16438,6 +16563,13 @@ struct TVPlayerView: View {
             case "failure.back": handlePress(.menu)
             default: handlePress(.select)
             }
+            return
+        }
+        if identity == "browse.open" { _ = openPlayerBrowser(); return }
+        if identity == "browse.close" { closePlayerBrowser(); return }
+        if showOptions, panelKind == .episodes, let menu = playerBrowser,
+           let cell = menu.cells.first(where: { menu.accessibilityID($0) == identity }) {
+            activatePlayerCard(menu.id, cell)
             return
         }
         if showStreamQR && !stillWatching {
