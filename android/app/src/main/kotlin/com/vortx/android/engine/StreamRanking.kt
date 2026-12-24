@@ -816,6 +816,33 @@ object StreamRanking {
         return langTokens.keys.filter { claimsAudioLanguage(tags, it) }.sorted()
     }
 
+    // A complete Audio line can precede the first resolution marker in a pack listing.
+    // Never split a track list or take the first two letters of a longer value.
+    private val episodeAudioField = Regex("""(?i)(?<![a-z0-9])audio[\t\p{Zs}]*[:=：＝]""")
+    // Also check looser separators for contradictory claims, without granting them
+    // the same authority as a complete "Audio:" field.
+    private val audioLabel = Regex("""(?i)(?<![a-z0-9])audio(?:[\t\p{Zs}]*[:=：＝._\p{Pd}]|[\t\p{Zs}]+(?=\S)|(?=[\[(]))""")
+    private val nonLanguageTags = setOf("aac", "ac3", "dts", "hdr", "web")
+    private val codecAndChannels = Regex("""(?i)(?:aac|ac3|dts)\s+[1-9]\.[01](?:\.[246])?""")
+
+    internal fun isEpisodeTrackLine(line: String): Boolean {
+        val label = episodeAudioField.find(line.trimStart()) ?: return false
+        return label.range.first == 0 && declaredEpisodeTrack(line.trimStart().drop(label.value.length)) != null
+    }
+
+    private fun declaredEpisodeTrack(value: String): String? {
+        val raw = value.trim().lowercase().replace("\uFE0F", "")
+        val tag = when {
+            raw.startsWith('[') && raw.endsWith(']') || raw.startsWith('(') && raw.endsWith(')') ->
+                raw.substring(1, raw.lastIndex).trim()
+            else -> raw
+        }
+        if (tag in subtitleContextTokens || tag == "中字") return null
+        langTokens.entries.firstOrNull { tag in it.value }?.let { return it.key }
+        if (tag.length !in 2..3 || !tag.all { it in 'a'..'z' }) return null
+        return LanguageIndexClient.foldLanguage(tag)?.takeIf { it in langTokens }
+    }
+
     /** A badge can list possible languages. An automatic change needs a single unambiguous audio tag. */
     internal fun continuityLanguage(source: StreamSource): String? {
         val text = qualityText(source)
@@ -824,6 +851,7 @@ object StreamRanking {
         val tags = streamTechnicalTags(source)
         // Only an explicit audio field can turn an ISO code into track evidence.
         var labeled: String? = null
+        var declared: String? = null
         if ("audio" in text) {
             val field = re("""(?<![a-z0-9])audio[\t\p{Zs}.:_=\[(-]+([a-z]{2,3})(?![a-z0-9])""")
             val values = listOfNotNull(source.title, source.description, source.quality, source.filename)
@@ -831,9 +859,19 @@ object StreamRanking {
                 // Keep the field boundaries. Audio: ENG must not consume the start
                 // of a filename, nor can a second or unknown code be discarded.
                 val normalized = stripTemplateBlobs(value.lowercase())
+                for (line in value.lineSequence()) {
+                    val label = audioLabel.find(line) ?: continue
+                    val payload = line.substring(label.range.last + 1).trim()
+                    if (payload.lowercase() in nonLanguageTags || codecAndChannels.matches(payload)) continue
+                    val track = declaredEpisodeTrack(payload) ?: return null
+                    if (declared != null && declared != track || labeled != null && labeled != track) return null
+                    declared = track
+                    // An inline field can contradict a claim but only a standalone line adds new evidence.
+                    if (line.take(label.range.first).isBlank() && episodeAudioField.matches(label.value)) labeled = track
+                }
                 for (match in field.findAll(normalized)) {
                     val raw = match.groupValues[1]
-                    if (raw in setOf("aac", "ac3", "dts", "hdr", "web")) continue
+                    if (raw in nonLanguageTags) continue
                     val language = LanguageIndexClient.foldLanguage(raw) ?: return null
                     if (language !in langTokens || labeled != null && labeled != language) return null
                     val end = normalized.substring(match.range.last + 1).trimStart(' ', '\t', ']', ')').firstOrNull()
@@ -846,7 +884,7 @@ object StreamRanking {
             code == labeled || langTokens.getValue(code).any { token ->
                 token !in subtitleContextTokens && token.any(Char::isLetter) && boundedMatch(tags, token)
             }
-        }
+        }.takeIf { declared == null || declared == it }
     }
 
     /// "1 seeder", "1,402 seeders": en-US grouping on every device so all platforms print the same text.

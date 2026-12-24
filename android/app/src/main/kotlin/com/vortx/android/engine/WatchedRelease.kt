@@ -109,14 +109,31 @@ internal class WatchedRelease private constructor(
         val filename = row.filename?.substringAfterLast('/')?.substringAfterLast('\\')
         if (filename != null && absoluteEpisode.containsMatchIn(filename) &&
             filename.equals(source.filename?.substringAfterLast('/')?.substringAfterLast('\\'), ignoreCase = true)) return false
-        if (listOfNotNull(filename, row.title, row.description).any {
-                DebridFileSelection.episodeClaim(it, expected) == false
-            }) return false
+        // When the add-on omits its name, EngineState uses the description for both fields.
+        val description = row.description
+        if (filename != null && DebridFileSelection.episodeClaim(filename, expected) == false) return false
+        if (row.title != description && DebridFileSelection.episodeClaim(row.title, expected) == false) return false
+        if (description != null && DebridFileSelection.episodeClaim(description, expected) == false &&
+            !confirmsPackMember(description, filename, expected)) return false
         if (row.nativePlaybackToken == source.nativePlaybackToken || row.url != null && row.url == source.url) return false
         if (!source.videoHash.isNullOrBlank() && row.videoHash.equals(source.videoHash, ignoreCase = true)) return false
         if (!source.infoHash.isNullOrBlank() && row.infoHash.equals(source.infoHash, ignoreCase = true) &&
             (row.fileIdx == null || source.fileIdx == null || row.fileIdx == source.fileIdx)) return false
         return true
+    }
+
+    // A season range is only a directory when the add-on also names the exact
+    // member. Keep the same range, season and continuation checks as file selection.
+    private fun confirmsPackMember(description: String, filename: String?, expected: DebridResolver.Episode): Boolean {
+        if (filename == null || DebridFileSelection.episodeClaim(filename, expected) != true) return false
+        val labels = description.lineSequence().filter { it.isNotBlank() }.take(4).toMutableList()
+        if (labels.size == 3) {
+            val track = labels.indexOfFirst(StreamRanking::isEpisodeTrackLine)
+            if (track < 0) return false
+            labels.removeAt(track)
+        }
+        if (labels.size != 2 || labels.last() != filename || !packTitle.matches(labels.first())) return false
+        return DebridFileSelection.episodeClaim(labels.joinToString("/"), expected) == true
     }
 
     // A decoded media filename can veto a match but cannot establish one or break a tie.
@@ -139,6 +156,7 @@ internal class WatchedRelease private constructor(
     }
 
     companion object {
+        private val packTitle = Regex("""(?i)[^/%\\]*\bs[0-9]{1,4}e[0-9]{1,4}[ ._]*\p{Pd}[ ._]*e[0-9]{1,4}\s*""")
         private val mediaExtensions = setOf("mkv", "mp4", "m4v", "webm", "mov", "avi", "ts", "m2ts", "m3u8", "mpd")
         private val absoluteEpisode = Regex("""(?i)(?:^|\s+\p{Pd}\s+)[0-9]{1,4}(?:v[0-9]+)?(?=[ ._\[]|$)""")
         private fun quality(value: Int) = if (value == 4000) 2160 else value
