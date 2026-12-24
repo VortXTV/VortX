@@ -814,6 +814,32 @@ enum BingeSourceMemoryRaceContractTests {
             expect(WatchedRelease.matchesEpisode(described(parent + "\n" + member), season: 1, episode: 2),
                    "multiline description repeats the exact proven member after \(parent)")
         }
+        for audio in ["Audio: ENG", "Audio: Japanese / ENG", "AUDIO：🇬🇧"] {
+            for parent in ["Show S01E02", "Show.S01E01-E10"] {
+                for lines in [[audio, parent, member], [parent, audio, member], [parent, member, audio]] {
+                    let row = described(lines.joined(separator: "\n"))
+                    expect(WatchedRelease.matchesEpisode(row, season: 1, episode: 2)
+                           && proof.admits(row) && proof.admits(row, directOnly: true),
+                           "a complete audio field can accompany the exact member · \(audio) · \(parent)")
+                }
+            }
+        }
+        let package = "Show.S01E01-E10\n" + member
+        for extra in ["Audio: ENG / S01E03", "Audio: ENG.mkv", "Audio: ENG / 03", "Audio: ENG%2F03",
+                      "Subtitles: ENG", "Audio: ENG\nAudio: JPN", "Audio: ENG\nS02E02"] {
+            expect(!WatchedRelease.matchesEpisode(described(extra + "\n" + package), season: 1, episode: 2),
+                   "unknown fields and episode conflicts remain visible · \(extra)")
+        }
+        for description in ["Show.S02E01-E10\n" + member, "Show.S01E03-E10\n" + member,
+                            "Show.S01E02\nOther.S01E02.mkv", "Show.S01E02\nShow.S01E02-E03.mkv"] {
+            expect(!WatchedRelease.matchesEpisode(described("Audio: ENG\n" + description), season: 1, episode: 2),
+                   "a track list cannot prove an incompatible episode or pack")
+        }
+        expect(!WatchedRelease.matchesEpisode(described("Show S01E02\nAudio: JPN / ENG\nOther.S01E02.mkv"),
+                                               season: 1, episode: 2),
+               "a language separator cannot split different filenames into parent and member")
+        expect(!proof.admits(described("Audio: JPN\n" + package)),
+               "a correct episode with only foreign audio still fails the watched release")
         for description in ["Show S01E03\n" + member, "Show S02E01-E10\n" + member, "Show S01E03-E10\n" + member,
                             "Show S01E01\nShow S01E02\n" + member, "Show S01E02\nOther.S01E02.mkv",
                             "Show.S01E02.720p.x265-OTHER.mkv\n" + member,

@@ -1200,16 +1200,23 @@ enum StreamRanking {
             guard raw.contains("audio") else { continue }
             let allowed = Set(withoutSubtitleLabels(raw).split(whereSeparator: \.isNewline))
             for line in raw.split(whereSeparator: \.isNewline) where allowed.contains(line) {
-                guard let colon = line.firstIndex(where: { ":=：＝".contains($0) }),
-                      line[..<colon].trimmingCharacters(in: .whitespaces) == "audio" else { continue }
-                let fields = line[line.index(after: colon)...].split(maxSplits: 12, omittingEmptySubsequences: false,
-                                                                    whereSeparator: { "+/,&|".contains($0) })
-                guard fields.count <= 12 else { continue }
-                let tracks = fields.compactMap { declaredAudioCodes[$0.trimmingCharacters(in: .whitespaces)] }
-                if tracks.count == fields.count, tracks.contains(code) { return code }
+                if declaredAudioTracks(in: line)?.contains(code) == true { return code }
             }
         }
         return nil
+    }
+
+    /// Only a complete list of known languages can be separated from episode labels.
+    static func declaredAudioTracks(in line: Substring) -> [String]? {
+        guard let colon = line.firstIndex(where: { ":=：＝".contains($0) }),
+              line[..<colon].trimmingCharacters(in: .whitespaces).lowercased() == "audio" else { return nil }
+        let fields = line[line.index(after: colon)...].split(maxSplits: 12, omittingEmptySubsequences: false,
+                                                            whereSeparator: { "+/,&|".contains($0) })
+        guard fields.count <= 12 else { return nil }
+        let tracks = fields.compactMap {
+            declaredAudioCodes[$0.trimmingCharacters(in: .whitespaces).lowercased().replacingOccurrences(of: "\u{FE0F}", with: "")]
+        }
+        return tracks.count == fields.count ? tracks : nil
     }
 
     private static let declaredAudioCodes: [String: String] = {

@@ -183,10 +183,16 @@ struct WatchedRelease: Sendable {
         }
         if let name = stream.name, !validLabel(name) { return false }
         if let component = stream.url.flatMap({ URL(string: $0)?.lastPathComponent }), !validLabel(component) { return false }
-        guard let description = stream.description, !validLabel(description) else { return true }
+        guard let description = stream.description else { return true }
+        // A slash between audio languages is not a directory boundary. Strip only a
+        // complete audio field alongside the title and member, before interpreting paths.
+        var lines = description.split(maxSplits: 3, whereSeparator: \.isNewline)
+        if lines.count == 3, let audio = lines.firstIndex(where: { StreamRanking.declaredAudioTracks(in: $0) != nil }) {
+            lines.remove(at: audio)
+            if validLabel(lines.joined(separator: "\n")) { return true }
+        } else if validLabel(description) { return true }
         // A two-line pack/title and exact filename is the same evidence as parent/member.
         // Require positive proof from the member and check the entire parent for conflicts.
-        let lines = description.split(whereSeparator: \.isNewline)
         guard lines.count == 2, let filename, lines[1] == filename,
               lines[0].range(of: #"(?i)^[^/%\\]*\bs[0-9]{1,4}e[0-9]{1,4}(?:\s*\p{Pd}\s*e?[0-9]{1,4})?\s*$"#,
                              options: .regularExpression) != nil,
