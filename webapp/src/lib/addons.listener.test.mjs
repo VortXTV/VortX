@@ -293,8 +293,9 @@ test("real Add-ons route reuses the reviewed response without fetching its manif
   const deps = { disposeLogin: none, disposeApprove: none, disposeFeatured: none, disposeSearch: none, disposeDiscover: none, disposeSettingsHistory: none, isPlayerOpen: () => false,
     markActiveNav: none, pageTitle: none, document: {}, setDetailVisible: none, mainHost: () => host,
     parseRoute: () => ({ name: "addons" }), renderAddons, wireAddons, loadInstalledAddons };
-  const entry = Function(...Object.keys(deps), "let addons = [], addonReloadGeneration = 0;" +
-    stripTypeScriptTypes(routes, { mode: "strip" }) + ";return {renderRoute, read: () => addons};")(...Object.values(deps));
+  const state = main.slice(main.indexOf("let addons: Addon[]"), main.indexOf("const APP_SHELL ="));
+  const entry = Function(...Object.keys(deps),
+    stripTypeScriptTypes(state + routes, { mode: "strip" }) + ";return {renderRoute, read: () => addons};")(...Object.values(deps));
   await entry.renderRoute(deps.parseRoute());
   click(host, "load"); await turn(); click(host, "review"); click(host, "install");
   await turn();

@@ -22,6 +22,7 @@ export interface StreamLookup {
   current: () => boolean;
   promise: Promise<StreamGroup[]>;
   more?: BackupSearch;
+  watchedInstallation?: WatchedSource["installedAt"];
 }
 
 // This proof only decides whether to defer a request. Unknowns stay available for manual selection.
@@ -84,12 +85,18 @@ export function streamLookup(order: ReturnType<typeof addonOrder>, read: typeof 
   const roles = order.backups;
   const activeOwner = () => current() && order.current();
   const hint = movieVideoID(type, id, meta, episode, live);
-  const query = (providers: Addon[], valid: () => boolean, signal?: AbortSignal) =>
-    read(providers, type, id, { current: valid, movieVideoID: hint, signal });
-  const all = () => ({ current: order.current, promise: query(order.addons, activeOwner) });
+  const query = (providers: Addon[], valid: () => boolean, signal?: AbortSignal, watchedInstallation?: WatchedSource["installedAt"]) =>
+    read(providers, type, id, { current: valid, movieVideoID: hint, signal, watchedInstallation });
+  // Only a single wave can use the watched installation early. A configured backup
+  // that cannot serve this episode does not turn a parallel search into two waves.
+  const all = (allowEarly = true): StreamLookup => {
+    const watchedInstallation = allowEarly && watched && episode?.id === id && type === "series" &&
+      !live && meta && !isSchedule(meta) ? watched()?.installedAt : undefined;
+    return { current: order.current, watchedInstallation, promise: query(order.addons, activeOwner, undefined, watchedInstallation) };
+  };
   if (!roles?.selected.size || !meta || live || isSchedule(meta) ||
       (episode ? type !== "series" || episode.id !== id : type !== "movie" || meta.id !== id || meta.videos?.length)) return all();
-  if (!roles.current()) return order.current() ? all() : { current: () => false, promise: Promise.resolve([]) };
+  if (!roles.current()) return order.current() ? all(false) : { current: () => false, promise: Promise.resolve([]) };
   const active = order.addons.filter(addon => streamRequestID(addon, type, id, hint) !== undefined);
   const primary = active.filter(addon => !roles.selected.has(addon));
   const backups = active.filter(addon => roles.selected.has(addon));

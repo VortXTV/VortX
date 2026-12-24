@@ -600,13 +600,9 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
   const controller = new AbortController();
   const foreground = owner.openEpisode === episode;
   const live = !!owner.liveChannel || (!!episode && owner.liveEpisodes.has(episode));
-  const watchedInstallation = watched && episode && type === "series" && !live && owner.meta &&
-    !isSchedule(owner.meta) && !order.backups?.selected.size ? watched()?.installedAt : undefined;
   // An installation returns one complete group. Only it can supply a matching release.
   // Wake an explicit preload request without completing the listing or cancelling other providers.
   let notify: ((reply: WatchedReply) => void) | undefined;
-  const watchedReply = watchedInstallation && !foreground && order.addons.length > 1
-    ? new Promise<WatchedReply>(resolve => { notify = resolve; }) : undefined;
   let match: StreamGroup | undefined;
   let finish: ((groups: StreamGroup[]) => void) | undefined;
   const advance = () => {
@@ -671,9 +667,9 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
   };
   const onGroup = (group: StreamGroup, pending: number) => {
     // The last reply of a complete search already has a final, ordered result to publish.
-    if (!pending && !order.backups?.selected.size) return;
+    if (!pending && (watched || !order.backups?.selected.size)) return;
     if (watched) {
-      if (watchedInstallation?.(group.transportUrl)) {
+      if (request.watchedInstallation?.(group.transportUrl)) {
         match = group;
         notify?.({ group, at: Date.now() });
         advance();
@@ -685,12 +681,15 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
   };
   const read: typeof fetchStreams = (providers, kind, target, listing) =>
     fetchStreams(providers, kind, target, {
-      current: listing?.current ?? current, refind, foreground, signal: listing?.signal ?? controller.signal, watchedInstallation,
+      current: listing?.current ?? current, refind, foreground, signal: listing?.signal ?? controller.signal,
+      watchedInstallation: listing?.watchedInstallation,
       movieVideoID: listing?.movieVideoID,
       onGroup: order.addons.length > 1 ? onGroup : undefined,
     });
   const request = streamLookup(order, read, type, id, owner.meta, episode, live, current, watched);
-  if (watchedInstallation && order.addons.length > 1) {
+  const watchedReply = request.watchedInstallation && !foreground && order.addons.length > 1
+    ? new Promise<WatchedReply>(resolve => { notify = resolve; }) : undefined;
+  if (request.watchedInstallation && order.addons.length > 1) {
     request.promise = Promise.race([request.promise, new Promise<StreamGroup[]>(resolve => { finish = resolve; })]);
   }
   const desktopReady = () => {

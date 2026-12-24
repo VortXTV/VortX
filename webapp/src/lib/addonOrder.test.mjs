@@ -939,10 +939,10 @@ for (const preparing of [false, true]) {
   });
 }
 
-async function watchFirstEpisode() {
+async function watchFirstEpisode(providers = base) {
   globalThis.episodePlays = [];
   streamReply = id => Response.json({ streams: [direct(id, 1)] });
-  await openDetail(host, base, "series", "tt123", null);
+  await openDetail(host, providers, "series", "tt123", null);
   await handleDetailClick(find('[data-action="open-episode"]'));
   await handleDetailClick(find('[data-action="play-best"]'));
   const [play] = episodePlays;
@@ -1036,6 +1036,64 @@ test("early preload waits for the exact installation and rejects changed, protec
     } finally { await finish("alpha", "charlie"); }
     closeDetail();
   }
+});
+
+for (const [reason, resource, preload] of [
+  ["movie-only", { name: "stream", types: ["movie"] }, false],
+  ["different ID prefix", { name: "stream", types: ["series"], idPrefixes: ["tmdb:"] }, true],
+]) {
+  test("Next skips the wait for unrelated providers when the configured backup cannot serve this episode: " + reason, async () => {
+    useBackups(1);
+    const provider = { ...B, manifest: { ...B.manifest, resources: ["meta", resource] } };
+    const play = await watchFirstEpisode([A, provider, C]);
+    wait("charlie");
+    try {
+      let offer;
+      if (preload) {
+        void play.onPreloadNextEpisode().then(value => { offer = value; });
+        await tick();
+        assert.equal(offer?.url, direct("alpha", 2).url);
+        assert.ok(offer.current());
+      }
+      play.onNextEpisode();
+      await tick();
+      assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
+      if (offer) assert.equal(episodePlays[1].preloadedRow, offer.row);
+    } finally { await finish("charlie"); }
+    assert.equal(episodePlays.length, 2);
+    assert.deepEqual(streamHosts(), ["alpha", "charlie"]);
+  });
+}
+
+test("Next retains all installations in order when the watched backup finishes last and no primary serves the episode", async () => {
+  show(); pick("stream"); backup(0); backup(2);
+  const play = await watchFirstEpisode([A, withPrefix(B, "tmdb:"), C]);
+  wait("alpha");
+  try {
+    play.onNextEpisode();
+    await tick();
+    assert.equal(episodePlays.length, 1, "the other installation cannot stand in for the watched one");
+  } finally { await finish("alpha"); }
+  assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
+  assert.equal(episodePlays[1].onShowSources(), true);
+  assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), [A.transportUrl, C.transportUrl]);
+});
+
+test("an inactive backup cannot revive a watched reply for a retired viewer", async () => {
+  useBackups();
+  const play = await watchFirstEpisode([A, withPrefix(B, "tmdb:"), C]);
+  wait("alpha", "charlie");
+  try {
+    const offer = play.onPreloadNextEpisode();
+    await tick();
+    saved.set(selected, "two");
+    await finish("alpha");
+    closeDetail();
+    await finish("charlie");
+    assert.equal(await offer, null);
+    assert.equal(episodePlays.length, 1);
+    assert.deepEqual(streamHosts(), ["alpha", "charlie"]);
+  } finally { await finish("alpha", "charlie"); }
 });
 
 test("preload still waits for the configured primary wave with backup providers", async () => {
@@ -3315,7 +3373,6 @@ test("Movie fallback shares the initial deadline and cannot revive obsolete or m
 async function openingAtBoot(t, route) {
   const { stripTypeScriptTypes } = await import("node:module");
   const { readFileSync } = await import("node:fs");
-  const { hashFor } = await import("./router.ts");
   const source = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
   const part = (start, end) => {
     const from = source.indexOf(start), to = source.indexOf(end, from);
@@ -3328,13 +3385,14 @@ async function openingAtBoot(t, route) {
   const noop = () => {}, loads = [], renders = [];
   let notify, playing = false;
   const env = {
-    el: () => host, closeDetail, hashFor, activeScope: profiles.activeScope,
+    el: () => host, closeDetail,
     disposeLogin: noop, disposeApprove: noop, disposeSettingsHistory: noop,
     markActiveNav: noop, disposeFeatured: noop, disposeSearch, disposeDiscover, liveChannelLookup: noop,
     isPlayerOpen: () => playing, closePlayer: () => assert.fail("boot closed playback"),
     parseRoute: () => ({ ...route }),
-    onRouteChange: fn => { notify = fn; fn({ ...route }); },
+    onRouteChange: fn => { assert.equal(notify, undefined, "only one router subscription"); notify = fn; fn({ ...route }); },
     loadInstalledAddons: () => { const gate = Promise.withResolvers(); loads.push(gate); return gate.promise; },
+    mainHost: () => host, renderLogin: () => renders.push("login"), renderApprove: () => renders.push("approve"),
     openDetail: (...args) => { renders.push(args[3]); return openDetail(...args); },
   };
   const code = stripTypeScriptTypes(declarations + "\nasync function boot() {\n" + endOfStart + "\n}");
@@ -3344,9 +3402,32 @@ async function openingAtBoot(t, route) {
   return {
     renders, reload: () => app.reloadAddonsAndRender(true),
     async finish(index, providers = [A]) { loads[index].resolve(providers); await tick(); await tick(); },
-    notify: () => notify({ ...route }), play: () => { playing = true; }, boot,
+    notify: () => notify?.({ ...route }), play: () => { playing = true; }, boot,
   };
 }
+
+test("Detail startup accepts navigation and Back while the obsolete manifest load is still pending", async t => {
+  const route = { name: "detail", type: "movie", id: "tt123" };
+  const app = await openingAtBoot(t, route);
+  const sync = app.reload();
+  await app.finish(1);
+  await sync;
+  route.id = "tt456";
+  customMeta = { id: route.id, type: "movie", name: "Second" };
+  app.notify();
+  await tick();
+  assert.deepEqual(app.renders, ["tt123", "tt456"]);
+  assert.ok(requests.some(([, path]) => path.endsWith("/stream/movie/tt456.json")));
+  route.id = "tt123";
+  customMeta = null;
+  app.notify();
+  await tick();
+  assert.deepEqual(app.renders, ["tt123", "tt456", "tt123"]);
+  await app.finish(0, [B]);
+  await app.boot;
+  assert.deepEqual(app.renders, ["tt123", "tt456", "tt123"]);
+  assert.deepEqual(streamHosts(), ["alpha", "alpha", "alpha"]);
+});
 
 test("Detail startup keeps the sync render when the older boot read finishes last", async t => {
   const route = { name: "detail", type: "movie", id: "tt123" };
@@ -3366,7 +3447,7 @@ test("Detail startup keeps the sync render when the older boot read finishes las
 });
 
 for (const change of ["link", "profile", "generation", "playback", "no reload"]) {
-  test("Detail startup checks " + change + " at router registration", async t => {
+  test("Detail startup respects " + change + " when the boot load finishes", async t => {
     const route = { name: "detail", type: "movie", id: "tt123" };
     const app = await openingAtBoot(t, route);
     if (change !== "no reload") {
@@ -3374,14 +3455,57 @@ for (const change of ["link", "profile", "generation", "playback", "no reload"])
       await app.finish(1);
       await sync;
     }
-    if (change === "link") route.startSeconds = 42;
-    if (change === "profile") saved.set(selected, "two");
-    if (change === "generation") void app.reload();
+    // Navigation and profile events are now delivered before the obsolete boot reply.
+    if (change === "link") { route.startSeconds = 42; app.notify(); await tick(); }
+    if (change === "profile") {
+      saved.set(selected, "two");
+      const fresh = app.reload();
+      await app.finish(2, [B]);
+      await fresh;
+    }
+    const pending = change === "generation" ? app.reload() : null;
     if (change === "playback") app.play();
+    await app.finish(0, [C]);
+    await app.boot;
+    if (pending) {
+      assert.deepEqual(app.renders, ["tt123"], "a stale load cannot paint while a newer generation is pending");
+      await app.finish(2, [B]);
+      await pending;
+    }
+    assert.equal(app.renders.length, change === "playback" || change === "no reload" ? 1 : 2);
+    if (change === "profile" || pending) assert.deepEqual(streamHosts(), ["alpha", "bravo"]);
+  });
+}
+
+test("an obsolete boot reply cannot start routing before the current profile's manifests resolve", async t => {
+  const route = { name: "detail", type: "movie", id: "tt123" };
+  const app = await openingAtBoot(t, route);
+  const sync = app.reload();
+  await app.finish(0);
+  await app.boot;
+  app.notify();
+  assert.deepEqual(requests, []);
+  assert.deepEqual(app.renders, []);
+  await app.finish(1, [B]);
+  await sync;
+  assert.deepEqual(app.renders, ["tt123"]);
+  assert.deepEqual(streamHosts(), ["bravo"]);
+});
+
+for (const name of ["login", "approve"]) {
+  test("startup sync opens " + name + " once and leaves its active form alone", async t => {
+    const app = await openingAtBoot(t, { name });
+    const sync = app.reload();
+    await app.finish(1);
+    await sync;
+    assert.deepEqual(app.renders, [name]);
+    const later = app.reload();
+    await app.finish(2);
+    await later;
     await app.finish(0);
     await app.boot;
-    assert.equal(app.renders.length, change === "playback" || change === "no reload" ? 1 : 2);
-    if (change === "generation") await app.finish(2);
+    assert.deepEqual(app.renders, [name]);
+    assert.deepEqual(requests, []);
   });
 }
 

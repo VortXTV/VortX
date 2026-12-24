@@ -6,7 +6,7 @@ import type { Addon } from "./lib/types";
 import { loadInstalledAddons } from "./lib/store";
 import { actionOf, el } from "./lib/dom";
 import { clearProgress, removeFromLibrary, hideRail, clearHiddenRails, hiddenRailCount, setAccountWatchlist, nativeWatchlistItems } from "./lib/store";
-import { adoptWatchPath, hashFor, navigate, onRouteChange, parseRoute, type Route } from "./lib/router";
+import { adoptWatchPath, navigate, onRouteChange, parseRoute, type Route } from "./lib/router";
 import { editingKey } from "./lib/playerSeek";
 import { close as closePlayer, isPlayerOpen } from "./lib/player";
 import { isDesktop, primeTorrentServer, torrentsAvailable } from "./lib/desktop";
@@ -45,8 +45,8 @@ import { setReleaseAccount, setReleaseScope } from "./lib/usenetReleaseMemory";
 
 let addons: Addon[] = [];
 let addonReloadGeneration = 0;
-// A sync reload can open Detail before the first manifest read lets us subscribe to the router.
-let startup: { detail?: { generation: number; hash: string; scope: string } } | undefined = {};
+// The first current manifest load owns the initial route, even if it came from a sync reload.
+let startRouting: (() => void) | undefined;
 
 const APP_SHELL = `
   <a class="skip-link" href="#main">Skip to content</a>
@@ -101,7 +101,6 @@ function setDetailVisible(visible: boolean): void {
   if (!host) return;
   host.classList.toggle("active", visible);
   if (!visible) {
-    if (startup) startup.detail = undefined;
     host.innerHTML = "";
     closeDetail();
   }
@@ -197,7 +196,6 @@ async function renderRoute(route: Route): Promise<void> {
       const host = el("detail-host");
       if (!host) return;
       setDetailVisible(true);
-      if (startup) startup.detail = { generation: addonReloadGeneration, hash: hashFor(route), scope: activeScope() };
       await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id));
       return;
     }
@@ -210,6 +208,7 @@ async function reloadAddonsAndRender(preservePlayback = false, checked?: Addon):
   const loaded = await loadInstalledAddons(checked);
   if (generation !== addonReloadGeneration) return;
   addons = loaded;
+  if (startRouting) return startRouting();
   if (preservePlayback && isPlayerOpen()) return;
   const route = parseRoute();
   // An account pull can finish while Login owns a pending adoption/recovery surface.
@@ -430,18 +429,22 @@ async function start(): Promise<void> {
     discover();
   }
   const generation = ++addonReloadGeneration;
-  const initialAddons = await loadInstalledAddons();
-  if (generation === addonReloadGeneration) addons = initialAddons;
-  onRouteChange((route) => {
-    // Consume this only for the router's synchronous first notification. Real navigation always wins.
-    const initial = startup;
-    startup = undefined;
-    if (initial && isPlayerOpen()) return;
-    const detail = initial?.detail;
-    if (detail && route.name === "detail" && detail.generation === addonReloadGeneration &&
-        detail.scope === activeScope() && detail.hash === hashFor(route)) return;
-    void renderRoute(route);
-  });
+  const initialAddons = loadInstalledAddons();
+  startRouting = () => {
+    startRouting = undefined;
+    let first = true;
+    onRouteChange((route) => {
+      // The immediate subscription notification must not tear down active playback.
+      const initial = first;
+      first = false;
+      if (initial && isPlayerOpen()) return;
+      void renderRoute(route);
+    });
+  };
+  const loaded = await initialAddons;
+  if (generation !== addonReloadGeneration) return;
+  addons = loaded;
+  startRouting();
 }
 
 void start();
