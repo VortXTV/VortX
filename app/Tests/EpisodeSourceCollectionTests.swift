@@ -105,7 +105,9 @@ enum DiagnosticsLog {
 actor FetchProbe {
     var active = 0, peak = 0
     var starts: [String] = []
+    var timeouts: [String: TimeInterval] = [:]
     func fetch(_ source: StreamSource, episode: String, timeout: TimeInterval) async -> EpisodeSourceCollection.Reply {
+        timeouts[source.base] = timeout
         active += 1; peak = max(peak, active); starts.append(source.name)
         defer { active -= 1 }
         do { try await Task.sleep(for: .milliseconds(source.name == "0" ? 70 : 5)) } catch { return .failed }
@@ -559,8 +561,8 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         check(tvHome.contains("guard let fresh = preparedUpNextEntry") && tvHome.contains("fresh.choice == preparedChoice"),
               "same-owner late invalidation sends TV to Details with no stale presentation")
         let preparer = source("app/SourcesiOS/iOSNextEpisodePreparer.swift")
-        check((preparer.contains("sourceOwner.sources(for: video.id)") || preparer.contains("sourceOwner.providers(seriesID: context.seriesID, videoID: video.id)"))
-            && tv.contains("sourceOwner.providers(seriesID: (curMeta ?? meta)?.libraryId, videoID: next.id)"), "both preload lanes use the same exact-video native inventory as fallback")
+        check(preparer.contains("sourceOwner.providers(seriesID: context.seriesID, videoID: video.id, preferring: choice)")
+            && tv.contains("sourceOwner.providers(seriesID: (curMeta ?? meta)?.libraryId, videoID: next.id, preferring: choice)"), "both preload lanes use the same exact-video native inventory as fallback")
         let explicitLines = (player + tv + ios + source("app/SourcesTV/TVEpisodePanel.swift")).components(separatedBy: "\n")
             .filter { $0.contains("for: ") && $0.contains("videoId:") }
         check(explicitLines.count == 10 && explicitLines.allSatisfy { $0.contains("libraryId:") }, "every owned explicit episode binding carries its exact library identity")
@@ -571,6 +573,32 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
     @MainActor static func wantedAddonOutlivesBatch(_ check: (Bool, String) -> Void) async {
         let sources = ["Wanted", "R1", "R2"].map { (name: String) -> StreamSource in
             StreamSource(base: "https://late.invalid/\(name)", name: name)
+        }
+        let repeated = ["first", "watched"].map { id in
+            EpisodeSourceProvider(source: StreamSource(base: "https://late.invalid/" + id, name: "Wanted"),
+                                  videoID: "E8", streamID: "E8", metadataID: nil, matchesWatchedInstallation: id == "watched")
+        }
+        let exact = await EpisodeSourceCollection.rawGroups(providers: repeated, episodeID: "E8", wantedAddon: "wanted",
+            deadline: ProcessInfo.processInfo.systemUptime + 20, fetchBudget: 0.25, fetch: lateFetch(wanted: .milliseconds(600)))
+        check(exact.map(\.id) == [repeated[1].source.base],
+              "the watched installation gets the extra time even when an earlier installation has the same name")
+        let missing = await EpisodeSourceCollection.rawGroups(providers: [repeated[0]], episodeID: "E8", wantedAddon: "wanted",
+            deadline: ProcessInfo.processInfo.systemUptime + 20, fetchBudget: 0.25, fetch: lateFetch(wanted: .milliseconds(600)))
+        check(missing.isEmpty, "a missing watched installation cannot lend its extended deadline to a namesake")
+        for legacy in [true, false] {
+            var providers = repeated
+            if legacy {
+                for index in providers.indices { providers[index].matchesWatchedInstallation = nil }
+            }
+            let probe = FetchProbe()
+            _ = await EpisodeSourceCollection.rawGroups(providers: providers, episodeID: "E8", wantedAddon: "wanted",
+                deadline: ProcessInfo.processInfo.systemUptime + 20, wantedAddonReserve: nil,
+                fetch: { await probe.fetch($0, episode: $1, timeout: $2) })
+            let caps = await probe.timeouts
+            let sticky = NextEpisodePreparationBudget.stickyAddonRequestTimeout
+            check(caps[repeated[0].source.base] == (legacy ? sticky : NextEpisodePreparationBudget.addonRequestTimeout)
+                  && caps[repeated[1].source.base] == sticky,
+                  legacy ? "both label-only matches keep their in-batch timeout" : "only the watched installation gets the longer in-batch timeout")
         }
         let late = lateFetch(wanted: .milliseconds(900))
         _ = DiagnosticsLog.capture.drain()

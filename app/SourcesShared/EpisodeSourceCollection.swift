@@ -137,6 +137,8 @@ struct EpisodeSourceProvider: Sendable {
     let videoID: String
     let streamID: String?
     let metadataID: String?
+    /// Nil permits a label-only preference. A watched installation is exact even if its label is shared.
+    var matchesWatchedInstallation: Bool? = nil
 }
 
 /// An in-memory, task-scoped handoff, never a global cache or a PlayerEpisodeStream schema change.
@@ -275,7 +277,8 @@ enum EpisodeSourceCollection {
         // A snapshot is usable only for the title whose owner admitted this request.
         let exactProviders = providers.map {
             EpisodeSourceProvider(source: $0.source, videoID: $0.videoID, streamID: $0.streamID,
-                                  metadataID: $0.metadataID == seriesID ? $0.metadataID : nil)
+                                  metadataID: $0.metadataID == seriesID ? $0.metadataID : nil,
+                                  matchesWatchedInstallation: $0.matchesWatchedInstallation)
         }
         // Only the requested provider can use an extended deadline. Other providers and
         // auxiliary sources retain their ordinary settlement window.
@@ -354,7 +357,18 @@ enum EpisodeSourceCollection {
         let untilDeadline = deadline - ProcessInfo.processInfo.systemUptime
         let remaining = max(0, min(fetchBudget, untilDeadline))
         guard remaining > 0, !Task.isCancelled, !episodeID.isEmpty else { return [] }
-        let wantedIndex = wantedAddon.flatMap { wanted in providers.firstIndex { $0.source.name.caseInsensitiveCompare(wanted) == .orderedSame } }
+        let wantedIndex = wantedAddon.flatMap { wanted in
+            providers.firstIndex {
+                $0.matchesWatchedInstallation ?? ($0.source.name.caseInsensitiveCompare(wanted) == .orderedSame)
+            }
+        }
+        let requestCap: @Sendable (ResourceWork) -> TimeInterval = { request in
+            // Legacy choices identify a label only. Each namesake keeps its in-batch allowance,
+            // while only one provider can extend beyond the shared deadline.
+            let match = providers[request.providerIndex].matchesWatchedInstallation
+            return NextEpisodePreparationBudget.requestTimeout(addon: request.source.name,
+                wantedAddon: match == nil ? wantedAddon : (request.providerIndex == wantedIndex ? request.source.name : nil))
+        }
         let order = PreloadProviderRotation.order(count: providers.count, attemptSequence: attemptSequence,
             stride: NextEpisodePreparationBudget.providerRotationStride,
             prioritizedIndex: wantedIndex)
@@ -407,10 +421,10 @@ enum EpisodeSourceCollection {
             limit: max(1, NextEpisodePreparationBudget.addonConcurrencyLimit - windowWork.count),
             timeoutNanoseconds: UInt64(remaining * 1_000_000_000),
             operationTimeoutFor: { (request: ResourceWork) -> UInt64? in
-                UInt64(NextEpisodePreparationBudget.requestTimeout(addon: request.source.name, wantedAddon: wantedAddon) * 1_000_000_000)
+                UInt64(requestCap(request) * 1_000_000_000)
             }
         ) { (request: ResourceWork) async -> Reply? in
-            await perform(request, NextEpisodePreparationBudget.requestTimeout(addon: request.source.name, wantedAddon: wantedAddon))
+            await perform(request, requestCap(request))
         }
         let answered = Array(zip(batchWork, batchReplies)) + Array(zip(windowWork, await windowReplies))
         var groups = Array<CoreStreamSourceGroup?>(repeating: nil, count: providers.count)
@@ -433,7 +447,7 @@ enum EpisodeSourceCollection {
             if let wantedIndex {
                 let wantedReplies = answered.filter { (entry: (ResourceWork, Reply?)) -> Bool in entry.0.providerIndex == wantedIndex }
                     .map { (entry: (ResourceWork, Reply?)) -> Reply? in entry.1 }
-                let cap = NextEpisodePreparationBudget.requestTimeout(addon: providers[wantedIndex].source.name, wantedAddon: wantedAddon)
+                let cap = NextEpisodePreparationBudget.stickyAddonRequestTimeout
                 outcome = .classify(rows: groups[wantedIndex]?.streams.count ?? 0, replies: wantedReplies,
                                     cancelled: Task.isCancelled, cutByBatch: window == nil && remaining < cap)
             } else {

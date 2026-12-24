@@ -186,7 +186,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         if refind { DiagnosticsLog.log("binge", "no eligible Next source, re-finding once") }
         guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: seriesId, videoID: v.id,
             season: v.season, episode: v.episode, title: seriesName, indexSeasonFallback: defaultSeason,
-            providers: sourceOwner.providers(seriesID: seriesId, videoID: v.id), wantedAddon: wantedAddon,
+            providers: sourceOwner.providers(seriesID: seriesId, videoID: v.id, preferring: choice), wantedAddon: wantedAddon,
             deadline: deadline,
             isSignedIn: VortXSyncManager.shared.isSignedIn, refind: refind, isCurrent: admitted), admitted() else { return nil }
         let groups = preserveChosenRelease
@@ -7622,7 +7622,7 @@ struct iOSEpisodeStreams: View {
             guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: meta.id, videoID: v.id,
                 season: v.season, episode: v.episode, title: meta.name, indexSeasonFallback: season,
                 defaultVideoID: meta.behaviorHints?.defaultVideoId,
-                providers: sourceOwner.providers(seriesID: meta.id, videoID: v.id), wantedAddon: wantedAddon,
+                providers: sourceOwner.providers(seriesID: meta.id, videoID: v.id, preferring: choice), wantedAddon: wantedAddon,
                 deadline: deadline,
                 isSignedIn: VortXSyncManager.shared.isSignedIn, refind: refind, isCurrent: admitted), admitted() else { return nil }
             // A source selected automatically for a different episode must still match the watched release.

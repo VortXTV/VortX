@@ -6286,13 +6286,13 @@ struct TVPlayerView: View {
               let proof = EpisodeSourceOwner(core: core, account: account).watchedRelease(choice) else { return nil }
         let keepInstant = choice.keepsInstantSource || mountedInstant
         let target = pendingAdvance?.meta ?? curMeta
-        let eligible = proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil) { s in
+        let eligible = proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil, matchesTarget: { s in
             guard s != curSourceStream, !languageRejectedStreams.contains(s.id),
                   WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode),
                   !StreamRanking.continuityLanguageMismatch(s, desired: choice.audioLanguage),
                   let url = playableURL(for: s) else { return false }
             return url != curURL && !exhaustedURLs.contains(url)
-        }
+        })
         let remaining = StreamRanking.automaticEpisodeGroups(
             eligible, qualityFloor: choice.resolution, keepInstantSource: keepInstant, allowDebridResolution: false
         )
@@ -6561,7 +6561,7 @@ struct TVPlayerView: View {
                 }
                 guard admitted(), let groups = await EpisodeSourceCollection.collect(seriesID: m.libraryId, videoID: m.videoId,
                     season: m.season, episode: m.episode, title: m.name,
-                    providers: owner.providers(seriesID: m.libraryId, videoID: m.videoId), wantedAddon: choice.addon, deadline: deadline,
+                    providers: owner.providers(seriesID: m.libraryId, videoID: m.videoId, preferring: choice), wantedAddon: choice.addon, deadline: deadline,
                     isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return }
                 retainEpisodeSources(groups, titleID: m.libraryId, videoID: m.videoId, owner: owner)
                 refinding = false
@@ -12322,7 +12322,7 @@ struct TVPlayerView: View {
             }
             guard let groups = await EpisodeSourceCollection.collect(seriesID: current.libraryId, videoID: current.videoId,
                 season: current.season, episode: current.episode, title: current.name,
-                providers: owner.providers(seriesID: current.libraryId, videoID: current.videoId), wantedAddon: choice.addon, deadline: deadline,
+                providers: owner.providers(seriesID: current.libraryId, videoID: current.videoId, preferring: choice), wantedAddon: choice.addon, deadline: deadline,
                 isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return }
             if !groups.isEmpty {
                 retainEpisodeSources(groups, titleID: current.libraryId, videoID: current.videoId,
@@ -13342,7 +13342,7 @@ struct TVPlayerView: View {
                 }
                 if let groups = await EpisodeSourceCollection.collect(seriesID: m.libraryId, videoID: v.id,
                     season: v.season, episode: v.episode, title: m.name,
-                    providers: sourceOwner.providers(seriesID: m.libraryId, videoID: v.id), wantedAddon: choice?.addon,
+                    providers: sourceOwner.providers(seriesID: m.libraryId, videoID: v.id, preferring: choice), wantedAddon: choice?.addon,
                     deadline: resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: choice?.addon, ordinary: SourceSettlementPolicy.maximumWait),
                     isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: preparedSourcesCurrent),
                    preparedSourcesCurrent(), !groups.isEmpty {
@@ -13372,7 +13372,7 @@ struct TVPlayerView: View {
                 if refind { DiagnosticsLog.log("binge", "no eligible Next source, re-finding once") }
                 guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: m.libraryId, videoID: v.id,
                     season: v.season, episode: v.episode, title: m.name,
-                    providers: sourceOwner.providers(seriesID: m.libraryId, videoID: v.id), wantedAddon: wantedAddon,
+                    providers: sourceOwner.providers(seriesID: m.libraryId, videoID: v.id, preferring: choice), wantedAddon: wantedAddon,
                     deadline: deadline,
                     isSignedIn: VortXSyncManager.shared.isSignedIn, refind: refind, isCurrent: admitted), admitted() else { return nil }
                 retainEpisodeSources(settledGroups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner)
@@ -13723,14 +13723,14 @@ struct TVPlayerView: View {
         ) else { return }
         preloadPolicy = evaluated
 
-        let providers = sourceOwner.providers(seriesID: (curMeta ?? meta)?.libraryId, videoID: next.id)
+        let choice = continuityChoice
+        let providers = sourceOwner.providers(seriesID: (curMeta ?? meta)?.libraryId, videoID: next.id, preferring: choice)
         // Snapshot the main-actor @State continuity hints here (on the main actor) so the background
         // Task never reads them off-main; the heavy fetch + ranking stays off-main and only the @State
         // writes hop back to the main actor.
         let hint = curHint
         let binge = curBinge
         let pin = sourcePin                     // snapshot on-main; the background rank uses it (#15)
-        let choice = continuityChoice
         let sticky = choice?.source
         let nextID = next.id
         let nextSeason = next.season

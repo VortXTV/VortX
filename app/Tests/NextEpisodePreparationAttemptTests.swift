@@ -168,7 +168,7 @@ struct EpisodeSourceOwner: @unchecked Sendable {
         sources
     }
 
-    func providers(seriesID: String, videoID: String) -> [EpisodeSourceProvider] {
+    func providers(seriesID: String, videoID: String, preferring choice: SeriesSourceSticky.Choice?) -> [EpisodeSourceProvider] {
         []
     }
 }

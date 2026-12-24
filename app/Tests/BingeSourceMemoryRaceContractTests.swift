@@ -880,6 +880,24 @@ enum BingeSourceMemoryRaceContractTests {
         func fromChosen(_ rows: [CoreStream]) -> CoreStreamSourceGroup {
             CoreStreamSourceGroup(id: wanted, addon: "Same", streams: rows)
         }
+        let wrongInstall = CoreStreamSourceGroup(id: other, addon: "Same", streams: [watched])
+        let fixtureRows = [watched, contradiction, different, opaque, expired, smaller, foreign, unknownAudio, confirmed]
+        var diagnostics = ""
+        let declined = proof.groups([wrongInstall, fromChosen(fixtureRows)], directOnly: true, report: { diagnostics = $0 })
+        expect(declined.isEmpty && diagnostics == "input=10 installation=9 eligible=0 duplicate=2 release=1 resolution=1 foreignAudio=1 unprovenAudio=1 torrent=1 link=2",
+               "the selection log counts the first veto and contains only categories and totals")
+        let cached = proof.groups([fromChosen([confirmed, different])], cachedHashes: ["abcdef"], report: { diagnostics = $0 })
+        expect(cached.first?.streams == [confirmed] && diagnostics == "input=2 installation=2 eligible=1 release=1",
+               "a positive cache record is admitted with diagnostics enabled")
+        _ = proof.groups([fromChosen([confirmed, watched])], report: { diagnostics = $0 }, matchesTarget: { _ in false })
+        expect(diagnostics == "input=2 installation=2 eligible=0 cache=1 episode=1",
+               "unconfirmed cache and episode mismatch remain distinct")
+        let alternatives = (0..<62).map { index in
+            stream(#"{"url":"https://fixture.invalid/other\#(index).mkv","name":"2160p English","behaviorHints":{"bingeGroup":"other"}}"#)
+        }
+        let unavailable = proof.groups([fromChosen(alternatives)], report: { diagnostics = $0 })
+        expect(unavailable.isEmpty && diagnostics == "input=62 installation=62 eligible=0 release=62",
+               "a full add-on reply with no matching release produces a specific rejection count")
         let unnamed = stream(#"{"url":"https://fixture.invalid/q.mkv","name":"2160p BluRay English","behaviorHints":{"bingeGroup":"cut"}}"#)
         let wrongTeam = stream(#"{"url":"https://fixture.invalid/r.mkv","name":"2160p BluRay English","behaviorHints":{"bingeGroup":"cut","filename":"Show.S01E02.2160p.BluRay.x265-OTHER.mkv"}}"#)
         expect(fileProof.groups([fromChosen([unnamed, named])]).first?.streams == [named],
@@ -891,7 +909,7 @@ enum BingeSourceMemoryRaceContractTests {
         expect(fileProof.preparedRow(in: [fromChosen([unnamed, named])], url: URL(string: unnamed.url!)!,
                                      season: 1, episode: 2) == nil,
                "an older unlabelled URL cannot bypass a better identified sibling at handoff")
-        expect(fileProof.groups([fromChosen([unnamed, named])], directOnly: true) { $0 != named }.first?.streams == [unnamed],
+        expect(fileProof.groups([fromChosen([unnamed, named])], directOnly: true, matchesTarget: { $0 != named }).first?.streams == [unnamed],
                "an exhausted candidate cannot suppress the only available sibling on retry")
         let absoluteSource = namedFile("[Group-Raws] Show - 014v2 [2160p].mkv")
         let number = StreamRanking.episodeFile(absoluteSource).numberedFileKey
