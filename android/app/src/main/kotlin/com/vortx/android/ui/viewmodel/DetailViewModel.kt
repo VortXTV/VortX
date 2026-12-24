@@ -956,7 +956,11 @@ class DetailViewModel(
     // Only a mounted, manually browsed screen opts in. A queue or Quick Watch needs the
     // description first because an add-on may embed a higher-ranked release there.
     internal var browsingMovie = false
+    internal var moviePartyActive: (() -> Boolean)? = null
     private var movieCard: NativeCatalogRepository.MovieCard? = null
+    private val _manualMovieRowsOnly = MutableStateFlow(false)
+    internal val manualMovieRowsOnly = _manualMovieRowsOnly.asStateFlow()
+    private var previewRequest: SourceRequestFence.Token? = null
     private val sourceSettlement = MutableStateFlow(EpisodeSourceSettlement())
     private val partySettlement = MutableStateFlow<SourceRequestFence.Token?>(null)
     internal val partySettled = partySettlement.asStateFlow()
@@ -1693,7 +1697,7 @@ class DetailViewModel(
                     st.requestGeneration == token.generation &&
                     st.streamId == token.targetId &&
                     st.rankedForAudio(lastCtx?.prefs) &&
-                    (_serverProgress.value == null || sourceModel.matchesSourceInputs(st)) &&
+                    ((_serverProgress.value == null && previewRequest !== token) || sourceModel.matchesSourceInputs(st)) &&
                     acceptsDetailSourceSelection(
                         DetailSourceSelectionRevision(st.requestGeneration, _sourceAudioLanguageHint.value),
                         sourceSelectionRevision,
@@ -1704,6 +1708,7 @@ class DetailViewModel(
                     val visible = sourcePublicationBridge.rowsAheadOfAssembly(token, st, displayed)
                         ?: sourcePublicationBridge.visibleGroups(token, st.groups)
                     _streams.value = UiState.Success(visible)
+                    if (previewRequest === token && !_manualMovieRowsOnly.value) previewRequest = null
                     waitingForServerRank?.let { showServerProgress(it) }
                     val access = comparisonAccess
                     if (visible === st.groups && access != null && access.first == token.generation) {
@@ -1978,6 +1983,8 @@ class DetailViewModel(
             VortxRankingShadow.shared.mode()?.let { mode -> Triple(token.generation, access, mode) }
         }
         sourcePublicationBridge.clear()
+        _manualMovieRowsOnly.value = false
+        previewRequest = null
         sourceSelectionRevision = DetailSourceSelectionRevision(token.generation, _sourceAudioLanguageHint.value)
         // Install the witness before launch: an immediate cached source update may not suspend.
         randomEpisodePlayLease = randomPlay?.let {
@@ -2002,7 +2009,7 @@ class DetailViewModel(
                     NativeCatalogRepository.MoviePreview(name, allowed = {
                         // Release matching needs the approved title and year before freezing the ranking context.
                         browsingMovie && current() && sourcePrefs.titleMatchThreshold == 0 && !MediaServerRepository.hasServers
-                    }) { movieCard = it }
+                    }, allowPartial = { !choosingDownloadSource && moviePartyActive?.invoke() != true }) { movieCard = it }
                 }
                 val accepted = movieOpening.collect(META_WATCHDOG_MS, preview) { detail, updates ->
                     if (!current()) return@collect
@@ -2196,6 +2203,8 @@ class DetailViewModel(
         cancelPlaybackResolveForSourceTargetInvalidation()
         profileReloadJob?.cancel()
         sourcePublicationBridge.clear()
+        _manualMovieRowsOnly.value = false
+        previewRequest = null
         val invalidGeneration = sourceRequestFence.invalidate(profileId)
         dismissServerDownload()
         sourceSticky.onProfileChanged()
@@ -2304,21 +2313,26 @@ class DetailViewModel(
             pendingAutoPick -> sourceSticky.preference(id)?.addon
             else -> switchAddon
         }
-        if (contentId != null) {
-            torbox.refresh(imdb, season, episodeNum, request.generation)
-        } else {
-            torbox.reset(request.generation)
+        fun startContributors() {
+            if (contentId != null) torbox.refresh(imdb, season, episodeNum, request.generation)
+            else torbox.reset(request.generation)
+            if (detail?.hasEpisodeChoices == true || liveStation?.exclusive == true) communityJs.reset() else communityJs.refresh(
+                scope = viewModelScope,
+                imdbId = imdb,
+                mediaType = if (type == MediaType.SERIES) "tv" else "movie",
+                season = season,
+                episode = episodeNum,
+                requestGeneration = request.generation,
+            )
         }
+        // A manual preview cannot start optional lookups sooner or give them a head start in Watch ranking.
+        var awaitingMovieChoice = openingUpdates != null && openedWithMovieCard && movieCard?.manualRows == true
+        if (awaitingMovieChoice) {
+            torbox.reset(request.generation)
+            communityJs.reset()
+        } else startContributors()
         // Repository-owned source contexts carry the pool lane. The legacy frontend fetch stays dormant.
         singularity.reset(request.generation)
-        if (detail?.hasEpisodeChoices == true || liveStation?.exclusive == true) communityJs.reset() else communityJs.refresh(
-            scope = viewModelScope,
-            imdbId = imdb,
-            mediaType = if (type == MediaType.SERIES) "tv" else "movie",
-            season = season,
-            episode = episodeNum,
-            requestGeneration = request.generation,
-        )
         sourcePins.ensureLoaded()
         val ctx = buildContext(episodeId, contentId, request, advanceHint)
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
@@ -2369,6 +2383,10 @@ class DetailViewModel(
                         }
                     }
                     val progress = (repo as? NativeCatalogRepository)?.serverProgress(update.sourcePublicationId)
+                    if (awaitingMovieChoice && !update.manualMovieRowsOnly) {
+                        awaitingMovieChoice = false
+                        startContributors()
+                    }
                     val (servers, providers) = update.groups.partition { group -> group.streams.any { it.isMediaServer } }
                     // A description-only receipt must not replace ranked rows, cache badges
                     // or local contributions with the earlier, unchanged add-on response.
@@ -2396,6 +2414,10 @@ class DetailViewModel(
                     // contribution capture intentionally precedes viewer-only display filtering.
                     val displayContext = lastCtx?.takeIf { it.requestGeneration == request.generation } ?: ctx
                     val displayRaw = SourceListModel.displayGroups(raw, displayContext)
+                    if (awaitingMovieChoice) {
+                        previewRequest = request
+                        _manualMovieRowsOnly.value = true
+                    }
                     if (!update.selectionOnly) {
                         if (progress?.addonsUnavailable == true && raw.isEmpty() && servers.isEmpty()) {
                             // Retain the ordinary add-on error alongside any recoverable server.
@@ -2420,6 +2442,12 @@ class DetailViewModel(
                         if (providersChanged && raw.isNotEmpty()) {
                             runCacheCheck(raw, episodeId, season, episodeNum, request, ctx.contentId)
                         }
+                    }
+                    // Publish the rival's rows before enabling Watch. A rank started on
+                    // the preview cannot replace them while the new assembly is in flight.
+                    if (previewRequest === request && !awaitingMovieChoice) {
+                        _manualMovieRowsOnly.value = false
+                        if (sourceModel.matchesSourceInputs(sourceModel.state.value)) previewRequest = null
                     }
                     showServerProgress(progress?.copy(pending = progress.pending || !update.selectionReady,
                         canRetry = progress.canRetry && update.terminal))
@@ -2900,10 +2928,11 @@ class DetailViewModel(
         // repaint the list after the viewer has selected a new one.  Keep the current groups visible while
         // the coalesced SourceListModel rebuilds against the new context.
         val previousRequest = sourceRequestFence.currentToken()
-        val awaitingDescription = movieCard?.let { card ->
-            card.detail === (_meta.value as? UiState.Success)?.data && sourceLoadJob?.isActive == true &&
-                lastCtx?.requestGeneration == previousRequest?.generation
-        } == true
+        // Saving the title can replace the provisional card. The same request still owns
+        // the pending rival and watchdog, even when that card may no longer be enriched.
+        val pendingPreview = _manualMovieRowsOnly.value && previewRequest === previousRequest
+        val awaitingDescription = sourceLoadJob?.isActive == true && lastCtx?.requestGeneration == previousRequest?.generation &&
+            (pendingPreview || movieCard?.let { it.detail === (_meta.value as? UiState.Success)?.data } == true)
         if ((_serverProgress.value?.pending == true || awaitingDescription) && previousRequest != null &&
             sourceRequestFence.accepts(previousRequest, sourceSticky.currentProfileId()) && lastCtx != null) {
             // A language change only reorders rows. Keep the pending file or description lookup alive.
@@ -3823,7 +3852,7 @@ class DetailViewModel(
         playbackResolveJob?.cancel()
         val resolveLease = playbackResolveFence.begin(request, admission)
         if (userPlay && best.isUsenet) playbackResolveFence.allowStop(resolveLease)
-        val playAdmission = selectedProviderPlay(best.takeIf { userPlay && repo is NativeCatalogRepository && !isLivePlayback() }) {
+        val playAdmission = selectedProviderPlay(best.takeIf { (userPlay || delayedPlay != null) && repo is NativeCatalogRepository && !isLivePlayback() }) {
             providerPlayAdmission(userPlay || delayedPlay != null, actionOwner) {
                 canPublishPlaybackResolve(resolveLease) && (userPlay || delayedPlay?.invoke() == true)
             }
@@ -4168,13 +4197,15 @@ class DetailViewModel(
     /// published groups directly before the first assembly lands. Null when no sources resolved yet. Drives
     /// the hero Watch button's enabled state.
     fun bestSource(): StreamSource? {
+        if (_manualMovieRowsOnly.value) return null
         if (_serverProgress.value?.pending == true) return null
         if ((_meta.value as? UiState.Success)?.data?.hasEpisodeChoices == true) return null
         val request = sourceRequestFence.currentToken()
         val groups = sourcePublicationBridge.visibleGroups(request, (_streams.value as? UiState.Success)?.data.orEmpty())
         val assembled = sourceModel.state.value.let { state ->
             // The coalescer may still hold its pre-invalidation best until the raw-input rebuild lands.
-            if (sourcePublicationBridge.isRevoked(request) || !state.rankedForAudio(lastCtx?.prefs))
+            if (sourcePublicationBridge.isRevoked(request) || !state.rankedForAudio(lastCtx?.prefs) ||
+                (previewRequest != null && previewRequest === request && !sourceModel.matchesSourceInputs(state)))
                 state.copy(best = null) else state
         }
         val ranked = bestSourceForCurrentRequest(assembled, request, groups) { currentGroups ->

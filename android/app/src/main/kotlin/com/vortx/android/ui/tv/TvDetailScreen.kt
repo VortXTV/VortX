@@ -195,9 +195,13 @@ fun TvDetailScreen(
     focusWatchWhenReady: Boolean = false,
     partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
 ) {
-    DisposableEffect(viewModel, autoWatch) {
+    DisposableEffect(viewModel, autoWatch, partyRoom) {
         viewModel.browsingMovie = !autoWatch
-        onDispose { viewModel.browsingMovie = false }
+        viewModel.moviePartyActive = partyRoom?.session?.let { it::activeRoom }
+        onDispose {
+            viewModel.browsingMovie = false
+            viewModel.moviePartyActive = null
+        }
     }
     val metaState by viewModel.meta.collectAsStateWithLifecycle()
     val streamsState by viewModel.streams.collectAsStateWithLifecycle()
@@ -400,7 +404,8 @@ private fun TvDetailContent(
         TvSeriesWatchAction(viewModel, detail, onManualAction)
     } else null
     val initialFocus = remember(detail.id) { TvDetailInitialFocus(preferWatch = focusWatchWhenReady) }
-    val hasSources = !detail.hasEpisodeChoices && (streamsState as? UiState.Success)?.data?.any { it.streams.isNotEmpty() } == true
+    val manualMovieRowsOnly by viewModel.manualMovieRowsOnly.collectAsStateWithLifecycle()
+    val hasSources = !manualMovieRowsOnly && !detail.hasEpisodeChoices && (streamsState as? UiState.Success)?.data?.any { it.streams.isNotEmpty() } == true
     val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
     val watchEnabled = hasSources && playback !is Playback.Resolving && serverProgress?.pending != true
     val hasTrailer = detail.hasManualTrailer

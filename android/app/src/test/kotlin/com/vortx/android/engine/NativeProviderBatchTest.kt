@@ -1,7 +1,11 @@
 package com.vortx.android.engine
 
+import com.vortx.android.data.StreamLoadUpdate
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.PlaybackContext
+import com.vortx.android.model.SourceInstallation
+import com.vortx.android.model.StreamGroup
+import com.vortx.android.model.StreamSource
 import com.vortx.android.model.Episode
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -11,6 +15,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.last
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -949,7 +955,7 @@ class NativeProviderBatchTest {
 
     private fun movieSession(transport: VortxResourceTransport, kids: Boolean = false,
                              runtime: VortxRuntimeBindings = NativeSearchBatchTest.Runtime(),
-                             onlyIMDbStreams: Boolean = false): VortxNativeSession {
+                             onlyIMDbStreams: Boolean = false, secondProvider: Boolean = false): VortxNativeSession {
         val store = NativeSearchBatchTest.Store()
         val scope = VortxAccountScope("movie-fixture", "owner")
         VortxNativeSession.open(scope, "Owner", runtime, store, transport, true).close()
@@ -965,6 +971,13 @@ class NativeProviderBatchTest {
         val value = JSONObject().put("transportUrl", endpoint).put("flags", JSONObject()).put("manifest", manifest)
         val records = JSONObject().put(endpoint, JSONObject().put("addedAt", 1).put("removedAt", 0)
             .put("valueAt", 1).put("value", value))
+        if (secondProvider) {
+            val other = addon(1).transportUrl
+            val record = JSONObject(records.getJSONObject(endpoint).toString()).put("addedAt", 2)
+            record.getJSONObject("value").put("transportUrl", other).getJSONObject("manifest")
+                .put("id", "p1").put("name", "Other")
+            records.put(other, record)
+        }
         state.getJSONObject("nativeSync").getJSONObject("addons").put("owner", JSONObject()
             .put("records", records).put("order", JSONObject().put("ids", JSONArray())))
         store.value = state.toString()
@@ -1154,6 +1167,131 @@ class NativeProviderBatchTest {
         assertTrue(state.rankedForAudio(french.copy()))
         assertFalse(state.rankedForAudio(french.copy(audioLanguages = listOf("ja", "fr"))))
         assertFalse(state.rankedForAudio(defaults))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `a replacement or expired viewer cannot release an earlier manual preview at the movie deadline`() = runTest {
+        val replies = Channel<StreamLoadUpdate>(Channel.UNLIMITED)
+        val shown = mutableListOf<StreamLoadUpdate>()
+        var current = true
+        val work = launch {
+            replies.receiveAsFlow().untilMovieChoice({ 12_000L - testScheduler.currentTime }, { current })
+                .collect { shown += it }
+        }
+        val link = StreamSource("one", "Provider", "Fixture", url = "https://cdn.invalid/one.mkv",
+            nativePlaybackToken = "bound", sourceInstallation = SourceInstallation())
+        val partial = StreamLoadUpdate(listOf(StreamGroup("Provider", listOf(link))), 1, 4, false,
+            selectionReady = false, manualMovieRowsOnly = true)
+        replies.send(partial)
+        testScheduler.advanceTimeBy(8_000L)
+        val mixed = listOf(link, link.copy(sourceInstallation = null), link.copy(nativePlaybackToken = null),
+            link.copy(isMediaServer = true), link.copy(communityJsTransport = true), link.copy(url = null, nzbUrl = "nzb"),
+            link.copy(isTorrent = true), link.copy(externalUrl = "https://other.invalid/"))
+        val newer = partial.copy(loaded = 2, groups = listOf(StreamGroup("Provider", mixed)))
+        replies.send(newer)
+        testScheduler.advanceTimeBy(3_999L)
+        assertEquals(listOf(partial, partial.copy(loaded = 2)), shown)
+        testScheduler.advanceTimeBy(1L)
+        testScheduler.runCurrent()
+        // Unblocking Watch is distinct from claiming all stream providers settled.
+        assertEquals(newer.copy(manualMovieRowsOnly = false), shown.last())
+        assertEquals(3, shown.size)
+        replies.close()
+        work.join()
+
+        for (settled in listOf(true, false)) {
+            val events = Channel<StreamLoadUpdate>(Channel.UNLIMITED)
+            val observed = mutableListOf<StreamLoadUpdate>()
+            current = true
+            val collector = launch {
+                events.receiveAsFlow().untilMovieChoice({ 12_000L }, { current }).collect { observed += it }
+            }
+            events.send(partial)
+            testScheduler.runCurrent()
+            val winner = newer.copy(manualMovieRowsOnly = false, selectionReady = true)
+            if (settled) events.send(winner) else current = false
+            events.close()
+            collector.join()
+            assertEquals(if (settled) listOf(partial, winner) else listOf(partial), observed)
+        }
+    }
+
+    @Test fun `a manual direct movie row can play while both descriptions and the preferred stream are held`() = runBlocking {
+        val transport = Transport(setOf(registryId(0)), 3, holdFirstResource = "meta")
+        movieSession(transport, secondProvider = true).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val opening = checkNotNull(repo.movieOpening("tt1234567", "owner"))
+            val preview = NativeCatalogRepository.MoviePreview("Catalogue", { true }) { assertTrue(it.manualRows) }
+            var tapped: String? = null
+            var settled = false
+            try {
+                withTimeout(3_000L) {
+                    assertTrue(opening.collect(8_000L, preview) { detail, updates ->
+                        assertEquals("Catalogue", detail?.name)
+                        updates.collect { update ->
+                            val rows = update.groups.flatMap { it.streams }
+                            if (tapped == null) {
+                                assertTrue(transport.entered.await(2, TimeUnit.SECONDS))
+                                assertTrue(update.manualMovieRowsOnly)
+                                assertFalse(update.selectionReady)
+                                assertFalse(update.terminal)
+                                val row = rows.single()
+                                tapped = checkNotNull(row.nativePlaybackToken)
+                                assertEquals("https://cdn.invalid/${registryId(1)}.mkv", repo.resolve(row, null).getOrThrow().url)
+                                transport.release.countDown()
+                            }
+                            if (update.selectionReady) {
+                                assertFalse(update.manualMovieRowsOnly)
+                                assertEquals(listOf(registryId(0), registryId(1)), rows.map { it.title })
+                                assertEquals(tapped, rows.last().nativePlaybackToken)
+                                settled = true
+                            }
+                        }
+                    })
+                }
+                assertTrue(settled)
+                assertEquals(4, transport.calls.get())
+            } finally { transport.release.countDown() }
+        }
+    }
+
+    @Test fun `declining partial rows preserves the original settled preview with both descriptions still held`() = runBlocking {
+        val transport = Transport(setOf(registryId(0)), 1)
+        val descriptions = CountDownLatch(1)
+        val gated = object : VortxResourceTransport by transport {
+            override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
+                if (JSONObject(requestJson).getJSONObject("request").getString("resource") == "meta")
+                    check(descriptions.await(5, TimeUnit.SECONDS))
+                return transport.load(requestJson, cancellation)
+            }
+        }
+        movieSession(gated, secondProvider = true).use { session ->
+            val opening = checkNotNull(NativeCatalogRepository { session }.movieOpening("tt1234567", "owner"))
+            var declined = false
+            val preview = NativeCatalogRepository.MoviePreview("Catalogue", { true }, allowPartial = {
+                declined = true
+                transport.release.countDown()
+                false
+            }) { assertFalse(it.manualRows) }
+            try {
+                withTimeout(3_000L) {
+                    assertTrue(opening.collect(8_000L, preview) { detail, updates ->
+                        assertTrue(declined)
+                        assertEquals("Catalogue", detail?.name)
+                        updates.collect { update ->
+                            assertTrue(update.selectionReady)
+                            assertFalse(update.manualMovieRowsOnly)
+                            assertEquals(2, update.groups.size)
+                            descriptions.countDown()
+                        }
+                    })
+                }
+                assertEquals(4, transport.calls.get())
+            } finally {
+                transport.release.countDown()
+                descriptions.countDown()
+            }
+        }
     }
 
     @Test fun `settled movie sources can play before metadata and keep one owner resume and title`() = runBlocking {

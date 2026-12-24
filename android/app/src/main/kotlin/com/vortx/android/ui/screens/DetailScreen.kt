@@ -222,13 +222,14 @@ internal fun AutoWatchWhenReady(
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
+    val manualMovieRowsOnly by viewModel.manualMovieRowsOnly.collectAsStateWithLifecycle()
     val tryPlay by rememberUpdatedState {
         val current = viewModel.playback.value
         if (current !is Playback.Resolving && current !is Playback.Ready &&
             viewModel.meta.value is UiState.Success && viewModel.bestSource() != null && onAutoWatchConsumed()
         ) play()
     }
-    LaunchedEffect(viewModel, metaState, streamsState, resolving, serverProgress?.pending) {
+    LaunchedEffect(viewModel, metaState, streamsState, manualMovieRowsOnly, resolving, serverProgress?.pending) {
         if (!resolving && metaState is UiState.Success) tryPlay()
     }
     LaunchedEffect(viewModel, lifecycle) {
@@ -281,12 +282,17 @@ fun DetailScreen(
     partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
     onPartyTitle: ((MetaItem) -> Unit)? = null,
 ) {
-    DisposableEffect(viewModel, autoWatch) {
+    DisposableEffect(viewModel, autoWatch, partyRoom) {
         viewModel.browsingMovie = !autoWatch
-        onDispose { viewModel.browsingMovie = false }
+        viewModel.moviePartyActive = partyRoom?.session?.let { it::activeRoom }
+        onDispose {
+            viewModel.browsingMovie = false
+            viewModel.moviePartyActive = null
+        }
     }
     val metaState by viewModel.meta.collectAsStateWithLifecycle()
     val streamsState by viewModel.streams.collectAsStateWithLifecycle()
+    val manualMovieRowsOnly by viewModel.manualMovieRowsOnly.collectAsStateWithLifecycle()
     val releaseMemory by viewModel.releaseMemory.collectAsStateWithLifecycle()
     val playback by viewModel.playback.collectAsStateWithLifecycle()
     val usenetWait by viewModel.usenetWatchWait.collectAsStateWithLifecycle()
@@ -794,7 +800,7 @@ fun DetailScreen(
                     ActionsCluster(
                         m = m.data,
                         primaryEpisode = viewModel.primaryEpisode(),
-                        watchEnabled = viewModel.bestSource() != null && !resolving,
+                        watchEnabled = !manualMovieRowsOnly && viewModel.bestSource() != null && !resolving,
                         resolving = resolving,
                         stopWaiting = usenetWait?.takeIf { resolving }?.let { wait ->
                             { viewModel.stopWaitingForUsenet(wait); Unit }
@@ -810,7 +816,7 @@ fun DetailScreen(
                             if (selectedEpisodeId == null) viewModel.primaryEpisode()?.first
                             else m.data.videos.firstOrNull { it.id == selectedEpisodeId },
                         )?.takeIf { onPlayDownloaded != null }?.let { record -> { playDownloaded(record) } },
-                        playFromStartEnabled = !m.data.hasEpisodeChoices && viewModel.resumeAvailable() && !resolving,
+                        playFromStartEnabled = !manualMovieRowsOnly && !m.data.hasEpisodeChoices && viewModel.resumeAvailable() && !resolving,
                         onPlayFromStart = { beginManualPlayback { viewModel.playBest(fromStart = true) } },
                         onToggleSources = { if (onAutoWatchCancelled()) sourcesOpen = !sourcesOpen },
                         onToggleLibrary = viewModel::toggleLibrary,

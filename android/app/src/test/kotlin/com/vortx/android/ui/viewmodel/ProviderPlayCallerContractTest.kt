@@ -18,7 +18,7 @@ class ProviderPlayCallerContractTest {
         assertTrue(row.contains("if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick,"))
         assertTrue(row.contains("serverStartMs = requestedServerStart(manualPick, false, startPositionOverrideMs)"))
         val hero = vm.substringAfter("private fun playBest(").substringBefore("private suspend fun resolveBestViaFailover(")
-        assertTrue(hero.contains("selectedProviderPlay(best.takeIf { userPlay && repo is NativeCatalogRepository && !isLivePlayback() }) {"))
+        assertTrue(hero.contains("selectedProviderPlay(best.takeIf { (userPlay || delayedPlay != null) && repo is NativeCatalogRepository && !isLivePlayback() }) {"))
         assertTrue(hero.contains("userPlay: Boolean = false"))
         assertTrue(hero.contains("providerPlayAdmission(userPlay || delayedPlay != null, actionOwner)"))
         assertTrue(hero.contains("canPublishPlaybackResolve(resolveLease) && (userPlay || delayedPlay?.invoke() == true)"))
