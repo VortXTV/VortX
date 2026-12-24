@@ -25,6 +25,7 @@ enum VortxLegacyWatchedMigrationTests {
 
     static func main() async throws {
         try await capturesAndMergesFreshOwnerEvidence()
+        try await replaysLargeSharedAccount()
         try await rejectsCancellationAfterFetchReturnsSuccess()
         try await savedOnlyLibraryNeedsNoBitmapLookups()
         try await enforcesSourceRowIndexArchiveBoundary()
@@ -99,6 +100,62 @@ enum VortxLegacyWatchedMigrationTests {
             _ = try row.videoIDs(accountID: "account-a", profileID: ownerID, sourceSHA256: digest(changedDocument),
                 verifiedStreamingUID: nil, locator: locator, metaID: "tt2934286", bitmap: bitmap)
         }
+    }
+
+    private static func replaysLargeSharedAccount() async throws {
+        let row: Object = ["id": "tt2934286", "type": "series", "name": "Series", "watched": bitmap]
+        let source: Object = ["vortx": [
+            "library": [row], "byProfile": [sharedID.uuidString: ["library": [row]]],
+            "addons": [addon(url: catalogURL, manifest: manifest)]
+        ], "future": String(repeating: "x", count: 5 * 1024 * 1024 + 128 * 1024)]
+        let document = try JSONSerialization.data(withJSONObject: source, options: [.sortedKeys, .withoutEscapingSlashes])
+        check(document.count > 5 * 1024 * 1024 && document.count < 21 * 1024 * 1024 / 4,
+              "Authenticated plaintext can exceed the separate file limit within the sealed cloud budget")
+        let profiles = [ownerID, sharedID]
+        let waiting = try await VortxLegacyWatchedMigration.prepare(accountID: "account-a", ownerProfileID: ownerID,
+            document: document, profileIDs: profiles, isCurrent: { true }) { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        let pending = try waiting.pendingArchives
+        check(pending.count == 2 && waiting.rows.isEmpty && Set(waiting.unresolved.map(\.profileID)) == Set(profiles),
+              "Both shared profiles retain offline bitmaps without guessing episodes")
+        let fetched = Locked([UUID]())
+        let completed = try await retryPending(pending) { request in
+            fetched.modify { $0.append(request.scope.profileID) }
+            return .init(request: request, raw: metadata())
+        }
+        check(completed.archives.count == 2 && completed.unresolved.isEmpty && fetched.value.sorted() == profiles.sorted(),
+              "Each original profile gets one metadata retry")
+        let replay = try await VortxLegacyWatchedMigration.prepare(accountID: "account-a", ownerProfileID: ownerID,
+            document: document, profileIDs: profiles, archivedEvidence: completed.archives, isCurrent: { true }) { _ in
+            preconditionFailure("Cold replay must not request metadata")
+        }
+        check(replay.rows.count == 2 && replay.archives == completed.archives, "Both original receipts replay exactly")
+        for (index, profile) in profiles.enumerated() {
+            let locator: LegacyWatchedBitfieldMigrationEvidence.SourceRowLocator = index == 0
+                ? .authenticatedOwnerLibrary(index: 0) : .authenticatedProfileLibrary(index: 0)
+            let ids = try replay.rows[index].videoIDs(accountID: "account-a", profileID: profile,
+                sourceSHA256: digest(document), verifiedStreamingUID: nil, locator: locator, metaID: "tt2934286", bitmap: bitmap)
+            check(ids == episodeIDs, "Each recovered bitmap remains bound to the original source and profile")
+        }
+        try await expectStale("changed retained source") {
+            _ = try VortxLegacyWatchedMigration.replay(completed.archives[0], accountID: "account-a",
+                profileID: ownerID, ownerProfileID: ownerID, verifiedStreamingUID: nil,
+                sourceDocument: document + Data([0x20]), isCurrent: { true })
+        }
+        let standalone = try LegacyWatchedBitfieldMigrationEvidence.Scope(
+            accountID: "account-a", profileID: ownerID, ownerProfileID: ownerID)
+        await expectFailure("the standalone evidence API keeps its smaller source cap") {
+            try LegacyWatchedBitfieldMigrationEvidence.validateSource(scope: standalone, source: document,
+                rowLocator: .authenticatedOwnerLibrary(index: 0))
+        }
+        var contaminated = source
+        contaminated["unrelated"] = ["api_key": "synthetic"]
+        let unsafe = try JSONSerialization.data(withJSONObject: contaminated)
+        await expectFailure("large shared source with a credential carrier") {
+            _ = try await prepare(document: unsafe) { _ in preconditionFailure("Credential-bearing source requested metadata") }
+        }
+        print("Large shared bitmaps: owner and child pending, original metadata retry and exact offline replay passed")
     }
 
     private static func coldArchiveReplayIsBoundAndNetworkFree() async throws {

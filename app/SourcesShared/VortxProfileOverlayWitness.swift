@@ -113,8 +113,15 @@ enum VortxProfileOverlayWitness {
             guard text("id", row) != nil, mediaType(row) != nil else { return 0 }
             return 1 + columns(row, library)
         }
-        func event(_ row: Value) -> Int {
-            guard mediaType(row) != nil, text("metaId", row) != nil, text("videoId", row) != nil else { return 0 }
+        func event(_ row: Value, contextKey: String? = nil) -> Int {
+            guard let type = mediaType(row), let metaID = text("metaId", row) else { return 0 }
+            // Both baseline and native movie rows can omit the video ID. A present
+            // value must always be valid, and native contexts also have an exact key.
+            let unit: String
+            if type == "movie", member("videoId", of: row) == nil { unit = metaID }
+            else if let videoID = text("videoId", row) { unit = videoID }
+            else { return 0 }
+            if let contextKey, !contextKey.utf8.elementsEqual(unit.utf8) { return 0 }
             return 1 + columns(row, events)
         }
         func rows(_ value: Value?, _ count: (Value) -> Int) -> Int {
@@ -146,8 +153,8 @@ enum VortxProfileOverlayWitness {
             }
         }
         for bucket in profiles(member("watches", of: native)) {
-            for (key, row) in pairs(member("contexts", of: bucket)) where text("videoId", row) == key {
-                count += event(row)
+            for (key, row) in pairs(member("contexts", of: bucket)) {
+                count += event(row, contextKey: key)
             }
             for (key, row) in pairs(member("log", of: bucket)) where validID(key) {
                 guard case .number? = member("resume_ms", of: row) else { continue }
@@ -155,7 +162,7 @@ enum VortxProfileOverlayWitness {
             }
         }
         for bucket in profiles(member("libraries", of: baseline)) { count += rows(member("items", of: bucket), title) }
-        for bucket in profiles(member("watches", of: baseline)) { count += rows(bucket, event) }
+        for bucket in profiles(member("watches", of: baseline)) { count += rows(bucket) { event($0) } }
         return count
     }
 
