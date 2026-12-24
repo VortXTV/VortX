@@ -115,6 +115,7 @@ class PlayerBrowserDeviceTest {
     @Test fun touchRevealsOnlyTheTappedEpisodeBeforePlay() {
         mount()
         compose.onNodeWithText("S2 E1").assertIsDisplayed()
+        compose.onNodeWithText("S1 E10").assertIsNotDisplayed()
         compose.onNodeWithText("Preview 11 has five words…").assertDoesNotExist()
         compose.onNodeWithText("S2 E1").performClick()
         compose.onNodeWithText("Preview 11 has five words…").assertIsDisplayed()
@@ -129,6 +130,7 @@ class PlayerBrowserDeviceTest {
 
     @Test fun remoteLeftRightDownReconcealsAndSeasonJumpIsNotPlay() {
         mount(tv = true)
+        compose.onNodeWithText("S1 E10").assertIsNotDisplayed()
         compose.onNodeWithText("Preview 11 has five words…").assertIsDisplayed()
         press(Key.DirectionLeft)
         compose.onNodeWithText("S1 E10").assertIsDisplayed()

@@ -310,7 +310,9 @@ internal fun PlayerBrowseDrawer(
                         }
                         Text(heading, Modifier.padding(start = 18.dp, bottom = 8.dp), color = Color.White,
                             fontSize = if (tv) 18.sp else 16.sp, fontWeight = FontWeight.SemiBold)
-                        LazyRow(state = horizontal, contentPadding = PaddingValues(horizontal = 18.dp),
+                        // Keep the previous card outside the viewport when Next is at the leading edge.
+                        LazyRow(modifier = Modifier.padding(start = 18.dp), state = horizontal,
+                            contentPadding = PaddingValues(end = 18.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             items(ids, key = { it }) { id ->
                                 val cell = BrowseFocus(row, id)
