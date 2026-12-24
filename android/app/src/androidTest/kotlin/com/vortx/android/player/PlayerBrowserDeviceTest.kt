@@ -43,12 +43,17 @@ class PlayerBrowserDeviceTest {
     private var closing = false
     private var admitted = true
 
-    private fun mount(tv: Boolean = false, movie: Boolean = false, extras: PlayerBrowseTitles = titles) {
+    private fun mount(
+        tv: Boolean = false,
+        movie: Boolean = false,
+        extras: PlayerBrowseTitles = titles,
+        episodes: PlayerBrowseIndex = index,
+    ) {
         val detail = if (movie) show.copy(type = MediaType.MOVIE, videos = emptyList()) else show
         var showing by mutableStateOf(true)
         compose.setContent {
             if (showing) PlayerBrowseDrawer(
-                detail, if (movie) PlayerBrowseIndex(emptyList(), null, 0) else index, extras, emptyMap(),
+                detail, if (movie) PlayerBrowseIndex(emptyList(), null, 0) else episodes, extras, emptyMap(),
                 null, true, tv, Color.Yellow, { admitted }, { played = it.id }, { opened = it.id },
                 { closing = true; showing = false },
             )
@@ -93,6 +98,18 @@ class PlayerBrowserDeviceTest {
         compose.onNode(isFocused()).assertIsDisplayed()
         compose.onRoot().performKeyInput { pressKey(Key.DirectionDown) }
         compose.runOnIdle { assertEquals("browse", opened) }
+    }
+
+    @Test fun finaleCanLeadTheRowAndStillMoveBack() {
+        mount(tv = true, episodes = PlayerBrowseIndex.build(show, "item-29", null, null))
+        val heading = compose.onNodeWithText("Episodes").getUnclippedBoundsInRoot()
+        val last = compose.onNodeWithText("S3 E10", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(heading.left.value, last.getUnclippedBoundsInRoot().left.value, 1f)
+        compose.onNodeWithText("Preview 30 has five words…").assertIsDisplayed()
+        press(Key.DirectionLeft)
+        compose.onNodeWithText("Preview 29 has five words…").assertIsDisplayed()
+        compose.onNodeWithText("Preview 30 has five words…").assertDoesNotExist()
+        assertNull(played)
     }
 
     @Test fun touchRevealsOnlyTheTappedEpisodeBeforePlay() {

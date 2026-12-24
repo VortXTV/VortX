@@ -22,11 +22,11 @@ struct PlayerBrowserView: View {
                         #if !os(tvOS)
                         .onTapGesture(perform: close)
                         #endif
-                    drawer(snapshot)
-                        .frame(maxWidth: .infinity, maxHeight: max(210, frame.size.height * 0.72))
+                    drawer(snapshot, width: frame.size.width)
+                        .frame(maxWidth: .infinity, maxHeight: min(frame.size.height, max(286, frame.size.height * 0.72)))
                         .background(
                             LinearGradient(colors: [.black.opacity(0.8), .black.opacity(0.97)],
-                                           startPoint: .top, endPoint: .bottom).ignoresSafeArea(edges: .bottom)
+                                           startPoint: .top, endPoint: .bottom).ignoresSafeArea(edges: [.horizontal, .bottom])
                         )
                 }
                 .frame(width: frame.size.width, height: frame.size.height)
@@ -43,7 +43,7 @@ struct PlayerBrowserView: View {
         }
     }
 
-    private func drawer(_ snapshot: PlayerBrowseMenu) -> some View {
+    private func drawer(_ snapshot: PlayerBrowseMenu, width: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             #if !os(tvOS)
             HStack {
@@ -61,7 +61,7 @@ struct PlayerBrowserView: View {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: snapshot.remote ? 28 : 20) {
                         if !snapshot.policy.episodes.isEmpty {
-                            rail(.episodes, "Episodes", snapshot.policy.episodes.count, snapshot)
+                            rail(.episodes, "Episodes", snapshot.policy.episodes.count, snapshot, viewport: width)
                         }
                         if snapshot.policy.seasons.count > 1 {
                             rail(.seasons, "Seasons", snapshot.policy.seasons.count, snapshot)
@@ -120,9 +120,12 @@ struct PlayerBrowserView: View {
 
     private func inset(_ snapshot: PlayerBrowseMenu) -> CGFloat { snapshot.remote ? 66 : 18 }
 
-    private func rail(_ row: Row, _ heading: String, _ count: Int, _ snapshot: PlayerBrowseMenu) -> some View {
+    private func rail(_ row: Row, _ heading: String, _ count: Int, _ snapshot: PlayerBrowseMenu,
+                      viewport: CGFloat = 0) -> some View {
         let active = snapshot.policy.focus.flatMap { $0.row == row ? $0 : nil }
         let first = row == .episodes ? snapshot.policy.episodeStart : nil
+        // Allow Next to lead the row even when it's the last episode.
+        let trailing = max(inset(snapshot), viewport - inset(snapshot) - PlayerBrowseTile.episodeWidth(remote: snapshot.remote))
         return VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: heading).font(.headline).accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, inset(snapshot))
@@ -135,8 +138,17 @@ struct PlayerBrowserView: View {
                         }
                     }
                     .padding(.vertical, 5)
-                    .padding(.horizontal, inset(snapshot))
+                    .padding(.trailing, trailing)
                 }
+                .clipped()
+                .padding(.leading, inset(snapshot))
+                #if !os(tvOS)
+                .simultaneousGesture(DragGesture(minimumDistance: 14).onChanged { _ in
+                    if row == .episodes && menu?.policy.focus?.row == row {
+                        focus(nil, in: snapshot)
+                    }
+                })
+                #endif
                 .onAppear {
                     if let index = first { horizontal.scrollTo(Cell(row: row, index: index), anchor: .leading) }
                     else if snapshot.remote, let active { horizontal.scrollTo(active) }
@@ -240,13 +252,15 @@ struct PlayerBrowserView: View {
 }
 
 private struct PlayerBrowseTile: View {
+    static func episodeWidth(remote: Bool) -> CGFloat { remote ? 308 : 178 }
+
     let snapshot: PlayerBrowseMenu
     let cell: PlayerBrowsePolicy.Cell
 
     var body: some View {
         let isEpisode = cell.row == .episodes
         let wide = snapshot.remote
-        let width: CGFloat = isEpisode ? (wide ? 308 : 178) : (wide ? 162 : 108)
+        let width: CGFloat = isEpisode ? Self.episodeWidth(remote: wide) : (wide ? 162 : 108)
         let height = isEpisode ? width * 9 / 16 : width * 1.5
         let selected = snapshot.policy.focus == cell
         let hidden = isEpisode && snapshot.policy.concealed(cell.index)
@@ -288,9 +302,13 @@ private struct PlayerBrowseTile: View {
                 .lineLimit(isEpisode || season != nil ? 1 : 2)
                 .foregroundStyle(active || season != nil && season == snapshot.policy.activeSeason ? Theme.Palette.accent : .white)
             if isEpisode {
-                Text(verbatim: snapshot.caption(cell))
+                // LazyHStack measures the first card. Empty Text would collapse
+                // the caption slot and clip the focused preview on later cards.
+                let caption = snapshot.caption(cell)
+                Text(verbatim: caption.isEmpty ? "\u{00a0}" : caption)
                     .font(wide ? .caption : .footnote)
                     .lineLimit(2, reservesSpace: true)
+                    .fixedSize(horizontal: false, vertical: true)
                     .foregroundStyle(.white.opacity(0.85))
             }
         }

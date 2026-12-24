@@ -329,19 +329,23 @@ internal fun PlayerBrowseDrawer(
                                     else -> item?.poster
                                 }
                                 val caption = if (ep == null || hidden) "" else PlayerBrowseText.teaser(ep.overview)
-                                BrowserCard(
-                                    label = when {
-                                        ep != null -> "S" + ep.season + " E" + ep.episode
-                                        row == BrowseRow.SEASONS -> "Season " + id
-                                        else -> item?.name.orEmpty()
-                                    }, art = art, tv = tv, episode = ep != null, caption = caption, score = score,
-                                    active = (ep != null && id == index.current) ||
-                                        (row == BrowseRow.COLLECTION && id == extras.collection?.currentPartId),
-                                    selectedSeason = row == BrowseRow.SEASONS && id == season?.toString(),
-                                    accent = accent, hidden = hidden, focused = cell == focus,
-                                    onFocus = { if (it) focusOn(cell) else if (deliberate == cell) focusOn(null) },
-                                    onClick = { pick(cell) },
-                                )
+                                // The last episode can lead the row without stretching its hit target.
+                                val slot = if (ep != null && id == ids.last()) Modifier.fillParentMaxWidth() else Modifier
+                                Box(slot) {
+                                    BrowserCard(
+                                        label = when {
+                                            ep != null -> "S" + ep.season + " E" + ep.episode
+                                            row == BrowseRow.SEASONS -> "Season " + id
+                                            else -> item?.name.orEmpty()
+                                        }, art = art, tv = tv, episode = ep != null, caption = caption, score = score,
+                                        active = (ep != null && id == index.current) ||
+                                            (row == BrowseRow.COLLECTION && id == extras.collection?.currentPartId),
+                                        selectedSeason = row == BrowseRow.SEASONS && id == season?.toString(),
+                                        accent = accent, hidden = hidden, focused = cell == focus,
+                                        onFocus = { if (it) focusOn(cell) else if (deliberate == cell) focusOn(null) },
+                                        onClick = { pick(cell) },
+                                    )
+                                }
                             }
                         }
                     }
