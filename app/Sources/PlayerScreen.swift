@@ -3332,6 +3332,7 @@ struct PlayerScreen: View {
     private let maxRecoverySeconds: Double = 150
     // Mid-playback stall recovery: a watchdog reloads / hops when the position freezes while NOT
     // buffering or paused (the black-screen / hard-stall case), bounded so a dead source still errors.
+    @State private var trailerVideoProgress = TrailerVideoProgress<PlayerLoadToken>()
     @State private var stallWatchdog: Task<Void, Never>?
     @State private var lastObservedTime = -1.0
     @State private var stalledTicks = 0
@@ -5085,6 +5086,7 @@ struct PlayerScreen: View {
                 let d = event.seconds
                 updateWatchedDwell(with: event)
                 guard d.isFinite, d >= 0 else { return }
+                if isTrailer, handleTrailerVideoStall(event) { return }
                 // An earlier request can echo its destination during a new seek. A thumb
                 // preview may move immediately, but this clock also drives history and Next.
                 if event.mpvSeekSettlement != nil && !event.positionSettled { return }
@@ -7166,6 +7168,7 @@ struct PlayerScreen: View {
     /// path passes `false` so its bounded count keeps counting down toward the overlay.
     private func retryLoad(resetAutoRetries: Bool = true) {
         guard playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+        if isTrailer, deferTrailerRetry({ retryLoad(resetAutoRetries: resetAutoRetries) }) { return }
         let mountedRef = pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef
         if !resetAutoRetries, decodedQualityGateApplies, !isLive, downloadedPlayback == nil,
            mountedRef == nil, !curIsTorrent, !WatchedRelease.admitsDirectURL(curURL ?? url) {
@@ -8206,6 +8209,52 @@ struct PlayerScreen: View {
         return true
     }
 
+    /// A split trailer can advance its audio clock without drawing video. Nudge
+    /// this mount once, then use the existing trailer-only failure path.
+    private func handleTrailerVideoStall(_ event: PlayerTimePositionEvent) -> Bool {
+        guard isTrailer, let mpv = coordinator.player as? MPVMetalViewController,
+              let count = mpv.trailerDrawableCount(for: event.loadToken) else { return false }
+        let active = hasStartedPlaying && !playbackExited && !loadFailed && !reconnecting
+            && !isPaused && !playbackDeadlineClock.isPaused && !buffering && !scrubbing
+            && !switchingEpisode && !showWatchParty && playerBrowser == nil
+            && panel == nil && !stillWatchingPrompt && !showShare && !castOwnsPlayback
+            && watchPartyScenePhase == .active && pendingLibmpvResumeSeek == nil
+            && postFrameResumeSeekWatchdogTarget == nil && event.transportSettled
+            && (duration <= 0 || event.seconds < duration - 2)
+        switch trailerVideoProgress.observe(owner: event.loadToken, seconds: event.seconds,
+                                           drawables: count, uptime: ProcessInfo.processInfo.systemUptime,
+                                           active: active) {
+        case .waiting, .moving:
+            return false
+        case .recover where isSeekable:
+            DiagnosticsLog.log("player", "trailer video stalled with advancing playhead, resyncing")
+            mpv.seek(to: event.seconds)
+        case .recover, .stop:
+            mpv.parkAfterTerminalFailure(owner: event.loadToken)
+            _ = hopToNextSource(reason: "trailer video stalled")
+        }
+        return true
+    }
+
+    private func deferTrailerRetry(stall: TrailerStallRetry? = nil,
+                                   _ retry: @escaping @MainActor () -> Void) -> Bool {
+        guard isTrailer, let mpv = coordinator.player as? MPVMetalViewController else { return false }
+        return mpv.deferTrailerRetryIfNeeded(video: curURL ?? url, audio: audioSidecarURL) { [weak mpv] ready in
+            guard let mpv, coordinator.player === mpv, !playbackExited,
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+            if let stall, !stall.stillNeeded(
+                at: currentTime,
+                active: watchPartyScenePhase == .active && hasStartedPlaying && !loadFailed
+                    && !switchingEpisode && pendingAdvance == nil,
+                paused: isPaused || playbackDeadlineClock.isPaused,
+                seeking: scrubbing || pendingLibmpvResumeSeek != nil
+                    || postFrameResumeSeekWatchdogTarget != nil
+            ) { return }
+            if ready { retry() }
+            else { _ = hopToNextSource(reason: "trailer transport unavailable") }
+        }
+    }
+
     /// Watch for a hard stall after playback has started. Both a silent frozen surface and visible buffering
     /// need a bounded recovery owner. Buffering gets a longer allowance so an ordinary short network pause is
     /// not mistaken for a wedged player. Disabled for live, whose reconnect path owns recovery separately.
@@ -8422,6 +8471,14 @@ struct PlayerScreen: View {
     }
 
     private func recoverFromStall(localNNTPStarvation: Bool = false) {
+        if isTrailer {
+            guard !playbackExited, !isPaused, !playbackDeadlineClock.isPaused, !scrubbing,
+                  watchPartyScenePhase == .active, hasStartedPlaying, !loadFailed, !switchingEpisode,
+                  pendingAdvance == nil, pendingLibmpvResumeSeek == nil, postFrameResumeSeekWatchdogTarget == nil else { return }
+            if deferTrailerRetry(stall: TrailerStallRetry(position: currentTime), {
+                recoverFromStall(localNNTPStarvation: localNNTPStarvation)
+            }) { return }
+        }
         guard !playbackExited, !isPaused, !playbackDeadlineClock.isPaused, !scrubbing,
               pendingAdvance == nil, hasStartedPlaying, !loadFailed else { return }
         #if os(iOS) || os(macOS)
@@ -8488,6 +8545,16 @@ struct PlayerScreen: View {
         firstFrameRenderedAt = nil; pendingLibmpvResumeSeek = nil   // fresh mount: no deferred resume seek from the outgoing mount
         cancelPostFrameResumeSeekWatchdog()
         curURL = liveMountURL()   // self-heal a drifted embedded-server port before replaying the mount
+        if isTrailer, coordinator.player is MPVMetalViewController {
+            guard loadRetryIntoPlayer(curURL ?? url, headers: curHeaders, live: false, resumeTarget: resume,
+                                      recoveryOwner: audioRecoveryOwner, audioRecoveryOwner: audioRecoveryOwner) != nil else {
+                midPlayFailureResume = resume
+                _ = hopToNextSource(reason: "trailer retry rejected")
+                return
+            }
+            startLoadTimeout()
+            return
+        }
         let issuedToken = loadIntoPlayer(
             curURL ?? url, headers: curHeaders, live: isLive,
             reusing: recoveryToken, resumeOrigin: resume, preservingAbandonedResume: true,

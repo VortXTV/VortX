@@ -1197,6 +1197,7 @@ struct TVPlayerView: View {
     // Mid-playback stall recovery: a watchdog reloads the stream in place when the
     // position freezes while NOT buffering or paused (the black-screen / hard-stall
     // case), bounded so a genuinely dead source still falls through to the overlay.
+    @State private var trailerVideoProgress = TrailerVideoProgress<PlayerLoadToken>()
     @State private var stallWatchdog: Task<Void, Never>?
     /// Exact AVPlayer-item ownership captured when the post-first-frame watchdog starts observing. A
     /// same-token fresh-item transaction advances this generation, so a delayed watchdog can never recover a
@@ -2834,6 +2835,7 @@ struct TVPlayerView: View {
                 let d = event.seconds
                 updateWatchedDwell(with: event)
                 guard d.isFinite, d >= 0 else { return }
+                if isTrailer, handleTrailerVideoStall(event) { return }
                 // An earlier request can echo its destination during a new seek. A thumb
                 // preview may move immediately, but this clock also drives history and Next.
                 if event.mpvSeekSettlement != nil && !event.positionSettled { return }
@@ -7480,7 +7482,8 @@ struct TVPlayerView: View {
     /// the cache and must never be confused with a source that cannot sustain delivery.
     private func recordRapidBufferingStartIfEligible() {
         let now = ProcessInfo.processInfo.systemUptime
-        guard hasStartedPlaying,
+        // Trailers have one recovery owner. This shortcut cannot wait on a cold proxy.
+        guard !isTrailer, hasStartedPlaying,
               !leftPlayback, !scrubbing, !playbackDeadlineClock.isPaused, pendingAdvance == nil,
               firstFrameRenderedAt != nil,
               coordinator.player is MPVMetalViewController,
@@ -7526,6 +7529,52 @@ struct TVPlayerView: View {
                 loadErrorMsg = "Playback kept running out of buffered data on this source."
                 presentTerminalLoadFailure()
             }
+        }
+    }
+
+    /// A split trailer can advance its audio clock without drawing video. Nudge
+    /// this mount once, then use the existing trailer-only failure path.
+    private func handleTrailerVideoStall(_ event: PlayerTimePositionEvent) -> Bool {
+        guard isTrailer, let mpv = coordinator.player as? MPVMetalViewController,
+              let count = mpv.trailerDrawableCount(for: event.loadToken) else { return false }
+        let active = hasStartedPlaying && !leftPlayback && !loadFailed && !reconnecting
+            && !isPaused && !playbackDeadlineClock.isPaused && !buffering && !scrubbing
+            && !switchingEpisode && !showWatchParty && playerBrowser == nil
+            && !showOptions && !showStats && !stillWatching && inFlightSeekTarget == nil
+            && watchPartyScenePhase == .active && pendingLibmpvResumeSeek == nil
+            && postFrameResumeSeekWatchdogTarget == nil && event.transportSettled
+            && (duration <= 0 || event.seconds < duration - 2)
+        switch trailerVideoProgress.observe(owner: event.loadToken, seconds: event.seconds,
+                                           drawables: count, uptime: ProcessInfo.processInfo.systemUptime,
+                                           active: active) {
+        case .waiting, .moving:
+            return false
+        case .recover where isSeekable:
+            DiagnosticsLog.log("player", "trailer video stalled with advancing playhead, resyncing")
+            mpv.seek(to: event.seconds)
+        case .recover, .stop:
+            mpv.parkAfterTerminalFailure(owner: event.loadToken)
+            _ = hopToNextSource(reason: "trailer video stalled")
+        }
+        return true
+    }
+
+    private func deferTrailerRetry(stall: TrailerStallRetry? = nil,
+                                   _ retry: @escaping @MainActor () -> Void) -> Bool {
+        guard isTrailer, let mpv = coordinator.player as? MPVMetalViewController else { return false }
+        return mpv.deferTrailerRetryIfNeeded(video: curURL ?? url, audio: audioSidecarURL) { [weak mpv] ready in
+            guard let mpv, coordinator.player === mpv, !leftPlayback,
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+            if let stall, !stall.stillNeeded(
+                at: currentTime,
+                active: watchPartyScenePhase == .active && hasStartedPlaying && !loadFailed
+                    && !switchingEpisode && pendingAdvance == nil,
+                paused: isPaused || playbackDeadlineClock.isPaused,
+                seeking: scrubbing || pendingLibmpvResumeSeek != nil || inFlightSeekTarget != nil
+                    || postFrameResumeSeekWatchdogTarget != nil
+            ) { return }
+            if ready { retry() }
+            else { _ = hopToNextSource(reason: "trailer transport unavailable") }
         }
     }
 
@@ -8086,6 +8135,15 @@ struct TVPlayerView: View {
     }
 
     private func recoverFromStall(stalledTicksAtRecovery: Int) {
+        if isTrailer {
+            guard !leftPlayback, !isPaused, !playbackDeadlineClock.isPaused, !scrubbing,
+                  watchPartyScenePhase == .active, hasStartedPlaying, !loadFailed, !switchingEpisode,
+                  pendingAdvance == nil, pendingLibmpvResumeSeek == nil, postFrameResumeSeekWatchdogTarget == nil,
+                  inFlightSeekTarget == nil else { return }
+            if deferTrailerRetry(stall: TrailerStallRetry(position: currentTime), {
+                recoverFromStall(stalledTicksAtRecovery: stalledTicksAtRecovery)
+            }) { return }
+        }
         if let avPlayer = coordinator.player as? AVPlayerEngineController,
            let expectedItemGeneration = avStallWatchdogItemGeneration {
             let action = avPlayer.recoverFreshItemForProvenSurfaceStall(
@@ -10434,6 +10492,7 @@ struct TVPlayerView: View {
     /// auto-retry path passes `false` so its bounded count keeps counting down toward the overlay.
     private func retryLoad(resetAutoRetries: Bool = true) {
         guard playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+        if isTrailer, deferTrailerRetry({ retryLoad(resetAutoRetries: resetAutoRetries) }) { return }
         let mountedRef = pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef
         if !resetAutoRetries, decodedQualityGateApplies, !isCurrentLiveStream, downloadedPlayback == nil,
            mountedRef == nil, !curIsTorrent, !WatchedRelease.admitsDirectURL(curURL ?? url) {
@@ -10464,6 +10523,11 @@ struct TVPlayerView: View {
             // selections and first-frame state remain authoritative until a replacement is accepted.
             DiagnosticsLog.log("playback", "retry load refused: retaining current surface")
             return
+        }
+        if isTrailer, resume.isFinite, resume > 0 {
+            // Trailer mounts intentionally omit mpv's start option. maybeResume owns this seek.
+            resumeSeconds = resume
+            resumeIsMidPlayRecovery = true
         }
         if resetAutoRetries { autoRetryCount = 0; reconnecting = false; bufferGraceUsed = 0; lastBufferedAtWatchdog = -1; recoveryDeadline?.cancel(); recoveryDeadline = nil }
         pendingAudioReapply = audioChoice
@@ -15133,7 +15197,8 @@ struct TVPlayerView: View {
         let shortResumeAdmitted = TVLocalNNTPShortResumePolicy.admits(
             target: r, duration: duration, ownedTarget: localNNTPShortResume?.target,
             ownerMatches: localNNTPShortResume?.owner == coordinator.player?.activeLoadToken)
-        guard r > 5 || shortResumeAdmitted, midPlayRecovery || r < duration - 10 else {
+        guard r > 5 || shortResumeAdmitted || (isTrailer && midPlayRecovery && r > 0 && r < duration),
+              midPlayRecovery || r < duration - 10 else {
             if coordinator.player?.ownsEditionResumeOrigin(seconds: r) == true {
                 coordinator.player?.seek(to: 0) // keep the fresh-play trivial/near-end rule
             }

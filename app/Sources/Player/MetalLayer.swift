@@ -152,6 +152,15 @@ class MetalLayer: CAMetalLayer {
     // unlike the previous drawable which MoltenVK may recycle inside super.nextDrawable().
     // All fields protected by captureLock (VO thread vs main thread).
     private let captureLock = NSLock()
+    private var acquiredDrawables: UInt64 = 0
+
+    // A successful acquisition is evidence of Metal output activity. tvOS does not
+    // expose presentedTime. Reuse the capture lock, without work on the UI thread.
+    var drawableGeneration: UInt64 {
+        captureLock.lock(); defer { captureLock.unlock() }
+        return acquiredDrawables
+    }
+
     private var captureCommandQueue: MTLCommandQueue?
     private var captureScaler: MPSImageBilinearScale?
     private var captureTexture: MTLTexture?
@@ -247,6 +256,7 @@ class MetalLayer: CAMetalLayer {
         guard let d else { return nil }
 
         captureLock.lock()
+        acquiredDrawables &+= 1
         let leaseToken = captureDelivery == nil ? nil : captureLeaseState.acquire()
         let delivery = leaseToken == nil ? nil : captureDelivery
         if delivery != nil {

@@ -993,6 +993,23 @@ final class MPVMetalViewController: PlatformViewController {
     /// admitted into mpv.
     private var trailerPreparationGeneration: UInt64 = 0
     private var trailerPreparationTask: Task<Void, Never>?
+    private var trailerOutputOwner: PlayerLoadToken?
+
+    /// A time-pos sample alone can belong to the audio sidecar. Require a live
+    /// video track and a mounted layer before attributing drawables to this file.
+    func trailerDrawableCount(for owner: PlayerLoadToken) -> UInt64? {
+        guard mpv != nil, isViewLoaded, view.window != nil, activeLoadToken == owner,
+              callbackLoadToken(requiresLoadedFile: true) == owner else { return nil }
+        #if os(macOS)
+        guard view.window?.occlusionState.contains(.visible) == true else { return nil }
+        #endif
+        if trailerOutputOwner != owner {
+            guard getInt("video-params/w") > 0 else { return 0 }
+            trailerOutputOwner = owner
+        }
+        return metalLayer.drawableGeneration
+    }
+
     private static let seekEOFRecoveryTimeoutSeconds: TimeInterval = 12
     nonisolated var activeLoadToken: PlayerLoadToken? {
         loadTokenLock.lock(); defer { loadTokenLock.unlock() }
@@ -2086,7 +2103,7 @@ final class MPVMetalViewController: PlatformViewController {
         let context = MPVNativeHandle(handle: mpv, queue: queue)
         native.update { $0.context = context }
         let relay = WakeupRelay(self, context: context,
-            coalescesPreviewWakeups: startMuted && loopPlayback)
+            coalescesPreviewWakeups: startMuted && (loopPlayback || previewAudio))
         context.install(relay)
 
         setupNotification()
@@ -2241,6 +2258,32 @@ final class MPVMetalViewController: PlatformViewController {
         // controller may still be using the shared native listener.
         VXTrailerProxy.shared.release(owner: owner)
         trailerProxyOwnerID = nil
+    }
+
+    private static func needsTrailerProxy(video: URL, audio: URL?) -> Bool {
+        (video.host?.contains("googlevideo") == true && !YouTubeDirectResolver.isManifestURL(video))
+            || audio?.host?.contains("googlevideo") == true
+    }
+
+    /// Backgrounding invalidates the listener even if its controller survives.
+    /// Rebind before a retry mutates the UI. Never replace a file after a synchronous
+    /// caller already rejected its not-yet-admitted token.
+    func deferTrailerRetryIfNeeded(video: URL, audio: URL?,
+                                    completion: @escaping @MainActor (Bool) -> Void) -> Bool {
+        guard Self.needsTrailerProxy(video: video, audio: audio) else { return false }
+        guard let owner = ensureTrailerProxyOwnerID() else { completion(false); return true }
+        guard !VXTrailerProxy.shared.isReady(for: owner) else { return false }
+        retirePendingTrailerPreparation()
+        let generation = trailerPreparationGeneration
+        let token = activeLoadToken
+        trailerPreparationTask = Task { @MainActor [weak self] in
+            _ = await VXTrailerProxy.shared.prepare(video: video, audio: audio, owner: owner)
+            guard let self, !Task.isCancelled, self.trailerPreparationGeneration == generation,
+                  self.activeLoadToken == token else { return }
+            self.trailerPreparationTask = nil
+            completion(VXTrailerProxy.shared.isReady(for: owner))
+        }
+        return true
     }
 
     private func ensureTrailerProxyOwnerID() -> UInt64? {
@@ -2642,16 +2685,18 @@ final class MPVMetalViewController: PlatformViewController {
             requestedLoadStartOrigin = nil
             return PlexMultipartPlayback.load(url, on: self, origin: start, live: live, headers: headers, sidecar: audioSidecar)
         }
-        let isGoogleVideo = { (u: URL?) in u?.host?.contains("googlevideo") ?? false }
-        let needsTrailerProxy =
-            (isGoogleVideo(url) && !YouTubeDirectResolver.isManifestURL(url)) ||
-            isGoogleVideo(audioSidecar)
+        let needsTrailerProxy = Self.needsTrailerProxy(video: url, audio: audioSidecar)
         if needsTrailerProxy {
             requestedFinalTransportOrigin = nil
             retirePendingTrailerPreparation()
             let issuedToken = PlayerLoadToken()
             let generation = trailerPreparationGeneration
             guard let owner = ensureTrailerProxyOwnerID() else { return issuedToken }
+            if let prepared = VXTrailerProxy.shared.prepareIfReady(video: url, audio: audioSidecar, owner: owner) {
+                return loadFile(url, headers: headers, live: live, audioSidecar: audioSidecar,
+                                reusing: nil, preservingSeekEOFRecovery: false,
+                                preparedTrailer: prepared, preissuedToken: issuedToken)
+            }
             trailerPreparationTask = Task { @MainActor [weak self] in
                 let prepared = await VXTrailerProxy.shared.prepare(video: url, audio: audioSidecar, owner: owner)
                 guard let self, !Task.isCancelled,
@@ -6768,6 +6813,12 @@ final class MPVMetalViewController: PlatformViewController {
     }
     #endif
 
+    /// Check the applied setting, since an ambient audio session may refuse the request.
+    var trailerSoundEnabled: Bool {
+        startMuted && previewAudio && diagnosticFlag("mute") == false
+            && (diagnosticInt("audio-params/samplerate") ?? 0) > 0
+    }
+
     /// Mute / unmute the live audio output (mpv `mute`) without disturbing the `volume` level.
     func setMuted(_ muted: Bool) {
         guard muted || !startMuted || previewAudio else { return }
@@ -7369,6 +7420,7 @@ final class MPVMetalViewController: PlatformViewController {
     /// Keep Retry usable. Destroying the core here would make a fresh load a no-op.
     func parkAfterTerminalFailure(owner: PlayerLoadToken) {
         guard activeLoadToken == owner, mpv != nil else { return }
+        retirePendingTrailerPreparation()
         let paused = requestedPauseIntent
         seekEOFTerminalPark.park(owner: owner, pausedIntent: paused)
         seekEOFRecoveryTimeout?.cancel(); seekEOFRecoveryTimeout = nil

@@ -51,12 +51,14 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
     func makeUIViewController(context: Context) -> MPVMetalViewController { makeController(context) }
     func updateUIViewController(_ controller: MPVMetalViewController, context: Context) {}
     static func dismantleUIViewController(_ controller: MPVMetalViewController, coordinator: Coordinator) {
+        if coordinator.muted, coordinator.player === controller { coordinator.onPropertyChange = nil }
         controller.stop()
     }
     #elseif canImport(AppKit)
     func makeNSViewController(context: Context) -> MPVMetalViewController { makeController(context) }
     func updateNSViewController(_ controller: MPVMetalViewController, context: Context) {}
     static func dismantleNSViewController(_ controller: MPVMetalViewController, coordinator: Coordinator) {
+        if coordinator.muted, coordinator.player === controller { coordinator.onPropertyChange = nil }
         controller.stop()
     }
     #endif

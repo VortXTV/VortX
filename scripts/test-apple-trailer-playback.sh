@@ -1,0 +1,89 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p app/build
+dir=$(mktemp -d app/build/trailer-playback.XXXXXX)
+trap 'rm -rf "$dir"' EXIT
+
+python3 - <<'WIRING'
+from pathlib import Path
+root = Path("app")
+controller = (root / "Sources/Player/MPVMetalViewController.swift").read_text()
+load = controller[controller.index("if needsTrailerProxy {"):]
+park = controller.split("func parkAfterTerminalFailure(owner:", 1)[1].split("func takeLateOpenGrace", 1)[0]
+assert "retirePendingTrailerPreparation()" in park, "a parked load must retire its deferred retry"
+assert park.index("activeLoadToken == owner") < park.index("retirePendingTrailerPreparation()")
+assert "prepareIfReady(" in load, "an active trailer retry must report synchronous admission"
+assert load.index("prepareIfReady(") < load.index("trailerPreparationTask = Task")
+assert 'network-timeout", "30"' in controller
+for path in ["SourcesTV/TVInHeroTrailerView.swift", "SourcesiOS/InHeroTrailerView.swift"]:
+    preview = (root / path).read_text()
+    assert "loop: window == nil && volume == nil" in preview
+    assert "MPVProperty.endFileEof" in preview
+    assert "TrailerBackdropPlayingKey.self" in preview
+    assert "trailerVideoProgress.observe(" in preview
+    moving = preview.split("case .moving:", 1)[1].split("case .recover:", 1)[0]
+    assert "trailerSoundEnabled" in moving, "audio readiness can change after first output"
+surface = (root / "Sources/Player/MPVMetalPlayerView.swift").read_text()
+assert surface.count("coordinator.onPropertyChange = nil") >= 2, "preview teardown releases the old callback"
+tv = (root / "SourcesTV/TVPlayerView.swift").read_text()
+rapid = tv.split("func recordRapidBufferingStartIfEligible()", 1)[1].split("let action =", 1)[0]
+assert "!isTrailer" in rapid, "a trailer must not bypass proxy admission on a rapid buffering burst"
+retry = tv.split("func retryLoad(resetAutoRetries:", 1)[1].split("startLoadTimeout()", 1)[0]
+assert retry.index("guard issuedToken != nil") < retry.index("resumeSeconds = resume")
+assert "resumeIsMidPlayRecovery = true" in retry
+
+phone = (root / "Sources/PlayerScreen.swift").read_text()
+recovery = phone.split("func recoverFromStall(localNNTPStarvation:", 1)[1].split("private func showEngineNotice", 1)[0]
+assert "guard loadRetryIntoPlayer(" in recovery, "a trailer reload needs the acknowledged seek path"
+assert 'midPlayFailureResume = resume' in recovery, "a later manual Retry keeps the failed target"
+assert 'hopToNextSource(reason: "trailer retry rejected"' in recovery, "refusal must retire the spinner"
+for path in ["SourcesTV/TVPlayerView.swift", "Sources/PlayerScreen.swift"]:
+    player = (root / path).read_text()
+    assert "candidateToken == player.activeLoadToken" in player
+    assert "trailerVideoProgress.observe(" in player
+    assert "guard isTrailer" in player
+    delayed = player.split("func deferTrailerRetry(", 1)[1].split("if ready { retry() }", 1)[0]
+    assert "stall.stillNeeded" in delayed and "watchPartyScenePhase == .active" in delayed
+    assert "scrubbing" in delayed and "isPaused" in delayed
+    assert "deferTrailerRetry(stall: TrailerStallRetry(position: currentTime)" in player
+
+WIRING
+
+xcrun swiftc -j 2 -swift-version 6 -warnings-as-errors -parse-as-library \
+    app/SourcesShared/TrailerPlaybackPolicy.swift app/SourcesShared/VXTrailerProxy.swift \
+    app/Tests/TrailerPlaybackPolicyTests.swift -o "$dir/fixture"
+"$dir/fixture"
+
+# Compile the production Objective-C range validator in the same translation unit.
+cat app/Sources/Player/VXTrailerNetworkOwner.m > "$dir/check-window.m"
+cat >> "$dir/check-window.m" <<'OBJC'
+
+#include <assert.h>
+
+int main(void) {
+    @autoreleasepool {
+        double attempts = (double)VXTrailerMaxWindowAttempts;
+        assert(attempts * VXTrailerWindowTimeout +
+               VXTrailerWindowRetryBaseDelay * attempts * (attempts - 1) / 2 < 30.0);
+        // A query range can return 200 with no Content-Range. HTTP 206 must prove its offset.
+        assert(VXTrailerWindowMatches(200, nil, @"video/mp4", 64, 64, 127, 200));
+        assert(VXTrailerWindowMatches(200, nil, @"audio/mp4", 8, 192, 199, 200));
+        assert(VXTrailerWindowMatches(206, @"bytes 64-127/200", nil, 64, 64, 127, 200));
+        assert(VXTrailerWindowMatches(206, @"bytes 64-94/200", nil, 31, 64, 127, 200));
+        assert(!VXTrailerWindowMatches(200, nil, @"text/html", 64, 64, 127, 200));
+        assert(!VXTrailerWindowMatches(200, nil, nil, 200, 64, 127, 200));
+        assert(!VXTrailerWindowMatches(200, nil, nil, 63, 64, 127, 200));
+        assert(!VXTrailerWindowMatches(206, nil, nil, 64, 64, 127, 200));
+        assert(!VXTrailerWindowMatches(206, @"bytes 0-63/200", nil, 64, 64, 127, 200));
+        assert(!VXTrailerWindowMatches(206, @"bytes 64-127/300", nil, 64, 64, 127, 200));
+        assert(!VXTrailerWindowMatches(206, @"bytes 64-127/200", nil, 63, 64, 127, 200));
+        assert(!VXTrailerWindowMatches(403, nil, nil, 64, 64, 127, 200));
+        assert(!VXTrailerWindowMatches(200, nil, nil, 0, 64, 127, 200));
+    }
+}
+OBJC
+xcrun clang -fobjc-arc -fblocks -Werror -Iapp/Sources/Player \
+    "$dir/check-window.m" -framework Foundation -framework Network -o "$dir/check-window"
+"$dir/check-window"
+echo "Trailer window validation, retries and Apple playback wiring passed"
