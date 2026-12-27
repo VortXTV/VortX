@@ -40,7 +40,7 @@ test("oldest and latest compare real publication instants across languages, use 
   const sameTime = { ...last, key: "q".repeat(11), iso_639_1: "fr" };
   assert.equal(choose([sameTime, last], "latest"), last.key);
   assert.equal(choose(rows, "latest"), last.key);
-  assert.equal(choose(rows, "latest", true), teaser.key);
+  assert.equal(choose(rows, "latest", true), first.key);
   assert.equal(choose(rows, "oldest", true), first.key);
   const undated = [video("u"), video("j", "yesterday")];
   assert.equal(choose(undated, "latest"), undated[0].key);
@@ -50,11 +50,16 @@ test("oldest and latest compare real publication instants across languages, use 
 
 test("restricted previews reject adverts, vertical clips, invalid ids and misleading names without relaxing the filter", async () => {
   const { selectAutoplayTrailer } = await import("./autoplayTrailer.ts");
-  const imax = { ...teaser, name: "IMAX Official Teaser" };
+  const imax = { ...first, name: "IMAX Official Teaser" };
   assert.equal(selectAutoplayTrailer([imax], { ...prefs, trailerAutoplayTeasersOnly: true }, "en"), imax.key);
-  const candidates = [null, 1, { ...teaser, key: "bad?payload" }, last, { ...first, name: "Teaserish" },
+  const named = { ...teaser, type: "Trailer", name: "Official_Teaser_2" };
+  assert.equal(selectAutoplayTrailer([first, named], { ...prefs, trailerAutoplayOrder: "latest", trailerAutoplayTeasersOnly: true }, "en"), named.key);
+  const portrait = { ...teaser, name: "Official Teaser" };
+  const candidates = [null, 1, { ...first, key: "bad?payload" }, last, { ...first, name: "Teaserish" }, portrait, teaser,
+    { ...first, name: "TeaserÉ" }, { ...first, name: "Vertical_Teaser_2" },
+    { ...first, name: "Social_Teaser_9x16" }, { ...first, name: "Watch_IMAX_Teaser" },
     { ...first, type: "Featurette" }, ...["#Shorts", "9:16", "Promo", "Get tickets now", "Watch in IMAX",
-      "Vertical teaser", "Tickets on sale", "TV spot", "TikTok", "Commercial", "Advert", "Social spot", "IMAX - Book now"].map(name => ({ ...teaser, name }))];
+      "Vertical teaser", "Tickets on sale", "TV spot", "TikTok", "Commercial", "Advert", "Social spot", "IMAX - Book now"].map(name => ({ ...first, name: "Teaser " + name }))];
   for (const trailerAutoplayOrder of ["any", "latest", "oldest"]) {
     assert.equal(selectAutoplayTrailer(candidates, { ...prefs, trailerAutoplayOrder, trailerAutoplayTeasersOnly: true }, "en"), null);
   }
@@ -74,7 +79,7 @@ test("Any uses the existing language resolver, filtered TV previews use a valida
   assert.equal(calls.length, 0);
   const filtered = { ...prefs, trailerAutoplayTeasersOnly: true, trailerAutoplayOrder: "latest", tmdbKey: "fixture" };
   const url = await autoplayTrailerUrl({ ...movie, type: "series" }, filtered, signal);
-  assert.equal(url, "https://trailer.vortx.tv/yt/" + teaser.key);
+  assert.equal(url, "https://trailer.vortx.tv/yt/" + first.key);
   assert.deepEqual(calls.map(([url]) => url.pathname), ["/3/find/tt1234567", "/3/tv/12/videos"]);
   for (const [url, options] of calls) {
     assert.equal(url.origin, "https://api.themoviedb.org");
@@ -87,8 +92,14 @@ test("Any uses the existing language resolver, filtered TV previews use a valida
   globalThis.fetch = async () => new Response(null, { status: 404 });
   assert.equal(await autoplayTrailerUrl(movie, filtered, signal), null);
   const streams = [{ ytId: last.key, title: "Final Trailer" }, { ytId: first.key, title: first.name }];
-  assert.equal(await autoplayTrailerUrl({ ...movie, trailerStreams: streams }, { ...filtered, tmdbKey: "" }, signal),
-    "https://trailer.vortx.tv/yt/" + first.key);
+  const item = { ...movie, trailerStreams: streams };
+  // A title from an add-on cannot establish that TMDB labelled the video as a Trailer.
+  assert.equal(await autoplayTrailerUrl(item, filtered, signal), null);
+  assert.equal(await autoplayTrailerUrl(item, { ...filtered, tmdbKey: "" }, signal), null);
+  globalThis.fetch = async () => Response.json({ results: [{ ...teaser, name: first.name }] });
+  assert.equal(await autoplayTrailerUrl({ ...item, id: "tmdb:7" }, filtered, signal), null);
+  assert.equal(await autoplayTrailerUrl(item, { ...filtered, trailerAutoplayTeasersOnly: false, tmdbKey: "" }, signal),
+    "https://trailer.vortx.tv/yt/" + last.key);
 });
 
 let realm = 0;

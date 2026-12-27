@@ -445,7 +445,7 @@ function playbackSection(
     ], "set-trailer-order", "order", "Which trailer to play"),
     "Any lets VortX choose. For publication dates, add a TMDB key in Metadata. Undated previews keep their listed order.") +
     row("Teasers only", toggle("toggle-trailer-teasers", player.trailerAutoplayTeasersOnly, false, "Teasers only"),
-      "Only autoplay teasers. If none match, keep the artwork. The Trailer button still plays the full trailer.") +
+      "Autoplay TMDB trailers with the word 'Teaser' in the title. Add a TMDB key in Metadata. If none match, the artwork stays visible. The Trailer button still plays the full trailer.") +
     trailerLanguageRow(player.trailerLanguage) +
     playerTimeRows(player) +
     row("Video playback test",

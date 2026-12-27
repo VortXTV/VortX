@@ -47,7 +47,7 @@ internal data class TrailerAutoplay(
 }
 
 private val trailerKey = Regex("[A-Za-z0-9_-]{11}")
-private val teaserName = Regex("""\bteaser\b""", RegexOption.IGNORE_CASE)
+private val teaserName = Regex("""(?:^|[^\p{L}\p{N}])teaser(?![\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
 private val promotion = Regex(
     """\b(?:shorts?|vertical|reels?|social|tiktok|promo(?:tion(?:al)?)?|tickets?|book\s+now|now\s+playing|(?:tv\s*)?spot|commercial|advert(?:isement)?)\b|9\s*[:x/]\s*16""",
     RegexOption.IGNORE_CASE,
@@ -113,8 +113,9 @@ internal suspend fun autoplayTrailerId(
         val type = row.optString("type").lowercase()
         if (type != "trailer" && type != "teaser") continue
         val name = row.opt("name") as? String ?: ""
-        if (promotion.containsMatchIn(name) || imaxAdvert.containsMatchIn(name)) continue
-        if (options.teasersOnly && type != "teaser" && !teaserName.containsMatchIn(name)) continue
+        val label = if (options.teasersOnly) name.replace('_', ' ') else name
+        if (promotion.containsMatchIn(label) || imaxAdvert.containsMatchIn(label)) continue
+        if (options.teasersOnly && (type != "trailer" || !teaserName.containsMatchIn(label))) continue
         val languageRank = when (row.optString("iso_639_1").lowercase()) {
             preferred -> 0
             "en" -> 1

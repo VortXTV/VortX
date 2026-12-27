@@ -25,9 +25,10 @@ export function selectAutoplayTrailer(rows: unknown[], prefs: Filters, lang: str
     const row = raw as Record<string, unknown>;
     if (row.site !== "YouTube" || typeof row.key !== "string" || !/^[a-zA-Z0-9_-]{11}$/.test(row.key)) continue;
     if (row.type !== "Trailer" && row.type !== "Teaser") continue;
-    const name = typeof row.name === "string" ? row.name : "";
+    const title = typeof row.name === "string" ? row.name : "";
+    const name = teasers ? title.replaceAll("_", " ") : title;
     if ((teasers || order !== "any") && (advert.test(name) || imaxAdvert(name))) continue;
-    if (teasers && row.type !== "Teaser" && !/(?:^|[^\p{L}\p{N}])teaser(?![\p{L}\p{N}])/iu.test(name)) continue;
+    if (teasers && (row.type !== "Trailer" || !/(?:^|[^\p{L}\p{N}])teaser(?![\p{L}\p{N}])/iu.test(name))) continue;
     const language = row.iso_639_1 === lang ? 0 : row.iso_639_1 === "en" ? 1 : 2;
     const time = published(row.published_at);
     const rank = order === "any" ? 0 : time === undefined ? Infinity : order === "oldest" ? time : -time;
@@ -74,7 +75,8 @@ export async function autoplayTrailerUrl(
       }
     } catch { /* The catalogue may already provide suitable, labelled trailers. */ }
   }
-  if (signal.aborted || !Array.isArray(item.trailerStreams)) return null;
+  // Add-on streams lack a verified TMDB category. Never infer one to satisfy Teasers only.
+  if (prefs.trailerAutoplayTeasersOnly || signal.aborted || !Array.isArray(item.trailerStreams)) return null;
   const candidates = item.trailerStreams.flatMap(stream => {
     if (!stream || hasArchive(stream)) return [];
     const name = [stream.name, stream.title].filter(text => typeof text === "string").join(" ");
