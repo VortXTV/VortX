@@ -1829,6 +1829,40 @@ if let wideFile = TopShelfSnapshot.wideArtworkURL(for: wideSource, in: synthetic
 } else {
     check(false, "wide art names are computed without touching the disk")
 }
+let publicWide = "https://images.metahub.space/background/big/tt1234567/img"
+check(TopShelfSnapshot.spotlightLogoAddress(forBackdrop: publicWide)
+          == "https://images.metahub.space/logo/medium/tt1234567/img",
+      "only a known public backdrop can request its own clear logo")
+for other in [wideSource, "https://other.invalid/background/big/tt1234567/img",
+              publicWide + "?auth=private", publicWide + "#private", publicWide + "/more",
+              publicWide.replacingOccurrences(of: "tt1234567", with: "tt12%2F34567"),
+              publicWide.replacingOccurrences(of: "tt1234567", with: "tt１２３４５６７"),
+              publicWide.replacingOccurrences(of: "tt1234567", with: "tt1234567@other.invalid"),
+              publicWide.replacingOccurrences(of: "tt1234567", with: "not-a-public-id")] {
+    check(TopShelfSnapshot.spotlightLogoAddress(forBackdrop: other) == nil,
+          "a nonstandard address cannot trigger a separate logo request")
+}
+if let key = TopShelfSnapshot.logoVariant(for: publicWide),
+   let branded = TopShelfSnapshot.wideArtworkURL(for: key, in: syntheticWide),
+   let plain = TopShelfSnapshot.wideArtworkURL(for: publicWide, in: syntheticWide),
+   let previous = TopShelfSnapshot.localArtworkURL(for: publicWide, in: syntheticArtwork),
+   let pending = TopShelfSnapshot.temporaryWideArtworkURL(for: key, in: syntheticWide) {
+    check(plain.deletingPathExtension().lastPathComponent == previous.deletingPathExtension().lastPathComponent
+            && branded != plain && pending.deletingPathExtension() == branded.deletingPathExtension(),
+          "an upgrade keeps the existing wide image and uses a separate branded key")
+    check(TopShelfSnapshot.backdrop(forLogoVariant: key) == publicWide
+            && TopShelfSnapshot.backdrop(forLogoVariant: publicWide) == nil
+            && TopShelfSnapshot.backdrop(forLogoVariant: key + "?query") == nil
+            && TopShelfSnapshot.logoVariant(for: wideSource) == nil,
+          "only a matching, validated public title can decorate its own backdrop")
+    check(TopShelfSnapshot.preferredWideFile(for: publicWide, in: syntheticWide, present: { $0 == plain }) == plain
+            && TopShelfSnapshot.preferredWideFile(for: publicWide, in: syntheticWide, present: { _ in true }) == branded
+            && TopShelfSnapshot.preferredWideFile(for: publicWide, in: syntheticWide, present: { _ in false }) == nil,
+          "lookup and pruning keep an offline fallback until the title artwork is ready")
+} else {
+    check(false, "a branded spotlight has a stable file and a separate pending path")
+}
+
 check(TopShelfSnapshot.wideArtworkURL(for: "", in: syntheticWide) == nil
         && TopShelfSnapshot.temporaryWideArtworkURL(for: "", in: syntheticWide) == nil,
       "an empty source address has no wide file name")
@@ -2269,8 +2303,8 @@ func entries(_ continueWatching: [TopShelfSnapshot.Item], _ recommended: [TopShe
         + recommended.map { TopShelfSnapshot.SpotlightEntry(item: $0, kind: .recommended) }
 }
 
-check(TopShelfSnapshot.maxSpotlightItems == 10 && TopShelfSnapshot.minSpotlightItems == 3,
-      "a spotlight holds at most ten items and is shown with at least three")
+check(TopShelfSnapshot.maxSpotlightItems == 10 && TopShelfSnapshot.minSpotlightItems == 1,
+      "a spotlight holds at most ten items and can start with a single wide title")
 check(TopShelfSnapshot.SpotlightKind.continueWatching.rawValue == "continueWatching"
         && TopShelfSnapshot.SpotlightKind.recommended.rawValue == "recommended",
       "the two kinds of spotlight item have stable names")
@@ -2336,12 +2370,16 @@ func shelf(_ layout: TopShelfSnapshot.Layout, _ continueWatching: [TopShelfSnaps
 let presentationTable: [(String, TopShelfSnapshot.ReadResult, String)] = [
     ("rows requested gives rows, even when every title has wide art",
      shelf(.rows, watching(4), picks(6)), rowsOf(Array(1...4), Array(101...106))),
-    ("a spotlight with two wide items gives rows",
-     shelf(.spotlight, watching(1), picks(1)), rowsOf([1], [101])),
-    ("a spotlight whose recommended titles leave only two with wide art gives rows",
-     shelf(.spotlight, [], picks(5, bare: [102, 104, 105])), rowsOf([], Array(101...105))),
-    ("a Continue Watching slot without wide art gives rows",
-     shelf(.spotlight, watching(4, bare: [2]), picks(6)), rowsOf(Array(1...4), Array(101...106))),
+    ("one in-progress title fills the shelf, even before any other artwork arrives",
+     shelf(.spotlight, watching(1), []), spotlightOf([1], [])),
+    ("a spotlight with two wide items keeps both",
+     shelf(.spotlight, watching(1), picks(1)), spotlightOf([1], [101])),
+    ("a spotlight whose recommendations only have two wide images shows those two",
+     shelf(.spotlight, [], picks(5, bare: [102, 104, 105])), spotlightOf([], [101, 103])),
+    ("a missing Continue Watching image does not suppress other usable resume slots",
+     shelf(.spotlight, watching(4, bare: [2]), picks(6)), spotlightOf([1, 3, 4], Array(101...106))),
+    ("no wide image at all preserves every poster",
+     shelf(.spotlight, [], picks(2, bare: [101, 102])), rowsOf([], [101, 102])),
     ("one in-progress title without wide art gives rows however many recommended titles have it",
      shelf(.spotlight, watching(1, bare: [1]), picks(8)), rowsOf([1], Array(101...108))),
     ("ten wide items split four and six",
@@ -2441,8 +2479,8 @@ do {
 
     let firstWide = try wideFile(continuing[0])
     try FileManager.default.removeItem(at: firstWide)
-    check(shown() == .rows(continueWatching: [bare(continuing[0])] + continuing.dropFirst(), recommended: suggested, labels: labels),
-          "with one Continue Watching wide image gone the shelf is rows: an in-progress title is never left out of the shelf")
+    check(shown() == .spotlight(entries(Array(continuing.dropFirst()), suggested)),
+          "losing one wide file preserves the remaining resume carousel in order")
     try jpegBytes.write(to: firstWide)
     check(shown() == .spotlight(entries(continuing, suggested)), "once that image is back the same file is a spotlight again")
 

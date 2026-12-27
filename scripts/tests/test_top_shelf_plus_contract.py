@@ -974,7 +974,7 @@ NEVER_SET = ("previewVideoURL", "cinemagraphURL", "mediaOptions", "namedAttribut
              "expirationDate")
 NEVER_USED = ("URLSession", "UserDefaults")
 CAROUSEL = re.compile(r"TVTopShelfCarouselContent\(")
-DETAILS = re.compile(r"TVTopShelfCarouselContent\(\s*style:\s*\.details\s*,\s*items:")
+ACTIONS = re.compile(r"TVTopShelfCarouselContent\(\s*style:\s*\.actions\s*,\s*items:")
 SECTIONED = re.compile(r"TVTopShelfSectionedContent\(\s*sections:")
 OPEN_ACTION = re.compile(r"let open = ([^\n]*)")
 DISPLAY_OPEN = re.compile(r"\.displayAction\s*=\s*open(?![A-Za-z0-9_])")
@@ -1001,7 +1001,7 @@ SLOT_TRAILER = ("            shelf.playAction = TopShelfSnapshot.trailerURL(type
                 ".map(TVTopShelfAction.init)\n")
 SLOT_IMAGE = "if let wide = item.wide, let url = URL(string: wide) {\n"
 POSTER_PLAY = "        shelf.playAction = open      // play/pause pressed while focused\n"
-STYLE = "TVTopShelfCarouselContent(style: .details,"
+STYLE = "TVTopShelfCarouselContent(style: .actions,"
 PROVIDER_IMPORT = "import TVServices\n"
 
 
@@ -1042,7 +1042,7 @@ def callback_contract(provider: str) -> None:
 
 
 def rendering_contract(provider: str) -> None:
-    """A spotlight is the details carousel over still art, and rows are sectioned content.
+    """A spotlight is the actions carousel over still art, and rows are sectioned content.
 
     Nothing that plays or claims a fact the shelf cannot vouch for is set: no video, media option, named
     attribute, duration or date. The provider reads no preference and opens no connection. A spotlight item
@@ -1052,8 +1052,8 @@ def rendering_contract(provider: str) -> None:
     for name in NEVER_SET + NEVER_USED:
         if mentions(code, name):
             raise ValueError(f"the provider uses {name}")
-    if len(CAROUSEL.findall(code)) != 1 or len(DETAILS.findall(code)) != 1:
-        raise ValueError("the provider does not build exactly one carousel, in the details style")
+    if len(CAROUSEL.findall(code)) != 1 or len(ACTIONS.findall(code)) != 1:
+        raise ValueError("the provider does not build exactly one carousel, in the actions style")
     if len(SECTIONED.findall(code)) != 1:
         raise ValueError("the provider does not build exactly one sectioned content")
     slot = block(code, CAROUSEL_ITEM)
@@ -1210,7 +1210,7 @@ def _() -> None:
     rejects(callback_contract, changed(read(PROVIDER), LOAD_END, after))
 
 
-@check("the provider sets no video, media option, named attribute, duration or date and uses the details style")
+@check("the provider sets no video, media option, named attribute, duration or date and uses the actions style")
 def _() -> None:
     rendering_contract(read(PROVIDER))
 
@@ -1233,10 +1233,10 @@ def _() -> None:
         rejects(rendering_contract, changed(provider, LOAD_START, LOAD_START + probe))
 
 
-@check("a carousel in the actions style, or a second carousel, is refused")
+@check("a carousel in the details style, or a second carousel, is refused")
 def _() -> None:
     provider = read(PROVIDER)
-    rejects(rendering_contract, changed(provider, STYLE, STYLE.replace(".details", ".actions")))
+    rejects(rendering_contract, changed(provider, STYLE, STYLE.replace(".actions", ".details")))
     second = "        _ = TVTopShelfCarouselContent(style: .actions, items: [])\n"
     rejects(rendering_contract, changed(provider, LOAD_START, LOAD_START + second))
 
@@ -1389,10 +1389,10 @@ OFF_POOL_SHAPE = ("let ticket = DecodeTicket() return await withTaskCancellation
                   "let delivery: @Sendable (Examined) -> Void = { (result: Examined) -> Void in "
                   "continuation.resume(returning: result) } guard ticket.start(delivery) else { return } "
                   "let work: @Sendable () -> Void = { () -> Void in ticket.finish(examine(statusCode: statusCode, "
-                  "mimeType: mimeType, body: body, maxPixelWidth: maxPixelWidth, ticket: ticket)) } "
+                  "mimeType: mimeType, body: body, maxPixelWidth: maxPixelWidth, logo: logo, ticket: ticket)) } "
                   "decodeQueue.async(execute: work) } } onCancel: { ticket.cancel() }")
 ENCODE = "static func encodeJPEG("
-FETCH_EXAMINE = "let examined = await examineOffPool(statusCode: http.statusCode, mimeType: http.mimeType, body: body,"
+FETCH_EXAMINE = "let examined = await examineOffPool(statusCode: status, mimeType: mime, body: body,"
 
 
 def fetcher_contract(fetcher: str) -> None:
@@ -1421,8 +1421,14 @@ def fetcher_contract(fetcher: str) -> None:
     made = [code[m.start():closing(code, code.index("(", m.start()), "()") + 1] for m in SESSION_MADE.finditer(code)]
     if made != [FETCHER_SESSION]:
         raise ValueError("the fetcher's one session is not built with its redirect delegate")
-    if [m.group(1) for m in REQUEST_CALL.finditer(code)] != ["session"]:
-        raise ValueError("the fetcher does not make exactly one request, through its own session")
+    requests = [(enclosing(code, m.start()), m.group(1)) for m in REQUEST_CALL.finditer(code)]
+    if sorted(requests) != [("fetch", "session"), ("fetchLogo", "session")]:
+        raise ValueError("only a backdrop and its optional logo may use the ephemeral session")
+    logo = squeeze(block(code, "private static func fetchLogo("))
+    if "TopShelfSnapshot.spotlightLogoAddress(forBackdrop: address)" not in logo or \
+            "readBody(bytes, expectedLength: reply.expectedContentLength, limit: maxLogoBytes)" not in logo or \
+            "try await session.bytes(for: request)" not in logo or "timeoutInterval: 1.5" not in logo:
+        raise ValueError("a logo must come from the approved backdrop and use the short, bounded read")
     if [m.group(1) for m in WRITE_CALL.finditer(code)] != ["temporary"]:
         raise ValueError("the fetcher writes something other than the one temporary file it is given")
 
@@ -1459,9 +1465,9 @@ def decode_queue_contract(fetcher: str) -> None:
 
 INSPECTED = "private static func inspected("
 READ_BODY = "static func readBody<"
-READ_LOOP = ("var buffer: [UInt8] = [] if expectedLength > 0 { buffer.reserveCapacity(Int(clamping: "
-             "min(expectedLength, Int64(maxSourceBytes)))) } for try await byte in bytes { "
-             "guard buffer.count < maxSourceBytes else { return .tooLarge } "
+READ_LOOP = ("let cap = max(0, min(limit, maxSourceBytes)) var buffer: [UInt8] = [] if expectedLength > 0 { buffer.reserveCapacity(Int(clamping: "
+             "min(expectedLength, Int64(cap)))) } for try await byte in bytes { "
+             "guard buffer.count < cap else { return .tooLarge } "
              "if buffer.count % cancellationStride == 0, Task.isCancelled { return .cancelled } "
              "buffer.append(byte) } return .complete(Data(buffer))")
 FETCH_READ = "switch try await readBody(bytes, expectedLength: reply.expectedContentLength) {"
@@ -1607,6 +1613,8 @@ def _() -> None:
     rejects(fetcher_contract, changed(fetcher, FETCH_REQUEST, FETCH_REQUEST.replace("session.", "URLSession.shared.")))
     second = "            _ = try await session.data(for: request)\n"
     rejects(fetcher_contract, changed(fetcher, FETCH_REQUEST, FETCH_REQUEST + second))
+    rejects(fetcher_contract, changed(fetcher, "limit: maxLogoBytes", "limit: maxSourceBytes"))
+    rejects(fetcher_contract, changed(fetcher, "TopShelfSnapshot.spotlightLogoAddress(forBackdrop: address)", "address"))
     rejects(fetcher_contract, changed(fetcher, FETCHER_SESSION, FETCHER_SESSION.replace("RedirectDelegate()", "nil")))
     rejects(fetcher_contract, changed(fetcher, EPHEMERAL, "URLSessionConfiguration.default"))
 
@@ -3917,7 +3925,7 @@ def prefetch_survives_contract(writer: str) -> None:
     if FINISH_PRUNE not in squeeze(block(code, FINISH_WIDE)):
         raise ValueError("the end of a pass prunes the prefetched file or a file still being written")
     in_use = block(code, IN_USE)
-    for name in ("widePrefetchAddress", "wideFetchesInFlight", "temporaryWideArtworkURL", "wideArtworkURL"):
+    for name in ("widePrefetchAddress", "wideFetchesInFlight", "temporaryWideArtworkURL", "preferredWideFile"):
         if not mentions(in_use, name):
             raise ValueError(f"the files kept whatever the slots do not include {name}")
     if not main_actor_function(code, "wideFilesInUse"):
@@ -3935,6 +3943,9 @@ def _() -> None:
     rejects(prefetch_survives_contract, changed(writer, "        cancelWidePass()\n        let generation = wideGeneration\n",
                                                 "        cancelWide(clear: false)\n        let generation = wideGeneration\n"))
     rejects(prefetch_survives_contract, changed(writer, ".union(wideFilesInUse())", ""))
+    rejects(prefetch_survives_contract, changed(writer,
+            "widePrefetchAddress,\n           let file = TopShelfSnapshot.preferredWideFile",
+            "widePrefetchAddress,\n           let file = TopShelfSnapshot.wideArtworkURL"))
     rejects(prefetch_survives_contract, changed(writer, "        widePrefetchGeneration &+= 1\n        widePrefetchAddress = address\n",
                                                 "        widePrefetchAddress = address\n"))
 
@@ -4009,8 +4020,8 @@ WIDTH_READ = "UIScreen.main.nativeBounds"
 WIDTH_RULE = "TopShelfWideArtFetcher.storedPixelWidth(forDisplayWidth:"
 FETCH_WIDTH = "maxPixelWidth: pixelWidth"
 EXAMINE_WIDTH = "maxPixelWidth: maxPixelWidth"
-FETCH_EXAMINE_WIDTH = "body: body,\n                                            maxPixelWidth: maxPixelWidth)"
-QUEUE_EXAMINE_WIDTH = "maxPixelWidth: maxPixelWidth, ticket: ticket"
+FETCH_EXAMINE_WIDTH = "body: body, logo: logo,\n                                            maxPixelWidth: maxPixelWidth)"
+QUEUE_EXAMINE_WIDTH = "maxPixelWidth: maxPixelWidth, logo: logo, ticket: ticket"
 
 
 def wide_width_contract(writer: str, fetcher: str) -> None:

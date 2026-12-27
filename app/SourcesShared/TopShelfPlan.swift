@@ -566,7 +566,7 @@ enum TopShelfPlan {
     /// - `viewerChoice`: the viewer chose rows.
     /// - `remoteOff`: the remote switch for the spotlight is off.
     /// - `serviceSource`: the Continue Watching rows come from a service, and those rows get no wide art.
-    /// - `noWideForContinue`: an in-progress title in a slot has no stored wide image.
+    /// - `noWideForContinue`: none of the in-progress slots has a stored wide image.
     /// - `belowMinimum`: fewer slots have a stored wide image than a spotlight is shown with.
     /// - `widePending`: the stored images do not make a spotlight yet, and a slot is still undecided.
     /// - `empty`: there is nothing to show.

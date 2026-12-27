@@ -209,11 +209,65 @@ enum TopShelfWideArtFetcher {
         return (image.width, image.height)
     }
 
+    /// The app rail occupies the lower part of the screen. Core Graphics measures from the bottom.
+    static func logoFrame(backdrop: CGSize, logo: CGSize) -> CGRect {
+        guard logo.width > 0, logo.height > 0, backdrop.width > 0, backdrop.height > 0 else { return .zero }
+        let scale = min(backdrop.width * 0.30 / logo.width, backdrop.height * 0.145 / logo.height)
+        return CGRect(x: backdrop.width * 0.06, y: backdrop.height * 0.52,
+                      width: logo.width * scale, height: logo.height * scale)
+    }
+
+    private static let maxLogoBytes = 1024 * 1024
+
+    /// An optional clear logo is composited in the app, on the same serial queue as the backdrop.
+    /// Never stretch a poster or a missing-art placeholder over a landscape frame.
+    private static func brandedImage(_ backdrop: CGImage, logo data: Data?) -> CGImage? {
+        guard let data, data.count <= maxLogoBytes, let source = inspected(data),
+              source.width >= 64, source.height >= 16, source.width > source.height,
+              source.width <= 4_194_304 / source.height else { return nil }
+        let options = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: min(1200, source.width),
+        ] as [CFString: Any] as CFDictionary
+        guard let logo = CGImageSourceCreateThumbnailAtIndex(source.source, 0, options),
+              hasClearBackground(logo),
+              let context = CGContext(data: nil, width: backdrop.width, height: backdrop.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        let bounds = CGRect(x: 0, y: 0, width: backdrop.width, height: backdrop.height)
+        let mark = logoFrame(backdrop: bounds.size, logo: CGSize(width: logo.width, height: logo.height))
+        context.draw(backdrop, in: bounds)
+        if let shade = CGGradient(colorsSpace: CGColorSpaceCreateDeviceGray(), colors: [CGColor(gray: 0, alpha: 0.54),
+                                                           CGColor(gray: 0, alpha: 0)] as CFArray, locations: nil) {
+            context.drawLinearGradient(shade, start: .zero, end: CGPoint(x: bounds.width * 0.62, y: 0), options: [])
+        }
+        context.interpolationQuality = .high
+        context.setShadow(offset: CGSize(width: 0, height: -bounds.height * 0.003),
+                          blur: bounds.height * 0.012, color: CGColor(gray: 0, alpha: 0.9))
+        context.draw(logo, in: mark)
+        return context.makeImage()
+    }
+
+    private static func hasClearBackground(_ logo: CGImage) -> Bool {
+        // Some placeholder PNGs declare an alpha channel but have no transparent pixels.
+        guard let sample = CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 64,
+                                     space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue |
+                                         CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = sample.data else { return false }
+        sample.draw(logo, in: CGRect(x: 0, y: 0, width: 16, height: 16))
+        let rgba = data.assumingMemoryBound(to: UInt8.self)
+        let alpha = stride(from: 3, to: 1024, by: 4).map { rgba[$0] }
+        return alpha.contains { $0 < 32 } && alpha.contains { $0 > 128 }
+    }
+
     /// One ImageIO thumbnail of `data` with the orientation applied, encoded as JPEG, no wider than
     /// `maxPixelWidth` and never enlarged. Nil when `data` is not an image this fetcher decodes, has more pixels
     /// than `maxSourcePixels`, or cannot be encoded, and when `ticket` was cancelled by the time the thumbnail
     /// was made.
-    static func encodeJPEG(_ data: Data, maxPixelWidth: Int, ticket: DecodeTicket? = nil) -> Data? {
+    static func encodeJPEG(_ data: Data, maxPixelWidth: Int, logo: Data? = nil, ticket: DecodeTicket? = nil) -> Data? {
         guard maxPixelWidth > 0, let image = inspected(data),
               image.width <= maxSourcePixels / image.height else { return nil }
         // The bound applies to the longer side. Capping it at that side keeps a smaller image at its size,
@@ -231,7 +285,15 @@ enum TopShelfWideArtFetcher {
               let destination = CGImageDestinationCreateWithData(output as CFMutableData, jpegType as CFString, 1,
                                                                  nil) else { return nil }
         let properties = [kCGImageDestinationLossyCompressionQuality: jpegQuality] as [CFString: Any] as CFDictionary
-        CGImageDestinationAddImage(destination, thumbnail, properties)
+        let artwork: CGImage
+        if let logo {
+            guard let marked = brandedImage(thumbnail, logo: logo) else { return nil }
+            artwork = marked
+        } else {
+            artwork = thumbnail
+        }
+        guard ticket?.isCancelled != true else { return nil }
+        CGImageDestinationAddImage(destination, artwork, properties)
         guard CGImageDestinationFinalize(destination) else { return nil }
         return output as Data
     }
@@ -261,7 +323,7 @@ enum TopShelfWideArtFetcher {
     /// `cancelled`: before anything is read when it was cancelled first, or with no JPEG when it was cancelled
     /// while the image was decoded.
     static func examine(statusCode: Int, mimeType: String?, body: Data, maxPixelWidth: Int,
-                        ticket: DecodeTicket? = nil) -> Examined {
+                        logo: Data? = nil, ticket: DecodeTicket? = nil) -> Examined {
         guard ticket?.isCancelled != true else { return (.cancelled, nil) }
         let size = pixelSize(of: body)
         let end = TopShelfPlan.wideFetchEnd(statusCode: statusCode, mimeType: mimeType, byteCount: body.count,
@@ -270,7 +332,7 @@ enum TopShelfWideArtFetcher {
         guard end == .accepted || end == .refusedShape else { return (end, nil) }
         guard let size else { return (.refusedType, nil) }
         guard end == .accepted, size.width <= maxSourcePixels / size.height else { return (.refusedShape, nil) }
-        guard let jpeg = encodeJPEG(body, maxPixelWidth: min(maxPixelWidth, Self.maxPixelWidth), ticket: ticket) else {
+        guard let jpeg = encodeJPEG(body, maxPixelWidth: min(maxPixelWidth, Self.maxPixelWidth), logo: logo, ticket: ticket) else {
             return ticket?.isCancelled == true ? (.cancelled, nil) : (.refusedType, nil)
         }
         guard jpeg.count <= TopShelfSnapshot.maxWideArtworkBytes else { return (.refusedSize, nil) }
@@ -280,7 +342,8 @@ enum TopShelfWideArtFetcher {
     /// `examine` on `decodeQueue`, waited for without holding a thread of the cooperative pool. The task's
     /// cancellation ends the wait at once with `cancelled`, so a pass's time limit bounds the decode as it bounds
     /// the download; the decode then stops at its next look and its result is dropped.
-    static func examineOffPool(statusCode: Int, mimeType: String?, body: Data, maxPixelWidth: Int) async -> Examined {
+    static func examineOffPool(statusCode: Int, mimeType: String?, body: Data, logo: Data? = nil,
+                               maxPixelWidth: Int) async -> Examined {
         let ticket = DecodeTicket()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Examined, Never>) -> Void in
@@ -290,7 +353,7 @@ enum TopShelfWideArtFetcher {
                 guard ticket.start(delivery) else { return }
                 let work: @Sendable () -> Void = { () -> Void in
                     ticket.finish(examine(statusCode: statusCode, mimeType: mimeType, body: body,
-                                          maxPixelWidth: maxPixelWidth, ticket: ticket))
+                                          maxPixelWidth: maxPixelWidth, logo: logo, ticket: ticket))
                 }
                 decodeQueue.async(execute: work)
             }
@@ -313,14 +376,16 @@ enum TopShelfWideArtFetcher {
     /// Appending to `Data` one byte at a time costs several times as much for the same bytes. Leaving the sequence
     /// early ends the request, so a body that runs past the cap is never read whole. Cancellation is looked at
     /// every `cancellationStride` bytes.
-    static func readBody<Bytes: AsyncSequence>(_ bytes: Bytes, expectedLength: Int64) async throws -> BodyRead
+    static func readBody<Bytes: AsyncSequence>(_ bytes: Bytes, expectedLength: Int64,
+                                               limit: Int = maxSourceBytes) async throws -> BodyRead
         where Bytes.Element == UInt8 {
+        let cap = max(0, min(limit, maxSourceBytes))
         var buffer: [UInt8] = []
         if expectedLength > 0 {
-            buffer.reserveCapacity(Int(clamping: min(expectedLength, Int64(maxSourceBytes))))
+            buffer.reserveCapacity(Int(clamping: min(expectedLength, Int64(cap))))
         }
         for try await byte in bytes {
-            guard buffer.count < maxSourceBytes else { return .tooLarge }
+            guard buffer.count < cap else { return .tooLarge }
             if buffer.count % cancellationStride == 0, Task.isCancelled { return .cancelled }
             buffer.append(byte)
         }
@@ -328,6 +393,61 @@ enum TopShelfWideArtFetcher {
     }
 
     // MARK: Fetching
+
+    /// Only re-open a capped, regular JPEG. Even a replaced file in a shared group cannot make
+    /// decoration follow a symlink or block on a named pipe.
+    static func readBackdrop(_ file: URL) -> Data? {
+        guard file.isFileURL else { return nil }
+        let parent = open(file.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard parent >= 0 else { return nil }
+        defer { close(parent) }
+        let fd = openat(parent, file.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? input.close() }
+        var info = stat()
+        let limit = TopShelfSnapshot.maxWideArtworkBytes
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0,
+              info.st_size <= limit, let bytes = try? input.read(upToCount: limit + 1),
+              bytes.count == info.st_size, bytes.starts(with: jpegSignature) else { return nil }
+        return bytes
+    }
+
+    /// A missing, invalid or oversized logo uses the normal artwork cooldown. Only transient
+    /// failures leave its slot eligible for an immediate retry.
+    static func logoHeadRefusal(statusCode: Int, mimeType: String?, expectedLength: Int64) -> TopShelfPlan.WideFetchEnd? {
+        if statusCode == 408 || statusCode == 429 || (500...599).contains(statusCode) { return .transportError }
+        guard statusCode == 200 else { return .refusedStatus }
+        guard mimeType?.lowercased().hasPrefix("image/") == true else { return .refusedType }
+        return expectedLength > Int64(maxLogoBytes) ? .refusedSize : nil
+    }
+
+    /// Decoration is optional. It never requests private URLs or invalidates a stored plain image.
+    private static func fetchLogo(for address: String) async -> (end: TopShelfPlan.WideFetchEnd, data: Data?) {
+        if Task.isCancelled { return (.cancelled, nil) }
+        guard let logo = TopShelfSnapshot.spotlightLogoAddress(forBackdrop: address),
+              let url = URL(string: logo) else { return (.refusedStatus, nil) }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.5)
+        request.httpShouldHandleCookies = false
+        request.setValue("image/png, image/webp", forHTTPHeaderField: "Accept")
+        do {
+            let (bytes, logoResponse) = try await session.bytes(for: request)
+            guard let reply = logoResponse as? HTTPURLResponse, let final = reply.url, isSecure(final) else {
+                return (.refusedStatus, nil)
+            }
+            if let refusal = logoHeadRefusal(statusCode: reply.statusCode, mimeType: reply.mimeType,
+                                             expectedLength: reply.expectedContentLength) {
+                return (refusal, nil)
+            }
+            switch try await readBody(bytes, expectedLength: reply.expectedContentLength, limit: maxLogoBytes) {
+            case let .complete(data): return (.accepted, data)
+            case .tooLarge: return (.refusedSize, nil)
+            case .cancelled: return (.cancelled, nil)
+            }
+        } catch {
+            return (Task.isCancelled ? .cancelled : .transportError, nil)
+        }
+    }
 
     /// Ask `address` for its image and, when it is accepted, write the JPEG to `temporary`, no wider than
     /// `maxPixelWidth`: the width `storedPixelWidth(forDisplayWidth:)` gives for the display it will be shown on.
@@ -339,32 +459,49 @@ enum TopShelfWideArtFetcher {
     /// caller decides what a cancellation means for its pass, and whether a slot was reached at all.
     static func fetch(_ address: String, to temporary: URL, maxPixelWidth: Int) async -> TopShelfPlan.WideFetchEnd {
         if Task.isCancelled { return .cancelled }
-        guard let url = URL(string: address), isSecure(url) else { return .refusedStatus }
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.httpShouldHandleCookies = false
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue("image/*", forHTTPHeaderField: "Accept")
-        let http: HTTPURLResponse
+        let status: Int
+        let mime: String?
         let body: Data
-        do {
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let reply = response as? HTTPURLResponse, let final = reply.url, isSecure(final) else {
-                return .refusedStatus
+        let logo: Data?
+        if let base = TopShelfSnapshot.backdrop(forLogoVariant: address) {
+            guard let file = TopShelfSnapshot.wideArtworkURL(for: base, in: temporary.deletingLastPathComponent()),
+                  let bytes = readBackdrop(file), !Task.isCancelled else {
+                return Task.isCancelled ? .cancelled : .transportError
             }
-            if let refusal = headRefusal(statusCode: reply.statusCode, mimeType: reply.mimeType,
-                                         expectedLength: reply.expectedContentLength) { return refusal }
-            switch try await readBody(bytes, expectedLength: reply.expectedContentLength) {
-            case .tooLarge: return .refusedSize
-            case .cancelled: return .cancelled
-            case let .complete(read): body = read
+            let response = await fetchLogo(for: base)
+            guard let mark = response.data else { return response.end }
+            status = 200
+            mime = "image/jpeg"
+            body = bytes
+            logo = mark
+        } else {
+            logo = nil
+            guard let url = URL(string: address), isSecure(url) else { return .refusedStatus }
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.httpShouldHandleCookies = false
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("image/*", forHTTPHeaderField: "Accept")
+            do {
+                let (bytes, response) = try await session.bytes(for: request)
+                guard let reply = response as? HTTPURLResponse, let final = reply.url, isSecure(final) else {
+                    return .refusedStatus
+                }
+                if let refusal = headRefusal(statusCode: reply.statusCode, mimeType: reply.mimeType,
+                                             expectedLength: reply.expectedContentLength) { return refusal }
+                switch try await readBody(bytes, expectedLength: reply.expectedContentLength) {
+                case .tooLarge: return .refusedSize
+                case .cancelled: return .cancelled
+                case let .complete(read): body = read
+                }
+                status = reply.statusCode
+                mime = reply.mimeType
+            } catch {
+                return failedRequestEnd(error)
             }
-            http = reply
-        } catch {
-            return failedRequestEnd(error)
         }
         if Task.isCancelled { return .cancelled }
-        let examined = await examineOffPool(statusCode: http.statusCode, mimeType: http.mimeType, body: body,
+        let examined = await examineOffPool(statusCode: status, mimeType: mime, body: body, logo: logo,
                                             maxPixelWidth: maxPixelWidth)
         guard examined.end == .accepted else { return examined.end }
         guard let jpeg = examined.jpeg else { return .refusedType }

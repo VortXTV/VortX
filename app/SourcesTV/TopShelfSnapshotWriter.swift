@@ -1207,7 +1207,7 @@ enum TopShelfSnapshotWriter {
         let directory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
         return Set(slots.flatMap { (slot: TopShelfPlan.WideSlot) -> [URL] in
             slot.candidates.compactMap { (address: String) -> URL? in
-                TopShelfSnapshot.wideArtworkURL(for: address, in: directory)
+                TopShelfSnapshot.preferredWideFile(for: address, in: directory, present: isStoredWideFile)
             }
         })
     }
@@ -1222,7 +1222,8 @@ enum TopShelfSnapshotWriter {
         var kept = Set(wideFetchesInFlight.compactMap { (address: String) -> URL? in
             TopShelfSnapshot.temporaryWideArtworkURL(for: address, in: directory)
         })
-        if let address = widePrefetchAddress, let file = TopShelfSnapshot.wideArtworkURL(for: address, in: directory) {
+        if let address = widePrefetchAddress,
+           let file = TopShelfSnapshot.preferredWideFile(for: address, in: directory, present: isStoredWideFile) {
             kept.insert(file)
         }
         return kept
@@ -1242,7 +1243,7 @@ enum TopShelfSnapshotWriter {
     /// The address of a slot's stored wide file, when one of its addresses has one on disk now.
     private static func storedWide(for slot: TopShelfPlan.WideSlot, in directory: URL) -> String? {
         for address in slot.candidates {
-            if let file = TopShelfSnapshot.wideArtworkURL(for: address, in: directory), isStoredWideFile(file) {
+            if let file = TopShelfSnapshot.preferredWideFile(for: address, in: directory, present: isStoredWideFile) {
                 return file.absoluteString
             }
         }
@@ -1398,7 +1399,7 @@ enum TopShelfSnapshotWriter {
         guard ownsWide(generation: generation, profileID: profileID, slots: slots),
               let container = TopShelfSnapshot.containerURL else { return .lost }
         let directory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
-        if let file = TopShelfSnapshot.wideArtworkURL(for: address, in: directory), isStoredWideFile(file) {
+        if TopShelfSnapshot.preferredWideFile(for: address, in: directory, present: { isStoredWideFile($0) }) != nil {
             return .stored
         }
         if isFailedWide(address) { return .failed }
@@ -1539,6 +1540,7 @@ enum TopShelfSnapshotWriter {
                                         pixelWidth: Int) async {
         let started = ProcessInfo.processInfo.systemUptime
         var outcomes: [TopShelfPlan.WideOutcome] = []
+        var decorations: [(slot: Int, key: String)] = []
         var owned = true
         var budgetUsed = false
         for slot in slots {
@@ -1554,11 +1556,36 @@ enum TopShelfSnapshotWriter {
                 case .skipped: continue
                 case let .ended(end):
                     ends.append(end)
+                    if end == .accepted, let key = TopShelfSnapshot.logoVariant(for: address) {
+                        decorations.append((outcomes.count, key))
+                    }
                     if end == .budgetEnded { budgetUsed = true }
                 }
                 if !owned || budgetUsed || ends.last == .accepted { break }
             }
             outcomes.append(ends.isEmpty && (!owned || budgetUsed) ? .undecided : TopShelfPlan.wideOutcome(ends))
+        }
+        // Publish usable art first. Logo work can only replace it with a separate, validated image.
+        // Both phases share the same pass, profile fence, exclusive claims and total time budget.
+        if owned, !Task.isCancelled, !decorations.isEmpty {
+            await MainActor.run { () -> Void in
+                guard ownsWide(generation: generation, profileID: profileID, slots: slots),
+                      let parts = lastComposition, parts.slots == slots, ownsComposition(parts) else { return }
+                composeAndPublish(parts, ignoreCooldown: false)
+            }
+            for job in decorations {
+                if Task.isCancelled { owned = false; break }
+                let remaining = widePassBudget - (ProcessInfo.processInfo.systemUptime - started)
+                guard remaining > 0 else { outcomes[job.slot] = .undecided; continue }
+                switch await wideStep(job.key, slots: slots, profileID: profileID, generation: generation,
+                                      seconds: min(2, remaining), pixelWidth: pixelWidth) {
+                case .lost: owned = false
+                case .skipped: break
+                case let .ended(end):
+                    if TopShelfPlan.wideOutcome([end]) == .undecided { outcomes[job.slot] = .undecided }
+                }
+                if !owned { break }
+            }
         }
         let unreached = Array(repeating: TopShelfPlan.wideOutcome([.notReached]), count: slots.count - outcomes.count)
         let ended = outcomes + unreached

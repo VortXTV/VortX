@@ -1200,10 +1200,11 @@ let shelves: [(name: String, continueWatching: [Row], recommended: [Row], layout
      watching(8, bare: [5, 6, 7, 8]), picks(8), .spotlight, .spotlight),
     ("in-progress titles alone are a spotlight when no recommended title has wide art",
      watching(4), picks(6, bare: Set(101...106)), .spotlight, .spotlight),
-    ("two wide items are rows, below the minimum", watching(1), picks(1), .rows, .belowMinimum),
-    ("recommended titles that leave only two with wide art are rows, below the minimum",
-     [], picks(5, bare: [102, 104, 105]), .rows, .belowMinimum),
-    ("a Continue Watching slot without wide art is rows", watching(4, bare: [2]), picks(6), .rows, .noWideForContinue),
+    ("one resume image fills the shelf", watching(1), [], .spotlight, .spotlight),
+    ("two wide items share the carousel", watching(1), picks(1), .spotlight, .spotlight),
+    ("when only two recommended titles have art they can still fill the shelf",
+     [], picks(5, bare: [102, 104, 105]), .spotlight, .spotlight),
+    ("one missing Continue Watching slot still leaves a spotlight", watching(4, bare: [2]), picks(6), .spotlight, .spotlight),
     ("one in-progress title without wide art is rows however many recommended titles have it",
      watching(1, bare: [1]), picks(8), .rows, .noWideForContinue),
     ("nothing to show is rows, and the reason says empty", [], [], .rows, .empty),
@@ -1241,10 +1242,10 @@ check([Layout.spotlight, .rows].allSatisfy { requested in
           }
       },
       "nothing to show is always rows with reason empty")
-check(decide(watching(4, bare: [2]), picks(6), undecided: true) == (.rows, .widePending),
-      "an undecided Continue Watching slot gives rows with reason widePending")
-check(decide(watching(1), picks(1), undecided: true) == (.rows, .widePending)
-        && decide(watching(1), picks(1), undecided: false) == (.rows, .belowMinimum),
+check(decide(watching(1, bare: [1]), picks(6), undecided: true) == (.rows, .widePending),
+      "do not hide all resume titles just to show recommendations while their art is pending")
+check(decide([], picks(1, bare: [101]), undecided: true) == (.rows, .widePending)
+        && decide([], picks(1, bare: [101]), undecided: false) == (.rows, .belowMinimum),
       "too few wide images while a slot is still undecided is widePending, and belowMinimum once every slot is decided")
 check(decide(tenWide.continueWatching, picks(6, bare: [106]), undecided: true) == (.spotlight, .spotlight),
       "a slot still undecided does not take away a spotlight that the stored images already allow")
@@ -1477,11 +1478,11 @@ do {
 
     guard let purgedFile = wideFile(watching(4)[1]) else { throw CocoaError(.fileNoSuchFile) }
     try FileManager.default.removeItem(at: purgedFile)
-    check(isRows(shown()),
-          "with one in-progress image purged the extension falls back to rows by itself")
+    check(isSpotlight(shown()),
+          "purging one in-progress image leaves the remaining spotlight intact")
     let purged = published(moved, picks(6))
-    check(purged.reason == .noWideForContinue && purged.result == .written && isRows(shown()),
-          "and the app's next publication asks for rows, for the reason the extension fell back")
+    check(purged.reason == .spotlight && purged.result == .written && isSpotlight(shown()),
+          "and the next app publication keeps the spotlight")
 } catch {
     check(false, "disposable compose fixture failed: \(error)")
 }

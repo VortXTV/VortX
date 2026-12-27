@@ -88,8 +88,8 @@ final class ContentProvider: TVTopShelfContentProvider {
             return Rendered(content: TVTopShelfSectionedContent(sections: sections), shown: .rows,
                             continueWatching: continueWatching.count, recommended: recommended.count)
         case let .spotlight(entries):
-            // The details style is the one that shows the summary and genre beside the two buttons.
-            let carousel = TVTopShelfCarouselContent(style: .details, items: entries.map(carouselItem))
+            // Keep the artwork clear of a synopsis. tvOS owns the buttons and the time between titles.
+            let carousel = TVTopShelfCarouselContent(style: .actions, items: entries.map(carouselItem))
             return Rendered(content: carousel, shown: .spotlight,
                             continueWatching: entries.filter { $0.kind == .continueWatching }.count,
                             recommended: entries.filter { $0.kind == .recommended }.count)

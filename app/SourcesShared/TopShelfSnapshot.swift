@@ -925,10 +925,39 @@ enum TopShelfSnapshot {
         storageDirectoryURL(inContainer: container).appendingPathComponent(wideArtworkDirectoryName, isDirectory: true)
     }
 
-    /// The file one source address is stored at: the key the poster names use, always with the extension
-    /// `jpg`, because a stored wide image is a JPEG whatever its source address ends in. It depends on the
-    /// address alone, so publishing the same titles again names the same files and changes nothing. This only
-    /// computes a path; it does not create the folder or touch the disk.
+    /// Only pair an already requested public backdrop with that same title on that same host.
+    /// Never send an add-on path, credentials or a private recommendation to another image service.
+    static func spotlightLogoAddress(forBackdrop address: String) -> String? {
+        let prefix = "https://images.metahub.space/background/big/tt"
+        let suffix = "/img"
+        guard address.hasPrefix(prefix), address.hasSuffix(suffix) else { return nil }
+        let digits = address.dropFirst(prefix.count).dropLast(suffix.count).utf8
+        guard (7...12).contains(digits.count), digits.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return "https://images.metahub.space/logo/medium/tt" + String(decoding: digits, as: UTF8.self) + "/img"
+    }
+
+    /// A cache identity, never a network address. Keep the old key for the original unbranded image.
+    private static let logoVariantPrefix = "logo-v1:"
+
+    static func logoVariant(for address: String) -> String? {
+        spotlightLogoAddress(forBackdrop: address) == nil ? nil : logoVariantPrefix + address
+    }
+
+    static func backdrop(forLogoVariant key: String) -> String? {
+        guard key.hasPrefix(logoVariantPrefix) else { return nil }
+        let base = String(key.dropFirst(logoVariantPrefix.count))
+        return logoVariant(for: base) == key ? base : nil
+    }
+
+    /// Use the same preference for lookup and eviction so a failed logo never removes usable artwork.
+    static func preferredWideFile(for address: String, in directory: URL, present: (URL) -> Bool) -> URL? {
+        if let key = logoVariant(for: address), let branded = wideArtworkURL(for: key, in: directory),
+           present(branded) { return branded }
+        guard let plain = wideArtworkURL(for: address, in: directory), present(plain) else { return nil }
+        return plain
+    }
+
+    /// A fixed JPEG filename in the wide folder, never the source address.
     static func wideArtworkURL(for sourceURL: String, in directory: URL) -> URL? {
         guard !sourceURL.isEmpty else { return nil }
         return directory.appendingPathComponent("\(artworkKey(sourceURL)).\(wideArtworkExtension)", isDirectory: false)
@@ -1240,8 +1269,8 @@ enum TopShelfSnapshot {
 
     // MARK: Presentation
 
-    /// The most items one spotlight holds, and the fewest it is shown with. Below the fewest the shelf is rows.
-    static let maxSpotlightItems = 10, minSpotlightItems = 3
+    /// One ready title is enough to fill the screen. tvOS advances the carousel when more arrive.
+    static let maxSpotlightItems = 10, minSpotlightItems = 1
 
     /// The slots in-progress titles keep when recommended titles could fill every other slot, and the most
     /// slots recommended titles ever take.
@@ -1286,9 +1315,8 @@ enum TopShelfSnapshot {
     /// The single place that decides between nothing, rows and a spotlight.
     ///
     /// - Nothing, when neither part has a row. Leftover files in the wide folder change nothing here.
-    /// - A spotlight, only when the file asks for one, every in-progress title in a slot has a wide image
-    ///   and at least `minSpotlightItems` slots have one. A recommended title without a wide image is left
-    ///   out. An in-progress title is never left out: if one in a slot has no wide image the shelf is rows.
+    /// - A spotlight for the requested slots that have a usable backdrop. While every resume image is
+    ///   missing, keep the resume posters visible instead of showing only recommendations.
     /// - Rows otherwise, with a section title that is missing or unusable replaced by its English literal.
     ///
     /// The decision is made from the rows of the result alone, with no clock, disk or stored setting, so the
@@ -1300,8 +1328,8 @@ enum TopShelfSnapshot {
         if result.layout == .spotlight {
             let slots = spotlightOrder(continueWatching: rows.continueWatching, recommended: rows.recommended)
             let shown = slots.filter { $0.item.wide != nil }
-            let everyContinueWatchingSlotIsShown = slots.allSatisfy { $0.kind == .recommended || $0.item.wide != nil }
-            if everyContinueWatchingSlotIsShown, shown.count >= minSpotlightItems { return .spotlight(shown) }
+            let keepsResume = rows.continueWatching.isEmpty || shown.contains { $0.kind == .continueWatching }
+            if keepsResume, shown.count >= minSpotlightItems { return .spotlight(shown) }
         }
         return .rows(continueWatching: Array(rows.continueWatching.prefix(maxItems)),
                      recommended: Array(rows.recommended.prefix(maxRecommended)),
