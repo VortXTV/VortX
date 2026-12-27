@@ -238,6 +238,10 @@ function back(canExit = true): boolean {
   const dismiss = badges?.querySelector<HTMLElement>('[data-badge-op="cancel"]:not([hidden])') ??
     badges?.querySelector<HTMLElement>('[data-badge-op="done"]');
   if (dismiss) { dismiss.click(); return true; }
+  if (parseRoute().name === "live") {
+    const close = el("live-programme")?.querySelector<HTMLElement>('[data-action="live-close"]') ?? el("live-clear");
+    if (close && !close.hidden) { close.click(); return true; }
+  }
   if (parseRoute().name !== "home") {
     navigate({ name: "home" });
     return true;
@@ -285,8 +289,8 @@ function onKeydown(e: KeyboardEvent): void {
   ) {
     e.preventDefault();
     e.stopPropagation();
-    // One press dismisses one player surface, even when the remote repeats while held.
-    if (!e.repeat || !isPlayerOpen()) back();
+    // A held key dismisses only one player surface or guide selection.
+    if (!e.repeat || (!isPlayerOpen() && parseRoute().name !== "live")) back();
     return;
   }
 
@@ -314,6 +318,7 @@ function onKeydown(e: KeyboardEvent): void {
       // TV capture clicks before the list can cancel a held OK. A redraw or Back to top can move focus.
       if (e.repeat) {
         const action = (document.activeElement as HTMLElement | null)?.dataset?.action;
+        if (action?.startsWith("live-")) return;
         if (el("source-badge-chooser") || document.activeElement?.closest(".source-results, #catalog-dashboard, [data-badge-preferences]") ||
             action === "toggle-sources" || action === "show-filtered" || action === "play-stream") return;
       }

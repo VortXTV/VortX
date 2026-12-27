@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.iptv.LiveGuidePolicy
 import com.vortx.android.model.AddonOrder
 import com.vortx.android.model.AuthState
 import com.vortx.android.model.Catalog
@@ -15,6 +16,7 @@ import com.vortx.android.model.LibraryItemInfo
 import com.vortx.android.model.LibraryPortability
 import com.vortx.android.model.LibrarySortOption
 import com.vortx.android.model.LibraryTypeOption
+import com.vortx.android.model.LiveTypes
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MediaRelation
 import com.vortx.android.model.MetaDetail
@@ -64,7 +66,7 @@ internal object EngineState {
         for (catalogIdx in 0 until catalogs.length()) {
             val pages = catalogs.optJSONArray(catalogIdx) ?: continue
             val items = mutableListOf<MetaItem>()
-            val seenIds = mutableSetOf<Pair<MediaType, String>>()
+            val indices = mutableMapOf<Pair<MediaType, String>, Int>()
             var title: String? = null
             var rowId: String? = null
             // The catalog's declared content type (`request.path.type`), mirroring Apple `CoreBoardRow.type`.
@@ -86,7 +88,12 @@ internal object EngineState {
                 val content = page.readyArray("content") ?: continue
                 for (metaIdx in 0 until content.length()) {
                     val item = content.optJSONObject(metaIdx)?.let { parseMetaPreview(it) } ?: continue
-                    if (seenIds.add(item.type to item.id)) items += item
+                    val first = indices.putIfAbsent(item.type to item.id, items.size)
+                    if (first == null) items += item
+                    else if (item.liveScheduleDisabled && !items[first].liveScheduleDisabled) {
+                        // Keep the first preview, but respect an explicit opt-out on a later page.
+                        items[first] = items[first].copy(liveScheduleDisabled = true)
+                    }
                 }
             }
             if (items.isNotEmpty()) {
@@ -884,6 +891,7 @@ internal object EngineState {
     /// `imdbRating`/`genres` are read from `links` (the engine emits no top-level rating/genres for a
     /// preview -- category "imdb" carries the rating in its name, category "Genres" carries each genre).
     private fun parseMetaPreview(obj: JSONObject): MetaItem = MetaItem(
+        liveScheduleDisabled = LiveTypes.contains(obj.optString("type")) && LiveGuidePolicy.scheduleDisabled(obj),
         providerNumbers = listOf(obj.opt("channelNumber"), obj.opt("tvg-chno")).mapNotNull { field ->
             when (field) {
                 is String -> field.takeIf { it.length in 1..4 && it.all { digit -> digit in '0'..'9' } }

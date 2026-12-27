@@ -34,6 +34,8 @@ export interface LiveGuideChannel {
   stationKey: string;
   legacyKey?: string;
   providerNumbers?: number[];
+  eventChannel?: boolean;
+  noSchedule?: boolean;
 }
 
 /** A lookup presents only a label and a guarded route action. It never prepares a stream. */
@@ -52,6 +54,9 @@ export interface LiveGuideProgramme {
   start: number;
   end: number;
   overview?: string;
+  estimatedEnd?: boolean;
+  ambiguousStart?: boolean;
+  event?: boolean;
   occurrence?: { stationKey: string; event: string };
 }
 
@@ -144,8 +149,54 @@ export function liveDVR(video: HTMLVideoElement, hls: Hls | null, show: LiveGuid
   return { restart: offset === undefined ? undefined : first + offset, live };
 }
 
+/** Fold accents for local search. Neither the query nor provider fields are ever search requests. */
+export function guideText(text: string): string {
+  // Fold common Latin accents, preserving vowel signs and voicing marks in other scripts.
+  return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").normalize("NFC").toLowerCase().trim();
+}
+
+// Only titles and explicit categories are signals. An overview can mention a match in passing.
+const eventWords = /\b(?:sports?|esports?|deportes?|desporto|sportivi|sportif|sportarten|football|futbol|futebol|fussball|fußball|calcio|soccer|cricket|rugby|tennis|basketball|baseball|golf|hockey|boxing|motorsport|grand prix|formula 1|premier league|champions league|world cup|nba|nfl|nhl|olympics|concerts?|live events?|eventos en vivo|evenements en direct)\b|体育|體育|スポーツ|رياضة|खेल/u;
+const bulletin = /\b(?:news|headlines|bulletin|noticias|notizie|nachrichten|actualites|highlights|roundup)\b|新闻|新聞|ニュース/u;
+
+// Explicit news categories veto the station or another positive tag, in either order.
+// With no evidence on a programme, the station may supply its category.
+function eventTag(row: object, ...labels: unknown[]): boolean | undefined {
+  const data = row as Record<string, unknown>;
+  let match: boolean | undefined;
+  for (const field of [data.category, data.categories, data.genre, data.genres, data["group-title"], data.type, ...labels]) {
+    if (field == null) continue;
+    for (const value of Array.isArray(field) ? field : [field]) {
+      if (typeof value !== "string") continue;
+      const label = guideText(value);
+      if (bulletin.test(label)) return false;
+      if (eventWords.test(label) || /^events?$/.test(label)) match = true;
+    }
+  }
+  return match;
+}
+
+export function hasEventTag(item: MetaItem, category?: string): boolean {
+  const genres = Array.isArray(item.links) ? item.links.filter(link => typeof link?.category === "string" &&
+    link.category.toLowerCase() === "genre").map(link => link.name) : [];
+  return eventTag(item, category, item.name, genres) === true;
+}
+
+/** Both forms can decline a schedule. Neither grants a metadata request on its own. */
+export function scheduleDisabled(item: MetaItem): boolean {
+  return item.behaviorHints?.hasScheduledVideos === false ||
+    ("hasScheduledVideos" in item && item.hasScheduledVideos === false);
+}
+
+interface GuideGroup {
+  addonBase: string;
+  items: MetaItem[];
+  category?: string;
+  hasSchedule?: (item: MetaItem) => boolean;
+}
+
 /** Unique channels from each live catalog's items, in catalog order. */
-export function channelsFrom(groups: { addonBase: string; items: MetaItem[] }[], existing: readonly LiveGuideChannel[] = []): LiveGuideChannel[] {
+export function channelsFrom(groups: GuideGroup[], existing: readonly LiveGuideChannel[] = []): LiveGuideChannel[] {
   const seen = new Map<string, LiveGuideChannel>();
   const result: LiveGuideChannel[] = [];
   const legacy = new Map<string, LiveGuideChannel>();
@@ -159,6 +210,8 @@ export function channelsFrom(groups: { addonBase: string; items: MetaItem[] }[],
     for (const item of group.items) {
       if (typeof item.type !== "string" || typeof item.id !== "string") continue;
       const key = JSON.stringify([group.addonBase, item.type, item.id]);
+      const eventChannel = hasEventTag(item, group.category);
+      const noSchedule = scheduleDisabled(item) || group.hasSchedule?.(item) === false;
       // Only explicit numeric metadata is evidence. Never parse names, IDs, or the manifest URL.
       const claims = [item.channelNumber, item["tvg-chno"]].flatMap(value => {
         const n = typeof value === "string" && /^[0-9]{1,4}$/.test(value) ? Number(value) : value;
@@ -166,12 +219,16 @@ export function channelsFrom(groups: { addonBase: string; items: MetaItem[] }[],
       });
       const earlier = seen.get(key);
       if (earlier) {
+        if (eventChannel) earlier.eventChannel = true;
+        if (noSchedule) earlier.noSchedule = true;
         if (claims.length) earlier.providerNumbers = [...new Set([...(earlier.providerNumbers ?? []), ...claims])];
         continue;
       }
       const stationKey = "station." + canonicalJSONHashSync(key);
       const channel: LiveGuideChannel = { id: item.id, type: item.type, name: item.name ?? "",
         logo: item.logo ?? item.poster, addonBase: group.addonBase, stationKey };
+      if (eventChannel) channel.eventChannel = true;
+      if (noSchedule) channel.noSchedule = true;
       if (claims.length) channel.providerNumbers = [...new Set(claims)];
       seen.set(key, channel);
       const oldKey = channelKey(item.type, item.id);
@@ -188,37 +245,47 @@ export function channelsFrom(groups: { addonBase: string; items: MetaItem[] }[],
 }
 
 // Date.parse may roll an impossible local date into the following month.
-// Validate the raw day, independent of the offset, for both reminder boundaries.
-function validReminderTime(raw: string | undefined): boolean {
-  if (!raw || !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.0+)?(?:Z|[+-]\d\d:\d\d)$/.test(raw)) return false;
+// Validate the raw day, independent of the offset, before displaying any airing.
+function validDay(raw: string): boolean {
   const date = raw.slice(0, 10);
   const day = new Date(date);
   return Number.isFinite(day.getTime()) && day.toISOString().startsWith(date);
+}
+
+function validReminderTime(raw: string | undefined): boolean {
+  return !!raw && /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.0+)?(?:Z|[+-]\d\d:\d\d)$/.test(raw) && validDay(raw);
+}
+
+function publishedStart(raw: unknown): number {
+  // A date by itself would invent a midnight start. Never infer the provider's time zone.
+  if (typeof raw !== "string" ||
+      !/^\d{4}-\d\d-\d\d[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)$/i.test(raw) ||
+      !validDay(raw)) return NaN;
+  return Date.parse(raw);
 }
 
 /** Tied programmes share the next distinct start. The final group runs for an estimated hour. */
 export function programmes(videos: Video[] | undefined, station?: LiveGuideChannel): LiveGuideProgramme[] {
   if (!Array.isArray(videos)) return [];
   const dated = videos
-    .map((video) => ({ video, start: video && typeof video.released === "string" ? Date.parse(video.released) : NaN }))
+    .map(video => ({ video, start: publishedStart(video?.released) }))
     .filter((entry) => Number.isFinite(entry.start))
     .sort((a, b) => a.start - b.start);
   const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
   const ids = new Map<string, number>(), slots = new Map<number, number>();
-  if (station) {
-    // An undated duplicate is ambiguous too. Slots use the persisted whole-second clock.
-    for (const v of videos) if (typeof v?.id === "string") ids.set(v.id, (ids.get(v.id) ?? 0) + 1);
-    for (const { start } of dated) {
-      const second = Math.round(start / 1000);
-      slots.set(second, (slots.get(second) ?? 0) + 1);
-    }
+  // An undated duplicate is ambiguous too. Manual slots also use the persisted whole-second clock.
+  if (station) for (const v of videos) if (typeof v?.id === "string") ids.set(v.id, (ids.get(v.id) ?? 0) + 1);
+  for (const { start } of dated) {
+    const second = Math.round(start / 1000);
+    slots.set(second, (slots.get(second) ?? 0) + 1);
   }
   let next = 0;
   return dated.map(({ video, start }, index) => {
     // The cursor only advances, even when a provider repeats a start many times.
     while (next < dated.length && dated[next].start <= start) next++;
-    const overview = text(video.overview);
+    const overview = text(video.overview) || text(video.description);
     const title = text(video.title) || text(video.name);
+    const event = eventTag(video, title);
     const id = text(video.id);
     const occurrence = station?.stationKey && station.id && station.addonBase && id && id === video.id &&
       id !== station.id && id.toLowerCase() !== "null" && title && !/^(programme|null)$/i.test(title) &&
@@ -228,6 +295,9 @@ export function programmes(videos: Video[] | undefined, station?: LiveGuideChann
     return {
       id: typeof video.id === "string" && video.id ? video.id : `p${index}`,
       title: title || "Programme",
+      ...(event !== undefined ? { event } : {}),
+      ...(next === dated.length ? { estimatedEnd: true } : {}),
+      ...(slots.get(Math.round(start / 1000)) !== 1 ? { ambiguousStart: true } : {}),
       ...(occurrence ? { occurrence } : {}),
       start,
       end: dated[next]?.start ?? start + DEFAULT_PROGRAMME_MS,
@@ -478,7 +548,7 @@ export const LiveReminderPolicy = {
   },
 
   forProgramme(channel: LiveGuideChannel, row: LiveGuideProgramme, list: readonly LiveReminder[]): LiveReminder | undefined {
-    if (row.occurrence && row.occurrence.stationKey !== channel.stationKey) return;
+    if (row.ambiguousStart || (row.occurrence && row.occurrence.stationKey !== channel.stationKey)) return;
     const sameTime = list.filter(r => (r.channelKey === channel.stationKey || r.channelKey === channel.legacyKey) &&
       Math.round(r.start / 1000) === Math.round(row.start / 1000));
     if (sameTime.length > 1) return;

@@ -215,6 +215,7 @@ data class MetaItem(
     /** Home server titles must not trigger automatic artwork, rating or hero lookups. */
     @Transient internal val serverTitleOnly: Boolean = false,
     @Transient internal val providerNumbers: Set<Int> = emptySet(),
+    @Transient internal val liveScheduleDisabled: Boolean = false,
 ) {
     /// The formatted "resume 1:03" affordance for a Continue Watching card, or null when there is
     /// nothing to resume (mirrors Apple `CoreCWItem.resumeSeconds` -> `resumeTimecode`).

@@ -38,6 +38,31 @@ private struct LiveTVProfileBinding: ViewModifier {
             registry != nil && CoreBridge.shared.nativeRegistryBinding == registry && owner.stillOwnsCurrentContext(core: CoreBridge.shared)
     }
 
+    var canBrowseGuide: Bool {
+        let profiles = ProfileStore.shared
+        return isCurrent && Self.allowsGuide(active: profiles.activeID, kids: profiles.active?.isKids,
+                                              needsPicker: profiles.needsPicker, registered: registry?.profileID)
+    }
+
+    static func allowsGuide(active: UUID?, kids: Bool?, needsPicker: Bool, registered: String?) -> Bool {
+        guard let active, kids == false, !needsPicker else { return false }
+        return registered == active.uuidString
+    }
+
+    func allowsSchedule(_ channel: LiveGuideChannel) -> Bool {
+        canBrowseGuide && !LiveTVPreferences.shared.declinedSchedules(registry: registry?.generation).contains(channel.key) &&
+            LiveGuideChannel.disabledSchedules(in: CoreBridge.shared.liveBoardRows, matching: channel).isEmpty
+    }
+
+    func allowsReminder(_ reminder: LiveReminder) -> Bool {
+        guard canBrowseGuide else { return false }
+        let rows = CoreBridge.shared.liveBoardRows
+        let disabled = LiveGuideChannel.disabledSchedules(in: rows)
+            .union(LiveTVPreferences.shared.declinedSchedules(registry: registry?.generation))
+        return LiveReminderPolicy.allowed(key: reminder.channelKey, disabled: disabled,
+                                          stations: LiveGuideChannel.channels(from: rows))
+    }
+
     func accepts(_ channel: LiveGuideChannel) -> Bool {
         isCurrent && LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows, matching: channel).contains(channel)
     }
@@ -116,18 +141,23 @@ struct LiveReminderBanner: View {
     let onWatch: (LiveReminder) -> Void
 
     @ObservedObject private var live = LiveTVPreferences.shared
+    @ObservedObject private var profiles = ProfileStore.shared
+    @ObservedObject private var core = CoreBridge.shared
     @State private var now = Date()
     @State private var announced: Set<String> = []
     private let tick = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
 
     var body: some View {
         Group {
-            if LiveStationAccess().isCurrent, let reminder = live.dueReminders(now: now).first {
+            let access = LiveStationAccess()
+            if access.canBrowseGuide, let reminder = live.dueReminders(now: now).first(where: access.allowsReminder) {
                 banner(reminder)
             }
         }
         .onReceive(tick) { now = $0 }
         .onAppear { now = Date() }
+        .onValueChange(of: profiles.activeID) { _ in announced.removeAll() }
+        .onValueChange(of: core.nativeRegistryBinding?.generation) { _ in announced.removeAll() }
     }
 
     private func banner(_ reminder: LiveReminder) -> some View {
@@ -151,15 +181,15 @@ struct LiveReminderBanner: View {
             .accessibilityElement(children: .combine)
             Spacer(minLength: Theme.Space.sm)
             if canWatch(reminder.channelKey) {
-                Button { if access.isCurrent { onWatch(reminder) } } label: { Label("Watch", systemImage: "play.fill") }
+                Button { if access.allowsReminder(reminder) { onWatch(reminder) } } label: { Label("Watch", systemImage: "play.fill") }
                     .buttonStyle(ChipButtonStyle(selected: true))
             }
-            Button { if access.isCurrent { live.dismissReminder(reminder) } } label: { Label("Dismiss", systemImage: "xmark") }
+            Button { if access.allowsReminder(reminder) { live.dismissReminder(reminder) } } label: { Label("Dismiss", systemImage: "xmark") }
                 .buttonStyle(ChipButtonStyle(selected: !watchable))
         }
         .padding(Theme.Space.sm)
         .vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-        .onAppear { if access.isCurrent && live.reminders.contains(reminder) { announce(reminder, started: started) } }
+        .onAppear { if access.allowsReminder(reminder) && live.reminders.contains(reminder) { announce(reminder, started: started) } }
     }
 
     private func announce(_ reminder: LiveReminder, started: Bool) {
@@ -273,15 +303,16 @@ struct LiveChannelNumberKeys: ViewModifier {
     @ObservedObject var model: LiveChannelNumberModel
     let numbers: LiveChannelNumbers.Lineup
     let open: (LiveGuideChannel) -> Void
+    let enabled: Bool
     @FocusState private var focused: Bool
 
     func body(content: Content) -> some View {
         content
-            .focusable()
+            .focusable(enabled)
             .focusEffectDisabled()
             .focused($focused)
             .onKeyPress(characters: .decimalDigits, phases: .down) { press in
-                guard let digit = press.characters.first?.wholeNumberValue else { return .ignored }
+                guard enabled, let digit = press.characters.first?.wholeNumberValue else { return .ignored }
                 model.type(digit, numbers: numbers, open: open)
                 return .handled
             }
@@ -300,7 +331,8 @@ struct LiveChannelNumberKeys: ViewModifier {
                 model.cancel()
                 return .handled
             }
-            .onAppear { focused = true }
+            .onAppear { focused = enabled }
+            .onValueChange(of: enabled) { focused = $0 }
     }
 }
 #endif

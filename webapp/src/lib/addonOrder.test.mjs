@@ -3649,6 +3649,8 @@ test("archive descriptors retain ordinal and member facts without exposing a sec
 
 test("aborting a stalled catalogue or community body releases even an uncooperative reader", async t => {
   const { communityListings, fetchStreams, catalogPages } = await import("./addon.ts");
+  // Adding and subtracting this fractional instant rounds the deadline past 12 s.
+  t.mock.method(performance, "now", () => 4385.0005);
   const original = globalThis.fetch;
   const held = new Set();
   t.after(() => {

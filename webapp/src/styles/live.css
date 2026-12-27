@@ -6,6 +6,8 @@
   flex-direction: column;
   gap: var(--space-md);
 }
+.live-page .discover-head, .live-page .page-title { margin-bottom: 0; }
+#live-banner:empty, #live-more-wrap:empty, #live-size-note:empty { display: none; }
 
 .live-bar,
 .live-guide-bar {
@@ -88,26 +90,108 @@
 /* ---- The guide ---- */
 
 .live-guide {
-  --live-chan-width: clamp(150px, 22vw, 240px);
+  --live-chan-width: clamp(11rem, 22vw, 15rem);
+  --live-track-width: 24rem;
+  --live-height: 4rem;
+  --live-title: 0.9rem;
+  --live-time: 0.8rem;
+  --live-gap: var(--space-xs);
   display: flex;
   flex-direction: column;
   gap: var(--space-sm);
+  min-width: 0;
 }
-.live-hint {
+.live-guide[data-size="compact"] {
+  --live-height: 3.125rem;
+  --live-title: 0.85rem;
+  --live-gap: 4px;
+}
+.live-guide[data-size="large"] {
+  --live-chan-width: clamp(13rem, 25vw, 18rem);
+  --live-track-width: 30rem;
+  --live-height: 5.5rem;
+  --live-title: 1.15rem;
+  --live-time: 1rem;
+}
+.live-guide[data-size="compact"] .live-logo { width: 1.75rem; height: 1.75rem; }
+.live-guide[data-size="large"] .live-logo { width: 2.75rem; height: 2.75rem; }
+.live-guide[data-size="large"] .live-fav-mini,
+.live-guide[data-size="large"] .live-remind { width: 2.25rem; height: 2.25rem; }
+.live-size {
   margin-left: auto;
 }
+#live-filter {
+  flex: 1 1 17rem;
+  max-width: 28rem;
+  min-width: 0;
+}
+#live-programme, #live-results, #live-results section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--live-gap);
+  overflow-wrap: anywhere;
+}
+#live-programme {
+  padding: var(--space-md);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  gap: var(--space-sm);
+  line-height: 1.45;
+}
+#live-programme p { max-width: 70ch; }
+#live-programme .btn-primary, #live-programme .chip, #live-results > button { justify-self: start; }
+#live-results h2 { font-size: 1.1rem; margin-top: var(--space-sm); }
+#live-results section {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+}
+#live-results h2, #live-results .live-guide-bar { grid-column: 1 / -1; }
+#live-results .chip, .live-size .chip, #live-programme .chip {
+  max-width: 100%;
+  white-space: normal;
+}
+.live-match {
+  display: grid;
+  align-content: center;
+  gap: 2px;
+  min-height: var(--live-height);
+  padding: 0.35rem var(--space-sm);
+  text-align: left;
+  border-radius: var(--radius-control);
+  background: var(--glass-fill);
+  font-size: var(--live-title);
+}
+.live-match span { color: var(--muted); font-size: var(--live-time); }
+#live-on-air .live-match { box-shadow: inset 3px 0 0 var(--accent); }
+.live-match:hover { outline: 1px solid var(--accent-bright); }
 .live-grid {
   display: flex;
   flex-direction: column;
   gap: var(--space-xs);
+  overflow-x: auto;
+  padding: 6px;
+  margin: -6px;
+  scroll-padding-left: var(--live-chan-width);
+}
+.live-grid:focus-visible {
+  outline: 2px solid var(--accent-bright);
+  outline-offset: 2px;
+}
+.live-ruler, .live-rows {
+  min-width: calc(var(--live-chan-width) + var(--live-track-width));
 }
 .live-ruler {
   display: flex;
-  font-size: 0.8rem;
+  font-size: var(--live-time);
   color: var(--muted-2);
 }
 .live-ruler-pad {
   flex: 0 0 var(--live-chan-width);
+}
+.live-ruler-pad, .live-chan {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--bg);
 }
 .live-ruler-track {
   position: relative;
@@ -123,11 +207,11 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: var(--space-xs);
+  gap: var(--live-gap);
 }
 .live-row {
   display: flex;
-  min-height: 64px;
+  min-height: var(--live-height);
 }
 .live-chan {
   flex: 0 0 var(--live-chan-width);
@@ -142,7 +226,7 @@
   text-align: right;
   font-variant-numeric: tabular-nums;
   color: var(--muted-2);
-  font-size: 0.85rem;
+  font-size: var(--live-title);
 }
 .live-logo {
   width: 36px;
@@ -155,13 +239,14 @@
 .live-chan-name {
   flex: 1;
   min-width: 0;
-  font-size: 0.9rem;
+  font-size: var(--live-title);
   overflow: hidden;
   text-overflow: ellipsis;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
+.live-chan-name:hover, .live-chan-name:focus { text-decoration: underline; }
 .live-fav-mini {
   width: 28px;
   height: 28px;
@@ -204,7 +289,7 @@
 .live-cell-wide:hover {
   box-shadow: inset 0 0 0 1px var(--accent-bright);
 }
-.live-cell.on-air a {
+.live-cell.on-air:not(.unknown-end) a {
   box-shadow: inset 3px 0 0 var(--accent);
 }
 .live-cell-title,
@@ -214,18 +299,16 @@
   white-space: nowrap;
 }
 .live-cell-title {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 0.88rem;
+  font-size: var(--live-title);
   font-weight: 600;
 }
 .live-cell-title .ico {
   color: var(--accent-bright);
-  flex: 0 0 auto;
+  vertical-align: middle;
+  margin-right: 4px;
 }
 .live-cell-time {
-  font-size: 0.78rem;
+  font-size: var(--live-time);
   color: var(--muted-2);
 }
 .live-remind {
@@ -255,6 +338,7 @@
   top: 0;
   bottom: 0;
   width: 2px;
+  opacity: 0.6;
   background: var(--accent);
   box-shadow: var(--glow-accent);
 }
@@ -322,9 +406,25 @@
 }
 
 @media (max-width: 640px) {
-  .live-guide { --live-chan-width: 120px; }
+  .live-page { gap: var(--space-sm); }
+  .live-guide-bar .chip { padding: 0.5rem 0.65rem; }
+  .live-size > span:first-child { display: none; }
+  .live-size .chip { padding-inline: 0.5rem; }
+  .live-guide, .live-guide[data-size="large"] { --live-chan-width: min(9rem, 40vw); }
+  .live-size { margin-left: 0; }
+  #live-filter { max-width: none; }
+  .live-chan { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 4px; }
+  .live-chan-name { grid-column: 1; }
+  .live-num { grid-column: 1; text-align: left; font-size: var(--live-time); }
+  .live-fav-mini { grid-column: 2; grid-row: 1 / 3; }
+  .live-guide[data-size="compact"] .live-chan-name { -webkit-line-clamp: 1; }
+  .live-cell-time span { display: none; }
   .live-logo { display: none; }
   .live-hint { display: none; }
+}
+@media (pointer: coarse) {
+  .live-fav-mini, .live-guide[data-size="large"] .live-fav-mini { width: 44px; height: 44px; }
+  .live-guide-bar .chip { min-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .live-fav, .live-fav-mini, .live-remind, .live-cell a { transition: none; }

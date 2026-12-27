@@ -238,6 +238,14 @@ enum LiveReminderPolicy {
         "\(channelKey)@\(Int64(start.timeIntervalSince1970.rounded()))"
     }
 
+    /// Keep a user's reminder dormant during a schedule opt-out. An old alias may refer to
+    /// more than one provider, so hide it while any possible owner has declined its schedule.
+    static func allowed(key: String, disabled: Set<String>, stations: @autoclosure () -> [LiveGuideChannel]) -> Bool {
+        guard !disabled.isEmpty else { return true }
+        if key.hasPrefix("station.") { return !disabled.contains(key) }
+        return !stations().contains { disabled.contains($0.key) && "\($0.type)|\($0.id)" == key }
+    }
+
     static func canRemind(_ programme: LiveGuideProgramme, now: Date) -> Bool {
         programme.attribution != .displayOnly && programme.start > now
     }
@@ -413,6 +421,21 @@ final class LiveTVPreferences: ObservableObject {
         return result
     }
 
+    // A hard schedule refusal belongs to this viewer and add-on registry only. No provider data is stored.
+    private var declinedRegistry: UUID?
+    @Published private var declined: Set<String> = []
+
+    func declinedSchedules(registry: UUID?) -> Set<String> {
+        registry == declinedRegistry ? declined : []
+    }
+
+    func declineSchedule(_ channel: LiveGuideChannel, binding expected: UUID, registry: UUID) {
+        guard binding == expected else { return }
+        let keys = declinedSchedules(registry: registry)
+        declinedRegistry = registry
+        declined = keys.union([channel.key])
+    }
+
     private var pendingVisit: UUID?
     private(set) var binding = UUID()
     @Published private(set) var profileID: String
@@ -522,6 +545,8 @@ final class LiveTVPreferences: ObservableObject {
         assignments = nil
         pendingVisit = nil
         binding = UUID()
+        declinedRegistry = nil
+        declined = []
         favourites = strings(under: Self.favouritesKey)
         recents = Array(strings(under: Self.recentsKey).prefix(LiveTVLibraryPolicy.recentLimit))
         let stored = LiveReminderPolicy.decode(storage.data(forKey: key(Self.remindersKey)))

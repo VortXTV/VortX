@@ -10,7 +10,8 @@ extension LiveProgrammeSchedule {
                   $0.request.base == base && $0.request.path.resource == "meta" &&
                   $0.request.path.type == type && $0.request.path.id == id
               }), entries.count == 1, let meta = entries.first?.content?.ready,
-              meta.type == type, meta.id == id, let videos = meta.videos, videos.count > 1,
+              meta.type == type, meta.id == id, !meta.scheduleDisabled,
+              let videos = meta.videos, videos.count > 1,
               videos.allSatisfy({ LiveGuidePolicy.exactProgrammeTime($0.released) }) else { return nil }
         let rows = LiveGuidePolicy.programmes(from: videos.map {
             .init(id: $0.id, title: $0.title, name: nil, released: $0.released, overview: $0.overview)
@@ -66,7 +67,8 @@ struct LiveProgrammePlayback {
             programme = nil
             target = window.live
         } else {
-            guard let show = LiveGuidePolicy.restartProgramme(in: schedule.rows, channelID: meta.videoId, at: now),
+            guard LiveStationAccess().allowsSchedule(navigation.steps.current),
+                  let show = LiveGuidePolicy.restartProgramme(in: schedule.rows, channelID: meta.videoId, at: now),
                   LiveGuidePolicy.restartOffset(for: show, from: window.first, to: window.edge, now: now) != nil
             else { return nil }
             programme = show

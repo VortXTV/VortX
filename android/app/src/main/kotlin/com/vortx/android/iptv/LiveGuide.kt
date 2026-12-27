@@ -4,7 +4,6 @@ import com.vortx.android.engine.ArchiveReplayPolicy
 import com.vortx.android.model.Catalog
 import java.net.URLEncoder
 import java.security.MessageDigest
-import java.time.Instant
 import java.time.OffsetDateTime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -29,6 +28,9 @@ data class LiveGuideChannel(
     val id: String, val type: String, val name: String, val logo: String?, val addonBase: String,
     internal val legacyAllowed: Boolean = true,
     val providerNumbers: Set<Int> = emptySet(),
+    // False vetoes a broad station match, but direct programme matches remain searchable.
+    internal val eventChannel: Boolean? = null,
+    internal val scheduleDisabled: Boolean = false,
 ) {
     override fun toString(): String = "LiveGuideChannel"
 
@@ -46,6 +48,11 @@ data class LiveGuideProgramme(
     val occurrence: LiveGuideOccurrence? = null,
     val stationKey: String? = occurrence?.station,
     val displayOnly: Boolean = false,
+    // Null means no provider signal. False vetoes a station-wide match, e.g. for a news slot.
+    internal val eventCategory: Boolean? = null,
+    // The last hour is a layout fallback. Never advertise its end as a provider-supplied time.
+    internal val knownEnd: Boolean = true,
+    internal val ambiguousSlot: Boolean = false,
 ) {
     fun isOn(nowMs: Long): Boolean = nowMs in startMs until endMs
 }
@@ -116,6 +123,10 @@ object LiveGuidePolicy {
     const val MIN_CELL_WIDTH = 24f
     private const val HALF_HOUR_MS = 1_800_000L
 
+    /** Legacy providers can publish a schedule without a hint. Only an explicit opt-out is conclusive. */
+    internal fun scheduleDisabled(meta: JSONObject) = meta.opt("hasScheduledVideos") == false ||
+        meta.optJSONObject("behaviorHints")?.opt("hasScheduledVideos") == false
+
     /** Programmes from a channel's `videos`, in start order; each ends where the next begins, the last runs an hour. */
     fun programmes(
         videos: JSONArray?, station: LiveGuideChannel? = null, attributed: Boolean = true,
@@ -133,19 +144,23 @@ object LiveGuidePolicy {
             val start = parseTime(video.optString("released")) ?: return@mapNotNull null
             video to start
         }.sortedBy { it.second }
-        val starts = dated.groupingBy { it.second }.eachCount()
-        val ends = starts.keys.zipWithNext().toMap()
+        // The grid uses exact times but saved reminders use rounded seconds, even without event IDs.
+        val slots = dated.groupingBy { LiveReminderPolicy.seconds(it.second) }.eachCount()
+        val ends = dated.map { it.second }.distinct().zipWithNext().toMap()
         return dated.mapIndexed { index, (video, start) ->
-            val title = (video.optString("title").ifBlank { video.optString("name") }).trim()
+            val title = (video.opt("title") as? String).orEmpty().ifBlank { (video.opt("name") as? String).orEmpty() }.trim()
             val event = providerId(video)
-            val occurrence = if (attributed && station != null && event != null && event !in repeated && starts[start] == 1)
+            val ambiguous = slots[LiveReminderPolicy.seconds(start)] != 1
+            val occurrence = if (attributed && station != null && event != null && event !in repeated && !ambiguous)
                 LiveGuideOccurrence(station.stationKey, guideDigest("${station.stationKey}:$event")) else null
             LiveGuideProgramme(
                 id = video.optString("id").ifEmpty { "p$index" },
                 title = title.ifEmpty { "Programme" },
                 startMs = start,
                 endMs = ends[start] ?: (start + DEFAULT_LENGTH_MS),
-                overview = video.optString("overview").takeIf { it.isNotBlank() },
+                overview = (video.opt("overview") as? String)?.trim()?.takeIf { it.isNotEmpty() },
+                knownEnd = start in ends, ambiguousSlot = ambiguous,
+                eventCategory = if (title.isEmpty()) false else GuideBrowse.programmeCategory(video),
                 occurrence = occurrence, stationKey = station?.stationKey, displayOnly = !attributed,
             )
         }
@@ -153,14 +168,14 @@ object LiveGuidePolicy {
 
     private val exactBoundary = Regex("""\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.0+)?(?:Z|[+-]\d\d:\d\d)""")
     // Do not let Instant.toEpochMilli truncate an unsupported fractional clock into an exact boundary.
-    fun exactProgrammeTime(raw: String?) = raw != null && exactBoundary.matches(raw)
+    fun exactProgrammeTime(raw: String?) = raw != null && exactBoundary.matches(raw) && parseTime(raw) != null
 
     /** Neither an estimated final hour nor a second provider's boundary identifies an airing. */
     fun restartProgramme(rows: List<LiveGuideProgramme>, now: Long): LiveGuideProgramme? {
         val show = rows.singleOrNull { it.isOn(now) } ?: return null
         val station = show.occurrence?.station ?: return null
-        if (show.displayOnly || show.startMs <= 0L || show.startMs % 1000L != 0L || show.endMs % 1000L != 0L ||
-            rows.singleOrNull { it.startMs == show.endMs }?.takeUnless { it.displayOnly }?.stationKey != station) return null
+        if (show.displayOnly || show.ambiguousSlot || show.startMs <= 0L || show.startMs % 1000L != 0L || show.endMs % 1000L != 0L ||
+            rows.singleOrNull { it.startMs == show.endMs }?.takeUnless { it.displayOnly || it.ambiguousSlot }?.stationKey != station) return null
         return show
     }
 
@@ -212,7 +227,7 @@ object LiveGuidePolicy {
 
     /** `<add-on>/meta/<type>/<id>.json` beside the manifest, or null when the add-on address is not a manifest URL. */
     fun metaUrl(channel: LiveGuideChannel): String? {
-        if (!channel.addonBase.endsWith("/manifest.json") || '?' in channel.addonBase || '#' in channel.addonBase) return null
+        if (channel.scheduleDisabled || !channel.addonBase.endsWith("/manifest.json") || '?' in channel.addonBase || '#' in channel.addonBase) return null
         val base = channel.addonBase.removeSuffix("manifest.json")
         return "${base}meta/${pathSegment(channel.type)}/${pathSegment(channel.id)}.json"
     }
@@ -234,14 +249,23 @@ object LiveGuidePolicy {
         val listed = linkedMapOf<Triple<String, String, String>, LiveGuideChannel>()
         for (catalog in catalogs) {
             val base = listingBase(catalog).orEmpty()
+            val events = GuideBrowse.category(catalog.type.orEmpty()) || GuideBrowse.category(catalog.title)
+            val news = GuideBrowse.bulletin.containsMatchIn(catalog.title)
             for (item in catalog.items) {
                 val key = Triple(base, item.type.id, item.id)
                 val prior = listed[key]
+                val eventChannel = when {
+                    prior?.eventChannel == false || news || item.genres.any(GuideBrowse.bulletin::containsMatchIn) -> false
+                    prior?.eventChannel == true || events || item.genres.any(GuideBrowse::category) -> true
+                    else -> null
+                }
+                val disabled = prior?.scheduleDisabled == true || item.liveScheduleDisabled
                 if (prior == null) {
                     listed[key] = LiveGuideChannel(item.id, item.type.id, item.name, item.logo ?: item.poster, base,
-                        providerNumbers = item.providerNumbers)
-                } else if (item.providerNumbers.isNotEmpty()) {
-                    listed[key] = prior.copy(providerNumbers = prior.providerNumbers + item.providerNumbers)
+                        providerNumbers = item.providerNumbers, eventChannel = eventChannel, scheduleDisabled = disabled)
+                } else if (item.providerNumbers.isNotEmpty() || eventChannel != prior.eventChannel || disabled != prior.scheduleDisabled) {
+                    listed[key] = prior.copy(providerNumbers = prior.providerNumbers + item.providerNumbers,
+                        eventChannel = eventChannel, scheduleDisabled = disabled)
                 }
             }
         }
@@ -256,9 +280,10 @@ object LiveGuidePolicy {
             .replace("%28", "(").replace("%29", ")").replace("%21", "!").replace("%27", "'").replace("%2A", "*")
 
     private fun parseTime(raw: String?): Long? {
-        if (raw.isNullOrBlank()) return null
-        return runCatching { Instant.parse(raw).toEpochMilli() }.getOrNull()
-            ?: runCatching { OffsetDateTime.parse(raw).toInstant().toEpochMilli() }.getOrNull()
+        if (raw == null || raw.length !in 17..40) return null
+        // Instant.parse normalises 24:00 and leap seconds. A listing needs an actual local clock time.
+        return runCatching { OffsetDateTime.parse(raw) }.getOrNull()
+            ?.takeIf { it.year in 1..9999 }?.toInstant()?.toEpochMilli()
     }
 }
 
@@ -281,6 +306,7 @@ class LiveGuideLoader(
     private data class Attempt(val at: Long, val failed: Boolean)
     private val attempts = HashMap<String, Attempt>()
     private val pending = HashSet<String>()
+    private val optedOut = HashSet<String>()
     private val permits = Semaphore(MAX_CONCURRENT)
     private var retired = false
 
@@ -288,6 +314,8 @@ class LiveGuideLoader(
     fun request(channel: LiveGuideChannel, nowMs: Long = clock(), stillListed: () -> Boolean = { true }) {
         if (!admitted() || !stillListed()) return
         val key = channel.stationKey
+        if (key in optedOut) return
+        if (channel.scheduleDisabled) return disable(key)
         val previous = attempts[key]
         if (previous != null) {
             val interval = if (previous.failed) RETRY_AFTER_MS else FRESH_FOR_MS
@@ -319,12 +347,25 @@ class LiveGuideLoader(
     // A menu or TalkBack action can outlive the board that offered it.
     @Synchronized
     fun admitsReminder(channel: LiveGuideChannel, programme: LiveGuideProgramme): Boolean {
+        val second = LiveReminderPolicy.seconds(programme.startMs)
+        return freshRows(channel, programme, clock())?.singleOrNull { LiveReminderPolicy.seconds(it.startMs) == second } == programme
+    }
+
+    /** Details can outlive a schedule refresh or cross the next programme boundary before the click. */
+    @Synchronized
+    internal fun admitsWatch(channel: LiveGuideChannel, programme: LiveGuideProgramme): Boolean {
+        val now = clock()
+        return programme.slot(now) == GuideSlot.NOW &&
+            freshRows(channel, programme, now)?.singleOrNull { it.isOn(now) } == programme
+    }
+
+    private fun freshRows(channel: LiveGuideChannel, programme: LiveGuideProgramme, now: Long): List<LiveGuideProgramme>? {
         val key = channel.stationKey
-        if (!admitted() || key in pending || programme.displayOnly || programme.stationKey != key) return false
-        val attempt = attempts[key] ?: return false
-        if (attempt.failed || clock() - attempt.at !in 0L until FRESH_FOR_MS) return false
-        val loaded = _schedules.value[key] as? Schedule.Loaded ?: return false
-        return programme in loaded.programmes
+        if (!admitted() || key in pending || channel.scheduleDisabled || programme.displayOnly ||
+            programme.ambiguousSlot || programme.stationKey != key) return null
+        val attempt = attempts[key] ?: return null
+        if (attempt.failed || now - attempt.at !in 0L until FRESH_FOR_MS) return null
+        return (_schedules.value[key] as? Schedule.Loaded)?.programmes
     }
 
     @Synchronized
@@ -332,6 +373,7 @@ class LiveGuideLoader(
         if (!retired && scope.isActive && current()) return true
         retired = true
         attempts.clear()
+        optedOut.clear()
         _schedules.value = emptyMap()
         return false
     }
@@ -340,11 +382,18 @@ class LiveGuideLoader(
     // values can continue using the loader, but cannot adopt the previous response.
     @Synchronized
     private fun admitted(key: String, stillListed: () -> Boolean): Boolean {
-        if (!admitted()) return false
+        if (!admitted() || key in optedOut) return false
         if (stillListed()) return true
         attempts.remove(key)
         _schedules.update { it - key }
         return false
+    }
+
+    // An explicit opt-out withdraws even previously usable rows for the lifetime of this guide.
+    private fun disable(key: String) {
+        optedOut.add(key)
+        attempts.remove(key)
+        _schedules.update { it + (key to Schedule.Unavailable) }
     }
 
     private fun unexpired(key: String, now: Long) =
@@ -353,9 +402,10 @@ class LiveGuideLoader(
             ?.takeIf { it.isNotEmpty() }?.let { Schedule.Loaded(it) }
 
     @Synchronized
-    private fun publish(channel: LiveGuideChannel, schedule: Schedule, stillListed: () -> Boolean) {
+    private fun publish(channel: LiveGuideChannel, schedule: Schedule?, stillListed: () -> Boolean) {
         val key = channel.stationKey
         if (!admitted(key, stillListed)) return
+        if (schedule == null) return disable(key)
         val finished = clock()
         val fresh = (schedule as? Schedule.Loaded)?.takeIf { it.programmes.any { row -> row.endMs > finished } }
         // Only a fresh schedule can move a reminder. Retained rows are for display.
@@ -366,7 +416,7 @@ class LiveGuideLoader(
         _schedules.update { it + (key to visible) }
     }
 
-    private suspend fun load(channel: LiveGuideChannel): Schedule {
+    private suspend fun load(channel: LiveGuideChannel): Schedule? {
         val url = LiveGuidePolicy.metaUrl(channel) ?: return Schedule.Unavailable
         val response = try {
             if (fetch != null) fetch(url)?.let { IPTVHttp.Response(200, it) }
@@ -379,7 +429,9 @@ class LiveGuideLoader(
         return schedule(channel, response)
     }
 
-    internal fun schedule(channel: LiveGuideChannel, response: IPTVHttp.Response): Schedule {
+    /** Null is a provider opt-out. An outage is Unavailable and can use the usual retry policy. */
+    internal fun schedule(channel: LiveGuideChannel, response: IPTVHttp.Response): Schedule? {
+        if (channel.scheduleDisabled) return null
         if (!response.isSuccess) return Schedule.Unavailable
         val meta = runCatching { JSONObject(response.body).optJSONObject("meta") }.getOrNull() ?: return Schedule.Unavailable
         // Keep older guides and redirects visible without granting reminder or restart actions.
@@ -387,6 +439,8 @@ class LiveGuideLoader(
             (meta.has("type") && meta.opt("type") != channel.type)) return Schedule.Unavailable
         val attributed = !response.redirected && channel.id.isNotBlank() && channel.type.isNotBlank() &&
             meta.opt("id") == channel.id && meta.opt("type") == channel.type
+        // Only the station itself can withdraw its schedule. Retry an unverified veto as a failed refresh.
+        if (LiveGuidePolicy.scheduleDisabled(meta)) return if (attributed) null else Schedule.Unavailable
         val programmes = LiveGuidePolicy.programmes(meta.optJSONArray("videos"), channel, attributed)
         return if (programmes.isEmpty()) Schedule.Unavailable else Schedule.Loaded(programmes)
     }

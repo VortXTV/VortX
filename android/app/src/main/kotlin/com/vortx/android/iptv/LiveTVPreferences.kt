@@ -240,7 +240,7 @@ object LiveReminderPolicy {
 
     private val digest = Regex("[0-9a-f]{64}")
 
-    private fun seconds(atMs: Long) = Math.floorDiv(atMs + 500, 1_000L)
+    internal fun seconds(atMs: Long) = Math.floorDiv(atMs, 1_000L) + if (Math.floorMod(atMs, 1_000L) >= 500) 1 else 0
 
     fun id(
         channelKey: String, startMs: Long, occurrence: LiveGuideOccurrence? = null, stationKey: String? = occurrence?.station,
@@ -252,7 +252,7 @@ object LiveReminderPolicy {
 
     /** Only a programme that has not started yet can have a reminder. */
     fun canRemind(programme: LiveGuideProgramme, nowMs: Long): Boolean =
-        !programme.displayOnly && programme.startMs > nowMs
+        !programme.displayOnly && !programme.ambiguousSlot && programme.startMs > nowMs && programme.endMs > programme.startMs
 
     internal enum class Slot { FREE, SET, AMBIGUOUS }
 
@@ -427,7 +427,7 @@ class LiveTVPreferences(
                     LiveReminderPolicy.id(legacy, it.startMs) == slot }) legacy else channel.key
         }
         private fun slot(key: String, programme: LiveGuideProgramme) =
-            if (programme.displayOnly || (programme.stationKey != null && key.startsWith("station.") &&
+            if (programme.displayOnly || programme.ambiguousSlot || (programme.stationKey != null && key.startsWith("station.") &&
                     key != "station.${programme.stationKey}")) LiveReminderPolicy.Slot.AMBIGUOUS
             else LiveReminderPolicy.slot(reminders, key, programme.startMs, programme.stationKey, programme.occurrence)
         fun reminded(key: String, programme: LiveGuideProgramme): Boolean =

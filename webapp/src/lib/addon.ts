@@ -76,7 +76,8 @@ async function resourceJson<T>(url: string, current: () => boolean, read?: Resou
   };
   const abort = () => controller.abort();
   read?.signal?.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(abort, Math.max(0, deadline - now));
+  const remaining = until === undefined ? REQUEST_TIMEOUT_MS : Math.min(REQUEST_TIMEOUT_MS, Math.max(0, until - now));
+  const timer = setTimeout(abort, remaining);
   let admitted = false;
   try {
     if (availableReaders) availableReaders--;
@@ -371,8 +372,8 @@ function catalogCards(list: unknown): MetaItem[] {
 
 /** A provider cursor belongs to one catalogue selection, including its query. The protocol counts
  * raw entries, while end detection counts distinct typed titles, before any local visibility filter. */
-export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?: string; privateCatalog?: boolean }) {
-  const genre = options?.genre;
+export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?: string; privateCatalog?: boolean; retainDuplicate?: (card: MetaItem) => boolean }) {
+  const { genre, retainDuplicate } = options ?? {};
   const { transportUrl } = ref.addon;
   const { type, id } = ref.def;
   const seen = new Set<string>();
@@ -406,7 +407,11 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
         skip += data.metas.length;
         done = !fresh.length || !acceptsOffset(ref.def, skip);
         if (done) seen.clear();
-        return fresh;
+        // Live can receive a schedule withdrawal on a repeated station, even on the final page.
+        // Only distinct cards count towards pagination and ordinary catalogues still return those alone.
+        if (!retainDuplicate || fresh.length === cards.length) return fresh;
+        const added = new Set(fresh);
+        return cards.filter(card => added.has(card) || retainDuplicate(card));
       } catch (error) {
         if (!current()) return null;
         issue = providerIssue(error);

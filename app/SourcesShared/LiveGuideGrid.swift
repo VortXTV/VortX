@@ -15,6 +15,49 @@ extension LiveGuideChannel {
              })
         })
     }
+    /// A refusal on any rail applies only to the exact provider, type and channel ID.
+    /// Keep it separate from station equality so an updated hint cannot break live playback.
+    static func disabledSchedules(in rows: [CoreBoardRow], matching station: LiveGuideChannel? = nil) -> Set<String> {
+        var disabled = Set<String>()
+        for row in rows {
+            let base = base(of: row)
+            guard !base.isEmpty, station == nil || station?.addonBase == base else { continue }
+            for item in row.items where item.scheduleDisabled {
+                if let station {
+                    if item.id == station.id && item.type == station.type { return [station.stationKey] }
+                } else {
+                    disabled.insert(LiveGuideChannel(id: item.id, type: item.type, name: item.name,
+                                                     logo: item.logo, addonBase: base).stationKey)
+                }
+            }
+        }
+        return disabled
+    }
+
+    /// Merge genre and rail evidence without changing station identity or legacy favourite aliases.
+    static func eventKinds(from rows: [CoreBoardRow], channels: [LiveGuideChannel]) -> [String: LiveGuideDiscovery.Kind] {
+        var matches: [[String]: LiveGuideDiscovery.Kind] = [:]
+        for row in rows {
+            let base = base(of: row)
+            guard !base.isEmpty else { continue }
+            let rail = LiveGuideDiscovery.kind(row.type, category: true)
+                .combining(LiveGuideDiscovery.kind(row.title, category: true))
+            for item in row.items {
+                let kind = (item.genres ?? []).reduce(rail) {
+                    $0.combining(LiveGuideDiscovery.kind($1, category: true))
+                }
+                guard kind != .other else { continue }
+                let key = [base, item.type, item.id]
+                matches[key] = (matches[key] ?? .other).combining(kind)
+            }
+        }
+        var result: [String: LiveGuideDiscovery.Kind] = [:]
+        for channel in channels {
+            result[channel.stationKey] = matches[[channel.addonBase, channel.type, channel.id]]
+        }
+        return result
+    }
+
     static func base(of row: CoreBoardRow) -> String {
         let parts = row.id.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false)
         guard parts.count == 3, !parts[0].isEmpty, parts[0] != "/manifest.json",
@@ -100,7 +143,7 @@ struct LiveChannelPage: View {
             #endif
         }
         .id(channel.stationKey)
-        .environment(\.liveChannelPage, channel.isLinearStation ? destination : nil)
+        .environment(\.liveChannelPage, channel.isLinearStation || channel.isEventListing ? destination : nil)
     }
 }
 
@@ -189,17 +232,14 @@ struct LiveChannelNavigation {
     }
 }
 
-/// The TV guide grid shared by Apple TV, iPhone, iPad and Mac: channels down the side, a paged window of
-/// programmes across (Earlier / Now / Later), a line at the current time. Each row asks for its channel's
-/// schedule only when it scrolls into view. Selecting any programme opens that channel; its menu adds the
-/// channel to favourites or sets a reminder. Channels carry their number (list position for now), the
-/// Favourites chip narrows the guide to them, and the previous channel is one press away. On a Mac, typing a
-/// channel number jumps straight to it.
+/// Channels and time share an axis on Apple TV, iPhone, iPad and Mac. Discovery reads
+/// only the current viewer's board and already-loaded schedules.
 struct LiveGuideGrid: View {
     let channels: [LiveGuideChannel]
     let onOpen: (LiveGuideChannel) -> Void
     @ObservedObject private var live = LiveTVPreferences.shared
     @ObservedObject private var core = CoreBridge.shared
+    @ObservedObject private var profiles = ProfileStore.shared
 
     private struct Viewer: Hashable {
         let binding: UUID
@@ -207,82 +247,184 @@ struct LiveGuideGrid: View {
     }
 
     var body: some View {
-        let listed = Set(LiveGuideChannel.channels(from: core.liveBoardRows))
-        ViewerGuideGrid(channels: channels.filter(listed.contains), onOpen: onOpen)
-            .id(Viewer(binding: live.binding, registry: core.nativeRegistryBinding?.generation))
+        if profiles.active?.isKids == false && !profiles.needsPicker && LiveStationAccess().canBrowseGuide {
+            let rows = core.liveBoardRows
+            let listed = Set(LiveGuideChannel.channels(from: rows))
+            let visible = channels.filter(listed.contains)
+            let disabled = LiveGuideChannel.disabledSchedules(in: rows)
+                .union(live.declinedSchedules(registry: core.nativeRegistryBinding?.generation))
+            ViewerGuideGrid(channels: visible, events: LiveGuideChannel.eventKinds(from: rows, channels: visible),
+                            disabled: disabled, onOpen: onOpen)
+                .id(Viewer(binding: live.binding, registry: core.nativeRegistryBinding?.generation))
+        } else {
+            Text("The guide is unavailable for this profile.")
+                .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+        }
     }
 }
 
 private struct ViewerGuideGrid: View {
     let channels: [LiveGuideChannel]
+    let events: [String: LiveGuideDiscovery.Kind]
+    let disabled: Set<String>
     let onOpen: (LiveGuideChannel) -> Void
 
     @StateObject private var model: LiveGuideModel
-    init(channels: [LiveGuideChannel], onOpen: @escaping (LiveGuideChannel) -> Void) {
+    init(channels: [LiveGuideChannel], events: [String: LiveGuideDiscovery.Kind], disabled: Set<String>,
+         onOpen: @escaping (LiveGuideChannel) -> Void) {
         self.channels = channels
+        self.events = events
+        self.disabled = disabled
         self.onOpen = onOpen
         let access = LiveStationAccess()
-        let binding = LiveTVPreferences.shared.binding
-        _model = StateObject(wrappedValue: LiveGuideModel(current: { access.isCurrent }, listed: { channel in
+        let live = LiveTVPreferences.shared
+        let binding = live.binding
+        let registry = CoreBridge.shared.nativeRegistryBinding?.generation
+        _model = StateObject(wrappedValue: LiveGuideModel(current: { access.canBrowseGuide }, listed: { channel in
             LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows, matching: channel).contains(channel)
+        }, enabled: { access.allowsSchedule($0) }, onDisabled: { channel in
+            guard let registry, access.canBrowseGuide, access.accepts(channel) else { return }
+            live.declineSchedule(channel, binding: binding, registry: registry)
         }, onLoaded: { channel, rows, now in
-            guard access.accepts(channel) else { return }
-            LiveTVPreferences.shared.reconcile(channel, programmes: rows, binding: binding, now: now)
+            guard access.allowsSchedule(channel), access.accepts(channel) else { return }
+            live.reconcile(channel, programmes: rows, binding: binding, now: now)
         }))
     }
     @StateObject private var numberEntry = LiveChannelNumberModel()
     @State private var numbers = LiveChannelNumbers.Lineup()
     @ObservedObject private var live = LiveTVPreferences.shared
-    @State private var window = LiveGuidePolicy.window(now: Date(), hours: LiveGuideMetrics.hours)
+    @EnvironmentObject private var theme: ThemeManager
+    @AppStorage(LiveGuideDensity.storageKey) private var density: LiveGuideDensity = .standard
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var choosingSize = false
+    @State private var timeline = LiveGuideTimeline(now: Date(), hours: LiveGuideMetrics.hours)
     @State private var now = Date()
     @State private var favouritesOnly = false
+    @State private var finding = false
+    @State private var sportsOnly = false
+    @State private var query = ""
+    @FocusState private var searchFocused: Bool
+    #if os(tvOS)
+    @FocusState private var eventsFocused: Bool
+    #endif
+    @State private var preview: Preview?
     private let tick = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var widthClass
+    private var narrow: Bool { widthClass == .compact }
+    #else
+    private var narrow: Bool { false }
+    #endif
+
+    private struct Read: Equatable {
+        let now: Date
+        let disabled: Bool
+    }
+
+    private struct Preview {
+        let channel: LiveGuideChannel
+        let programme: LiveGuideProgramme
+    }
+
+    private var metrics: LiveGuideMetrics {
+        LiveGuideMetrics(density: density, textScale: CGFloat(theme.effectiveTextScale))
+    }
 
     var body: some View {
-        let admitted = model.current()
         let shown = favouritesOnly ? channels.filter { live.isFavourite(live.favouriteKey(for: $0)) } : channels
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
             controls
-            if numbers.conflict {
+            if !finding && numbers.conflict {
                 Text("Conflicting channel numbers use local shortcuts.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
-            if shown.isEmpty {
-                Text("No favourite channels yet. Open a channel's menu in the guide or on Live TV and choose Add to favourites.")
-                    .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            if !model.current() || channels.isEmpty {
+                empty(Text("The channel list has changed. Open Live TV to choose a channel."))
+            } else if shown.isEmpty {
+                empty(Text("No favourite channels yet. Open a channel's menu in the guide or on Live TV and choose Add to favourites."))
+            } else if finding {
+                discovery(shown)
             } else {
-                GeometryReader { geometry in
-                    let trackWidth = max(geometry.size.width - LiveGuideMetrics.channelWidth, 1)
-                    let pointsPerMinute = trackWidth / (LiveGuideMetrics.hours * 60)
-                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                        ruler(pointsPerMinute: pointsPerMinute)
-                        ScrollView(.vertical) {
-                            LazyVStack(alignment: .leading, spacing: LiveGuideMetrics.rowSpacing) {
-                                ForEach(shown, id: \.key) { channel in
-                                    LiveGuideRow(channel: channel, number: numbers.byKey[channel.key],
-                                                 isFavourite: live.isFavourite(live.favouriteKey(for: channel)),
-                                                 reminders: live.reminders, model: model,
-                                                 schedule: admitted ? model.schedules[channel] : nil, window: window,
-                                                 pointsPerMinute: pointsPerMinute, trackWidth: trackWidth, now: now, onOpen: open)
-                                        .id(channel.presentationID)
-                                        .task(id: now) { if !Task.isCancelled { model.request(channel) } }
-                                }
-                            }
-                            .overlay(alignment: .topLeading) { nowLine(pointsPerMinute: pointsPerMinute) }
-                        }
-                    }
-                }
+                grid(shown)
             }
         }
         .overlay(alignment: .topTrailing) { LiveChannelNumberOverlay(model: numberEntry) }
-#if os(macOS)
-        .modifier(LiveChannelNumberKeys(model: numberEntry, numbers: numbers, open: open))
-#endif
-        .onReceive(tick) { now = $0 }
-        .onAppear { refreshNumbers() }
+        #if os(macOS)
+        .modifier(LiveChannelNumberKeys(model: numberEntry, numbers: numbers, open: open, enabled: !finding))
+        #endif
+        #if os(tvOS) || os(macOS)
+        .onExitCommand(perform: searchExitAction)
+        #endif
+        .alert(Text(verbatim: preview?.channel.name ?? ""), isPresented: Binding(
+            get: { currentPreview != nil }, set: { if !$0 { preview = nil } }
+        ), presenting: currentPreview) { selection in
+            if canOpenLive(selection) {
+                Button("Choose live source") {
+                    if canOpenLive(selection) { open(selection.channel) }
+                }
+            }
+            Button("Done", role: .cancel) {}
+        } message: { selection in
+            Text(verbatim: programmeDetails(selection.programme, channel: selection.channel))
+        }
+        .onReceive(tick) { if scenePhase == .active { refresh($0) } }
+        .onAppear { resize(); refreshNumbers() }
+        .onValueChange(of: narrow) { _ in resize() }
+        .onValueChange(of: scenePhase) { phase in
+            if phase == .active { refresh(Date()) }
+            if phase == .background { numberEntry.cancel(); model.suspendReads() }
+        }
         .onValueChange(of: channels) { _ in refreshNumbers() }
+        .onValueChange(of: disabled) { keys in
+            model.suppressSchedules(keys)
+            if let preview, keys.contains(preview.channel.stationKey) { self.preview = nil }
+        }
         .onDisappear { numberEntry.cancel(); model.suspendReads() }
+    }
+
+    private func empty(_ message: Text) -> some View {
+        message.font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func grid(_ shown: [LiveGuideChannel]) -> some View {
+        let metrics = self.metrics
+        return GeometryReader { geometry in
+            let trackWidth = max(geometry.size.width - LiveGuideMetrics.channelWidth, 1)
+            let pointsPerMinute = trackWidth / (timeline.hours * 60)
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                ruler(pointsPerMinute: pointsPerMinute)
+                ScrollView(.vertical) {
+                    LazyVStack(alignment: .leading, spacing: metrics.rowSpacing) {
+                        ForEach(shown, id: \.key) { channel in
+                            let excluded = disabled.contains(channel.stationKey)
+                            LiveGuideRow(channel: channel, number: numbers.byKey[channel.key],
+                                         isFavourite: live.isFavourite(live.favouriteKey(for: channel)),
+                                         reminders: live.reminders, model: model,
+                                         schedule: excluded ? .disabled : model.schedules[channel], window: timeline.window,
+                                         pointsPerMinute: pointsPerMinute, trackWidth: trackWidth, now: now,
+                                         metrics: metrics, onOpen: open, onPreview: { show($0, on: channel) })
+                                .id(channel.presentationID)
+                                .task(id: Read(now: now, disabled: excluded)) {
+                                    if scenePhase == .active && !Task.isCancelled && !excluded { model.request(channel) }
+                                }
+                        }
+                    }
+                    .overlay(alignment: .topLeading) { nowLine(pointsPerMinute: pointsPerMinute) }
+                }
+            }
+        }
+    }
+
+    private func resize() {
+        let date = Date()
+        timeline.resize(hours: narrow ? 1 : LiveGuideMetrics.hours, now: date)
+        refresh(date)
+    }
+
+    private func refresh(_ date: Date) {
+        now = date
+        timeline.refresh(now: date)
     }
 
     private func refreshNumbers() {
@@ -290,11 +432,10 @@ private struct ViewerGuideGrid: View {
         numbers = model.current() ? live.numbering(for: channels, binding: live.binding) : .init()
     }
 
-    /// Programme, number and Previous all go to source selection before a visit can count.
     private var open: (LiveGuideChannel) -> Void {
         let access = LiveStationAccess()
         return { channel in
-            guard access.accepts(channel) else { return }
+            guard access.canBrowseGuide, access.accepts(channel) else { return }
             onOpen(channel)
         }
     }
@@ -303,57 +444,263 @@ private struct ViewerGuideGrid: View {
         live.previousKey.flatMap { key in channels.first { $0.matches(key) } }
     }
 
-    private var controls: some View {
-        ScrollView(.horizontal, showsIndicators: false) { controlChips }
+    #if os(tvOS) || os(macOS)
+    private var searchExitAction: (() -> Void)? {
+        guard finding else { return nil }
+        return { closeSearch() }
+    }
+    #endif
+
+    private func closeSearch() {
+        searchFocused = false
+        query = ""
+        sportsOnly = false
+        finding = false
+        #if os(tvOS)
+        eventsFocused = true
+        #endif
     }
 
-    private var controlChips: some View {
-        HStack(spacing: Theme.Space.sm) {
-            Button { window = LiveGuidePolicy.shifted(window, halfHours: -LiveGuideMetrics.pageHalfHours) } label: {
-                Label("Earlier", systemImage: "chevron.left")
-            }
-            .buttonStyle(ChipButtonStyle(selected: false))
-            Button { window = LiveGuidePolicy.window(now: Date(), hours: LiveGuideMetrics.hours) } label: { Text("Now") }
-                .buttonStyle(ChipButtonStyle(selected: window.contains(now)))
-            Button { window = LiveGuidePolicy.shifted(window, halfHours: LiveGuideMetrics.pageHalfHours) } label: {
-                Label("Later", systemImage: "chevron.right")
-            }
-            .buttonStyle(ChipButtonStyle(selected: false))
-            if !live.favourites.isEmpty || favouritesOnly {
-                Button { favouritesOnly.toggle() } label: {
-                    Label("Favourites", systemImage: favouritesOnly ? "star.fill" : "star")
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: Theme.Space.xs) {
+                    if !finding && !narrow { paging }
+                    Button {
+                        numberEntry.cancel()
+                        sportsOnly.toggle()
+                        finding = true
+                    } label: { Label("Sports & events", systemImage: "trophy") }
+                    .buttonStyle(ChipButtonStyle(selected: sportsOnly))
+                    #if os(tvOS)
+                    .focused($eventsFocused)
+                    #endif
+                    .accessibilityAddTraits(sportsOnly ? .isSelected : [])
+                    if !finding {
+                        Button {
+                            numberEntry.cancel()
+                            finding = true
+                            searchFocused = true
+                        } label: { Label("Search", systemImage: "magnifyingglass") }
+                        .buttonStyle(ChipButtonStyle(selected: false))
+                    }
+                    if !live.favourites.isEmpty || favouritesOnly {
+                        Button { favouritesOnly.toggle() } label: {
+                            Label("Favourites", systemImage: favouritesOnly ? "star.fill" : "star")
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: favouritesOnly))
+                        .accessibilityAddTraits(favouritesOnly ? .isSelected : [])
+                    }
+                    sizeButton
+                    if !finding, let previous {
+                        let open = self.open
+                        Button { open(previous) } label: {
+                            Label { Text("Previous: \(previous.name)") } icon: { Image(systemName: "arrow.uturn.backward") }
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: false))
+                        .accessibilityLabel(Text("Previous channel, \(previous.name)"))
+                    }
                 }
-                .buttonStyle(ChipButtonStyle(selected: favouritesOnly))
-                .accessibilityAddTraits(favouritesOnly ? .isSelected : [])
+                .padding(.vertical, Theme.Space.xs)
             }
-            if let previous {
-                let open = self.open
-                Button { open(previous) } label: {
-                    Label { Text("Previous: \(previous.name)") } icon: { Image(systemName: "arrow.uturn.backward") }
+            if finding {
+                HStack(spacing: Theme.Space.xs) {
+                    TextField("Channel or programme", text: $query)
+                        .focused($searchFocused)
+                        .submitLabel(.search)
+                        .onSubmit { searchFocused = false }
+                        #if !os(tvOS)
+                        .textFieldStyle(.roundedBorder)
+                        #endif
+                    if !query.isEmpty {
+                        Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(ChipButtonStyle(selected: false))
+                            .accessibilityLabel(Text("Clear search"))
+                    }
+                    Button("Done", action: closeSearch).buttonStyle(ChipButtonStyle(selected: false))
                 }
-                .buttonStyle(ChipButtonStyle(selected: false))
-                .accessibilityLabel(Text("Previous channel, \(previous.name)"))
+            } else if narrow {
+                HStack(spacing: 0) { paging }
             }
-            Text(window.lowerBound.formatted(.dateTime.weekday(.wide).day().month()))
-                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
         }
-        .padding(.vertical, Theme.Space.xs)   // room for the chips' focus lift
+    }
+
+    @ViewBuilder private var paging: some View {
+        Button { timeline.page(later: false) } label: {
+            Image(systemName: "chevron.left")
+        }
+        .buttonStyle(ChipButtonStyle(selected: false))
+        .accessibilityLabel(Text("Earlier"))
+        Button {
+            let date = Date()
+            now = date
+            timeline.reset(now: date)
+        } label: { Text("Now") }
+        .buttonStyle(ChipButtonStyle(selected: timeline.following))
+        .accessibilityAddTraits(timeline.following ? .isSelected : [])
+        Button { timeline.page(later: true) } label: {
+            Image(systemName: "chevron.right")
+        }
+        .buttonStyle(ChipButtonStyle(selected: false))
+        .accessibilityLabel(Text("Later"))
+        Text(timeline.window.lowerBound.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated)))
+            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            .lineLimit(2)
+    }
+
+    private var sizeButton: some View {
+        Button { choosingSize = true } label: {
+            Label { Text(density.title) } icon: { Image(systemName: "textformat.size") }
+        }
+        .buttonStyle(ChipButtonStyle(selected: density != .standard))
+        .accessibilityLabel(Text("Guide size"))
+        .accessibilityValue(Text(density.title))
+        .confirmationDialog("Guide size", isPresented: $choosingSize, titleVisibility: .visible) {
+            Button("Compact") { density = .compact }
+            Button("Standard") { density = .standard }
+            Button("Large") { density = .large }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Choose Standard to reset the guide size on this device.")
+        }
+    }
+
+    private func discovery(_ shown: [LiveGuideChannel]) -> some View {
+        let matches = LiveGuideDiscovery(channels: shown, events: events, schedules: model.schedules,
+                                         sportsOnly: sportsOnly, query: query, now: now, disabled: disabled)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: metrics.rowSpacing) {
+                    Text("Search covers channels and programmes already loaded in the guide.")
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                        .id("guide-search-top")
+                    if matches.isEmpty {
+                        if sportsOnly {
+                            empty(Text("No matching sports or events. Try another name or turn off Sports & events."))
+                        } else {
+                            empty(Text("No matches. Try another channel or programme title."))
+                        }
+                    }
+                    section("On now", matches.current)
+                    section("Upcoming", matches.upcoming)
+                    section("End time unknown", matches.startOnly)
+                    if !matches.stations.isEmpty {
+                        heading("Channels & events")
+                        ForEach(matches.stations, id: \.key) { channel in
+                            Button { open(channel) } label: {
+                                result(title: channel.name, subtitle: nil)
+                            }
+                            .guideCellStyle()
+                            .liveChannelMenu(channel)
+                        }
+                    }
+                }
+                .padding(.vertical, Theme.Space.xs)
+            }
+            .onValueChange(of: query) { _ in proxy.scrollTo("guide-search-top", anchor: .top) }
+            .onValueChange(of: sportsOnly) { _ in proxy.scrollTo("guide-search-top", anchor: .top) }
+            .onValueChange(of: favouritesOnly) { _ in proxy.scrollTo("guide-search-top", anchor: .top) }
+        }
+    }
+
+    private func heading(_ title: LocalizedStringKey) -> some View {
+        Text(title).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
+            .padding(.top, Theme.Space.sm).accessibilityAddTraits(.isHeader)
+    }
+
+    @ViewBuilder private func section(_ title: LocalizedStringKey, _ hits: [LiveGuideDiscovery.Hit]) -> some View {
+        if !hits.isEmpty {
+            heading(title)
+            ForEach(hits) { hit in
+                let select = { show(hit.programme, on: hit.channel) }
+                Button(action: select) {
+                    result(title: hit.programme.title, subtitle: "\(hit.channel.name) · \(hit.programme.guideTime)")
+                }
+                .guideCellStyle()
+                .accessibilityHint(Text("Programme details"))
+                .liveChannelMenu(hit.channel, programme: hit.programme, now: now, guide: model, onPreview: select)
+            }
+        }
+    }
+
+    private func result(title: String, subtitle: String?) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(metrics.titleFont).foregroundStyle(Theme.Palette.textPrimary).lineLimit(2)
+            if let subtitle {
+                Text(subtitle).font(metrics.labelFont).foregroundStyle(Theme.Palette.textSecondary).lineLimit(2)
+            }
+        }
+        .padding(.horizontal, Theme.Space.sm)
+        .frame(maxWidth: .infinity, minHeight: metrics.rowHeight, alignment: .leading)
+        .vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+    }
+
+    private func show(_ programme: LiveGuideProgramme, on channel: LiveGuideChannel) {
+        guard model.current(), LiveStationAccess().allowsSchedule(channel), channels.contains(channel),
+              case .loaded(let rows) = model.schedules[channel],
+              rows.contains(programme) else { return }
+        searchFocused = false
+        preview = Preview(channel: channel, programme: programme)
+    }
+
+    private var currentPreview: Preview? {
+        guard let preview, model.current(), !disabled.contains(preview.channel.stationKey), channels.contains(preview.channel),
+              case .loaded(let rows) = model.schedules[preview.channel],
+              rows.contains(preview.programme) else { return nil }
+        return preview
+    }
+
+    private func canOpenLive(_ selection: Preview) -> Bool {
+        let channel = selection.channel
+        guard model.admitsReminder(selection.programme, for: channel),
+              case .loaded(let rows) = model.schedules[channel] else { return false }
+        return selection.programme.canChooseLive(on: channel, in: rows, now: Date())
+    }
+
+    private func programmeDetails(_ selected: LiveGuideProgramme, channel: LiveGuideChannel) -> String {
+        let date = Date()
+        var lines = [selected.title, selected.guideTime]
+        if let summary = selected.overview?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            lines.append(String(summary.prefix(420)))
+        }
+        if case .loaded(let programmes) = model.schedules[channel] {
+            let listing = LiveGuidePolicy.nowAndNext(programmes, at: date)
+            if let current = listing.current, !current.estimatedEnd { lines.append(String(localized: "Now \(current.title)")) }
+            if let next = listing.next {
+                let time = next.start.formatted(date: .omitted, time: .shortened)
+                lines.append(String(localized: "Next at \(time)  \(next.title)"))
+            }
+            if selected.end <= date && !selected.estimatedEnd {
+                lines.append(String(localized: "No catch-up link or recording is available in the guide."))
+            } else if selected.estimatedEnd {
+                lines.append(String(localized: "The provider supplied a start time only."))
+            } else if channel.isLinearStation && canOpenLive(.init(channel: channel, programme: selected)) {
+                lines.append(String(localized: "During playback, check Player settings for programme restart. Availability depends on the live source."))
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 
     private func ruler(pointsPerMinute: Double) -> some View {
-        HStack(spacing: 0) {
+        let step = 30 * pointsPerMinute
+        let stride = step < 60 * metrics.textScale ? 2 : 1
+        return HStack(spacing: 0) {
             Color.clear.frame(width: LiveGuideMetrics.channelWidth, height: 1)
-            ForEach(LiveGuidePolicy.marks(window), id: \.self) { mark in
-                Text(mark.formatted(date: .omitted, time: .shortened))
-                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-                    .frame(width: 30 * pointsPerMinute, alignment: .leading)
+            ForEach(Array(LiveGuidePolicy.marks(timeline.window).enumerated()), id: \.element) { index, mark in
+                if index.isMultiple(of: stride) {
+                    Text(mark.formatted(date: .omitted, time: .shortened))
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                        .lineLimit(1)
+                        .frame(width: step * Double(stride), alignment: .leading)
+                }
             }
         }
         .accessibilityHidden(true)
     }
 
     @ViewBuilder private func nowLine(pointsPerMinute: Double) -> some View {
-        if window.contains(now) {
+        let window = timeline.window
+        if window.lowerBound <= now && now < window.upperBound {
             Rectangle().fill(Theme.Palette.accent).frame(width: 2)
                 .frame(maxHeight: .infinity)
                 .offset(x: LiveGuideMetrics.channelWidth + now.timeIntervalSince(window.lowerBound) / 60 * pointsPerMinute)
@@ -363,76 +710,72 @@ private struct ViewerGuideGrid: View {
     }
 }
 
-enum LiveGuideMetrics {
-#if os(tvOS)
-    static let hours = 3.0
-    static let channelWidth: CGFloat = 340
-    static let rowHeight: CGFloat = 104
-    /// Room for a three-digit channel number before the logo.
-    static let numberWidth: CGFloat = 60
-#else
-    static let hours = 2.0
-    static let channelWidth: CGFloat = 156
-    static let rowHeight: CGFloat = 72
-    static let numberWidth: CGFloat = 38
-#endif
-    static let rowSpacing: CGFloat = 8
-    static let pageHalfHours = 3
+private extension LiveGuideProgramme {
+    var guideTime: String {
+        let from = start.formatted(date: .abbreviated, time: .shortened)
+        guard !estimatedEnd else { return from }
+        let to = end.formatted(date: Calendar.current.isDate(start, inSameDayAs: end) ? .omitted : .abbreviated,
+                               time: .shortened)
+        return "\(from) – \(to)"
+    }
 }
 
-/// One channel: its number, logo, name and favourite star, then its programmes laid along the window.
-private struct LiveGuideRow: View {
+private extension LiveGuideDensity {
+    var title: LocalizedStringKey {
+        switch self {
+        case .compact: return "Compact"
+        case .standard: return "Standard"
+        case .large: return "Large"
+        }
+    }
+}
+
+struct LiveGuideMetrics {
+    let density: LiveGuideDensity
+    let textScale: CGFloat
+    #if os(tvOS)
+    static let hours = 3.0
+    static let channelWidth: CGFloat = 340
+    private static let tv = true
+    #else
+    static let hours = 2.0
+    static let channelWidth: CGFloat = 156
+    private static let tv = false
+    #endif
+    var rowHeight: CGFloat { (density.height(tv: Self.tv) * max(1, textScale)).rounded() }
+    var rowSpacing: CGFloat { density == .compact ? 4 : (density == .large ? 12 : 8) }
+    @MainActor var labelFont: Font { density == .large ? Theme.Typography.body : Theme.Typography.label }
+    @MainActor var titleFont: Font { labelFont.weight(.semibold) }
+}
+
+/// The station opens its live page. A programme opens its own dated details.
+struct LiveGuideRow: View {
     let channel: LiveGuideChannel
     let number: Int?
     let isFavourite: Bool
     let reminders: [LiveReminder]
-    @State private var preview: LiveGuideProgramme?
     let model: LiveGuideModel
     let schedule: LiveGuideModel.Schedule?
     let window: ClosedRange<Date>
     let pointsPerMinute: Double
     let trackWidth: Double
     let now: Date
+    let metrics: LiveGuideMetrics
     let onOpen: (LiveGuideChannel) -> Void
+    let onPreview: (LiveGuideProgramme) -> Void
 
     var body: some View {
         HStack(spacing: 0) {
-            channelLabel
-            track.frame(width: trackWidth, height: LiveGuideMetrics.rowHeight, alignment: .leading)
+            Button { onOpen(channel) } label: { channelLabel }
+                .guideCellStyle()
+                .accessibilityHint(Text("Choose live source"))
+                .liveChannelMenu(channel)
+            track.frame(width: trackWidth, height: metrics.rowHeight, alignment: .leading)
         }
-        .alert(Text(verbatim: channel.name), isPresented: Binding(
-            get: { preview != nil }, set: { if !$0 { preview = nil } }
-        ), presenting: preview) { _ in
-            Button("Done", role: .cancel) {}
-        } message: { programme in
-            Text(verbatim: programmeDetails(programme))
-        }
-    }
-
-    private func programmeDetails(_ selected: LiveGuideProgramme) -> String {
-        var lines = [selected.title, timeRange(selected)]
-        if case .loaded(let programmes) = schedule {
-            let listing = LiveGuidePolicy.nowAndNext(programmes, at: Date())
-            if let current = listing.current { lines.append(String(localized: "Now \(current.title)")) }
-            if let next = listing.next {
-                let time = next.start.formatted(date: .omitted, time: .shortened)
-                lines.append(String(localized: "Next at \(time)  \(next.title)"))
-            }
-        }
-        if let summary = selected.overview?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
-            lines.append(String(summary.prefix(420)))
-        }
-        return lines.joined(separator: "\n")
     }
 
     private var channelLabel: some View {
         HStack(spacing: Theme.Space.xs) {
-            if let number {
-                Text(verbatim: String(number)).font(Theme.Typography.label.monospacedDigit())
-                    .foregroundStyle(Theme.Palette.textTertiary)
-                    .frame(minWidth: LiveGuideMetrics.numberWidth, alignment: .trailing)
-                    .accessibilityLabel(Text("Channel \(String(number))"))
-            }
             AsyncImage(url: channel.logo.flatMap(URL.init(string:))) { phase in
                 if case .success(let image) = phase {
                     image.resizable().aspectRatio(contentMode: .fit)
@@ -440,17 +783,31 @@ private struct LiveGuideRow: View {
                     Image(systemName: "dot.radiowaves.left.and.right").foregroundStyle(Theme.Palette.textTertiary)
                 }
             }
-            .frame(width: LiveGuideMetrics.rowHeight * 0.5, height: LiveGuideMetrics.rowHeight * 0.5)
-            Text(channel.name).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textPrimary).lineLimit(2)
-            if isFavourite {
-                Image(systemName: "star.fill").font(Theme.Typography.label).foregroundStyle(Theme.Palette.accent)
-                    .accessibilityLabel(Text("Favourite"))
+            .frame(width: logoSize, height: logoSize)
+            .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    if let number {
+                        Text(verbatim: String(number)).font(metrics.labelFont.monospacedDigit())
+                            .foregroundStyle(Theme.Palette.textTertiary)
+                            .accessibilityLabel(Text("Channel \(String(number))"))
+                    }
+                    if isFavourite {
+                        Image(systemName: "star.fill").font(metrics.labelFont).foregroundStyle(Theme.Palette.accent)
+                            .accessibilityLabel(Text("Favourite"))
+                    }
+                }
+                Text(channel.name).font(metrics.titleFont).foregroundStyle(Theme.Palette.textPrimary)
+                    .lineLimit(metrics.density == .compact ? 1 : 2)
             }
         }
         .accessibilityElement(children: .combine)
-        .frame(width: LiveGuideMetrics.channelWidth - Theme.Space.xs, alignment: .leading)
+        .frame(width: LiveGuideMetrics.channelWidth - Theme.Space.xs, height: metrics.rowHeight, alignment: .leading)
         .padding(.trailing, Theme.Space.xs)
+        .contentShape(Rectangle())
     }
+
+    private var logoSize: CGFloat { min(metrics.rowHeight * 0.5, LiveGuideMetrics.channelWidth * 0.24) }
 
     @ViewBuilder private var track: some View {
         switch schedule {
@@ -468,7 +825,7 @@ private struct LiveGuideRow: View {
                     }
                 }
             }
-        case .unavailable:
+        case .unavailable, .disabled:
             watchLive(String(localized: "No guide for this channel · Watch live"))
         case .loading, .none:
             Text("Loading guide…").font(Theme.Typography.label).foregroundStyle(Theme.Palette.textTertiary)
@@ -477,38 +834,40 @@ private struct LiveGuideRow: View {
     }
 
     private func programmeButton(_ cell: LiveGuideCell) -> some View {
-        let onAir = cell.programme.isOn(at: now)
+        let onAir = !cell.programme.estimatedEnd && cell.programme.isOn(at: now)
         let candidate = LiveReminderPolicy.reminder(for: channel, programme: cell.programme, in: reminders)
         let reminded = candidate.map { LiveReminderPolicy.slot($0, in: reminders) == .set } ?? false
-        return Button { onOpen(channel) } label: {
+        return Button { onPreview(cell.programme) } label: {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     if reminded {
                         Image(systemName: "bell.fill").font(Theme.Typography.label).foregroundStyle(onAir ? Theme.Palette.onAccent : Theme.Palette.accent)
                     }
-                    Text(cell.programme.title).font(Theme.Typography.label.weight(.semibold))
-                        .foregroundStyle(onAir ? Theme.Palette.onAccent : Theme.Palette.textPrimary).lineLimit(1)
+                    Text(cell.programme.title).font(metrics.titleFont)
+                        .foregroundStyle(onAir ? Theme.Palette.onAccent : Theme.Palette.textPrimary).lineLimit(metrics.density == .large ? 2 : 1)
                 }
-                Text(timeRange(cell.programme)).font(Theme.Typography.label)
+                Text(timeRange(cell.programme)).font(metrics.labelFont)
                     .foregroundStyle(onAir ? Theme.Palette.onAccent : Theme.Palette.textSecondary).lineLimit(1)
             }
             .padding(.horizontal, Theme.Space.xs)
-            .frame(width: max(cell.width - 4, 0), height: LiveGuideMetrics.rowHeight - 6, alignment: .leading)
+            .frame(width: max(cell.width - 4, 0), height: metrics.rowHeight - 6, alignment: .leading)
             .vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
             .vortxGlassActive(onAir, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
             .padding(.horizontal, 2)
         }
         .guideCellStyle()
         .accessibilityLabel(Text("\(cell.programme.title), \(timeRange(cell.programme))\(onAir ? ", on now" : "")\(reminded ? ", reminder set" : "")"))
+        .accessibilityHint(Text("Programme details"))
         .liveChannelMenu(channel, programme: cell.programme, now: now, guide: model,
-                         onPreview: { preview = cell.programme }, onWatch: { onOpen(channel) })
+                         onPreview: { onPreview(cell.programme) })
     }
 
     private func watchLive(_ title: String) -> some View {
         Button { onOpen(channel) } label: {
-            Text(title).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            Text(title).font(metrics.labelFont).foregroundStyle(Theme.Palette.textSecondary)
+                .lineLimit(metrics.density == .compact ? 1 : 2)
                 .padding(.horizontal, Theme.Space.sm)
-                .frame(width: max(trackWidth - 4, 0), height: LiveGuideMetrics.rowHeight - 6, alignment: .leading)
+                .frame(width: max(trackWidth - 4, 0), height: metrics.rowHeight - 6, alignment: .leading)
                 .vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 .padding(.horizontal, 2)
         }
@@ -517,7 +876,8 @@ private struct LiveGuideRow: View {
     }
 
     private func timeRange(_ programme: LiveGuideProgramme) -> String {
-        "\(programme.start.formatted(date: .omitted, time: .shortened)) – \(programme.end.formatted(date: .omitted, time: .shortened))"
+        let start = programme.start.formatted(date: .omitted, time: .shortened)
+        return programme.estimatedEnd ? start : "\(start) – \(programme.end.formatted(date: .omitted, time: .shortened))"
     }
 }
 

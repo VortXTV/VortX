@@ -28,6 +28,7 @@ enum LiveTVPreferencesTests {
         reminders()
         eventReminders()
         await fetchedReminders()
+        scheduleAvailability()
         store()
         playback()
         if failures > 0 { print("\n\(failures) check(s) failed"); exit(1) }
@@ -223,6 +224,36 @@ enum LiveTVPreferencesTests {
         check("reminders store start and end as whole seconds", json.contains("\"start\":1800001800") && json.contains("\"end\":1800005400"))
         check("stored reminders read back", LiveReminderPolicy.decode(encoded) == [soon])
         check("unreadable reminder data reads as none", LiveReminderPolicy.decode(Data("nope".utf8)).isEmpty && LiveReminderPolicy.decode(nil).isEmpty)
+    }
+
+    static func scheduleAvailability() {
+        let storage = MemoryStorage(), now = Date(timeIntervalSince1970: 1_800_000_000)
+        let prefs = LiveTVPreferences(storage: storage, profileID: "viewer", now: now)
+        let registry = UUID(), binding = prefs.binding
+        let a = channel("1", "One"), b = channel("2", "Two")
+        let reminder = LiveReminder(channelKey: a.key, channelName: a.name, title: "Match", start: now, end: now.addingTimeInterval(300))
+        prefs.toggleReminder(reminder, now: now)
+        let saved = storage.values
+        prefs.declineSchedule(a, binding: UUID(), registry: registry)
+        check("an obsolete guide cannot change the active viewer's reminder eligibility",
+              prefs.declinedSchedules(registry: registry).isEmpty)
+        prefs.declineSchedule(a, binding: binding, registry: registry)
+        let declined = prefs.declinedSchedules(registry: registry)
+        check("guide opt-out hides ongoing reminder actions without erasing user memory",
+              declined == [a.key] && storage.values == saved && prefs.reminders == [reminder] &&
+              !LiveReminderPolicy.allowed(key: a.key, disabled: declined, stations: [a, b]) &&
+              !LiveReminderPolicy.allowed(key: a.legacyKey!, disabled: declined, stations: [a, b]) &&
+              LiveReminderPolicy.allowed(key: b.key, disabled: declined, stations: [a, b]))
+        let duplicates = LiveGuidePolicy.channels(from: [
+            (a.addonBase, [(a.id, a.type, a.name, nil)]),
+            ("https://other.invalid/manifest.json", [(a.id, a.type, "Other", nil)])
+        ])
+        check("an ambiguous legacy reminder stays dormant while either potential provider has opted out",
+              !LiveReminderPolicy.allowed(key: a.legacyKey!, disabled: declined, stations: duplicates) &&
+              LiveReminderPolicy.allowed(key: duplicates[1].key, disabled: declined, stations: duplicates))
+        check("another registry cannot inherit a hard schedule refusal", prefs.declinedSchedules(registry: UUID()).isEmpty)
+        prefs.bind(profileID: "another", now: now)
+        check("another viewer cannot inherit schedule refusals", prefs.declinedSchedules(registry: registry).isEmpty)
     }
 
     static func fetchedReminders() async {

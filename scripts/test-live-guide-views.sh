@@ -3,11 +3,18 @@ set -euo pipefail
 # Type checks the real TV guide model, grid, Live TV memory and controls, and screens per platform SDK (tvOS 18,
 # iOS 16, macOS 14) against signature stubs. No app build, device or network.
 cd "$(dirname "$0")/.."
+# Run guide behaviour alongside the platform checks, including the loaded-schedule fixtures.
+bash scripts/test-live-guide.sh
 mkdir -p app/build
 dir=$(mktemp -d app/build/live-guide-views.XXXXXX)
 trap 'rm -rf "$dir"' EXIT
 {
   printf '%s\n' 'import Foundation'
+  # Exercise the production catalogue and selected-provider decoders, including restart admission.
+  sed -n '/^struct CoreMeta: /,/^}/p; /^struct CoreMetaItem: /,/^}/p; /^struct CoreMetaBehaviorHints: /,/^}/p;
+          /^struct CoreLink: /,/^}/p; /^struct CoreVideo: /,/^}/p; /^struct EPGSchedule /,/^}/p;
+          /^extension Array where Element == CoreVideo /,/^}/p; /^extension ISO8601DateFormatter /,/^}/p' \
+    app/SourcesShared/CoreModels.swift
   sed -n '/^indirect enum VortxJSON/,/^}/p' app/SourcesShared/VortxResourceBridge.swift
   sed -n '/^enum VortxNativeError/,/^}/p' app/SourcesShared/VortxNativeRuntime.swift
   printf '%s\n' 'enum VortxNativeHostPreferences {'
@@ -38,7 +45,9 @@ check appletvsimulator arm64-apple-tvos18.0-simulator "${shared[@]}" app/Sources
 check appletvsimulator arm64-apple-tvos18.0-simulator -D VORTX_NO_EMBEDDED_SERVER "${shared[@]}" \
   app/SourcesTV/TVLiveGuideView.swift app/SourcesTV/LiveView.swift
 check iphonesimulator arm64-apple-ios16.0-simulator "${shared[@]}" app/SourcesiOS/iOSLiveGuideView.swift app/SourcesiOS/iOSLiveView.swift
-check macosx arm64-apple-macos14.0 "${shared[@]}" app/SourcesiOS/iOSLiveGuideView.swift app/SourcesiOS/iOSLiveView.swift
+xcrun --sdk macosx swiftc -swift-version 5 -target arm64-apple-macos14.0 -parse-as-library "${shared[@]}" \
+  app/SourcesiOS/iOSLiveGuideView.swift app/SourcesiOS/iOSLiveView.swift app/Tests/LiveGuideRenderingTests.swift -o "$dir/guide-ui"
+"$dir/guide-ui"
 echo "TV guide and Live TV views: type-checked on tvOS (and Lite), iOS and macOS"
 # The screens' wiring the type check cannot see.
 node - <<'NODE'
@@ -56,6 +65,11 @@ function slice(text, start, end) {
 // A reminder's Watch finds the channel first: a channel that is not listed right now gets no Watch, and the
 // reminder is used up only once its channel opens.
 const banner = slice(read('app/SourcesShared/LiveTVControls.swift'), 'struct LiveReminderBanner: View {', '\n}\n');
+check(banner.includes('@ObservedObject private var profiles = ProfileStore.shared') &&
+      banner.includes('access.canBrowseGuide') && banner.includes('first(where: access.allowsReminder)') && banner.includes('access.allowsReminder(reminder) { onWatch(reminder)') &&
+      banner.includes('access.allowsReminder(reminder) { live.dismissReminder(reminder)') &&
+      banner.includes('access.allowsReminder(reminder) && live.reminders.contains(reminder)'),
+      'the banner observes profile policy and guards presentation, Watch, Dismiss and announcements');
 check(banner.includes('let canWatch: (String) -> Bool'), 'the banner is told which channels can open');
 check(banner.includes('if canWatch(reminder.channelKey) {'), 'Watch shows only for a channel that is listed right now');
 check(!/dismissReminder\(reminder\)\s*onWatch\(reminder\)/.test(banner), 'Watch never forgets the reminder before its channel opens');
@@ -148,6 +162,34 @@ check(!grid.includes('.recordOpened(') && grid.includes('includingSingle: true')
 check(grid.includes('ForEach(shown, id: \\.key)') && grid.includes('.id(channel.presentationID)') && !grid.includes('.id(channel)') && grid.includes('model.schedules[channel]') &&
       read('app/SourcesShared/LiveGuide.swift').includes('schedules: [LiveGuideChannel: Schedule]'),
       'channel previews use opaque listing keys and retain provider-specific schedules');
+check(grid.includes('@AppStorage(LiveGuideDensity.storageKey)') && grid.includes('density = .standard') &&
+      grid.includes('density = .large') && grid.includes('density = .compact') &&
+      grid.includes('timeline.reset(now:') && grid.includes('timeline.refresh(now:'),
+      'the device setting, reset, Now and live clock are wired to the rendered guide');
+check(grid.includes('LiveGuideDiscovery(channels: shown') && grid.includes('TextField("Channel or programme"') &&
+      grid.includes('onExitCommand') && grid.includes('sportsOnly: sportsOnly') && grid.includes('model.schedules') &&
+      grid.includes('Button { onPreview(cell.programme) }') && grid.includes('canChooseLive(on:') &&
+      grid.includes('model.admitsReminder('),
+      'discovery uses the filtered lineup, loaded schedules, a back path and guarded programme details');
+check(!grid.includes('onPreview: { preview = cell.programme }, onWatch: { onOpen(channel) }') &&
+      !grid.includes('Button { onOpen(channel) } label: {\n            VStack(alignment: .leading, spacing: 2)'),
+      'a past or future programme must not open the current broadcast');
+check(grid.includes('channel.isLinearStation || channel.isEventListing ? destination : nil'),
+      'event detail pages preserve the same provider and profile admission as station pages');
+check(grid.includes('timeline.resize(hours: narrow ? 1 :') && grid.includes('timeline.page(later: true)') &&
+      grid.includes('timeline.page(later: false)') && grid.includes('if phase == .active') &&
+      grid.includes('if scenePhase == .active && !Task.isCancelled') &&
+      controls.includes('enabled, let digit =') && grid.includes('enabled: !finding'),
+      'smaller screens use contiguous pages, guide reads pause in the background and search owns typed digits');
+check(grid.includes('LiveGuideChannel.disabledSchedules(') && grid.includes('model.suppressSchedules(') &&
+      grid.includes('case .unavailable, .disabled:') && grid.includes('enabled: { access.allowsSchedule(') &&
+      grid.includes('live.declineSchedule(') && controls.includes('LiveReminderPolicy.allowed(') &&
+      banner.includes('access.allowsReminder(reminder)'),
+      'catalogue and provider schedule opt-outs retire programme UI and reminders while preserving the channel');
+const programmePlayer = read('app/SourcesShared/LiveProgrammePlayback.swift');
+check(programmePlayer.includes('!meta.scheduleDisabled') &&
+      programmePlayer.includes('allowsSchedule(navigation.steps.current)'),
+      'a disabled guide cannot grant restart from either source metadata or an old mount');
 const preview = slice(grid, 'private func programmeDetails(', '\n    }');
 check(preview.includes('LiveGuidePolicy.nowAndNext') && !preview.includes('onOpen(') && !preview.includes('.request('),
       'the preview uses the loaded station schedule without opening the stream');

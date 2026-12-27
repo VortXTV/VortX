@@ -386,6 +386,23 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     /// `links` instead, the same place CoreMetaItem (the full detail meta) reads them.
     let links: [CoreLink]?
 
+    /// A malformed optional schedule hint must never hide a channel or opt it out of guide reads.
+    struct ScheduleHints: Decodable, Sendable {
+        let hasScheduledVideos: Bool?
+        private enum CodingKeys: String, CodingKey { case hasScheduledVideos }
+        init(from decoder: Decoder) {
+            let hints = try? decoder.container(keyedBy: CodingKeys.self)
+            hasScheduledVideos = try? hints?.decode(Bool.self, forKey: .hasScheduledVideos)
+        }
+    }
+    var behaviorHints: ScheduleHints?
+    struct ScheduleFlag: Decodable, Sendable {
+        let value: Bool?
+        init(from decoder: Decoder) { value = try? decoder.singleValueContainer().decode(Bool.self) }
+    }
+    var hasScheduledVideos: ScheduleFlag?
+    var scheduleDisabled: Bool { hasScheduledVideos?.value == false || behaviorHints?.hasScheduledVideos == false }
+
     /// Accept only an explicit keypad number. A malformed optional field must not drop its whole catalog.
     struct ChannelNumber: Decodable, Sendable {
         let value: Int?
@@ -405,7 +422,8 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     var tvgChno: ChannelNumber?
     var providerNumbers: Set<Int> { Set([channelNumber?.value, tvgChno?.value].compactMap { $0 }) }
     private enum CodingKeys: String, CodingKey {
-        case id, type, name, poster, posterShape, logo, background, description, releaseInfo, links, channelNumber
+        case id, type, name, poster, posterShape, logo, background, description, releaseInfo, links, channelNumber, behaviorHints
+        case hasScheduledVideos
         case tvgChno = "tvg-chno"
     }
 
@@ -1006,11 +1024,18 @@ struct CoreMetaItem: Decodable, Sendable {
     /// `CoreStreamBehaviorHints`. Live/EPG add-ons set `hasScheduledVideos` here to flag that
     /// `videos[]` is a now/next schedule rather than an episode list. Optional so sparse add-ons decode.
     let behaviorHints: CoreMetaBehaviorHints?
+    // Some providers put the refusal directly on the item. Only a literal false overrides a schedule.
+    private struct ScheduleFlag: Decodable, Equatable, Sendable {
+        let value: Bool?
+        init(from decoder: Decoder) { value = try? decoder.singleValueContainer().decode(Bool.self) }
+    }
+    private let hasScheduledVideos: ScheduleFlag?
+    var scheduleDisabled: Bool { hasScheduledVideos?.value == false || behaviorHints?.hasScheduledVideos == false }
     private let castRows, actors, actor, director, directorRows, writer, writerRows: CreditRows?
 
     private enum CodingKeys: String, CodingKey {
         case id, type, name, poster, background, logo, description, releaseInfo, runtime
-        case links, videos, trailerStreams, behaviorHints, actors, actor, director, writer
+        case links, videos, trailerStreams, behaviorHints, hasScheduledVideos, actors, actor, director, writer
         case castRows = "cast", directorRows = "directors", writerRows = "writers"
     }
 
@@ -1024,7 +1049,7 @@ struct CoreMetaItem: Decodable, Sendable {
             && runtime == other.runtime && links == other.links && videos == other.videos
             && castCredits == other.castCredits && directors == other.directors && writers == other.writers
             && trailerStreams == other.trailerStreams
-            && behaviorHints == other.behaviorHints
+            && behaviorHints == other.behaviorHints && scheduleDisabled == other.scheduleDisabled
     }
 
     var genres: [String] {
@@ -1227,6 +1252,14 @@ struct CoreMetaBehaviorHints: Decodable, Equatable, Sendable {
     /// uses this as the movie stream-path id, so imdb-keyed stream add-ons (idPrefixes ["tt"]) match;
     /// passing the raw tmdb id instead silently drops every imdb add-on from the plan.
     let defaultVideoId: String?
+
+    private enum CodingKeys: String, CodingKey { case hasScheduledVideos, featuredVideoId, defaultVideoId }
+    init(from decoder: Decoder) {
+        let hints = try? decoder.container(keyedBy: CodingKeys.self)
+        hasScheduledVideos = try? hints?.decode(Bool.self, forKey: .hasScheduledVideos)
+        featuredVideoId = try? hints?.decode(String.self, forKey: .featuredVideoId)
+        defaultVideoId = try? hints?.decode(String.self, forKey: .defaultVideoId)
+    }
 }
 
 
@@ -1241,7 +1274,8 @@ struct EPGSchedule {
     let next: CoreVideo?
 
     init?(meta: CoreMetaItem, reference: Date = Date()) {
-        guard meta.behaviorHints?.hasScheduledVideos == true, let videos = meta.videos else { return nil }
+        guard !meta.scheduleDisabled, meta.behaviorHints?.hasScheduledVideos == true,
+              let videos = meta.videos else { return nil }
         let dated = videos.compactMap { v -> (CoreVideo, Date)? in v.releasedDate.map { (v, $0) } }
         guard !dated.isEmpty else { return nil }
         now  = dated.filter { $0.1 <= reference }.max { $0.1 < $1.1 }?.0
