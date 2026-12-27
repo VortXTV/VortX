@@ -68,6 +68,7 @@ import com.vortx.android.player.PlayerEngineRouter
 import com.vortx.android.player.PlayerEpisodeHistoryIdentity
 import com.vortx.android.player.PlayerLaunchPolicy
 import com.vortx.android.player.PlayerScreen
+import com.vortx.android.player.PlayerSourceMenu
 import com.vortx.android.player.PlayerBrowseHost
 import com.vortx.android.player.PlayerEpisodeHandoffRequest
 import com.vortx.android.player.advancePlayerEpisodeHistory
@@ -706,7 +707,7 @@ fun TvApp(
                 null
             }
             val playerSourceOptions = remember(playerVm, playerSourceState) {
-                playerVm?.playerSourceOptions().orEmpty()
+                playerVm?.playerSourceOptions() ?: PlayerSourceMenu.Empty
             }
             val playerQualityOptions = remember(playerVm, playerSourceState) {
                 playerVm?.playerQualityOptions()

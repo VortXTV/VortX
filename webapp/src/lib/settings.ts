@@ -42,7 +42,7 @@ export type SubtitleEdge = "outline" | "shaded" | "box";
 export type SubtitleBrightness = "100" | "80" | "60" | "40";
 export type SourceType = "debrid" | "usenet" | "torrent" | "direct";
 /** The order a title's source list starts in: the ranked order, largest file or most seeders first. */
-export type SourceSort = "best" | "size" | "seeders";
+export type SourceSort = "addon" | "best" | "size" | "seeders";
 /** The lowest quality a source may state (0 = off), the apps' Off / 720p / 1080p / 4K choices. */
 export type MinResolution = 0 | 720 | 1080 | 2160;
 
@@ -235,7 +235,7 @@ const DEFAULTS: Settings = {
   minResolution: 0,
   hideUnknownResolution: false,
   preferredAudioOnly: false,
-  defaultSourceSort: "best",
+  defaultSourceSort: "addon",
   compactLabels: false,
   controllerEnabled: false,
 };
@@ -257,7 +257,7 @@ export const SUB_EDGE_IDS: readonly SubtitleEdge[] = ["outline", "shaded", "box"
 export const SUB_BRIGHTNESS_IDS: readonly SubtitleBrightness[] = ["100", "80", "60", "40"];
 /** The trailer languages the web offers: the same languages as its Audio and Subtitle language rows. */
 export const TRAILER_LANGUAGE_IDS: readonly string[] = ["en", "es", "fr", "de", "it", "pt", "ru", "ja", "ko", "zh", "hi", "ar"];
-export const SOURCE_SORT_IDS: readonly SourceSort[] = ["best", "size", "seeders"];
+export const SOURCE_SORT_IDS: readonly SourceSort[] = ["addon", "best", "size", "seeders"];
 export const MIN_RESOLUTION_IDS: readonly MinResolution[] = [0, 720, 1080, 2160];
 
 /** A boolean setting as stored, or its default for anything that is not a real true or false. */

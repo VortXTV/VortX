@@ -81,11 +81,47 @@ class SourceSearchTest {
     }
 
     @Test
-    fun `sort keys and labels are the stored defaultSourceSort ids`() {
-        assertEquals(listOf("best", "size", "seeders"), SourceSortMode.entries.map { it.key })
+    fun `sort choices include the local provider order`() {
+        assertEquals(listOf("addon", "best", "size", "seeders"), SourceSortMode.entries.map { it.key })
         assertEquals(SourceSortMode.BEST, SourceSortMode.fromKey(null))
         assertEquals(SourceSortMode.BEST, SourceSortMode.fromKey("SIZE"))
         assertEquals(SourceSortMode.SEEDERS, SourceSortMode.fromKey("seeders"))
+    }
+
+    @Test
+    fun providerOrderUsesOnlyEligibleRowsAndKeepsRankedPlaybackIntact() {
+        val a = StreamSource(id = "repeated", addon = "Same", title = "First", url = "https://example.invalid/1")
+        val b = a.copy(title = "Second", url = "https://example.invalid/2")
+        val hidden = a.copy(title = "Hidden")
+        val fast = StreamGroup("Same", listOf(b.copy()), base = "a", addonSlot = 1)
+        val late = StreamGroup("Same", listOf(a, hidden, b), base = "A", addonSlot = 0)
+        val ranked = listOf(fast, late.copy(streams = listOf(b, a)))
+        val marked = SourceSortPolicy.captureOrder(listOf(fast, late), ranked)
+        assertEquals(listOf("a", "A"), marked.map { it.base })
+        assertEquals(listOf(b, a), marked.last().streams)
+        val display = SourceSortPolicy.addonGroups(marked)
+        assertEquals(listOf("A", "a"), display.map { it.base })
+        assertEquals(listOf(a, b), display.first().streams)
+        assertTrue(display.first().streams.first() === a)
+        assertTrue(display.last().streams.single() === fast.streams.single())
+        assertEquals(listOf(b, a), ranked.last().streams)
+        assertEquals(listOf(fast), SourceSortPolicy.addonGroups(listOf(fast)))
+        // A smaller re-authorized projection cannot recover anything from the old permutation.
+        val changed = marked.last().copy(streams = listOf(a))
+        assertEquals(listOf(a), SourceSortPolicy.addonGroups(listOf(changed)).single().streams)
+        assertEquals(listOf("A", "a"), SourceSortPolicy.addonTabs(marked).map { it.base })
+        assertEquals(3, SourceSortPolicy.addonTabs(marked).sumOf { it.streams.size })
+
+        val english = a.copy(title = "Title.720p.English.WEB")
+        val secondEnglish = b.copy(title = "Title.2160p.English.WEB")
+        val japanese = a.copy(title = "Title.1080p.Japanese.WEB")
+        val provider = late.copy(streams = listOf(english, japanese, secondEnglish))
+        val best = provider.copy(streams = listOf(secondEnglish, japanese, english))
+        val auto = SourceSortPolicy.captureOrder(listOf(provider), listOf(best))
+        val hinted = SourceSortPolicy.captureOrder(listOf(provider), listOf(best), audioHint = "ja")
+        assertEquals(provider.streams, SourceSortPolicy.addonGroups(auto).single().streams)
+        assertEquals(listOf(japanese, english, secondEnglish), SourceSortPolicy.addonGroups(hinted).single().streams)
+        assertEquals(best.streams, hinted.single().streams)
     }
 
     @Test

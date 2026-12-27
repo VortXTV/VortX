@@ -54,6 +54,21 @@ class StreamRankingUsenetVerdictTest {
     private fun remembered() = rememberedMemory().snapshot()
 
     @Test
+    fun playerAudioPreferenceCannotDisplaceLiveUsenetRowsWithMissingPosts() {
+        val live = fine.copy(title = "English 1080p WEB-DL")
+        val missing = dead.copy(title = "Japanese 1080p WEB-DL")
+        val menu = com.vortx.android.player.PlayerSourceMenu(listOf(live, missing),
+            listOf(StreamGroup("Usenet", listOf(live, missing))),
+            com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT, 1)
+        StreamRanking.installReleases(remembered())
+        try {
+            assertEquals(listOf(live), menu.manual("ja"))
+        } finally {
+            StreamRanking.installReleases(UsenetReleaseMemory.Snapshot.EMPTY)
+        }
+    }
+
+    @Test
     fun onlyAnExactRenderedFileReceivesThePlaybackStartedLabel() {
         val memory = rememberedMemory()
         memory.setReleaseOutcomes(true)

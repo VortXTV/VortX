@@ -291,6 +291,45 @@ class PlayerSourceSwitchingTest {
     }
 
     @Test
+    fun manualAddonsStaySeparateFromAutomaticChoicesAndAudioMovesWithinOneInstallation() {
+        val first = source("first", "Movie 720p English WEB")
+        val alternate = source("alternate", "Movie 2160p Japanese WEB")
+        val other = source("other", "Movie 1080p Japanese WEB")
+        val duplicate = alternate.copy(id = "alternate#cached")
+        val a = StreamGroup("Same", listOf(first, alternate, duplicate), "A", addonSlot = 0)
+        val b = StreamGroup("Same", listOf(other), "a", addonSlot = 1)
+        val groups = com.vortx.android.sources.SourceSortPolicy.captureOrder(
+            listOf(b, a), listOf(b, a.copy(streams = listOf(alternate, first, duplicate))))
+        val ranked = listOf(other, alternate, first)
+        val menu = PlayerSourceMenu(ranked, groups, com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT, 60)
+        assertSame(ranked, menu.ranked)
+        val rows = menu.manual(null)
+        assertEquals(listOf(first, alternate, other), rows)
+        assertSame(alternate, rows[1])
+        assertEquals(listOf(alternate, first, other), menu.manual("ja"))
+        assertSame(ranked, menu.ranked)
+        assertEquals(emptyList<StreamSource>(), PlayerSourceMenu.Empty.manual("ja"))
+        val long = List(90) { first.copy(id = "fresh-$it") }
+        val mixed = PlayerSourceMenu(ranked, listOf(b, a.copy(streams = long)),
+            com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT, 60)
+        assertEquals(long.take(59) + other, mixed.manual(null))
+
+        // One provider's clipped result must not erase another provider's only playable URL.
+        val shared = other.copy(id = long.last().id)
+        val providers = listOf(a.copy(streams = long), b.copy(streams = listOf(shared)))
+        val collision = PlayerSourceMenu(ranked, providers, com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT, 60)
+        assertEquals(long.take(59) + shared, collision.manual(null))
+        val alsoVisible = shared.copy(id = long.first().id)
+        val overlap = PlayerSourceMenu(ranked, listOf(a.copy(streams = long), b.copy(streams = listOf(alsoVisible))),
+            com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT, 60)
+        assertEquals(long.take(60), overlap.manual(null))
+        val repeated = List(60) { index -> b.copy(base = "another-$index") }
+        val late = PlayerSourceMenu(ranked, repeated + a.copy(streams = listOf(first), addonSlot = 61),
+            com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT, 60)
+        assertEquals(listOf(other, first), late.manual(null))
+    }
+
+    @Test
     fun `source audio hint reorders conservatively without hiding sources or inventing tracks`() {
         val french = source("fr", "Movie 1080p French WEB")
         val unknown = source("unknown", "Movie 1080p WEB")

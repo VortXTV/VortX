@@ -460,9 +460,28 @@ enum StreamRanking {
         return dead.isEmpty ? streams : live + dead
     }
 
-    private static func knownDeadLast(_ groups: [CoreStreamSourceGroup],
+    static func knownDeadLast(_ groups: [CoreStreamSourceGroup],
                                       in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> [CoreStreamSourceGroup] {
         groups.map { CoreStreamSourceGroup(id: $0.id, addon: $0.addon, streams: knownDeadLast($0.streams, in: snapshot)) }
+    }
+
+    /// Only an explicit session choice changes provider order within a manual list.
+    /// A positive audio match moves ahead of other rows, with ties left exactly as supplied.
+    static func manualSourceOrder(_ groups: [CoreStreamSourceGroup], language: String?,
+                                  releases: UsenetReleaseMemory.Snapshot) -> [CoreStreamSourceGroup] {
+        let hinted: [CoreStreamSourceGroup]
+        if let language, !language.isEmpty {
+            hinted = groups.map { group in
+                var matches: [CoreStream] = [], other: [CoreStream] = []
+                for stream in group.streams {
+                    if advertisesAudio(stream, language: language) { matches.append(stream) }
+                    else { other.append(stream) }
+                }
+                guard !matches.isEmpty, !other.isEmpty else { return group }
+                return .init(id: group.id, addon: group.addon, streams: matches + other)
+            }
+        } else { hinted = groups }
+        return releases.isEmpty ? hinted : knownDeadLast(hinted, in: releases)
     }
 
     /// The add-on-order pick: the first playable row, skipping a known-dead release while another is left.
@@ -874,7 +893,9 @@ enum StreamRanking {
                 && lhs.qualityAudio == rhs.qualityAudio && lhs.releases.revision == rhs.releases.revision
         }
 
-        var sameAudio: Bool { sourceAudio == qualityAudio }
+        func manualSources(_ groups: [CoreStreamSourceGroup], language: String?) -> [CoreStreamSourceGroup] {
+            StreamRanking.manualSourceOrder(groups, language: language, releases: releases)
+        }
 
         func rank(_ stream: CoreStream, quality: Bool) -> Int {
             score(stream, debridCachedHashes: [], preferredAudioLanguages: quality ? qualityAudio : sourceAudio,
@@ -1520,6 +1541,18 @@ enum StreamRanking {
         passesUserFilters(s, debridCachedHashes: debridCachedHashes,
             preferences: SourcePreferences.reading,
             preferredAudioLanguages: Set(canonicalAudioLanguagePreference()), kids: ProfileStore.activeIsKids())
+    }
+
+    /// Capture once per manual listing, including during a filter or audio preference change.
+    static func manualFilter(debridCachedHashes: Set<String> = []) -> (CoreStream) -> Bool {
+        let preferences = SourcePreferences.reading
+        let kids = ProfileStore.activeIsKids()
+        guard kids || !preferences.noFiltersActive else { return { _ in true } }
+        let audio = Set(canonicalAudioLanguagePreference())
+        return {
+            passesUserFilters($0, debridCachedHashes: debridCachedHashes, preferences: preferences,
+                              preferredAudioLanguages: audio, kids: kids)
+        }
     }
 
     /// Shared filter body. Snapshot callers never dispatch to a live preference

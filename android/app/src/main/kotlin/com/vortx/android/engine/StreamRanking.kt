@@ -102,7 +102,7 @@ object StreamRanking {
         if (releaseVerdict(s, releases) == UsenetReleaseMemory.Verdict.DEAD) DEAD_RELEASE_SINK else 0
 
     /// Add-on order keeps the add-on's order but still lists known-missing releases last (stable).
-    private fun knownDeadLast(streams: List<StreamSource>, releases: UsenetReleaseMemory.Snapshot): List<StreamSource> {
+    internal fun knownDeadLast(streams: List<StreamSource>, releases: UsenetReleaseMemory.Snapshot = installedReleases): List<StreamSource> {
         if (releases.isEmpty) return streams
         val (dead, live) = streams.partition { releaseVerdict(it, releases) == UsenetReleaseMemory.Verdict.DEAD }
         return live + dead
@@ -811,7 +811,7 @@ object StreamRanking {
     /// tags after the year or resolution, so a title word ("The English Patient") is not a language, and
     /// without the subtitle tags (VOSTFR, legendado, korsub). [languageCodesAdvertised] stays as it is for
     /// the language index. Mirrors Apple `audioLanguageCodes`.
-    private fun audioLanguageCodes(source: StreamSource): List<String> {
+    internal fun audioLanguageCodes(source: StreamSource): List<String> {
         val tags = streamTechnicalTags(source)
         return langTokens.keys.filter { claimsAudioLanguage(tags, it) }.sorted()
     }

@@ -854,7 +854,7 @@ export function displaySeeders(s: Stream): number | null {
   return displaySeedersIn(withoutRowNoise(measurementText(s)));
 }
 
-// ---- Source list sort (Best / Size / Seeders) -----------------------------------------------------
+// ---- Source list sort (Add-on / Best / Size / Seeders) -----------------------------------------------------
 
 /** Even a whole season pack is a few terabytes at most; a bigger number in provider text is not a file size. */
 const SIZE_SORT_CEILING_GB = 10_000;
@@ -872,7 +872,18 @@ export function seedersForSort(s: Stream): number {
 
 /** The rows in the chosen order: Best keeps the ranked order; Size and Seeders sort largest first, keeping the
  *  ranked order between equals. Returns a new array, so each row keeps its own add-on and index. */
-export function sortedSourceRows<T extends { stream: Stream }>(rows: readonly T[], sort: SourceSort | string): T[] {
+export function sortedSourceRows<T extends { stream: Stream }>(
+  rows: readonly T[], sort: SourceSort | string, supplied?: readonly RankedGroup[],
+): T[] {
+  if (sort === "addon" && supplied) {
+    // Keep the ranked indexes used by click validation. Only positions come from the original
+    // responses, so filtering and pagination cannot introduce hidden or previously revoked rows.
+    const positions = new Map<Stream, number>();
+    let next = 0;
+    for (const group of supplied) for (const stream of group.streams) positions.set(stream, next++);
+    return [...rows].sort((a, b) =>
+      (positions.get(a.stream) ?? next) - (positions.get(b.stream) ?? next));
+  }
   const key = sort === "size" ? sizeForSort : sort === "seeders" ? seedersForSort : null;
   if (!key) return [...rows];
   return rows

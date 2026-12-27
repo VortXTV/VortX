@@ -95,6 +95,9 @@ private final class ProductionDiagnosticConsumers {
     }
     static func expected(_ streams: [CoreStream], mode: ProductionSourceList.SourceSort) -> [String] {
         switch mode {
+        #if !PINNED_BASELINE
+        case .addon: return streams.map(\.token)
+        #endif
         case .best: return streams.map(\.token)
         case .size:
             return streams.enumerated().sorted {
@@ -176,7 +179,7 @@ private final class ProductionDiagnosticConsumers {
             }, "\(mode) descending order and stable ties")
             check(plan.groups.allSatisfy { Set($0.rows.map(\.id)).count == $0.rows.count }, "\(mode) repeated content IDs retain distinct row identities")
             let reads = mode == .size ? StreamRanking.sizeReads : StreamRanking.seederReads
-            check(mode == .best ? reads.isEmpty : reads.count == 2_040 && reads.values.allSatisfy { $0 == 1 }, "\(mode) comparator keys parsed once per stream")
+            check(mode != .size && mode != .seeders ? reads.isEmpty : reads.count == 2_040 && reads.values.allSatisfy { $0 == 1 }, "\(mode) comparator keys parsed once per stream")
 
             list.renderLimit = 2
             StreamRanking.reset()

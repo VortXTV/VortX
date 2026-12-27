@@ -59,6 +59,26 @@ struct SourceResultWindow: Equatable {
 /// A display-only projection of already admitted/ranked sources. Reported tags are not measured
 /// playback properties; missing range tags never imply SDR, and missing cache proof never means uncached.
 enum SourceQuickFilterPolicy {
+    /// Exact installation identities keep configurations with identical names separate.
+    /// Unknown and synthetic groups keep their relative order after the installed add-ons.
+    static func inAddonOrder(_ groups: [CoreStreamSourceGroup], order: [String]) -> [CoreStreamSourceGroup] {
+        guard groups.count > 1, !order.isEmpty else { return groups }
+        var slots: [String: Int] = [:]
+        for (slot, id) in order.enumerated() where slots[id] == nil { slots[id] = slot }
+        return groups.sorted { (slots[$0.id] ?? Int.max) < (slots[$1.id] ?? Int.max) }
+    }
+
+    /// The player eagerly formats badges and remote actions. Share its bounded window across
+    /// eligible installations, giving any unused capacity to the earlier providers.
+    static func playerWindow(_ groups: [CoreStreamSourceGroup], order: [String]) -> [CoreStreamSourceGroup] {
+        let ordered = inAddonOrder(groups, order: order)
+        let limits = SourceResultWindow().takes(ordered.map { ($0.id, $0.streams.count) }, limit: 60)
+        return zip(ordered, limits).compactMap { group, count in
+            guard let count, count > 0 else { return nil }
+            return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: Array(group.streams.prefix(count)))
+        }
+    }
+
     enum Range: String, CaseIterable, Sendable { case dv = "DV", hdr10Plus = "HDR10+", hdr10 = "HDR10", hdr = "HDR", unknown = "Unknown" }
     enum Codec: String, CaseIterable, Sendable { case hevc = "HEVC", av1 = "AV1", h264 = "H.264", unknown = "Unknown" }
     /// Only the direct account search can attach a waiting observation. Missing data,
@@ -113,6 +133,7 @@ enum SourceQuickFilterPolicy {
         let addon: String
         let groupID: String
         let stream: CoreStream
+        fileprivate let addonIndex: Int
         fileprivate let ranges: Set<Range>
         fileprivate let codecs: Set<Codec>
         fileprivate let cacheHash: String?
@@ -123,8 +144,19 @@ enum SourceQuickFilterPolicy {
     struct Group: Identifiable, Equatable, Sendable {
         let group: CoreStreamSourceGroup
         let rows: [Row]
+        let addonRows: [Row]
         let latestWaitingExpiry: Date?
         var id: String { group.id }
+
+        init(group: CoreStreamSourceGroup, rows: [Row], latestWaitingExpiry: Date?) {
+            self.group = group
+            self.rows = rows
+            self.latestWaitingExpiry = latestWaitingExpiry
+            // Both views contain only the rows that survived admission and the current
+            // list filters. Preserve occurrence IDs, including identical releases.
+            self.addonRows = zip(rows, rows.dropFirst()).allSatisfy { $0.addonIndex <= $1.addonIndex }
+                ? rows : rows.sorted { $0.addonIndex < $1.addonIndex }
+        }
     }
     /// A choice holds only the row identities from the current visible list. Replacements
     /// and newly arrived providers must never inherit an earlier comparison.
@@ -234,22 +266,34 @@ enum SourceQuickFilterPolicy {
         /// Reuse IDs by full record before filtering/sorting, including across changed ranking order.
         /// `searchLabel` is the row's quality label for search ("Other" adds nothing). The search words are
         /// not built here: see `SearchWords`.
-        init(groups: [CoreStreamSourceGroup], previous: Index? = nil, includeReportedTags: Bool = true,
+        init(groups: [CoreStreamSourceGroup], previous: Index? = nil,
+             supplied: [CoreStreamSourceGroup]? = nil, addonOrder: [String] = [], includeReportedTags: Bool = true,
              reportedTags: (CoreStream) -> [String], searchLabel: @escaping @Sendable (CoreStream) -> String = { _ in "Other" }) {
             self.includesReportedTags = includeReportedTags
             let priorWords = previous?.searchWords.reusable() ?? [:]
             var keptWords: [UUID: SourceSearch.Document] = [:]
             var priorIDs: [RecordKey: [UUID]] = [:]
+            var positions: [RecordKey: [Int]] = [:]
             for group in previous?.groups ?? [] {
                 for row in group.rows {
-                    priorIDs[RecordKey(groupID: group.id, addon: row.addon, stream: row.stream), default: []].append(row.id)
+                    let key = RecordKey(groupID: group.id, addon: row.addon, stream: row.stream)
+                    priorIDs[key, default: []].append(row.id)
+                    // Lazy tag/search preparation has the same rows but no provider response.
+                    if supplied == nil { positions[key, default: []].append(row.addonIndex) }
                 }
             }
+            for group in supplied ?? [] {
+                for (offset, stream) in group.streams.enumerated() {
+                    let key = RecordKey(groupID: group.id, addon: group.addon, stream: stream)
+                    positions[key, default: []].append(offset)
+                }
+            }
+            let display = SourceQuickFilterPolicy.inAddonOrder(groups, order: addonOrder)
             var used: [RecordKey: Int] = [:]
             var expiries: Set<Date> = []
-            self.groups = groups.map { group in
+            self.groups = display.map { group in
                 var latest: Date?
-                let rows = group.streams.map { stream in
+                let rows = group.streams.enumerated().map { offset, stream in
                     if let sample = stream.waitingObservedAt {
                         let expiry = sample.addingTimeInterval(Swarm.lifetime)
                         expiries.insert(expiry)
@@ -268,8 +312,11 @@ enum SourceQuickFilterPolicy {
                     var codecs = Set(Codec.allCases.filter { $0 != .unknown && tags.contains($0.rawValue) })
                     if ranges.isEmpty { ranges.insert(.unknown) }
                     if codecs.isEmpty { codecs.insert(.unknown) }
+                    let offsets = positions[key] ?? []
+                    let index = occurrence < offsets.count ? offsets[occurrence] : offset
                     return Row(id: id,
-                        addon: group.addon, groupID: group.id, stream: stream, ranges: ranges, codecs: codecs,
+                        addon: group.addon, groupID: group.id, stream: stream,
+                        addonIndex: index, ranges: ranges, codecs: codecs,
                         cacheHash: stream.isUsenet ? nil : stream.infoHash?.lowercased(),
                         cacheURLs: stream.isUsenet ? stream.usenetURLs : [], tags: reported)
                 }

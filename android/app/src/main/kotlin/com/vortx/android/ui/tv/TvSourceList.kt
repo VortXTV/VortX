@@ -82,6 +82,7 @@ import com.vortx.android.R
 import com.vortx.android.sources.SourceQuickFilterMemory
 import com.vortx.android.sources.SourceQuickFilters
 import com.vortx.android.sources.SourceSearchQuery
+import com.vortx.android.sources.SourceSortPolicy
 import com.vortx.android.sources.sortedSources
 import com.vortx.android.sources.AnimeReleaseAccess
 import com.vortx.android.sources.AnimeReleaseMatches
@@ -125,8 +126,8 @@ import com.vortx.android.usenet.UsenetReleaseMemory
 /// The 10-foot source-list DEPTH for the TV Detail page, the couch analogue of the phone
 /// [com.vortx.android.ui.screens.DetailScreen] `SourcesSection` and the mirror of Apple
 /// `app/SourcesTV/DetailView.swift`'s `CoreStreamList`. It renders OVER the SAME [DetailViewModel] the phone
-/// drives: the ranked/assembled [DetailViewModel.streams], the remembered [DetailViewModel.sourceSort]
-/// ([DetailViewModel.setSourceSort]), the effective pin ([DetailViewModel.pinUi] / [DetailViewModel.pinSource]
+/// drives: the ranked/assembled [DetailViewModel.streams], the visit's chosen order,
+/// the effective pin ([DetailViewModel.pinUi] / [DetailViewModel.pinSource]
 /// / [DetailViewModel.unpinSource]), the two-level Quality tiers via [StreamRanking.tiers] /
 /// [StreamRanking.variantOptions], and the offline [DetailViewModel.download] -- never a second copy of any of
 /// that. This replaces the earlier flat `flatMap` list with add-on grouping, sort, a per-add-on filter, a
@@ -248,7 +249,10 @@ private fun TvSourceListContent(
     val library = if (serverOnly) null else key(facetIndex) {
         rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
     }
-    val facetGroups = if (listed == null) emptyList() else library?.filter?.displayed(listed) ?: listed
+    val displayed = if (listed == null) emptyList() else library?.filter?.displayed(listed) ?: listed
+    val facetGroups = remember(sort, displayed, groups) {
+        if (sort == "addon") SourceSortPolicy.addonGroups(displayed, groups) else displayed
+    }
     val facetCount = facetGroups.sumOf { it.streams.size }
     // Sorting, quality, audio, pinning, download and playback keep their existing shared owners.
     var jumpGroupKey by remember { mutableStateOf<String?>(null) }
@@ -884,7 +888,7 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
     }
 }
 
-/// The Best/Size/Seeders sort chips plus the two-level Quality picker (resolution tier -> flavour variant),
+/// The source sort chips plus the two-level Quality picker (resolution tier -> flavour variant),
 /// mirroring the phone SourcesSection controls row. The Quality picker reuses [StreamRanking.tiers] and
 /// [StreamRanking.variantOptions] (never a second quality classifier) and plays the chosen variant through
 /// [onPlay]. Hidden until at least one tier resolves.
@@ -1351,11 +1355,9 @@ private fun tvSourceItemKey(index: Int, item: TvSourceItem): String = when (item
     is TvSourceItem.Row -> "r-${item.groupKey}-$index-${item.source.id}"
 }
 
-/// The sort ids/labels, the SAME lowercase persistence keys the phone `defaultSourceSort` stores, so the TV
-/// list opens the way the user last left it and a change written here is read back on the phone.
-/// The search field's width on a 10-foot screen: room for a few words without crowding the Clear search chip.
-
+/// This choice belongs to one visit to the current title or episode.
 private val TV_SOURCE_SORT_OPTIONS: List<Pair<String, String>> = listOf(
+    "addon" to "Add-on",
     "best" to "Best",
     "size" to "Size",
     "seeders" to "Seeders",

@@ -121,6 +121,31 @@ test("the controller can return to this listing without starting a fallback or c
   closeDetail();
 });
 
+test("the player uses supplied source order, respects explicit sorts and leaves the automatic winner alone", async () => {
+  for (const order of ["addon", "best", "size", "seeders"]) {
+    await withSettings({ useAddonOrder: false, preferredQuality: 2160 }, async () => {
+      const first = titled("a", ["Film 720p 2 GB 👤 5", "Film 2160p 5 GB 👤 1"]);
+      const second = titled("b", ["Film 1080p 9 GB 👤 3"]);
+      first.addonName = second.addonName = "Same";
+      const f = fixture(movie, async () => [first, second]);
+      const host = new Element();
+      await openDetail(host, [], "movie", "tt1"); await flush();
+      await action("toggle-sources");
+      if (order !== "addon") await action("source-sort", { sort: order });
+      await action("play-best");
+      const { url, options } = f.played[0];
+      const [low, high] = first.streams, [middle] = second.streams;
+      assert.equal(url, high.url);
+      const expected = { addon: [low, high, middle], best: [high, low, middle],
+        size: [middle, high, low], seeders: [low, middle, high] }[order];
+      const offered = options.browse.sources(url);
+      assert.equal(offered.length, expected.length);
+      offered.forEach((entry, index) => assert.equal(entry.stream, expected[index], order));
+      assert.equal(offered.find(entry => entry.current).stream, high);
+    });
+  }
+});
+
 test("in-player source picks carry the playhead once and cannot act on another selection", async () => {
   const g = group("one", 3);
   g.streams[2].drm = true;
@@ -447,6 +472,8 @@ test("Watch draws and rechecks the winner without sorting providers until a list
     assert.deepEqual(f.ranked, [], "Watch does not sort the listing again");
     await action("toggle-sources");
     assert.deepEqual(f.ranked, groups.map(g => g.transportUrl));
+    assert.deepEqual(rowIds(host.innerHTML).slice(0, 2), ["p0/1", "p0/0"], "Add-on keeps the supplied order after the filter");
+    await action("source-sort", { sort: "best" });
     assert.equal(rowIds(host.innerHTML)[0], "p0/0");
     await playRow(host, "p0", 0);
     assert.equal(f.played[1].url, groups[0].streams[2].url, "the open list keeps its normal ranked order");
@@ -574,23 +601,25 @@ test("a new title starts expanded, with stable boundaries across pages", async (
   });
 });
 
-test("the sort control orders the rows across add-ons, starts from the saved choice and keeps click identity", async () => {
+test("the local sort preserves row identity and a new title follows the Settings default", async () => {
   await withSettings({}, async () => {
     const f = fixture(movie, async () => [titled("a", ["Film 1080p 2 GB 👤 50", "Film 1080p 9 GB 👤 3"]), titled("b", ["Film 1080p 5 GB 👤 9"])]);
     const host = new Element();
     await openDetail(host, [], "movie", "tt1"); await flush();
     await action("toggle-sources");
     assert.match(host.innerHTML, /role="group" aria-label="Sort sources by"/);
+    assert.match(host.innerHTML, /data-action="source-sort" data-sort="addon" aria-pressed="true">Add-on</);
+    await action("source-sort", { sort: "best" });
     assert.match(host.innerHTML, /data-action="source-sort" data-sort="best" aria-pressed="true">Best</);
     assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1", "b/0"], "Best keeps the ranked order");
     await action("source-sort", { sort: "size" });
     assert.deepEqual(rowIds(host.innerHTML), ["a/1", "b/0", "a/0"], "largest file first, across add-ons");
     assert.match(host.innerHTML, /data-sort="size" aria-pressed="true">Size</);
-    assert.equal(globalThis.detailSettings.defaultSourceSort, "size", "the choice is saved, as in the apps");
+    assert.equal(globalThis.detailSettings.defaultSourceSort, undefined, "temporary choices stay on the title");
     await playRow(host, "b", "0");
     assert.equal(f.played.at(-1).url, "https://media.invalid/b/0", "a sorted row still plays itself");
     await action("source-sort", { sort: "newest" });
-    assert.equal(globalThis.detailSettings.defaultSourceSort, "size", "an unknown order changes nothing");
+    assert.match(host.innerHTML, /data-sort="size" aria-pressed="true">Size</);
     await action("source-sort", { sort: "seeders" });
     assert.deepEqual(rowIds(host.innerHTML), ["a/0", "b/0", "a/1"]);
     await action("play-best");
@@ -599,7 +628,26 @@ test("the sort control orders the rows across add-ons, starts from the saved cho
     closeDetail();
     await openDetail(host, [], "movie", "tt2"); await flush();
     await action("toggle-sources");
-    assert.deepEqual(rowIds(host.innerHTML), ["a/0", "b/0", "a/1"], "the next title opens in the saved order");
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1", "b/0"], "the next title uses add-on order");
+    assert.match(host.innerHTML, /data-sort="addon" aria-pressed="true">Add-on</);
+  });
+});
+
+test("provider order shows the supplied rows but Watch keeps the top ranked file", async () => {
+  await withSettings({ useAddonOrder: false, preferredQuality: 2160 }, async () => {
+    const providers = [titled("A", ["Film 720p", "Film 2160p"]), titled("a", ["Film 1080p"])];
+    providers[0].addonName = providers[1].addonName = "Same";
+    const f = fixture(movie, async () => providers);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    assert.deepEqual(rowIds(host.innerHTML), ["A/1", "A/0", "a/0"], "indexes still point into the ranked groups");
+    await playRow(host, "A", "1");
+    assert.equal(f.played.at(-1).url, "https://media.invalid/A/0");
+    await action("source-sort", { sort: "best" });
+    assert.deepEqual(rowIds(host.innerHTML), ["A/0", "A/1", "a/0"]);
+    await action("play-best");
+    assert.equal(f.played.at(-1).url, "https://media.invalid/A/1");
   });
 });
 
@@ -653,6 +701,10 @@ test("hidden counts and revealed row identity use playable entries across instal
     assert.deepEqual(rowIds(host.innerHTML), ["a/0", "b/0"]);
     await action("show-filtered");
     assert.match(host.innerHTML, /Showing 2 sources your filters would hide/);
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1", "b/1", "b/0"], "the revealed CAM keeps its supplied position");
+    await playRow(host, "b", "1");
+    assert.equal(f.played.at(-1).url, "https://media.invalid/b/0");
+    await action("source-sort", { sort: "best" });
     assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1", "b/0", "b/1"]);
     await playRow(host, "b", "1");
     assert.equal(f.played.at(-1).url, "https://media.invalid/b/0");
@@ -866,8 +918,8 @@ test("compact rows keep the pills and facts, drop the long release text, and kee
   });
 });
 
-test("Prefer words lift Watch and the list within a source type", async () => {
-  await withSettings({ useAddonOrder: false, preferKeywords: "imax" }, async () => {
+test("Prefer words lift Watch and the saved Best list without changing Add-on order", async () => {
+  await withSettings({ defaultSourceSort: "best", useAddonOrder: false, preferKeywords: "imax" }, async () => {
     const f = fixture(movie, async () => [titled("a", ["Film 1080p WEB-DL", "Film 720p WEB-DL IMAX"])]);
     const host = new Element();
     await openDetail(host, [], "movie", "tt1"); await flush();
@@ -875,6 +927,9 @@ test("Prefer words lift Watch and the list within a source type", async () => {
     assert.match(rowsOf(host.innerHTML)[0], /Film 720p WEB-DL IMAX/, "the IMAX source moves up within its type");
     await playRow(host, "a", "0");
     assert.equal(f.played.at(-1).url, "https://media.invalid/a/1", "the top row is the IMAX source");
+    await action("source-sort", { sort: "addon" });
+    assert.match(rowsOf(host.innerHTML)[0], /Film 1080p WEB-DL/, "Add-on restores the supplied first row");
+    assert.equal(globalThis.detailSettings.defaultSourceSort, "best", "the saved choice is unchanged");
     await action("play-best");
     assert.equal(f.played.at(-1).url, "https://media.invalid/a/1", "Watch follows the lift");
   });

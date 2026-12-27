@@ -3506,9 +3506,8 @@ struct CoreStreamList: View {
 
     @EnvironmentObject private var core: CoreBridge
     @State private var sourceFilter: String? = nil
-    // Best / Size / Seeders order for the listed rows only (Watch still reads the ranked best). Loaded from and
-    // saved to the same stremiox.streaming.defaultSourceSort key iOS/Mac and Android keep.
-    @State private var sourceSort: SourceSortPolicy.Mode = .best
+    // A temporary choice for this title. Preserve it through partial replies and Re-find.
+    @State private var sourceSort: SourceSortPolicy.Mode = .addon
     @State private var sourceRefreshDebounce: Task<Void, Never>? = nil
     @State private var sourceContributionTask: Task<Void, Never>? = nil
     @State private var sourceContributionPolicy = SourceContributionWorkPolicy()
@@ -3740,24 +3739,16 @@ struct CoreStreamList: View {
         var counts: [String: Int] = [:]
         var lastRows: [String: UUID] = [:]
         let order = cloudSession.activeOrder
-        if sourceSort == .best {
+        if sourceSort == .addon || sourceSort == .best {
             let takes = sourceWindow.takes(visible.map { ($0.id, $0.rows.count) }, limit: Self.sourceWindowInitial)
             for (group, take) in zip(visible, takes) {
                 let count = take ?? 0
-                let g: SourceQuickFilterPolicy.Group
-                if let order, count > 0 {
-                    g = .init(group: group.group, rows: order.promoted(group.rows, id: \.id),
-                              latestWaitingExpiry: group.latestWaitingExpiry)
-                } else {
-                    g = group
-                }
-                let start = rows.count
-                for row in g.rows {
-                    if rows.count - start >= count { break }
-                    rows.append(row)
-                }
-                counts[g.id] = count
-                if count > 0 { lastRows[g.id] = g.rows[count - 1].id }
+                let sourceRows = sourceSort == .addon ? group.addonRows : group.rows
+                counts[group.id] = count
+                guard count > 0 else { continue }
+                let ordered = order?.promoted(sourceRows, id: \.id) ?? sourceRows
+                rows.append(contentsOf: ordered.prefix(count))
+                lastRows[group.id] = ordered[count - 1].id
             }
         } else {
             // Size and Seeders interleave add-ons. Keep one global order and put the
@@ -4165,7 +4156,8 @@ struct CoreStreamList: View {
                         if TVDetailSourceColumnFocusPolicy.filterBarOwnsUpEscape(groupsCount: groups.count, hasQuickFilters: true) {
                             // The filter bar is the column's top boundary: Up from any filter chip returns to
                             // the nearest semantic action row. (#206)
-                            filterBar(groups, total: streamCount)
+                            filterBar(SourceQuickFilterPolicy.inAddonOrder(groups, order: sourceList.sourceAddonIDs),
+                                      total: streamCount)
                                 .modifier(DetailMoveCommandHandler(action: sourceMoveHandler(from: .lower, state: actionState)))
                         }
                         SourceQuickFilterHelp(pinContext: pinContext, groups: visible, hasSourceMenu: hasSourceMenu)
@@ -4341,18 +4333,17 @@ struct CoreStreamList: View {
         .onChange(of: sourceList.quickFilters, initial: false) { _, _ in sourceWindow = SourceResultWindow() }
         .onChange(of: sourceSort, initial: false) { _, _ in
             sourceWindow = SourceResultWindow()
-            if SourcePreferences.shared.defaultSourceSort != sourceSort.rawValue {
-                SourcePreferences.shared.defaultSourceSort = sourceSort.rawValue
-            }
         }
         .onChange(of: meta?.libraryId, initial: false) { _, _ in
             sourceHandoff.retire()
+            sourceSort = .addon
             trackerPlaybackTask?.cancel()
             watchPreparation.cancel()
             sourceWindow = SourceResultWindow()
         }
         .onChange(of: episodeStreamId, initial: false) { _, _ in
             sourceHandoff.retire()
+            sourceSort = .addon
             trackerPlaybackTask?.cancel()
             watchPreparation.cancel()
             sourceWindow = SourceResultWindow()
@@ -4373,7 +4364,6 @@ struct CoreStreamList: View {
                     core.loadMeta(type: "series", id: meta.libraryId, streamType: "series", streamId: meta.videoId)
                 }
             }
-            sourceSort = SourceSortPolicy.Mode(key: SourcePreferences.shared.defaultSourceSort)
             AuxiliarySourcePipeline.refresh(
                 target: auxiliaryTarget, torBox: torboxSearch, sourceIndex: sourceIndex,
                 isSignedIn: VortXSyncManager.shared.isSignedIn

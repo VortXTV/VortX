@@ -88,6 +88,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     private var quickFilterProfileID: UUID?
     private var quickFilterCacheCapture: CredentialScopeRegistry.Capture?
     var quickFilters: SourceQuickFilterPolicy.Selection { quickFilterSession.selection }
+    /// Unfiltered installation IDs, so a search never changes the add-on tabs or their totals.
+    var sourceAddonIDs: [String] { quickFilterSession.index.groups.map(\.id) }
 
     var quickFilterGroups: [SourceQuickFilterPolicy.Group] {
         quickFilterSession.displayed(
@@ -843,6 +845,10 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
 
         // Immutable snapshot on the main actor; everything below is value types.
         let raw = ctx.streamId.map { core.streamGroups(forStreamId: $0) } ?? core.streamGroups()
+        // A delayed stream reply may follow an embedded result from a later installation.
+        // Capture the same active inventory used by Add-ons for the display projection only.
+        let addonOrder = VortXSyncManager.orderedByApplied(core.addonsForManagement, url: { $0.transportUrl })
+            .map { $0.transportUrl }
         let lookupViewer = CredentialScopeRegistry.shared.capture()
         let lookupProfile = ProfileStore.shared.activeID
         let refusals = signature.refusals
@@ -1027,7 +1033,12 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             let streamCount = ranked.reduce(0) { $0 + $1.streams.count }
             let deferQuality = canDeferQuality && streamCount > 1 && !rankedTiers.isEmpty
             let rankedResOpts = deferQuality ? [] : prepareQuality()
+            // Preserve the provider's sequence among available rows without reviving
+            // denied sources or promoting a previously failed Usenet release.
+            assembled = StreamRanking.manualSourceOrder(assembled, language: ctx.sessionAudioLanguages?.first,
+                                                         releases: workerPreferences.releases)
             let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,
+                supplied: assembled, addonOrder: addonOrder,
                 includeReportedTags: includeReportedTags, reportedTags: StreamRanking.flavorTags, searchLabel: StreamRanking.qualityLabel)
             if quickFilterSearchTyped { quickFilterIndex.prepareSearch() }
 

@@ -417,6 +417,7 @@ private fun TvDetailContent(
     // episode below retargets the hero Watch/Resume + the source list, exactly as the phone screen does.
     val selectedSeason by viewModel.selectedSeason.collectAsStateWithLifecycle()
     val selectedEpisodeId by viewModel.selectedEpisodeId.collectAsStateWithLifecycle()
+    var sourceSort by remember(viewModel, selectedEpisodeId) { mutableStateOf("addon") }
     val pickerState = rememberSourcePicker(viewModel, detail, selectedEpisodeId, streamsState)
     val randomEpisodePick by viewModel.randomEpisodePickState.collectAsStateWithLifecycle()
     val episodeBrowseAnchor by viewModel.episodeBrowseAnchor.collectAsStateWithLifecycle()
@@ -467,7 +468,6 @@ private fun TvDetailContent(
     // effective pin, and the transient offline-download notice. The couch source list re-ranks / re-badges off
     // these exactly as the phone SourcesSection does; there is no second copy of any of it.
     val pinUi by viewModel.pinUi.collectAsStateWithLifecycle()
-    val sourceSort by viewModel.sourceSort.collectAsStateWithLifecycle()
     val sourceAudioLanguageHint by viewModel.sourceAudioLanguageHint.collectAsStateWithLifecycle()
     val cacheDisplayRevision by com.vortx.android.debrid.DebridKeys.credentialRevision.collectAsStateWithLifecycle()
     val playedTracks = rememberPlayedTracks(viewModel, streamsState)
@@ -862,7 +862,7 @@ private fun TvDetailContent(
                     failure = (playback as? Playback.Failed)?.message,
                     downloadNotice = downloadNotice,
                     sort = sourceSort,
-                    onSortChange = viewModel::setSourceSort,
+                    onSortChange = { sourceSort = it },
                     audioLanguageHint = sourceAudioLanguageHint,
                     onAudioLanguageHintChange = { language -> if (onManualAction()) viewModel.setSourceAudioLanguageHint(language) },
                     pin = pinUi,

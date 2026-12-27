@@ -142,7 +142,9 @@ class SourceQuickFilterCallerContractTest {
             val src = read(main + caller)
             assertTrue(src.contains("val listed = if (serverOnly) copies else result"))
             assertTrue(src.contains("if (serverOnly) null else key(facetIndex)"))
-            assertTrue(src.contains("val facetGroups = if (listed == null) emptyList()"))
+            assertTrue(src.contains("val displayed = if (listed == null) emptyList() else library?.filter?.displayed(listed) ?: listed"))
+            assertTrue(src.contains("val facetGroups = remember(sort, displayed, groups)"))
+            assertTrue(src.contains("if (sort == \"addon\") SourceSortPolicy.addonGroups(displayed, groups) else displayed"))
             assertTrue(src.contains("visible = listed != null"))
         }
         val filter = read(main + "ui/components/LibrarySourceFilter.kt")

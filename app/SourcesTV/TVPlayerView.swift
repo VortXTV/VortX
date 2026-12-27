@@ -248,6 +248,12 @@ struct TVPlayerView: View {
     /// list ranked with (Beta 26 A2). Default empty keeps every other construction site compiling unchanged.
     var debridProviders: DebridProviderSnapshot? = nil
     private var debridCachedHashes: Set<String> { debridProviders?.hashes ?? [] }
+    private var manualCachedHashes: Set<String> {
+        guard let proof = debridProviders, proof.revision == DebridKeys.shared.revision,
+              proof.owner.displayCurrent?() == true else { return [] }
+        // Capturing during a credential change strips the provider tags from older hashes.
+        return proof.hashes.intersection(proof.tags.keys)
+    }
     /// True when the LAUNCH source was an explicit user choice (a tapped source-list row / quality pick),
     /// false for an auto-pick (Watch Now / a Continue-Watching resume). An explicit pick is HONORED on a
     /// start-timeout: retry the SAME source in place with a longer first-buffer grace rather than silently
@@ -5190,8 +5196,12 @@ struct TVPlayerView: View {
         if lastButton == .quality { lastButton = fallback }
     }
 
+    private var sourcePanelOrder: [String] {
+        VortXSyncManager.orderedByApplied(core.addonsForManagement, url: { $0.transportUrl }).map(\.transportUrl)
+    }
+
     /// Keep URL admission and the visible button gates on the player actor. Prepare both
-    /// ranked lists once, off the input path, as soon as the first sources arrive.
+    /// lists once, off the input path, as soon as the first sources arrive.
     private func refreshSourceOptionCounts() {
         guard !Task.isCancelled else { return }
         let groups = sourcePanelGroups
@@ -5203,7 +5213,9 @@ struct TVPlayerView: View {
         let revision = DebridKeys.shared.revision
         let episode = isEpisodePlaybackContext
         let request = TVPlayerSourceRanking.Request(
-            target: target, revision: revision, groups: groups, scoring: sourcePanelScoring()
+            target: target, revision: revision, groups: groups, scoring: sourcePanelScoring(),
+            sourcePanelOrder: sourcePanelOrder, explicitAudio: sessionAudioLanguages?.first,
+            debridCachedHashes: manualCachedHashes
         ) { playableURL(for: $0, episode: episode) != nil || (!episode && sourceTargetMeta?.type == "movie" && $0.needsMovieFile) }
         let accepted = sourceRanking.update(request, owner: EpisodeSourceOwner(core: core, account: account)) { ready in
             guard !self.leftPlayback, self.sourcePanelTarget == target else { return }
@@ -5211,7 +5223,8 @@ struct TVPlayerView: View {
             else { self.clearSourceOptionCounts() }
             self.refreshOpenSourcePanel()
         }
-        setSourceOptionCounts(playable: accepted ? request.playableCount : 0, quality: sourceRanking.offersQuality)
+        setSourceOptionCounts(playable: accepted ? (sourceRanking.preparedCount ?? request.playableCount) : 0,
+                              quality: sourceRanking.offersQuality)
     }
 
     /// The file carries embedded chapter markers (beyond the implicit whole-file chapter), so the Chapters
@@ -5221,7 +5234,7 @@ struct TVPlayerView: View {
     private var hasChapters: Bool { chapterCount > 1 }
 
     /// The full list stays on the detail page. The prepared rows retain provider order
-    /// and contain at most five per provider, sixty total.
+    /// and share sixty slots across all eligible providers.
     private func sourceRows() -> [OptionRow] {
         var count = 0
         let target = sourcePanelTarget
@@ -7426,8 +7439,10 @@ struct TVPlayerView: View {
     }
 
     private func hasManualAlternative(in groups: [CoreStreamSourceGroup]) -> Bool {
-        groups.contains { group in
+        let accepts = StreamRanking.manualFilter(debridCachedHashes: manualCachedHashes)
+        return groups.contains { group in
             group.streams.contains { stream in
+                guard accepts(stream), !StreamRanking.isNonVideo(stream) else { return false }
                 guard let candidate = playableURL(for: stream) else {
                     // This row can ask for a file, but cannot auto-play an unindexed torrent.
                     return !isEpisodePlaybackContext && sourceTargetMeta?.type == "movie" && stream.needsMovieFile

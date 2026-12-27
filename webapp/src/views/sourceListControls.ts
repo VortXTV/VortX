@@ -12,7 +12,7 @@ import {
 } from "../lib/sourceQuickFilters";
 import type { RankedGroup } from "../lib/streamRanking";
 
-// The controls above a title's source list: the order (Best / Size / Seeders), the range and codec list
+// The controls above a title's source list: the order (Add-on / Best / Size / Seeders), the range and codec list
 // filters with their choices, a one-line note on what those filters mean, and the count of sources the Streams
 // settings hide. Markup only: the Detail view owns the state and the clicks. Every control is a button so the
 // TV remote can reach it.
@@ -21,6 +21,7 @@ import type { RankedGroup } from "../lib/streamRanking";
 export type QuickMenu = "range" | "codec";
 
 const SORT_CHOICES: readonly { id: SourceSort; label: string }[] = [
+  { id: "addon", label: "Add-on" },
   { id: "best", label: "Best" },
   { id: "size", label: "Size" },
   { id: "seeders", label: "Seeders" },

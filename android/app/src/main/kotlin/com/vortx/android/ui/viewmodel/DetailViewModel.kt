@@ -88,6 +88,7 @@ import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlayerLoadDiagnostics
 import com.vortx.android.player.PlayerProgressSnapshot
 import com.vortx.android.player.PlaybackOwnerToken
+import com.vortx.android.player.PlayerSourceMenu
 import com.vortx.android.player.PlayerSourceSwitchCommitGate
 import com.vortx.android.player.PlaybackAudioIntent
 import com.vortx.android.player.PlayerSourceSwitchResolution
@@ -1286,12 +1287,6 @@ class DetailViewModel(
 
     /// The noun the pin menu uses for the entry scope ("show" / "movie"). Apple `SourcePinContext.entryNoun`.
     val pinEntryNoun: String get() = if (type == MediaType.SERIES) "show" else "movie"
-
-    /// The sources-list sort ("best" / "size" / "seeders"), seeded from the remembered
-    /// [SourcePreferencesStore.defaultSourceSort] and persisted on change, so the list opens the way the
-    /// user last left it (Apple iOSDetailView `SourceSort` + `defaultSourceSort`, iOSDetailView.swift:4400).
-    private val _sourceSort = MutableStateFlow(sourcePrefs.defaultSourceSort)
-    val sourceSort: StateFlow<String> = _sourceSort.asStateFlow()
 
     /// A detail-screen-only source preference. It is cleared when this ViewModel is recreated and never
     /// writes through to [trackPrefs], unlike the player track picker.
@@ -2572,6 +2567,7 @@ class DetailViewModel(
             // words always DROP, never merely demote) is live in the frozen reading, mirroring Apple's
             // `ProfileStore.activeIsKids()` read inside `passesUserFilters`.
             prefs = playbackSourcePreferences(),
+            sourceAudioHint = _sourceAudioLanguageHint.value,
             directLinksOnly = PlaybackBehaviorSettings.directLinksOnly(app),
             pin = currentPin(),
             contentId = contentId,
@@ -2904,15 +2900,6 @@ class DetailViewModel(
         }
     }
 
-    /// Remember the sources-list sort ("best" / "size" / "seeders") and persist it through
-    /// [SourcePreferencesStore.defaultSourceSort], so the list opens the way the user last left it
-    /// (Apple iOSDetailView.swift:4401's `onChange(of: sortMode)` write-through).
-    fun setSourceSort(key: String) {
-        if (_sourceSort.value == key) return
-        _sourceSort.value = key
-        sourcePrefs.defaultSourceSort = key
-    }
-
     /**
      * Apply a temporary source-language preference to the already assembled source groups. Replacing
      * only the frozen ranking snapshot preserves add-on order mode, source type/quality ordering, pins,
@@ -2939,7 +2926,7 @@ class DetailViewModel(
             retireAutomaticSourcePick()
             _sourceAudioLanguageHint.value = normalized
             sourceSelectionRevision = DetailSourceSelectionRevision(previousRequest.generation, normalized)
-            lastCtx = lastCtx?.copy(prefs = playbackSourcePreferences())
+            lastCtx = lastCtx?.copy(prefs = playbackSourcePreferences(), sourceAudioHint = normalized)
             lastCtx?.let(sourceModel::setContext)
             return
         }
@@ -2952,6 +2939,7 @@ class DetailViewModel(
             val updated = ctx.copy(
                 requestGeneration = token.generation,
                 prefs = playbackSourcePreferences(),
+                sourceAudioHint = normalized,
             )
             lastCtx = updated
             sourceModel.setContext(updated)
@@ -4757,11 +4745,9 @@ class DetailViewModel(
         return true
     }
 
-    /// The ranked source list for the shell's manual-pick fallback (shown after the auto-retry ladder
-    /// exhausts): best-first, de-duplicated, ranked with the same prefs/pin as the detail rows.
-    /// Deliberately NOT filtered by the failed set -- the viewer may knowingly re-try one -- and capped
-    /// so the overlay stays scannable. Empty before sources load (the shell then exits to Detail).
-    fun playerSourceOptions(limit: Int = PLAYER_SOURCE_LIMIT): List<StreamSource> =
+    /// Keep one owner-checked publication for both projections. Automatic replacement retains
+    /// its ranked inputs. Opening Sources uses the provider sequence and the current audio hint.
+    fun playerSourceOptions(limit: Int = PLAYER_SOURCE_LIMIT): PlayerSourceMenu =
         rankedSourceOptions(limit, prepareNext = limit == PLAYER_SOURCE_LIMIT)
 
     /** Episodes offered inside the player: only the playing target's current season, in episode order. */
@@ -4788,18 +4774,19 @@ class DetailViewModel(
     fun currentPlayerSource(): StreamSource? = lastPlayedSource
 
     fun manualSourceOptions(limit: Int = MANUAL_PICK_LIMIT): List<StreamSource> =
-        rankedSourceOptions(limit)
+        rankedSourceOptions(limit).manual(null)
 
-    private fun rankedSourceOptions(limit: Int, prepareNext: Boolean = false): List<StreamSource> {
+    private fun rankedSourceOptions(limit: Int, prepareNext: Boolean = false): PlayerSourceMenu {
         val request = sourceRequestFence.currentToken()
         val groups = sourcePublicationBridge.visibleGroups(request,
-            (_streams.value as? UiState.Success)?.data ?: return emptyList())
+            (_streams.value as? UiState.Success)?.data ?: return PlayerSourceMenu.Empty)
         val prefs = lastCtx?.prefs
+        fun menu(ranked: List<StreamSource>) = PlayerSourceMenu(ranked, groups, prefs ?: StreamRanking.reading(), limit)
         val sticky = if (type == MediaType.SERIES) sourceSticky.preference(id) else null
         val pin = currentPin()
         if (prepareNext && request != null && prefs != null) {
             val input = PlayerSourceOrder.Input(request.generation, limit, prefs, pin, sticky, ProviderHealth.activeAddons())
-            sourceModel.playerOrder.lookup(input, groups)?.let { return it }
+            sourceModel.playerOrder.lookup(input, groups)?.let { return menu(it) }
         }
         val ranked = if (prefs != null) {
             StreamRanking.rankedCandidates(
@@ -4819,7 +4806,7 @@ class DetailViewModel(
                 providerPenalty = { addon -> ProviderHealth.penaltyActive(addon) },
             )
         }
-        return ranked.take(limit)
+        return menu(ranked.take(limit))
     }
 
     /// The playable-handle identity used by the failed-source ledger: the id up to the first '#'

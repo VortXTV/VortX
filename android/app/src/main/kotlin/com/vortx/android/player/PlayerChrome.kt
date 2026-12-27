@@ -309,7 +309,7 @@ internal fun PlayerChrome(
     scrubPreviewRevision: Long = 0L,
     /// Shared with the host so keyboard shortcuts can open these same sheets and yield to an open sheet.
     controlSheet: MutableState<ControlSheet>,
-    sourceOptions: List<StreamSource> = emptyList(),
+    sourceOptions: PlayerSourceMenu = PlayerSourceMenu.Empty,
     qualityOptions: Lazy<List<Pair<String, StreamSource>>>? = null,
     /// Current-season episodes for the in-player EPISODES sheet (series only). Empty hides the control
     /// (movies, trailers, ad-hoc links). Picking one switches in place via [onSwitchEpisode].
@@ -395,7 +395,9 @@ internal fun PlayerChrome(
     var sourceAudioLanguageHint by remember { mutableStateOf<String?>(null) }
     val sourceReading = StreamRanking.reading()
     val sourceChoices by remember(playable, sourceOptions, currentSource, sourceAudioLanguageHint, sourceReading) {
-        lazy { playerSourceChoices(sourceOptions, currentSource, sourceAudioLanguageHint, sourceReading) }
+        lazy {
+            playerSourceChoices(sourceOptions.manual(sourceAudioLanguageHint), currentSource, reading = sourceReading)
+        }
     }
     val qualityChoices by remember(qualityOptions, currentSource) {
         lazy { playerQualityChoices(qualityOptions?.value.orEmpty(), currentSource) }
@@ -1716,7 +1718,7 @@ internal fun PlayerChrome(
                             if (serverVideoChoices.isNotEmpty()) add(review("Video tracks", ControlSheet.QUALITY))
                             if (state.audioTracks.isNotEmpty()) add(review("Audio", ControlSheet.AUDIO))
                             add(review("Subtitles", ControlSheet.SUBTITLE))
-                            if (sourceOptions.any { !playerSourceIsCurrent(it, currentSource) })
+                            if (sourceOptions.ranked.any { !playerSourceIsCurrent(it, currentSource) })
                                 add(review(sourcesTitle, ControlSheet.SOURCES))
                         }
                     },
@@ -1870,7 +1872,7 @@ internal fun PlayerChrome(
             PlayerErrorOverlay(
                 emberAccent = emberAccent,
                 isTvPlayer = isTvPlayer,
-                onRetry = if (sourceOptions.size > 1) {
+                onRetry = if (sourceOptions.ranked.size > 1) {
                     { openSheet = ControlSheet.SOURCES }
                 } else {
                     onErrorRetry

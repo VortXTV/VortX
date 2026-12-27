@@ -63,8 +63,6 @@ import java.util.Locale
 ///
 ///   - `autoPickBest`                   -> DetailViewModel.selectEpisode/loadSources (episode-tap
 ///     auto-pick, once-latched) + DetailScreen's episode onClick (opens the list as the escape hatch)
-///   - `defaultSourceSort`              -> DetailScreen's SourcesSection sort chips (Best/Size/Seeders),
-///     remembered through DetailViewModel.setSourceSort
 ///
 /// A change here takes effect on the NEXT source list, with no restart: the engine repository builds a
 /// FRESH snapshot off this store and installs it on every load, and the

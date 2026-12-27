@@ -2334,6 +2334,8 @@ struct PlayerScreen: View {
     var initialSourceStream: CoreStream? = nil               // exact raw torrent selector for CW before groups are resident
     var initialSourceAddon: String? = nil                   // source group's name, never the stream's transport identity
     var initialSourceInstallation: String? = nil
+    // A presentation hint only. The cache validates its original account and credential revision on read.
+    var sourceCache: DebridCacheAwareness? = nil
     /// Exact engine episode identity confirmed by the launch presenter. nil keeps series engine writes closed.
     var initialEnginePlayerVideoId: String? = nil
     /// Session-only engine route chosen on the detail/source surface. nil keeps the persisted automatic route.
@@ -12889,7 +12891,7 @@ struct PlayerScreen: View {
             audio: audioTracks.isEmpty ? nil : controlButton("waveform", PlayerTimeChrome.control("Audio")) { openPanel(.audio) },
             aspect: controlButton("aspectratio", PlayerTimeChrome.control("Aspect")) { openPanel(.video) },
             quality: StreamRanking.hasMultipleResolutions(sourceGroups) ? controlButton("4k.tv", PlayerTimeChrome.control("Quality")) { openPanel(.quality) } : nil,
-            sources: PlayerSourceAvailability.hasAlternates(sourceGroups, playable: { canPickSource($0) }) ? controlButton("rectangle.stack", PlayerTimeChrome.control("Sources")) { openPanel(.sources) } : nil,
+            sources: PlayerSourceAvailability.hasAlternates(sourceGroups, playable: canPickSource) ? controlButton("rectangle.stack", PlayerTimeChrome.control("Sources")) { openPanel(.sources) } : nil,
             episodes: isEpisodePlaybackContext ? controlButton("list.bullet", PlayerTimeChrome.control("Episodes")) {
                 if !openPlayerBrowser() { openPanel(.episodes) }
             } : nil,
@@ -16158,9 +16160,14 @@ struct PlayerScreen: View {
         return core.streamGroups()
     }
 
-    private func canPickSource(_ stream: CoreStream) -> Bool {
-        playableURL(for: stream) != nil ||
-            (stream.needsMovieFile && !isEpisodePlaybackContext && curMeta?.type == "movie")
+    private var canPickSource: (CoreStream) -> Bool {
+        let hashes = sourceCache?.confirmedCacheSnapshot.hashes ?? []
+        let accepts = StreamRanking.manualFilter(debridCachedHashes: hashes)
+        return { stream in
+            (playableURL(for: stream) != nil ||
+             (stream.needsMovieFile && !isEpisodePlaybackContext && curMeta?.type == "movie"))
+                && accepts(stream) && !StreamRanking.isNonVideo(stream)
+        }
     }
 
     private func pickSource(_ stream: CoreStream, origin: SourceOrigin?) {
@@ -16218,7 +16225,7 @@ struct PlayerScreen: View {
 
     /// True when more than one playable source is loaded for the current title / episode.
     private var hasAlternateSources: Bool {
-        PlayerSourceAvailability.hasAlternates(currentSourceGroups, playable: { canPickSource($0) })
+        PlayerSourceAvailability.hasAlternates(currentSourceGroups, playable: canPickSource)
     }
 
     /// The stream currently on screen: the loaded source whose playable URL matches what mpv is playing.
@@ -16314,8 +16321,6 @@ struct PlayerScreen: View {
     }
 
     private func sourceRows() -> [Row] {
-        let perAddon = 5
-        let maxInPlayerSources = 60
         let groups = currentSourceGroups
         if groups.isEmpty { return [Row(label: "Loading sources…", isHeader: true)] }
         var rs: [Row] = []
@@ -16342,24 +16347,20 @@ struct PlayerScreen: View {
             }, direct: { $0.url.flatMap(URL.init(string:)) }
         )
         var count = 0, groupCount = 0
-        // Install the session audio-language filter as a task-local for the ranking reads only: #204 does
-        // the same in SourceListModel's detached rank. `StreamRanking.score` -> `languageScore` reads
-        // `TrackPreferences.current.audioLanguages` live at score time (StreamRanking.swift:561), so this
-        // is what actually floats the chosen-audio release above a same-resolution foreign-audio one. Nil
-        // (Auto) installs nothing and falls back to the persisted profile preference, exactly as tvOS/iOS.
+        let order = VortXSyncManager.orderedByApplied(core.addonsForManagement, url: { $0.transportUrl }).map(\.transportUrl)
+        let accepts = canPickSource
         TrackPreferences.$audioLanguagesOverride.withValue(sessionAudioLanguages) {
-            for group in groups {
-                let best = group.streams.filter { canPickSource($0) }
-                    .map { (stream: $0, rank: StreamRanking.score($0)) }
-                    .sorted { $0.rank > $1.rank }
-                    .prefix(perAddon)
-                    .map(\.stream)
-                guard !best.isEmpty, count < maxInPlayerSources else { continue }
+            let eligible = groups.compactMap { group -> CoreStreamSourceGroup? in
+                let rows = group.streams.filter(accepts)
+                return rows.isEmpty ? nil : .init(id: group.id, addon: group.addon, streams: rows)
+            }
+            let ordered = StreamRanking.manualSourceOrder(eligible, language: sessionAudioLanguages?.first,
+                                                           releases: UsenetReleaseMemory.shared.snapshot())
+            for group in SourceQuickFilterPolicy.playerWindow(ordered, order: order) {
                 groupCount += 1
                 let heading = SourceBadgeSample.title(group.addon, fallback: "Group \(groupCount)")
                 rs.append(Row(label: heading, isHeader: true))
-                for stream in best {
-                    guard count < maxInPlayerSources else { continue }
+                for stream in group.streams {
                     count += 1
                     let info = StreamRanking.sourceRowDetail(stream)
                     let name = SourceBadgeSample.title(stream.name, fallback: "Source \(count)")

@@ -394,7 +394,7 @@ test("pressing the switch turns automatic subtitle timing off and on again", () 
 
 const SOURCE_LIST_DEFAULTS = {
   keywordsAreRegex: false, preferKeywords: "", minResolution: 0, hideUnknownResolution: false,
-  preferredAudioOnly: false, defaultSourceSort: "best", compactLabels: false,
+  preferredAudioOnly: false, defaultSourceSort: "addon", compactLabels: false,
 };
 const SOURCE_LIST_SET = {
   keywordsAreRegex: true, preferKeywords: "remux, imax", minResolution: 1080, hideUnknownResolution: true,
@@ -414,7 +414,7 @@ test("the canonical form keeps real values and reads anything else as the defaul
   for (const minResolution of [0, 720, 1080, 2160]) {
     assert.equal(canonicalizeSettings({ ...base, minResolution }).minResolution, minResolution);
   }
-  for (const sort of ["best", "size", "seeders"]) {
+  for (const sort of ["addon", "best", "size", "seeders"]) {
     assert.equal(canonicalizeSettings({ ...base, defaultSourceSort: sort }).defaultSourceSort, sort);
   }
   const junk = { keywordsAreRegex: "true", preferKeywords: 7, minResolution: 1440, hideUnknownResolution: 1,
@@ -437,7 +437,7 @@ test("saved source list settings survive a reload, and junk reads as the default
     store.set(SETTINGS_KEY, JSON.stringify({ minResolution: 999, defaultSourceSort: "random", compactLabels: "on" }));
     const healed = (await import("./settings.ts?source-list=junk")).getSettings();
     assert.equal(healed.minResolution, 0);
-    assert.equal(healed.defaultSourceSort, "best");
+    assert.equal(healed.defaultSourceSort, "addon");
     assert.equal(healed.compactLabels, false);
   } finally {
     store.delete(SETTINGS_KEY);
@@ -570,8 +570,8 @@ test("Streams shows the source list settings with plain labels, each off at firs
     assert.ok(minimum.includes(`<button class="seg${selected}" aria-pressed="${selected ? "true" : "false"}" data-action="set-minq" data-minq="${value}">${name}</button>`), name);
   }
   const sort = streamsRow(html, "Sort sources by");
-  for (const [value, name] of [["best", "Best"], ["size", "Size"], ["seeders", "Seeders"]]) {
-    const selected = value === "best" ? " selected" : "";
+  for (const [value, name] of [["addon", "Add-on"], ["best", "Best"], ["size", "Size"], ["seeders", "Seeders"]]) {
+    const selected = value === "addon" ? " selected" : "";
     assert.ok(sort.includes(`<button class="seg${selected}" aria-pressed="${selected ? "true" : "false"}" data-action="set-source-sort" data-sort="${value}">${name}</button>`), name);
   }
   assert.match(html, /stay on this browser/, "the group says which settings do not travel with the account");
@@ -609,9 +609,9 @@ test("pressing each source list control saves it on this browser", async () => {
     press("set-source-sort", { sort: "seeders" });
     assert.equal(getSettings().defaultSourceSort, "seeders");
     press("set-source-sort", { sort: "newest" });
-    assert.equal(getSettings().defaultSourceSort, "best");
+    assert.equal(getSettings().defaultSourceSort, "addon");
     const stored = JSON.parse(store.get(SETTINGS_KEY));
-    assert.equal(stored.defaultSourceSort, "best");
+    assert.equal(stored.defaultSourceSort, "addon");
 
     // The Prefer words field saves on change, trimmed, like Hide and Require words.
     const listeners = {};

@@ -257,7 +257,7 @@ fun PlayerScreen(
     onSourceFailed: ((positionMs: Long) -> Unit)? = null,
     /// Ranked alternates and best-per-resolution choices for the in-player Sources / Quality sheets.
     /// Leave unset for trailers, downloads and ad-hoc links.
-    sourceOptions: List<StreamSource> = emptyList(),
+    sourceOptions: PlayerSourceMenu = PlayerSourceMenu.Empty,
     qualityOptions: Lazy<List<Pair<String, StreamSource>>>? = null,
     /// Current-season episodes for the in-player EPISODES picker (series only). Empty keeps the control
     /// hidden. Picking one switches in place via [onSwitchEpisode].
@@ -2841,7 +2841,7 @@ fun PlayerScreen(
     MountedAudioEffect(admission, engine, playerState, trackPreferences, matchAudioSub, effectiveError) { trackSelectionPhases.audio }
     AutomaticSourceEffects(
         switchHost, sourceSwitchCoordinator, engine, playerState, playbackIntent,
-        sourceOptions, automaticSwitches, currentOnSwitchSource != null,
+        sourceOptions.ranked, automaticSwitches, currentOnSwitchSource != null,
         admission, qualityMismatch, playerExitRequested || isLocalSession,
         cancelPreparation = ::cancelAddonSubtitlePreparation,
         onAccepted = { video, width, height ->
@@ -4470,7 +4470,7 @@ fun PlayerScreen(
                 stallError && currentPlayable.isTorrent -> "Torrent playback stalled. Try another source."
                 else -> null
             },
-            sourceOptions = if (currentOnSwitchSource != null) sourceOptions else emptyList(),
+            sourceOptions = if (currentOnSwitchSource != null) sourceOptions else PlayerSourceMenu.Empty,
             qualityOptions = if (currentOnSwitchSource != null) qualityOptions else null,
             episodeOptions = if (currentOnSwitchEpisode != null) episodeOptions else emptyList(),
             currentSource = sourceSwitchState.currentSource,

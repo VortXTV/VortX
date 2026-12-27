@@ -12,6 +12,7 @@ import com.vortx.android.sources.ProviderHealth
 import com.vortx.android.sources.SeriesSourceSticky
 import com.vortx.android.sources.SourceLimits
 import com.vortx.android.sources.SourcePrefsSnapshot
+import com.vortx.android.sources.SourceSortPolicy
 import com.vortx.android.torbox.TorBoxSearchSource
 import com.vortx.android.usenet.UsenetOutcomeLookups
 import com.vortx.android.usenet.UsenetReleaseMemory
@@ -150,6 +151,7 @@ class SourceListModel(
         // Restrict only the automatic pick. The viewer can still choose any normally visible row.
         val keepInstantSource: Boolean = false,
         val automaticBinge: Boolean = false,
+        val sourceAudioHint: String? = null,
     )
 
     // ---- Binding + input setters ----
@@ -481,7 +483,7 @@ class SourceListModel(
                 automaticBinge = ctx.automaticBinge,
             )
             return SourceListState(
-                groups = ranked,
+                groups = SourceSortPolicy.captureOrder(assembled, ranked, releases, ctx.sourceAudioHint),
                 best = best,
                 qualityPrefs = SourceListState.QualityPrefs(ctx.prefs),
                 hadRawGroups = raw.isNotEmpty(),

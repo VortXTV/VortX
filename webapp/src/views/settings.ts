@@ -114,6 +114,7 @@ const MIN_QUALITY_OPTS: { v: number; l: string }[] = [
   { v: 2160, l: "4K" },
 ];
 const SOURCE_SORT_OPTS: { v: string; l: string }[] = [
+  { v: "addon", l: "Add-on" },
   { v: "best", l: "Best" },
   { v: "size", l: "Size" },
   { v: "seeders", l: "Seeders" },
@@ -605,7 +606,7 @@ function streamsSection(s: Settings): string {
       "Read Hide words and Require words as one pattern each, not a comma list. A pattern that does not work hides nothing.",
       patternsFollowAccount ? "Follows your VortX account, so your words mean the same on every device. Change it in the VortX app." : undefined) +
     row("Prefer words", textField("prefer-words", "prefer", s.preferKeywords, "remux, imax", "Prefer words"),
-      "Sources with any of these words move up within their type. They are never hidden.") +
+      "Watch and Best rank matching sources higher within their type. Add-on keeps the original order. Sources are never hidden by this preference.") +
     row("Instant sources only", toggle("toggle-instant", s.instantOnly),
       "Includes web links and links an add-on marks as instant. A link alone cannot confirm what is cached in your account.") +
     row("Hide dead torrents", toggle("toggle-dead", s.hideDeadTorrents)) +
@@ -623,7 +624,7 @@ function streamsSection(s: Settings): string {
     row("Only my audio language", toggle("toggle-my-audio", s.preferredAudioOnly),
       "Hides a release that clearly has one other audio language. Several languages or none stated pass this check.") +
     row("Max file size", maxS) +
-    row("Sort sources by", sort, "How a title's source list starts. You can change it on the title too.") +
+    row("Sort sources by", sort, "Each title starts in this order. A sort chosen on the title lasts for that visit.") +
     row("Compact source rows", toggle("toggle-compact-rows", s.compactLabels),
       "Show each source's quality pills and size without the full release name.");
   return group(

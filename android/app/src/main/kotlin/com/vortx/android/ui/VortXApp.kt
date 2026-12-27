@@ -129,6 +129,7 @@ import com.vortx.android.player.PlayerEngineRouter
 import com.vortx.android.player.PlayerEpisodeHistoryIdentity
 import com.vortx.android.player.PlayerLaunchPolicy
 import com.vortx.android.player.PlayerScreen
+import com.vortx.android.player.PlayerSourceMenu
 import com.vortx.android.player.PlayerBrowseHost
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.player.queue.PlaybackQueueState
@@ -1220,7 +1221,7 @@ fun VortXApp(
                 null
             }
             val playerSourceOptions = remember(advanceVm, playerSourceState) {
-                advanceVm?.playerSourceOptions().orEmpty()
+                advanceVm?.playerSourceOptions() ?: PlayerSourceMenu.Empty
             }
             val playerQualityOptions = remember(advanceVm, playerSourceState) {
                 advanceVm?.playerQualityOptions()

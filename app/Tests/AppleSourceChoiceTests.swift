@@ -220,6 +220,8 @@ import Combine
             let start = DispatchTime.now().uptimeNanoseconds
             let (previousQuickFilterIndex, quickFilterSearchTyped, includeReportedTags) = Lifecycle().capture(for: 1)
             let initial = await Task.detached {
+                let assembled = ranked
+                let addonOrder = ranked.map(\.id)
                 // PRODUCTION_INDEX
                 return quickFilterIndex
             }.value

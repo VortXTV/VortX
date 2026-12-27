@@ -151,16 +151,20 @@ function contract(s) {
     'quickFilters.search.text', 'change(quickFilters.searching($0))', 'change(quickFilters.searching(""))',
     'visibleGroups.reduce(0)', 'Every word must match', 'Clear search'], 'iPhone, iPad and Mac list search and count');
   has(s.tv, ['let groups = sourceList.groups', 'let best = sourceList.best',
-    'let visible = sourceList.quickFilterGroups.filter', 'for row in g.rows {', 'rows.append(row)',
+    'let visible = sourceList.quickFilterGroups.filter', 'let ordered = order?.promoted(sourceRows', 'rows.append(contentsOf: ordered.prefix(count))',
     'private typealias SourceRow = SourceQuickFilterPolicy.Row',
     'SourceQuickFilterControls(selection: sourceList.quickFilters, change: sourceList.setQuickFilters)',
     'filterBarOwnsUpEscape(groupsCount: groups.count, hasQuickFilters: true)',
     'sourceRowOwnsUpEscape(at: index, groupsCount: groups.count, hasQuickFilters: true)',
     'No sources match these list filters.'], 'TV source projection/focus wiring');
   has(s.tv, ['TVSourceSearchControls(selection: sourceList.quickFilters, change: sourceList.setQuickFilters, sort: $sourceSort)',
-    'if sourceSort == .best {', String.raw`SourceSortPolicy.sorted(visible.flatMap(\.rows), by: sourceSort,`,
-    'SourcePreferences.shared.defaultSourceSort = sourceSort.rawValue',
-    'sourceSort = SourceSortPolicy.Mode(key: SourcePreferences.shared.defaultSourceSort)'], 'TV search and sort order rows only');
+    'if sourceSort == .addon || sourceSort == .best {', String.raw`SourceSortPolicy.sorted(visible.flatMap(\.rows), by: sourceSort,`,
+    '@State private var sourceSort: SourceSortPolicy.Mode = .addon',
+    'sourceSort == .addon ? group.addonRows : group.rows'], 'TV search and sort order rows only');
+  has(list, ['@State private var sortMode: SourceSort = .addon', 'case .addon:   sorted = group.addonRows'], 'phone and Mac provider display order');
+  has(rebuild, ['supplied: assembled, addonOrder: addonOrder'], 'pre-score provider positions');
+  need(!s.tv.includes('SourcePreferences.shared.defaultSourceSort') &&
+       !list.includes('SourcePreferences.shared.defaultSourceSort'), 'source list sorting is scoped to this visit');
   has(s.tvSearch, ['next.search = SourceSearch.Query(text)', 'next.search = .empty',
     'let change: @MainActor (SourceQuickFilterPolicy.Selection) -> Void', 'Search sources'], 'TV search field is a list filter');
   const tags = between(s.ranking, 'static func flavorTags(', '    /// The parsed file size');
@@ -232,7 +236,10 @@ const mutations = [
   ['memory', 'guard isEnabled(defaults: defaults) else { return }', ''],
   ['memory', 'let pills = selection.pills', 'let pills = selection'],
   ['search', 'enum SourceSearch {', 'enum SourceSearch { static let ranking = StreamRanking.self'],
-  ['tv', 'if sourceSort == .best {', 'if true {'],
+  ['tv', 'if sourceSort == .addon || sourceSort == .best {', 'if true {'],
+  ['tv', 'sourceSort == .addon ? group.addonRows : group.rows', 'group.rows'],
+  ['ios', 'case .addon:   sorted = group.addonRows', 'case .addon:   sorted = group.rows'],
+  ['model', 'supplied: assembled, addonOrder: addonOrder', 'supplied: ranked, addonOrder: []'],
   ['tvSearch', 'next.search = SourceSearch.Query(text)', 'next.search = .empty'],
   ['backup', '"vortx.streams.savedQuickFilters.",', ''],
   ['playbackMemory', 'SourceQuickFilterMemoryKeys.savedPrefix,', ''],

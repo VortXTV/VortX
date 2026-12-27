@@ -107,6 +107,7 @@ import com.vortx.android.engine.SourceRowFacts
 import com.vortx.android.R
 import com.vortx.android.sources.SourceQuickFilterMemory
 import com.vortx.android.sources.SourceQuickFilters
+import com.vortx.android.sources.SourceSortPolicy
 import com.vortx.android.sources.sortedSources
 import com.vortx.android.sources.AnimeReleaseAccess
 import com.vortx.android.sources.SourcePressKey
@@ -297,6 +298,7 @@ fun DetailScreen(
     val playback by viewModel.playback.collectAsStateWithLifecycle()
     val usenetWait by viewModel.usenetWatchWait.collectAsStateWithLifecycle()
     val selectedEpisodeId by viewModel.selectedEpisodeId.collectAsStateWithLifecycle()
+    var sourceSort by remember(viewModel, selectedEpisodeId) { mutableStateOf("addon") }
     val episodeBrowseAnchor by viewModel.episodeBrowseAnchor.collectAsStateWithLifecycle()
     val selectedSeason by viewModel.selectedSeason.collectAsStateWithLifecycle()
     val mutationError by viewModel.mutationError.collectAsStateWithLifecycle()
@@ -313,7 +315,6 @@ fun DetailScreen(
         }
     }
     val pinUi by viewModel.pinUi.collectAsStateWithLifecycle()
-    val sourceSort by viewModel.sourceSort.collectAsStateWithLifecycle()
     val sourceAudioLanguageHint by viewModel.sourceAudioLanguageHint.collectAsStateWithLifecycle()
     val cacheDisplayRevision by DebridKeys.credentialRevision.collectAsStateWithLifecycle()
     val playedTracks = rememberPlayedTracks(viewModel, streamsState)
@@ -947,7 +948,7 @@ fun DetailScreen(
                                     failure = (playback as? Playback.Failed)?.message,
                                     downloadNotice = downloadNotice,
                                     sort = sourceSort,
-                                    onSortChange = viewModel::setSourceSort,
+                                    onSortChange = { sourceSort = it },
                                     audioLanguageHint = sourceAudioLanguageHint,
                                     onAudioLanguageHintChange = { language -> if (onAutoWatchCancelled()) viewModel.setSourceAudioLanguageHint(language) },
                                     onRefresh = { if (onAutoWatchCancelled()) viewModel.refreshSources() },
@@ -2421,18 +2422,16 @@ private fun episodeProgress(episode: Episode, detail: MetaDetail): Float? {
     return lib.progress
 }
 
-/// How the streams inside each add-on group are ordered, mirroring Apple `iOSSourceList.SourceSort`
-/// exactly: Best leaves the engine ranking intact; Size and Seeders sort descending WITHIN each group
-/// (so the add-on grouping survives), with unknown values sinking to the bottom (sizeForSort 0,
-/// seedersForSort -1). Ids are the lowercase persistence keys `defaultSourceSort` stores.
+/// The local list order can change without modifying Watch or the Quality menu.
 private val sourceSortOptions: List<Pair<String, String>> = listOf(
+    "addon" to "Add-on",
     "best" to "Best",
     "size" to "Size",
     "seeders" to "Seeders",
 )
 
 /// The sources section: the assembled, ranked stream list. A header with the source count and the
-/// Best/Size/Seeders sort chips (remembered via `defaultSourceSort`), then one [SourceRow] per stream.
+/// sort chips, then one [SourceRow] per stream.
 /// [resolving] dims the rows while a resolve is in flight, and [failure] surfaces a resolve error inline.
 /// Long-pressing a row opens the pin menu (pin for this show/movie, pin everywhere, unpin), Apple's
 /// `.contextMenu { pinMenu(...) }`; the row whose stream the effective [pin] floats to the top wears a
@@ -2509,7 +2508,10 @@ private fun SourcesSection(
                 val library = if (serverOnly) null else key(facetIndex) {
                     rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
                 }
-                val facetGroups = if (listed == null) emptyList() else library?.filter?.displayed(listed) ?: listed
+                val displayed = if (listed == null) emptyList() else library?.filter?.displayed(listed) ?: listed
+                val facetGroups = remember(sort, displayed, groups) {
+                    if (sort == "addon") SourceSortPolicy.addonGroups(displayed, groups) else displayed
+                }
                 var renderLimit by remember(quickFilterScope, effectiveSourceFilter, quickFilters, serverOnly,
                     library?.filter?.isFiltering) { mutableStateOf(SOURCE_WINDOW_INITIAL) }
                 var pinMenuFor by remember(quickFilterScope, listed, library, library?.filter?.isFiltering) {
@@ -2568,7 +2570,9 @@ private fun SourcesSection(
                     // filter between (Apple's `sourceAddonTabs`, shown for groups.count > 1).
                     if (groups.size > 1) {
                         SourceAddonStrip(
-                            entries = sourceAddonEntries(groups),
+                            entries = remember(groups, sort) {
+                                sourceAddonEntries(if (sort == "addon") SourceSortPolicy.addonTabs(groups) else groups)
+                            },
                             selected = effectiveSourceFilter,
                             onSelect = { id ->
                                 if (id != null) {
@@ -2590,7 +2594,7 @@ private fun SourcesSection(
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    // Sort (Best/Size/Seeders) + the two-level Quality menu + Copy all links, on one scrolling row.
+                    // Source sort + the two-level Quality menu + Copy all links, on one scrolling row.
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),

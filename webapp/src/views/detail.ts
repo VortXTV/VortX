@@ -123,6 +123,7 @@ interface DetailState {
   sourceListMode: "viewer" | "held" | null;
   sourceFilter: string | null; // addon transport base, or null for "All"
   sourcePage: SourcePage;
+  sourceSort: SourceSort | null;
   separate: { links: SourceSort; others: SourceSort } | null;
   limitPerAddon: boolean;
   sourceSearch: SourceSearchQuery;
@@ -237,6 +238,7 @@ export async function openDetail(
     sourceListMode: null,
     sourceFilter: null,
     sourcePage: new SourcePage(),
+    sourceSort: null,
     separate: null,
     limitPerAddon: false,
     sourceSearch: EMPTY_SOURCE_SEARCH,
@@ -547,6 +549,7 @@ function resetListSession(s: DetailState): void {
   s.torrentRejected = false;
   s.protectionHeld = false;
   s.backups = undefined;
+  s.sourceSort = null;
   s.separate = null;
   s.limitPerAddon = false;
   s.sourceSearch = EMPTY_SOURCE_SEARCH;
@@ -1083,7 +1086,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       render();
       return true;
     case "source-separate":
-      state.separate = state.separate ? null : { links: sourceSortOf(getSettings().defaultSourceSort) ?? "best", others: "seeders" };
+      state.separate = state.separate ? null : { links: state.sourceSort ?? sourceSortOf(getSettings().defaultSourceSort) ?? "addon", others: "seeders" };
       state.sourcePage = new SourcePage();
       render();
       return true;
@@ -1094,11 +1097,11 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       return true;
     case "source-other-sort":
     case "source-sort": {
-      // Saved on this browser, as the apps do, so the next title opens in the same order.
+      // Only Settings chooses the browser default. A title or episode owns this override.
       const sort = sourceSortOf(hit.node.dataset.sort);
       if (sort) {
         if (state.separate) state.separate[hit.action === "source-sort" ? "links" : "others"] = sort;
-        else if (hit.action === "source-sort") updateSettings({ defaultSourceSort: sort });
+        else if (hit.action === "source-sort") state.sourceSort = sort;
         state.sourcePage = new SourcePage();
         render();
       }
@@ -1750,6 +1753,21 @@ function rowBadges(owner: DetailState, snapshot: SourceListSnapshot, settings: R
   } };
 }
 
+/** The title and player show the same manual order. Only rearrange admitted rows,
+ *  preserving each installation and index for the existing click-time validation. */
+function manualSourceRows(owner: DetailState, all: SourceRow[], sort: SourceSort,
+  snapshot: ReleaseSnapshot): [SourceRow[], SourceRow[]] {
+  const split = owner.separate;
+  const links: SourceRow[] = [], others: SourceRow[] = [];
+  if (split) for (const row of all) (linkAvailability(row.stream) ? links : others).push(row);
+  const supplied = (split?.links ?? sort) === "addon" || split?.others === "addon"
+    ? playableGroups(owner.groups, snapshot) : undefined;
+  return [
+    sortedSourceRows(split ? links : all, split?.links ?? sort, supplied),
+    split ? sortedSourceRows(others, split.others, supplied) : [],
+  ];
+}
+
 function sourceResults(snapshot: SourceListSnapshot): { count: string; html: string } {
   if (!state) return { count: "", html: "" };
   const settings = getSettings();
@@ -1772,7 +1790,7 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
             .join("")}
         </div>`
       : "";
-  const sort = sourceSortOf(settings.defaultSourceSort) ?? "best";
+  const sort = state.sourceSort ?? sourceSortOf(settings.defaultSourceSort) ?? "addon";
   // The range and codec choices count what the list would show, so with one add-on chosen they count only its
   // sources; the add-on chips above keep counting every add-on.
   const scoped = state.sourceFilter === null ? index : new SourceQuickFilterIndex(listed.filter((g) => g.base === state!.sourceFilter));
@@ -1784,10 +1802,7 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
   const all = sourceRows(visible);
   const canLimit = !state.sourceSearch.terms.length && state.sourceFilter === null && !state.showFiltered;
   const split = state.separate;
-  const links: SourceRow[] = [], others: SourceRow[] = [];
-  if (split) for (const row of all) (linkAvailability(row.stream) ? links : others).push(row);
-  const first = sortedSourceRows(split ? links : all, split?.links ?? sort);
-  const second = split ? sortedSourceRows(others, split.others) : [];
+  const [first, second] = manualSourceRows(state, all, sort, shownReleases());
   const limited = canLimit && state.limitPerAddon;
   const top = canLimit ? firstPerAddon(first, 3) : first;
   const rest = canLimit ? firstPerAddon(second, 3) : second;
@@ -2401,8 +2416,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" = "viewer", m
     const current = () => session() === currentPlayToken() && ownsSelection() && ownsProfile() && owner.meta === item &&
       owner.groups === groupsAtPlay && !!owner.sourcesCurrent?.() && !!owner.listingCurrent?.() && !owner.streamsLoading;
     const episodes = () => current() && episode ? (item.videos ?? []).filter(v => !owner.liveEpisodes.has(v)) : [];
-    const listed = () => {
-      const snapshot = releases();
+    const listed = (snapshot = releases()) => {
       return displayedGroups(snapshot, owner.sourceSearch).filter(g => owner.sourceFilter === null || owner.sourceFilter === g.base);
     };
     return {
@@ -2426,7 +2440,11 @@ async function playStream(stream: Stream, choice: PlayHow | "best" = "viewer", m
         if (!current()) return [];
         const selected = address ? playing(address) : stream;
         const allowed = (row: Stream) => isPlayable(row) && !declaresProtection(row) && !hasArchive(row);
-        return listed().flatMap(group => group.streams.filter(allowed).map(row => {
+        const snapshot = releases();
+        const sort = owner.sourceSort ?? sourceSortOf(getSettings().defaultSourceSort) ?? "addon";
+        const all = sourceRows(listed(snapshot)).filter(({ stream }) => allowed(stream));
+        const [first, second] = manualSourceRows(owner, all, sort, snapshot);
+        return first.concat(second).map(({ group, stream: row }) => {
           const route = row.url, hash = row.infoHash, index = row.fileIdx;
           return {
             addon: group.addon, stream: row, current: row === selected,
@@ -2445,7 +2463,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" = "viewer", m
               return true;
             },
           };
-        }));
+        });
       },
     };
   }

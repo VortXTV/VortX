@@ -1887,6 +1887,8 @@ internal class NativeCatalogRepository(
         val preferredVideo = if (foregroundMovie) synchronized(this@NativeCatalogRepository) {
             detailCache[type to id]?.takeIf { it.first == read.owner }?.second?.movieVideoId
         } else null
+        // Keep a configured slot even while an earlier installation is still responding.
+        val addonSlots = addons.withIndex().associate { it.value.transportUrl to it.index }
         val sourceBatch = VortxResourceProjection.SourceBatch(metaRequest, stream, addons, foregroundMovie, preferredVideo)
         val legs = addons.map { NativeProviderLeg(metaRequest, it) } + addons.map(sourceBatch::streamLeg)
         val coroutine = currentCoroutineContext()
@@ -2059,7 +2061,8 @@ internal class NativeCatalogRepository(
                         }
                     val origin = if (matched != null) context.pinOrigins[group.base]
                         else group.pinOrigin ?: SourcePinOrigin.local(group.base)
-                    group.copy(pinOrigin = origin, streams = group.streams.map row@ { source ->
+                    group.copy(pinOrigin = origin, addonSlot = addonSlots[group.base] ?: Int.MAX_VALUE,
+                        streams = group.streams.map row@ { source ->
                         if (source.archive != null) return@row source // no playback token for a display-only refusal
                         // Only the separately admitted repository pool is a standalone torrent.
                         // A missing or ambiguous transport is never resolved by its display name.

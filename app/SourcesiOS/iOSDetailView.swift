@@ -1334,6 +1334,7 @@ struct iOSDetailView: View {
                     initialSourceStream: launch.sourceStream,
                     initialSourceAddon: launch.sourceAddon,
                     initialSourceInstallation: launch.sourceInstallation,
+                    sourceCache: debridCache,
                     initialEnginePlayerVideoId: launch.enginePlayerVideoId,
                     initialEnginePreference: launch.enginePreference,
                     playbackQueueToken: launch.playbackQueueToken,
@@ -3074,6 +3075,7 @@ struct iOSDetailView: View {
         iOSSourceList(
             groups: suspended ? [] : rankedMovie().groups,
             sourceRows: suspended ? [] : sourceList.quickFilterGroups,
+            sourceAddonIDs: suspended ? [] : sourceList.sourceAddonIDs,
             progressStreamID: nil,
             libraryModel: sourceList,
             playbackMeta: moviePlaybackMeta,
@@ -4654,6 +4656,7 @@ struct iOSDetailView: View {
         iOSSourceList(
             groups: suspended ? [] : rankedLive(),
             sourceRows: suspended ? [] : sourceList.quickFilterGroups.filter { requiredBase == nil || $0.group.id == requiredBase },
+            sourceAddonIDs: suspended ? [] : sourceList.sourceAddonIDs,
             progressStreamID: nil,
             playbackMeta: livePlaybackMeta,
             handoffRoute: .init(generation: quickWatchRouteGeneration),
@@ -6394,6 +6397,7 @@ struct iOSEpisodeStreams: View {
                     initialSourceStream: launch.sourceStream,
                     initialSourceAddon: launch.sourceAddon,
                     initialSourceInstallation: launch.sourceInstallation,
+                    sourceCache: debridCache,
                     initialEnginePlayerVideoId: launch.enginePlayerVideoId,
                     initialEnginePreference: launch.enginePreference,
                     playbackQueueToken: launch.playbackQueueToken,
@@ -6812,6 +6816,7 @@ struct iOSEpisodeStreams: View {
         iOSSourceList(
             groups: suspended ? [] : rankedEpisode(),
             sourceRows: suspended ? [] : sourceList.quickFilterGroups,
+            sourceAddonIDs: suspended ? [] : sourceList.sourceAddonIDs,
             progressStreamID: shownVideo.id,
             libraryModel: sourceList,
             playbackMeta: PlaybackMeta(
@@ -8301,6 +8306,7 @@ struct iOSSourceList: View {
     @Environment(\.colorSchemeContrast) private var accessibilityContrast
     let groups: [CoreStreamSourceGroup]
     let sourceRows: [SourceQuickFilterPolicy.Group]
+    let sourceAddonIDs: [String]
     let progressStreamID: String?
     var libraryModel: SourceListModel? = nil
     /// The resolved movie, episode, or live identity used for library scope and Infuse filename metadata.
@@ -8461,22 +8467,17 @@ struct iOSSourceList: View {
     @State private var queuedDownloads: Set<String> = []
     @State private var collapsed: Set<String> = []      // per-add-on sections the user folded away
     @State private var qualityTier: String? = nil       // second-level quality sheet (a resolution tier)
-    @State private var sortMode: SourceSort = .best     // how the rows within each add-on are ordered
+    @State private var sortMode: SourceSort = .addon     // how the rows within each add-on are ordered
     @State private var sourceHandoff = SourcePlayerChoicePolicy.Handoff()
     @State private var externalPlayerTargets: [ExternalPlayer.Target] = []
     @State private var externalPlayerErrorMessage = ""
     @State private var showExternalPlayerError = false
     @ObservedObject private var pinStore = SourcePinStore.shared   // re-render rows when a pin is added/removed (#15)
 
-    /// How the streams inside each add-on section are ordered. Best is our ranking (resolution, source
-    /// ladder, size, audio); Size and Seeders let a user override it when they want the biggest file or
-    /// the healthiest torrent specifically. Kept per-add-on so the grouping the user filters by survives.
+    /// Local to this source list. Watch and Quality retain their own ranking.
     enum SourceSort: String, CaseIterable, Identifiable {
-        case best = "Best", size = "Size", seeders = "Seeders"
+        case addon = "Add-on", best = "Best", size = "Size", seeders = "Seeders"
         var id: String { rawValue }
-        /// Lowercase persistence key ("best" / "size" / "seeders"), so the chosen sort is remembered.
-        var key: String { String(describing: self) }
-        init(key: String) { self = SourceSort.allCases.first { $0.key == key } ?? .best }
     }
 
     /// The streams of `group`, reordered by the active sort. Best leaves the engine ranking intact;
@@ -8485,6 +8486,7 @@ struct iOSSourceList: View {
     private func sortedStreams(_ group: SourceQuickFilterPolicy.Group) -> [SourceRow] {
         let sorted: [SourceRow]
         switch sortMode {
+        case .addon:   sorted = group.addonRows
         case .best:    sorted = group.rows
         case .size:    sorted = stableDescendingStreams(group.rows, key: { StreamRanking.sizeForSort($0.stream) })
         case .seeders: sorted = stableDescendingStreams(group.rows, key: { StreamRanking.seedersForSort($0.stream) })
@@ -8781,12 +8783,17 @@ struct iOSSourceList: View {
             selectSourceAddon(group.id)
         }
         .onValueChange(of: pinContext) { _ in
+            sortMode = .addon
             resetSourceWindow()
             sourceFilter = nil
             selectedSourceAddon = nil
             collapsed = []
         }
-        .onValueChange(of: playbackMeta?.videoId) { _ in resetSourceWindow() }
+        .onValueChange(of: playbackMeta?.videoId) { _ in
+            sortMode = .addon
+            resetSourceWindow()
+        }
+        .onValueChange(of: sortMode) { _ in resetSourceWindow() }
         .onValueChange(of: sourceFilter) { selectedSourceAddon = $0 }
         .onValueChange(of: quickFilters) { _ in resetSourceWindow() }
         .onDisappear { sourceHandoff.disappear() }
@@ -8966,6 +8973,10 @@ struct iOSSourceList: View {
     /// tab style. Selecting one narrows the same grouped list, so the chosen add-on becomes the first visible
     /// card without a second scroll container or any change to stream identity / ranking. The ‹ › buttons
     /// scroll the row a few names at a time, since a mouse cannot swipe it the way a trackpad can.
+    private var addonTabGroups: [CoreStreamSourceGroup] {
+        SourceQuickFilterPolicy.inAddonOrder(groups, order: sourceAddonIDs)
+    }
+
     private var sourceAddonTabs: some View {
         ScrollViewReader { proxy in
             HStack(spacing: Theme.Space.xs) {
@@ -8976,7 +8987,7 @@ struct iOSSourceList: View {
                             selectSourceAddon(nil)
                         }
                         .id(SourceAddonTabAnchor.all)
-                        ForEach(groups) { group in
+                        ForEach(addonTabGroups) { group in
                             sourceAddonTab(title: group.addon, count: group.streams.count,
                                            selected: selectedSourceAddon == group.id) {
                                 selectSourceAddon(group.id)
@@ -9004,7 +9015,7 @@ struct iOSSourceList: View {
 
     private var sourceAddonSelectionIndex: Int {
         guard let selectedSourceAddon,
-              let index = groups.firstIndex(where: { $0.id == selectedSourceAddon }) else { return 0 }
+              let index = addonTabGroups.firstIndex(where: { $0.id == selectedSourceAddon }) else { return 0 }
         return index + 1 // All is index 0; add-ons retain the incoming group order.
     }
 
@@ -9029,7 +9040,7 @@ struct iOSSourceList: View {
             let next = min(lastIndex, max(0, start + (forward ? Self.addonStripStep : -Self.addonStripStep)))
             addonStripStart = next
             withAnimation(reduceMotion ? nil : Theme.Motion.state) {
-                proxy.scrollTo(next == 0 ? SourceAddonTabAnchor.all : .addon(groups[next - 1].id), anchor: .leading)
+                proxy.scrollTo(next == 0 ? SourceAddonTabAnchor.all : .addon(addonTabGroups[next - 1].id), anchor: .leading)
             }
         } label: {
             Image(systemName: forward ? "chevron.right" : "chevron.left")
@@ -9091,26 +9102,29 @@ struct iOSSourceList: View {
         DispatchQueue.main.async { jumpToSource?(anchor) }
     }
 
-    // MARK: Sort control (Best · Size · Seeders)
+    // MARK: Sort control
 
-    /// A compact segmented control to reorder the rows inside every add-on section. Best is our ranking;
-    /// Size and Seeders are the two objective overrides a user reaches for (biggest file, healthiest
-    /// torrent). Only shown once at least two sources exist, since a single row has nothing to sort.
     @ViewBuilder private var sortBar: some View {
         if streamCount > 1 {
             HStack(spacing: Theme.Space.sm) {
                 Text("Sort")
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
-                VortXSegmented(options: SourceSort.allCases.map { .init(value: $0, title: LocalizedStringKey($0.rawValue)) },
-                               selection: $sortMode)
-                    .accessibilityLabel("Sort sources")
+                ViewThatFits(in: .horizontal) {
+                    VortXSegmented(options: SourceSort.allCases.map { .init(value: $0, title: LocalizedStringKey($0.rawValue)) },
+                                   selection: $sortMode)
+                        .accessibilityLabel("Sort sources")
+                    Picker("Sort sources", selection: $sortMode) {
+                        ForEach(SourceSort.allCases) { choice in
+                            Text(LocalizedStringKey(choice.rawValue)).tag(choice)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                }
                 Spacer(minLength: 0)
             }
             .padding(.vertical, Theme.Space.xs)
-            // Open the list in the sort the user last chose, and remember any change (per the Settings default).
-            .onAppear { sortMode = SourceSort(key: SourcePreferences.shared.defaultSourceSort) }
-            .onValueChange(of: sortMode) { newValue in SourcePreferences.shared.defaultSourceSort = newValue.key }
         }
     }
 

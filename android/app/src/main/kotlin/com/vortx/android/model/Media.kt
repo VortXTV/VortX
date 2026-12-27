@@ -762,6 +762,9 @@ data class StreamGroup(
     /// to filter by. Empty for a group whose request carried no base (kept, never filtered).
     val base: String = "",
     @Transient internal val pinOrigin: com.vortx.android.sources.SourcePinOrigin? = null,
+    /// Presentation coordinates only. Never retain provider records removed by a filter.
+    @Transient internal val addonSlot: Int = Int.MAX_VALUE,
+    @Transient internal val addonPositions: List<Int> = emptyList(),
 ) {
     /// Exact configured transport identity, including configuration path/query. Never render or log it.
     /// Older local/synthetic groups without a base retain label-scoped identity; equal such labels cannot

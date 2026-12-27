@@ -11,7 +11,9 @@ import com.vortx.android.model.MediaRef
 import com.vortx.android.mediaserver.MediaServerPlayback
 import com.vortx.android.mediaserver.serverAccessEnded
 import com.vortx.android.model.Playable
+import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.sources.SourceSortPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -391,6 +393,51 @@ internal fun playerSourceHandle(source: StreamSource): String =
 
 internal fun playerSourceIsCurrent(source: StreamSource, currentSource: StreamSource?): Boolean =
     currentSource != null && playerSourceHandle(source) == playerSourceHandle(currentSource)
+
+/** A ranked automatic input and a separately projected manual list from the same publication.
+ *  Keep the latter lazy: an unopened sheet needs no scan or source-label parsing. */
+class PlayerSourceMenu internal constructor(
+    internal val ranked: List<StreamSource>,
+    groups: List<StreamGroup>,
+    prefs: SourcePrefsSnapshot,
+    private val limit: Int,
+) {
+    internal companion object {
+        val Empty = PlayerSourceMenu(emptyList(), emptyList(), SourcePrefsSnapshot.DEFAULT, 0)
+    }
+
+    internal fun isNotEmpty(): Boolean = ranked.isNotEmpty()
+
+    private val available by lazy {
+        val visible = StreamRanking.applyUserFilters(groups, prefs)
+        SourceSortPolicy.addonGroups(visible, groups).mapNotNull { group ->
+            group.streams.filter { it.isFeatureCandidate }.distinctBy(::playerSourceHandle)
+                .takeIf { it.isNotEmpty() }
+        }
+    }
+
+    /** Only a displayed row claims its handle. Later providers keep matches that an earlier
+     *  provider could not fit, and unused slots go back to the earliest remaining results. */
+    internal fun manual(audioHint: String?): List<StreamSource> {
+        if (limit <= 0 || available.isEmpty()) return emptyList()
+        val seen = HashSet<String>()
+        val windows = available.map { provider ->
+            val choices = playerSourcesRankedByAudioHint(provider, audioHint)
+            StreamRanking.knownDeadLast(choices).iterator() to mutableListOf<StreamSource>()
+        }
+        fun distribute(share: Int) {
+            for ((remaining, shown) in windows) {
+                while (shown.size < share && seen.size < limit && remaining.hasNext()) {
+                    val row = remaining.next()
+                    if (seen.add(playerSourceHandle(row))) shown.add(row)
+                }
+            }
+        }
+        distribute(maxOf(1, limit / windows.size))
+        if (seen.size < limit) distribute(limit)
+        return windows.flatMap { it.second }
+    }
+}
 
 internal fun playerSourceChoices(
     sources: List<StreamSource>,

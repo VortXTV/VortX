@@ -319,6 +319,23 @@ private enum AppleSourcePlayerChoiceContractTests {
                 "TrackPreferences.$audioLanguagesOverride.withValue(sessionAudioLanguages)",
                 "pickSource(stream, origin: SourceOrigin(id: group.id, addon: group.addon))"
               ], in: playerSources))
+        check("Mac and iOS use the provider window, with audio only on explicit request",
+              playerSources.contains("StreamRanking.manualSourceOrder(")
+                && playerSources.contains("language: sessionAudioLanguages?.first")
+                && playerSources.contains("SourceQuickFilterPolicy.playerWindow(")
+                && !playerSources.contains("StreamRanking.score(")
+                && !playerSources.contains(".prefix(perAddon)"))
+        check("the Apple desktop and phone player keep the Sources control and sheet eligibility in sync",
+              iosDetail.components(separatedBy: "sourceCache: debridCache").count == 3
+              && player.contains("sourceCache?.confirmedCacheSnapshot.hashes ?? []")
+              && player.contains("let accepts = StreamRanking.manualFilter(debridCachedHashes: hashes)")
+              && tvPlayer.contains("proof.owner.displayCurrent?() == true")
+              && tvPlayer.contains("proof.revision == DebridKeys.shared.revision")
+              && tvPlayer.contains("proof.hashes.intersection(proof.tags.keys)")
+              && player.contains("&& accepts(stream) && !StreamRanking.isNonVideo(stream)")
+              && player.contains("PlayerSourceAvailability.hasAlternates(currentSourceGroups, playable: canPickSource)")
+              && playerSources.contains("let accepts = canPickSource")
+              && playerSources.contains("group.streams.filter(accepts)"))
         check("iOS/macOS source Audio drill-in is wired",
               player.contains("sourceAudio, episodes")
                 && player.contains("case .sourceAudio:")
