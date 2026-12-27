@@ -65,6 +65,13 @@ final class FeaturedHeroModel: ObservableObject {
     /// Set while the user is actively interacting with the screen: the rotation loop holds the current
     /// item instead of advancing. A pending resume task clears it after `heroResumeAfter` of quiet.
     private var interactionHeld = false
+    // A preview can outlive the interaction timer. Never block an explicit swipe.
+    private var audiblePreview = false
+
+    func setAudiblePreview(_ playing: Bool) {
+        audiblePreview = playing && screenLive && !playbackSuspended
+    }
+
     /// The debounced "resume rotation after inactivity" task; restarted on every interaction.
     private var resumeTask: Task<Void, Never>?
 
@@ -111,6 +118,7 @@ final class FeaturedHeroModel: ObservableObject {
             resumeTask?.cancel(); resumeTask = nil
             pendingSeedTask?.cancel(); pendingSeedTask = nil; pendingSeed = nil
             cancelAllEnrichments()
+            audiblePreview = false
             interactionHeld = false
         } else if screenLive, let request = latestSeed {
             seed(request.candidates, reduceMotion: request.reduceMotion)
@@ -305,7 +313,7 @@ final class FeaturedHeroModel: ObservableObject {
     /// timer alive (so the cadence resumes immediately once the inactivity window elapses) but leave
     /// the hero put.
     private func advanceIfNotHeld() {
-        guard !interactionHeld else { return }
+        guard !interactionHeld, !audiblePreview else { return }
         advance()
     }
 
@@ -342,6 +350,7 @@ final class FeaturedHeroModel: ObservableObject {
         resumeTask?.cancel(); resumeTask = nil
         pendingSeedTask?.cancel(); pendingSeedTask = nil; pendingSeed = nil
         cancelAllEnrichments()
+        audiblePreview = false
         interactionHeld = false
         // A hidden screen is not re-seeded when a player closes; its next appearance seeds it again.
         screenLive = false

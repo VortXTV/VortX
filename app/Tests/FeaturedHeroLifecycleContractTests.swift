@@ -249,6 +249,7 @@ final class FeaturedHeroProductionHarness {
     private var pendingSeed: [FeaturedHeroItem]?
     private var pendingSeedTask: Task<Void, Never>?
     private var interactionHeld = false
+    private var audiblePreview = false
     private var resumeTask: Task<Void, Never>?
     private var motionEnabled = true
     private var enrichmentTasks: [String: Task<Void, Never>] = [:]

@@ -676,6 +676,7 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
                 trailer()
                 if model.detailsVisible {
                     positioned(detailsBlock(hero)
+                        .trailerChrome()
                         .frame(maxWidth: 860, alignment: .leading)
                         .padding(.leading, Theme.Space.screenEdge))
                         .id("details-\(hero.id)")

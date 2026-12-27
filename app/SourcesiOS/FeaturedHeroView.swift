@@ -146,6 +146,7 @@ struct FeaturedHeroView: View {
 
     var body: some View {
         confinedHero
+            .trailerIdleScope(onPlaying: model.setAudiblePreview)
             .cinemaHeroCard()
             .padding(.horizontal, CinemaHeroCardGeometry.inset)
             .padding(.top, Theme.Space.xs)
@@ -390,25 +391,28 @@ struct FeaturedHeroView: View {
         // S5: title, meta, synopsis, actions, dots. The action row no longer splits the text block; the
         // buttons sit below the copy, matching the detail hero (iOSDetailView heroBelow / heroContent).
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            // The ember uppercase kicker above the title (redesign mockup). Ember-tinted (the hero kicker is
-            // the accent, unlike the dim tertiary shelf eyebrows), with a soft shadow so it reads over art.
-            if let eyebrow {
-                Text(eyebrow)
-                    .eyebrowStyle(Theme.Palette.accent)
-                    .shadow(color: .black.opacity(0.5), radius: 8, y: 2)
-                    .accessibilityHidden(true)   // decorative kicker; the title/meta carry the VoiceOver content
+            Group {
+                // The ember uppercase kicker above the title (redesign mockup). Ember-tinted (the hero kicker is
+                // the accent, unlike the dim tertiary shelf eyebrows), with a soft shadow so it reads over art.
+                if let eyebrow {
+                    Text(eyebrow)
+                        .eyebrowStyle(Theme.Palette.accent)
+                        .shadow(color: .black.opacity(0.5), radius: 8, y: 2)
+                        .accessibilityHidden(true)   // decorative kicker; the title/meta carry the VoiceOver content
+                }
+                titleOrLogo(hero)
+                metaRow(hero)
+                if let overview = hero.description, !overview.isEmpty {
+                    Text(overview)
+                        .font(Theme.Typography.body)
+                        .foregroundStyle(Theme.Palette.textSecondary)
+                        .lineLimit(2)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: Theme.Space.readableColumn, alignment: .leading)
+                }
             }
-            titleOrLogo(hero)
-            metaRow(hero)
-            if let overview = hero.description, !overview.isEmpty {
-                Text(overview)
-                    .font(Theme.Typography.body)
-                    .foregroundStyle(Theme.Palette.textSecondary)
-                    .lineLimit(2)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: Theme.Space.readableColumn, alignment: .leading)
-            }
+            .trailerChrome()
             actionRow(hero)
             pagerDots
         }

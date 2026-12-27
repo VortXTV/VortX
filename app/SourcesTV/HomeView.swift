@@ -222,6 +222,7 @@ struct HomeView: View {
                     .padding(.bottom, Theme.Space.xl)
                 }
                 .heroBottomStrip(height: stripHeight)
+                .trailerChrome()
                 // Re-selecting the active Home tab scrolls the rail strip back to the top.
                 .scrollToTopOnBump(TabScrollKeys.home)
                 .task(id: isActive && scenePhase == .active && continueWatchingSource == "trakt") {
@@ -238,10 +239,12 @@ struct HomeView: View {
             }
             .overlay(alignment: .topLeading) {
                 header
+                    .trailerChrome()
                     .padding(.top, 44)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .ignoresSafeArea()   // absolute top-left, clear of the hero title below
             }
+            .trailerIdleScope()
             .background(Theme.Palette.canvas.ignoresSafeArea())
             .navigationDestination(for: XperienceHomeRoute.self) { _ in
                 XperienceCollectionsBrowserView()

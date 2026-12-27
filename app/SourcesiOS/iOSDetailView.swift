@@ -1706,9 +1706,11 @@ struct iOSDetailView: View {
             .padding(.horizontal, Theme.Space.md)
             .padding(.bottom, Theme.Space.lg + heroActionOverlap(width: width, viewport: height))
             .frame(width: cardWidth, alignment: .leading)
+            .trailerChrome()
         }
         // Chrome stays inside the same rounded bounds; the entire card respects the page's safe area.
         .overlay(alignment: .topLeading) { heroChrome }
+        .trailerIdleScope()
         .frame(width: cardWidth, alignment: .leading)
         .cinemaHeroCard()
         .padding(.horizontal, CinemaHeroCardGeometry.inset)

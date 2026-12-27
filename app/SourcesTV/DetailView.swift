@@ -1475,6 +1475,7 @@ struct DetailView: View {
                 }
             }
         }
+        .trailerIdleScope()
         .onAppear { routeRandomSeriesPlay(meta: meta, primary: primary?.video) }
         .onChange(of: videos, initial: false) { _, _ in routeRandomSeriesPlay(meta: meta, primary: primary?.video) }
         // Show-level watched rollup (issue #143): a series reads as watched once every AIRED, regular-season
@@ -1549,6 +1550,7 @@ struct DetailView: View {
                                         .frame(maxWidth: 1000, alignment: .leading)
                                 }
                             }
+                            .trailerChrome()
                             .focusable()
                             .focused($detailFocusTarget, equals: .top)
                             .accessibilityElement(children: .combine)
@@ -1605,6 +1607,7 @@ struct DetailView: View {
                 }
             }
         }
+        .trailerIdleScope()
     }
 
     /// The title block: an ERDB rating-baked logo (or the add-on's clearart logo) by id when available,
@@ -1807,6 +1810,7 @@ struct DetailView: View {
                             .frame(maxWidth: 1000, alignment: .leading)
                     }
                 }
+                .trailerChrome()
                 .focusable()
                 .focused($detailFocusTarget, equals: .top)
                 .accessibilityElement(children: .combine)

@@ -68,5 +68,28 @@ for path in ['SourcesiOS/InHeroTrailerView.swift', 'SourcesTV/TVInHeroTrailerVie
     assert 'setMuted(true)' in view and 'setMuted(false)' in view
 controller = source('Sources/Player/MPVMetalViewController.swift')
 assert 'setCategory(.ambient' in controller and 'previewAudio' in controller
+for path in ['SourcesiOS/InHeroTrailerView.swift', 'SourcesTV/TVInHeroTrailerView.swift']:
+    assert '.overlay(scrim.trailerChrome())' in source(path), path
+for path in ['SourcesiOS/FeaturedHeroView.swift', 'SourcesiOS/iOSDetailView.swift',
+             'SourcesTV/HomeView.swift', 'SourcesTV/DetailView.swift']:
+    assert '.trailerIdleScope(' in source(path) and '.trailerChrome()' in source(path), path
+assert '.trailerChrome()' in source('SourcesTV/SharedUI.swift')
+hero = source('SourcesiOS/FeaturedHeroView.swift')
+assert '.trailerIdleScope(onPlaying: model.setAudiblePreview)' in hero
+assert 'content(hero)\n                    .trailerChrome()' not in hero
+assert 'pagingArrows.trailerChrome()' not in hero
+assert 'heroChrome.trailerChrome()' not in source('SourcesiOS/iOSDetailView.swift')
+assert '.trailerChrome()\n            actionRow(hero)' in hero, 'resting keyboard focus stays readable'
+assert '.trailerChrome()' not in layer, 'never fade the entire trailer layer'
+chrome = source('SourcesShared/TrailerChrome.swift')
+for part in ['TrailerBackdropPlayingKey.self', 'AmbientActivityProbe', 'UIFocusSystem.didUpdateNotification',
+             'event.window === window', 'NSEvent.removeMonitor', 'return event', 'vortx.browseControllerActivity',
+             'clock.wake()', 'Task.isCancelled', '.opacity(receded ? 0.55 : 1)']:
+    assert part in chrome, part
 print('Apple autoplay settings, all four preview surfaces, visibility and audio routing verified')
 WIRING
+
+swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors \
+    app/SourcesShared/ValueChangeObservation.swift app/SourcesShared/TrailerPlaybackPolicy.swift \
+    app/SourcesShared/TrailerChrome.swift app/Tests/TrailerIdleTests.swift -o "$dir/idle"
+"$dir/idle"

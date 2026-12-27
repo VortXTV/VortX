@@ -101,7 +101,7 @@ struct TVInHeroTrailerView: View {
                     .allowsHitTesting(false)   // ambient: never in the focus / hit path
                     .opacity(showClip ? 1 : 0)
                     .animation(reduceMotion ? nil : .easeOut(duration: Self.fadeDuration), value: showClip)
-                    .overlay(scrim)
+                    .overlay(scrim.trailerChrome())
                     .preference(key: TrailerBackdropPlayingKey.self, value: showClip && soundEnabled)
             }
         }

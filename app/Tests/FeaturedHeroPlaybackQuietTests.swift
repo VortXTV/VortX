@@ -203,6 +203,24 @@ private enum FeaturedHeroPlaybackQuietCases {
         clock.advance(by: .seconds(12))
         require(await waitUntil { model.page != firstPage }, "control: one 12 s tick rotates the hero")
 
+        // Audible previews hold the automatic carousel but leave deliberate paging alone.
+        let previewPage = model.page
+        model.setAudiblePreview(true)
+        require(await waitUntil { clock.pendingSleeps == 1 }, "an audible preview shares the existing timer")
+        for _ in 0..<3 {
+            clock.advance(by: .seconds(12))
+            await settle()
+            require(model.page == previewPage, "a playing preview keeps its title through rotation")
+        }
+        model.setAudiblePreview(false)
+        clock.advance(by: .seconds(12))
+        require(await waitUntil { model.page != previewPage }, "the end of a preview releases the carousel")
+        let userPage = model.page
+        model.setAudiblePreview(true)
+        model.step(by: 1)
+        require(userPage != model.page, "an explicit swipe overrides the preview hold")
+        // Leave the preview active to exercise retirement when the full-screen gate closes.
+
         // A fullscreen player covers the screen: no timer survives and no interval moves the hero.
         let player = UUID()
         gate.playerDidAppear(player)
