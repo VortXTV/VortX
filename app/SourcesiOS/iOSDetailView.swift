@@ -3116,7 +3116,8 @@ struct iOSDetailView: View {
             refind: refindEnabled ? { refindMovieSources() } : nil,
             quickFilters: sourceList.quickFilters,
             preparingQuickFilters: sourceList.preparingQuickFilters,
-            onQuickFiltersChange: { sourceList.setQuickFilters($0) }
+            onQuickFiltersChange: { sourceList.setQuickFilters($0) },
+            onManualBest: { sourceList.setManualBest($0) }
         )
         // Equatable gate: unrelated detail re-renders (progress ticks, hero state) skip re-diffing the
         // 1000+ row list; the groups compare is a buffer-identity fast path until the model republishes.
@@ -4690,7 +4691,8 @@ struct iOSDetailView: View {
             refind: refindEnabled ? { refindMovieSources() } : nil,
             quickFilters: sourceList.quickFilters,
             preparingQuickFilters: sourceList.preparingQuickFilters,
-            onQuickFiltersChange: { sourceList.setQuickFilters($0) }
+            onQuickFiltersChange: { sourceList.setQuickFilters($0) },
+            onManualBest: { sourceList.setManualBest($0) }
         )
         .equatable()   // see sourceSection: skip re-diffing the list on unrelated re-renders
         .padding(.horizontal, Theme.Space.md)
@@ -6872,7 +6874,8 @@ struct iOSEpisodeStreams: View {
             refind: refindEnabled ? { refindEpisodeSources() } : nil,
             quickFilters: sourceList.quickFilters,
             preparingQuickFilters: sourceList.preparingQuickFilters,
-            onQuickFiltersChange: { sourceList.setQuickFilters($0) }
+            onQuickFiltersChange: { sourceList.setQuickFilters($0) },
+            onManualBest: { sourceList.setManualBest($0) }
         )
         // Equatable gate: unrelated episode re-renders skip re-diffing the ranked list (the
         // groups compare is a buffer-identity fast path until the model republishes).
@@ -8401,6 +8404,7 @@ struct iOSSourceList: View {
     var quickFilters = SourceQuickFilterPolicy.Selection()
     var preparingQuickFilters = false
     var onQuickFiltersChange: (@MainActor (SourceQuickFilterPolicy.Selection) -> Void)? = nil
+    var onManualBest: (@MainActor (Bool) -> Void)? = nil
 
     #if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
     private struct RepairChoice: Identifiable {
@@ -8793,7 +8797,10 @@ struct iOSSourceList: View {
             sortMode = .addon
             resetSourceWindow()
         }
-        .onValueChange(of: sortMode) { _ in resetSourceWindow() }
+        .onValueChange(of: sortMode) { mode in
+            onManualBest?(mode == .best)
+            resetSourceWindow()
+        }
         .onValueChange(of: sourceFilter) { selectedSourceAddon = $0 }
         .onValueChange(of: quickFilters) { _ in resetSourceWindow() }
         .onDisappear { sourceHandoff.disappear() }

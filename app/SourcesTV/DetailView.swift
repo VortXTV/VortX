@@ -4331,7 +4331,8 @@ struct CoreStreamList: View {
         // title changes (a new list should not inherit the previous title's expanded window).
         .onChange(of: showAllSources, initial: false) { _, _ in if !showAllSources { sourceWindow = SourceResultWindow() } }
         .onChange(of: sourceList.quickFilters, initial: false) { _, _ in sourceWindow = SourceResultWindow() }
-        .onChange(of: sourceSort, initial: false) { _, _ in
+        .onChange(of: sourceSort, initial: false) { _, mode in
+            sourceList.setManualBest(mode == .best)
             sourceWindow = SourceResultWindow()
         }
         .onChange(of: meta?.libraryId, initial: false) { _, _ in

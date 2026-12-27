@@ -133,11 +133,8 @@ struct SourceFilterChipsView: View {
                 .font(Theme.Typography.eyebrow)
                 .foregroundStyle(Theme.Palette.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
-            // Prefer + "Rank it down" are RANKING nudges, so they do nothing while Use add-on ranking order is
-            // on (the list keeps the add-on's own order). Only (require) and Avoid = Hide still filter. State
-            // it so the Prefer lane is not a silent no-op.
             if prefs.useAddonOrder {
-                Text("Prefer and Rank it down don't reorder while Use add-on ranking order is on. Only and Avoid = Hide still apply.")
+                Text("Choose Best in Sources to apply Prefer and Rank it down. Add-on keeps the provider’s order. Only and Avoid = Hide still filter both lists.")
                     .font(Theme.Typography.eyebrow)
                     .foregroundStyle(Theme.Palette.warn)
             }

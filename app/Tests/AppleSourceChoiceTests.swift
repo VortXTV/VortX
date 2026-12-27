@@ -133,6 +133,35 @@ import Combine
               "viewer changes discard delayed choices")
     }
 
+    static func testManualBest(_ group: CoreStreamSourceGroup) async {
+        let model = Lifecycle()
+        let first = group.streams[0], wanted = group.streams[2]
+        let subset = CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: [first, first, wanted])
+        let index = Policy.Index(groups: [subset], includeReportedTags: false, reportedTags: { _ in [] },
+                                  bestScore: { _, row in row == wanted ? 10 : 0 })
+        let ids = index.groups[0].rows.map(\.id)
+        model.install(index)
+        check(!model.preparingQuickFilters && model.quickFilterGroups[0].rows.map(\.id) == ids,
+              "Add-on does not schedule or apply a manual Best ranking")
+        model.setManualBest(true)
+        check(model.preparingQuickFilters, "explicit Best prepares off-main")
+        await model.drain()
+        let ordered = [ids[2], ids[0], ids[1]]
+        check(model.quickFilterGroups.first?.rows.map(\.id) == ordered,
+              "Best preserves tied duplicate occurrences")
+        model.setQuickFilters(.init(search: .init("Title")))
+        await model.drain()
+        check(model.quickFilterGroups.first?.rows.map(\.id) == ordered,
+              "preparing search does not lose an explicit Best choice")
+        model.setManualBest(false)
+        check(model.quickFilterGroups.first?.addonRows.map(\.id) == ids,
+              "Add-on restores exact supplied rows without another request")
+        model.setManualBest(true)
+        check(!model.preparingQuickFilters, "the same publication reuses prepared scores")
+        model.install(Policy.Index(groups: [], reportedTags: { _ in [] }))
+        check(model.quickFilterGroups.isEmpty, "an earlier ranking cannot revive a removed provider")
+    }
+
     static func testLifecycle(_ index: Policy.Index, hash: String) async {
         let model = Lifecycle()
         model.install(index)
@@ -215,6 +244,7 @@ import Combine
             }
         }.value
         await testQualityMenu(ranked[0].streams[0])
+        await testManualBest(ranked[0])
         for iteration in 1...3 {
             let probe = TagProbe()
             let start = DispatchTime.now().uptimeNanoseconds
@@ -222,6 +252,7 @@ import Combine
             let initial = await Task.detached {
                 let assembled = ranked
                 let addonOrder = ranked.map(\.id)
+                let manualBestScore: Policy.Index.BestScore? = nil
                 // PRODUCTION_INDEX
                 return quickFilterIndex
             }.value

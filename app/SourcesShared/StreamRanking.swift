@@ -1856,6 +1856,22 @@ enum StreamRanking {
         return value
     }
 
+    /// The normal published rows are already scored unless automatic playback follows
+    /// add-on order. Retain only that publication's frozen ranking inputs for manual Best.
+    static func manualBestScore(preferences: WorkerPreferences, pin: ResolvedPin?,
+                                debridCachedHashes: Set<String>) -> (@Sendable (CoreStreamSourceGroup, CoreStream) -> Int)? {
+        guard preferences.source.useAddonOrder else { return nil }
+        let audio = canonicalAudioLanguagePreference(preferences.audioLanguages)
+        let scoring = ScorePreferences(preferences.source)
+        let releases = preferences.releases
+        return { group, stream in
+            score(stream, debridCachedHashes: debridCachedHashes,
+                  preferredAudioLanguages: audio, preferences: scoring)
+                + releaseSink(stream, in: releases)
+                + pinBonus(stream, addon: group.addon, groupID: group.id, pin: pin)
+        }
+    }
+
     /// Exact SourceList presentation policy: ordinary (non-preserveChosenRelease)
     /// ranking with no binge override, stickyAuthoritative=false. Existing UI and
     /// binge/preload entry points retain their richer live policy unchanged.

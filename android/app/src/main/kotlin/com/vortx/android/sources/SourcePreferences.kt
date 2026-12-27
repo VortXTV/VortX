@@ -338,8 +338,7 @@ class SourcePreferencesStore(context: Context) {
         get() = prefs.getBoolean(EXCLUDE_AV1_KEY, DEFAULT_EXCLUDE_AV1)
         set(value) { prefs.edit().putBoolean(EXCLUDE_AV1_KEY, value).apply() }
 
-    /// The remembered Sources-list sort ("best" / "size" / "seeders"). "best" (the engine ranking) by
-    /// default. Mirrors Apple `defaultSourceSort`.
+    /// Legacy stored value kept for compatibility. Each title opens in Add-on order.
     var defaultSourceSort: String
         get() = prefs.getString(DEFAULT_SORT_KEY, "best") ?: "best"
         set(value) { prefs.edit().putString(DEFAULT_SORT_KEY, value).apply() }

@@ -253,7 +253,11 @@ enum SourceQuickFilterPolicy {
         }
     }
     struct Index: Sendable {
+        typealias BestScore = @Sendable (CoreStreamSourceGroup, CoreStream) -> Int
         let groups: [Group]
+        fileprivate var wantsBest = false
+        private let bestScore: BestScore?
+        private var bestGroups: [Group]?
         private let searchWords: SearchWords
         let waitingExpiries: [Date]
         func nextWaitingExpiry(now: Date) -> Date? {
@@ -268,7 +272,9 @@ enum SourceQuickFilterPolicy {
         /// not built here: see `SearchWords`.
         init(groups: [CoreStreamSourceGroup], previous: Index? = nil,
              supplied: [CoreStreamSourceGroup]? = nil, addonOrder: [String] = [], includeReportedTags: Bool = true,
-             reportedTags: (CoreStream) -> [String], searchLabel: @escaping @Sendable (CoreStream) -> String = { _ in "Other" }) {
+             reportedTags: (CoreStream) -> [String], searchLabel: @escaping @Sendable (CoreStream) -> String = { _ in "Other" },
+             bestScore: BestScore? = nil) {
+            self.bestScore = bestScore
             self.includesReportedTags = includeReportedTags
             let priorWords = previous?.searchWords.reusable() ?? [:]
             var keptWords: [UUID: SourceSearch.Document] = [:]
@@ -330,7 +336,8 @@ enum SourceQuickFilterPolicy {
         /// interpret a missing scan as a reported Unknown or show unfiltered search results.
         fileprivate func needsPreparation(_ selection: Selection) -> Bool {
             !groups.isEmpty && ((!includesReportedTags && selection.requiresReportedTags)
-                || (selection.search.isActive && !searchWords.isReady))
+                || (selection.search.isActive && !searchWords.isReady)
+                || (wantsBest && bestScore != nil && bestGroups == nil))
         }
 
         /// A snapshot owns one word store, including for identical re-ranks of the same title.
@@ -338,6 +345,8 @@ enum SourceQuickFilterPolicy {
 
         private init(copying source: Index) {
             groups = source.groups
+            bestScore = source.bestScore
+            bestGroups = source.bestGroups
             waitingExpiries = source.waitingExpiries
             includesReportedTags = source.includesReportedTags
             searchWords = SearchWords(label: source.searchWords.label, kept: source.searchWords.reusable())
@@ -347,9 +356,27 @@ enum SourceQuickFilterPolicy {
         /// for a scan under its lock. A search following a chip reuses that chip's parsed rows.
         func prepared(for selection: Selection, reportedTags: (CoreStream) -> [String]) -> Index? {
             guard !Task.isCancelled else { return nil }
-            let ready = includesReportedTags ? Index(copying: self) :
+            var ready = includesReportedTags || !selection.requiresReportedTags ? Index(copying: self) :
                 Index(groups: groups.map(\.group), previous: self,
-                      reportedTags: { Task.isCancelled ? [] : reportedTags($0) }, searchLabel: searchWords.label)
+                      reportedTags: { Task.isCancelled ? [] : reportedTags($0) }, searchLabel: searchWords.label,
+                      bestScore: bestScore)
+            ready.wantsBest = wantsBest
+            if wantsBest, ready.bestGroups == nil, let bestScore {
+                // Keep the original projection for Add-on and tie-breaking in Size/Seeders.
+                // Score once per admitted occurrence, never while rendering or opening Watch.
+                var sorted: [Group] = []
+                for group in ready.groups {
+                    var scored: [(row: Row, score: Int)] = []
+                    for row in group.rows {
+                        guard !Task.isCancelled else { return nil }
+                        scored.append((row, bestScore(group.group, row.stream)))
+                    }
+                    let rows = scored.sorted { $0.score > $1.score }.map(\.row)
+                    sorted.append(.init(group: .init(id: group.id, addon: group.group.addon, streams: rows.map(\.stream)),
+                                        rows: rows, latestWaitingExpiry: group.latestWaitingExpiry))
+                }
+                ready.bestGroups = sorted
+            }
             guard !Task.isCancelled else { return nil }
             if selection.search.isActive { ready.prepareSearch() }
             return Task.isCancelled ? nil : ready
@@ -363,10 +390,11 @@ enum SourceQuickFilterPolicy {
 
         func project(_ selection: Selection, cachedHashes: Set<String>, cachedUsenetURLs: Set<String>,
                      now: Date = Date()) -> [Group] {
-            guard selection.isActive else { return groups }
+            let visible = wantsBest ? bestGroups ?? groups : groups
+            guard selection.isActive else { return visible }
             guard includesReportedTags || !selection.requiresReportedTags else { return [] }
             let words = selection.search.isActive ? searchWords.documents(for: groups) : [:]
-            return groups.compactMap { group in
+            return visible.compactMap { group in
                 let rows = group.rows.filter { row in
                     let confirmed = row.cacheHash.map(cachedHashes.contains) == true
                         || row.cacheURLs.contains(where: cachedUsenetURLs.contains)
@@ -428,6 +456,10 @@ enum SourceQuickFilterPolicy {
     struct Session: Sendable {
         private(set) var index = Index.empty
         private(set) var selection = Selection()
+        var manualBest: Bool {
+            get { index.wantsBest }
+            set { index.wantsBest = newValue }
+        }
         private(set) var awaitingRefresh = false
         var isPreparing: Bool { awaitingRefresh || index.needsPreparation(selection) }
         private(set) var groups: [Group] = []
@@ -435,7 +467,9 @@ enum SourceQuickFilterPolicy {
         /// Remember filters is on, otherwise nothing. A search never survives a reset.
         mutating func install(_ index: Index, resetSelection: Bool, restoring: Selection = .init(),
                               cachedHashes: Set<String>, cachedUsenetURLs: Set<String>) {
+            let requested = manualBest
             self.index = index
+            manualBest = requested
             awaitingRefresh = false
             if resetSelection { selection = restoring.pills }
             refresh(cachedHashes: cachedHashes, cachedUsenetURLs: cachedUsenetURLs)
@@ -454,7 +488,12 @@ enum SourceQuickFilterPolicy {
             awaitingRefresh = true
             groups = []
         }
-        mutating func invalidate() { self = Session() }
+        /// A same-title gate closure invalidates the feed, while the visible sort control stays mounted.
+        mutating func invalidate(preservingOrder: Bool = false) {
+            let requested = preservingOrder && manualBest
+            self = Session()
+            manualBest = requested
+        }
         func displayed(scopeIsCurrent: Bool, cacheIsCurrent: Bool) -> [Group] {
             guard scopeIsCurrent, !selection.confirmedCacheOnly || cacheIsCurrent else { return [] }
             return groups

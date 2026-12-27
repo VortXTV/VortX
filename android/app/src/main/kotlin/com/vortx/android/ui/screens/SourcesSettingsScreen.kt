@@ -152,12 +152,11 @@ fun SourcesSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
 
             SettingsSection(
                 title = "Source order",
-                footer = "Sources are grouped strongest-first in this order. Turn on \"Use add-on order\" to " +
-                    "keep whatever order your add-ons return instead.",
+                footer = "Sources opens in Add-on order. Choose Best on a title to see VortX’s ranking with these priorities.",
             ) {
                 ToggleRow(
                     label = "Use add-on order",
-                    detail = "Skip VortX ranking and show sources exactly as your add-ons list them.",
+                    detail = "Use the order your add-ons return for automatic playback.",
                     checked = ui.useAddonOrder,
                     onCheckedChange = { value -> mutate { useAddonOrder = value } },
                 )

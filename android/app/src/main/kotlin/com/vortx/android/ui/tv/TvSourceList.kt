@@ -91,6 +91,7 @@ import com.vortx.android.ui.components.AnimeReleasePicker
 import com.vortx.android.ui.components.rememberAnimeOrder
 import com.vortx.android.ui.components.rememberAnimeReleasePicker
 import com.vortx.android.ui.components.SourceQuickFilterControls
+import com.vortx.android.ui.components.rememberManualBest
 import com.vortx.android.ui.components.rememberSourceFilterSession
 import com.vortx.android.ui.components.serverCopyGroups
 import com.vortx.android.ui.components.SourceMenuTarget
@@ -250,8 +251,15 @@ private fun TvSourceListContent(
         rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
     }
     val displayed = if (listed == null) emptyList() else library?.filter?.displayed(listed) ?: listed
-    val facetGroups = remember(sort, displayed, groups) {
-        if (sort == "addon") SourceSortPolicy.addonGroups(displayed, groups) else displayed
+    // Sorting owns no filter state. Keep the library check mounted while Best scores the feed.
+    val ranked = if (sort == "best") rememberManualBest(quickFilterScope, groups,
+        libraryModel?.manualSourcePreferences() ?: StreamRanking.reading(), pin.resolved, releases) else groups
+    val facetGroups = remember(sort, displayed, groups, ranked) {
+        when {
+            sort == "addon" -> SourceSortPolicy.addonGroups(displayed, groups)
+            ranked !== groups -> SourceSortPolicy.bestGroups(displayed, ranked)
+            else -> displayed
+        }
     }
     val facetCount = facetGroups.sumOf { it.streams.size }
     // Sorting, quality, audio, pinning, download and playback keep their existing shared owners.

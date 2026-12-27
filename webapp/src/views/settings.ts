@@ -630,7 +630,7 @@ function streamsSection(s: Settings): string {
   return group(
     "Streams",
     body,
-    "When add-on ranking order is off, VortX ranks sources by quality. Filters apply to every source list. When signed in, source priority and torrent / Usenet filters are shared across profiles. Torrents are shown here but cannot play in the browser. Prefer words, minimum and stated quality, audio language, sort and compact rows stay on this browser. Match words as patterns follows your account while you are signed in.",
+    "Use add-on ranking order to keep each provider’s sequence in the underlying list. Your default sort controls how Sources opens. Best always shows VortX’s ranking. Filters apply to every source list. When signed in, source priority and torrent / Usenet filters are shared across profiles. Torrents are shown here but cannot play in the browser. Prefer words, minimum and stated quality, audio language, sort and compact rows stay on this browser. Match words as patterns follows your account while you are signed in.",
   );
 }
 

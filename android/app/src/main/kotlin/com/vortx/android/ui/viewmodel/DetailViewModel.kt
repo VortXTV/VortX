@@ -2711,6 +2711,9 @@ class DetailViewModel(
         }
     }
 
+    /** Manual Best must use this title's audio, filters and ranking preferences. */
+    internal fun manualSourcePreferences() = lastCtx?.prefs ?: playbackSourcePreferences()
+
     private fun playbackSourcePreferences() = sourcePrefs.snapshot(
         playbackAudioPreference.languages(_sourceAudioLanguageHint.value, trackPrefs.current.audioLanguages),
         isKids = ProfileStore.sharedOrNull()?.activeIsKids == true,

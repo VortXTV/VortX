@@ -121,6 +121,33 @@ test("the controller can return to this listing without starting a fallback or c
   closeDetail();
 });
 
+test("manual Best and the saved default work with add-on ranking without changing Watch or the clicked file", async () => {
+  for (const saved of [false, true]) {
+    await withSettings({ useAddonOrder: true, preferredQuality: 720, hideWords: "cam",
+      ...(saved ? { defaultSourceSort: "best" } : {}) }, async () => {
+      const files = titled("a", ["Film 720p", "Film 2160p", "Film 1080p CAM"]);
+      const f = fixture(movie, async () => [files]);
+      const host = new Element();
+      await openDetail(host, [], "movie", "tt1"); await flush();
+      await action("toggle-sources");
+      if (!saved) {
+        assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1"]);
+        await action("source-sort", { sort: "best" });
+      }
+      assert.deepEqual(rowIds(host.innerHTML), ["a/1", "a/0"]);
+      await action("play-best");
+      const { url, options } = f.played.at(-1);
+      assert.equal(url, files.streams[0].url, "Watch keeps its independent quality preference");
+      assert.deepEqual(options.browse.sources(url).map(row => row.stream), files.streams.slice(0, 2).reverse());
+      await playRow(host, "a", "1");
+      assert.equal(f.played.at(-1).url, files.streams[1].url);
+      await action("source-sort", { sort: "addon" });
+      assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1"]);
+      assert.equal(globalThis.detailSettings.useAddonOrder, true);
+    });
+  }
+});
+
 test("the player uses supplied source order, respects explicit sorts and leaves the automatic winner alone", async () => {
   for (const order of ["addon", "best", "size", "seeders"]) {
     await withSettings({ useAddonOrder: false, preferredQuality: 2160 }, async () => {
@@ -611,7 +638,7 @@ test("the local sort preserves row identity and a new title follows the Settings
     assert.match(host.innerHTML, /data-action="source-sort" data-sort="addon" aria-pressed="true">Add-on</);
     await action("source-sort", { sort: "best" });
     assert.match(host.innerHTML, /data-action="source-sort" data-sort="best" aria-pressed="true">Best</);
-    assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1", "b/0"], "Best keeps the ranked order");
+    assert.deepEqual(rowIds(host.innerHTML), ["a/1", "a/0", "b/0"], "Best scores the two 1080p rows within provider A while Add-on keeps the original order");
     await action("source-sort", { sort: "size" });
     assert.deepEqual(rowIds(host.innerHTML), ["a/1", "b/0", "a/0"], "largest file first, across add-ons");
     assert.match(host.innerHTML, /data-sort="size" aria-pressed="true">Size</);

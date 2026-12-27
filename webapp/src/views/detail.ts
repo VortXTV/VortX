@@ -1760,12 +1760,17 @@ function manualSourceRows(owner: DetailState, all: SourceRow[], sort: SourceSort
   const split = owner.separate;
   const links: SourceRow[] = [], others: SourceRow[] = [];
   if (split) for (const row of all) (linkAvailability(row.stream) ? links : others).push(row);
-  const supplied = (split?.links ?? sort) === "addon" || split?.others === "addon"
-    ? playableGroups(owner.groups, snapshot) : undefined;
-  return [
-    sortedSourceRows(split ? links : all, split?.links ?? sort, supplied),
-    split ? sortedSourceRows(others, split.others, supplied) : [],
-  ];
+  const primary = split?.links ?? sort;
+  const uses = (mode: SourceSort) => primary === mode || split?.others === mode;
+  const supplied = uses("addon") ? playableGroups(owner.groups, snapshot) : undefined;
+  const settings = getSettings();
+  // The quality picker and click-time indexes keep their original order. Only a
+  // manual Best view needs the scores skipped by the add-on ranking preference.
+  const ranked = uses("best") && settings.useAddonOrder
+    ? rankedGroups(owner.groups, false, settings.sourceOrder, snapshot, settings.preferKeywords) : undefined;
+  const project = (rows: SourceRow[], mode: SourceSort) =>
+    sortedSourceRows(rows, mode, mode === "best" ? ranked : supplied);
+  return [project(split ? links : all, primary), split ? project(others, split.others) : []];
 }
 
 function sourceResults(snapshot: SourceListSnapshot): { count: string; html: string } {

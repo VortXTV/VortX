@@ -89,6 +89,32 @@ class SourceSearchTest {
     }
 
     @Test
+    fun explicitBestRanksAdmittedRowsEvenWithAddonPlaybackOrder() {
+        val low = StreamSource(id = "low", addon = "Same", title = "Film 720p", url = "https://example.invalid/1")
+        val high = low.copy(id = "high", title = "Film 2160p", url = "https://example.invalid/2")
+        val tied = high.copy(id = "tie", url = "https://example.invalid/3")
+        val providers = listOf(StreamGroup("Same", listOf(low, high, tied), base = "A"))
+        val prefs = SourcePrefsSnapshot.DEFAULT.copy(useAddonOrder = true)
+        val displayed = SourceSortPolicy.manualBest(providers, prefs, null, com.vortx.android.usenet.UsenetReleaseMemory.Snapshot.EMPTY)
+        assertEquals(listOf(high, tied, low), displayed.single().streams)
+        assertTrue(displayed.single().streams.first() === high)
+        assertTrue(StreamRanking.best(providers, prefs = prefs) === low)
+        assertEquals(listOf(low, high, tied), providers.single().streams)
+        val filtered = listOf(providers.single().copy(streams = listOf(low, tied)))
+        val projected = SourceSortPolicy.bestGroups(filtered, displayed)
+        assertEquals(listOf(tied, low), projected.single().streams)
+        assertTrue(projected.single().streams.first() === tied)
+        val empty = filtered.single().copy(base = "B", streams = emptyList())
+        val other = filtered.single().copy(base = "C", streams = listOf(high.copy()))
+        val mixed = SourceSortPolicy.bestGroups(listOf(filtered.single(), empty, other), listOf(other) + displayed)
+        assertEquals(listOf("C", "A", "B"), mixed.map { it.base })
+        assertTrue(mixed[0].streams.single() === other.streams.single())
+        assertTrue(mixed.last().streams.isEmpty())
+        assertTrue(SourceSortPolicy.manualBest(displayed, prefs.copy(useAddonOrder = false), null,
+            com.vortx.android.usenet.UsenetReleaseMemory.Snapshot.EMPTY) === displayed)
+    }
+
+    @Test
     fun providerOrderUsesOnlyEligibleRowsAndKeepsRankedPlaybackIntact() {
         val a = StreamSource(id = "repeated", addon = "Same", title = "First", url = "https://example.invalid/1")
         val b = a.copy(title = "Second", url = "https://example.invalid/2")

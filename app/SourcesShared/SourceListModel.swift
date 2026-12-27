@@ -97,6 +97,12 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             cacheIsCurrent: quickFilterCacheCapture.map { CredentialScopeRegistry.shared.isCurrent($0) } == true)
     }
 
+    func setManualBest(_ enabled: Bool) {
+        guard quickFilterSession.manualBest != enabled else { return }
+        quickFilterSession.manualBest = enabled
+        projectQuickFilters()
+    }
+
     func setQuickFilters(_ selection: SourceQuickFilterPolicy.Selection) {
         let chipsChanged = selection.pills != quickFilterSession.selection.pills
         let snapshot = debridCache?.confirmedCacheSnapshot
@@ -181,7 +187,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         guard quickFilterIdentity == publishedIdentity, publishedIdentity == outputIdentity(for: context),
               quickFilterProfileID == ProfileStore.shared.activeID,
               capture == quickFilterCacheCapture, capture == snapshot?.capture else {
-            retireQuickFilters()
+            retireQuickFilters(preservingOrder: true)
             return
         }
         quickFilterSession.install(prepared, resetSelection: false,
@@ -190,12 +196,12 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         prepareQuickFiltersIfNeeded()
     }
 
-    private func retireQuickFilters() {
+    private func retireQuickFilters(preservingOrder: Bool = false) {
         waitingExpiryTask?.cancel()
         waitingExpiryTask = nil
         quickFilterWork?.cancel()
         quickFilterWork = nil
-        quickFilterSession.invalidate()
+        quickFilterSession.invalidate(preservingOrder: preservingOrder)
         quickFilterIdentity = nil
         quickFilterProfileID = nil
         quickFilterCacheCapture = nil
@@ -1037,9 +1043,12 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             // denied sources or promoting a previously failed Usenet release.
             assembled = StreamRanking.manualSourceOrder(assembled, language: ctx.sessionAudioLanguages?.first,
                                                          releases: workerPreferences.releases)
+            let manualBestScore = StreamRanking.manualBestScore(preferences: workerPreferences, pin: ctx.pin,
+                                                               debridCachedHashes: cachedHashes)
             let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,
                 supplied: assembled, addonOrder: addonOrder,
-                includeReportedTags: includeReportedTags, reportedTags: StreamRanking.flavorTags, searchLabel: StreamRanking.qualityLabel)
+                includeReportedTags: includeReportedTags, reportedTags: StreamRanking.flavorTags,
+                searchLabel: StreamRanking.qualityLabel, bestScore: manualBestScore)
             if quickFilterSearchTyped { quickFilterIndex.prepareSearch() }
 
             // Route only rows without their own add-on servers through the viewer’s
@@ -1167,7 +1176,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         publishedSignature = nil
         publishedIdentity = nil
         publishedGroups = []
-        retireQuickFilters()
+        retireQuickFilters(preservingOrder: true)
         publishedBest = nil
         publishedTiers = []
         publishedResolutionOptions = []

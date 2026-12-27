@@ -1382,7 +1382,7 @@ struct SettingsView: View {
             }
             .toggleStyle(.switch)
             .tint(Theme.Palette.accent)
-            Text("When on, streams appear in the order your add-ons return them. Useful if you use a ranking add-on like AIOStreams. When off, the app's own ranking applies.")
+            Text("Turn this on to let your add-ons choose the order for automatic playback. Sources opens in Add-on order either way. Choose Best on a title to see VortX’s ranking.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
 
             if !sourcePrefs.useAddonOrder {

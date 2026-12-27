@@ -50,6 +50,29 @@ internal object SourceSortPolicy {
         }
     }
 
+    /** Add-on playback skips the scored feed. Rank only that publication's admitted
+     *  rows when the viewer explicitly asks for Best, keeping the originals for Watch. */
+    fun manualBest(groups: List<StreamGroup>, prefs: SourcePrefsSnapshot, pin: ResolvedPin?,
+                   releases: UsenetReleaseMemory.Snapshot): List<StreamGroup> =
+        if (!prefs.useAddonOrder) groups
+        else StreamRanking.rankedGroups(groups, prefs.copy(useAddonOrder = false), pin, releases)
+
+    /** Reorder the already visible subset. A hidden row must never return from the ranking job.
+     *  Installer slot and transport identity disambiguate configurations with the same display name. */
+    fun bestGroups(visible: List<StreamGroup>, ranked: List<StreamGroup>): List<StreamGroup> {
+        if (visible.isEmpty() || visible === ranked) return visible
+        val byProvider = ranked.withIndex().associateBy { it.value.addonSlot to it.value.sourceInstanceId }
+        fun rank(group: StreamGroup) = byProvider[group.addonSlot to group.sourceInstanceId]
+        return visible.sortedBy { rank(it)?.index ?: Int.MAX_VALUE }.map { group ->
+            val order = rank(group)?.value?.streams
+            if (order == null || group.streams.size < 2) return@map group
+            val positions = IdentityHashMap<StreamSource, Int>()
+            order.forEachIndexed { index, row -> positions[row] = index }
+            group.copy(streams = group.streams.sortedBy { positions[it] ?: Int.MAX_VALUE },
+                addonPositions = emptyList())
+        }
+    }
+
     /** Apply the same installation order to the complete unfiltered tab list and the visible rows. */
     fun addonTabs(groups: List<StreamGroup>): List<StreamGroup> = groups.sortedBy { it.addonSlot }
 

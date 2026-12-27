@@ -1462,7 +1462,7 @@ struct iOSSettingsView: View {
             Text("Streams")
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
-                Text("When on, streams appear in the order your add-ons return them. Useful if you use a ranking add-on like AIOStreams. When off, the app's own ranking applies.")
+                Text("Turn this on to let your add-ons choose the order for automatic playback. Sources opens in Add-on order either way. Choose Best on a title to see VortX’s ranking.")
                 if !sourcePrefs.useAddonOrder {
                     Text("Sources matching the top type are ranked first within each quality tier. Debrid and Usenet are always instant; Torrent streams require peer availability.")
                 }

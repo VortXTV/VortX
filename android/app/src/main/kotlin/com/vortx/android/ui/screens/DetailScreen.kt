@@ -114,6 +114,7 @@ import com.vortx.android.sources.SourcePressKey
 import com.vortx.android.ui.components.rememberAnimeOrder
 import com.vortx.android.ui.components.rememberAnimeReleasePicker
 import com.vortx.android.ui.components.SourceQuickFilterControls
+import com.vortx.android.ui.components.rememberManualBest
 import com.vortx.android.ui.components.rememberSourceFilterSession
 import com.vortx.android.ui.components.rememberSourcePicker
 import com.vortx.android.ui.components.serverCopyGroups
@@ -2509,8 +2510,15 @@ private fun SourcesSection(
                     rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
                 }
                 val displayed = if (listed == null) emptyList() else library?.filter?.displayed(listed) ?: listed
-                val facetGroups = remember(sort, displayed, groups) {
-                    if (sort == "addon") SourceSortPolicy.addonGroups(displayed, groups) else displayed
+                // Sorting owns no filter state. Keep the library check mounted while Best scores the feed.
+                val ranked = if (sort == "best") rememberManualBest(quickFilterScope, groups,
+                    libraryModel.manualSourcePreferences(), pin.resolved, releases) else groups
+                val facetGroups = remember(sort, displayed, groups, ranked) {
+                    when {
+                        sort == "addon" -> SourceSortPolicy.addonGroups(displayed, groups)
+                        ranked !== groups -> SourceSortPolicy.bestGroups(displayed, ranked)
+                        else -> displayed
+                    }
                 }
                 var renderLimit by remember(quickFilterScope, effectiveSourceFilter, quickFilters, serverOnly,
                     library?.filter?.isFiltering) { mutableStateOf(SOURCE_WINDOW_INITIAL) }

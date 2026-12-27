@@ -875,9 +875,9 @@ export function seedersForSort(s: Stream): number {
 export function sortedSourceRows<T extends { stream: Stream }>(
   rows: readonly T[], sort: SourceSort | string, supplied?: readonly RankedGroup[],
 ): T[] {
-  if (sort === "addon" && supplied) {
-    // Keep the ranked indexes used by click validation. Only positions come from the original
-    // responses, so filtering and pagination cannot introduce hidden or previously revoked rows.
+  if ((sort === "addon" || sort === "best") && supplied) {
+    // Keep the original indexes used by click validation. Only the requested positions
+    // come from this projection, so sorting cannot introduce hidden or revoked rows.
     const positions = new Map<Stream, number>();
     let next = 0;
     for (const group of supplied) for (const stream of group.streams) positions.set(stream, next++);
