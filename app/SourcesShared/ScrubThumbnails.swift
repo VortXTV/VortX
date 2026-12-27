@@ -360,7 +360,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         }
         uploadPolicy.reset(for: key)
         startCommunityFetchIfNeeded(key: key)
-        if rekeying, hostedFrameToken != showToken, let activeTime = activeScrubTime { show(time: activeTime) }
+        if rekeying, hostedFrameToken != showToken { refreshActivePreview() }
         // A bucket-changing real-duration re-key preserves session frames. They
         // are now attributable to this exact bucket and may be admitted once.
         if hasRealDuration { maybeUploadProgressively() }
@@ -421,12 +421,13 @@ final class ScrubThumbnailsStore: ObservableObject {
         VXProbe.log("tp", "community-fetch outcome=\(receipt) detail=\(diagnosticDetail)")
         if case .cancelled = result {
             communityRemotePhase = .idle
-            if hostedFrameToken != showToken { previewState = .hidden }
+            if hostedFrameToken != showToken, image == nil { previewState = .hidden }
             return
         }
         communityRemotePhase = .settled
         guard hostedFrameToken != showToken else { return }
-        if let activeTime = activeScrubTime { if pendingLocalReadToken == nil || hit { show(time: activeTime) } } else { previewState = .hidden }
+        if activeScrubTime == nil { previewState = .hidden }
+        else if pendingLocalReadToken == nil || hit { refreshActivePreview() }
     }
 
     /// The raw `tmdb:…` id currently being (or already) resolved, so a burst of per-tick `configureCommunity`
@@ -509,6 +510,33 @@ final class ScrubThumbnailsStore: ObservableObject {
         if !showHostedCrop(at: time) { show(time: time) }
     }
 
+    #if VORTX_AETHER_ENGINE
+    /// Fills only a still-missing preview for an actual scrub. Keep this frame in the
+    /// view, outside the durable frame store and the community capture/upload path.
+    func showAetherFallback(at time: Double, player: AetherEngineController, current: @escaping () -> Bool) {
+        guard image == nil, activeScrubTime == time else { return }
+        let token = showToken
+        aetherFallbackToken = token
+        aetherPlaceholder = nil
+        let needed = { [weak self] in
+            guard let self else { return false }
+            return showToken == token && activeScrubTime == time
+                && (image == nil || image === aetherPlaceholder) && current()
+        }
+        player.requestScrubImage(at: time, current: needed) { [weak self] frame in
+            guard let self, needed() else { return }
+            cancelPendingLocalRead()
+            pendingLocalReadToken = nil
+            aetherPlaceholder = nil
+            image = frame
+            previewState = .ready
+        }
+    }
+
+    private var aetherFallbackToken: Int?
+    private weak var aetherPlaceholder: ScrubImage?
+    #endif
+
     private func showHostedCrop(at time: Double) -> Bool {
         guard let crop = hostedSheet?.crop(at: time) else { return false }
         cancelPendingLocalRead()
@@ -585,6 +613,27 @@ final class ScrubThumbnailsStore: ObservableObject {
         }
     }
 
+    /// A late sheet or a duration change is not a new seek. Keep the player's frame or
+    /// in-flight request unless this sheet actually covers the requested position.
+    private func refreshActivePreview() {
+        #if VORTX_AETHER_ENGINE
+        if let time = activeScrubTime, aetherFallbackToken == showToken {
+            if CommunityTrickplay.isEnabled, let crop = communitySheet?.crop(at: time) {
+                cancelPendingLocalRead()
+                pendingLocalReadToken = nil
+                showToken &+= 1
+                image = crop
+                previewState = .ready
+            } else if pendingLocalReadToken == nil, image == nil || image === aetherPlaceholder {
+                image = nearestCommunityFallback()
+                previewState = image == nil ? previewStateForRemoteState() : .ready
+            }
+            return
+        }
+        #endif
+        if let activeTime = activeScrubTime { show(time: activeTime) }
+    }
+
     func clear() {
         cancelPendingLocalRead()
         showToken &+= 1; activeScrubTime = nil; pendingLocalReadToken = nil; image = nil; previewState = .hidden
@@ -596,7 +645,11 @@ final class ScrubThumbnailsStore: ObservableObject {
     private func nearestCommunityFallback() -> ScrubImage? {
         guard CommunityTrickplay.isEnabled,
               let sheet = communitySheet, let time = activeScrubTime else { return nil }
-        return sheet.nearestCrop(at: time)
+        let nearest = sheet.nearestCrop(at: time)
+        #if VORTX_AETHER_ENGINE
+        if aetherFallbackToken == showToken { aetherPlaceholder = nearest }
+        #endif
+        return nearest
     }
 
     private func previewStateForRemoteState() -> PreviewState {

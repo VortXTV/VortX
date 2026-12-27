@@ -9,6 +9,9 @@ struct VortXAetherTrack {
 enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, failed(String) }
 @MainActor final class VortXAetherPlayer {
     static var latest: VortXAetherPlayer!
+    static var builtFeatures: [String] { ["DolbyVisionStillReshaping"] }
+    var scrubEnabled = false
+    func scrubImage(at seconds: Double) async -> CGImage? { nil }
     init() throws { Self.latest = self }
     let view = NSView()
     var onState: ((VortXAetherState) -> Void)?

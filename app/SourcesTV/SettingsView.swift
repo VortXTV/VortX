@@ -709,6 +709,9 @@ struct SettingsView: View {
             choiceRow(String(localized: "Player engine"), PlayerEngineRouter.offeredOverrides.map { ($0.rawValue, $0.label) }, selection: $playerEngine)
             Text("Auto plays HLS and Dolby Vision through AVPlayer (AirPlay and Picture in Picture), with the full player controls, and uses the built-in libmpv player for torrents, MKV, and anything AVPlayer cannot open. If a stream will not start, choose Always libmpv.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            #if VORTX_AETHER_ENGINE
+            AetherPlaybackOptions()
+            #endif
             choiceRow(String(localized: "Dolby Vision for MKV (Beta)"), [("0", "Off"), ("1", "On")],
                       selection: dvRemuxSelection)
             Text("Plays Dolby Vision .mkv from debrid via an in-app remux. Experimental; falls back automatically if it fails.")

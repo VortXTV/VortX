@@ -64,6 +64,14 @@ enum SubtitleFileFetcher {
     var sidecars: [URL] = []
     var selections: [Int] = []
     var publishDuringStop = false
+    var scrubRequests: [Double] = []
+    var deliverScrub: ((NSImage) -> Void)?
+    func requestScrubImage(at seconds: Double, current: @escaping () -> Bool,
+                           completion: @escaping (NSImage) -> Void) {
+        guard current() else { return }
+        scrubRequests.append(seconds)
+        deliverScrub = completion
+    }
     static func makePlayer() throws -> any VortXAetherBridging { FakeAetherBridge() }
     let view = NSView()
     var onState: ((VortXAetherBridgeState, String?) -> Void)?
@@ -211,6 +219,24 @@ enum SubtitleFileFetcher {
         return completion
     }
     static func main() async {
+        do {
+            let (controller, fake) = fresh()
+            var deliveries = 0
+            func ask(_ time: Double) {
+                controller.requestScrubImage(at: time, current: { true }) { _ in deliveries += 1 }
+            }
+            ask(4)
+            fake.onFirstFrame?()
+            controller.captureFrameJPEGData(maxWidth: 480) { precondition($0 == nil) }
+            ask(5)
+            check(fake.scrubRequests == [5], "scrub requests require a first frame and never run from automatic captures")
+            let result = NSImage(size: NSSize(width: 8, height: 8))
+            fake.deliverScrub?(result)
+            ask(6)
+            controller.invalidateLoadToken()
+            fake.deliverScrub?(result)
+            check(deliveries == 1, "a delayed local scrub image cannot escape its player mount")
+        }
         do {
             VXProbe.enabled = true
             var ms: UInt64 = 0

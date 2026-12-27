@@ -37,9 +37,48 @@ public let VortXAetherBridgeErrorDomain = "VortXAetherBridge"
 
 #if os(macOS)
 public typealias VortXAetherBridgeView = NSView
+public typealias VortXAetherBridgeImage = NSImage
 #else
 public typealias VortXAetherBridgeView = UIView
+public typealias VortXAetherBridgeImage = UIImage
 #endif
+
+/// Both sides interpret the actual kit's component names and device preferences the same way.
+/// No AetherEngine type or compile-time assumption crosses the runtime framework boundary.
+struct VortXAetherFeatures: Sendable {
+    static let pictureKey = "vortx.aether.profile7"
+    static let scrubKey = "vortx.aether.scrubStills"
+    static let curves = "DolbyVisionFelCurves"
+    static let dual = "DualLayerDolbyVision"
+    static let layouts = ["5.1.2", "5.1.4", "7.1.2", "7.1.4", "9.1.6"]
+
+    let hasCurves: Bool
+    let hasDualLayer: Bool
+    let hasStills: Bool
+    let trueHD: Bool
+    let dtsX: Bool
+
+    static var supportsSpatialAudio: Bool {
+        if #available(iOS 26, tvOS 26, macOS 26, *) { return true }
+        return false
+    }
+
+    init(_ names: [String], spatialAudio: Bool = VortXAetherFeatures.supportsSpatialAudio) {
+        hasCurves = names.contains(Self.curves)
+        hasDualLayer = names.contains(Self.dual)
+        hasStills = names.contains("DolbyVisionStillReshaping")
+        trueHD = spatialAudio && names.contains("TrueHDObjectAudio")
+        dtsX = spatialAudio && names.contains("DTSXObjectAudio")
+    }
+
+    // A kit that gains a decoder must obtain a fresh opt-in before rendering that codec.
+    var audioKey: String { "vortx.aether.layout." + (trueHD ? "truehd" : "") + (dtsX ? "dtsx" : "") }
+    var audioTitle: String? {
+        if trueHD && dtsX { return "TrueHD Atmos and DTS:X" }
+        if trueHD { return "TrueHD Atmos" }
+        return dtsX ? "DTS:X" : nil
+    }
+}
 
 /// Track dictionary keys for `audioTracks` / `subtitleTracks`.
 public enum VortXAetherBridgeTrackKey {
@@ -57,6 +96,11 @@ public enum VortXAetherBridgeTrackKey {
 public protocol VortXAetherBridging: NSObjectProtocol {
     /// A new player with its own engine, or the reason the engine could not start.
     static func makePlayer() throws -> VortXAetherBridging
+
+    /// Query the kit without constructing a player. Earlier kits expose neither selector.
+    @objc optional static func installedPlaybackFeatures() -> [String]
+    @objc optional func requestScrubImage(at seconds: Double, current: @escaping () -> Bool,
+                                         completion: @escaping (VortXAetherBridgeImage) -> Void)
 
     /// The view the engine presents into. Host it full screen; the engine swaps its layer per session.
     var view: VortXAetherBridgeView { get }

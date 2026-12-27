@@ -27,7 +27,83 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
                      origin: SeekEvent.Origin = .programmatic, target: Double = 120) {
         engine.send(.init(id: id, origin: origin, outcome: outcome, target: target))
     }
+    static func exerciseOptionalComponents() async throws {
+        let suite = "VortX.AetherTest." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            AetherEngine.builtFeatures = []
+        }
+        let all = AetherEngine.OptionalComponent.allCases.map(\.traitName)
+        AetherEngine.builtFeatures = Set(all)
+        let kit = try VortXAetherPlayer(preferences: defaults)
+        let engine = AetherEngine.latest!
+        let sample = URL(string: "https://example.invalid/demo.mkv")!
+        func open(live: Bool = false) async throws {
+            try await kit.load(url: sample, headers: ["X-Test": "1"], live: live, startPosition: 15,
+                               autoplay: false, audioDelaySeconds: 0.35)
+        }
+        let full = VortXAetherFeatures(all, spatialAudio: true)
+        let olderOS = VortXAetherFeatures(all, spatialAudio: false)
+        let standard = VortXAetherFeatures(["DolbyVisionFelCurves", "DTSXObjectAudio"], spatialAudio: true)
+        check(olderOS.audioTitle == nil && olderOS.hasCurves && olderOS.hasDualLayer,
+              "pre-26 systems keep eligible video features and hide object rendering")
+        check(standard.audioKey != full.audioKey && !standard.hasDualLayer,
+              "DTS:X approval never enables a newly installed TrueHD decoder")
+        try await open()
+        let original = engine.lastOptions
+        check(!original.preferDualLayerDolbyVision && !original.foldsDolbyVisionFEL
+              && original.objectAudioRendering == .off && !original.generatesBackgroundScrubPreviews,
+              "compiled options remain opt-in, even with upstream curves and background reads on by default")
+        check(!original.autoplay && original.httpHeaders == ["X-Test": "1"] && original.audioDelaySeconds == 0.35,
+              "Aether enhancements preserve load arguments")
+        defaults.set("DolbyVisionFelCurves", forKey: VortXAetherFeatures.pictureKey)
+        defaults.set(true, forKey: VortXAetherFeatures.scrubKey)
+        defaults.set("7.1.4", forKey: full.audioKey)
+        _ = await kit.scrubImage(at: 10)
+        check(engine.scrubRequests.isEmpty, "changing a preference cannot change the current load")
+        try await open()
+        check(engine.lastOptions.foldsDolbyVisionFEL && !engine.lastOptions.preferDualLayerDolbyVision,
+              "native FEL curves and dual-layer composition are separate choices")
+        if #available(macOS 26, *) {
+            check(engine.lastOptions.objectAudioRendering == .render(.l714) && engine.lastOptions.rendersDTSXObjectAudio,
+                  "the chosen speaker layout reaches the compiled object renderers")
+        } else {
+            check(engine.lastOptions.objectAudioRendering == .off, "old OS ignores persisted audio opt-in")
+        }
+        check(engine.scrubRequests.isEmpty, "an enabled scrub setting never starts an eager decode")
+        engine.supportsCacheBackedStills = false
+        _ = await kit.scrubImage(at: 20)
+        engine.supportsCacheBackedStills = true
+        _ = await kit.scrubImage(at: .nan)
+        _ = await kit.scrubImage(at: 21)
+        check(engine.scrubRequests == [21], "only a valid, cache-backed request reaches the decoder")
+        defaults.set("DualLayerDolbyVision", forKey: VortXAetherFeatures.pictureKey)
+        defaults.set("not a speaker layout", forKey: full.audioKey)
+        try await open()
+        check(engine.lastOptions.preferDualLayerDolbyVision && !engine.lastOptions.foldsDolbyVisionFEL
+              && engine.lastOptions.objectAudioRendering == .off, "full FEL is explicit and corrupt layouts fail closed")
+        try await open(live: true)
+        _ = await kit.scrubImage(at: 22)
+        check(!engine.lastOptions.preferDualLayerDolbyVision && !engine.lastOptions.foldsDolbyVisionFEL
+              && engine.lastOptions.objectAudioRendering == .off && engine.scrubRequests == [21],
+              "on-demand options do not alter live playback")
+        AetherEngine.builtFeatures = ["DTSXObjectAudio", "DolbyVisionFelCurves"]
+        defaults.set("5.1.2", forKey: standard.audioKey)
+        try await open()
+        _ = await kit.scrubImage(at: 23)
+        check(!engine.lastOptions.preferDualLayerDolbyVision && !engine.lastOptions.foldsDolbyVisionFEL
+              && engine.scrubRequests == [21], "missing traits ignore old preferences without switching modes")
+        if #available(macOS 26, *) {
+            check(engine.lastOptions.objectAudioRendering == .render(.l512), "a DTS:X-only build can render heights")
+        }
+        AetherEngine.builtFeatures = []
+        try await open()
+        check(engine.lastOptions.objectAudioRendering == .off, "a build without spatial traits cannot enable them")
+    }
+
     static func main() async throws {
+        try await exerciseOptionalComponents()
         let player = try VortXAetherPlayer(); let engine = AetherEngine.latest!
         var observed: [(UInt64, VortXAetherSeekPhase, Double, Double)] = []
         player.onSeekEvent = { observed.append(($0, $1, $2, $3)) }

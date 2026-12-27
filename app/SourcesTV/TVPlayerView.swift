@@ -15859,6 +15859,18 @@ struct TVPlayerView: View {
                                     sourceGeneration: sourceSwitchGeneration,
                                     episodeGeneration: episodeSwitchGeneration)
         }
+        #if VORTX_AETHER_ENGINE
+        if let aether = coordinator.player as? AetherEngineController, let load = aether.activeLoadToken {
+            scrubThumbnails.showAetherFallback(at: time, player: aether) { [weak aether] in
+                guard let aether, coordinator.player === aether, aether.activeLoadToken == load else { return false }
+                return !leftPlayback && !isCurrentLiveStream && isSeekable
+                    && !isTrailer && !loadFailed && !reconnecting && !switchingEpisode && hasStartedPlaying
+                    && !hasUncommittedIssuedMedia && !persistenceBlockedForExit
+                    && pendingAdvance == nil && supersededAdvance == nil && callbackBelongsToCommittedMedia(load)
+                    && assetSanityAttempt.isAccepted(owner: load) && playbackMutationTarget.stillOwnsCurrentContext(core: core)
+            }
+        }
+        #endif
     }
 
     private var trickplayLocalCacheKey: String {

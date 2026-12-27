@@ -9,7 +9,14 @@ public enum PlaybackState: Equatable { case idle, loading, playing, paused, seek
 public enum VideoFormat { case sdr, hdr10, hdr10Plus, hlg, dolbyVision }
 public enum VideoGravity { case resizeAspect, resizeAspectFill, resize }
 public enum AudioDelivery: String { case pcm }
+public enum SpatialSpeakerLayout: String { case l512 = "5.1.2", l514 = "5.1.4", l712 = "7.1.2", l714 = "7.1.4", l916 = "9.1.6" }
+public enum ObjectAudioRendering: Equatable { case off, render(SpatialSpeakerLayout) }
 public struct LoadOptions {
+    public var preferDualLayerDolbyVision = false
+    public var foldsDolbyVisionFEL = true
+    public var objectAudioRendering: ObjectAudioRendering = .off
+    public var rendersDTSXObjectAudio = true
+    public var generatesBackgroundScrubPreviews = true
     public var httpHeaders: [String:String] = [:]
     public var autoplay = true
     public var isLive = false
@@ -62,6 +69,21 @@ public final class AetherPlayerView: NSView {}
 }
 @MainActor public final class AetherEngine {
     public static var latest: AetherEngine!
+    public enum OptionalComponent: String, CaseIterable {
+        case dualLayerDolbyVision = "DualLayerDolbyVision", dolbyVisionFelCurves = "DolbyVisionFelCurves"
+        case dolbyVisionStillReshaping = "DolbyVisionStillReshaping"
+        case trueHDObjectAudio = "TrueHDObjectAudio", dtsxObjectAudio = "DTSXObjectAudio"
+        public var traitName: String { rawValue }
+        @MainActor public var isBuiltIn: Bool { AetherEngine.builtFeatures.contains(rawValue) }
+    }
+    public static var builtFeatures = Set<String>()
+    public private(set) var lastOptions = LoadOptions()
+    public var supportsCacheBackedStills = true
+    public private(set) var scrubRequests: [Double] = []
+    public func vodScrubThumbnail(atSeconds seconds: Double, maxWidth: Int) async -> CGImage? {
+        scrubRequests.append(seconds)
+        return nil
+    }
     public let clock = PlaybackClock()
     @Published public var state = PlaybackState.idle
     @Published public var duration = 0.0
@@ -100,6 +122,7 @@ public final class AetherPlayerView: NSView {}
     public init() throws { Self.latest = self }
     public func bind(view: AetherPlayerView) {}
     public func load(url: URL, startPosition: Double?, options: LoadOptions) async throws {
+        lastOptions = options
         audioDelaySeconds = options.audioDelaySeconds
         state = .loading; hasFirstFrameReadyForDisplay = false; clock.currentTime = startPosition ?? 0
     }

@@ -831,6 +831,21 @@ final class AetherEngineController: NSObject, PlayerEngine {
     var hardwareDecoding: Bool { true }
     func setAudioOutputMode(_ mode: AudioOutputMode) {}
 
+    /// Local, user-initiated requests stay separate from the periodic community capture path.
+    func requestScrubImage(at seconds: Double, current: @escaping () -> Bool,
+                           completion: @escaping (VortXAetherBridgeImage) -> Void) {
+        let generation = mount
+        let valid = { [weak self] in
+            guard let self else { return false }
+            return hasFirstFrame && ownsMount(generation) && current()
+        }
+        guard seconds.isFinite, seconds >= 0, valid() else { return }
+        player?.requestScrubImage?(at: seconds, current: valid) { image in
+            guard valid() else { return }
+            completion(image)
+        }
+    }
+
     func captureFrameJPEGData(maxWidth: CGFloat, completion: @escaping (Data?) -> Void) { completion(nil) }
     var hdrAvailable: Bool {
         guard activeLoadToken != nil, let player else { return false }

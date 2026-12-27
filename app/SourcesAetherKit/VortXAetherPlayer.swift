@@ -73,7 +73,15 @@ public final class VortXAetherPlayer {
     private var clockPublicationRevision = 0
     private var deferredSupersessionRevision: Int?
 
-    public init() throws {
+    static var builtFeatures: [String] {
+        AetherEngine.OptionalComponent.allCases.filter { $0.isBuiltIn }.map { $0.traitName }
+    }
+
+    private let preferences: UserDefaults
+    private(set) var scrubEnabled = false
+
+    public init(preferences: UserDefaults = .standard) throws {
+        self.preferences = preferences
         engine = try AetherEngine()
         let playerView = AetherPlayerView(frame: .zero)
         // A stable container keeps subtitle overlays above every native/software video-layer swap.
@@ -218,6 +226,20 @@ public final class VortXAetherPlayer {
         subtitleCanvas.present(images: [], ids: [], secondaryText: nil, videoSize: .zero, mode: sizeMode)
         publishSubtitle(nil)
         var options = LoadOptions()
+        let features = VortXAetherFeatures(Self.builtFeatures)
+        let mode = preferences.string(forKey: VortXAetherFeatures.pictureKey)
+        // Aether enables the curve fold by default in builds that include it.
+        options.foldsDolbyVisionFEL = !live && features.hasCurves && mode == VortXAetherFeatures.curves
+        options.preferDualLayerDolbyVision = !live && features.hasDualLayer && mode == VortXAetherFeatures.dual
+        if !live, features.audioTitle != nil,
+           let raw = preferences.string(forKey: features.audioKey),
+           VortXAetherFeatures.layouts.contains(raw), let layout = SpatialSpeakerLayout(rawValue: raw) {
+            options.objectAudioRendering = .render(layout)
+            options.rendersDTSXObjectAudio = features.dtsX
+        }
+        // VortX has custom controls. No background reader or AVKit I-frame playlist.
+        options.generatesBackgroundScrubPreviews = false
+        scrubEnabled = !live && features.hasStills && preferences.bool(forKey: VortXAetherFeatures.scrubKey)
         options.httpHeaders = headers ?? [:]
         options.autoplay = autoplay
         options.isLive = live
@@ -225,9 +247,15 @@ public final class VortXAetherPlayer {
         _ = try await engine.load(url: url, startPosition: startPosition, options: options)
     }
 
+    func scrubImage(at seconds: Double) async -> CGImage? {
+        guard scrubEnabled, seconds.isFinite, seconds >= 0, engine.supportsCacheBackedStills else { return nil }
+        return await engine.vodScrubThumbnail(atSeconds: seconds, maxWidth: 480)
+    }
+
     public func play() { engine.play() }
     public func pause() { engine.pause() }
     public func stop() {
+        scrubEnabled = false
         observationGeneration &+= 1
         isStopping = true
         #if os(iOS) || os(tvOS)

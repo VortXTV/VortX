@@ -18,6 +18,15 @@ enum AetherEngineLoader {
         return frameworkURL != nil && !loadFailed.withLock { $0 }
     }
 
+    /// Called only when the viewer explicitly opens Aether options. Reading Settings
+    /// or checking availability must not load this framework or start an engine.
+    @MainActor
+    static func playbackFeatures() -> VortXAetherFeatures? {
+        guard isSupported, let loaded = try? (playerClass ?? load()) else { return nil }
+        playerClass = loaded
+        return VortXAetherFeatures(loaded.installedPlaybackFeatures?() ?? [])
+    }
+
     /// A new player, loading the framework on first use. A framework that will not load, or an engine that will
     /// not start, retires the choice for this launch.
     @MainActor

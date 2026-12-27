@@ -1,0 +1,46 @@
+# Decoder evaluation only. This project has no app, signing or release configuration.
+# Review Dolby Vision licensing and the LibTrueHD notices before any distribution.
+name: VortXAetherLab
+configs:
+  Debug: debug
+packages:
+  AetherEngine:
+    url: https://github.com/superuser404notfound/AetherEngine
+    exactVersion: "7.85.0"
+    traits: [DolbyVisionFelCurves, DolbyVisionStillReshaping, DTSXObjectAudio, DualLayerDolbyVision, TrueHDObjectAudio]
+  FFmpegBuild:
+    url: https://github.com/superuser404notfound/FFmpegBuild
+    exactVersion: "4.2.2"
+  LibDovi:
+    url: https://github.com/superuser404notfound/LibDovi
+    exactVersion: "2.2.0"
+  SMBClient:
+    url: https://github.com/kishikawakatsumi/SMBClient
+    exactVersion: "0.3.1"
+  LibTrueHD:
+    url: https://github.com/superuser404notfound/LibTrueHD
+    exactVersion: "3.2.1"
+targets:
+  VortXAetherKit:
+    type: framework
+    platform: auto
+    supportedDestinations: [iOS, tvOS, macOS]
+    sources:
+      - path: SourcesAetherKit
+      - path: SourcesAetherBridge
+    dependencies:
+      - package: AetherEngine
+        product: AetherEngine
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: tv.vortx.lab.aetherkit
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+        TVOS_DEPLOYMENT_TARGET: "18.0"
+        MACOSX_DEPLOYMENT_TARGET: "15.0"
+        GENERATE_INFOPLIST_FILE: "YES"
+        BUILD_LIBRARY_FOR_DISTRIBUTION: "YES"
+        DEFINES_MODULE: "YES"
+        SWIFT_VERSION: "6.0"
+        SKIP_INSTALL: "YES"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"

@@ -935,6 +935,9 @@ struct iOSSettingsView: View {
             }
             Text("Auto plays HLS and Dolby Vision through AVPlayer (AirPlay and Picture in Picture) and uses the built-in libmpv player for torrents, MKV, and anything AVPlayer cannot open. If a stream will not start, choose Always libmpv.")
                 .font(.caption).foregroundStyle(.secondary)
+            #if VORTX_AETHER_ENGINE
+            AetherPlaybackOptions()
+            #endif
             Toggle("Dolby Vision for MKV (Beta)", isOn: dvRemuxBinding)
                 .tint(Theme.Palette.accent)
             Text("Plays Dolby Vision .mkv from debrid via an in-app remux. Experimental; falls back automatically if it fails.")
