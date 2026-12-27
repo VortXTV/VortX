@@ -300,7 +300,7 @@ private struct PlayerBrowseTile: View {
             (cell.row == .collection && snapshot.title(cell)?.id == snapshot.currentMovieID)
         let season = cell.row == .seasons ? snapshot.policy.seasons[cell.index] : nil
         let art = hidden ? nil : episode?.thumbnail ?? season.flatMap { snapshot.posters[$0] } ?? snapshot.title(cell)?.poster
-        let fallback = isEpisode || season != nil ? snapshot.meta.poster : nil
+        let fallback = isEpisode || season != nil || active ? snapshot.meta.poster : nil
         let shape = RoundedRectangle(cornerRadius: wide ? 12 : 8, style: .continuous)
         return VStack(alignment: .leading, spacing: wide ? 8 : 5) {
             ZStack {

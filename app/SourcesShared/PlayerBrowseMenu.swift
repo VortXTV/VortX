@@ -246,7 +246,7 @@ struct PlayerBrowseMenu {
             savedOrderProof = saved.proof
             collectionTitle = saved.name
             currentMovieID = saved.currentMovieID
-            collection = saved.movies
+            collection = PlayerBrowsePolicy.addingMoviePosters(to: saved.movies, from: result?.collection.parts ?? [])
             seedRemoteFocus()
             return
         }
@@ -261,6 +261,9 @@ struct PlayerBrowseMenu {
     }
 
     mutating func installSimilar(_ items: [MetaPreview]) {
+        if savedOrderProof != nil {
+            collection = PlayerBrowsePolicy.addingMoviePosters(to: collection, from: items)
+        }
         var seen = Set([meta.libraryId, currentMovieID, imdb].compactMap { $0 })
         seen.formUnion(collection.map(\.id))
         similar = PlayerBrowsePolicy.related(items, excluding: seen, type: meta.type)

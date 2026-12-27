@@ -14,7 +14,8 @@ episode_test_dir=$(mktemp -d app/build/episode-source-isolation.XXXXXX)
 xcrun swiftc --version
 sed -n '/^struct MetaPreview:/,/^}$/p' app/SourcesShared/Addon.swift > "$episode_test_dir/MetaPreview.swift"
 xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
-  "$episode_test_dir/MetaPreview.swift" app/SourcesShared/PlayerBrowsePolicy.swift app/Tests/PlayerBrowsePolicyTests.swift \
+  "$episode_test_dir/MetaPreview.swift" app/SourcesShared/ArtworkFallbackPolicy.swift \
+  app/SourcesShared/PlayerBrowsePolicy.swift app/Tests/PlayerBrowsePolicyTests.swift \
   -o "$episode_test_dir/player-browser"
 "$episode_test_dir/player-browser"
 # Read-only saved movie list. Compile the genuine register and authority models against the
@@ -33,7 +34,8 @@ xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -wa
 } > "$episode_test_dir/PlayerSavedOrderHost.swift"
 xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
   "$episode_test_dir/MetaPreview.swift" "$episode_test_dir/PlayerSavedOrderHost.swift" \
-  app/SourcesShared/PlayerBrowsePolicy.swift app/SourcesShared/PlaybackTitleQueuePolicy.swift \
+  app/SourcesShared/ArtworkFallbackPolicy.swift app/SourcesShared/PlayerBrowsePolicy.swift \
+  app/SourcesShared/PlaybackTitleQueuePolicy.swift \
   app/SourcesShared/VortxNativeHostFieldMutation.swift app/SourcesShared/VortxNativePlaylist.swift \
   app/SourcesShared/PlayerSavedOrder.swift app/Tests/PlayerSavedOrderTests.swift \
   -o "$episode_test_dir/player-saved-order"

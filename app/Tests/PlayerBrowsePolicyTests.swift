@@ -99,6 +99,24 @@ import Foundation
         precondition(Policy.related(mixed, excluding: ["tmdb:1"], type: "series") == [typedFilm, pool[1]])
         precondition(Policy.related([shortFilm, typedShow, pool[1]], excluding: [typedFilm.id], type: "movie")
             == [typedShow, pool[1]])
+        func art(_ item: MetaPreview, _ filename: String) -> MetaPreview {
+            .init(id: item.id, type: item.type, name: "Different title", poster: "https://images.invalid/" + filename,
+                  posterShape: nil, popularity: nil)
+        }
+        let saved = [pool[2], typedFilm, pool[1]]
+        let relative = MetaPreview(id: shortFilm.id, type: "movie", name: "Broken", poster: "/missing.jpg",
+                                   posterShape: nil, popularity: nil)
+        let nonWeb = MetaPreview(id: pool[1].id, type: "movie", name: "Local", poster: "file:///poster.jpg",
+                                 posterShape: nil, popularity: nil)
+        let posters = Policy.addingMoviePosters(to: saved, from: [
+            relative, nonWeb, art(shortShow, "not-a-film"), art(shortFilm, "first"), art(typedFilm, "another"),
+            art(entry("tmdb:tv:2", "series"), "wrong-kind"), art(pool[3], "not-on-list")
+        ])
+        precondition(posters.map(\.id) == saved.map(\.id) && posters.map(\.name) == saved.map(\.name))
+        precondition(posters.map(\.poster) == [nil, "https://images.invalid/first", nil])
+        let enriched = Policy.addingMoviePosters(to: posters, from: [art(typedFilm, "later"), art(pool[1], "second")])
+        precondition(enriched.map(\.poster) == [nil, "https://images.invalid/first", "https://images.invalid/second"])
+        precondition(Policy.addingMoviePosters(to: [shortShow], from: [art(shortFilm, "film")]) == [shortShow])
         let duplicates = Policy(ordered: items + [items[0]], current: "1:2", watched: [], protect: true, now: now)
         precondition(duplicates.episodes.count == 4 && duplicates.episodes.first?.id == "1:2")
         precondition(Policy.teaser("One two  three\nfour five six") == "One two three four five…")

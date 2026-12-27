@@ -79,6 +79,32 @@ struct PlayerBrowsePolicy {
         return "tmdb:\(kind):\(number)"
     }
 
+    /// Saved orders keep only titles and IDs. Reuse already returned movie artwork
+    /// without changing a card's identity or looking up each entry separately.
+    static func addingMoviePosters(to movies: [MetaPreview], from candidates: [MetaPreview]) -> [MetaPreview] {
+        guard !candidates.isEmpty else { return movies }
+        var missing = Set<String>()
+        for movie in movies where movie.type == "movie" && movie.poster == nil && publicID(movie.id, type: "movie") {
+            missing.insert(comparisonID(movie.id, type: "movie"))
+        }
+        guard !missing.isEmpty else { return movies }
+        var posters = [String: String]()
+        for item in candidates where item.type == "movie" && item.id.utf8.count <= 32 {
+            let key = comparisonID(item.id, type: "movie")
+            guard missing.contains(key), let url = ArtworkFallbackPolicy.candidates([item.poster]).first else { continue }
+            posters[key] = url
+            missing.remove(key)
+            if missing.isEmpty { break }
+        }
+        guard !posters.isEmpty else { return movies }
+        return movies.map { item in
+            guard item.type == "movie", item.poster == nil,
+                  let poster = posters[comparisonID(item.id, type: "movie")] else { return item }
+            return MetaPreview(id: item.id, type: item.type, name: item.name, poster: poster,
+                               posterShape: item.posterShape, popularity: item.popularity)
+        }
+    }
+
     static func related(_ items: [MetaPreview], excluding excluded: Set<String>, type: String) -> [MetaPreview] {
         var seen = Set(excluded.map { comparisonID($0, type: type) })
         var results = [MetaPreview]()
