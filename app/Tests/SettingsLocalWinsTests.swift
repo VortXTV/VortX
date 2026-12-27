@@ -96,6 +96,10 @@ func testValuesEqual() {
 // MARK: - 2. SettingsDirtyKeys: the differ (only USER-facing syncable keys are tracked)
 
 func testDifferTracksOnlySyncableChanges() {
+    let layout = "vortx.local.homeLayout.v1.opaque"
+    expect(!SettingsBackup.isSyncable(layout), "profile Home layout stays out of account sync")
+    expect(SettingsBackup.fileDomain([layout: Data([1])], badgeOwnerPrefix: nil).isEmpty,
+           "folder names stay out of file backups")
     let imported = "vortx.localTheme.v1.account.profile"
     expect(!SettingsBackup.isSyncable(imported), "imported palettes stay out of backups and sync")
     let importedChanges = SettingsDirtyKeys.changedSyncableKeys(from: [:], to: [imported: "local"], isSyncable: SettingsBackup.isSyncable)

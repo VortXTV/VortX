@@ -145,7 +145,7 @@ struct PlayerBrowserView: View {
     private func rail(_ row: Row, _ heading: String, _ count: Int, _ snapshot: PlayerBrowseMenu,
                       viewport: CGFloat = 0) -> some View {
         let active = snapshot.policy.focus.flatMap { $0.row == row ? $0 : nil }
-        let first = row == .episodes ? snapshot.policy.episodeStart : nil
+        let first = row == .episodes ? snapshot.policy.episodeStart : (row == .collection ? snapshot.movieStart : nil)
         // Allow Next to lead the row even when it's the last episode.
         let trailing = max(inset(snapshot), viewport - inset(snapshot) - PlayerBrowseTile.episodeWidth(remote: snapshot.remote))
         return VStack(alignment: .leading, spacing: 8) {
@@ -182,7 +182,7 @@ struct PlayerBrowserView: View {
                     }
                 }
                 .onValueChange(of: snapshot.policy.seasonJump) { _ in
-                    guard let first else { return }
+                    guard row == .episodes, let first else { return }
                     horizontal.scrollTo(Cell(row: .episodes, index: first), anchor: .leading)
                 }
             }
@@ -244,8 +244,11 @@ struct PlayerBrowserView: View {
         let type = snapshot.meta.type
         let id = snapshot.id
         let current: @MainActor @Sendable () -> Bool = { active(id) }
+        let local = type == "movie" ? FilmWatchOrders.bundled : nil
+        let guide = local?.match(type: type, ids: [key, snapshot.meta.libraryId])
         let imdb: String?
-        if key.hasPrefix("tt") { imdb = key }
+        if let guide { imdb = guide.current.imdb }
+        else if key.hasPrefix("tt") { imdb = key }
         else { imdb = await TMDBClient.imdbID(forCatalogID: key, type: type, recommendation: current) }
         guard active(id) else { return }
         menu?.imdb = imdb
@@ -255,15 +258,15 @@ struct PlayerBrowserView: View {
             // Resolve one first row before recommendations appear. A late collection must never
             // replace a focused row or move its remote selection.
             var collection: TMDBClient.CollectionChronology?
-            if let imdb {
+            if guide == nil, let imdb {
                 collection = await TMDBClient.movieCollectionChronology(imdbID: imdb, type: type)
                 guard active(id) else { return }
             }
-            let tmdb = collection.map { "tmdb:\($0.currentTMDBID)" }
+            let tmdb = guide.map { "tmdb:\($0.current.tmdb)" } ?? collection.map { "tmdb:\($0.currentTMDBID)" }
             let aliases = [snapshot.meta.libraryId, key, imdb, tmdb].compactMap { $0 }
             let saved = await PlayerSavedOrder.load(matching: aliases)
             guard active(id) else { return }
-            menu?.installCollection(collection, saved: saved)
+            menu?.installCollection(collection, saved: saved, guide: guide)
         }
         let items = await recommendations + similar
         guard active(id) else { return }
@@ -317,6 +320,11 @@ private struct PlayerBrowseTile: View {
                         .padding(.horizontal, 7).padding(.vertical, 4)
                         .background(Color.black.opacity(0.85), in: Capsule())
                         .padding(7).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                }
+                if snapshot.filmWatched(cell) {
+                    Image(systemName: "checkmark.circle.fill").font(.caption)
+                        .padding(7).background(Color.black.opacity(0.8), in: Circle())
+                        .padding(7).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
                 if active {
                     Image(systemName: "play.fill").font(.caption)

@@ -1,5 +1,9 @@
 package com.vortx.android.ui.tv
 
+import com.vortx.android.home.HomeLayout
+import com.vortx.android.ui.homeFolderReturnIndex
+import com.vortx.android.ui.homeRowsWithFolders
+import com.vortx.android.ui.homeRowsWithHub
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
@@ -87,6 +91,22 @@ class TvHomeFocusRecoveryTest {
 
         assertEquals(TvHomeFocusKey("continue", MediaType.MOVIE, "first"), recovery?.key)
         assertEquals(0, recovery?.itemIndex)
+    }
+
+    @Test
+    fun `closing folder restores the wall header after a rail and deduplicated poster grid`() {
+        val progress = Catalog("continue", "Continue", listOf(movie("start")))
+        val grid = Catalog("public", "Movies", listOf(movie("first"), movie("first"), movie("second")))
+        val nested = Catalog("inside", "Inside", listOf(movie("feature")))
+        val id = HomeLayout.folderKey("folder")
+        val layout = HomeLayout().group(id, "Weekend", listOf(HomeLayout.rowKey(nested.id)))
+        val base = homeRowsWithHub(listOf(progress, grid, nested), null)
+        for (expanded in listOf(id, null)) {
+            val rows = homeRowsWithFolders(base, layout, expanded)
+            val index = requireNotNull(homeFolderReturnIndex(rows, id))
+            assertEquals(2, index)
+            assertEquals(4, tvFolderWallIndex(rows, index))
+        }
     }
 
     private fun movie(id: String) = MetaItem(id = id, type = MediaType.MOVIE, name = id)

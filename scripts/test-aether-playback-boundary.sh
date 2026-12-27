@@ -35,7 +35,7 @@ mkdir -p "$build_dir"
 swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -num-threads 1 \
   -parse-as-library -D VORTX_AETHER_ENGINE \
   app/SourcesAetherBridge/VortXAetherBridging.swift \
-  app/Sources/Player/PlaybackMetadataFacts.swift \
+  app/Sources/Player/PlaybackMetadataFacts.swift app/Sources/Player/PlaybackInfo.swift \
   app/Sources/Player/AetherEngine/AetherPlaybackTrace.swift \
   app/Sources/Player/AetherEngine/AetherEngineController.swift \
   app/Tests/AetherSubtitleControllerFixtures.swift \
@@ -49,7 +49,7 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -n
 swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -num-threads 1 \
   -parse-as-library -D VORTX_AETHER_ENGINE \
   app/SourcesAetherBridge/VortXAetherBridging.swift \
-  app/Sources/Player/PlaybackMetadataFacts.swift \
+  app/Sources/Player/PlaybackMetadataFacts.swift app/Sources/Player/PlaybackInfo.swift \
   app/Sources/Player/AetherEngine/AetherPlaybackTrace.swift \
   app/Sources/Player/AetherEngine/AetherEngineController.swift \
   app/Tests/AetherSubtitleControllerFixtures.swift \

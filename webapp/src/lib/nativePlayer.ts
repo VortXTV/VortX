@@ -1,5 +1,7 @@
 import type { PlayerBrowse } from "./playerBrowse";
 import { mountPlayerBrowser } from "./playerBrowseView";
+import { infoKey, openInfo } from "./playbackInfo";
+import { nativeInfo } from "./nativePlaybackInfo";
 import { el, escapeHtml } from "./dom";
 import { captureProgressAdmission, cwPosition, recordProgress } from "./store";
 import {
@@ -77,8 +79,10 @@ let offKeySeek: (() => void) | null = null;
 let wiredHost: HTMLElement | null = null;
 let gamepadHandler: ((event: ControllerInputEvent) => boolean) | null = null;
 let browser: ReturnType<typeof mountPlayerBrowser> | undefined;
+let info: ReturnType<typeof openInfo> | undefined;
 
 export function dismissNativeBrowser() {
+  if (info) { info.dismiss(); return true; }
   return browser?.dismiss() ?? false;
 }
 
@@ -108,6 +112,7 @@ function render(host: HTMLElement, title: string, hasNextEpisode: boolean, canBr
       ${hasNextEpisode ? `<button data-native-action="next" aria-label="Next episode" aria-keyshortcuts="N" title="Next episode (N)">Next episode</button>` : ""}
       <span style="${TIME_TEXT_STYLE}"><span data-native-position>0:00</span> /</span>
       <button type="button" data-native-action="time-label" title="${escapeHtml(TIME_LABEL_COPY.LABEL_HINT)}">0:00</button>
+      <button type="button" data-native-action="info" hidden aria-keyshortcuts="I" title="Playback info (I)">Playback info</button>
       <span data-native-clock role="timer" aria-live="off" style="${TIME_TEXT_STYLE}" hidden></span>
     </div>
     ${canBrowse ? `<button type="button" class="pb-sources-btn" id="pl-sources" aria-haspopup="dialog">Sources</button>
@@ -191,7 +196,7 @@ function revealChrome(host: HTMLElement): void {
   if (!autoHide || paused || status) return;
   const mounted = captureMount(host);
   hideTimer = setTimeout(() => {
-    if (!mounted() || browser?.panel()) return;
+    if (!mounted() || browser?.panel() || info) return;
     hideTimer = null;
     setChromeHidden(host, true);
   }, HIDE_AFTER_MS);
@@ -212,6 +217,7 @@ function stopMonitoring(): void {
 }
 
 function teardown(): void {
+  info?.dismiss(false);
   browser?.dispose();
   browser = undefined;
   gamepadHandler = null;
@@ -280,6 +286,8 @@ function isNativeControlTarget(target: EventTarget | null): boolean {
 
 /** A session that stopped on screen keeps one working control: Back, which closes the player. */
 function wireBackOnly(host: HTMLElement, ownsPlayback?: () => boolean): void {
+  const infoButton = host.querySelector<HTMLElement>('[data-native-action="info"]');
+  if (infoButton) infoButton.hidden = true;
   const mounted = captureMount(host);
   wiredHost = host;
   host.onclick = (event) => {
@@ -291,7 +299,7 @@ function wireBackOnly(host: HTMLElement, ownsPlayback?: () => boolean): void {
 }
 
 function wireControls(host: HTMLElement, mounted: () => boolean, current: () => boolean,
-  seekBy: (seconds: number) => void, onNextEpisode?: () => void): void {
+  seekBy: (seconds: number) => void, showInfo: () => void, onNextEpisode?: () => void): void {
   wiredHost = host;
   host.onclick = (event) => {
     if (!mounted()) return;
@@ -299,6 +307,7 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
       .nativeAction;
     if (action === "close") void closeNative();
     else if (!current()) return;
+    else if (action === "info") showInfo();
     else if (action === "pause") void togglePause(host, current);
     else if (action === "back10") seekBy(-SEEK_STEP_SECONDS);
     else if (action === "fwd10") seekBy(SEEK_STEP_SECONDS);
@@ -352,15 +361,22 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
   };
   keyHandler = (event: KeyboardEvent) => {
     if (!mounted() || event.defaultPrevented || editingKey(event)) return;
-    if (browser?.key(event)) {
+    if (info?.key(event) || (!info && browser?.key(event))) {
       event.preventDefault();
       event.stopImmediatePropagation();
       return;
     }
-    if (browser?.panel()) return;
+    if (info || browser?.panel()) return;
     const isEscape = event.key === "Escape" || event.code === "Escape";
     revealChrome(host);
-    if (modified(event) || (!isEscape && !allowed(event))) return;
+    if (modified(event)) return;
+    if (infoKey(event) || (event.key.toLowerCase() === "i" || event.code === "KeyI") && allowed(event)) {
+      if (!event.repeat) showInfo();
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (!isEscape && !allowed(event)) return;
     const shortcut = keyboardShortcutKey(event);
     if (event.repeat && discrete.has(shortcut)) return;
     let handled = true;
@@ -434,6 +450,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const advanceTo = (start: (current: () => boolean) => void) => {
     if (!canAdvance()) return;
     requestedNext = true;
+    info?.dismiss(false);
     start(current);
   };
   const advance = () => { if (options.onNextEpisode) advanceTo(options.onNextEpisode); };
@@ -449,11 +466,26 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     if (!canControl()) return;
     nearEnd = null;
     seekRevision++;
+    info?.update(nativeInfo());
     transferTime = undefined;
     seeksPending++;
     void seekNative(seconds).finally(() => { seeksPending--; });
   };
-  wireControls(host, ownsControls, canControl, seekBy, options.onNextEpisode ? advance : undefined);
+  let refresh: (() => void) | undefined;
+  const showInfo = () => {
+    if (!canControl() || browser?.panel() || document.hidden) return;
+    if (info) return info.dismiss();
+    revealChrome(host);
+    info = openInfo(host, nativeInfo(), restore => {
+      info = undefined;
+      if (restore && ownsControls()) {
+        host.querySelector<HTMLElement>('[data-native-action="info"]')?.focus({ preventScroll: true });
+        revealChrome(host);
+      }
+    });
+    refresh?.();
+  };
+  wireControls(host, ownsControls, canControl, seekBy, showInfo, options.onNextEpisode ? advance : undefined);
   clockStyle = clockStyleFor();
   renderTime(host);
   renderClock(host);
@@ -479,12 +511,14 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     return;
   }
   playbackCurrent = captureNativePlayback();
+  const infoButton = host.querySelector<HTMLElement>('[data-native-action="info"]');
+  if (infoButton) infoButton.hidden = false;
   const browse = options.browse;
   if (browse) browser = mountPlayerBrowser(host, {
     ...browse,
     play: video => advanceTo(alive => browse.play(video, alive)),
   }, {
-    allowed: canControl, seconds: () => transferTime ?? initialTime, show: () => revealChrome(host),
+    allowed: () => !info && canControl(), seconds: () => transferTime ?? initialTime, show: () => revealChrome(host),
   });
   setStatus(host, "");
   autoHide = true;
@@ -492,7 +526,9 @@ export async function playNative(stream: Stream, title: string, options: NativeP
 
   if (options.canControl) gamepadHandler = ({ action, repeat, multiplier }) => {
     if (!canControl() || document.hidden || isTypingTarget(document.activeElement)) return false;
+    if (info) return info.gamepad(action, repeat);
     if (browser?.panel()) return browser.gamepad({ action, repeat });
+    if (!repeat && action === "info") { showInfo(); return true; }
     if (!repeat && action === "sources" && browser) return browser.open("sources", true);
     if (!repeat && action === "moveDown" && browser &&
         host.querySelector(".native-transport")?.contains(document.activeElement)) return browser.open("titles", true);
@@ -527,6 +563,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     if (retired || mine !== session) return false;
     if (current() && (requestedNext || options.canControl?.() !== false)) return true;
     retired = true;
+    info?.dismiss(false);
     stopMonitoring();
     return false;
   };
@@ -558,20 +595,26 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       revealChrome(host);
     }
   };
-  statusTimer = setInterval(async () => {
+  const pollStatus = async () => {
     if (!ownsMonitor() || seeksPending > 0) return;
     // An invoke cannot be cancelled. Discard its late reply without piling more calls behind it.
     if (pending) {
       pending.expired = true;
+      info?.update(nativeInfo());
       missed();
       return;
     }
     const poll = { expired: false, revision: seekRevision };
     pending = poll;
     const requestedAt = performance.now();
-    const status = await nativeStatus().catch(() => null);
+    const panel = !document.hidden && canControl() ? info : undefined;
+    const status = await nativeStatus(!!panel).catch(() => null);
     pending = null;
     if (!ownsMonitor() || poll.expired || poll.revision !== seekRevision) return;
+    if (panel && panel === info && !document.hidden && canControl()) {
+      panel.update(nativeInfo(status?.state === "playing" && performance.now() - requestedAt < STATUS_POLL_MS
+        ? status.details : undefined));
+    }
     if (!status || performance.now() - requestedAt >= STATUS_POLL_MS) {
       missed();
       return;
@@ -600,5 +643,14 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     // A manual Next may still be fetching. Only this session's natural end carries it over.
     if (status.reason === "eof") nextGeneration = session;
     if (finished && !requestedNext) void stopped.then(advance);
-  }, STATUS_POLL_MS);
+  };
+  // The existing single-flight monitor owns all native samples, even when the panel is open.
+  refresh = () => {
+    if (pending || statusTimer === null) return;
+    // A press just before the scheduled tick must still get a full response window.
+    clearInterval(statusTimer);
+    statusTimer = setInterval(pollStatus, STATUS_POLL_MS);
+    void pollStatus();
+  };
+  statusTimer = setInterval(pollStatus, STATUS_POLL_MS);
 }

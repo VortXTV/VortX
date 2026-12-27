@@ -24,8 +24,10 @@ export function firstPerAddon(rows: SourceRow[], count: number): SourceRow[] {
   });
 }
 
-export function paginateSourceRows(rows: readonly SourceRow[], requestedPage: number, pageSize = 40) {
-  const size = Number.isFinite(pageSize) ? Math.max(1, Math.floor(pageSize)) : 40;
+const PAGE_SIZE = 40;
+
+export function paginateSourceRows(rows: readonly SourceRow[], requestedPage: number, pageSize = PAGE_SIZE) {
+  const size = Number.isFinite(pageSize) ? Math.max(1, Math.floor(pageSize)) : PAGE_SIZE;
   const total = rows.length;
   const pageCount = Math.max(1, Math.ceil(total / size));
   const page = Number.isFinite(requestedPage)
@@ -34,6 +36,21 @@ export function paginateSourceRows(rows: readonly SourceRow[], requestedPage: nu
   const visible = rows.slice(start, start + size);
   return { rows: visible, page, pageCount, total,
     first: total === 0 ? 0 : start + 1, last: total === 0 ? 0 : start + visible.length };
+}
+
+function focusedPosition(rows: readonly SourceRow[], sections: SourceRow[][], focused: Stream): number {
+  const position = rows.findIndex(row => row.stream === focused);
+  if (position >= 0) return position;
+  // With Top 3, a revealed match travels with its installation's last numbered row
+  // in this section. A split list can also have three entries from it in the other section.
+  for (const section of sections) {
+    const match = section.find(row => row.stream === focused);
+    if (!match) continue;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].group === match.group && section.includes(rows[i])) return i;
+    }
+  }
+  return -1;
 }
 
 export interface AddonWindow {
@@ -45,13 +62,33 @@ export interface AddonWindow {
   fewer?: () => SourceRow;
 }
 
-/** Keep the global page fixed. Each visible installation can reveal its next matches in the
- *  current sort order. The two split sections have independent cursors, even on the same page. */
+/** Each visible installation can reveal its next matches without changing the numbered page.
+ *  The two split sections have independent cursors, even on the same page. */
 export class SourcePage {
-  readonly index: number;
+  private index: number;
   private readonly offsets = [new WeakMap<StreamGroup, number>(), new WeakMap<StreamGroup, number>()];
 
   constructor(index = 0) { this.index = index; }
+
+  /** Follow a focused file only after a provider update, in the new filtered and sorted order.
+   *  An expanded installation may already show that file outside the numbered page. */
+  project(rows: readonly SourceRow[], visible: readonly RankedGroup[], installs: readonly StreamGroup[],
+    sections: [SourceRow[], SourceRow[]], focused?: Stream) {
+    const page = paginateSourceRows(rows, this.index);
+    const expanded = this.expand(visible, installs, sections, page.rows);
+    if (focused && page.pageCount > 1 && !expanded.rows.some(row => row.stream === focused)) {
+      const position = focusedPosition(rows, sections, focused);
+      if (position >= 0) {
+        const next = paginateSourceRows(rows, Math.floor(position / PAGE_SIZE));
+        const matches = this.expand(visible, installs, sections, next.rows);
+        if (matches.rows.some(row => row.stream === focused)) {
+          this.index = next.page;
+          return { page: next, expanded: matches };
+        }
+      }
+    }
+    return { page, expanded };
+  }
 
   expand(visible: readonly RankedGroup[], installs: readonly StreamGroup[],
     sections: [SourceRow[], SourceRow[]], base: readonly SourceRow[]) {

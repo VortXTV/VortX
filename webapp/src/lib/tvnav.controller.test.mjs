@@ -186,3 +186,39 @@ test("on a TV, back from Home leaves for the launcher like the remote", async ()
   assert.deepEqual(exits, ["platformBack"]);
   delete globalThis.window.webOS;
 });
+
+test("Home Back dismisses the open layout and folder before leaving, and the D-pad can reach paste", () => {
+  reset();
+  const main = document.getElementById("main");
+  main.innerHTML = '<button id="edit-catalogs" aria-expanded="true">Home layout</button><textarea id="paste"></textarea><button id="home-folder-0" data-home-folder aria-expanded="true">Movies</button>';
+  const editor = document.getElementById("edit-catalogs"), folder = document.getElementById("home-folder-0");
+  const closed = [];
+  for (const button of [editor, folder]) button.addEventListener("click", () => {
+    closed.push(button.id);
+    button.setAttribute("aria-expanded", "false");
+  });
+  document.getElementById("paste").getBoundingClientRect = () => ({ left: 0, top: 40, right: 100, bottom: 80, width: 100, height: 40 });
+  editor.focus();
+  browser.controllerNavigate("moveDown");
+  assert.equal(focused(), "paste");
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.deepEqual(closed, ["edit-catalogs", "home-folder-0"]);
+});
+
+
+test("controller Back cancels badge edits and then closes preferences before leaving Settings", () => {
+  reset({ route: "settings" });
+  const main = document.getElementById("main");
+  main.innerHTML = '<div data-badge-editor><button data-badge-op="cancel">Cancel</button><button data-badge-op="done">Done</button></div>';
+  const cancel = main.querySelector('[data-badge-op="cancel"]'), done = main.querySelector('[data-badge-op="done"]');
+  cancel.addEventListener("click", () => { cancel.hidden = true; });
+  done.addEventListener("click", () => { main.querySelector("[data-badge-editor]").hidden = true; });
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.ok(cancel.hidden);
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.ok(main.querySelector("[data-badge-editor]").hidden);
+  assert.deepEqual(state.calls, []);
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.deepEqual(state.calls, ["navigate:home"]);
+});

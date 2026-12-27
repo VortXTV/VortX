@@ -43,7 +43,7 @@ registerHooks({ resolve(specifier, context, next) {
   // contract they import) resolve to their .ts source, as do the real controls the timing surface tests mount, the
   // real settings those controls read (which take the automatic timing default from the contract), and the TV
   // remote layer with its own imports, including the router and the link parser it reads.
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|preparedEpisodeVideo|usenetReleaseMemory|playerControls|playerBrowseView|playerBrowse|series|vortxLink|playerTiming|scrubFrames|router|settings|sourceBadges|sourceBadgeColours|themeFile|subtitleCues|subtitleFile|subtitleTiming|tvnav|captionStyle|viewerLocal|savedMoments|playbackSpeed|legacyCaptions|captionRenderer|profiles|store|liveGuide|nativeProfileEvents|watchHistoryDevice|skip|addon|seriesSubtitles|streamSubtitles)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|preparedEpisodeVideo|usenetReleaseMemory|playerControls|webPlaybackInfo|playerBrowseView|playerBrowse|filmOrder|series|vortxLink|playerTiming|scrubFrames|hostedPreview|router|settings|sourceBadges|sourceBadgeColours|themeFile|subtitleCues|subtitleFile|subtitleTiming|tvnav|captionStyle|viewerLocal|savedMoments|playbackSpeed|legacyCaptions|captionRenderer|profiles|store|liveGuide|nativeProfileEvents|watchHistoryDevice|skip|addon|seriesSubtitles|streamSubtitles)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   return next(specifier, context);
 } });
 class Video extends EventTarget {
@@ -479,6 +479,16 @@ test("the TV remote's BACK closes the ear bar, the line picker, the menu and the
       return event;
     };
     assert.equal(player.isPlayerOpen(), true);
+
+    const stage = surface.querySelector("#pl-stage");
+    for (const code of [461, 10009]) {
+      stage.dispatchEvent(keydown("Select"));
+      assert.ok(surface.querySelector(".pl-info")?.contains(dom.document.activeElement));
+      assert.equal(back(code).defaultPrevented, true);
+      assert.equal(surface.querySelector(".pl-info"), null);
+      assert.equal(dom.document.activeElement.id, "pl-stage", "OK on the picture returns to the picture");
+      assert.equal(player.isPlayerOpen(), true);
+    }
 
     surface.querySelector("#pl-subs-btn").click();
     row("R_TAP").click();
@@ -1252,4 +1262,21 @@ test("a protected source cannot post progress after losing its usable key while 
   f.video().dispatchEvent(new Event("ended"));
   assert.deepEqual(state.recorded, []);
   assert.equal(f.audit.sessions[0].closedCount, 1);
+});
+
+test("only the selected direct file passes its scrub target into the player", async () => {
+  try {
+    const preview = { path: "/movie/tt1111111", current: () => true };
+    const options = {
+      item: { id: "tt1111111", type: "movie", name: "Film" },
+      momentSource: () => ({ identity: "sample", current: () => true, preview }),
+      receiverEligible: () => true,
+      continuity: { current: () => true, automatic: () => true, measured() {}, audioChanged() {}, choose() {},
+        minimumHeight: null, minimumFloor: null },
+    };
+    await player.play("https://media.test/preview.mp4", "Selected", options);
+    assert.equal(state.controls.at(-1).ctx.momentSource?.preview, preview);
+    await player.play("https://media.test/preview.mp4", "Station", { ...options, live: true });
+    assert.equal(state.controls.at(-1).ctx.momentSource?.preview, undefined);
+  } finally { player.close(); }
 });

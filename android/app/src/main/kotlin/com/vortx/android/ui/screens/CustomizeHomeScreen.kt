@@ -51,6 +51,7 @@ import com.vortx.android.R
 import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeRailSurface
+import com.vortx.android.ui.components.HomeLayoutButton
 import com.vortx.android.ui.components.CatalogLayoutEditorState
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.components.catalogLayoutChangeMessage
@@ -67,6 +68,9 @@ fun CustomizeHomeScreen(
     preferences: HomeRailPreferences,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onAddons: (() -> Unit)? = null,
+    onImportedCollections: (() -> Unit)? = null,
+    onItem: ((com.vortx.android.model.MetaItem) -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     val layout by preferences.state.collectAsStateWithLifecycle()
@@ -123,6 +127,7 @@ fun CustomizeHomeScreen(
                 style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                 modifier = Modifier.padding(bottom = VortXTheme.spacing.sm),
             )
+            HomeLayoutButton(false, onAddons, onImportedCollections, existing = catalogs, onItem = onItem)
             PinnedContinueWatchingRow()
             if (taste != null) {
                 SurfaceCard(modifier = Modifier.fillMaxWidth()) {
@@ -255,7 +260,7 @@ private fun CatalogLayoutSection(editor: CatalogLayoutEditorState) {
             }
         }
         entries.forEachIndexed { index, entry ->
-            key(entry.key) { CatalogLayoutRow(editor, entry, index, isLast = index == entries.lastIndex) }
+            key(entry.localId) { CatalogLayoutRow(editor, entry, index, isLast = index == entries.lastIndex) }
         }
     }
 }

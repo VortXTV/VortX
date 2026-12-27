@@ -49,6 +49,8 @@ internal interface NativeXperienceCatalogGateway {
     fun preview(lease: Lease, document: XperienceCollections.Document, label: String,
         existing: Map<String, XperienceImportNamespace.Binding>, choices: Map<String, Choice?>,
         allowDefaults: Boolean = false): Result<Preview>
+    fun homeLayout(lease: Lease, checkActive: () -> Unit): Result<XperienceHomeLayout> =
+        Result.failure(IllegalStateException("Saved layout unavailable"))
     fun select(lease: Lease, collectionId: String, folderId: String, sourceIndex: Int): Result<Selection>
     suspend fun load(selection: Selection, consumer: XperienceCatalogConsumerID, skip: Int? = null): Result<Outcome>
 }
@@ -188,6 +190,16 @@ internal class NativeXperienceCatalogAccess(
             NativeXperienceCatalogGateway.Preview(Collections.unmodifiableList(rows), Collections.unmodifiableMap(bindings.toMap()))
         }
     }
+    override fun homeLayout(lease: NativeXperienceCatalogGateway.Lease, checkActive: () -> Unit): Result<XperienceHomeLayout> =
+        catalogResult {
+            val original = admitted(lease) { original, _, _ -> original }
+            val saved = checkNotNull(original.saved) { "Original saved import required" }
+            xperienceHomeLayout(saved.namespace, saved.document, saved.bindings, original.installed) {
+                checkActive()
+                if (!locallyCurrent(lease)) throw CancellationException("Original import retired")
+            }
+        }
+
     override fun select(lease: NativeXperienceCatalogGateway.Lease, collectionId: String, folderId: String,
         sourceIndex: Int): Result<NativeXperienceCatalogGateway.Selection> = catalogResult {
         admitted(lease) { original, _, _ ->

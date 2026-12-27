@@ -366,6 +366,7 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         activeRefind = nextAttempt; lateCancellation.cancel()
         check(await lateCancellation.value == nil && refinding && !failed && activeRefind == nextAttempt
             && successorReceipt.groups == result, "held cancelled refind cannot clear successor overlay or source receipt")
+        await watchedAdvance(owner: EpisodeSourceOwner(account: account), check: check)
         func source(_ path: String) -> String { try! String(contentsOfFile: path, encoding: .utf8) }
         func region(_ text: String, _ start: String, _ end: String) -> String {
             let tail = text.components(separatedBy: start).last!
@@ -477,7 +478,7 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         let player = source("app/Sources/PlayerScreen.swift")
         let admission = region(player, "private func goToEpisode(", "/// FIRST-FRAME COMMIT")
         check(!admission.contains("core.loadMeta") && admission.contains("EpisodeSourceCollection.$receipt.withValue") && admission.contains("sourceReceipt.groups ?? fallback"), "player admission consumes owned sources without shared detail mutation")
-        check(admission.range(of: "let issued = switchStream(")!.lowerBound < admission.range(of: "deferredEpisodeSourceHydration = sourceReceipt.groups == nil ? (meta: es.meta, owner: sourceOwner) : nil")!.lowerBound, "prepared command issues before alternative collection is scheduled")
+        check(admission.range(of: "let issued = switchStream(")!.lowerBound < admission.range(of: "deferredEpisodeSourceHydration = sourceReceipt.needsPanel ? (meta: es.meta, receipt: sourceReceipt) : nil")!.lowerBound, "prepared command issues before alternative collection is scheduled")
         check(!admission.contains("hydrateEpisodeSources(es.meta"), "alternative collection never races the incoming episode's cold open")
         for host in [player, tv] {
             let origin = region(host, "private var mountedOrigin:", "private var ownsWatchedRelease:")
@@ -561,11 +562,103 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         check(tvHome.contains("guard let fresh = preparedUpNextEntry") && tvHome.contains("fresh.choice == preparedChoice"),
               "same-owner late invalidation sends TV to Details with no stale presentation")
         let preparer = source("app/SourcesiOS/iOSNextEpisodePreparer.swift")
-        check(preparer.contains("sourceOwner.providers(seriesID: context.seriesID, videoID: video.id, preferring: choice)")
-            && tv.contains("sourceOwner.providers(seriesID: (curMeta ?? meta)?.libraryId, videoID: next.id, preferring: choice)"), "both preload lanes use the same exact-video native inventory as fallback")
+        check(preparer.contains("sourceOwner.automaticProviders(seriesID: context.seriesID, videoID: video.id, preferring: choice)")
+            && tv.contains("sourceOwner.automaticProviders(seriesID: (curMeta ?? meta)?.libraryId, videoID: next.id, preferring: choice)"),
+              "both preload lanes collect every eligible leg of the same exact-video watched installation")
         let explicitLines = (player + tv + ios + source("app/SourcesTV/TVEpisodePanel.swift")).components(separatedBy: "\n")
             .filter { $0.contains("for: ") && $0.contains("videoId:") }
         check(explicitLines.count == 10 && explicitLines.allSatisfy { $0.contains("libraryId:") }, "every owned explicit episode binding carries its exact library identity")
+    }
+
+    @MainActor static func watchedAdvance(owner: EpisodeSourceOwner, check: (Bool, String) -> Void) async {
+        let providers = ["0", "7", "1"].map { name in
+            EpisodeSourceProvider(source: .init(base: "https://fixture.invalid/" + name, name: name),
+                videoID: "E8", streamID: "E8", metadataID: name == "7" ? "TITLE" : nil,
+                matchesWatchedInstallation: name == "7")
+        }
+        let metadata: EpisodeSourceCollection.MetadataFetch = { source, title, episode, _ in
+            guard title == "TITLE", episode == "E8" else { return .failed }
+            do { try await Task.sleep(for: .milliseconds(15)) } catch { return .failed }
+            return .answered(statusCode: 200, group: .init(id: source.base, addon: source.name, streams: [.init(id: "embedded")]))
+        }
+        let handoff = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        let probe = FetchProbe()
+        let fetch: EpisodeSourceCollection.Fetch = { await probe.fetch($0, episode: $1, timeout: $2) }
+        let start = ProcessInfo.processInfo.systemUptime
+        let issued = await EpisodeSourceCollection.collect(seriesID: "TITLE", videoID: "E8", season: 1, episode: 8,
+            title: nil, providers: providers, wantedAddon: "7", deadline: start + 1,
+            isSignedIn: false, purpose: .advance(handoff), fetch: fetch, fetchMetadata: metadata, isCurrent: { owner.isCurrent })
+        let duration = ProcessInfo.processInfo.systemUptime - start
+        let requested = await probe.starts
+        print("Cold advance elapsedMs=\(duration * 1_000) streamRequests=\(requested.count)")
+        check(requested == ["7"] && issued?.map(\.addon) == ["7"],
+              "cold Next does not wait for an unrelated installation or an auxiliary provider")
+        check(issued?.first?.streams.map(\.id) == ["embedded", "E8"],
+              "the slower metadata leg still participates in exact-installation identity and ranking")
+        let panel = await EpisodeSourceCollection.collect(seriesID: "TITLE", videoID: "E8", season: 1, episode: 8,
+            title: nil, providers: providers, wantedAddon: "7", deadline: start + 1,
+            isSignedIn: false, purpose: .remaining(handoff), fetch: fetch, fetchMetadata: metadata, isCurrent: { owner.isCurrent })
+        check(panel?.map(\.addon) == ["0", "7", "1", "media"] && panel?[1] == issued?.first,
+              "manual picker restores the full registry order and auxiliary rows")
+        check(await probe.starts.sorted() == ["0", "1", "7"],
+              "the manual picker reuses the just-finished lookup without repeating its stream request")
+        let retry = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        func advance(_ inventory: [EpisodeSourceProvider], refind: Bool = false,
+                     fetch operation: @escaping EpisodeSourceCollection.Fetch) async -> [CoreStreamSourceGroup]? {
+            await EpisodeSourceCollection.collect(seriesID: "TITLE", videoID: "E8", season: 1, episode: 8,
+                title: nil, providers: inventory, wantedAddon: "7", deadline: ProcessInfo.processInfo.systemUptime + 1,
+                isSignedIn: false, purpose: .advance(retry), refind: refind, fetch: operation, fetchMetadata: metadata,
+                isCurrent: { owner.isCurrent })
+        }
+        guard let group = issued?.first else { return }
+        func seed(deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 1) {
+            retry.acceptWatched(group, seriesID: "TITLE", provider: providers[1], deadline: deadline)
+        }
+        func take(_ inventory: [EpisodeSourceProvider] = providers) -> CoreStreamSourceGroup? {
+            retry.takeWatched(seriesID: "TITLE", videoID: "E8", providers: inventory)
+        }
+        seed()
+        let fresh = await EpisodeSourceCollection.collect(seriesID: "TITLE", videoID: "E8", season: 1, episode: 8,
+            title: nil, providers: providers, wantedAddon: "7", deadline: ProcessInfo.processInfo.systemUptime + 1,
+            isSignedIn: false, purpose: .remaining(retry), refind: true, fetch: fetch, fetchMetadata: metadata, isCurrent: { owner.isCurrent })
+        check(await probe.starts.count == 6 && fresh == panel && take() == nil,
+              "explicit re-find bypasses and discards a pending reply")
+        seed(deadline: ProcessInfo.processInfo.systemUptime - 1)
+        check(take() == nil, "the original request deadline bounds reuse")
+        seed()
+        check(take([providers[0], providers[2]]) == nil && take() == nil,
+              "a withdrawn installation cannot reappear through a second handoff")
+        seed()
+        check(take(providers + [providers[1]]) == nil, "ambiguous installation identity prevents reuse")
+        seed()
+        check(retry.takeWatched(seriesID: "other", videoID: "E8", providers: providers) == nil,
+              "the same episode key in another series cannot borrow a reply")
+        seed()
+        check(retry.takeWatched(seriesID: "TITLE", videoID: "E7", providers: providers) == nil,
+              "the same series cannot borrow a different episode reply")
+        seed()
+        let unscoped = providers.map { record in
+            EpisodeSourceProvider(source: record.source, videoID: record.videoID, streamID: record.streamID,
+                                  metadataID: record.metadataID)
+        }
+        let broad = await advance(unscoped, fetch: fetch)
+        check(broad == panel && retry.groups == panel && !retry.needsPanel,
+              "legacy label-only advances retain the full inventory without a second fetch")
+        let streamOnly = EpisodeSourceProvider(source: providers[1].source, videoID: "E8", streamID: "E8",
+                                               metadataID: nil, matchesWatchedInstallation: true)
+        seed()
+        let failed = await advance([streamOnly], refind: true, fetch: { _, _, _ in .failed })
+        check(failed?.isEmpty == true && retry.groups?.isEmpty == true && take() == nil,
+              "a failed retry cannot hand off a stale first-attempt result")
+        seed()
+        CredentialScopeRegistry.shared.advance()
+        check(take() == nil, "a replacement credential invalidates the one-shot reply")
+        let attempts = await probe.starts
+        let retired = await EpisodeSourceCollection.collect(seriesID: "TITLE", videoID: "E8", season: 1, episode: 8,
+            title: nil, providers: providers, wantedAddon: "7", deadline: ProcessInfo.processInfo.systemUptime + 1,
+            isSignedIn: false, purpose: .advance(retry), fetch: fetch, fetchMetadata: metadata, isCurrent: { true })
+        check(await probe.starts == attempts && retired == nil,
+              "a retired advance cannot use an unrelated current scope to make a new request")
     }
 
     /// The remembered add-on is often an aggregator that answers after the shared batch (16 to 36 s in the

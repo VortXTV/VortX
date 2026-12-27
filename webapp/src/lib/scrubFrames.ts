@@ -1,23 +1,38 @@
+import { hostedFrames } from "./hostedPreview";
 import { observeOutput } from "./playerReceiver";
 import type { MomentSource } from "./savedMoments";
 
-// One 8 × 8 sheet of small, already presented pictures. No extra player, seeks, readback,
-// persistent cache, requests or playback clock. Unseen moments keep the normal text tip.
+// One local 8 × 8 sheet of already presented pictures. The optional hosted
+// sheet never enters the local capture, saved moments or frame export path.
 const SIDE = 8, WIDTH = 160, HEIGHT = 90;
 
 export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, source: MomentSource) {
   const times = new Map<number, number>();
   let sheet: HTMLCanvasElement | undefined;
   let blocked = false, displayed: number | undefined;
+  let hosted: ReturnType<typeof hostedFrames>;
+  // Visibility, output and duration events retire pictures. Only mounting a
+  // new source may renew the budget for a hosted index and its single JPEG.
+  let attempted = false;
+  let active: number | undefined;
+  let showingHosted: { x: number; y: number } | undefined;
   let address: string;
   try { address = new URL(source.url).href; } catch { return; }
 
-  function hide() {
+  function conceal() {
     frame.hidden = true;
     displayed = undefined;
+    if (showingHosted) frame.width = 0;
+    showingHosted = undefined;
+  }
+  function hide() {
+    active = undefined;
+    conceal();
   }
   function clear() {
     hide();
+    hosted?.dispose();
+    hosted = undefined;
     times.clear();
     if (sheet) sheet.width = 0;
     sheet = undefined;
@@ -54,13 +69,41 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     } catch { retire(); }
   }
   function show(time: number) {
-    if (!sheet) return;
+    if (!sheet && !source.preview) return;
     try {
       if (!local() || !source.current()) return clear();
+      const duration = video.duration;
+      if (!Number.isFinite(time) || time < 0 || time >= duration) return hide();
+      active = time;
+      if (source.preview) {
+        try {
+          if (!attempted) {
+            hosted = hostedFrames(source.preview, duration,
+              () => video.duration === duration && local() && source.current(),
+              () => { if (active !== undefined) show(active); },
+              () => { if (showingHosted) conceal(); });
+            attempted = !!hosted;
+          }
+          const tile = hosted?.tile(time);
+          if (tile) {
+            if (showingHosted?.x === tile.x && showingHosted.y === tile.y) return;
+            frame.width = WIDTH;
+            frame.height = HEIGHT;
+            const context = frame.getContext("2d");
+            if (!context) return retire();
+            context.drawImage(tile.image, tile.x, tile.y, tile.width, tile.height, 0, 0, WIDTH, HEIGHT);
+            displayed = undefined;
+            showingHosted = tile;
+            frame.hidden = false;
+            return;
+          }
+        } catch { hosted?.dispose(); conceal(); }
+      }
+      if (!sheet) return conceal();
       const cell = Math.floor(time / interval());
       const sample = times.get(cell);
       // Never borrow a future picture or present a very old still as the seek destination.
-      if (sample === undefined || sample > time || time - sample > 30) return hide();
+      if (sample === undefined || sample > time || time - sample > 30) return conceal();
       if (displayed === cell) return;
       frame.width = WIDTH;
       frame.height = HEIGHT;
@@ -68,6 +111,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
       if (!context) return retire();
       context.drawImage(sheet, cell % SIDE * WIDTH, Math.floor(cell / SIDE) * HEIGHT, WIDTH, HEIGHT, 0, 0, WIDTH, HEIGHT);
       displayed = cell;
+      showingHosted = undefined;
       frame.hidden = false;
     } catch { retire(); }
   }

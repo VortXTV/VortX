@@ -71,6 +71,8 @@ export interface Stream {
 }
 
 export interface StreamBehaviorHints {
+  videoHash?: string;
+  videoSize?: number;
   bingeGroup?: string;
   filename?: string;
   notWebReady?: boolean;

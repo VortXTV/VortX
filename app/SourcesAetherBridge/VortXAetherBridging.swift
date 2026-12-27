@@ -199,6 +199,8 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     var videoDynamicRange: String { get }
     /// Container chapter dictionaries: title (String), start (Double), on the seek axis.
     var mediaChapters: [[String: Any]] { get }
+    /// One on-demand sample. Older runtime kits simply omit the selector.
+    @objc optional var playbackReadings: [String: Any] { get }
     var videoFormat: String { get }
     var sourceVideoFormat: String { get }
     var sourceDolbyVisionProfile: NSNumber? { get }

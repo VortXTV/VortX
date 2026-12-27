@@ -803,14 +803,17 @@ enum TopShelfSnapshotWriter {
     private struct CatalogAccess: Sendable {
         let publication: CoreBridge.ShelfCatalogPublication?
         let hidden: Set<String>
+        let layoutRevision: UUID
 
         @MainActor init() {
+            layoutRevision = HomeCatalogueStore.shared.revision
             publication = CoreBridge.shared.shelfCatalogPublication
             hidden = CatalogPrefsStore.hidden()
         }
 
         @MainActor var isCurrent: Bool {
             publication != nil && publication == CoreBridge.shared.shelfCatalogPublication
+                && layoutRevision == HomeCatalogueStore.shared.revision
                 && hidden == CatalogPrefsStore.hidden() && !HomeRailPreferences.shared.isHidden(.addonCatalogs)
         }
     }
@@ -1010,7 +1013,8 @@ enum TopShelfSnapshotWriter {
         let core = CoreBridge.shared
         // A catalog hidden since the board was built is left out at once.
         let hidden = CatalogPrefsStore.hidden()
-        let rows = core.builtInCatalogRows().filter { !hidden.contains($0.id) }
+        let layout = HomeCatalogueStore.shared.layout
+        let rows = core.builtInCatalogRows().filter { !hidden.contains($0.id) && layout.admitsCatalogue($0.id) }
         let films = rows.first { (row: CoreBoardRow) -> Bool in row.type == "movie" }?.items ?? []
         let series = rows.first { (row: CoreBoardRow) -> Bool in row.type == "series" }?.items ?? []
         return .answered(TopShelfPlan.interleave(films: films.map(catalogCandidate), series: series.map(catalogCandidate)))

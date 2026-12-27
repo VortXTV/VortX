@@ -159,6 +159,9 @@ enum SettingsBackup {
         "jsProviders.",
         // A local colour overlay. The profile keeps its portable, built-in appearance.
         "vortx.localTheme.v1.",
+        "vortx.streams.localBadgePack.v1.", // Exported only by the badge editor, without its owner or profile key.
+        // Local folder names and source choices belong to one viewer on this installation.
+        "vortx.local.homeLayout.v1.",
         // Never move an install identity, legacy unclaimed collection or private
         // account partition through generic settings. Only verified account
         // settlement may restore a server grant.

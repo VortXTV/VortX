@@ -2,7 +2,7 @@ import { Storage } from "./auth-adoption.fixtures.mjs";
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { createFakeDom } from "./fixtures/fakeDom.mjs";
+import { createFakeDom, FakeEvent } from "./fixtures/fakeDom.mjs";
 
 // Real installed list, metadata client, detail view, link handling and stream requests. No live transports.
 const mocks = {
@@ -451,6 +451,8 @@ test("the original listing keeps partial episodes manual and retains their artwo
   ] };
   await f.open();
   assert.equal(choice(), null);
+  assert.doesNotMatch(host.innerHTML, /Original episode|art.invalid/);
+  host.querySelector(".episode").dispatchEvent(new FakeEvent("pointermove", { pointerType: "mouse" }));
   assert.match(host.textContent, /Original episode/);
   assert.match(host.innerHTML, /art.invalid/);
   assert.equal(f.requests.length, 1, "no deep link landing without both numbers");

@@ -1,0 +1,174 @@
+import CryptoKit
+import Foundation
+
+/// This overlay never becomes part of the account's catalogue order, a backup or an export.
+/// A source key includes the configured instance, but only its digest enters this document.
+struct HomeCatalogueLayout: Codable, Equatable {
+    struct Folder: Identifiable, Codable, Equatable {
+        let id: String
+        var title: String
+    }
+    struct Group: Identifiable, Equatable {
+        let id: String
+        let children: [String]
+    }
+
+    static let byteLimit = 384 * 1024
+    private static let maxEntries = 2048
+    private(set) var folders: [Folder] = []
+    private(set) var members: [String: String] = [:]
+    private var order: [String] = []
+    var pins: [String: Bool] = [:]
+    var visibility: [String: Bool] = [:]
+    private var bingeCatFolder: String?
+
+    private static func digest(_ value: String) -> String {
+        Data(SHA256.hash(data: Data(value.utf8))).base64EncodedString()
+    }
+    static func catalogue(_ key: String) -> String { "r." + digest(key) }
+    static func collection(_ id: String) -> String { "c." + digest(id) }
+    static func storageKey(account: String, profile: UUID) -> String {
+        "vortx.local.homeLayout.v1." + digest(account + "/" + profile.uuidString)
+    }
+
+    static func isBingeCat(_ transport: String) -> Bool {
+        // Check the literal authority and path before a URL parser can repair an alias.
+        transport.utf8.count <= 8192 && transport.range(
+            of: #"\A(?i:https://bingecat\.com)(?::443)?/stremio/(?!(?i:configure|manifest\.json)(?:/|\z))[a-zA-Z0-9_~-][a-zA-Z0-9_.~-]*={0,2}(?:/(?:manifest\.json)?)?\z"#,
+            options: .regularExpression) != nil
+    }
+
+    func visible(_ id: String, byDefault: Bool = true) -> Bool { visibility[id] ?? byDefault }
+
+    /// A board row can move above the initial window or hide its pagination trigger.
+    /// Choosing an imported collection alone must never widen the catalogue range.
+    var customisesCatalogues: Bool {
+        !members.isEmpty || order.contains { $0.hasPrefix("r.") }
+            || pins.contains { $0.key.hasPrefix("r.") && $0.value }
+            || visibility.contains { $0.key.hasPrefix("r.") && !$0.value }
+    }
+
+    func admitsCatalogue(_ key: String) -> Bool {
+        let id = Self.catalogue(key)
+        return visible(id) && (members[id].map { visible($0) } ?? true)
+    }
+
+    func ordered(_ ids: [String], defaults: Set<String> = []) -> [String] {
+        var unique = Set<String>()
+        let stable = ids.filter { unique.insert($0).inserted }
+        let ranks = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
+        return stable.sorted { a, b in
+            let left = pins[a] ?? defaults.contains(a), right = pins[b] ?? defaults.contains(b)
+            if left != right { return left }
+            return (ranks[a] ?? Int.max) < (ranks[b] ?? Int.max)
+        }
+    }
+
+    /// Uninstalled or unloaded rows are absent from this projection only. A returning row
+    /// recovers its position, folder and visibility without leaving a dead link on Home.
+    func groups(_ ids: [String], editing: Bool = false) -> [Group] {
+        let rows = ordered(ids).filter { editing || visible($0) }
+        let nested = Dictionary(grouping: rows.filter { members[$0] != nil }) { members[$0]! }
+        let loose = rows.filter { members[$0] == nil }
+        let available = folders.compactMap { folder in
+            editing || (visible(folder.id) && nested[folder.id] != nil) ? folder.id : nil
+        }
+        return ordered(available + loose).map { Group(id: $0, children: nested[$0] ?? []) }
+    }
+
+    mutating func move(_ id: String, by offset: Int, among siblings: [String]) {
+        guard offset == 1 || offset == -1, let index = siblings.firstIndex(of: id),
+              siblings.indices.contains(index + offset) else { return }
+        var moved = siblings
+        moved.swapAt(index, index + offset)
+        let affected = Set(moved)
+        order = moved + order.filter { !affected.contains($0) }
+    }
+
+    private static func cleanTitle(_ value: String) -> String? {
+        let title = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, title.utf8.count <= 240, title.count <= 80,
+              title.rangeOfCharacter(from: .controlCharacters) == nil,
+              !title.contains("://"), !title.localizedCaseInsensitiveContains("manifest.json") else { return nil }
+        return title
+    }
+
+    mutating func createFolder(_ value: String) -> String? {
+        guard folders.count < 64, let title = Self.cleanTitle(value),
+              !folders.contains(where: { $0.title.caseInsensitiveCompare(title) == .orderedSame }) else { return nil }
+        let id = "f." + UUID().uuidString
+        folders.append(.init(id: id, title: title))
+        return id
+    }
+
+    mutating func rename(_ id: String, to value: String) -> Bool {
+        guard let index = folders.firstIndex(where: { $0.id == id }), let title = Self.cleanTitle(value),
+              !folders.contains(where: { $0.id != id && $0.title.caseInsensitiveCompare(title) == .orderedSame })
+        else { return false }
+        folders[index].title = title
+        return true
+    }
+
+    mutating func place(_ id: String, in folder: String?) {
+        guard id.hasPrefix("r."), folder == nil || folders.contains(where: { $0.id == folder }) else { return }
+        members[id] = folder
+    }
+
+    mutating func removeFolder(_ id: String) {
+        guard folders.contains(where: { $0.id == id }) else { return }
+        folders.removeAll { $0.id == id }
+        members = members.filter { $0.value != id }
+        order.removeAll { $0 == id }
+        pins[id] = nil
+        visibility[id] = nil
+        if bingeCatFolder == id { bingeCatFolder = nil }
+    }
+
+    mutating func groupBingeCat(_ ids: [String]) -> String? {
+        guard !ids.isEmpty else { return nil }
+        let existing = bingeCatFolder ?? folders.first { $0.title.caseInsensitiveCompare("BingeCat") == .orderedSame }?.id
+        guard let folder = existing ?? createFolder("BingeCat") else { return nil }
+        bingeCatFolder = folder
+        for id in ids { place(id, in: folder) }
+        return folder
+    }
+
+    private var valid: Bool {
+        let folderIDs = Set(folders.map(\.id))
+        func validID(_ id: String) -> Bool {
+            if folderIDs.contains(id) { return true }
+            guard id.hasPrefix("r.") || id.hasPrefix("c."), id.utf8.count == 46 else { return false }
+            return Data(base64Encoded: String(id.dropFirst(2)))?.count == 32
+        }
+        guard folders.count <= 64, folders.count == folderIDs.count,
+              folders.allSatisfy({ $0.id.hasPrefix("f.") && UUID(uuidString: String($0.id.dropFirst(2))) != nil
+                  && Self.cleanTitle($0.title) == $0.title }),
+              bingeCatFolder.map(folderIDs.contains) ?? true,
+              [order.count, members.count, pins.count, visibility.count].allSatisfy({ $0 <= Self.maxEntries }),
+              Set(order).count == order.count, order.allSatisfy(validID),
+              pins.keys.allSatisfy(validID), visibility.keys.allSatisfy(validID),
+              members.allSatisfy({ $0.key.hasPrefix("r.") && validID($0.key) && folderIDs.contains($0.value) })
+        else { return false }
+        return true
+    }
+
+    static func read(_ data: Data) -> Self? {
+        guard data.count <= byteLimit, let decoded = try? JSONDecoder().decode(Self.self, from: data),
+              decoded.valid else { return nil }
+        return decoded
+    }
+
+    func encoded() throws -> Data {
+        guard valid else { throw CocoaError(.coderInvalidValue) }
+        let data = try JSONEncoder().encode(self)
+        guard data.count <= Self.byteLimit else { throw CocoaError(.fileWriteOutOfSpace) }
+        return data
+    }
+
+    func persist(in defaults: UserDefaults, key: String, current: () -> Bool) -> Bool {
+        guard let data = try? encoded(), !Task.isCancelled, current() else { return false }
+        if self == Self() { defaults.removeObject(forKey: key) }
+        else { defaults.set(data, forKey: key) }
+        return true
+    }
+}

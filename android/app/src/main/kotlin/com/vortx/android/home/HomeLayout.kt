@@ -1,0 +1,271 @@
+package com.vortx.android.home
+
+import java.security.MessageDigest
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** A local arrangement over the profile's admitted Home catalogues. IDs are opaque on disk and in UI keys. */
+internal data class HomeLayout(
+    val folders: List<Folder> = emptyList(),
+    val order: List<String> = emptyList(),
+    val pinned: Set<String> = emptySet(),
+    val hidden: Set<String> = emptySet(),
+) {
+    data class Folder(val id: String, val name: String, val members: List<String>)
+    data class Section<T>(val id: String, val folder: Folder?, val rows: List<T>)
+
+    /** Reuses original rows (including pagination leases). Unavailable members stay saved, never manufactured. */
+    fun <T> sections(rows: List<T>, editor: Boolean = false, key: (T) -> String): List<Section<T>> {
+        val byId = linkedMapOf<String, T>()
+        rows.forEach { row -> byId.putIfAbsent(key(row), row) }
+        val membership = folders.flatMap { folder -> folder.members.map { it to folder } }.toMap()
+        val ranks = order.withIndex().associate { it.value to it.index }
+        val seen = hashSetOf<String>()
+        val result = buildList<Section<T>> {
+            for ((id, row) in byId) {
+                val folder = membership[id]
+                val root = folder?.id ?: id
+                if (!seen.add(root) || !editor && root in hidden) continue
+                if (folder == null) {
+                    add(Section(root, null, listOf(row)))
+                } else {
+                    val members = folder.members.filter { editor || it !in hidden }
+                        .sortedByDescending { it in pinned }.mapNotNull(byId::get)
+                    if (members.isNotEmpty()) add(Section(root, folder, members))
+                }
+            }
+            if (editor) folders.filter { it.id !in seen }.forEach { add(Section(it.id, it, emptyList())) }
+        }
+        return result.sortedWith(compareByDescending<Section<T>> { it.id in pinned }.thenBy { ranks[it.id] ?: Int.MAX_VALUE })
+    }
+
+    fun toggleHidden(id: String) = copy(hidden = hidden.toggled(id)).validatedOr(this)
+    fun togglePin(id: String) = copy(pinned = pinned.toggled(id)).validatedOr(this)
+    private fun Set<String>.toggled(id: String) = if (id in this) this - id else this + id
+
+    /** Siblings come from the displayed list, so a move cannot jump a pin boundary or drop unseen entries. */
+    fun move(siblings: List<String>, id: String, delta: Int): HomeLayout {
+        val from = siblings.indexOf(id)
+        val to = from + delta
+        if (from < 0 || delta !in listOf(-1, 1) || to !in siblings.indices ||
+            (id in pinned) != (siblings[to] in pinned)) return this
+        val moved = siblings.toMutableList().apply { add(to, removeAt(from)) }
+        val listed = moved.toHashSet()
+        val parent = folders.firstOrNull { id in it.members }
+        if (parent != null) {
+            if (!parent.members.containsAll(siblings)) return this
+            return copy(folders = folders.map {
+                if (it === parent) it.copy(members = moved + it.members.filterNot(listed::contains)) else it
+            }).validatedOr(this)
+        }
+        return copy(order = moved + order.filterNot(listed::contains)).validatedOr(this)
+    }
+
+    /** One row has one Home location. Regrouping it only removes the old folder if its last member leaves. */
+    fun group(id: String, name: String, members: List<String>): HomeLayout {
+        val title = name.trim()
+        if (!validName(title) || !folderId.matches(id) || members.isEmpty() || members.size > MAX_ROWS) return this
+        val target = folders.firstOrNull { it.id == id }
+        val adding = members.toSet()
+        val next = Folder(id, title, (target?.members.orEmpty() + adding).distinct())
+        val updated = folders.mapNotNull { folder ->
+            if (folder.id == id) next
+            else folder.copy(members = folder.members.filterNot(adding::contains)).takeIf { it.members.isNotEmpty() }
+        } + if (target == null) listOf(next) else emptyList()
+        val first = order.indexOfFirst { it in adding }
+        val placement = if (first >= 0 && target == null) order.toMutableList().apply { add(first, id) } else order
+        return copy(folders = updated, order = placement).cleaned().validatedOr(this)
+    }
+
+    fun assign(row: String, folder: String?): HomeLayout {
+        if (folder != null) {
+            val target = folders.singleOrNull { it.id == folder } ?: return this
+            return group(folder, target.name, listOf(row))
+        }
+        return copy(folders = folders.mapNotNull {
+            it.copy(members = it.members - row).takeIf { remaining -> remaining.members.isNotEmpty() }
+        }).cleaned()
+    }
+
+    fun rename(id: String, name: String): HomeLayout {
+        val title = name.trim()
+        if (!validName(title)) return this
+        return copy(folders = folders.map { if (it.id == id) it.copy(name = title) else it })
+    }
+
+    fun remove(id: String): HomeLayout {
+        val folder = folders.singleOrNull { it.id == id } ?: return this
+        val next = if (id in order) order.filterNot { it in folder.members }
+            .flatMap { if (it == id) folder.members else listOf(it) } else order
+        return copy(folders = folders - folder, order = next).cleaned().validatedOr(this)
+    }
+
+    /** Keep unrelated local choices. Imported members move as a unit in the original collection order. */
+    fun importFolders(incoming: List<Folder>, pins: Set<String>): HomeLayout? {
+        if (incoming.isEmpty()) return this
+        val ids = incoming.mapTo(linkedSetOf()) { it.id }
+        val moved = incoming.flatMapTo(hashSetOf()) { it.members }
+        val others = folders.filterNot { it.id in ids }.mapNotNull { folder ->
+            folder.copy(members = folder.members.filterNot(moved::contains)).takeIf { it.members.isNotEmpty() }
+        }
+        return copy(folders = incoming + others, order = ids.toList() + order.filterNot(ids::contains),
+            pinned = (pinned - ids) + pins).cleaned().takeIf { it.valid() }
+    }
+
+    private fun cleaned(): HomeLayout {
+        val remaining = folders.mapTo(hashSetOf()) { it.id }
+        fun keep(id: String) = !id.startsWith("f:") || id in remaining
+        return copy(order = order.filter(::keep), pinned = pinned.filterTo(hashSetOf(), ::keep),
+            hidden = hidden.filterTo(hashSetOf(), ::keep))
+    }
+
+    private fun valid(): Boolean {
+        if (folders.size > MAX_FOLDERS || listOf(order.size, hidden.size, pinned.size).any { it > MAX_KEYS }) return false
+        val ids = hashSetOf<String>()
+        val members = hashSetOf<String>()
+        for (folder in folders) {
+            if (!folderId.matches(folder.id) || !ids.add(folder.id) || !validName(folder.name) ||
+                folder.members.isEmpty() || folder.members.size > MAX_ROWS - members.size ||
+                folder.members.any { !rowId.matches(it) || !members.add(it) }) return false
+        }
+        fun known(id: String) = id in ids || rowId.matches(id)
+        return order.distinct().size == order.size && order.all(::known) && hidden.all(::known) && pinned.all(::known)
+    }
+    private fun validatedOr(previous: HomeLayout) = if (valid()) this else previous
+
+    fun encode(): String {
+        require(valid())
+        val groups = JSONArray()
+        folders.forEach { folder ->
+            groups.put(JSONObject().put("id", folder.id).put("name", folder.name).put("rows", JSONArray(folder.members)))
+        }
+        return JSONObject().put("version", 1).put("folders", groups).put("order", JSONArray(order))
+            .put("pinned", JSONArray(pinned.toList())).put("hidden", JSONArray(hidden.toList())).toString()
+    }
+
+    companion object {
+        const val MAX_ROWS = 4096
+        const val MAX_FOLDERS = 100
+        const val NAME_LIMIT = 60
+        private const val MAX_KEYS = MAX_ROWS + MAX_FOLDERS
+        private const val MAX_CHARS = 1_300_000
+        private val rowId = Regex("r:[a-f0-9]{64}")
+        private val folderId = Regex("f:[a-f0-9]{64}")
+        private val secret = Regex("://|(?:^|[?&\\s])(token|key|api[_-]?key|auth|password)=|/manifest\\.json", RegexOption.IGNORE_CASE)
+        fun validLabel(value: String): Boolean = value.isNotBlank() && value.length <= 1024 &&
+            value.none(Char::isISOControl) && !secret.containsMatchIn(value)
+        private val unsafeName = Regex(
+            """[\u202a-\u202e\u2066-\u2069]|www\.|(?:auth(?:orization)?|access|session|cookie|token|password|secret|api[_-]?key|key|credentials?)\s*[:=]|bearer\s+|[a-z0-9_-]{32,}""",
+            RegexOption.IGNORE_CASE,
+        )
+        fun validName(value: String): Boolean = value.length <= NAME_LIMIT && value == value.trim() &&
+            validLabel(value) && !unsafeName.containsMatchIn(value)
+        private fun hash(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).toHexString()
+        fun rowKey(key: String) = "r:" + hash(key)
+        fun folderKey(seed: String) = "f:" + hash(seed)
+        fun ownerKey(account: String, profile: String) = hash("layout:${account.length}:$account:$profile")
+        val bingeCat = folderKey("bingecat")
+
+        fun decode(raw: String?): HomeLayout {
+            if (raw.isNullOrEmpty() || raw.length > MAX_CHARS || !raw.startsWith('{')) return HomeLayout()
+            // The stored schema is shallow. Reject pathological nesting before entering org.json.
+            var depth = 0
+            var quoted = false
+            var escaped = false
+            for (char in raw) {
+                if (escaped) { escaped = false; continue }
+                if (quoted && char == '\\') { escaped = true; continue }
+                if (char == '"') quoted = !quoted
+                if (!quoted && (char == '[' || char == '{') && ++depth > 4) return HomeLayout()
+                if (!quoted && (char == ']' || char == '}') && --depth < 0) return HomeLayout()
+            }
+            if (quoted || depth != 0) return HomeLayout()
+            return try {
+                val value = JSONObject(raw)
+                if (value.opt("version") != 1) return HomeLayout()
+                fun JSONArray.strings(): List<String> {
+                    require(length() <= MAX_KEYS)
+                    return List(length()) { get(it) as String }
+                }
+                val folders = value.getJSONArray("folders")
+                require(folders.length() <= MAX_FOLDERS)
+                HomeLayout(List(folders.length()) { index ->
+                    val item = folders.getJSONObject(index)
+                    Folder(item.get("id") as String, item.get("name") as String, item.getJSONArray("rows").strings())
+                }, value.getJSONArray("order").strings(), value.getJSONArray("pinned").strings().toSet(),
+                    value.getJSONArray("hidden").strings().toSet()).validatedOr(HomeLayout())
+            } catch (_: Exception) { HomeLayout() }
+        }
+    }
+}
+
+/** Captures both the account mount and profile access. A stale callback never adopts a replacement viewer. */
+internal class HomeLayoutStore(
+    private val current: () -> Owner?,
+    private val load: (String) -> String?,
+    private val persist: (String, String?) -> Unit,
+) {
+    data class Owner(val account: String, val profile: String, val mount: Any, val access: Any) {
+        val key = HomeLayout.ownerKey(account, profile)
+        fun admitsNative(principal: String, profileId: String) =
+            principal.equals("account.$account", ignoreCase = true) && profileId == profile
+        override fun toString() = "HomeLayoutOwner"
+    }
+    private var cached: Pair<Owner, HomeLayout>? = null
+    private val changes = MutableStateFlow(0L)
+    val revision = changes.asStateFlow()
+    fun owner(): Owner? = current()
+    fun isCurrent(owner: Owner) = owner == current()
+    @Synchronized fun read(owner: Owner): HomeLayout {
+        if (!isCurrent(owner)) return HomeLayout()
+        cached?.takeIf { it.first == owner }?.let { return it.second }
+        val layout = HomeLayout.decode(load(owner.key))
+        cached = owner to layout
+        return if (isCurrent(owner)) layout else HomeLayout()
+    }
+    @Synchronized fun forget(account: String, profile: String) {
+        val key = HomeLayout.ownerKey(account, profile)
+        persist(key, null)
+        if (cached?.first?.key == key) cached = null
+        changes.value++
+    }
+
+    fun save(owner: Owner, layout: HomeLayout, expectedRevision: Long = changes.value): Boolean =
+        prepare(owner, layout, expectedRevision).invoke()
+
+    /** Encoding is done outside the import gateway's short final publication admission. */
+    fun prepare(owner: Owner, layout: HomeLayout, expectedRevision: Long): () -> Boolean {
+        val raw = if (layout == HomeLayout()) null else layout.encode()
+        return {
+            synchronized(this) {
+                if (expectedRevision != changes.value || !isCurrent(owner)) false
+                else {
+                    persist(owner.key, raw)
+                    cached = owner to layout
+                    changes.value++
+                    true
+                }
+            }
+        }
+    }
+}
+
+internal class HomeLayoutAccess(
+    private val store: HomeLayoutStore,
+    val owner: HomeLayoutStore.Owner,
+    private val revision: Long,
+    val syncedHidden: Set<String> = emptySet(),
+    private val mounted: Any? = null,
+    private val unchanged: () -> Boolean = { true },
+) {
+    val layout = store.read(owner)
+    val hiddenRowsAndFolders = syncedHidden + layout.hidden + layout.folders.filter { it.id in layout.hidden }.flatMap { it.members }
+    fun visible(row: String) = row !in hiddenRowsAndFolders
+    fun isCurrent() = store.isCurrent(owner)
+    fun isSnapshotCurrent() = isCurrent() && revision == store.revision.value && unchanged()
+    fun admits(mount: Any, profile: String) = mounted === mount && owner.profile == profile && isSnapshotCurrent()
+    fun save(next: HomeLayout) = isSnapshotCurrent() && store.save(owner, next, revision)
+    fun prepare(next: HomeLayout) = store.prepare(owner, next, revision)
+}

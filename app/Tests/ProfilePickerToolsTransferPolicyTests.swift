@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Actual maintained policy, not a copied parser/model. Authored; no execution receipt yet.
@@ -94,6 +95,10 @@ import Foundation
     static func malformedHeaders() throws {
         let good = wire()
         let text = String(decoding: good, as: UTF8.self)
+        for origin in ["null", "https://192.168.1.20:49152", "http://192.168.1.20:49153"] {
+            let mismatched = text.replacingOccurrences(of: "Origin: " + endpoint.origin, with: "Origin: " + origin)
+            refuses(.origin, "input still requires the exact local origin") { _ = try head(Data(mismatched.utf8)) }
+        }
         let mutations: [String] = [
             text.replacingOccurrences(of: "\r\n", with: "\n"),
             text.replacingOccurrences(of: "Host:", with: " Host:"),
@@ -349,6 +354,55 @@ import Foundation
         }
         refuses(.expired, "send total deadline") { _ = try sendTotal.releaseOutputChunk(claim: totalClaim, now: 60, liveGrant: permit) }
     }
+    static func subtitleInputOnly() throws {
+        guard let mode = P.Mode(rawValue: "subtitle") else {
+            print("FAIL Apple TV has no isolated subtitle receiver")
+            exit(1)
+        }
+        let page = String(decoding: Page.subtitleBytes, as: UTF8.self)
+        let headers = try Page.responseHead(status: .ok, kind: .subtitleBootstrap, byteCount: Page.subtitleBytes.count)
+        for tag in ["script", "style"] {
+            let body = page.components(separatedBy: "<" + tag + ">")[1].components(separatedBy: "</" + tag + ">")[0]
+            let hash = Data(SHA256.hash(data: Data(body.utf8))).base64EncodedString()
+            check(String(decoding: headers, as: UTF8.self).contains(tag + "-src 'sha256-" + hash + "'"),
+                  "the actual subtitle bootstrap pins its inline " + tag)
+        }
+        let model = try session(mode)
+        check(model.deadline == 120, "subtitle route expires after two minutes")
+        refuses(.authority, "another QR cannot supply a subtitle") {
+            _ = try model.reserveInput(head(wire(token: second)), now: 1, liveGrant: permit)
+        }
+        refuses(.length, "subtitle cap is checked before reserving an input") {
+            _ = try model.reserveInput(head(wire(length: "8388609")), now: 1, liveGrant: permit)
+        }
+        check(!model.hasUndrainedAttempts, "oversized subtitle held no reservation")
+        let input = try head(wire())
+        let claim = try model.reserveInput(input, now: 2, liveGrant: permit)
+        try model.appendInput(Data("first".utf8), claim: claim, now: 3, liveGrant: permit)
+        let submitted = try model.commitInput(claim: claim, now: 4, liveGrant: permit)
+        check(submitted.bytes == Data("first".utf8), "subtitle bytes delivered exactly once")
+        refuses(.consumed, "subtitle replay") { _ = try model.reserveInput(input, now: 5, liveGrant: permit) }
+        try model.showReview(now: 6, liveGrant: permit)
+        refuses(.route, "subtitle cannot install an export") {
+            _ = try model.installOutput(Data([1]), snapshotID: UUID(), now: 6, liveGrant: permit)
+        }
+        refuses(.route, "subtitle cannot download") {
+            _ = try model.reserveOutput(head(wire("GET /file")), now: 7, liveGrant: permit)
+        }
+        refuses(.expired, "review does not extend the deadline") {
+            try model.enforceDeadlines(now: 120, liveGrant: permit)
+        }
+        check(model.retired && model.inputDrained(claim: claim), "expired input can drain")
+        try model.releaseRetiredPayloadsAfterDrain()
+        let boundary = try session(mode)
+        _ = try boundary.reserveInput(head(wire(length: "8388608")), now: 1, liveGrant: permit)
+        let revoked = try session(mode)
+        let attempt = try revoked.reserveInput(input, now: 0, liveGrant: permit)
+        refuses(.denied, "revoked subtitle owner before payload") {
+            try revoked.appendInput(Data([1]), claim: attempt, now: 1, liveGrant: { _ in false })
+        }
+        print("PASS subtitle-only cap, one-shot, ownership, replay, export rejection and expiry")
+    }
     static func phoneBoundaries() throws {
         let html = Page.html, js = Page.script
         for unsafe in ["localStorage", "sessionStorage", "document.cookie", "innerHTML", "XMLHttpRequest", "sendBeacon", "/confirm", "/account", "http://evil", "https://", "eval(", "new Function", "file.text(", "JSON.stringify(file"] {
@@ -374,6 +428,7 @@ import Foundation
         print("PAGE_CSP=" + Page.contentSecurityPolicy)
     }
     static func main() throws {
+        try subtitleInputOnly()
         try allFragmentationSplits(); try malformedHeaders(); try capabilityAndBootstrap()
         try claimsDrainAndOneShot(); try bodyAndTimeBounds(); try outputRetryAndRevocation(); try phoneBoundaries()
         print("PASS actual transfer policy checks=" + String(checks))

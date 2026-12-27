@@ -398,6 +398,21 @@ extension EpisodeSourceOwner {
         return providers
     }
 
+    /// An automatic advance admits rows from exactly one verified installation.
+    /// Keep both its metadata and stream legs so a conflicting file cannot pass as unique.
+    /// The separate manual picker still uses the complete provider inventory.
+    func automaticProviders(seriesID: String?, videoID: String,
+                            preferring choice: SeriesSourceSticky.Snapshot?) -> [EpisodeSourceProvider] {
+        guard let seriesID, !seriesID.isEmpty, !videoID.isEmpty, choice?.seriesKey == seriesID,
+              let proof = watchedRelease(choice) else { return [] }
+        let matches = providers(seriesID: seriesID, videoID: videoID).filter {
+            PlaybackInstallation.token(for: $0.source.base, profile: proof.profile) == proof.installation
+        }
+        guard matches.count == 1, var provider = matches.first else { return [] }
+        provider.matchesWatchedInstallation = true
+        return [provider]
+    }
+
     func watchedRelease(_ choice: SeriesSourceSticky.Snapshot?) -> WatchedRelease? {
         guard let choice, isCurrent, SeriesSourceSticky.admits(choice),
               (choice.measuredResolution ?? 0) > 0, (choice.displayedHeight ?? 0) > 0 else { return nil }

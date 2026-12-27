@@ -7,6 +7,9 @@ import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.Episode
+import com.vortx.android.player.PlayerSourceSwitchCommitGate
+import com.vortx.android.ui.viewmodel.PreparedEpisodeSlot
+import com.vortx.android.ui.viewmodel.preparedEpisodeHandoff
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -983,6 +986,97 @@ class NativeProviderBatchTest {
             .put("records", records).put("order", JSONObject().put("ids", JSONArray())))
         store.value = state.toString()
         return VortxNativeSession.open(scope, "Owner", runtime, store, transport)
+    }
+
+    @Test fun partialEpisodeReadinessIsScopedToOneCompleteInstallationAndNeverOpensOrdinarySelection() = runBlocking {
+        val episode = Episode("title:1:2", "Two", 1, 2)
+        for (prepared in listOf(false, true)) {
+            val transport = Transport(emptySet(), 1, holdFirstResource = "stream")
+            movieSession(transport, secondProvider = true).use { session ->
+                val repo = NativeCatalogRepository { session }
+                val preparation = if (prepared) requireNotNull(repo.openSourcePreparation(MediaType.SERIES, "title", episode)) else null
+                val replies = preparation?.updates() ?: repo.streamUpdates(MediaType.SERIES, "title", episode.id)
+                var finished: SourceInstallation? = null
+                try {
+                    withTimeout(3_000) {
+                        replies.collect { update ->
+                            if (update.loaded < 3) assertTrue(update.settledEpisodeSources.isEmpty())
+                            if (update.loaded == 3) {
+                                assertTrue(transport.entered.await(1, TimeUnit.SECONDS))
+                                assertFalse(update.selectionReady)
+                                assertFalse(update.terminal)
+                                val row = update.groups.single().streams.single()
+                                val installation = requireNotNull(row.sourceInstallation)
+                                assertEquals(setOf(installation), update.settledEpisodeSources.keys)
+                                assertEquals(episode.id, update.settledEpisodeSources[installation]?.id)
+                                finished = installation
+                                transport.release.countDown()
+                            }
+                            if (update.terminal) {
+                                assertTrue(update.selectionReady)
+                                assertEquals(2, update.groups.size)
+                                assertEquals(1, update.groups.count { it.streams.single().sourceInstallation === finished })
+                            }
+                        }
+                    }
+                    assertNotNull(finished)
+                    assertEquals(4, transport.calls.get())
+                } finally {
+                    transport.release.countDown()
+                    preparation?.close()
+                }
+            }
+        }
+    }
+
+    @Test fun acceptedEarlyPreparationKeepsOneLookupAndBindsTheLateAlternative() = runBlocking {
+        val episode = Episode("title:1:2", "Two", 1, 2)
+        val transport = Transport(emptySet(), 1, holdFirstResource = "stream")
+        movieSession(transport, secondProvider = true).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val preparation = requireNotNull(repo.openSourcePreparation(MediaType.SERIES, "title", episode))
+            val slot = PreparedEpisodeSlot<Int>({ it == 1 })
+            val ticket = slot.begin(1)
+            try {
+                ticket.requestAdvance()
+                val advance = PreparedEpisodeSlot.Advance(this) { it.settledEpisodeSources.isNotEmpty() }
+                assertTrue(slot.prepare(ticket, episode.id, preparation, { it.single().streams.single() },
+                    timeoutMs = 3_000, advance = advance))
+                assertTrue(transport.entered.await(1, TimeUnit.SECONDS))
+                val prepared = requireNotNull(slot.claim(episode.id)).episode
+                assertTrue(prepared.hasPendingSources)
+                assertEquals(prepared.source.url, prepared.playable.url)
+                assertEquals(episode.id, prepared.playable.playbackContext?.videoId)
+                var picker = emptyList<StreamGroup>()
+                val resolution = preparedEpisodeHandoff(prepared, commitGate = PlayerSourceSwitchCommitGate(),
+                    isCurrent = { slot.accepts(ticket) }, install = { picker = it }, rollback = {})
+                assertTrue(resolution.commitIfCurrent { true })
+                assertEquals(prepared.source, picker.single().streams.single())
+                assertEquals(1L, transport.heldCancelled.count)
+                slot.invalidate()
+                transport.release.countDown()
+                var terminal = false
+                withTimeout(3_000) {
+                    prepared.followSources({ true }) { update ->
+                        picker = preparation.groups
+                        terminal = update.terminal && update.selectionReady
+                    }
+                }
+                assertTrue(terminal)
+                assertEquals(2, picker.size)
+                val rows = picker.flatMap { it.streams }
+                assertTrue(prepared.source in rows)
+                val alternate = rows.single { it.sourceInstallation !== prepared.source.sourceInstallation }
+                assertEquals(alternate.url, repo.resolve(alternate, episode).getOrThrow().url)
+                assertEquals(4, transport.calls.get())
+                assertEquals(4, transport.wires.map {
+                    it.getJSONObject("request").getString("resource") to it.getJSONArray("addons").getJSONObject(0).getString("id")
+                }.distinct().size)
+            } finally {
+                transport.release.countDown()
+                preparation.close()
+            }
+        }
     }
 
     @Test fun `compatible movie provider receives one preferred video request and retains the original title on refresh`() = runBlocking {

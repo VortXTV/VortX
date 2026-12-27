@@ -88,11 +88,19 @@ private struct SourceBadgePaletteKey: EnvironmentKey {
     static let defaultValue: SourceBadgeColours? = nil
 }
 
+private struct SourceBadgeLayoutKey: EnvironmentKey {
+    static let defaultValue: SourceBadgeLayout? = nil
+}
+
 private struct SourceBadgeHighlightedKey: EnvironmentKey {
     static let defaultValue = false
 }
 
 extension EnvironmentValues {
+    var sourceBadgeLayout: SourceBadgeLayout? {
+        get { self[SourceBadgeLayoutKey.self] }
+        set { self[SourceBadgeLayoutKey.self] = newValue }
+    }
     var sourceBadgeHighlighted: Bool {
         get { self[SourceBadgeHighlightedKey.self] }
         set { self[SourceBadgeHighlightedKey.self] = newValue }
@@ -279,9 +287,37 @@ struct SourceBadgePlate: View {
     }
 }
 
+/// A custom row already presents the admitted facts. Do not print them a second
+/// time below it in a different order, or suppress a remembered release with them.
+struct SourceBadgeStandardDetail: ViewModifier {
+    var duplicate = true
+    var release: String?
+    @Environment(\.sourceBadgeLayout) private var layout
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if layout == nil || !duplicate { content }
+        else if let release { SourceRowBadge(text: release.uppercased(), spoken: release) }
+    }
+}
+
+struct SourceBadgeItem: View {
+    let badge: SourceBadge
+    let palette: SourceBadgeColours?
+
+    var body: some View {
+        if let palette {
+            SourceBadgePlate(badge: badge, palette: palette)
+        } else if badge.spec.category == "cached" {
+            SourceRowBadge(text: "⚡ CACHED", style: .status, spoken: badge.spoken)
+        } else {
+            SourceRowBadge(text: badge.label, style: badge.spec.category == "quality" ? .quality : .neutral, spoken: badge.spoken)
+        }
+    }
+}
+
 struct SourceBadgeLines: View {
     let row: SourceBadgeRow
-    let palette: SourceBadgeColours
+    let palette: SourceBadgeColours?
     let pinned: Bool
     var lastPlayed = false
 
@@ -323,7 +359,7 @@ struct SourceBadgeLines: View {
     private func pieces(_ pieces: [SourceBadgeRow.Piece], facts: Bool) -> some View {
         ForEach(pieces.indices, id: \.self) { index in
             switch pieces[index] {
-            case .badge(let badge): SourceBadgePlate(badge: badge, palette: palette)
+            case .badge(let badge): SourceBadgeItem(badge: badge, palette: palette)
             case .addon(let name): SourceRowBadge(text: name.uppercased()).lineLimit(1)
             case .release(let release): SourceRowBadge(text: release.uppercased(), spoken: release)
             case .torrent: SourceRowBadge(text: "TORRENT")

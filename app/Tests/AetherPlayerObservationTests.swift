@@ -1,5 +1,16 @@
 internal import AetherEngine
 import AppKit
+import AVFoundation
+
+private final class SplitBufferItem: AVPlayerItem, @unchecked Sendable {
+    override func currentTime() -> CMTime { CMTime(value: 8, timescale: 1) }
+    override var loadedTimeRanges: [NSValue] {
+        [(0, 10), (20, 500)].map { start, end in
+            NSValue(timeRange: CMTimeRange(start: CMTime(value: Int64(start), timescale: 1),
+                                          end: CMTime(value: Int64(end), timescale: 1)))
+        }
+    }
+}
 import Foundation
 
 @MainActor final class Receipt<Value: Sendable> {
@@ -105,6 +116,30 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
     static func main() async throws {
         try await exerciseOptionalComponents()
         let player = try VortXAetherPlayer(); let engine = AetherEngine.latest!
+        do {
+            engine.sourceContainerFormat = "matroska,webm"; engine.sourceVideoCodecName = "av1"
+            engine.decodedVideoFormat = DecodedVideoFormat(); engine.liveTelemetry = LiveTelemetry(drops: 3)
+            engine.audioTracks = [TrackInfo(id: 0, name: "private")]; engine.activeAudioTrackIndex = 0
+            let readings = player.playbackReadings
+            check(readings["videoCodec"] as? String == "av1" && readings["container"] as? String == "matroska,webm"
+                && readings["pixelBuffer"] as? String == "x420" && readings["dropped"] as? Int == 3,
+                "kit exposes source, decoder buffer and live dropped-frame telemetry")
+            check(readings["audioID"] as? Int == 0 && readings["sampleRate"] as? Int == 48000
+                && !String(describing: readings).contains("private"), "selected audio facts omit track names")
+            let item = SplitBufferItem(asset: AVMutableComposition())
+            engine.currentAVPlayerItem = item
+            engine.currentAVPlayer = AVPlayer(playerItem: item)
+            engine.liveTelemetry?.forwardBufferSeconds = 492
+            check(player.playbackReadings["contiguousBuffer"] as? Double == 2
+                && player.playbackReadings["forwardBuffer"] == nil, "future islands cannot inflate the native buffer")
+            engine.currentAVPlayer?.replaceCurrentItem(with: nil)
+            check(player.playbackReadings["contiguousBuffer"] == nil, "a stale native item publishes no buffer")
+            engine.currentAVPlayer = nil; engine.currentAVPlayerItem = nil
+            engine.activeAudioTrackIndex = 99; engine.liveTelemetry = nil; engine.decodedVideoFormat = nil
+            check(player.playbackReadings["sampleRate"] == nil && player.playbackReadings["dropped"] == nil
+                && player.playbackReadings["pixelBuffer"] == nil, "lost selection and unavailable samples clear")
+            engine.activeAudioTrackIndex = nil; engine.audioTracks = []
+        }
         var observed: [(UInt64, VortXAetherSeekPhase, Double, Double)] = []
         player.onSeekEvent = { observed.append(($0, $1, $2, $3)) }
         do {

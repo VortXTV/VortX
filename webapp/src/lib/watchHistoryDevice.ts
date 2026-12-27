@@ -10,9 +10,24 @@ const slot = (id: string, binding?: string) =>
   (binding ? "native." : "local.") + canonicalJSONHashSync([id, binding ?? null], "history-viewer-v1");
 const recording = ".record";
 let generation = 0;
+// An import is not a play. Retain only ends the recording viewer confirmed in this session.
+let recent: { key: string; epoch: number; revision: number; ends: Map<string, number> } | undefined;
+
+export function confirmedMovieIds(source: ViewerHistory, ends?: ReadonlyMap<string, number>): Set<string> {
+  const films = new Set<string>();
+  const gone = (id: string, title?: string) => source.retired.get(source.canonical?.(id, title) ?? id) ?? 0;
+  for (const row of source.entries) {
+    if (row.type === "movie" && row.watched && row.at > Math.max(gone(row.metaId), gone(row.videoId, row.metaId))) {
+      films.add(row.metaId);
+    }
+  }
+  ends?.forEach((at, id) => { if (at > gone(id)) films.add(id); });
+  return films;
+}
 if (typeof window !== "undefined") {
-  window.addEventListener("vortx:profile-changed", () => generation++);
+  window.addEventListener("vortx:profile-changed", () => { generation++; recent = undefined; });
   window.addEventListener("storage", ({ key }) => {
+    if (recent && (key === null || key === recent.key || key === recent.key + recording)) recent = undefined;
     if (key === null || key === "vortx.web.profiles.v1" || key?.startsWith("vortx.web.activeProfile.v1")) generation++;
   });
 }
@@ -21,6 +36,7 @@ export function forgetAccountHistory(account: string, roster?: { id: string; bin
   // When sync accepts a new roster, retire deleted or rebound slots only for this account.
   const base = prefix(account) + (roster ? "native." : "");
   const keep = new Set(roster?.map(row => prefix(account) + slot(row.id, row.binding)));
+  if (recent?.key.startsWith(base) && !keep.has(recent.key)) recent = undefined;
   try {
     for (let index = localStorage.length - 1; index >= 0; index--) {
       const key = localStorage.key(index);
@@ -30,6 +46,7 @@ export function forgetAccountHistory(account: string, roster?: { id: string; bin
 }
 
 export function forgetLocalHistory(id: string): void {
+  recent = undefined;
   const { session, revision } = sessionOwner();
   if (!canDisplaySavedPosters(revision)) return;
   const key = prefix(session?.account.id) + slot(id);
@@ -42,7 +59,7 @@ const unavailable = (): never => { throw new Error("Reopen Watch history for the
 
 export function historyArchive(
   id: string, binding: string | undefined, resolve: (account?: string) => Viewer | null,
-  snapshot: () => ViewerHistory | null, mounted: () => boolean,
+  snapshot: (completedOnly?: boolean) => ViewerHistory | null, mounted: () => boolean,
 ) {
   const { session, mode, revision } = sessionOwner();
   const account = session?.account.id;
@@ -146,6 +163,14 @@ export function historyArchive(
   }
   return {
     current, enabled,
+    watchedMovies() {
+      guard();
+      const source = snapshot(true) ?? unavailable();
+      const visible = recent?.key === key && recent.epoch === epoch && recent.revision === revision && enabled();
+      const ids = confirmedMovieIds(source, visible ? recent?.ends : undefined);
+      guard();
+      return ids;
+    },
     read() {
       const { all, skipped } = plan();
       const entries = [...all.values()].sort((a, b) => b.watchedAt.localeCompare(a.watchedAt) || a.videoId.localeCompare(b.videoId));
@@ -173,6 +198,7 @@ export function historyArchive(
         if (on) localStorage.setItem(key + recording, "1");
         else localStorage.removeItem(key + recording);
         if (enabled() !== on) unavailable();
+        if (!on && recent?.key === key) recent = undefined;
       });
     },
     async complete(entry: HistoryEntry, admitted: () => boolean) {
@@ -180,7 +206,16 @@ export function historyArchive(
       await write(() => {
         if (!enabled() || !admitted()) return;
         const next = plan([], historyEntry(entry));
-        if (next.accepted.size && enabled() && admitted()) save(next);
+        if (next.accepted.size && enabled() && admitted()) {
+          save(next);
+          if (entry.type === "movie" && entry.watched && current() && admitted()) {
+            if (recent?.key !== key || recent.epoch !== epoch || recent.revision !== revision) {
+              recent = { key, revision, epoch, ends: new Map() };
+            }
+            if (recent.ends.size >= 256) recent.ends.delete(recent.ends.keys().next().value!);
+            recent.ends.set(entry.metaId, Math.floor(Date.parse(entry.watchedAt) / 1000));
+          }
+        }
       });
     },
     async clear() {
@@ -189,6 +224,7 @@ export function historyArchive(
         if (before !== raw()) unavailable();
         localStorage.removeItem(key + recording);
         localStorage.removeItem(key);
+        if (recent?.key === key) recent = undefined;
         if (enabled() || raw() !== null) unavailable();
       });
     },

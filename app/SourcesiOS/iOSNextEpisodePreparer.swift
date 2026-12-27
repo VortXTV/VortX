@@ -8,7 +8,6 @@ struct iOSNextEpisodePreparationContext {
     let seriesID: String
     let seriesName: String
     let defaultSeason: Int
-    let defaultVideoID: String?
     let poster: String?
     let sources: [StreamSource]
     let legacyAddons: [AddonDescriptor]
@@ -16,7 +15,6 @@ struct iOSNextEpisodePreparationContext {
     let binge: String?
     let pin: ResolvedPin?
     let cachedHashes: Set<String>
-    let signedInToVortX: Bool
     let videos: () -> [CoreVideo]
     let resumeOffset: (PlaybackMeta) async -> Double
     /// Owns profile/account/session fencing. It is checked before and after every await which could permit
@@ -33,33 +31,16 @@ private enum RetainedRangeWarm: Sendable {
     case unconfirmed
 }
 
-/// Per-player owner of next-episode provider state. A Detail page owns one with `@StateObject`; a CW launch
-/// constructs one inside its launch value. Consequently a stale/cancelled player cannot clear or reuse another
-/// player's TorBox/Singularity/media-server publications.
+/// Detail and Continue Watching each own an independent preparation task.
 @MainActor
 final class iOSNextEpisodePreparer: ObservableObject {
-    /// This scope is never shared between warm invocations. Cleanup can be immediate even when a
-    /// non-cooperative resolver still holds the cancelled invocation across an await.
-    @MainActor private final class AuxiliarySources {
-        let torbox = TorBoxSearchSource()
-        let sourceIndex = SourceIndexServeSource()
-        let mediaServers = MediaServerSource()
-
-        func clear() {
-            torbox.clearResults()
-            sourceIndex.clearResults()
-            mediaServers.clearResults()
-        }
-    }
-
     private var attemptOwner = NextEpisodePreparationAttemptOwner()
-    private var inFlight: (id: UUID, task: Task<PlayerEpisodeStream?, Never>, auxiliary: AuxiliarySources)?
+    private var inFlight: Task<PlayerEpisodeStream?, Never>?
 
-    deinit { inFlight?.task.cancel() }
+    deinit { inFlight?.cancel() }
 
     func cancel() {
-        inFlight?.task.cancel()
-        inFlight?.auxiliary.clear()
+        inFlight?.cancel()
         inFlight = nil
         attemptOwner.cancel()
     }
@@ -70,15 +51,13 @@ final class iOSNextEpisodePreparer: ObservableObject {
               ProcessInfo.processInfo.systemUptime < request.deadline else { return nil }
         // PlayerScreen already admits only one warm at a time. Do not coalesce by episode/retry: a new
         // invocation may carry a different source, remux generation or account even with the same key.
-        inFlight?.task.cancel()
-        inFlight?.auxiliary.clear()
+        inFlight?.cancel()
         let attemptID = attemptOwner.begin()
-        let auxiliary = AuxiliarySources()
         let task = Task<PlayerEpisodeStream?, Never> { [weak self] in
             guard let self else { return nil }
-            return await self.prepare(request, context: context, attemptID: attemptID, auxiliary: auxiliary)
+            return await self.prepare(request, context: context, attemptID: attemptID)
         }
-        inFlight = (attemptID, task, auxiliary)
+        inFlight = task
         // Task is an owned child of this caller for cancellation purposes: PlayerScreen invalidation, cover
         // teardown, or replacement cancels the provider work immediately instead of merely abandoning an
         // unstructured task that continues to warm the old episode in the background.
@@ -86,7 +65,6 @@ final class iOSNextEpisodePreparer: ObservableObject {
             await task.value
         }, onCancel: {
             task.cancel()
-            Task { @MainActor in auxiliary.clear() }
         })
         guard attemptOwner.isCurrent(attemptID), !Task.isCancelled, context.isCurrent(),
               ProcessInfo.processInfo.systemUptime < request.deadline else {
@@ -110,8 +88,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
         guard !Task.isCancelled, context.isCurrent(), retained.meta.videoId == request.episodeID,
               request.deadline > ProcessInfo.processInfo.systemUptime else { return unconfirmed }
         // One preparation per player: a rewarm supersedes any held warm exactly as a new warm would.
-        inFlight?.task.cancel()
-        inFlight?.auxiliary.clear()
+        inFlight?.cancel()
         inFlight = nil
         let attemptID = attemptOwner.begin()
         defer { attemptOwner.finish(attemptID) }
@@ -210,8 +187,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
 
     private func prepare(_ request: NextEpisodePreparationRequest,
                          context: iOSNextEpisodePreparationContext,
-                         attemptID: UUID, auxiliary: AuxiliarySources) async -> PlayerEpisodeStream? {
-        defer { auxiliary.clear() }
+                         attemptID: UUID) async -> PlayerEpisodeStream? {
         guard !Task.isCancelled, attemptOwner.isCurrent(attemptID), context.isCurrent(),
               request.deadline > ProcessInfo.processInfo.systemUptime,
               let video = context.videos().first(where: { $0.id == request.episodeID }) else { return nil }
@@ -226,37 +202,10 @@ final class iOSNextEpisodePreparer: ObservableObject {
                 && ProcessInfo.processInfo.systemUptime < request.deadline
         }
         guard admitted() else { return nil }
-        // Publications belong to this invocation, including its deferred cancellation cleanup. A held
-        // old attempt must never clear a successor that happens to target the same next episode.
-        let torbox = auxiliary.torbox
-        let sourceIndex = auxiliary.sourceIndex
-        let mediaServers = auxiliary.mediaServers
-        async let rawGroups = warmFetchEpisodeSourceGroups(providers: sourceOwner.providers(seriesID: context.seriesID, videoID: video.id, preferring: choice), request: request,
-                                                           wantedAddon: sticky.addon)
-        let targetSeason = video.season ?? context.defaultSeason
-        let targetEpisode = video.episode
-        let roles = SourceIndexIdentity.Roles(catalogID: context.seriesID,
-                                              defaultVideoID: context.defaultVideoID,
-                                              currentVideoID: video.id, kind: .series)
-        let titleID = SourceIndexIdentity.resolve(roles).titleID
-        let target = SourceIndexIdentity.publicationTarget(roles, season: targetSeason, episode: targetEpisode)
-        let mediaTarget = SourceIndexIdentity.mediaServerTarget(preferring: target, metaID: context.seriesID,
-            videoID: video.id, season: video.season, episode: video.episode)
-        AuxiliarySourcePipeline.refresh(target: target, torBox: torbox, sourceIndex: sourceIndex,
-                                        isSignedIn: context.signedInToVortX)
-        mediaServers.refresh(imdb: titleID, season: video.season, episode: targetEpisode,
-                             title: context.seriesName, publicationTarget: mediaTarget)
-        let auxiliary = await awaitAuxiliarySettlement(torbox: torbox, sourceIndex: sourceIndex,
-                                                       mediaServers: mediaServers,
-                                                       target: target, mediaTarget: mediaTarget,
-                                                       deadline: min(request.deadline, ProcessInfo.processInfo.systemUptime + NextEpisodePreparationBudget.addonFetchBudget),
-                                                       isCurrent: admitted)
+        let providers = sourceOwner.automaticProviders(seriesID: context.seriesID, videoID: video.id, preferring: choice)
+        guard !providers.isEmpty else { return nil }
+        let groups = await warmFetchEpisodeSourceGroups(providers: providers, request: request, wantedAddon: sticky.addon)
         guard admitted() else { return nil }
-        var groups = await rawGroups
-        guard admitted() else { return nil }
-        groups = TorBoxSearchSource.merge(authorizedBy: SourceIndexIdentity.mergeAuthorization(published: torbox.publishedTarget, page: target), auxiliary.torbox, into: groups)
-        groups = SourceIndexServeSource.merge(authorizedBy: SourceIndexIdentity.mergeAuthorization(published: sourceIndex.publishedTarget, page: target), auxiliary.sourceIndex, into: groups)
-        groups = MediaServerSource.merge(authorizedBy: SourceIndexIdentity.mediaServerMergeAuthorization(published: mediaServers.publishedTarget, page: mediaTarget), auxiliary.mediaServers, into: groups)
         let displayGroups = sourceOwner.automaticGroups(iOSDisplayGroups(groups), choice: choice,
                                                          season: video.season, episode: video.episode)
         if let rows = BingePickDiagnostics.chosenAddonRows(displayGroups, chosenAddon: sticky.addon,
@@ -332,25 +281,5 @@ final class iOSNextEpisodePreparer: ObservableObject {
             supplyingAddon: BingePickDiagnostics.supplyingAddon(of: best, in: displayGroups, chosenAddon: sticky.addon),
             preparedAlternatives: StreamRanking.episodeAlternatives(displayGroups,
                 ranked: candidates.filter { EpisodePreparationSelection($0) != nil }, selected: best), transport: transport)
-    }
-
-    private struct AuxiliarySnapshot {
-        let torbox: [CoreStream]; let sourceIndex: [CoreStream]; let mediaServers: [CoreStreamSourceGroup]
-    }
-    private func awaitAuxiliarySettlement(torbox: TorBoxSearchSource, sourceIndex: SourceIndexServeSource,
-        mediaServers: MediaServerSource, target: SourceIndexIdentity.TargetResolution,
-        mediaTarget: SourceIndexIdentity.MediaServerTarget?, deadline: TimeInterval,
-        isCurrent: () -> Bool) async -> AuxiliarySnapshot {
-        while !Task.isCancelled && isCurrent() {
-            let settled = SourceSettlementPolicy.decide(raw: .terminal, auxiliary: [
-                torbox.settlementState(for: target), sourceIndex.settlementState(for: target),
-                mediaServers.settlementState(for: mediaTarget)], deadlineExpired: ProcessInfo.processInfo.systemUptime >= deadline)
-            if settled.isSettled { break }
-            try? await Task.sleep(for: .milliseconds(100))
-        }
-        return AuxiliarySnapshot(
-            torbox: SourceIndexIdentity.mergeAuthorization(published: torbox.publishedTarget, page: target) != nil ? torbox.streams : [],
-            sourceIndex: SourceIndexIdentity.mergeAuthorization(published: sourceIndex.publishedTarget, page: target) != nil ? sourceIndex.streams : [],
-            mediaServers: SourceIndexIdentity.mediaServerMergeAuthorization(published: mediaServers.publishedTarget, page: mediaTarget) != nil ? mediaServers.settledGroups : [])
     }
 }

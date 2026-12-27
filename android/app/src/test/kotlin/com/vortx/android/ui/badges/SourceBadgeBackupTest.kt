@@ -150,6 +150,50 @@ class SourceBadgeBackupTest {
         assertTrue(prefs.all.keys.none { it.startsWith("stremiox.profiles.") })
     }
 
+    @Test fun aLocalPackSurvivesPickerEditsButNeverBecomesAnAccountOrBackupField() {
+        val file = com.vortx.android.profile.LayoutMemoryPreferences()
+        val own = checkNotNull(BadgeKeys.forProfile("A", "main"))
+        val second = checkNotNull(BadgeKeys.forProfile("A", "second"))
+        val other = checkNotNull(BadgeKeys.forProfile("B", "main"))
+        val profileStyle = BadgePreferences("plain", true)
+        own.write(file, profileStyle)
+        val custom = BadgePack("tinted", badgeCategories.reversed(), setOf("size"), mapOf("audio" to "#EE5588"))
+        own.writePack(file, custom)
+        assertEquals(custom, BadgeKeys.forProfile("A", "main")!!.readPack(file))
+        assertEquals(profileStyle, own.read(file))
+        assertNull(second.readPack(file))
+        assertNull(other.readPack(file))
+        assertFalse(SettingsBackup.isSyncable(own.pack))
+        assertTrue(SettingsBackup.plistSettingsFrom(mapOf(own.pack to custom.json())).isEmpty())
+        assertNull(SettingsBackup.makeBackup(mapOf(own.pack to custom.json()), "test", badgeKeys = own.names + own.pack))
+        val profile = UserProfile(id = "main", name = "Main", avatar = "A")
+        BadgeMirror().publish(file, AdmittedPickerRoster(Any(), SessionOwnerSnapshot.Account("A", 2),
+            listOf(profile), profile.id, false, true), NativeBadgeRecord("main", 2, BadgePatch("classic")))
+        assertEquals("classic", own.read(file).style)
+        assertEquals(custom, own.readPack(file))
+        second.writePack(file, custom)
+        other.writePack(file, custom)
+        forgetSourceBadges(file, "main", "A")
+        assertNull(own.readPack(file))
+        assertEquals(custom, second.readPack(file))
+        assertEquals(custom, other.readPack(file))
+        second.writePack(file, null)
+        assertNull(second.readPack(file))
+        file.edit().putString(other.pack, "{invalid").apply()
+        assertNull(other.readPack(file))
+    }
+
+    @Test fun aKidsRosterCannotReadAnAdultPackEvenWithTheSameId() {
+        val current = SessionOwnerSnapshot.Account("A", 4)
+        val child = UserProfile(id = "main", name = "Child", avatar = "A", isKids = true)
+        val roster = AdmittedPickerRoster(Any(), current, listOf(child), child.id, false, true)
+        assertNull(badgeProfileId("A", current, roster, child))
+        val local = SessionOwnerSnapshot.SignedOutLocal(5)
+        assertNull(badgeProfileId("signed-out", local, null, child))
+        assertNull(badgeProfileId("signed-out", local, roster, null))
+        assertEquals("second", badgeProfileId("signed-out", local, null, child.copy(id = "second", isKids = false)))
+    }
+
     @Test fun noBadgeDataIsPortableWithoutAnAdmittedViewer() {
         val keys = BadgeKeys.forProfile("A", "main")!!
         val all = mapOf(keys.style to "plain", keys.seen to true, keys.tints to "{}")

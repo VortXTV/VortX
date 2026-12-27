@@ -77,10 +77,12 @@ check("runtime control restores platform hardware preference or explicit Softwar
         && runtimeSwitch.contains("setString(\"hwdec\", requestedHardwareDecoder)"))
 
 let receipt = section(
-    controller, from: "private func recordHardwareDecoderNegotiation(active: String?)",
-    to: "/// Switch the audio output policy") ?? ""
+    controller, from: "private func recordHardwareDecoderNegotiation()",
+    to: "/// Inspect the catalogue") ?? ""
 check("negotiation telemetry records requested, active, fallback, codec, and dimensions",
-      receipt.contains("hwdec negotiation requested=")
+      receipt.contains("loadProvenance.callbackToken(requiresLoadedFile: true)")
+        && receipt.contains(#"let active = getString("hwdec-current")"#)
+        && receipt.contains(#"hwdec negotiation load=\(owner.hashValue) requested=\(requestedHardwareDecoder)"#)
         && receipt.contains(#"active=\(active)"#)
         && receipt.contains(#"fallback=\(fallback)"#)
         && receipt.contains(#"codec=\(codec)"#)
@@ -93,7 +95,7 @@ check("decoder diagnostics use real mpv properties and preserve pixel format evi
         && receipt.contains("video-params/pixelformat") && receipt.contains("video-params/hw-pixelformat"))
 let reconfigure = section(controller, from: "case MPV_EVENT_VIDEO_RECONFIG:", to: "case MPV_EVENT_END_FILE:") ?? ""
 check("negotiated decoder is sampled at video configuration rather than waiting for periodic stats",
-      reconfigure.contains("recordHardwareDecoderNegotiation(active:")
+      reconfigure.contains("recordHardwareDecoderNegotiation()")
         && reconfigure.contains("PlayerLoadProvenanceState.accepts"))
 
 check("Playback Info names a silent VideoToolbox fallback as software",

@@ -5,6 +5,12 @@ import Foundation
     static func hidden() -> Set<String> { hiddenRows }
 }
 
+@MainActor enum HomeCatalogueStore {
+    static var shared: Self.Type { self }
+    static var revision = UUID()
+    static var layout = HomeCatalogueLayout() { didSet { revision = UUID() } }
+}
+
 enum VortxNativeCoreFacade {
     struct ChangeReceipt {
         var sourceID = UUID(), accountGeneration = UUID(), profileGeneration = UUID(), registryGeneration = UUID()
@@ -136,6 +142,16 @@ final class CoreBridge {
         core.boardRows[0].pageGeneration = "another page"
         expect(ShelfWriter.titles().map(\.id) == ["tt22"], "a delayed rebuild cannot borrow a later matching key")
         core.boardRows = acceptedRows
+        let beforeLocalHide = ShelfWriter.delayedWrite()
+        var layout = HomeCatalogueLayout()
+        let festival = layout.createFolder("Festival")!
+        layout.place(HomeCatalogueLayout.catalogue(core.boardRows[0].id), in: festival)
+        layout.visibility[festival] = false
+        HomeCatalogueStore.layout = layout
+        expect(!beforeLocalHide(), "a delayed shelf write cannot publish a newly hidden local folder")
+        expect(ShelfWriter.titles().map(\.id) == ["tt22"], "a locally hidden folder excludes its built-in catalogues")
+        HomeCatalogueStore.layout = .init()
+        expect(ShelfWriter.titles() == items, "resetting local layout restores the admitted catalogue rows")
         let late = ShelfWriter.delayedWrite()
         expect(late(), "an uninterrupted pass may republish its own recommendations")
         CatalogPrefsStore.hiddenRows = [core.boardRows[0].id]

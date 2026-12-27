@@ -25,6 +25,7 @@ import com.vortx.android.home.CollectionsHubSnapshot
 import com.vortx.android.home.CollectionsHubTarget
 import com.vortx.android.home.CuratedCollectionsModel
 import com.vortx.android.home.HomeCatalogLayout
+import com.vortx.android.home.applyHomeLayout
 import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeRailSurface
@@ -424,6 +425,9 @@ class HomeViewModel internal constructor(
                 publishHome()
                 refreshPersonalizedRails()
             }
+        }
+        railPreferences?.homeLayout?.let { store ->
+            scope.launch { store.revision.collectLatest { publishHome() } }
         }
         catalogLayout?.let { layout ->
             // A synced layout, a profile switch or an edit in Customize Home repaints Home in place.
@@ -1044,7 +1048,11 @@ class HomeViewModel internal constructor(
         val store = catalogLayout ?: return rows
         val applied = com.vortx.android.home.CatalogLayoutPolicy.applyToHome(rows, store.state.value)
         if (applied.hiddenCount > 0 && !store.noteSeen) _catalogLayoutNote.value = true
-        return applied.rows
+        val local = railPreferences?.homeLayout ?: return applied.rows
+        val viewer = local.owner() ?: return applied.rows
+        val owner = renderedOwner ?: return applied.rows
+        if (!viewer.admitsNative(owner.principal, owner.profileId)) return applied.rows
+        return local.read(viewer).applyHomeLayout(applied.rows)
     }
 
     fun removeFromContinueWatching(item: MetaItem) {

@@ -470,6 +470,15 @@ private func checkPlayerReuse(_ failures: inout Failures) {
             }
         }
     }
+    let cold = stream(["url": "https://fixture.invalid/new", "name": "2160p WEB-DL DV Atmos 7.1 HEVC"])
+    failures.check("custom player", "cold lookup", StreamRanking.displayedRowFacts(cold, debridCached: nil), nil)
+    let custom = StreamRanking.customBadgeFacts(cold)
+    failures.check("custom player", "cold quality", custom.quality, "4K")
+    failures.check("custom player", "no inferred cache from a URL", custom.showsCached, false)
+    failures.check("custom player", "admitted audio", custom.pills.contains("ATMOS 7.1"), true)
+    let coldSwarm = stream(["infoHash": String(repeating: "e", count: 40), "name": "720p WEB Seeders: 63"])
+    let unseen = StreamRanking.customBadgeFacts(coldSwarm)
+    failures.check("custom player", "no unsupported swarm", unseen.facts.contains("63 seeders") || unseen.isSwarm, false)
     let explicit = stream(["url": "https://fixture.invalid/media", "name": "4K ⚡"])
     _ = StreamRanking.rowFacts(explicit)
     failures.check("marker", "reported cache", StreamRanking.displayedRowFacts(explicit, debridCached: false)?.showsCached, true)

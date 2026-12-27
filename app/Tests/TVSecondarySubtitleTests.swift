@@ -189,9 +189,16 @@ struct TestOwner: Equatable {
         let tv = try String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8)
         for text in ["case .secondarySubtitles: openPanel(.subtitles, preferredAccessibilityID: \"subtitles.secondary\")",
                      "rows += secondarySubtitleRows(forMenu: true)", "return secondarySubtitleRows(forMenu: false)",
-                     "guard let sel = primarySubtitleTrack", "preferredAccessibilityID != \"subtitles.secondary\""] {
+                     "preferredAccessibilityID != \"subtitles.secondary\""] {
             check(tv.contains(text), text)
         }
+        let capture = tv.components(separatedBy: "private func captureSubtitleChoice()").last?
+            .components(separatedBy: "\n    }").first ?? ""
+        check(capture.contains("let primary = primarySubtitleTrack") && capture.contains("guard let sel = primary else"),
+              "recovery uses the primary track, never the secondary")
+        let prefix = capture.components(separatedBy: "let primary = primarySubtitleTrack").first ?? ""
+        check(prefix.contains("if transferredSubtitle?.selected(on: coordinator.player) == true { return .off }"),
+              "recovery never rematches a private companion as embedded or external")
         for function in ["selectShareCaption", "selectPrimarySubtitleTrack", "selectPrimaryPooledSubtitle", "selectAddonSubtitle"] {
             let body = tv.components(separatedBy: "private func " + function + "(").last?
                 .components(separatedBy: "\n    }").first ?? ""

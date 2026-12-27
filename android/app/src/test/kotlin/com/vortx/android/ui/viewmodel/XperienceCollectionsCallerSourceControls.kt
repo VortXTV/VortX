@@ -2,6 +2,10 @@ package com.vortx.android.ui.viewmodel
 
 import com.vortx.android.engine.NativeXperienceCatalogGateway as Catalog
 import com.vortx.android.engine.XperienceCatalogConsumerID
+import com.vortx.android.engine.XperienceHomeLayout
+import com.vortx.android.home.HomeLayout
+import com.vortx.android.home.HomeLayoutAccess
+import com.vortx.android.home.HomeLayoutStore
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.sync.NativeXperienceProfileGateway
@@ -112,6 +116,12 @@ internal object XperienceCollectionsCallerSourceControls {
             val rows = keys.mapIndexed { index, key -> Catalog.BindingRow(key, index + 1, listOf(choice),
                 choice.takeIf { key in bindings }, if (key in bindings) Catalog.SourceStatus.RESOLVED else Catalog.SourceStatus.MAPPING_UNAVAILABLE) }
             return Result.success(Catalog.Preview(rows, bindings.toMap()))
+        }
+        override fun homeLayout(lease: Catalog.Lease, checkActive: () -> Unit): Result<XperienceHomeLayout> {
+            checkActive()
+            check(isCurrent(lease))
+            val folder = HomeLayout.Folder(HomeLayout.folderKey("controlled"), "Folder", listOf(HomeLayout.rowKey("fixture")))
+            return Result.success(XperienceHomeLayout(listOf(folder), emptySet(), 0))
         }
         override fun select(lease: Catalog.Lease, collectionId: String, folderId: String, sourceIndex: Int): Result<Catalog.Selection> {
             check(isCurrent(lease)); checkNotNull((lease as Lease).saved).document.collections.single { it.id == collectionId }
@@ -284,6 +294,47 @@ internal object XperienceCollectionsCallerSourceControls {
             check(f.vm.state.value.phase == XperienceCollectionsViewModel.Phase.RETIRED)
         }
     }
+    fun copySavedFolderOnlyWhileOriginalViewerAndRevisionAreCurrent() {
+        val row = HomeLayout.rowKey("fixture")
+        for (mode in listOf("success", "retired", "newer", "different", "hidden", "hiddenParent", "replaced")) {
+            Fixture().use { f ->
+                f.ready()
+                f.vm.browse(f.vm.route, f.vm.state.value.records.single().handle)
+                f.queue.drain()
+                var owner = HomeLayoutStore.Owner("controlled", "a", Any(), Any())
+                var saves = 0
+                val parent = HomeLayout.folderKey("hidden-parent")
+                val previous = if (mode == "hiddenParent") HomeLayout().group(parent, "Hidden", listOf(row)).toggleHidden(parent)
+                    else HomeLayout()
+                val store = HomeLayoutStore({ owner }, { previous.encode() }) { _, _ -> saves++ }
+                val access = HomeLayoutAccess(store, owner, 0L, if (mode == "hidden") setOf(row) else emptySet())
+                val original = checkNotNull(f.vm.state.value.browser)
+                f.vm.applyHomeLayout(original, access)
+                check(f.vm.state.value.browser?.loading == true)
+                when (mode) {
+                    "retired" -> f.retireEpoch()
+                    "newer" -> check(access.save(HomeLayout().toggleHidden(row)))
+                    "different" -> owner = owner.copy(profile = "replacement")
+                    "replaced" -> f.changeRaw()
+                }
+                f.queue.drain()
+                check(f.writes == 0 && f.loads == 0)
+                when (mode) {
+                    "success" -> {
+                        check(saves == 1 && store.read(owner).folders.single().members == listOf(row))
+                        check(f.vm.state.value.browser?.layoutResult?.added == 1)
+                    }
+                    "newer" -> check(saves == 1 && store.read(owner).hidden == setOf(row))
+                    "hidden", "hiddenParent" -> {
+                        check(saves == 0 && f.vm.state.value.browser?.layoutResult?.skipped == 1)
+                        check(previous == store.read(owner))
+                    }
+                    else -> check(saves == 0)
+                }
+            }
+        }
+    }
+
     @JvmStatic fun main(args: Array<String>) = runBlocking {
         require(args.isEmpty())
         originalOpeningStageAndRetiredRouteNeverRecapture()
@@ -296,4 +347,10 @@ internal object XperienceCollectionsCallerSourceControls {
         rawObservationRevokesCheapTitleAndOldBrowserGestures()
         println("PASS controlled caller/Store bodies only; no native, installed-registry, server, provider or device proof")
     }
+}
+
+
+class XperienceHomeLayoutCallerTest {
+    @org.junit.Test fun savedFolderCopyChecksViewerRevisionAndDoesNotRequestTitlesOrWriteAccountState() =
+        XperienceCollectionsCallerSourceControls.copySavedFolderOnlyWhileOriginalViewerAndRevisionAreCurrent()
 }

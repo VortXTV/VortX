@@ -1355,6 +1355,18 @@ struct iOSHomeView: View {
     @AppStorage("vortx.home.showCuratedRails") private var showCuratedRails = true   // owner-toggleable: hide the built-in editorial rails
     @ObservedObject private var collectionsHub = CollectionsHubModel.shared   // Collections hub (shared singleton)
     @ObservedObject private var imported = ImportedCatalogs.shared   // user-imported list catalogs, rendered as Home rows
+    @ObservedObject private var homeLayout = HomeCatalogueStore.shared
+    private var catalogueVisibility: HomeCatalogueVisibility {
+        .init(revision: homeLayout.revision, owner: homeLayout.owner?.id, expanded: homeLayout.window.expanded,
+              railHidden: railPrefs.isHidden(.addonCatalogs), hidden: homeCatalogPrefs.hidden)
+    }
+    private var cataloguePresentation: HomeCataloguePresentation {
+        .init(board: core.boardRows, layout: homeLayout.layout, hidden: homeCatalogPrefs.hidden,
+              demand: core.homeCatalogueDemand)
+    }
+    private var visibleHomeRows: [CoreBoardRow] {
+        profiles.needsPicker || railPrefs.isHidden(.addonCatalogs) ? [] : cataloguePresentation.visibleRows(expanded: homeLayout.window.expanded)
+    }
     @ObservedObject private var railPrefs = HomeRailPreferences.shared   // user's Home row order + hidden set (Continue Watching stays pinned first)
     @ObservedObject private var homeCatalogPrefs = CatalogPreferences.shared
     private var showCollectionsHub: Bool { homeCatalogPrefs.showCollectionsHome }
@@ -1463,7 +1475,7 @@ struct iOSHomeView: View {
                 localItemsOverride: incoming)
         }
         let selection = snapshot.selection
-        let residentCatalog = core.boardRows.flatMap(\.items)
+        let residentCatalog = visibleHomeRows.flatMap(\.items)
         let items = selection.items.map {
             // Remote private history keeps its own bounded snapshot. Local history can reuse public
             // metadata already resident in the catalog/detail; drawing a shelf never fetches anything.
@@ -1509,7 +1521,7 @@ struct iOSHomeView: View {
         var out = continueWatching.provenance.source.isPrivate ? [] : continueWatching.items
         let suggestions = homeSuggestions
         out += (suggestions.top + (suggestions.watched?.items ?? [])).map { RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster, progress: 0) }
-        out += core.boardRows.flatMap { $0.items }.map {
+        out += visibleHomeRows.flatMap { $0.items }.map {
             RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster, progress: 0,
                      background: $0.background, description: $0.description, releaseInfo: $0.releaseInfo,
                      imdbRating: $0.imdbRating, genres: $0.genres)
@@ -1541,7 +1553,7 @@ struct iOSHomeView: View {
             case .becauseYouWatched:
                 if let rail = suggestions.watched { rails.append((rail.title, rail.items.map(\.id))) }
             case .addonCatalogs:
-                for row in core.boardRows where !row.items.isEmpty { rails.append((row.title, row.items.map(\.id))) }
+                for row in visibleHomeRows where !row.items.isEmpty { rails.append((row.title, row.items.map(\.id))) }
             case .editorialCollections:
                 if showCuratedRails {
                     for c in curated.collections where !c.items.isEmpty { rails.append((c.title, c.items.map(\.id))) }
@@ -1580,7 +1592,7 @@ struct iOSHomeView: View {
 
     /// Changes whenever the Home rails gain/lose content, so focus-seeding can retry once rails hydrate.
     private var macRailSeedKey: Int {
-        continueWatchingItems.count + homeSuggestions.top.count + (homeSuggestions.watched?.items.count ?? 0) + core.boardRows.count
+        continueWatchingItems.count + homeSuggestions.top.count + (homeSuggestions.watched?.items.count ?? 0) + visibleHomeRows.count
             + (showCuratedRails ? curated.collections.count : 0) + railPrefs.hidden.count
     }
 
@@ -1603,7 +1615,7 @@ struct iOSHomeView: View {
         // If the same title is ALSO in a loaded catalog row, seed from that CoreMeta instead: it carries
         // the links-derived rating/year/genres (and a synopsis), so the hero shows its meta immediately,
         // no network round-trip. Falls back to the bare CW seed + enrichment for titles not in a catalog.
-        let metaByID = Dictionary(core.boardRows.flatMap { $0.items }.map { ($0.id, $0) },
+        let metaByID = Dictionary(visibleHomeRows.flatMap { $0.items }.map { ($0.id, $0) },
                                   uniquingKeysWith: { first, _ in first })
         // Overlay profiles seed from their own watch overlay, never the account's CW.
         let cwSource = localContinueWatchingItems
@@ -1611,7 +1623,7 @@ struct iOSHomeView: View {
             if let meta = metaByID[cw.id] { return FeaturedHeroItem.from(meta: meta) }
             return FeaturedHeroItem.from(cw: cw)
         }
-        if let row = core.boardRows.first(where: { !$0.items.isEmpty }) {
+        if let row = visibleHomeRows.first(where: { !$0.items.isEmpty }) {
             items += row.items.prefix(3).map(FeaturedHeroItem.from(meta:))
         }
         return items
@@ -1739,9 +1751,9 @@ struct iOSHomeView: View {
                     #else
                     Color.clear.frame(height: 0).backToTopMarker(key: TabScrollKeys.home, active: isActive)
                     #endif
-                    HStack {
+                    FlowLayout(spacing: Theme.Space.sm) {
                         HomeSurpriseButton(isActive: isActive, candidates: homeSurpriseCandidates) { homeSurpriseRoute = $0 }
-                        Spacer(minLength: 0)
+                        HomeCatalogueEditorLink()
                     }
                     .padding(.horizontal, Theme.Space.md)
                     if !renderedContinueWatching.items.isEmpty {
@@ -1795,7 +1807,7 @@ struct iOSHomeView: View {
                     }
                     // Use the profile-aware CW source so an overlay profile WITH history never reads as
                     // empty, and one with none still shows the empty state honestly.
-                    if core.boardRows.isEmpty && renderedContinueWatching.items.isEmpty && renderedNextEpisodes.isEmpty {
+                    if core.boardRows.isEmpty && renderedContinueWatching.items.isEmpty && renderedNextEpisodes.isEmpty && core.homeCatalogueDemand == nil {
                         emptyState
                     }
                 }
@@ -2005,7 +2017,8 @@ struct iOSHomeView: View {
             // fill Home even when SIGNED OUT; the landing screen shows a real backdrop hero + rails
             // instead of a bare empty state. The Sign In button stays in the toolbar. Guarded on empty
             // so a signed-in session (board already loaded at bootstrap) isn't re-fetched.
-            if core.boardRows.isEmpty { core.loadBoard() }
+            if !profiles.needsPicker && core.boardRows.isEmpty && !core.homeCatalogueAdmitted { core.loadBoard() }
+            else { core.refreshHomeCatalogueDemand() }
             FeaturedHeroModel.configureMetaSources(core.addons)
             if isActive, scenePhase == .active { HomeContinueWatchingSelection.refreshCurrent(core: core, profiles: profiles) }
             hero.seed(heroCandidates, reduceMotion: reduceMotion)
@@ -2154,6 +2167,20 @@ struct iOSHomeView: View {
         .onValueChange(of: account.isSignedIn) { _ in refreshTopPicks() }
         .onValueChange(of: homeTaste.revision) { _ in refreshHistorySuggestions() }
         .onValueChange(of: railPrefs.hidden) { _ in refreshHistorySuggestions() }
+        .onValueChange(of: catalogueVisibility) { _ in
+            core.refreshHomeCatalogueDemand()
+            #if os(macOS)
+            macFocusDebounceTask?.cancel()
+            macFocus = nil
+            #endif
+            // Remove the previous pool immediately, including any hidden title waiting
+            // behind the ordinary hero seed debounce.
+            hero.seed([], reduceMotion: reduceMotion)
+            if isActive && !playbackGate.playerActive {
+                refreshContinueWatchingPresentation(selectionChanged: false)
+                hero.seed(heroCandidates, reduceMotion: reduceMotion)
+            }
+        }
         .onValueChange(of: becauseYouWatchedOwnerKey) { _ in refreshTopPicks() }
         // StremioAccount deliberately suppresses true -> true isSignedIn publication during a same-slot
         // replacement. Email is published by the successful sign-in path, so observe that event directly.
@@ -2352,7 +2379,7 @@ struct iOSHomeView: View {
             // Re-apply current visibility at action time: preference changes may precede the
             // coalesced board publication. allCatalogs retains disabled/tombstone admission.
             let allowed = Set(core.allCatalogs.map(\.key)).subtracting(CatalogPrefsStore.hidden())
-            pool.catalogs = core.boardRows.filter { allowed.contains($0.id) }
+            pool.catalogs = visibleHomeRows.filter { allowed.contains($0.id) }
                 .flatMap(\.items).map(HomeSurpriseItem.init)
         }
         return pool
@@ -2487,10 +2514,7 @@ struct iOSHomeView: View {
 
     @ViewBuilder
     private var addonCatalogHomeRails: some View {
-        // Each installed add-on catalog as a horizontal rail. Per-catalog order/hiding is owned by
-        // CatalogPreferences; this section moves the whole block. #95 horizontal + vertical pagination
-        // stay attached exactly as before.
-        ForEach(core.boardRows) { row in
+        HomeCatalogueRows(presentation: cataloguePresentation) { row in
             if !row.items.isEmpty {
                 homeRail(PosterRail(title: row.title,
                                     items: row.items.map {
@@ -2508,7 +2532,7 @@ struct iOSHomeView: View {
                                     showWatchedBadges: true,
                                     onReachEnd: { core.loadBoardRowNextPage(row) }))
                     .onAppear {
-                        if row.id == core.boardRows.last?.id {
+                        if !cataloguePresentation.customised, row.id == core.boardRows.last?.id {
                             core.loadBoardNextPage()
                         }
                     }
@@ -2520,7 +2544,9 @@ struct iOSHomeView: View {
                 .buttonStyle(ChipButtonStyle(selected: false))
                 .padding(.horizontal, Theme.Space.md)
                 .onAppear {
-                    if row.items.isEmpty && row.id == core.boardRows.last?.id { core.loadBoardNextPage() }
+                    if !cataloguePresentation.customised, row.items.isEmpty, row.id == core.boardRows.last?.id {
+                        core.loadBoardNextPage()
+                    }
                 }
             }
         }
@@ -2842,6 +2868,8 @@ struct HomeRailEditorView: View {
     var body: some View {
         NavigationStack {
             List {
+                HomeCatalogueEditorLink()
+                    .listRowBackground(Color.clear)
                 if let viewer = homeTaste.viewer {
                     Section {
                         Toggle("Use my history and Library for recommendations", isOn: Binding(
@@ -5948,11 +5976,10 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
             }
             return iOSNextEpisodePreparationContext(
                 seriesID: item.id, seriesName: entry.name, defaultSeason: season,
-                defaultVideoID: nil, poster: entry.poster, sources: expectedSources,
+                poster: entry.poster, sources: expectedSources,
                 legacyAddons: account.addons,
                 continuity: entry.qualityText, binge: entry.bingeGroup, pin: SourcePinStore.shared.effectivePin(
                     SourcePinContext(metaId: item.id, isSeries: true)), cachedHashes: [],
-                signedInToVortX: VortXSyncManager.shared.isSignedIn,
                 videos: {
                     // CW navigation has a request-owned alias payload. It is authoritative even when the
                     // global active meta slot has moved, and it proves both library and current video identity.

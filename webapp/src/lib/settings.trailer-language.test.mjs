@@ -99,7 +99,7 @@ test("trailer language never reaches the account", () => {
 const viewSource = (parts) => stripTypeScriptTypes(parts.join("\n").replace(/^export /gm, ""), { mode: "strip" });
 
 test("Playback shows a labelled Trailer language choice with Automatic first and the saved one selected", () => {
-  const playbackSection = Function("escapeHtml", "TIME_LABEL_COPY", "HOLD_SPEED_CHOICES", "holdPill", "AUTO_SKIP_CHOICES", "STILL_WATCHING_EPISODE_CHOICES", viewSource([
+  const playbackSection = Function("activeProfile", "previewRow", "escapeHtml", "TIME_LABEL_COPY", "HOLD_SPEED_CHOICES", "holdPill", "AUTO_SKIP_CHOICES", "STILL_WATCHING_EPISODE_CHOICES", viewSource([
     viewPart("const LANGS", "const SKIP_STEPS"),
     viewPart("const SKIP_STEPS", "const MAX_QUALITY_OPTS"),
     viewPart("function group(", "function row("),
@@ -107,7 +107,7 @@ test("Playback shows a labelled Trailer language choice with Automatic first and
     viewPart("function playbackSection(", "function notificationsSection("),
     viewPart("function segmented(", "function toggle("),
     viewPart("function toggle(", "/** A -/+ stepper"),
-  ]) + ";return playbackSection;")(escapeHtml, { SETTING_TIME_LABEL: "Time", SETTING_TIME_LABEL_DESCRIPTION: "", MODE_TOTAL: "Total",
+  ]) + ";return playbackSection;")(() => ({}), () => "", escapeHtml, { SETTING_TIME_LABEL: "Time", SETTING_TIME_LABEL_DESCRIPTION: "", MODE_TOTAL: "Total",
     MODE_REMAINING: "Left", MODE_ENDS_AT: "Ends", SETTING_CLOCK: "Clock", SETTING_CLOCK_DESCRIPTION: "", SETTING_HOLD_SPEED: "Hold",
     SETTING_HOLD_SPEED_DESCRIPTION: "" }, [2], () => ({ text: "2x" }), AUTO_SKIP_CHOICES, STILL_WATCHING_EPISODE_CHOICES);
   const markup = playbackSection(false, 10, 0, true, { ...settings.getSettings(), trailerLanguage: "ja" });

@@ -22,8 +22,11 @@ const aliases: Record<string, string> = {
   "set-accent": "color colour",
   "import-theme": "palette color colour file preview apply reset",
   "badge-style": "source badges colours colors tints",
+  "badge-layout": "custom source badge editor visibility show hide reorder order presets layout preview import export json filename",
   "source-marks": "custom badges symbols star heart diamond preview rules",
   "set-skip": "seek jump seconds",
+  "preview-permission": "scrub thumbnails storyboard trickplay seek webvtt",
+  "toggle-spoiler-safe": "hide unwatched episode thumbnails titles spoilers",
   "playback-sample": "diagnostic sample local clip troubleshoot H.264",
   "set-time-label": "remaining duration ends at",
   "set-hold-speed": "playback speed",
@@ -43,7 +46,7 @@ const aliases: Record<string, string> = {
 // settings lists, including the three account-only overrides and the mixed quality preset.
 const profile = new Set(["set-accent", "set-bg", "text-size", "badge-style", "audio-lang", "subtitle-lang", "subtitles-mode"]);
 const localProfile = new Set([
-  "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "caption-style",
+  "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "badge-layout", "caption-style",
   "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio",
   "toggle-auto-intros", "toggle-auto-recaps",
 ]);
@@ -56,6 +59,7 @@ const accountOverrides = new Set(["toggle-direct", "toggle-autoplay", "set-perf"
 
 function scopeFor(key: string, signedIn: boolean, accountProfiles: boolean): string {
   if (!key) return "";
+  if (key === "preview-permission") return "This session";
   if (localProfile.has(key)) return "This profile on this browser";
   if (profile.has(key)) return "This profile";
   if (signedIn && (key === "set-preset" || key === "account-sync")) return "Account and this browser";

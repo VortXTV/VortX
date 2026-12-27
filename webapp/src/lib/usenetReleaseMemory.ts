@@ -68,7 +68,7 @@ export function isUsenetDirect(stream: Stream): boolean {
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
-  return USENET_MARK.test(text);
+  return USENET_MARK.test(text) || text.includes("📰");
 }
 
 /** The saved form of a link: two independent 32-bit FNV-1a digests, never the link itself. */

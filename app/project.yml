@@ -270,6 +270,8 @@ targets:
       # single source of truth (repo-root CHANGELOG.md); no copy, stays in sync.
       - path: ../CHANGELOG.md
         buildPhase: resources
+      - path: ../webapp/src/lib/filmOrders.json
+        buildPhase: resources
     dependencies:
       - package: GoogleCast
         product: GoogleCastDynamic
@@ -423,6 +425,8 @@ targets:
       # single source of truth (repo-root CHANGELOG.md); no copy, stays in sync.
       - path: ../CHANGELOG.md
         buildPhase: resources
+      - path: ../webapp/src/lib/filmOrders.json
+        buildPhase: resources
     dependencies:
       - package: MPVKit
         product: MPVKit-GPL # macos-arm64_x86_64 slice
@@ -567,6 +571,8 @@ targets:
       # The full release changelog, bundled so Settings > What's New renders the whole history from the
       # single source of truth (repo-root CHANGELOG.md); no copy, stays in sync.
       - path: ../CHANGELOG.md
+        buildPhase: resources
+      - path: ../webapp/src/lib/filmOrders.json
         buildPhase: resources
     dependencies:
       - package: MPVKit
@@ -777,6 +783,8 @@ targets:
       # The full release changelog, bundled so Settings > What's New renders the whole history from the
       # single source of truth (repo-root CHANGELOG.md); no copy, stays in sync.
       - path: ../CHANGELOG.md
+        buildPhase: resources
+      - path: ../webapp/src/lib/filmOrders.json
         buildPhase: resources
     dependencies:
       - package: MPVKit

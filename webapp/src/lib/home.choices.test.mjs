@@ -960,3 +960,496 @@ test("an externally replaced Featured slot retires its rotation without repainti
   f.swipe(-100);
   assert.equal(replacement.textContent, "Other surface");
 });
+
+const savedLayout = f => [...f.local.values.entries()].find(([key]) => key.startsWith("vortx.web.catalog-layout.v1."));
+const editHome = f => f.el("edit-catalogs").click();
+const rowSection = (f, i) => f.el("rail-" + i).closest(".rail-section");
+const positions = f => f.el("home-catalogs").querySelectorAll("[data-feature]").map(node => node.id);
+
+test("Home layout groups live rails without refetching and restores focus, independent of source order", async () => {
+  const f = await setup(["one", "two", "three"]);
+  await f.load();
+  const rail = f.el("rail-body-1"), card = rail.querySelector("a.poster");
+  editHome(f);
+  f.el("folder-new").value = "Movie night";
+  f.el("folder-add").click();
+  for (const i of [1, 2]) {
+    f.el("catalog-folder-" + i).click();
+    f.el("catalog-into-0").click();
+    assert.equal(document.activeElement, f.el("catalog-folder-" + i));
+  }
+  f.el("catalog-up-2").click();
+  f.el("folder-pin-0").click();
+  assert.deepEqual(positions(f), ["feature-2", "feature-1", "feature-0"]);
+  assert.equal(f.el("rail-body-1").querySelector("a.poster"), card);
+  assert.equal(f.requests.length, 3);
+  f.el("folder-name-0").value = "Family & <friends>";
+  f.el("folder-save-0").click();
+  editHome(f);
+  const opener = f.el("home-folder-0");
+  assert.match(opener.textContent, /Family & <friends>/);
+  assert.ok(f.el("home-folder-rows-0").hidden);
+  opener.click();
+  assert.equal(f.el("home-folder-rows-0").hidden, false);
+  assert.ok(f.el("home-folder-rows-0").contains(card));
+  card.focus();
+  card.dispatchEvent(new FakeEvent("keydown", { key: "Escape", bubbles: true }));
+  assert.equal(document.activeElement, opener);
+  assert.ok(f.el("home-folder-rows-0").hidden);
+  await f.load([f.addons[2], f.addons[0], f.addons[1]]);
+  assert.deepEqual(positions(f), ["feature-0", "feature-2", "feature-1"]);
+  editHome(f);
+  f.el("folder-remove-0").click();
+  assert.equal(f.el("home-folder-0"), null);
+  assert.equal(positions(f).length, 3);
+  assert.equal(f.requests.length, 6);
+  assert.doesNotMatch(JSON.stringify(savedLayout(f)), /test\.invalid|private-/);
+});
+
+test("Home visibility, pinning and reset follow one installation and profile even with equal manifest IDs", async () => {
+  const f = await setup(["one", "two"]);
+  await f.load();
+  editHome(f);
+  f.el("catalog-pin-1").click();
+  assert.deepEqual(positions(f), ["feature-1", "feature-0"]);
+  f.el("catalog-visibility-1").click();
+  assert.equal(rowSection(f, 1).hidden, true);
+  assert.equal(rowSection(f, 0).hidden, false);
+  assert.equal(f.el("catalog-visibility-1").textContent, "Show");
+  assert.equal(f.local.getItem("vortx.web.hiddenRails.v1"), null);
+  f.requests.length = 0;
+  await f.load();
+  assert.equal(f.requests.length, 1);
+  assert.match(f.requests[0], /private-one/);
+  editHome(f);
+  f.el("catalog-visibility-1").click();
+  await flush();
+  assert.match(f.el("rail-body-1").textContent, /two/);
+  assert.equal(f.requests.length, 2);
+  rowSection(f, 1).querySelector(".rail-hide").click();
+  assert.ok(rowSection(f, 1).hidden);
+  f.local.values.set(active, "other");
+  await f.load();
+  assert.equal(rowSection(f, 1).hidden, false);
+  assert.deepEqual(positions(f), ["feature-0", "feature-1"]);
+  f.local.values.set(active, "owner");
+  await f.load();
+  editHome(f);
+  f.el("catalog-reset").click();
+  await flush();
+  assert.deepEqual(positions(f), ["feature-0", "feature-1"]);
+  assert.match(f.el("rail-body-1").textContent, /two/);
+});
+
+test("Dashboard BingeCat recognises exact configured installs and groups only browseable rows", async () => {
+  const f = await setup(["one", "two"]);
+  f.addons[0].transportUrl = "https://bingecat.com/stremio/private-one/manifest.json";
+  f.addons[0].manifest.catalogs.push({ id: "search", type: "movie", extraRequired: ["search"] });
+  f.addons[1].manifest.name = "BingeCat";
+  f.local.values.set("vortx.web.addons.v1", JSON.stringify(f.addons.map(a => a.transportUrl)));
+  await f.load();
+  editHome(f);
+  assert.match(f.el("catalog-bingecat").textContent, /1 search-only/);
+  f.el("bingecat-group").click();
+  assert.match(f.el("home-folder-0").textContent, /BingeCat/);
+  assert.ok(f.el("home-folder-rows-0").contains(f.el("rail-0")));
+  assert.ok(!f.el("home-folder-rows-0").contains(f.el("rail-1")));
+  assert.doesNotMatch(document.body.innerHTML + JSON.stringify(savedLayout(f)), /private-one|private-two/);
+  assert.equal(f.requests.length, 2);
+  await f.load([f.addons[1]]);
+  editHome(f);
+  assert.equal(f.el("bingecat-install").getAttribute("href"), "#/addons");
+});
+
+const xpFolder = {
+  id: "summer", title: "Summer", pinToTop: true,
+  folders: [{ id: "comedy", title: "Comedy", sources: [{ addonId: "same", catalogId: "row", type: "movie" }] }],
+};
+const xpExport = JSON.stringify({ exportType: "xperienceProfile", exportVersion: 1, name: "Owner",
+  config: { privateToken: "DO-NOT-COPY", collections: [xpFolder] } });
+
+test("Xperience previews locally, needs explicit apply, and refuses ambiguous or stale profile imports", async () => {
+  const f = await setup(["one", "two"]);
+  await f.load();
+  editHome(f);
+  const preview = () => {
+    f.el("xperience-text").value = xpExport;
+    f.el("xperience-preview").click();
+  };
+  preview();
+  assert.match(f.el("catalog-status").textContent, /ambiguous|match/i);
+  assert.equal(savedLayout(f), undefined);
+  await f.load([f.addons[0]]);
+  editHome(f);
+  preview();
+  assert.match(f.el("xperience-summary").textContent, /Comedy/);
+  assert.equal(savedLayout(f), undefined);
+  f.el("xperience-cancel").click();
+  assert.equal(f.el("xperience-text").value, "");
+  assert.equal(savedLayout(f), undefined);
+  preview();
+  f.local.values.set(active, "other");
+  f.el("xperience-apply").click();
+  assert.equal(savedLayout(f), undefined);
+  f.local.values.set(active, "owner");
+  await f.load([f.addons[0]]);
+  editHome(f);
+  preview();
+  f.el("xperience-apply").click();
+  assert.match(f.el("home-folder-0").textContent, /Summer.*Comedy/);
+  assert.ok(f.el("home-folder-rows-0").contains(f.el("rail-0")));
+  assert.doesNotMatch(JSON.stringify(savedLayout(f)), /private-|DO-NOT-COPY|catalogId|test\.invalid/);
+  assert.equal(f.requests.length, 4);
+});
+
+test("Xperience file cancellation and owner retirement cannot revive a preview", async () => {
+  const f = await setup(["one"]);
+  await f.load();
+  editHome(f);
+  const choose = (file) => {
+    const field = f.el("xperience-file");
+    field.files = [file];
+    field.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+  };
+  const slow = deferred();
+  choose({ size: 10, arrayBuffer: () => slow.promise });
+  f.el("xperience-cancel").click();
+  slow.resolve(new TextEncoder().encode(xpExport));
+  await flush();
+  assert.ok(f.el("xperience-apply").hidden);
+  choose({ size: 524289, arrayBuffer: () => assert.fail("oversized file was read") });
+  assert.match(f.el("catalog-status").textContent, /512/);
+  choose(new Blob([xpExport]));
+  await flush();
+  assert.equal(f.el("xperience-apply").hidden, false);
+  const apply = f.el("xperience-apply");
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  apply.click();
+  assert.equal(savedLayout(f), undefined);
+  assert.doesNotMatch(document.body.textContent, /Comedy/);
+});
+
+test("Home layout keeps the last confirmed projection on a failed or concurrent edit", async () => {
+  const f = await setup(["one", "two"]);
+  await f.load();
+  editHome(f);
+  f.el("catalog-pin-1").click();
+  const [slot] = savedLayout(f);
+  f.local.fault = (op, key) => { if (op === "before-set" && key === slot) throw Error("full"); };
+  f.el("catalog-visibility-1").click();
+  assert.ok(!rowSection(f, 1).hidden);
+  assert.match(f.el("catalog-status").textContent, /Could not save/i);
+  f.local.fault = undefined;
+  f.local.values.set(slot, "{future}");
+  f.el("catalog-reset").click();
+  assert.equal(f.local.values.get(slot), "{future}");
+  assert.deepEqual(positions(f), ["feature-1", "feature-0"]);
+});
+
+test("a folder restores focus to its exact title after Detail but not after a profile change", async () => {
+  const f = await setup(["one", "two"]);
+  await f.load();
+  editHome(f);
+  f.el("folder-new").value = "Return to this";
+  f.el("folder-add").click();
+  f.el("catalog-folder-1").click();
+  f.el("catalog-into-0").click();
+  editHome(f);
+  f.el("home-folder-0").click();
+  f.el("rail-body-1").querySelector("a.poster").click();
+  await f.load();
+  assert.equal(f.el("home-folder-rows-0").hidden, false);
+  assert.equal(document.activeElement, f.el("rail-body-1").querySelector("a.poster"));
+  document.activeElement.click();
+  f.local.values.set(active, "other");
+  await f.load();
+  assert.equal(f.el("home-folder-0"), null);
+});
+
+test("a search-only BingeCat installation remains accessible on a Home with no browse rows", async () => {
+  const f = await setup(["one"]);
+  f.addons[0].transportUrl = "https://bingecat.com/stremio/private-one/manifest.json";
+  f.addons[0].manifest.catalogs = [{ type: "movie", id: "only", extra: [{ name: "search", isRequired: true }] }];
+  f.local.values.set("vortx.web.addons.v1", JSON.stringify(f.addons.map(a => a.transportUrl)));
+  await f.load();
+  editHome(f);
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.el("bingecat-group"), null);
+  assert.equal(f.el("bingecat-search").getAttribute("href"), "#/bingecat/");
+});
+
+test("export includes only visible, safe and unique catalogue references and clears when the editor closes", async () => {
+  const f = await setup(["one", "two", "three", "four"]);
+  f.addons[0].manifest.id = "example.unique";
+  f.addons[1].manifest.id = "example.hidden";
+  f.addons[2].manifest.id = "api_key=secret";
+  await f.load();
+  editHome(f);
+  f.el("folder-new").value = "Export me";
+  f.el("folder-add").click();
+  for (const i of [0, 1, 2]) {
+    f.el("catalog-folder-" + i).click();
+    f.el("catalog-into-0").click();
+  }
+  f.el("catalog-visibility-1").click();
+  f.el("folder-pin-0").click();
+  f.el("xperience-export").click();
+  const json = f.el("xperience-output").value;
+  const parsed = JSON.parse(json);
+  assert.equal(parsed[0].title, "Export me");
+  assert.equal(parsed[0].pinToTop, true);
+  assert.deepEqual(parsed[0].folders[0].sources,
+    [{ provider: "addon", addonId: "example.unique", type: "movie", catalogId: "row" }]);
+  assert.doesNotMatch(json, /private-|test\.invalid|example\.hidden|secret/);
+  assert.match(f.el("catalog-status").textContent, /3.*omitted/i);
+  editHome(f);
+  assert.equal(f.el("xperience-output").value, "");
+});
+
+test("Home preview tracks visible order, jumps to live posters and explains an empty folder", async () => {
+  const f = await setup(["one", "two", "three"]);
+  f.replies.set("three", { metas: [] });
+  await f.load();
+  editHome(f);
+  f.el("catalog-pin-1").click();
+  f.el("catalog-visibility-0").click();
+  const preview = () => f.el("catalog-preview").querySelectorAll("button");
+  assert.match(preview()[0].textContent, /two/);
+  assert.doesNotMatch(f.el("catalog-preview").textContent, /one/);
+  f.el("folder-new").value = "Empty but installed";
+  f.el("folder-add").click();
+  f.el("catalog-folder-2").click();
+  f.el("catalog-into-0").click();
+  assert.match(preview()[1].textContent, /Empty but installed/);
+  preview()[0].click();
+  assert.equal(document.activeElement, f.el("rail-body-1").querySelector("a.poster"));
+  assert.ok(f.el("catalog-dashboard").hidden);
+  f.el("home-folder-0").click();
+  assert.match(f.el("home-folder-rows-0").textContent, /no titles/i);
+  assert.equal(f.requests.length, 3);
+});
+
+test("a synced exclusion cannot disambiguate two installations for an Xperience import or an export", async () => {
+  const f = await setup(["one", "two"]);
+  const profiles = await import("./profiles.ts?auth-fixture=home" + realm);
+  const user = session("account-a");
+  seedOwned(user);
+  storageEvent();
+  const scope = "account." + user.account.id;
+  const { nativeAddonIdentity, catalogLayoutDigest } = await import("./nativeSyncProjection.ts?auth-fixture=home" + realm);
+  const entries = f.addons.map(addon => ({ addon, identity: nativeAddonIdentity(addon.transportUrl) }));
+  const hidden = catalogLayoutDigest(f.addons[1].transportUrl + "|movie|row");
+  const profile = { ...roster[0], main: true, binding: "bound", look: {}, settings: { disabledAddons: [] },
+    catalogLayout: { order: [], hidden: [hidden] } };
+  profiles.setNativeProfiles(scope, [profile]);
+  f.store.setNativeAccountProjection({ scope, profiles: [profile], libraryByProfile: {}, continueByProfile: {}, watchRemovalsByProfile: {},
+    addonsByProfile: { owner: entries }, addonOrderByProfile: { owner: entries.map(entry => entry.identity) } });
+  await f.load();
+  editHome(f);
+  f.el("xperience-text").value = xpExport;
+  f.el("xperience-preview").click();
+  assert.ok(f.el("xperience-apply").hidden);
+  f.el("folder-new").value = "Duplicate source";
+  f.el("folder-add").click();
+  f.el("catalog-folder-0").click();
+  f.el("catalog-into-0").click();
+  f.el("xperience-export").click();
+  assert.equal(f.el("xperience-output").value, "");
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.el("rail-body-1"), null);
+});
+
+test("Hide folder suppresses its reads, exposure in Home and exports without losing individual Hide choices", async () => {
+  const f = await setup(["one", "two", "three"]);
+  f.addons.forEach((addon, i) => { addon.manifest.id = "test." + i; });
+  await f.load();
+  editHome(f);
+  f.el("folder-new").value = "Private folder";
+  f.el("folder-add").click();
+  for (const i of [0, 1]) {
+    f.el("catalog-folder-" + i).click();
+    f.el("catalog-into-0").click();
+  }
+  f.el("catalog-visibility-1").click();
+  f.el("folder-visibility-0").click();
+  assert.equal(f.el("folder-visibility-0").textContent, "Show folder");
+  assert.equal(f.el("catalog-visibility-0").textContent, "Hide");
+  assert.equal(f.el("catalog-visibility-1").textContent, "Show");
+  assert.equal(document.activeElement, f.el("folder-visibility-0"));
+  assert.ok(rowSection(f, 0).hidden);
+  assert.ok(f.el("home-folder-0").closest("[hidden]"));
+  assert.doesNotMatch(f.el("catalog-preview").textContent, /Private folder/);
+  assert.equal(f.hero(), "three");
+  f.el("xperience-export").click();
+  assert.equal(f.el("xperience-output").value, "");
+  f.requests.length = 0;
+  await f.load();
+  assert.equal(f.requests.length, 1);
+  assert.match(f.requests[0], /private-three/);
+  editHome(f);
+  f.el("folder-visibility-0").click();
+  await flush();
+  assert.equal(rowSection(f, 0).hidden, false);
+  assert.equal(rowSection(f, 1).hidden, true);
+  assert.match(f.el("rail-body-0").textContent, /one/);
+  assert.equal(f.requests.length, 2);
+  f.el("folder-visibility-0").click();
+  f.el("folder-remove-0").click();
+  assert.equal(f.el("home-folder-0"), null);
+  assert.equal(rowSection(f, 0).hidden, false);
+  assert.ok(rowSection(f, 1).hidden);
+  assert.equal(JSON.parse(savedLayout(f)[1]).hidden.length, 1);
+});
+
+test("export counts saved rows omitted by uninstallation, legacy visibility and a hidden folder exactly once", async () => {
+  const f = await setup(["one", "two", "three"]);
+  f.addons.forEach((addon, i) => { addon.manifest.id = "test." + i; });
+  await f.load();
+  editHome(f);
+  f.el("folder-new").value = "Saved members";
+  f.el("folder-add").click();
+  for (const i of [0, 1, 2]) {
+    f.el("catalog-folder-" + i).click();
+    f.el("catalog-into-0").click();
+  }
+  f.local.values.set("vortx.web.hiddenRails.v1", JSON.stringify(["movie:row:test.1"]));
+  await f.load(f.addons.slice(0, 2));
+  editHome(f);
+  f.el("xperience-export").click();
+  assert.equal(JSON.parse(f.el("xperience-output").value)[0].folders[0].sources.length, 1);
+  assert.match(f.el("catalog-status").textContent, /2.*unavailable.*omitted/i);
+  f.el("folder-visibility-0").click();
+  f.el("xperience-export").click();
+  assert.equal(f.el("xperience-output").value, "");
+  assert.match(f.el("catalog-status").textContent, /3.*omitted/i);
+  assert.equal(JSON.parse(savedLayout(f)[1]).folders[0].rows.length, 3);
+});
+
+test("re-importing my Xperience export does not leave a duplicate folder or broaden a hidden row", async () => {
+  const f = await setup(["one", "two"]);
+  f.addons.forEach((addon, i) => { addon.manifest.id = "test." + i; });
+  await f.load();
+  editHome(f);
+  f.el("folder-new").value = "Film";
+  f.el("folder-add").click();
+  for (const i of [0, 1]) {
+    f.el("catalog-folder-" + i).click();
+    f.el("catalog-into-0").click();
+  }
+  f.el("catalog-visibility-1").click();
+  f.el("xperience-export").click();
+  f.el("xperience-text").value = f.el("xperience-output").value;
+  f.el("xperience-preview").click();
+  f.el("xperience-apply").click();
+  const layout = JSON.parse(savedLayout(f)[1]);
+  assert.equal(layout.folders.length, 1);
+  assert.equal(layout.folders[0].rows.length, 2, "unexported private member remains in place");
+  assert.equal(rowSection(f, 1).hidden, true);
+});
+
+test("an Xperience import cannot reparent hidden members or trigger reads for a hidden folder", async () => {
+  const f = await setup(["one", "two", "three"]);
+  f.addons.forEach((addon, i) => { addon.manifest.id = "test." + i; });
+  await f.load();
+  editHome(f);
+  f.el("folder-new").value = "Local only";
+  f.el("folder-add").click();
+  f.el("catalog-folder-0").click();
+  f.el("catalog-into-0").click();
+  f.el("folder-visibility-0").click();
+  f.el("catalog-visibility-1").click();
+  const original = savedLayout(f)[1];
+  const preview = ids => {
+    const sources = ids.map(i => ({ addonId: "test." + i, type: "movie", catalogId: "row" }));
+    f.el("xperience-text").value = JSON.stringify([{ id: "new", title: "Different",
+      folders: [{ id: "other", title: "Different", sources }] }]);
+    f.el("xperience-preview").click();
+  };
+  preview([0, 1]);
+  assert.equal(f.el("xperience-apply").hidden, true, "hide changes in this session apply to the next preview");
+  assert.match(f.el("catalog-status").textContent, /visible/i);
+  f.el("xperience-apply").click();
+  assert.equal(savedLayout(f)[1], original);
+
+  f.requests.length = 0;
+  await f.load();
+  editHome(f);
+  preview([0, 1, 2]);
+  assert.match(f.el("xperience-summary").textContent, /1 matching row.*Skipped 2.*hidden/);
+  f.el("xperience-apply").click();
+  await flush();
+  const layout = JSON.parse(savedLayout(f)[1]);
+  assert.deepEqual(layout.folders[0], JSON.parse(original).folders[0]);
+  assert.equal(layout.folders[1].rows.length, 1);
+  assert.equal(rowSection(f, 0).hidden, true);
+  assert.equal(rowSection(f, 1).hidden, true);
+  assert.equal(rowSection(f, 2).hidden, false);
+  assert.equal(f.requests.length, 1);
+  assert.match(f.requests[0], /private-three/);
+  f.el("folder-visibility-0").click();
+  await flush();
+  assert.equal(f.requests.length, 2, "only an explicit show can re-enable this folder");
+  assert.match(f.requests[1], /private-one/);
+});
+
+test("deleting a local secondary forgets only that viewer's layout and preserves other account bindings", async () => {
+  const f = await setup(["one"]);
+  const profiles = await import("./profiles.ts?auth-fixture=home" + realm);
+  const { canonicalJSONHashSync } = await import("./nativeProfileEvents.ts?auth-fixture=home" + realm);
+  const key = (account, user, binding) => "vortx.web.catalog-layout.v1." +
+    canonicalJSONHashSync([account, user, binding], "home-viewer-v1");
+  const local = key(null, "other", null);
+  const others = [key(null, "owner", null), key("account-a", "other", null), key("account-a", "other", "bound")];
+  for (const slot of [local, ...others]) f.local.values.set(slot, "present");
+  profiles.deleteProfile("other");
+  assert.equal(f.local.getItem(local), null);
+  for (const slot of others) assert.equal(f.local.getItem(slot), "present");
+});
+
+test("Xperience applies an advertised genre to every page, exports it and refuses to widen a revoked filter", async () => {
+  const f = await setup(["one"]);
+  const def = f.addons[0].manifest.catalogs[0];
+  def.extra = [{ name: "genre", options: ["Drama & Comedy", "None"] }, { name: "skip" }];
+  f.replies.set("Drama%20%26%20Comedy", { metas: [item("narrow")] });
+  f.replies.set("Drama%20%26%20Comedy&skip=1", { metas: [item("later")] });
+  await f.load();
+  editHome(f);
+  const raw = JSON.stringify([xpFolder]).replace('"type":"movie"', '"type":"movie","genre":"Drama & Comedy"');
+  f.el("xperience-text").value = raw;
+  f.el("xperience-preview").click();
+  assert.match(f.el("xperience-summary").textContent, /Drama & Comedy/);
+  assert.equal(f.requests.length, 1);
+  f.el("xperience-apply").click();
+  await flush();
+  assert.match(f.requests.at(-1), /genre=Drama%20%26%20Comedy\.json$/);
+  assert.match(f.el("rail-body-0").textContent, /narrow/);
+  assert.doesNotMatch(f.el("rail-body-0").textContent, /one/);
+  f.el("rail-body-0").querySelector(".catalog-more").click();
+  await flush();
+  assert.match(f.requests.at(-1), /genre=Drama%20%26%20Comedy&skip=1\.json$/);
+  assert.match(f.el("rail-body-0").textContent, /later/);
+  f.el("xperience-export").click();
+  assert.equal(JSON.parse(f.el("xperience-output").value)[0].folders[0].sources[0].genre, "Drama & Comedy");
+  f.requests.length = 0;
+  await f.load();
+  assert.equal(f.requests.length, 1);
+  assert.match(f.requests[0], /genre=Drama%20%26%20Comedy/);
+  f.addons[0].manifest.catalogs.push({ ...def });
+  f.requests.length = 0;
+  await f.load();
+  assert.equal(f.requests.some(url => !url.includes("genre=")), false, "a repeated manifest row cannot widen a saved filter");
+  f.addons[0].manifest.catalogs.pop();
+  def.extra[0].options = ["Western"];
+  f.requests.length = 0;
+  await f.load();
+  assert.equal(f.requests.length, 0, "a revoked genre never falls through to the unfiltered route");
+  editHome(f);
+  assert.match(f.el("catalog-list").textContent, /unavailable/i);
+  f.el("xperience-export").click();
+  assert.equal(f.el("xperience-output").value, "");
+  f.el("catalog-reset").click();
+  await flush();
+  assert.equal(f.requests.length, 1);
+  assert.doesNotMatch(f.requests[0], /genre=/);
+  assert.match(f.el("rail-body-0").textContent, /one/);
+});

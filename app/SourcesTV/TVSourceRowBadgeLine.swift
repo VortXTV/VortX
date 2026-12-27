@@ -16,13 +16,13 @@ struct TVSourceRowBadgeLine: View {
     let compact: Bool
 
     @Environment(\.sourceBadgePalette) private var palette
+    @Environment(\.sourceBadgeLayout) private var layout
 
     var body: some View {
         if let palette {
-            SourceBadgeLines(row: SourceBadgeRow(quality: facts.quality, addon: addon, torrent: isTorrent,
-                cached: facts.showsCached, pills: facts.pills, facts: facts.facts,
-                device: compact ? "appleTvCompact" : "appleTv", release: release, languageCodes: facts.languageCodes),
-                palette: palette, pinned: pinned, lastPlayed: lastPlayed)
+            badges(palette)
+        } else if layout != nil {
+            badges(nil)
         } else if compact {
             HStack(spacing: 8) { pills(withFacts: false) }
         } else {
@@ -39,6 +39,13 @@ struct TVSourceRowBadgeLine: View {
                 }
             }
         }
+    }
+
+    private func badges(_ palette: SourceBadgeColours?) -> some View {
+        return SourceBadgeLines(row: SourceBadgeRow(quality: facts.quality, addon: addon, torrent: isTorrent,
+            cached: facts.showsCached, pills: facts.pills, facts: facts.facts,
+            device: compact ? "appleTvCompact" : "appleTv", release: release, languageCodes: facts.languageCodes, layout: layout),
+            palette: palette, pinned: pinned, lastPlayed: lastPlayed)
     }
 
     /// The pills in their fixed order. On a row with facts (a normal row) every pill keeps its whole width, so

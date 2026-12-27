@@ -132,7 +132,7 @@ struct EpisodeSourceInventory: Decodable, Equatable {
 
 /// Immutable, resource-specific eligibility for one exact title and video. Metadata-only addons never
 /// acquire a stream capability, and a legacy source without a manifest remains stream-only.
-struct EpisodeSourceProvider: Sendable {
+struct EpisodeSourceProvider: Equatable, Sendable {
     let source: StreamSource
     let videoID: String
     let streamID: String?
@@ -146,10 +146,32 @@ struct EpisodeSourceProvider: Sendable {
     let videoID: String
     let owner: EpisodeSourceOwner
     private(set) var groups: [CoreStreamSourceGroup]?
+    private var pending: (seriesID: String, provider: EpisodeSourceProvider, group: CoreStreamSourceGroup,
+                          deadline: TimeInterval)?
+    var needsPanel: Bool { groups == nil || pending != nil }
+
     init(videoID: String, owner: EpisodeSourceOwner) { self.videoID = videoID; self.owner = owner }
     func accept(_ groups: [CoreStreamSourceGroup], videoID: String) {
         guard self.videoID == videoID, owner.isCurrent else { return }
         self.groups = groups
+        pending = nil
+    }
+
+    /// A cold advance fetched every resource from the only installation eligible for
+    /// automatic selection. Hand its reply to this same player's full picker once.
+    func acceptWatched(_ group: CoreStreamSourceGroup, seriesID: String,
+                       provider: EpisodeSourceProvider, deadline: TimeInterval) {
+        guard videoID == provider.videoID, owner.isCurrent else { return }
+        groups = EpisodeSourceCollection.displayGroups([group])
+        pending = (seriesID, provider, group, deadline)
+    }
+
+    func takeWatched(seriesID: String, videoID: String, providers: [EpisodeSourceProvider]) -> CoreStreamSourceGroup? {
+        defer { pending = nil }
+        guard let pending, owner.isCurrent, self.videoID == videoID, pending.seriesID == seriesID,
+              ProcessInfo.processInfo.systemUptime < pending.deadline, providers.contains(pending.provider),
+              providers.filter({ $0.source.base == pending.group.id }).count == 1 else { return nil }
+        return pending.group
     }
 }
 
@@ -166,6 +188,12 @@ enum EpisodeRefindCompletionPolicy {
 /// Each call owns its auxiliary publishers, so cancellation/ABA cleanup cannot clear another request.
 enum EpisodeSourceCollection {
     @TaskLocal static var receipt: EpisodeSourceReceipt?
+
+    enum Purpose {
+        case all
+        case advance(EpisodeSourceReceipt?)
+        case remaining(EpisodeSourceReceipt?)
+    }
 
     /// One add-on resource answer. The HTTP status is kept so the binge diagnostics can say why the
     /// remembered add-on supplied nothing.
@@ -261,11 +289,44 @@ enum EpisodeSourceCollection {
     static func collect(seriesID: String, videoID: String, season: Int?, episode: Int?, title: String?,
                         indexSeasonFallback: Int? = nil, defaultVideoID: String? = nil,
                         providers: [EpisodeSourceProvider], wantedAddon: String?,
-                        deadline: TimeInterval, isSignedIn: Bool, refind: Bool = false,
+                        deadline: TimeInterval, isSignedIn: Bool, purpose: Purpose = .all, refind: Bool = false,
                         fetch: Fetch? = nil,
                         fetchMetadata: MetadataFetch? = nil,
                         isCurrent: () -> Bool) async -> [CoreStreamSourceGroup]? {
         guard !Task.isCancelled, isCurrent(), deadline > ProcessInfo.processInfo.systemUptime else { return nil }
+        // A snapshot is usable only for the title whose owner admitted this request.
+        let exactProviders = providers.map {
+            EpisodeSourceProvider(source: $0.source, videoID: $0.videoID, streamID: $0.streamID,
+                                  metadataID: $0.metadataID == seriesID ? $0.metadataID : nil,
+                                  matchesWatchedInstallation: $0.matchesWatchedInstallation)
+        }
+        // Only automaticGroups callers opt in. A label, ambiguous installation or
+        // an ordinary picker still collects the full inventory. Never cut either
+        // resource of the watched provider short on the strength of the other.
+        if case .advance(let handoff) = purpose {
+            if let handoff, handoff.videoID != videoID || !handoff.owner.isCurrent { return nil }
+            let matching = exactProviders.filter { $0.matchesWatchedInstallation == true }
+            if matching.count == 1, let watched = matching.first, watched.videoID == videoID,
+               exactProviders.allSatisfy({ $0.matchesWatchedInstallation != nil }) {
+                let groups = await rawGroups(providers: matching, episodeID: videoID, wantedAddon: wantedAddon,
+                    deadline: deadline, attemptSequence: refind ? 2 : 1, fetchBudget: SourceSettlementPolicy.maximumWait,
+                    wantedAddonReserve: 0, fetch: fetch, fetchMetadata: fetchMetadata)
+                guard !Task.isCancelled, isCurrent(), handoff?.owner.isCurrent != false else { return nil }
+                if let group = groups.first {
+                    handoff?.acceptWatched(group, seriesID: seriesID, provider: watched, deadline: deadline)
+                } else {
+                    handoff?.accept([], videoID: videoID)
+                }
+                return displayGroups(groups)
+            }
+        }
+        let prior: CoreStreamSourceGroup?
+        if case .remaining(let handoff) = purpose {
+            let reply = handoff?.takeWatched(seriesID: seriesID, videoID: videoID, providers: exactProviders)
+            prior = refind ? nil : reply
+        } else {
+            prior = nil
+        }
         let torbox = TorBoxSearchSource(), sourceIndex = SourceIndexServeSource(), mediaServers = MediaServerSource()
         defer { torbox.clearResults(); sourceIndex.clearResults(); mediaServers.clearResults() }
         let roles = SourceIndexIdentity.Roles(catalogID: seriesID, defaultVideoID: defaultVideoID,
@@ -274,18 +335,12 @@ enum EpisodeSourceCollection {
         let target = SourceIndexIdentity.publicationTarget(roles, season: season ?? indexSeasonFallback, episode: episode)
         let mediaTarget = SourceIndexIdentity.mediaServerTarget(preferring: target, metaID: seriesID, videoID: videoID,
                                                                season: season, episode: episode)
-        // A snapshot is usable only for the title whose owner admitted this request.
-        let exactProviders = providers.map {
-            EpisodeSourceProvider(source: $0.source, videoID: $0.videoID, streamID: $0.streamID,
-                                  metadataID: $0.metadataID == seriesID ? $0.metadataID : nil,
-                                  matchesWatchedInstallation: $0.matchesWatchedInstallation)
-        }
         // Only the requested provider can use an extended deadline. Other providers and
         // auxiliary sources retain their ordinary settlement window.
         let auxiliaryDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + SourceSettlementPolicy.maximumWait)
         async let raw = rawGroups(providers: exactProviders, episodeID: videoID, wantedAddon: wantedAddon,
                                  deadline: deadline, attemptSequence: refind ? 2 : 1, fetchBudget: SourceSettlementPolicy.maximumWait,
-                                 wantedAddonReserve: 0, fetch: fetch, fetchMetadata: fetchMetadata)
+                                 wantedAddonReserve: 0, prior: prior, fetch: fetch, fetchMetadata: fetchMetadata)
         AuxiliarySourcePipeline.refresh(target: target, torBox: torbox, sourceIndex: sourceIndex, isSignedIn: isSignedIn)
         mediaServers.refresh(imdb: titleID, season: season, episode: episode, title: title, publicationTarget: mediaTarget)
         while !Task.isCancelled && isCurrent() {
@@ -315,7 +370,12 @@ enum EpisodeSourceCollection {
         groups = SourceIndexServeSource.merge(authorizedBy: SourceIndexIdentity.mergeAuthorization(published: sourceIndex.publishedTarget, page: target), sourceIndex.streams, into: groups)
         groups = MediaServerSource.merge(authorizedBy: SourceIndexIdentity.mediaServerMergeAuthorization(published: mediaServers.publishedTarget, page: mediaTarget), mediaServers.settledGroups, into: groups)
         let result = displayGroups(groups)
-        receipt?.accept(result, videoID: videoID)
+        if case .advance(let handoff) = purpose {
+            guard handoff?.owner.isCurrent != false else { return nil }
+            handoff?.accept(result, videoID: videoID)
+        } else {
+            receipt?.accept(result, videoID: videoID)
+        }
         return result
     }
 
@@ -353,10 +413,20 @@ enum EpisodeSourceCollection {
                           wantedAddonReserve: TimeInterval? = NextEpisodePreparationBudget.wantedAddonResolutionReserve,
                           fetch: Fetch? = nil,
                           fetchMetadata: MetadataFetch? = nil) async -> [CoreStreamSourceGroup] {
+        await rawGroups(providers: providers, episodeID: episodeID, wantedAddon: wantedAddon, deadline: deadline,
+                        attemptSequence: attemptSequence, fetchBudget: fetchBudget, wantedAddonReserve: wantedAddonReserve,
+                        prior: nil, fetch: fetch, fetchMetadata: fetchMetadata)
+    }
+
+    private static func rawGroups(providers: [EpisodeSourceProvider], episodeID: String, wantedAddon: String?,
+                                  deadline: TimeInterval, attemptSequence: Int, fetchBudget: TimeInterval,
+                                  wantedAddonReserve: TimeInterval?, prior: CoreStreamSourceGroup?,
+                                  fetch: Fetch?, fetchMetadata: MetadataFetch?) async -> [CoreStreamSourceGroup] {
         let started = ProcessInfo.processInfo.systemUptime
         let untilDeadline = deadline - ProcessInfo.processInfo.systemUptime
         let remaining = max(0, min(fetchBudget, untilDeadline))
         guard remaining > 0, !Task.isCancelled, !episodeID.isEmpty else { return [] }
+        let reused = prior.flatMap { group in providers.firstIndex { $0.source.base == group.id && $0.videoID == episodeID } }
         let wantedIndex = wantedAddon.flatMap { wanted in
             providers.firstIndex {
                 $0.matchesWatchedInstallation ?? ($0.source.name.caseInsensitiveCompare(wanted) == .orderedSame)
@@ -376,7 +446,7 @@ enum EpisodeSourceCollection {
         // Metadata precedes stream within each provider, matching the existing detail projection contract.
         let work = order.flatMap { index -> [ResourceWork] in
             let provider = providers[index]
-            guard provider.videoID == episodeID else { return [] }
+            guard provider.videoID == episodeID, index != reused else { return [] }
             var requests: [ResourceWork] = []
             if let metadataID = provider.metadataID, !metadataID.isEmpty {
                 requests.append(ResourceWork(providerIndex: index, source: provider.source, metadataID: metadataID))
@@ -428,6 +498,7 @@ enum EpisodeSourceCollection {
         }
         let answered = Array(zip(batchWork, batchReplies)) + Array(zip(windowWork, await windowReplies))
         var groups = Array<CoreStreamSourceGroup?>(repeating: nil, count: providers.count)
+        if let reused { groups[reused] = prior }
         for (request, reply) in answered {
             guard let result = reply?.group, !result.streams.isEmpty else { continue }
             let index = request.providerIndex, source = request.source

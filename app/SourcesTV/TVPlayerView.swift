@@ -539,11 +539,6 @@ struct TVPlayerView: View {
     private var core: CoreBridge { CoreBridge.shared }
     @StateObject private var engineChanges = PlayerEngineChanges()
     @ReducedMotion private var accessibilityReduceMotion
-    /// Episode-scoped auxiliary contributors owned by the player's preload generation. They are separate from
-    /// the covered detail page so preparing E2 never mutates the E1 rows behind the player.
-    @StateObject private var preloadTorboxSearch = TorBoxSearchSource()
-    @StateObject private var preloadSourceIndex = SourceIndexServeSource()
-    @StateObject private var preloadMediaServers = MediaServerSource()
     @State private var markedWatched = false   // mark the engine watched once, near end of playback
     @State private var autoAddedThisPlayback = false   // D8/D9: the ~60s auto-add + watch-ping fires once per playback
     @AppStorage("stremiox.autoAddLibrary") private var autoAddLibrary = true   // "Auto-add watched to Library" (default ON)
@@ -605,6 +600,8 @@ struct TVPlayerView: View {
     @State private var subtitleAlignmentPresentation: SubtitleAlignmentPresentationRequest?
     @State private var addonSubtitlePreparationTask: Task<Void, Never>?
     @State private var subtitlePresentationEpoch = UUID()
+    @StateObject private var subtitleTransfer = TVSubtitleTransfer()
+    @State private var transferredSubtitle: TVTransferredSubtitle?
     @State private var infuseCaptionRequest: InfuseCaptionPicker.Request?
     @State private var externalRouteGeneration = UUID()
     @State private var infuseCaption: InfuseSelectedCaption?
@@ -1243,7 +1240,8 @@ struct TVPlayerView: View {
     @State private var gameController = GameControllerInput(context: .player)
     /// Drops the remote press tvOS also makes of a pad's Menu or Options press, so that press acts once.
     @State private var controllerEcho = PlayerControllerRemoteEchoGate()
-    @State private var statsRows: [(String, String)] = []
+    @State private var playbackInfoSample: PlaybackInfoSample?
+    @Environment(\.accessibilityReduceTransparency) private var infoReduceTransparency
     @State private var showStreamQR = false             // QR overlay sharing the playing link to a phone
     @State private var showWatchParty = false
     @Environment(\.scenePhase) private var watchPartyScenePhase
@@ -1285,7 +1283,7 @@ struct TVPlayerView: View {
 
     /// Which on-screen control is currently highlighted (driven by remote left/right, not SwiftUI focus).
     private enum Control: Hashable { case close, watchParty, partyChat, timeLabel, scrub, restart, back, play, fwd, audio, subs, aspect, playback, prev, next, episodes, chapters, sources, quality, settings, skipEdit }
-    private enum PanelKind: String { case audio, audioSettings, subtitles, subtitleSettings, secondarySubtitles, subtitleLanguage, aspect, playback, episodes, chapters, sources, sourceAudio, quality, playerSettings, engine, sleep, skipEditor, queue, queueItem }
+    private enum PanelKind: String { case audio, audioSettings, subtitles, subtitleSettings, subtitleImport, secondarySubtitles, subtitleLanguage, aspect, playback, episodes, chapters, sources, sourceAudio, quality, playerSettings, engine, sleep, skipEditor, queue, queueItem }
     @State private var queueSelectedEntryID: UUID?
     @State private var selected: Control = .play
     @State private var lastButton: Control = .play     // remembered button-row spot, so up-then-down returns to it
@@ -1434,7 +1432,7 @@ struct TVPlayerView: View {
             if let seg = skipPillSegment { skipPill(seg) }
             if controlsHidden, let d = hiddenSeekDelta { hiddenSeekPill(d) }
             if controlsHidden, upNextRemaining != nil || isCreditsUpNext { upNextBand }
-            if showStats, !loadFailed { statsOverlay }
+            if playbackInfoVisible { statsOverlay }
             if showStreamQR, let link = shareLink {
                 StreamLinkQRView(title: isTorrentPlayback ? "Magnet link" : "Stream link", link: link,
                                  onClose: { showStreamQR = false }, closeHighlighted: !stillWatching)
@@ -1653,7 +1651,10 @@ struct TVPlayerView: View {
             if WatchPartyPendingInvite.shared.hasInvite, !showWatchParty { openWatchPartyPanel() }
         }
         .onReceive(ProfileStore.shared.$activeID.dropFirst()) { next in
-            if next != ProfileStore.shared.activeID { retirePictureInPictureForViewerChange() }
+            if next != ProfileStore.shared.activeID {
+                retireSubtitleTransfer()
+                retirePictureInPictureForViewerChange()
+            }
             invalidateWatchParty()
         }
         .onReceive(NotificationCenter.default.publisher(for: RemoteConfig.didInstall)
@@ -1663,16 +1664,19 @@ struct TVPlayerView: View {
         }
         .onReceive(ProfileStore.shared.$profiles.dropFirst().receive(on: DispatchQueue.main)) { _ in
             reconcilePictureInPictureViewer()
+            reconcileSubtitleTransferViewer()
             if watchPartyModel?.profileIsCurrent == false { invalidateWatchParty() }
         }
         .onReceive(ProfileStore.shared.$pickedThisLaunch.dropFirst().receive(on: DispatchQueue.main)) { _ in
             reconcilePictureInPictureViewer()
+            reconcileSubtitleTransferViewer()
             if watchPartyModel?.profileIsCurrent == false { invalidateWatchParty() }
         }
         .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)
             .merge(with: NotificationCenter.default.publisher(for: CoreBridge.xperienceContextChangedNote))
             .receive(on: DispatchQueue.main)) { _ in
             reconcilePictureInPictureViewer()
+            reconcileSubtitleTransferViewer()
         }
         .onChange(of: playerChatTicket != nil) { _, available in
             guard !available else { return }
@@ -1682,6 +1686,7 @@ struct TVPlayerView: View {
         }
         .onChange(of: watchPartyScenePhase) { _, phase in
             if phase != .active {
+                subtitleTransfer.cancel()
                 if nextSourceJoin?.withdraw() != nil { presentStillWatching(pendingAdvance: true) }
                 nextSourceJoin?.cancel()
             }
@@ -1692,10 +1697,14 @@ struct TVPlayerView: View {
             if rate != 1 { invalidateWatchParty() }
         }
         .onReceive(VortXSyncManager.shared.$isSignedIn.dropFirst()) { next in
-            if next != VortXSyncManager.shared.isSignedIn { retirePictureInPictureForViewerChange() }
+            if next != VortXSyncManager.shared.isSignedIn {
+                retireSubtitleTransfer()
+                retirePictureInPictureForViewerChange()
+            }
             invalidateWatchParty()
         }
         .onReceive(VortXSyncManager.shared.$account.map { $0?.id }.removeDuplicates().dropFirst()) { _ in
+            retireSubtitleTransfer()
             retirePictureInPictureForViewerChange()
             invalidateWatchParty()
         }
@@ -1754,6 +1763,15 @@ struct TVPlayerView: View {
         }
         // The fit marks of design S4 land after a quiet check; the open subtitle list shows them.
         .onChange(of: subtitleTiming.fits) { refreshAddonSubtitleRows() }
+        .onChange(of: showOptions && panelKind == .subtitleImport) { _, open in
+            if !open { subtitleTransfer.cancel() }
+        }
+        .onChange(of: subtitleTransfer.phase) {
+            if showOptions, panelKind == .subtitleImport { refreshPanelRowsPreservingAccessibilityFocus() }
+        }
+        .onReceive(core.$nativePlaylistChangeRevision.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            reconcileSubtitleTransferViewer()
+        }
         .onChange(of: curDebridRef?.nativeUsenetLease) { oldLease, newLease in
             // Accepted source/episode replacement only; prewarm and engine remount keep this lease.
             if oldLease != newLease { oldLease?.close() }
@@ -2477,6 +2495,7 @@ struct TVPlayerView: View {
     /// Player teardown on disappear. Kept out of the view's modifier chain so the type checker
     /// checks it on its own instead of as part of one very large expression.
     private func handlePlayerDisappear() {
+        retireSubtitleTransfer()
         sourceRanking.retire()
         stopGameController()
         invalidateWatchParty()
@@ -3670,7 +3689,7 @@ struct TVPlayerView: View {
     private var controllerShowing: PlayerControllerShowing {
         guard showOptions else { return .nothing }
         switch panelKind {
-        case .subtitles, .subtitleSettings, .secondarySubtitles, .subtitleLanguage: return .subtitles
+        case .subtitles, .subtitleSettings, .subtitleImport, .secondarySubtitles, .subtitleLanguage: return .subtitles
         case .audio, .audioSettings: return .audio
         case .sources, .sourceAudio: return .sources
         default: return .other
@@ -3735,6 +3754,7 @@ struct TVPlayerView: View {
                 switch panelKind {                       // Back from a settings sub-panel returns to its list
                 case .audioSettings:    openPanel(.audio)
                 case .subtitleSettings: openPanel(.subtitles)
+                case .subtitleImport: cancelSubtitleTransfer()
                 case .secondarySubtitles: openPanel(.subtitles, preferredAccessibilityID: "subtitles.secondary")
                 case .subtitleLanguage: openPanel(.subtitles)
                 case .sourceAudio:      openPanel(.sources, preferredAccessibilityID: "sources.audio")
@@ -3754,6 +3774,10 @@ struct TVPlayerView: View {
             case .rightArrow: if let f = focusedSkipField { adjustSkipTime(f, 1) }
             default: break
             }
+            return
+        }
+        if showStats, type == .menu {
+            showStats = false
             return
         }
         if controlsHidden {
@@ -3982,22 +4006,9 @@ struct TVPlayerView: View {
         }
     }
 
-    /// The loaded source currently on screen (its playable URL matches what mpv is playing), used to
-    /// label the stats overlay with the release name and file size. Nil for a direct-resume link with
-    /// no matching loaded source.
+    /// The loaded source currently on screen. Nil for a direct resume without a matching source.
     private var currentStream: CoreStream? {
         curSourceStream ?? currentSourceGroups.flatMap(\.streams).first { playableURL(for: $0) == curURL }
-    }
-
-    /// Source rows prepended to the live stats: release name + size. The raw filename is omitted here
-    /// (the fixed-width overlay can't hold it); the iOS Playback Info list shows it in full.
-    private var sourceStatRows: [(String, String)] {
-        guard let s = currentStream else { return [] }
-        var rows: [(String, String)] = []
-        let release = String(sourceLabel(s).prefix(40))
-        if !release.isEmpty { rows.append(("Source", release)) }
-        if let size = StreamRanking.sizeText(s) { rows.append(("Size", size)) }
-        return rows
     }
 
     /// A low-rate receipt for the user-visible frame-drop counter and its likely causes. The snapshot reads
@@ -4076,36 +4087,44 @@ struct TVPlayerView: View {
         return lease.selectedMissingParts(for: media)
     }
 
+    private var playbackInfoVisible: Bool {
+        showStats && !showOptions && !showStreamQR && !showWatchParty && !stillWatching &&
+            !loadFailed && !refinding && !leftPlayback && watchPartyScenePhase == .active
+    }
+
+    private var playbackInfoPlayer: (any PlayerEngine)? {
+        guard playbackInfoVisible, pendingAdvance?.issued != true, callbackBelongsToCommittedMedia(committedLoadToken),
+              pictureInPictureViewerUnlocked, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+        return coordinator.player
+    }
+
     private var statsOverlay: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if curDebridRef?.nativeUsenetLease != nil {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Playback info", systemImage: "info.circle").fontWeight(.semibold)
+                Spacer()
+                Text("Back to close").foregroundStyle(.white.opacity(0.82))
+            }
+            PlaybackInfoReadout(sample: $playbackInfoSample, sourceRows: {
+                PlaybackInfo.sourceRows(title: curTitle, stream: curSourceStream,
+                    groups: mountedSourceEvidence, url: curURL, installation: mountedInstallation,
+                    profile: ProfileStore.shared.activeID?.uuidString ?? "")
+            }, currentPlayer: { playbackInfoPlayer })
+            if playbackInfoPlayer != nil, curDebridRef?.nativeUsenetLease != nil {
                 UsenetMediaGapRow { selectedMissingParts }
-                    .foregroundStyle(Theme.Palette.textPrimary)
-            }
-            ForEach(statsRows, id: \.0) { row in
-                HStack(spacing: 12) {
-                    Text(row.0).foregroundStyle(Theme.Palette.textTertiary)
-                    Spacer(minLength: 8)
-                    Text(row.1).foregroundStyle(Theme.Palette.textPrimary)
-                }
             }
         }
-        .font(.system(size: 20, design: .monospaced))
-        .padding(Theme.Space.md)
-        .frame(width: 440)
-        // Compact non-interactive stats notice: warm glass container (field-weight fill keeps the
-        // monospace numbers legible over bright video). The number text stays opaque; glass is the
-        // container background only.
-        .vortxGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous),
-                    fillAlpha: VortXGlass.fieldFillAlpha, shadow: .toast)
+        .foregroundStyle(.white)
+        .font(.system(size: 20))
+        .padding(22)
+        .frame(width: 930)
+        .background(Color.black.opacity(infoReduceTransparency ? 1 : 0.90),
+                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(.white.opacity(0.24)))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(Theme.Space.xl)
-        .task(id: showStats) {
-            while showStats, !Task.isCancelled {
-                statsRows = sourceStatRows + (coordinator.player?.playbackStats() ?? [])
-                try? await Task.sleep(for: .seconds(1))
-            }
-        }
+        .padding(.leading, 60).padding(.top, showInfo ? 142 : 50)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true) // RemoteCatcher owns the accessible elements and the Back command.
     }
 
     // MARK: - Control bar
@@ -4586,9 +4605,10 @@ struct TVPlayerView: View {
             if languageCounts.isEmpty && siblings.isEmpty {
                 rows.append(OptionRow(label: String(localized: "No subtitles available"), isHeader: true))
             }
-            // tvOS has no file picker, so own subtitle files are added on another device (design S6).
-            rows.append(OptionRow(label: SubtitleTimingContract.I_OWN_FILES_TV.text, isHeader: true, isStatus: true))
+            rows += subtitleTransferEntry
             return rows
+        case .subtitleImport:
+            return subtitleTransferRows
         case .secondarySubtitles:
             return secondarySubtitleRows(forMenu: false)
         case .subtitleLanguage:
@@ -5524,6 +5544,9 @@ struct TVPlayerView: View {
 
     private func playerSettingsRows() -> [OptionRow] {
         var rows: [OptionRow] = []
+        rows.append(OptionRow(accessibilityID: "playback.info",
+                              label: showStats ? String(localized: "Hide playback info") : String(localized: "Playback info"),
+                              isSelected: showStats) { togglePlaybackInfo() })
         if isEpisodePlaybackContext {
             rows.append(OptionRow(label: "Episode list & refresh  ›") { openPanel(.episodes) })
         }
@@ -5658,11 +5681,6 @@ struct TVPlayerView: View {
         rows.append(OptionRow(label: String(localized: "P/N: previous/next episode · S: skip · Esc: back"), isHeader: true))
         rows.append(OptionRow(label: String(localized: "A: audio menu · T: subtitle menu · I: playback info"), isHeader: true))
         rows.append(OptionRow(label: String(localized: "V: cycle aspect ratio · [ / ]: playback speed"), isHeader: true))
-        rows.append(OptionRow(label: "Info", isHeader: true))
-        rows.append(OptionRow(label: showStats ? "Hide playback info" : "Show playback info",
-                              isSelected: showStats) {
-            togglePlaybackInfo()
-        })
         if shareLink != nil {
             rows.append(OptionRow(label: isTorrentPlayback ? "Magnet link  ·  QR for your phone"
                                                            : "Stream link  ·  QR for your phone") {
@@ -6753,6 +6771,7 @@ struct TVPlayerView: View {
         case .audioSettings:    return "Audio Settings"
         case .subtitles:        return "Subtitles"
         case .subtitleSettings: return "Subtitle Settings"
+        case .subtitleImport:   return SubtitleTimingContract.R_ADD_FILE.text
         case .secondarySubtitles: return "Second Subtitle"
         case .subtitleLanguage: return langName(subtitleLanguageCode ?? "und")
         case .aspect:           return "Aspect Ratio"
@@ -6793,6 +6812,9 @@ struct TVPlayerView: View {
                     Text(panelTitle)
                         .font(Theme.Typography.sectionTitle).foregroundStyle(Theme.Palette.textPrimary)
                         .padding(.horizontal, Theme.Space.xl).padding(.top, Theme.Space.xl).padding(.bottom, Theme.Space.sm)
+                    if panelKind == .subtitleImport, watchPartyScenePhase == .active, let image = subtitleTransfer.qrImage {
+                        TVSubtitleTransferCode(image: image)
+                    }
                     ScrollViewReader { proxy in
                         ScrollView {
                         VStack(alignment: .leading, spacing: 4) {
@@ -7030,6 +7052,7 @@ struct TVPlayerView: View {
     }
 
     private func openPanel(_ kind: PanelKind, preferredAccessibilityID: String? = nil) {
+        if panelKind == .subtitleImport && kind != .subtitleImport { subtitleTransfer.cancel() }
         // Cancelling a claimed Next can roll back to another episode. Discard the old submenu tap.
         if showOptions && panelKind != kind && cancelPanelSelection() { return }
         playerBrowser = nil
@@ -7041,7 +7064,7 @@ struct TVPlayerView: View {
         scheduleHide()   // loop won't hide while showOptions; this just keeps the deadline fresh
         // Explicit opening retries only failed installed sources; successful (including empty) and
         // in-flight source/key receipts remain latched. Newly installed sources join independently.
-        if kind == .subtitles, preferredAccessibilityID != "subtitles.secondary" {
+        if kind == .subtitles, preferredAccessibilityID != "subtitles.secondary", preferredAccessibilityID != "subtitles.import" {
             fetchAddonSubtitles(retryFailures: true)
         }
         if kind == .sources { requestMissingEpisodeSources() }
@@ -7060,6 +7083,7 @@ struct TVPlayerView: View {
         withAnimation(accessibilityReduceMotion ? nil : .easeOut(duration: 0.2)) { showOptions = true }
     }
     private func closePanel() {
+        subtitleTransfer.cancel()
         if playerBrowser != nil { closePlayerBrowser(); return }
         withAnimation(accessibilityReduceMotion ? nil : .easeOut(duration: 0.2)) { showOptions = false }
         cancelPanelSelection()
@@ -7224,6 +7248,7 @@ struct TVPlayerView: View {
         #endif
     }
     private func captureSubtitleChoice() -> SubtitleChoice {
+        if transferredSubtitle?.selected(on: coordinator.player) == true { return .off }
         if infusePreviewTracks.selected(in: coordinator.player) { return .off }
         let primary = primarySubtitleTrack
         // The raw file may already be visible before alignment adds its URL to the completed list.
@@ -10727,6 +10752,17 @@ struct TVPlayerView: View {
 
     private func selectPrimarySubtitleTrack(_ id: Int, language: String) {
         invalidateSubtitleAlignmentPresentation()
+        if let player = coordinator.player, let track = transferredSubtitle, track.owns(id, on: player) {
+            userPickedSubtitle = true
+            pendingSubtitleReapply = nil
+            bindSubtitleTiming()
+            subtitleTiming.didMount(subtitleKey: track.file.subtitleKey, kind: .file,
+                                    url: track.file.source.identityURL.absoluteString, eligible: false, mount: nil,
+                                    cues: track.file.source.subtitleTimingCues)
+            player.setSubtitleTrack(id)
+            refreshTracksSoon()
+            return
+        }
         if let player = coordinator.player, let local = infusePreviewTracks.file(id, on: player) {
             userPickedSubtitle = true
             pendingSubtitleReapply = nil
@@ -11332,6 +11368,194 @@ struct TVPlayerView: View {
         if showOptions, panelShowsSubtitleList { refreshPanelRowsPreservingAccessibilityFocus() }
     }
 
+    /// The panel is a snapshot. Reject even an A-B-A episode, source or viewer change.
+    private struct TransferScope: Equatable {
+        let viewer: PlaybackMutationTarget
+        let session: String
+        let source: Int
+        let episode: Int
+        let progress: UUID
+        let retry: Int
+        let timing: Int
+        let route: UUID
+        let media: PlaybackMeta?
+        let stream: URL
+        let engine: ObjectIdentifier
+        let load: PlayerLoadToken
+    }
+
+    private var subtitleTransferScope: TransferScope? {
+        guard !leftPlayback, hasStartedPlaying, !isTrailer, !isCurrentLiveStream, !loadFailed, !refinding,
+              !stillWatching, !showWatchParty, !showStreamQR, watchPartyScenePhase == .active,
+              !switchingEpisode, pendingAdvance == nil, supersededAdvance == nil, !hasUncommittedIssuedMedia,
+              pictureInPictureViewerUnlocked, ProfileStore.shared.active?.isKids == false, !ProfileStore.activeIsKids(),
+              case .native(let binding?) = playbackMutationTarget, binding.profileID == ProfileStore.shared.activeID,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              let player = coordinator.player, let load = player.activeLoadToken,
+              assetSanityAttempt.isAccepted(owner: load), player.subtitleAlignmentRevision != nil else { return nil }
+        return TransferScope(viewer: playbackMutationTarget, session: playbackSessionID, source: sourceSwitchGeneration,
+            episode: episodeSwitchGeneration, progress: progressUploadHoldToken, retry: resumeRetryGeneration,
+            timing: subtitleTimingGeneration,
+            route: externalRouteGeneration, media: curMeta, stream: curURL ?? url, engine: ObjectIdentifier(player), load: load)
+    }
+
+    private var subtitleTransferEntry: [OptionRow] {
+        guard let scope = subtitleTransferScope else { return [] }
+        return [OptionRow(accessibilityID: "subtitles.import", label: SubtitleTimingContract.R_ADD_FILE.text,
+                          detail: "›", isEnabled: subtitleLoadingURL == nil && subtitleAlignmentPresentation == nil) {
+            guard showOptions, panelKind == .subtitles, scope == subtitleTransferScope else { return }
+            openPanel(.subtitleImport)
+            startSubtitleTransfer(scope)
+        }]
+    }
+
+    private func startSubtitleTransfer(_ scope: TransferScope) {
+        guard showOptions, panelKind == .subtitleImport, scope == subtitleTransferScope,
+              subtitleLoadingURL == nil, subtitleAlignmentPresentation == nil,
+              let player = coordinator.player, let revision = player.subtitleAlignmentRevision,
+              let load = player.captureSubtitleContributionLoad(for: scope.load),
+              let access = core.captureNativePlaybackReadCapability(scope.viewer),
+              let owner = PlayerSubtitleAlignmentOwner.capture(core: core, target: scope.viewer) else {
+            cancelSubtitleTransfer()
+            showEngineNote(String(localized: "Wait for playback to settle, then try again."))
+            return
+        }
+        let epoch = subtitlePresentationEpoch
+        let pending = pendingSubtitleReapply
+        let current: @MainActor @Sendable () -> Bool = {
+            showOptions && panelKind == .subtitleImport && scope == subtitleTransferScope &&
+                subtitleLoadingURL == nil && subtitleAlignmentPresentation == nil &&
+                subtitlePresentationEpoch == epoch && pendingSubtitleReapply == pending &&
+                player === coordinator.player && player.subtitleAlignmentRevision == revision
+        }
+        subtitleTransfer.start(live: current, permitsUse: {
+            load.isCurrent && access.isCurrent() && LegacyWatchOwnership.applicationEpochIsCurrent(owner.applicationEpoch)
+        }, confirmed: { file in
+            guard current() else { file.retire(); return }
+            mountTransferredSubtitle(file, scope: scope, player: player, owner: owner)
+            closePanel()
+        })
+    }
+
+    private var subtitleTransferRows: [OptionRow] {
+        var rows: [OptionRow] = []
+        func status(_ id: String, _ text: String) {
+            rows.append(OptionRow(accessibilityID: "subtitles.import." + id, label: text, isHeader: true, isStatus: true))
+        }
+        switch subtitleTransfer.phase {
+        case .starting:
+            status("starting", String(localized: "Preparing a private transfer…"))
+        case .waiting:
+            status("scan", String(localized: "Scan with a phone on your home network. The code expires in two minutes."))
+            status("privacy", String(localized: "Local HTTP is unencrypted. Use a trusted network only."))
+            status("formats", String(localized: "SRT, VTT, ASS or SSA · Up to 8 MiB"))
+        case .checking:
+            status("checking", String(localized: "Checking your subtitles…"))
+        case .review(let count):
+            status("review", String(localized: "Received \(count) subtitle cues. Only continue if you sent them."))
+            if let ticket = subtitleTransfer.ticket {
+                rows.append(OptionRow(accessibilityID: "subtitles.import.confirm", label: String(localized: "Use subtitles")) {
+                    subtitleTransfer.confirm(ticket)
+                })
+            }
+        case .idle, .unavailable, .unreadable, .closed:
+            if subtitleTransfer.phase == .unavailable {
+                status("network", String(localized: "Check your home network and allow local network access for this app."))
+            } else if subtitleTransfer.phase == .unreadable {
+                status("invalid", SubtitleTimingContract.N_FILE_UNREADABLE.text)
+            } else {
+                status("closed", String(localized: "Transfer ended. Scan a new code to try again."))
+            }
+            if let scope = subtitleTransferScope {
+                rows.append(OptionRow(accessibilityID: "subtitles.import.retry", label: String(localized: "New code")) {
+                    startSubtitleTransfer(scope)
+                })
+            }
+        }
+        rows.append(OptionRow(accessibilityID: "subtitles.import.cancel", label: String(localized: "Cancel")) {
+            cancelSubtitleTransfer()
+        })
+        return rows
+    }
+
+    private func cancelSubtitleTransfer() {
+        subtitleTransfer.cancel()
+        if showOptions, panelKind == .subtitleImport {
+            openPanel(.subtitles, preferredAccessibilityID: "subtitles.import")
+        }
+    }
+
+    private func mountTransferredSubtitle(_ file: TVSubtitleTransfer.File, scope: TransferScope,
+                                          player: any PlayerEngine, owner: PlayerSubtitleAlignmentOwner) {
+        guard scope == subtitleTransferScope, file.source.permitsUse(), player === coordinator.player else {
+            file.retire()
+            return
+        }
+        retireTransferredSubtitle()
+        bindSubtitleTiming()
+        invalidateSubtitleAlignmentPresentation()
+        subtitlePoolRequests.invalidate()
+        offsetCaptureTask?.cancel()
+        userPickedSubtitle = true
+        pendingSubtitleReapply = nil
+        let marker = file.source.identityURL.absoluteString
+        let request = SubtitleAlignmentPresentationRequest(player: player, url: marker, selectsRequestedFile: true)
+        let track = TVTransferredSubtitle(file: file, player: player, load: scope.load, presentation: request.id)
+        transferredSubtitle = track
+        subtitlePresentationEpoch = request.id
+        subtitleAlignmentPresentation = request
+        subtitleLoadingURL = marker
+        let current: @MainActor () -> Bool = {
+            transferredSubtitle === track && file.source.permitsUse() && player === coordinator.player &&
+                playbackMutationTarget == scope.viewer && scope.viewer.stillOwnsCurrentContext(core: core) &&
+                playbackSessionID == scope.session && episodeSwitchGeneration == scope.episode &&
+                sourceSwitchGeneration == scope.source && !leftPlayback &&
+                permitsSubtitlePublication(loadToken: scope.load, videoID: scope.media?.videoId, presentationID: request.id)
+        }
+        let mount: SubtitleTimingMountAction = { _, done in
+            let finish: @MainActor (Bool) -> Void = { success in
+                let accepted = success && current()
+                let initial = subtitleAlignmentPresentation?.id == request.id
+                if initial {
+                    subtitleAlignmentPresentation = nil
+                    releaseSubtitleLoading(marker)
+                }
+                done(accepted)
+                if initial && transferredSubtitle === track {
+                    if !accepted { retireTransferredSubtitle() }
+                    showEngineNote(accepted ? SubtitleTimingContract.N_FILE_ADDED.text : SubtitleTimingContract.N_FILE_UNREADABLE.text)
+                    refreshTracksSoon()
+                }
+            }
+            guard current() else { finish(false); return }
+            let generation = mountTimedLocalSubtitle(file.source, subtitleKey: file.subtitleKey, title: file.title,
+                lang: "", owner: owner, load: scope.load, player: player, attempt: nil) { finish($0.succeeded) }
+            if subtitleAlignmentPresentation?.id == request.id {
+                subtitleAlignmentPresentation?.requestGeneration = generation
+            }
+        }
+        subtitleTiming.didMount(subtitleKey: file.subtitleKey, kind: .file, url: marker,
+                                eligible: false, mount: mount, cues: file.source.subtitleTimingCues)
+    }
+
+    private func retireTransferredSubtitle() {
+        transferredSubtitle?.retire()
+        transferredSubtitle = nil
+    }
+
+    private func retireSubtitleTransfer() {
+        subtitleTransfer.cancel()
+        retireTransferredSubtitle()
+    }
+
+    private func reconcileSubtitleTransferViewer() {
+        guard subtitleTransfer.ticket != nil || transferredSubtitle != nil else { return }
+        if !pictureInPictureViewerUnlocked || ProfileStore.shared.active?.isKids != false || ProfileStore.activeIsKids()
+            || !playbackMutationTarget.stillOwnsCurrentContext(core: core) || transferredSubtitle?.file.source.permitsUse() == false {
+            retireSubtitleTransfer()
+        }
+    }
+
     private var availableShareCaptions: [NetworkShareSubtitle] {
         guard curMeta == nil, let shareCaptions,
               shareCaptions.permits(curURL ?? url, target: playbackMutationTarget) else { return [] }
@@ -11450,6 +11674,7 @@ struct TVPlayerView: View {
         addonSubtitlePreparationTask?.cancel()
         addonSubtitlePreparationTask = nil
         guard let original = subtitleAlignmentPresentation else { return }
+        if transferredSubtitle?.presentation == original.id { retireTransferredSubtitle() }
         original.preparationCancellation.cancel()
         subtitleAlignmentPresentation = nil
         subtitlePresentationEpoch = UUID()
@@ -11460,6 +11685,7 @@ struct TVPlayerView: View {
     }
 
     private func invalidateSubtitlePresentationForReplacement() {
+        retireSubtitleTransfer()
         embeddedContributionLoad?.retire(); embeddedContributionLoad = nil
         embeddedContributionTask?.cancel(); embeddedContributionTask = nil
         invalidateSubtitleAlignmentPresentation()
@@ -11893,6 +12119,7 @@ struct TVPlayerView: View {
     /// P3 capture: debounce a hand timing the timing machine allows to be shared (a plain value on the original
     /// file, H2), then submit it to the pool. Gated + fail-soft inside the client.
     private func captureSubOffset(_ seconds: Double) {
+        guard transferredSubtitle?.selected(on: coordinator.player) != true else { return }
         guard !infusePreviewTracks.selected(in: coordinator.player) else { return }
         guard let capturedContentKey = communityContentKey,
               let capturedFingerprint = subFingerprint else { return }
@@ -12578,7 +12805,7 @@ struct TVPlayerView: View {
         )
     }
 
-    private func hydrateEpisodeSourcesForPlayerUI(_ current: PlaybackMeta) {
+    private func hydrateEpisodeSourcesForPlayerUI(_ current: PlaybackMeta, remaining: EpisodeSourceReceipt? = nil) {
         guard let target = sourcePanelTarget, target.videoID == current.videoId else { return }
         sourcePanelRequest = target
         directResumeSourceTask?.cancel()
@@ -12615,7 +12842,7 @@ struct TVPlayerView: View {
             guard let groups = await EpisodeSourceCollection.collect(seriesID: current.libraryId, videoID: current.videoId,
                 season: current.season, episode: current.episode, title: current.name,
                 providers: owner.providers(seriesID: current.libraryId, videoID: current.videoId, preferring: choice), wantedAddon: choice.addon, deadline: deadline,
-                isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return }
+                isSignedIn: VortXSyncManager.shared.isSignedIn, purpose: .remaining(remaining), isCurrent: admitted), admitted() else { return }
             if !groups.isEmpty {
                 retainEpisodeSources(groups, titleID: current.libraryId, videoID: current.videoId,
                                      resume: resume, owner: owner, refreshing: true)
@@ -13676,6 +13903,7 @@ struct TVPlayerView: View {
                     videoID: v.id, choice: choice
                 )
             }
+            let handoff = EpisodeSourceReceipt(videoID: v.id, owner: sourceOwner)
             let wantedAddon = choice?.addon
             let firstDeadline = resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait)
             @MainActor func rankedSources(deadline: TimeInterval, refind: Bool) async
@@ -13685,7 +13913,8 @@ struct TVPlayerView: View {
                     season: v.season, episode: v.episode, title: m.name,
                     providers: sourceOwner.providers(seriesID: m.libraryId, videoID: v.id, preferring: choice), wantedAddon: wantedAddon,
                     deadline: deadline,
-                    isSignedIn: VortXSyncManager.shared.isSignedIn, refind: refind, isCurrent: admitted), admitted() else { return nil }
+                    isSignedIn: VortXSyncManager.shared.isSignedIn, purpose: .advance(handoff),
+                    refind: refind, isCurrent: admitted), admitted() else { return nil }
                 retainEpisodeSources(settledGroups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner)
                 let groups = sourceOwner.automaticGroups(settledGroups, choice: choice,
                                                          season: v.season, episode: v.episode,
@@ -13840,6 +14069,7 @@ struct TVPlayerView: View {
                         coordinator.player?.play()
                     }
                     startLoadTimeout()
+                    if handoff.needsPanel { hydrateEpisodeSourcesForPlayerUI(newMeta, remaining: handoff) }
                     return
             }
             guard episodeSwitchIsCurrent(
@@ -13984,13 +14214,6 @@ struct TVPlayerView: View {
         let bingeStreamCount: Int
     }
 
-    private struct PreloadAuxiliarySnapshot {
-        let torbox: [CoreStream]
-        let sourceIndex: [CoreStream]
-        let mediaServers: [CoreStreamSourceGroup]
-        let settlement: SourceSettlementDecision
-    }
-
     /// Kick off one owned preload attempt. The pure policy turns the four-Hz player clock into at most three
     /// ordinary attempts plus one last credits attempt, so failure never becomes a fetch storm.
     private func preloadNextIfNeeded() {
@@ -14036,7 +14259,7 @@ struct TVPlayerView: View {
         preloadPolicy = evaluated
 
         let choice = continuityChoice
-        let providers = sourceOwner.providers(seriesID: (curMeta ?? meta)?.libraryId, videoID: next.id, preferring: choice)
+        let providers = sourceOwner.automaticProviders(seriesID: (curMeta ?? meta)?.libraryId, videoID: next.id, preferring: choice)
         // Snapshot the main-actor @State continuity hints here (on the main actor) so the background
         // Task never reads them off-main; the heavy fetch + ranking stays off-main and only the @State
         // writes hop back to the main actor.
@@ -14050,34 +14273,6 @@ struct TVPlayerView: View {
         // The Kids content guard runs inside the ranking below; the Up next pick records which guard it passed.
         let kidsAtRank = ProfileStore.activeIsKids()
         let nextTitle = currentMeta.map { "\($0.name) · S\(next.season ?? 0)E\(next.episodeNumber) · \(next.episodeTitle)" }
-        let identityRoles = SourceIndexIdentity.Roles(
-            catalogID: currentMeta?.libraryId,
-            defaultVideoID: nil,
-            currentVideoID: next.id,
-            kind: .series
-        )
-        let titleID = SourceIndexIdentity.resolve(identityRoles).titleID
-        let target = SourceIndexIdentity.publicationTarget(
-            identityRoles,
-            season: next.season,
-            episode: next.episode
-        )
-        let mediaTarget = SourceIndexIdentity.mediaServerTarget(
-            preferring: target,
-            metaID: currentMeta?.libraryId ?? titleID,
-            videoID: next.id, season: next.season, episode: next.episode
-        )
-        AuxiliarySourcePipeline.refresh(
-            target: target, torBox: preloadTorboxSearch, sourceIndex: preloadSourceIndex,
-            isSignedIn: VortXSyncManager.shared.isSignedIn
-        )
-        preloadMediaServers.refresh(
-            imdb: titleID,
-            season: next.season,
-            episode: next.episode,
-            title: currentMeta?.name,
-            publicationTarget: mediaTarget
-        )
         let episodeToken = VXProbeRedaction.identityToken(next.id)
         plog.info("preloading next episode \(episodeToken, privacy: .public) from \(providers.count, privacy: .public) add-ons")
         // `evaluate` can preempt a timed-out or halfway owner for a credits attempt. Cancel that owner before
@@ -14121,61 +14316,19 @@ struct TVPlayerView: View {
                 return true
             }
             guard admitsPreload() else { return }
-            async let rawGroups = Self.fetchPreloadSourceGroups(
+            guard !providers.isEmpty else {
+                _ = preloadPolicy.complete(attempt, success: false, now: ProcessInfo.processInfo.systemUptime)
+                preloadTask = nil
+                return
+            }
+            let completeGroups = await Self.fetchPreloadSourceGroups(
                 providers: providers,
                 attemptSequence: attempt.sequence,
                 episodeID: nextID,
                 wantedAddonName: sticky?.addon,
                 deadline: attempt.deadline
             )
-            let auxiliary = await awaitPreloadAuxiliarySettlement(
-                target: target,
-                mediaTarget: mediaTarget,
-                deadline: min(
-                    attempt.deadline,
-                    ProcessInfo.processInfo.systemUptime
-                        + NextEpisodePreloadPolicy.addonFetchBudget
-                )
-            )
             guard admitsPreload() else { return }
-            let fetchedRawGroups = await rawGroups
-            guard admitsPreload() else { return }
-            let torboxAuthorization = SourceIndexIdentity.mergeAuthorization(
-                published: preloadTorboxSearch.publishedTarget, page: target
-            )
-            let sourceIndexAuthorization = SourceIndexIdentity.mergeAuthorization(
-                published: preloadSourceIndex.publishedTarget, page: target
-            )
-            let mediaAuthorization = SourceIndexIdentity.mediaServerMergeAuthorization(
-                published: preloadMediaServers.publishedTarget, page: mediaTarget
-            )
-            var completeGroups = TorBoxSearchSource.merge(
-                authorizedBy: torboxAuthorization,
-                auxiliary.torbox,
-                into: fetchedRawGroups
-            )
-            completeGroups = SourceIndexServeSource.merge(
-                authorizedBy: sourceIndexAuthorization,
-                auxiliary.sourceIndex,
-                into: completeGroups
-            )
-            completeGroups = MediaServerSource.merge(
-                authorizedBy: mediaAuthorization,
-                auxiliary.mediaServers,
-                into: completeGroups
-            )
-            // The merged value below owns the rows needed for this attempt. Drop the preload-only publishers
-            // now so thousands of auxiliary rows are not retained for the rest of playback. This point is
-            // generation-fenced by accepts(attempt), so a preempted owner cannot clear a replacement attempt.
-            if torboxAuthorization != nil {
-                preloadTorboxSearch.clearResults()
-            }
-            if sourceIndexAuthorization != nil {
-                preloadSourceIndex.clearResults()
-            }
-            if mediaAuthorization != nil {
-                preloadMediaServers.clearResults()
-            }
             let selected = await Self.resolvePreloadedEpisode(
                 groups: sourceOwner.automaticGroups(completeGroups, choice: choice, season: next.season, episode: next.episode),
                 continuityHint: hint,
@@ -14214,10 +14367,6 @@ struct TVPlayerView: View {
             )
             guard completion != .stale, !Task.isCancelled else { return }
             preloadTask = nil
-            DiagnosticsLog.log(
-                "binge",
-                "preload contributor settlement target=\(episodeToken) decision=\(String(describing: auxiliary.settlement)) groups=\(completeGroups.count)"
-            )
             if completion == .ready, let selected {
                 let best = selected.stream
                 DiagnosticsLog.log(
@@ -14257,53 +14406,7 @@ struct TVPlayerView: View {
         }
     }
 
-    /// Wait for the three auxiliary contributors registered for this exact episode. Empty and failed requests
-    /// are terminal outcomes; a hung contributor is bounded by the same generation-owned batch deadline.
-    @MainActor
-    private func awaitPreloadAuxiliarySettlement(
-        target: SourceIndexIdentity.TargetResolution,
-        mediaTarget: SourceIndexIdentity.MediaServerTarget?,
-        deadline: TimeInterval
-    ) async -> PreloadAuxiliarySnapshot {
-        var decision: SourceSettlementDecision = .waiting
-        repeat {
-            let expired = ProcessInfo.processInfo.systemUptime >= deadline
-            decision = SourceSettlementPolicy.decide(
-                raw: .terminal,
-                auxiliary: [
-                    preloadTorboxSearch.settlementState(for: target),
-                    preloadSourceIndex.settlementState(for: target),
-                    preloadMediaServers.settlementState(for: mediaTarget),
-                ],
-                deadlineExpired: expired
-            )
-            if decision.isSettled { break }
-            do {
-                try await Task.sleep(for: .milliseconds(100))
-            } catch {
-                break
-            }
-        } while !Task.isCancelled
-
-        return PreloadAuxiliarySnapshot(
-            torbox: SourceIndexIdentity.mergeAuthorization(
-                published: preloadTorboxSearch.publishedTarget, page: target
-            ) != nil
-                ? preloadTorboxSearch.streams : [],
-            sourceIndex: SourceIndexIdentity.mergeAuthorization(
-                published: preloadSourceIndex.publishedTarget, page: target
-            ) != nil
-                ? preloadSourceIndex.streams : [],
-            mediaServers: SourceIndexIdentity.mediaServerMergeAuthorization(
-                published: preloadMediaServers.publishedTarget, page: mediaTarget
-            ) != nil
-                ? preloadMediaServers.settledGroups : [],
-            settlement: decision
-        )
-    }
-
-    /// Fetch every account add-on inside one bounded attempt. Per-provider terminal nil results still advance
-    /// the sliding window, while a whole-batch timeout returns the completed subset for deadline settlement.
+    /// Await every eligible resource of the watched installation inside the attempt deadline.
     private nonisolated static func fetchPreloadSourceGroups(
         providers: [EpisodeSourceProvider],
         attemptSequence: Int,
@@ -14447,9 +14550,6 @@ struct TVPlayerView: View {
         warmNextTask?.cancel()
         warmNextTask = nil
         preloadPolicy.invalidate()
-        preloadTorboxSearch.clearResults()
-        preloadSourceIndex.clearResults()
-        preloadMediaServers.clearResults()
         abandonPreparedTorrentEngine(fallback: preloaded)
         preloaded?.preparedRemux?.abandon(reason: reason)
         preloadTorrentLease = nil
@@ -16415,6 +16515,18 @@ struct TVPlayerView: View {
 
     // MARK: - Remote-catcher accessibility bridge
 
+    private var playbackInfoAccessibilityItems: [RemoteCatcher.AccessibilityItem] {
+        guard playbackInfoVisible else { return [] }
+        var items = [RemoteCatcher.AccessibilityItem(id: "playback.info.close", label: String(localized: "Hide playback info"))]
+        guard let sample = playbackInfoSample, sample.owner == PlaybackInfoOwner(playbackInfoPlayer) else { return items }
+        for section in sample.sections {
+            let value = section.rows.map { "\($0.label), \($0.value)" }.joined(separator: ". ")
+            items.append(.init(id: "playback.info.\(section.id)", label: section.title, value: value,
+                               traits: .staticText, isEnabled: false))
+        }
+        return items
+    }
+
     private var failureAccessibilityItems: [RemoteCatcher.AccessibilityItem] {
         let primary = failureAction
         return primary.options.map { action in
@@ -16546,10 +16658,10 @@ struct TVPlayerView: View {
                     isAdjustable: control == .scrub
                 )
             }
-            return clock + buttons + browse
+            return playbackInfoAccessibilityItems + clock + buttons + browse
         }
 
-        return [
+        return playbackInfoAccessibilityItems + [
             .init(id: "hidden.show-controls", label: "Show playback controls", traits: .button),
             .init(id: "hidden.play-pause", label: isPaused ? "Resume playback" : "Pause playback", traits: .button)
         ]
@@ -16601,6 +16713,15 @@ struct TVPlayerView: View {
                 ? String(localized: "This source didn't load") : String(localized: "This episode didn't load")
         }
         if loadFailed { return nil }
+        if showOptions, panelKind == .subtitleImport {
+            switch subtitleTransfer.phase {
+            case .waiting: return String(localized: "Scan the code with a phone on a trusted network.")
+            case .review: return String(localized: "Subtitles received. Choose Use subtitles or Cancel.")
+            case .unreadable, .unavailable, .closed:
+                return panelRows.first(where: { $0.isStatus })?.label
+            default: break
+            }
+        }
         if let pending = pendingAdvance {
             return PlayerTimeLabelCore.Words.device.loading(season: pending.meta.season ?? 0, episode: pending.meta.episode ?? 0)
         }
@@ -16755,6 +16876,7 @@ struct TVPlayerView: View {
             return
         }
         switch identity {
+        case "playback.info.close": showStats = false
         case "hidden.show-controls": showControls()
         case "hidden.play-pause": toggle()
         case "still-watching.continue": continueStillWatching()

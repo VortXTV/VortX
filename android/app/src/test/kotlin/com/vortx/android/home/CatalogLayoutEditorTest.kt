@@ -37,6 +37,31 @@ class CatalogLayoutEditorTest {
         assertEquals(listOf("Cinemeta", "Cinemeta", "Extras", "Extras"), entries.map { it.addonName })
     }
 
+    @Test fun mixedBingeCatInventoryRetainsSeparateInstallsAndSkipsDisabledOrRequiredRows() {
+        fun configured(base: String) = addon("https://bingecat.com/stremio/$base/manifest.json", "BingeCat",
+            catalog("movie", "legacy-search", "Legacy search").put("extraRequired", JSONArray().put("search")),
+            catalog("movie", "search", "Query", "search"), catalog("series", "normal", "New"))
+        val source = configured("one")
+        val result = CatalogLayoutEditor.inventory(listOf(source, configured("two"), configured("off").copy(isDisabled = true)))
+        assertEquals(4, result.bingeCatSearch)
+        assertTrue(result.bingeCatInstalled)
+        assertEquals(listOf(1, 2), result.entries.map { it.installation })
+        assertEquals(2, result.entries.map { it.localId }.distinct().size)
+        assertTrue(result.entries.all { it.bingeCat && it.name == "New" && "bingecat.com" !in it.toString() })
+        val disabled = CatalogLayoutEditor.inventory(listOf(source.copy(isDisabled = true)))
+        assertFalse(disabled.bingeCatInstalled)
+        assertTrue(disabled.entries.isEmpty())
+    }
+
+    @Test fun catalogueAndAddonNamesDoNotDisplayConfigurationLinks() {
+        val unsafe = "https://bingecat.com/stremio/nope/manifest.json"
+        val source = addon(unsafe, unsafe, catalog("movie", "top", unsafe),
+            catalog("series", "token=hidden", "token=hidden"), catalog(unsafe, "unsafe", "Unsafe"))
+        val rows = CatalogLayoutEditor.inventory(listOf(source)).entries
+        assertTrue(rows.none { listOf(it.type, it.name, it.addonName).any { label -> "bingecat.com" in label || "hidden" in label } })
+        assertEquals("top", rows.first().name)
+    }
+
     @Test fun `titles read like Home rows on Apple`() {
         val labels = mapOf("movie" to "Movies", "series" to "Shows")
         fun title(name: String, type: String) = CatalogLayoutEditor.title(name, type, labels[type])

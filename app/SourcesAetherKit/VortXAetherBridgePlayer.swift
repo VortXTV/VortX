@@ -359,6 +359,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     public var videoFrameRate: NSNumber? { acceptsCallbacks ? (player.videoFrameRate.map { NSNumber(value: $0) }) : nil }
     public var videoDynamicRange: String { acceptsCallbacks ? (player.videoDynamicRange) : "unknown" }
     public var mediaChapters: [[String: Any]] { acceptsCallbacks ? (player.mediaChapters) : [] }
+    public var playbackReadings: [String: Any] { acceptsCallbacks ? player.playbackReadings : [:] }
     public var videoFormat: String { acceptsCallbacks ? (player.videoFormat) : "unknown" }
     public var sourceVideoFormat: String { acceptsCallbacks ? (player.sourceVideoFormat) : "unknown" }
     public var sourceDolbyVisionProfile: NSNumber? { acceptsCallbacks ? (player.sourceDolbyVisionProfile.map { NSNumber(value: $0) }) : nil }

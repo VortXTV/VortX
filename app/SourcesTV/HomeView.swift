@@ -34,6 +34,18 @@ struct HomeView: View {
     @State private var interestsOffered: Set<UUID> = []
     @ObservedObject private var collectionsHub = CollectionsHubModel.shared   // Collections hub (shared singleton): Discover cards + Streaming-service tiles + Genre tiles
     @ObservedObject private var imported = ImportedCatalogs.shared   // user-imported list catalogs, rendered as Home rows
+    @ObservedObject private var homeLayout = HomeCatalogueStore.shared
+    private var catalogueVisibility: HomeCatalogueVisibility {
+        .init(revision: homeLayout.revision, owner: homeLayout.owner?.id, expanded: homeLayout.window.expanded,
+              railHidden: railPrefs.isHidden(.addonCatalogs), hidden: catalogPrefs.hidden)
+    }
+    private var cataloguePresentation: HomeCataloguePresentation {
+        .init(board: core.boardRows, layout: homeLayout.layout, hidden: catalogPrefs.hidden,
+              demand: core.homeCatalogueDemand)
+    }
+    private var visibleHomeRows: [CoreBoardRow] {
+        profiles.needsPicker || railPrefs.isHidden(.addonCatalogs) ? [] : cataloguePresentation.visibleRows(expanded: homeLayout.window.expanded)
+    }
     @ObservedObject private var railPrefs = HomeRailPreferences.shared   // user's Home row order + hidden set (Continue Watching stays pinned first)
     private var showCollectionsHub: Bool { catalogPrefs.showCollectionsHome }
     @AppStorage(ContinueWatchingPreferences.sourceKey) private var continueWatchingSource = "local"
@@ -214,7 +226,7 @@ struct HomeView: View {
                                 homeSection(section)
                             }
                         }
-                        if renderedContinueWatching.selection.items.isEmpty && renderedNextEpisodes.isEmpty && core.boardRows.isEmpty {
+                        if renderedContinueWatching.selection.items.isEmpty && renderedNextEpisodes.isEmpty && core.boardRows.isEmpty && core.homeCatalogueDemand == nil {
                             if account.isSignedIn || vortxSync.isSignedIn { LoadingRail() } else { CoreEmptyState.signedOut }
                         }
                     }
@@ -276,15 +288,13 @@ struct HomeView: View {
         }
     }
 
-    // The `.onAppear` plus nine `.onChange` handlers used to hang off `body` as one chain, which
-    // overran the SwiftUI type checker's budget. They are applied in two passes across `some View`
-    // boundaries below so each group type-checks as its own expression; triggers and closures are
-    // unchanged, and the pass order preserves the original modifier order.
-
-    /// First pass: initial seed on appear, plus the row / Continue Watching / profile re-seed triggers.
+    // Keep each group of Home modifiers in its own SwiftUI expression. A single
+    // chain exceeds the tvOS type checker's budget once layout changes are observed.
+    /// Seed on appear and respond to catalogue and layout changes.
     private var homeSeedHandlers: some View {
         homeShell
         .onAppear {
+            core.refreshHomeCatalogueDemand()
             configureMetaSources()
             if isActive, scenePhase == .active { HomeContinueWatchingSelection.refreshCurrent(core: core, profiles: profiles) }
             seed()
@@ -299,13 +309,22 @@ struct HomeView: View {
             if phase == .active, isActive { HomeContinueWatchingSelection.refreshCurrent(core: core, profiles: profiles) }
         }
         .onChange(of: showCollectionsHub) { _, show in if show { collectionsHub.load() } }   // no clear() on toggle-off: render is gated on showCollectionsHub, and clear() blanked the shared hub for Discover too
-        .onChange(of: core.boardRows.first(where: { !$0.items.isEmpty })?.id) { seed() }
+        .onChange(of: visibleHomeRows.first(where: { !$0.items.isEmpty })?.id) { seed() }
+        .onChange(of: catalogueVisibility) {
+            core.refreshHomeCatalogueDemand()
+            focusModel.resetFocus()
+            if isActive { seedHeroIfEmpty() }
+        }
         // Built-in titles may arrive after an add-on has claimed the first
         // row. Coalesce board work separately from hero selection.
         .onReceive(core.$boardRows.dropFirst()) { _ in
             guard isActive else { return }
             TopShelfSnapshotWriter.publishAfterForYouSettles()
         }
+    }
+
+    private var homeHistoryHandlers: some View {
+        homeSeedHandlers
         .onChange(of: core.continueWatching.first?.id) { seed(); refreshTopPicks() }
         // The old `.onChange(of: core.revision)` hook observed every board/meta event. Observe the
         // durable history-receipt revision instead: Home first appearing after a board event reads the
@@ -363,7 +382,7 @@ struct HomeView: View {
 
     /// Second pass: the release-calendar / meta-source triggers and the focus-settled hero trailer.
     private var homeChangeHandlers: some View {
-        homeSeedHandlers
+        homeHistoryHandlers
         // A profile change or a same-size replacement can invalidate the entire release schedule.
         .onValueChange(of: ReleaseCalendarModel.scope(core, account, profiles)) { _ in refreshReleaseCalendar() }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refreshReleaseCalendar() }
@@ -550,7 +569,7 @@ struct HomeView: View {
     private func seedHeroIfEmpty() {
         guard canSeedHero else { return }
         focusModel.seedIfEmpty(localHeroHistory.first?.focusedHero
-                               ?? core.boardRows.first(where: { !$0.items.isEmpty })?.items.first?.focusedHero)
+                               ?? visibleHomeRows.first(where: { !$0.items.isEmpty })?.items.first?.focusedHero)
     }
 
     private func seed() {
@@ -608,7 +627,7 @@ struct HomeView: View {
             // Re-apply current visibility at action time: preference changes may precede the
             // coalesced board publication. allCatalogs retains disabled/tombstone admission.
             let allowed = Set(core.allCatalogs.map(\.key)).subtracting(CatalogPrefsStore.hidden())
-            pool.catalogs = core.boardRows.filter { allowed.contains($0.id) }
+            pool.catalogs = visibleHomeRows.filter { allowed.contains($0.id) }
                 .flatMap(\.items).map(HomeSurpriseItem.init)
         }
         return pool
@@ -693,9 +712,7 @@ struct HomeView: View {
                 upcomingMoviesSection
             }
         case .addonCatalogs:
-            // Each add-on catalog as a rail (or poster-wall). Per-catalog order/hiding is owned by
-            // CatalogPreferences; this section moves the whole block. Vertical pagination stays attached.
-            ForEach(core.boardRows) { row in
+            HomeCatalogueRows(presentation: cataloguePresentation) { row in
                 boardSection(row)
             }
         case .editorialCollections:
@@ -746,7 +763,7 @@ struct HomeView: View {
         // next window of Home catalogs. At the SECTION level so it fires in BOTH the rail and wall layouts;
         // repeats are gated inside CoreBridge.loadBoardNextPage (boardHasNextPage + boardPageInFlight).
         .onAppear {
-            if row.id == core.boardRows.last?.id {
+            if !cataloguePresentation.customised, row.id == core.boardRows.last?.id {
                 core.loadBoardNextPage()
             }
         }
@@ -786,6 +803,7 @@ private struct TVHomeActions: View {
     var body: some View {
         HStack(spacing: Theme.Space.md) {
             HomeSurpriseButton(isActive: isActive, candidates: candidates, onOpen: onOpen)
+            HomeCatalogueEditorLink()
             if isActive, lobby.eligible, let activation {
                 Button { activation.wrappedValue = UUID() } label: {
                     Label("Watch Party", systemImage: "person.2.fill")
@@ -1974,6 +1992,7 @@ struct TVHomeRailEditorView: View {
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                     .padding(.horizontal, Theme.Space.screenEdge).padding(.bottom, Theme.Space.sm)
 
+                HomeCatalogueEditorLink().padding(.horizontal, Theme.Space.screenEdge)
                 if let viewer = homeTaste.viewer {
                     let enabled = homeTaste.enabled(viewer)
                     Button { homeTaste.setEnabled(!enabled, for: viewer) } label: {

@@ -30,30 +30,44 @@ internal fun BadgeKeys.write(prefs: SharedPreferences, value: BadgePreferences) 
     prefs.edit().putString(style, value.style).putBoolean(seen, value.seen).putString(tints, value.tintJson).apply()
 }
 
+internal fun BadgeKeys.readPack(prefs: SharedPreferences): BadgePack? =
+    (prefs.all[pack] as? String)?.let(BadgePack::decode)
+
+internal fun BadgeKeys.writePack(prefs: SharedPreferences, value: BadgePack?) {
+    val edit = prefs.edit()
+    if (value == null) edit.remove(pack) else edit.putString(pack, value.json())
+    edit.apply()
+}
+
 internal fun forgetSourceBadges(prefs: SharedPreferences, profile: String, owner: String? = LastStreamStore.confirmedOwner()) {
     val keys = BadgeKeys.forProfile(owner, profile) ?: return
-    prefs.edit().remove(keys.style).remove(keys.seen).remove(keys.tints).apply()
+    prefs.edit().remove(keys.style).remove(keys.seen).remove(keys.tints).remove(keys.pack).apply()
 }
 
 /** Wait for the profile, its mounted roster and the confirmed account to agree after a switch. */
 internal fun badgeProfileId(owner: String?, current: SessionOwnerSnapshot?, roster: AdmittedPickerRoster?,
                             profile: UserProfile?): String? = when (current) {
     is SessionOwnerSnapshot.Account -> profile?.id?.takeIf { id ->
-        current.id == owner && roster?.account == current && !roster.needsSelection &&
+        !profile.isKids && current.id == owner && roster?.account == current && !roster.needsSelection &&
             id == roster.activeID && profile in roster.profiles
     }
-    is SessionOwnerSnapshot.SignedOutLocal -> UserProfile.OWNER_ID.takeIf { owner == "signed-out" }
+    is SessionOwnerSnapshot.SignedOutLocal -> (profile?.id ?: UserProfile.OWNER_ID).takeIf {
+        owner == "signed-out" && profile?.isKids != true && roster == null
+    }
     else -> null
 }
 
 internal class BadgeSession(
     val keys: BadgeKeys?,
-    val prefs: BadgePreferences,
+    val profilePrefs: BadgePreferences,
+    val localPack: BadgePack?,
+    val savePack: (BadgePack?) -> Boolean,
     val kids: Boolean,
     val blocked: Boolean,
     val isCurrent: () -> Boolean,
     val update: (BadgePreferences) -> Unit,
 ) {
+    val prefs = localPack?.preferences() ?: profilePrefs
     val backupKeys: Set<String> get() = if (blocked) emptySet() else keys?.names.orEmpty()
 }
 
@@ -84,7 +98,7 @@ internal class BadgeMirror {
     }
 }
 
-/** Each list observes the three settings once. A late dialog response cannot edit a different profile. */
+/** Observe once per list. A late dialog response cannot edit a different profile or replace a newer edit. */
 @Composable
 internal fun rememberBadgeSession(): BadgeSession {
     val context = LocalContext.current.applicationContext
@@ -94,30 +108,46 @@ internal fun rememberBadgeSession(): BadgeSession {
     val current = manager?.sessionOwnerPresentation?.collectAsStateWithLifecycle()?.value
     val roster = store?.pickerRoster?.collectAsStateWithLifecycle()?.value
     val basis = store?.sourceBadges?.collectAsStateWithLifecycle()?.value
-    val admission = store?.preparedPlaybackAccess
+    val admission = store?.preparedPlaybackChanges?.collectAsStateWithLifecycle()?.value
+    val access = store?.preparedPlaybackAccess
     val owner = LastStreamStore.confirmedOwner()
     val id = badgeProfileId(owner, current, roster, profile)
-    val keys = remember(current, roster?.mount, owner, id) { id?.let { BadgeKeys.forProfile(owner, it) } }
+    val keys = remember(current, roster?.mount, owner, id, admission) { id?.let { BadgeKeys.forProfile(owner, it) } }
     val file = remember(context) { context.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE) }
     var value by remember(file, keys) { mutableStateOf(keys?.read(file) ?: BadgePreferences()) }
+    var local by remember(file, keys) { mutableStateOf(keys?.readPack(file)) }
     DisposableEffect(file, keys) {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, changed ->
             if (keys != null && (changed == null || changed == keys.style || changed == keys.seen || changed == keys.tints)) {
                 value = keys.read(file)
             }
+            if (keys != null && (changed == null || changed == keys.pack)) local = keys.readPack(file)
         }
         file.registerOnSharedPreferenceChangeListener(listener)
         onDispose { file.unregisterOnSharedPreferenceChangeListener(listener) }
     }
-    val blocked = keys == null || store?.needsPicker == true
+    val blocked = keys == null || store?.needsPicker == true || profile?.isKids == true
     fun isCurrent() = !blocked && owner == LastStreamStore.confirmedOwner() &&
         manager?.sessionOwnerPresentation?.value == current && store?.pickerRoster?.value === roster &&
-        store?.active == profile && store?.needsPicker != true && store?.preparedPlaybackAccess === admission &&
+        store?.active == profile && store?.needsPicker != true && store?.preparedPlaybackAccess === access &&
+        store?.preparedPlaybackChanges?.value === admission &&
         store?.sourceBadges?.value === basis
     val previous = value
-    return BadgeSession(keys, previous, profile?.isKids == true, blocked, ::isCurrent) { next ->
-        if (!blocked) NativeSettingsFence.tryFlatSettingsMutation {
-            fun live() = isCurrent() && keys.read(file) == previous
+    val priorPack = local
+    fun live() = isCurrent() && keys != null && keys.read(file) == previous && keys.readPack(file) == priorPack
+    fun savePack(next: BadgePack?): Boolean {
+        if (keys == null || blocked) return false
+        return NativeSettingsFence.tryFlatSettingsMutation {
+            if (!live()) return@tryFlatSettingsMutation false
+            keys.writePack(file, next)
+            local = keys.readPack(file)
+            local == next
+        } == true
+    }
+    return BadgeSession(keys, previous, priorPack, ::savePack, profile?.isKids == true, blocked, ::isCurrent) { next ->
+        if (priorPack != null) {
+            savePack(priorPack.copy(style = next.style, tints = next.tints))
+        } else if (!blocked) NativeSettingsFence.tryFlatSettingsMutation {
             if (live() && previous != next) {
                 if (basis != null && roster != null && NativeSourceBadges.enabled) {
                     try {

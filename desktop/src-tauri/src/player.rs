@@ -226,6 +226,103 @@ pub fn status() -> PlayerState {
         })
 }
 
+/// Read one fixed set of properties over a short-lived connection. A caller can
+/// name its session, never a property, transport address or command. In particular
+/// the device name, file path, user metadata and mpv replies stay in this process.
+pub(crate) fn details_for(session: &str) -> Option<Value> {
+    let owner = || {
+        let guard = PLAYER.lock().ok()?;
+        let current = guard.as_ref()?;
+        (current.generation.to_string() == session && current.seeks_pending == 0)
+            .then(|| (current.seek_revision, current.ipc_path.clone()))
+    };
+    let captured = owner()?;
+    let deadline = Instant::now() + Duration::from_millis(700);
+    let mut stream = try_connect(&captured.1).ok()?;
+    configure_ipc_deadline_mode(&stream).ok()?;
+    let mut details = json!({});
+    for (id, key) in [
+        "file-format",
+        "video-format",
+        "video-params",
+        "video-out-params",
+        "hwdec-current",
+        "container-fps",
+        "current-vo",
+        "display-fps",
+        "audio-codec-name",
+        "audio-params",
+        "current-ao",
+        "audio-out-params",
+        "video-bitrate",
+        "audio-bitrate",
+        "frame-drop-count",
+        "decoder-frame-drop-count",
+        "demuxer-cache-duration",
+        "seeking",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = json!({"command":["get_property", key], "request_id":id});
+        write_ipc_request(&mut stream, format!("{request}\n").as_bytes(), deadline).ok()?;
+        let (reply, _) = read_reply(&mut stream, deadline).ok()?;
+        if reply["request_id"] != id {
+            return None;
+        }
+        let data = &reply["data"];
+        if key == "seeking" {
+            if reply["error"] != "success" || data != false {
+                return None;
+            }
+        } else if reply["error"] == "success" {
+            if let Some(value) = playback_property(key, data) {
+                details[key] = value;
+            }
+        }
+    }
+    (owner()? == captured).then_some(details)
+}
+
+/// All text comes from an allowlist, including the few subfields we expose
+/// from nested properties. Never forward an opaque object from the IPC peer.
+fn playback_property(key: &str, data: &Value) -> Option<Value> {
+    let fields: &[&str] = match key {
+        "video-params" | "video-out-params" => &["w", "h", "gamma", "primaries"],
+        "audio-params" | "audio-out-params" => {
+            &["channel-count", "samplerate", "format", "channels"]
+        }
+        _ => &[],
+    };
+    if !fields.is_empty() {
+        let mut result = json!({});
+        for field in fields {
+            if let Some(value) = playback_property(field, &data[*field]) {
+                result[*field] = value;
+            }
+        }
+        return Some(result);
+    }
+    let allowed = match key {
+        "file-format" => "matroska matroska,webm mkv webm mov,mp4,m4a,3gp,3g2,mj2 mov mp4 mpegts mpeg avi ogg flac mp3",
+        "video-format" => "av1 h264 hevc h265 vp8 vp9 mpeg1video mpeg2video mpeg4 vc1 prores theora",
+        "gamma" => "bt.1886 bt.709 srgb gamma2.2 gamma2.4 pq hlg st2084 smpte2084",
+        "primaries" => "bt.709 bt.2020 bt.601-525 bt.601-625 display-p3 dci-p3",
+        "hwdec-current" => "no videotoolbox videotoolbox-copy vaapi vaapi-copy vdpau vdpau-copy nvdec nvdec-copy cuda cuda-copy d3d11va d3d11va-copy dxva2 dxva2-copy vulkan vulkan-copy drm drm-copy",
+        "current-vo" => "gpu gpu-next libmpv opengl vulkan drm x11 wayland dmabuf-wayland xv direct3d null",
+        "audio-codec-name" => "aac aac_latm ac3 eac3 truehd dts flac opus mp3 mp2 vorbis alac pcm_s16le pcm_s24le pcm_s32le pcm_f32le",
+        "current-ao" => "coreaudio coreaudio_exclusive avfoundation audiounit alsa pipewire pulse jack wasapi sdl openal oss null",
+        "format" => "u8 u8p s16 s16p s32 s32p s64 s64p float floatp double doublep spdif-ac3 spdif-eac3 spdif-dts spdif-dts-hd spdif-truehd",
+        "channels" => "mono stereo 2.1 3.0 4.0 4.1 5.0 5.0(side) 5.1 5.1(side) 6.1 7.1 7.1(wide)",
+        _ => return (data.as_f64()? >= 0.0).then(|| data.clone()),
+    };
+    let token = data.as_str()?;
+    allowed
+        .split_ascii_whitespace()
+        .any(|v| v == token)
+        .then(|| data.clone())
+}
+
 /// The platform-tagged mpv path under `resources/` (mirrors server.rs's `node_binary_name()` and the
 /// fetch script's per-platform staging). Keep these in lockstep with scripts/fetch-mpv.sh.
 /// On Windows/Linux the staged artifact is a single self-contained binary; on macOS mpv is dynamically
@@ -1102,6 +1199,83 @@ mod tests {
     use std::sync::mpsc;
 
     static TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn playback_info_is_session_bound_and_never_returns_private_properties() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("details");
+        let listener = UnixListener::bind(&path).unwrap();
+        let player = Player {
+            supervisor: Arc::new(Mutex::new(None)),
+            generation: 123,
+            seek_revision: 0,
+            seeks_pending: 0,
+            ipc_path: path,
+            _ipc_directory: Some(directory),
+        };
+        assert!(PLAYER.lock().unwrap().replace(player).is_none());
+        assert!(details_for("122").is_none());
+        let server = std::thread::spawn(move || {
+            for replace in [false, true] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(IPC_IO_TIMEOUT)).unwrap();
+                let mut input = BufReader::new(socket.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if input.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["command"][0], "get_property");
+                    let value = match request["command"][1].as_str().unwrap() {
+                        "video-params" => {
+                            json!({"w":1920, "h":1080, "gamma":"pq", "path":"private"})
+                        }
+                        "audio-out-params" => {
+                            json!({"channel-count":2, "samplerate":48000, "format":"float", "device":"private"})
+                        }
+                        "video-format" => json!("hevc"),
+                        "current-ao" => json!("coreaudio"),
+                        "audio-bitrate" => json!(-1),
+                        "frame-drop-count" => json!(0),
+                        "seeking" => json!(false),
+                        "audio-device" | "path" | "filename" | "metadata" => {
+                            panic!("private property")
+                        }
+                        _ => json!("https://private.invalid"),
+                    };
+                    if replace {
+                        PLAYER.lock().unwrap().as_mut().unwrap().seek_revision += 1;
+                    }
+                    writeln!(
+                        socket,
+                        "{}",
+                        json!({"error":"success", "data":value, "request_id":request["request_id"]})
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let details = details_for("123").unwrap();
+        assert_eq!(details["video-params"]["w"], 1920);
+        assert_eq!(details["audio-out-params"]["format"], "float");
+        assert_eq!(details["frame-drop-count"], 0);
+        assert_eq!(details["current-ao"], "coreaudio");
+        assert_eq!(details["video-format"], "hevc");
+        assert!(details.get("audio-bitrate").is_none());
+        assert!(!details.to_string().contains("private"));
+        assert!(
+            details_for("123").is_none(),
+            "a seek invalidated the sample"
+        );
+        server.join().unwrap();
+        PLAYER.lock().unwrap().take();
+    }
 
     fn spawn_dummy_player(generation: u64) -> (Player, u32) {
         #[cfg(not(target_os = "windows"))]

@@ -1,6 +1,8 @@
 package com.vortx.android.player
 
 import com.vortx.android.catalog.CollectionClient
+import com.vortx.android.catalog.FilmWatchOrders
+import com.vortx.android.catalog.collection
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
 import com.vortx.android.model.MediaType
@@ -190,6 +192,34 @@ class PlayerBrowseTest {
         assertNull(playerMovieOrder(listOf(list(movies[0], movies[1].copy(id = "private:item"))), playing))
         assertNull(playerMovieOrder(listOf(list(movies[0], movies[1].copy(type = MediaType.SERIES))), playing))
         assertNull(playerMovieOrder(emptyList(), playing))
+    }
+
+    @Test fun guideProgressAndOrderAreLocalToTheRailAndDoNotRestartLookups() {
+        val a = FilmWatchOrders.Film("tt0000123", 4, "First", 2021, 2)
+        val b = FilmWatchOrders.Film("tt0000124", 5, "Second", 2022, 1)
+        val guide = FilmWatchOrders.Match("Films", a, listOf(a, b))
+        val movie = MetaDetail(a.imdb, MediaType.MOVIE, a.title, filmGuide = guide)
+        val watched = guide.copy(completed = setOf(b.imdb))
+        val baseline = movie.browseQuery(a.imdb)
+        assertEquals(baseline, movie.copy(filmGuide = watched).browseQuery(a.imdb))
+        assertNotEquals(baseline, movie.copy(genres = listOf("Drama")).browseQuery(a.imdb))
+        assertNotEquals(baseline, movie.copy(filmGuide = null).browseQuery(a.imdb))
+        assertNull(movie.browseQuery(b.imdb).guide)
+        assertEquals(b.imdb, watched.collection(false).parts.first().id)
+        assertTrue(watched.collection(false).parts.first().watched)
+        assertFalse(guide.collection(false).parts.first().watched)
+        assertEquals(b.imdb, watched.collection(true).parts.last().id)
+        assertTrue(watched.collection(true).parts.last().watched)
+    }
+
+    @Test fun aMovieStartsAtTheFollowingPartButCanMoveBackToEarlierFilms() {
+        val film = PlayerBrowseIndex(emptyList(), null, 0)
+        val rows = PlayerBrowseRows(film, movies, emptyList(), movies[13].id)
+        val next = BrowseFocus(BrowseRow.COLLECTION, movies[14].id)
+        assertEquals(next, rows.initial())
+        assertEquals(BrowseFocus(BrowseRow.COLLECTION, movies[13].id), rows.move(next, -1, 0, null))
+        assertEquals(movies.last().id, PlayerBrowseRows(film, movies, emptyList(), movies.last().id).initial()?.id)
+        assertEquals(movies.first().id, PlayerBrowseRows(film, movies, emptyList(), null).initial()?.id)
     }
 
     @Test fun compactCaptionsAndRealCollections() {

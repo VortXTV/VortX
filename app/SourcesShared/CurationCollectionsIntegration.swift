@@ -335,6 +335,30 @@ enum CurationImportProjection {
     }
 }
 
+extension HomeCatalogueLayout {
+    struct CollectionChoice: Identifiable {
+        let id: String
+        let collection: CurationCollection
+    }
+
+    /// The editor and Home agree on order and defaults. The source definitions are immutable
+    /// here, including every imported artwork, folder, source binding and presentation option.
+    func collectionChoices(_ definitions: [CurationCollection], editing: Bool = false) -> [CollectionChoice] {
+        var items: [String: CollectionChoice] = [:]
+        var ids: [String] = []
+        var pinned = Set<String>()
+        for var collection in definitions where collection.folders.contains(where: { !$0.sources.isEmpty }) {
+            let id = HomeCatalogueLayout.collection(collection.id)
+            guard items[id] == nil, editing || visible(id, byDefault: collection.home) else { continue }
+            collection.pinned = pins[id] ?? collection.pinned
+            if collection.pinned { pinned.insert(id) }
+            items[id] = .init(id: id, collection: collection)
+            ids.append(id)
+        }
+        return ordered(ids, defaults: pinned).compactMap { items[$0] }
+    }
+}
+
 /// This view belongs INSIDE HomeRail.smartCollections. Keeping its raw key preserves hide/order
 /// preferences; the import manager no longer sits above the user's arranged Home sections.
 @MainActor struct CurationCollectionsHome: View {
@@ -343,26 +367,42 @@ enum CurationImportProjection {
     @ObservedObject private var store = ForYouStore.shared
     @StateObject private var lifetime = CurationReadLifetime()
     @StateObject private var imports = XperienceCollectionsViewModel()
+    @ObservedObject private var homeLayout = HomeCatalogueStore.shared
     private var ticket: CurationReadTicket {
         .init(lifetime: lifetime, generation: lifetime.generation, legacy: store.collections,
               importFingerprints: Dictionary(uniqueKeysWithValues: imports.namespaces.map {
                   ($0.namespace.uuidString.lowercased(), $0.document.fingerprint)
               }))
     }
+    private var selectedCollections: [CurationCollection] {
+        guard ticket.isCurrent else { return [] }
+        let layout = homeLayout.layout
+        let useImports = imports.isLive && layout.visibility.contains { $0.key.hasPrefix("c.") && $0.value }
+        let saved = useImports ? imports.namespaces.flatMap(CurationImportProjection.collections) : []
+        return layout.collectionChoices(store.richCollections + saved).map(\.collection)
+    }
+
     var body: some View {
-        Group {
-        let collections = store.richCollections.filter(\.home)
-        if !collections.isEmpty, ticket.isCurrent {
-            VStack(alignment: .leading, spacing: Theme.Space.md) {
+        // Keep the read lifecycle mounted when the first visible collection is an import.
+        VStack(alignment: .leading, spacing: Theme.Space.md) {
+            let collections = selectedCollections
+            if !collections.isEmpty, ticket.isCurrent {
                 Text("Your collections").sectionTitleStyle().padding(.horizontal, Theme.Space.screenInset)
                 CurationCollectionShelf(collections: collections, lifetime: lifetime.artworkLifetime) { collection in
                     CurationCollectionDestination(collection: collection, ticket: ticket, resolved: resolved, onOpen: onOpen)
                 }
             }
         }
-        }
         .onAppear { reloadReadContext() }
         .onValueChange(of: store.profileID) { _ in reloadReadContext() }
+        .onValueChange(of: homeLayout.revision) { _ in
+            if !ticket.isCurrent || !imports.isLive { reloadReadContext() }
+        }
+        .onReceive(homeLayout.editorClosed) { original in
+            // Returning from a replacement can leave the layout unchanged but retire its bindings.
+            guard original == homeLayout.owner, !ticket.isCurrent || !imports.isLive else { return }
+            reloadReadContext()
+        }
         .onReceive(imports.store.revisionEvents) { _ in
             lifetime.revalidate()
             imports.retireIfStale()

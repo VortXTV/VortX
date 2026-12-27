@@ -23,7 +23,8 @@ const mocks = {
       const owner=globalThis.tvFocusFixture.account;
       return ()=>owner===globalThis.tvFocusFixture.account;
     };
-    export const cwPosition=()=>0; export const completedEpisodeIds=()=>new Set(); export const cwProgressForEpisodes=ids=>ids.map(()=>0); export const cwResumeId=()=>null;
+    export const cwPosition=()=>0; export const completedMovieIds=()=>null; export const completedEpisodeIds=(series,ids)=>new Set(ids.filter(id=>globalThis.tvFocusFixture.finished?.[series]?.includes(id)));
+    export const cwProgressForEpisodes=ids=>ids.map(id=>globalThis.tvFocusFixture.progress?.[id]??0); export const cwResumeId=()=>null;
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
@@ -874,4 +875,93 @@ test("a late desktop result leaves a trailer playing, then offers the retained f
   } finally {
     cleanUp(host);
   }
+});
+
+async function spoilerList(tv, preferences = {}) {
+  const requests = [];
+  const host = await overlay({ tv, streams: async id => { requests.push(id); return SOURCES; } });
+  globalThis.tvFocusSettings = preferences;
+  Object.assign(globalThis.tvFocusFixture, {
+    finished: { tt1111111: ["tt1111111:1:2"], tt2222222: ["tt1111111:1:1"] },
+    progress: { "tt1111111:1:1": .75 },
+    meta: async id => ({ id, type: "series", name: "Show", videos: [1, 2, 3].map(episode => ({
+      id: id + ":1:" + episode, season: 1, episode, title: "Twist " + episode, overview: "Revelation " + episode,
+      released: "2024-05-08", thumbnail: "https://art.invalid/twist-" + episode + ".jpg",
+    })) }),
+  });
+  await openDetail(host, [], "series", "tt1111111"); await flush();
+  const [first, finished, last] = host.querySelectorAll(".episode");
+  return { host, first, finished, last, requests };
+}
+
+for (const tv of [true, false]) {
+  test("only completed episodes expose spoilers before deliberate focus on " + (tv ? "TV" : "web"), async () => {
+    const { host, first, finished, last, requests } = await spoilerList(tv);
+    try {
+      const hidden = /Twist 1|Revelation 1|twist-1.jpg/;
+      assert.doesNotMatch(first.innerHTML, hidden);
+      assert.match(first.textContent, /S1E1.*2024-05-08/s);
+      assert.match(first.textContent, /reveal/i);
+      assert.match(first.innerHTML, /width:75%/);
+      assert.match(finished.innerHTML, /Twist 2/);
+      assert.match(finished.innerHTML, /twist-2.jpg/);
+      assert.match(finished.innerHTML, /Revelation 2/);
+      first.focus();
+      first.dispatchEvent(new FakeEvent("focus", { relatedTarget: null }));
+      assert.doesNotMatch(first.innerHTML, hidden, "initial seating must not reveal");
+      const hero = host.querySelector(".btn-primary");
+      hero.focus();
+      hero.dispatchEvent(keydown(tv ? "ArrowDown" : "Tab"));
+      first.focus();
+      first.dispatchEvent(new FakeEvent("focus", { relatedTarget: hero }));
+      assert.match(first.innerHTML, /twist-1.jpg/);
+      assert.match(first.textContent, /Twist 1/);
+      assert.match(first.textContent, /Revelation 1/);
+      assert.doesNotMatch(last.textContent, /Twist 3/);
+      first.dispatchEvent(new FakeEvent("blur"));
+      assert.doesNotMatch(first.innerHTML, hidden);
+      first.dispatchEvent(new FakeEvent("pointermove", { pointerType: "mouse" }));
+      assert.match(first.textContent, /Revelation 1/);
+      first.dispatchEvent(new FakeEvent("pointerleave", { pointerType: "mouse" }));
+      assert.doesNotMatch(first.innerHTML, hidden);
+      assert.deepEqual(requests, []);
+      assert.deepEqual(globalThis.tvFocusFixture.played, []);
+    } finally { cleanUp(host); }
+  });
+}
+
+test("a touch press reveals one episode, the next opens sources, and neither starts the video", async () => {
+  const { host, first, last, requests } = await spoilerList(false);
+  const click = event => void handleDetailClick(event.target);
+  host.addEventListener("click", click);
+  const tap = async card => {
+    card.dispatchEvent(new FakeEvent("pointerdown", { pointerType: "touch" }));
+    const prior = document.activeElement;
+    card.focus();
+    card.dispatchEvent(new FakeEvent("focus", { relatedTarget: prior }));
+    card.dispatchEvent(new FakeEvent("click", { bubbles: true, detail: 1, pointerType: "touch" }));
+    await flush();
+  };
+  try {
+    await tap(first);
+    assert.deepEqual(requests, []);
+    assert.match(first.textContent, /Twist 1/);
+    await tap(last);
+    assert.deepEqual(requests, []);
+    assert.doesNotMatch(first.innerHTML, /Twist 1|twist-1.jpg/);
+    assert.match(last.innerHTML, /twist-3.jpg/);
+    await tap(last);
+    assert.deepEqual(requests, ["tt1111111:1:3"]);
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+  } finally { cleanUp(host); }
+});
+
+test("turning spoiler-safe mode off shows episode details and keeps the same source action", async () => {
+  const { host, first, requests } = await spoilerList(false, { spoilerSafe: false });
+  try {
+    assert.match(first.innerHTML, /twist-1.jpg/);
+    assert.match(first.textContent, /Revelation 1/);
+    await handleDetailClick(first);
+    assert.deepEqual(requests, ["tt1111111:1:1"]);
+  } finally { cleanUp(host); }
 });

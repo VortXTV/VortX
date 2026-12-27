@@ -5,32 +5,32 @@ import com.vortx.android.player.declaredDolbyVision
 import com.vortx.android.player.PlayerTrack
 import com.vortx.android.player.TrackDisposition
 import org.json.JSONArray
+import org.json.JSONObject
 import com.vortx.android.player.presenting
 
 internal data class MpvTrackSnapshot(
     val audio: List<PlayerTrack>, val subtitles: List<PlayerTrack>, val dolbyVision: DolbyVisionInput? = null,
+    val selectedH264: Boolean = false,
 )
 
-// libmpv exposes the profile and level in track-list on supported versions. Neither field says
-// whether an enhancement layer is present, decoded or mapped to the current output.
-private fun JSONArray.videoDeclaration(vid: Int): DolbyVisionInput? {
+private fun positiveTrackNumber(value: Any?): Int? = when (value) {
+    is Int -> value.takeIf { it > 0 }
+    is Long -> value.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt()
+    else -> null
+}
+
+private fun JSONArray.selectedVideo(vid: Int): JSONObject? {
     if (vid <= 0 || length() > 4096) return null
-    fun number(value: Any?): Int? = when (value) {
-        is Int -> value.takeIf { it > 0 }
-        is Long -> value.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt()
-        else -> null
-    }
-    var found: DolbyVisionInput? = null
+    var found: JSONObject? = null
     for (index in 0 until length()) {
         val row = optJSONObject(index) ?: return null
         if (row.opt("type") != "video") continue
-        val id = number(row.opt("id")) ?: return null
+        val id = positiveTrackNumber(row.opt("id")) ?: return null
         if (id != vid && row.opt("selected") == false) continue
         if (found != null || id != vid || row.opt("selected") != true ||
             row.has("image") && row.opt("image") != false ||
             row.has("albumart") && row.opt("albumart") != false) return null
-        found = declaredDolbyVision(number(row.opt("dolby-vision-profile")) ?: return null,
-            number(row.opt("dolby-vision-level")) ?: return null) ?: return null
+        found = row
     }
     return found
 }
@@ -71,8 +71,13 @@ internal fun parseMpvTrackSnapshot(json: String?, selectedVideoId: Int? = null):
                 "sub" -> subtitles.add(entry)
             }
         }
+        val video = if (selectedVideoId != null && json.length <= 1024 * 1024) array.selectedVideo(selectedVideoId) else null
+        // Profile and level describe the input. Neither proves an enhancement layer or display mapping.
+        val profile = positiveTrackNumber(video?.opt("dolby-vision-profile"))
+        val level = positiveTrackNumber(video?.opt("dolby-vision-level"))
         MpvTrackSnapshot(audio, subtitles,
-            if (selectedVideoId != null && json.length <= 1024 * 1024) array.videoDeclaration(selectedVideoId) else null)
+            if (profile != null && level != null) declaredDolbyVision(profile, level) else null,
+            selectedH264 = video?.opt("codec") == "h264" && !video.has("dolby-vision-profile"))
     }.getOrNull()
 }
 

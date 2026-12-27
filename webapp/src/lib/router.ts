@@ -13,7 +13,7 @@ import { parseWatchPath, watchPathFor } from "./vortxLink";
 export type Route =
   | { name: "home" }
   | { name: "discover"; type: string }
-  | { name: "search"; query: string }
+  | { name: "search"; query: string; bingecat?: true }
   | {
       name: "detail";
       type: string;
@@ -54,6 +54,9 @@ function parseHash(rawHash: string): Route {
   switch (path) {
     case "discover":
       return { name: "discover", type: decodeURIComponent(rest[0] ?? "movie") };
+    case "bingecat":
+      // The dedicated provider accepts a local, explicit submit only. Shared URLs cannot send a query.
+      return { name: "search", query: "", bingecat: true };
     case "search":
       return { name: "search", query: decodeURIComponent(tail) };
     case "detail": {
@@ -136,7 +139,7 @@ export function hashFor(route: Route): string {
     case "discover":
       return `#/discover/${encodeURIComponent(route.type)}`;
     case "search":
-      return `#/search/${encodeURIComponent(route.query)}`;
+      return route.bingecat ? "#/bingecat/" : `#/search/${encodeURIComponent(route.query)}`;
     case "detail":
       return watchHash(route) ?? `#/detail/${encodeURIComponent(route.type)}/${encodeURIComponent(route.id)}` +
         (isLiveType(route.type) && route.station && /^station\.[a-f0-9]{64}$/.test(route.station) ? "?station=" + route.station : "");

@@ -1,6 +1,8 @@
 import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
-import { catalogPages, distinctTitles, fetchSearchPage, searchableRefs } from "../lib/addon";
+import { acceptsCatalog, catalogPages, distinctTitles, fetchSearchPage, searchableRefs, supportsResource, type CatalogRef } from "../lib/addon";
+import { exportGuard, layoutName, readLayout, visibleBingeSearch } from "../lib/homeLayout";
+import { openHomeViewer } from "../lib/homeChoices";
 import { discoverTypes } from "./discover";
 import { escapeHtml } from "../lib/dom";
 import { posterCard, updatePageAction } from "./board";
@@ -10,14 +12,15 @@ import { addRecentSearch, recentSearches } from "../lib/store";
 // query lives in the URL (#/search/<q>) so a search is shareable and survives a refresh.
 
 /** Render the search shell with the query reflected in the input; loadSearch fills the grid. */
-export function renderSearchShell(host: HTMLElement, query: string): void {
+export function renderSearchShell(host: HTMLElement, query: string, bingecat = false): void {
   host.innerHTML = `
     <div class="discover">
       <div class="discover-head">
-        <h1 class="page-title">Search</h1>
+        <h1 class="page-title">${bingecat ? "Search BingeCat" : "Search"}</h1>
       </div>
+      ${bingecat ? '<div id="bingecat-selector" class="catalog-switch" role="group" aria-label="BingeCat catalogue"></div>' : ""}
       <div class="search-bar">
-        <form class="search-form" id="search-form" role="search">
+        <form class="search-form" id="search-form" role="search"${bingecat ? " data-bingecat" : ""}>
           <input class="search-input" id="search-input" type="search" name="q" autocomplete="off"
                  placeholder="Search movies and series" value="${escapeHtml(query)}" aria-label="Search"
                  role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="search-suggest" />
@@ -25,9 +28,79 @@ export function renderSearchShell(host: HTMLElement, query: string): void {
         </form>
         <div class="search-suggest" id="search-suggest" role="listbox" aria-label="Suggestions" hidden></div>
       </div>
-      <div class="grid" id="search-grid" role="list">${query ? "" : recentChips()}</div>
+      <div class="grid" id="search-grid" role="list">${bingecat ? bingePrompt() : query ? "" : recentChips()}</div>
       <div class="search-more-wrap" id="search-more-wrap"></div>
     </div>`;
+}
+
+interface BingeSearch {
+  refs: CatalogRef[];
+  current: () => boolean;
+  custom: boolean;
+  labels: string[];
+}
+
+/** Capture the visible set once. A revised layout invalidates this form and all held page actions. */
+function bindBingeSearch(addons: Addon[]): (query: string) => BingeSearch {
+  const owner = addonOrder(addons, "search"), viewer = openHomeViewer();
+  const key = "vortx.web.catalog-layout.v1." + viewer?.binding;
+  const discovery = JSON.stringify(viewer?.catalogLayout);
+  const legacy = "vortx.web.hiddenRails.v1";
+  let raw: string | null, hidden: string | null, candidates: CatalogRef[] = [];
+  const unavailable = () => ({ refs: [], current: () => false, custom: false, labels: [] });
+  if (!viewer || !owner.bound) return unavailable;
+  try {
+    raw = localStorage.getItem(key);
+    hidden = localStorage.getItem(legacy);
+    const saved = readLayout(raw);
+    if (!saved) return unavailable;
+    candidates = visibleBingeSearch(owner.addons, saved, viewer.catalogLayout?.hidden);
+  } catch { return unavailable; }
+  const grants = candidates.map(({ addon, def }) => {
+    const transport = addon.transportUrl, provider = addon.manifest.id, type = def.type, id = def.id;
+    return () => addon.transportUrl === transport && addon.manifest.id === provider &&
+      def.type === type && def.id === id && supportsResource(addon, "catalog", type);
+  });
+  const current = () => {
+    try {
+      const profile = viewer.current();
+      return !!profile && owner.current() && grants.every(valid => valid()) &&
+        localStorage.getItem(key) === raw && localStorage.getItem(legacy) === hidden &&
+        JSON.stringify(profile.catalogLayout) === discovery;
+    } catch { return false; }
+  };
+  const selector = document.getElementById("bingecat-selector");
+  let selected = -1;
+  const safe = exportGuard(owner.addons);
+  const labels = candidates.map(({ addon, def }, i) => {
+    const title = layoutName(def.name) && safe(def.name) ? def.name : "Catalogue";
+    const kind = layoutName(def.type) && safe(def.type) ? " · " + def.type : "";
+    return (i + 1) + ". " + title + kind + " · Add-on " + (owner.addons.indexOf(addon) + 1);
+  });
+  if (selector && candidates.length > 1) {
+    selector.innerHTML = ["Default · one per type", ...labels].map((name, i) =>
+      `<button type="button" class="chip" data-binge-catalog="${i - 1}" aria-pressed="${!i}">${escapeHtml(name)}</button>`).join("");
+    selector.addEventListener("click", event => {
+      const button = (event.target as HTMLElement).closest("button");
+      if (!button || !selector.isConnected || !current()) return;
+      selected = Number(button.dataset.bingeCatalog);
+      for (const item of selector.querySelectorAll("button")) item.setAttribute("aria-pressed", String(button === item));
+      cancelGrid();
+      const grid = document.getElementById("search-grid"), more = document.getElementById("search-more-wrap");
+      if (grid) grid.innerHTML = bingePrompt();
+      if (more) more.innerHTML = "";
+    });
+  }
+  return query => {
+    if (!current()) return unavailable();
+    const types = new Set<string>();
+    const refs = candidates.filter((ref, i) => {
+      if ((selected >= 0 && i !== selected) || types.has(ref.def.type) || !acceptsCatalog(ref.def, "search", query)) return false;
+      types.add(ref.def.type);
+      return true;
+    });
+    return { refs, current, custom: true, labels: refs.map(ref => labels[candidates.indexOf(ref)]) };
+  };
 }
 
 // Detail may leave the old form in the DOM underneath its overlay.
@@ -40,6 +113,7 @@ export function bindSearchForm(getAddons: () => Addon[], submit: (query: string)
   const input = document.getElementById("search-input") as HTMLInputElement | null;
   if (!form || !input) return;
   const addons = getAddons(), viewer = addonOrder(addons, "search").current;
+  const bingecat = form.hasAttribute("data-bingecat") ? bindBingeSearch(addons) : undefined;
   const binding = ++formRevision;
   const mounted = () => binding === formRevision && document.getElementById("search-form") === form &&
     document.getElementById("search-input") === input && getAddons() === addons && viewer();
@@ -62,8 +136,11 @@ export function bindSearchForm(getAddons: () => Addon[], submit: (query: string)
     if (!mounted()) return;
     cancel();
     hideSuggestions();
-    submit(input.value.trim());
+    if (bingecat) void queryCatalogs(addons, input.value.trim(), { bingecat: bingecat(input.value.trim()) });
+    else submit(input.value.trim());
   });
+  // On the dedicated surface, no text goes into the address bar, recents or typeahead.
+  if (bingecat) return;
   input.addEventListener("input", () => {
     const q = input.value.trim();
     defer(220, () => {
@@ -147,13 +224,19 @@ export function loadSearch(addons: Addon[], query: string, record = true): Promi
   return queryCatalogs(addons, query, { record });
 }
 
-async function queryCatalogs(addons: Addon[], query: string, { record, suggest }: { record?: boolean; suggest?: boolean }): Promise<void> {
+function bingePrompt(): string {
+  return '<p class="muted">Press Search to send your query only to BingeCat. Searches here stay out of your recent searches.</p>';
+}
+
+async function queryCatalogs(addons: Addon[], query: string, { record, suggest, bingecat }: {
+  record?: boolean; suggest?: boolean; bingecat?: BingeSearch;
+}): Promise<void> {
   cancelGrid();
   const grid = document.getElementById("search-grid");
   const wrap = document.getElementById("search-more-wrap");
   if (!grid) return;
   if (!query.trim()) {
-    grid.innerHTML = recentChips();
+    grid.innerHTML = bingecat ? bingePrompt() : recentChips();
     if (wrap) wrap.innerHTML = "";
     if (suggest) void updateSearchSuggestions(addons, "");
     return;
@@ -161,12 +244,16 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest }
   if (record) addRecentSearch(query);
   grid.innerHTML = `<p class="muted">Searching for “${escapeHtml(query)}”…</p>`;
   if (wrap) wrap.innerHTML = "";
-  const { refs, custom, current } = searchOrder(addons, query);
+  const { refs, custom, current } = bingecat ?? searchOrder(addons, query);
   const route = globalThis.location?.hash;
   const p: SearchPaging = {
     controller: new AbortController(),
     query,
-    refs: refs.map(ref => catalogPages(ref, query)),
+    refs: refs.map((ref, index) => {
+      const page = catalogPages(ref, query, { privateCatalog: !!bingecat });
+      if (bingecat) page.label = bingecat.labels[index];
+      return page;
+    }),
     seen: new Set<string>(),
     loading: true,
     current: () => paging === p && document.getElementById("search-grid") === grid &&
@@ -179,7 +266,9 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest }
   const pages = p.refs.map(ref => ref.read(p.current, p.controller.signal));
   if (suggest) void updateSearchSuggestions(addons, query, { pages, current: p.current });
   if (!refs.length) {
-    grid.innerHTML = searchOrder(addons).refs.length
+    grid.innerHTML = bingecat
+      ? '<p class="muted">BingeCat has no search catalogue for this query. Check <a href="#/addons">Add-ons</a>.</p>'
+      : searchOrder(addons).refs.length
       ? `<p class="muted">Your add-ons don’t accept this query. Try a different search.</p>`
       : `<p class="muted">No search-capable add-on is installed yet. Add one on the Add-ons page.</p>`;
     return;

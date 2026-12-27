@@ -551,6 +551,8 @@ enum AddonMetaGate {
 }
 
 struct CoreManifest: Decodable {
+    let id: String?
+    let types: [String]?
     let name: String
     let catalogs: [CoreManifestCatalog]
     let resources: [CoreManifestResource]?
@@ -578,15 +580,17 @@ struct CoreManifestBehaviorHints: Decodable {
 /// own `tmdb:` id-prefix here rather than at manifest level).
 struct CoreManifestResource: Decodable {
     let name: String
+    let invalidTypes: Bool
     let types: [String]?
     let idPrefixes: [String]?
     init(from decoder: Decoder) throws {
         if let short = try? decoder.singleValueContainer().decode(String.self) {
-            name = short; types = nil; idPrefixes = nil; return
+            name = short; types = nil; invalidTypes = false; idPrefixes = nil; return
         }
         let container = try decoder.container(keyedBy: CodingKeys.self)
         name = try container.decode(String.self, forKey: .name)
         types = try? container.decode([String].self, forKey: .types)
+        invalidTypes = container.contains(.types) && types == nil
         idPrefixes = try? container.decode([String].self, forKey: .idPrefixes)
     }
     enum CodingKeys: String, CodingKey { case name, types, idPrefixes }
@@ -601,6 +605,63 @@ struct CoreManifestCatalog: Decodable {
     let id: String
     let type: String
     let name: String?
+    let permitsHome: Bool
+    let searchOnly: Bool
+
+    let permitsSearch: Bool
+    private let searchOptions: [String]?
+    private let permitsSkip: Bool
+    private let skipOptions: [String]?
+
+    private enum CodingKeys: CodingKey { case id, type, name, extra, extraRequired, extraSupported }
+    private struct Extra: Decodable {
+        let name: String
+        let isRequired: Bool?
+        let options: [String]?
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        type = try fields.decode(String.self, forKey: .type)
+        name = try fields.decodeIfPresent(String.self, forKey: .name)
+        // A malformed declaration hides this choice without losing other working catalogues.
+        let extras = fields.contains(.extra) ? try? fields.decode([Extra].self, forKey: .extra) : []
+        let legacy = fields.contains(.extraRequired) ? try? fields.decode([String].self, forKey: .extraRequired) : []
+        let optional = fields.contains(.extraSupported) ? try? fields.decode([String].self, forKey: .extraSupported) : []
+        guard let extras, let legacy, let optional, !id.isEmpty, !type.isEmpty,
+              extras.allSatisfy({ !$0.name.isEmpty }), Set(extras.map(\.name)).count == extras.count,
+              (legacy + optional).allSatisfy({ !$0.isEmpty }) else {
+            permitsHome = false
+            searchOnly = false
+            permitsSearch = false
+            searchOptions = nil
+            permitsSkip = false
+            skipOptions = nil
+            return
+        }
+        let required = Set(legacy + extras.filter { $0.isRequired == true }.map(\.name))
+        let supported = Set(optional + extras.map(\.name))
+        permitsHome = required.isEmpty
+        searchOptions = extras.first { $0.name == "search" }?.options
+        skipOptions = extras.first { $0.name == "skip" }?.options
+        permitsSearch = (required == ["search"] || (required.isEmpty && supported.contains("search")))
+            && searchOptions?.isEmpty != true
+        searchOnly = !permitsHome && permitsSearch
+        permitsSkip = supported.contains("skip")
+    }
+
+    func accepts(query: String?, skip: Int?) -> Bool {
+        if let query {
+            guard permitsSearch, !query.isEmpty, query.utf8.count <= 256,
+                  query.rangeOfCharacter(from: .controlCharacters) == nil,
+                  searchOptions?.contains(query) ?? true else { return false }
+        } else if !permitsHome { return false }
+        if let skip {
+            guard skip > 0, permitsSkip, skipOptions?.contains(String(skip)) ?? true else { return false }
+        }
+        return true
+    }
 }
 
 // MARK: assembled UI row

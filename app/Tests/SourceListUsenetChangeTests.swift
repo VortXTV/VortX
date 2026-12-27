@@ -162,8 +162,51 @@ private enum SourceListUsenetChangeTests {
         check(model.rebuildsOffMain == 0, "early ranks stay on the main queue")
     }
 
+    // An auxiliary provider can be first while every ordinary add-on is still loading.
+    // Hold the trailing coalescer open so these checks require a distinct, prompt wake.
+    static func auxiliaryResults() async {
+        SourceListModel.coalesceMs = 60_000
+        defer { SourceListModel.coalesceMs = 250 }
+        let core = CoreBridge(), model = SourceListModel()
+        let torbox = TorBoxSearchSource(), index = SourceIndexServeSource()
+        let media = MediaServerSource(), cache = DebridCacheAwareness(), community = JSProviderSource()
+        model.bind(core: core, torbox: torbox, singularity: index, mediaServers: media,
+                   debridCache: cache, jsProvider: community)
+        func drain() async { try? await Task.sleep(for: .milliseconds(40)) }
+        await drain()
+        for (name, publish, finish) in [
+            ("server", { media.groups = $0 }, { media.settlementEpoch += 1 }),
+            ("community", { community.groups = $0 }, { community.settlementEpoch += 1 }),
+            ("search", { torbox.streams = $0 }, { torbox.settlementEpoch += 1 }),
+            ("index", { index.streams = $0 }, { index.settlementEpoch += 1 }),
+        ] as [(String, ([String]) -> Void, () -> Void)] {
+            let before = model.rebuilds
+            publish(["first"])
+            await drain()
+            check(model.rebuilds == before + 1, "\(name) first rows wake ranking before a slower peer")
+            let visible = model.rebuilds
+            for _ in 0..<21 { publish(["first", "later"]) }
+            await drain()
+            check(model.rebuilds == visible, "\(name) intermediate results stay coalesced")
+            finish()
+            await drain()
+            check(model.rebuilds == visible + 1, "\(name) settlement wakes selection without changing rows")
+            let terminal = model.rebuilds
+            publish([])
+            publish(["replacement"])
+            finish()
+            await drain()
+            check(model.rebuilds == terminal + 1, "\(name) refresh combines first and final publication")
+            publish([])
+            await drain()
+        }
+        check(model.rebuildsOffMain == 0, "auxiliary wakes stay on the main queue")
+        withExtendedLifetime((core, torbox, index, media, cache, community)) {}
+    }
+
     static func main() async {
         await firstResults()
+        await auxiliaryResults()
         let suite = "usenet-release-memory-tests.source-list"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)

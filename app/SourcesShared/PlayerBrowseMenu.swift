@@ -94,7 +94,12 @@ struct PlayerBrowseMenu {
     var ratings = [Int: [Int: Double]]()
     var collection = [MetaPreview]()
     var collectionTitle = ""
+    private var completedFilms = Set<String>()
     var currentMovieID: String?
+    var movieStart: Int? {
+        guard let currentMovieID, let index = collection.firstIndex(where: { $0.id == currentMovieID }) else { return nil }
+        return min(index + 1, collection.count - 1)
+    }
     private(set) var savedOrderProof: PlayerSavedOrder.Proof?
     var similar = [MetaPreview]()
     var loading = true
@@ -170,6 +175,7 @@ struct PlayerBrowseMenu {
             similar = previous.similar
             collection = previous.collection
             collectionTitle = previous.collectionTitle
+            completedFilms = previous.completedFilms
             currentMovieID = previous.currentMovieID
             imdb = previous.imdb
             loading = previous.loading
@@ -179,7 +185,11 @@ struct PlayerBrowseMenu {
 
     mutating func seedRemoteFocus() {
         guard remote, policy.focus == nil else { return }
-        _ = policy.move(horizontal: 0, vertical: 0, counts: counts)
+        if counts.first(where: { $0.1 > 0 })?.0 == .collection, let movieStart {
+            policy.focus(Cell(row: .collection, index: movieStart), seed: true)
+        } else {
+            _ = policy.move(horizontal: 0, vertical: 0, counts: counts)
+        }
     }
 
     func contains(_ cell: Cell) -> Bool {
@@ -218,8 +228,14 @@ struct PlayerBrowseMenu {
         return String(format: "%.1f", rating)
     }
 
+    func filmWatched(_ cell: Cell) -> Bool {
+        guard cell.row == .collection, let film = title(cell) else { return false }
+        return completedFilms.contains(film.id)
+    }
+
     func spoken(_ cell: Cell) -> String {
         var text = [label(cell)]
+        if filmWatched(cell) { text.append("Watched") }
         if let score = score(cell) { text.append("\(score) out of 10") }
         if cell.row == .episodes, contains(cell) {
             if policy.concealed(cell.index) { text.append("Preview hidden") }
@@ -240,13 +256,31 @@ struct PlayerBrowseMenu {
 
     func accessibilityID(_ cell: Cell) -> String { "\(cell.key).\(id)" }
 
-    mutating func installCollection(_ result: TMDBClient.CollectionChronology?, saved: PlayerSavedOrder?) {
+    mutating func installCollection(_ result: TMDBClient.CollectionChronology?, saved: PlayerSavedOrder?,
+                                    guide: FilmWatchOrders.Match?) {
         guard allowsTitles, meta.type == "movie", collection.isEmpty else { return }
         if let saved, saved.proof.isCurrent {
             savedOrderProof = saved.proof
             collectionTitle = saved.name
             currentMovieID = saved.currentMovieID
-            collection = PlayerBrowsePolicy.addingMoviePosters(to: saved.movies, from: result?.collection.parts ?? [])
+            let posters: [MetaPreview] = saved.movies.compactMap { movie in
+                guard let film = FilmWatchOrders.bundled?.match(type: movie.type, ids: [movie.id])?.current else { return nil }
+                return MetaPreview(id: movie.id, type: movie.type, name: movie.name, poster: film.poster,
+                                   posterShape: nil, popularity: nil)
+            }
+            collection = PlayerBrowsePolicy.addingMoviePosters(to: saved.movies, from: (result?.collection.parts ?? []) + posters)
+            seedRemoteFocus()
+            return
+        }
+        if let guide, let viewer = ProfileStore.shared.activeID {
+            let release = FilmOrderChoice.shared.release(for: viewer)
+            collectionTitle = guide.name + (release ? " · Release order" : " · Story order")
+            currentMovieID = guide.current.imdb
+            if isCurrent { completedFilms = guide.completed(WatchedIndex.currentMarks()) }
+            collection = guide.films(release: release).map {
+                MetaPreview(id: $0.imdb, type: "movie", name: $0.title, poster: $0.poster,
+                            posterShape: nil, popularity: nil)
+            }
             seedRemoteFocus()
             return
         }
@@ -265,7 +299,12 @@ struct PlayerBrowseMenu {
             collection = PlayerBrowsePolicy.addingMoviePosters(to: collection, from: items)
         }
         var seen = Set([meta.libraryId, currentMovieID, imdb].compactMap { $0 })
-        seen.formUnion(collection.map(\.id))
+        for movie in collection {
+            seen.insert(movie.id)
+            if let film = FilmWatchOrders.bundled?.match(type: movie.type, ids: [movie.id])?.current {
+                seen.formUnion(film.aliases)
+            }
+        }
         similar = PlayerBrowsePolicy.related(items, excluding: seen, type: meta.type)
         loading = false
         seedRemoteFocus()

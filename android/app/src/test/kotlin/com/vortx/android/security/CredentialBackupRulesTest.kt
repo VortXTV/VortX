@@ -144,6 +144,8 @@ class CredentialBackupRulesTest {
             "vortx_prepared_episode_picks.xml",
             // The active viewer's local caption looks and accessibility priorities.
             "vortx_caption_looks.xml",
+            // Home folders and catalogue visibility are private to this installation.
+            "vortx_home_layout.xml",
             "vortx_track_priorities.xml",
             com.vortx.android.model.TrackPreferencesStore.AUTO_SKIP_KINDS_FILE + ".xml",
             com.vortx.android.model.TrackPreferencesStore.TRAILER_AUTOPLAY_FILE + ".xml",

@@ -23,7 +23,7 @@ const mocks = {
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
   "../lib/store": `export const installedUrls=()=>globalThis.detailFixture?.installed ?? [];
     export const captureProgressAdmission=()=>()=>true;
-    export const cwPosition=()=>0; export const completedEpisodeIds=()=>new Set(); export const cwProgressForEpisodes=ids=>ids.map(()=>0); export const cwResumeId=()=>null;
+    export const cwPosition=()=>0; export const completedMovieIds=()=>null; export const completedEpisodeIds=()=>new Set(); export const cwProgressForEpisodes=ids=>ids.map(()=>0); export const cwResumeId=()=>null;
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
@@ -1294,4 +1294,26 @@ test("an unavailable preview is bounded and counts even undisplayed archive rows
   assert.equal((host.innerHTML.match(/TAR archive/g)??[]).length,20);
   assert.match(host.innerHTML,/first 20 of 500/);
   closeDetail();
+});
+
+test("scrub preview proof belongs to the exact installed edition and unchanged episode", async t => {
+  t.after(() => closeDetail());
+  const id = "tt1111111", url = "https://media.invalid/private.mp4?token=private";
+  const row = { url, name: "Film 1080p", behaviorHints: { videoHash: "1234567890ABCDEF", videoSize: 4200 } };
+  const f = fixture(() => ({ type: "series", id, name: "Title", videos: [
+    { id: id + ":1:2", season: 1, episode: 2, title: "Episode" },
+  ] }), async () => [{ transportUrl: "a", addonName: "A", streams: [row] }]);
+  await openDetail(new Element(), [], "series", id); await flush();
+  await action("open-episode", { videoId: id + ":1:2" });
+  await action("play-best");
+  const selection = f.played[0].options.momentSource;
+  assert.equal(selection(url + "other"), null);
+  const { preview } = selection(url);
+  assert.equal(preview?.path, "/series/tt1111111/1/2");
+  assert.equal(preview.current(), true);
+  assert.doesNotMatch(JSON.stringify(preview), /media.invalid|private|token|Film/);
+  row.behaviorHints.videoSize++;
+  assert.equal(preview.current(), false);
+  delete row.behaviorHints.videoHash;
+  assert.equal(selection(url).preview, undefined, "ordinary saved moments must remain available");
 });

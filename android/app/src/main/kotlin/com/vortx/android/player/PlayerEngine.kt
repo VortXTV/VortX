@@ -104,7 +104,7 @@ interface PlayerEngine {
 
     /**
      * True only when this engine exposes a hardware/software decode switch (libmpv `hwdec`). ExoPlayer
-     * always decodes in hardware and offers no runtime force, so it stays false and the chrome hides the
+     * chooses its own decoder and offers no runtime force, so it stays false and the chrome hides the
      * Decoder rows. Mirrors Apple `PlayerEngine.setHardwareDecoding` being an mpv-only control.
      */
     val hardwareDecodingAvailable: Boolean get() = false
@@ -259,7 +259,7 @@ interface PlayerEngine {
     /// Force hardware (`true`) or software (`false`) decode (libmpv `hwdec`). Software is the escape hatch
     /// for green / garbled frames on a device whose hardware codec mishandles a stream; hardware
     /// (`mediacodec`) is the default and the DV/HDR passthrough path. A documented no-op on ExoPlayer,
-    /// which always decodes in hardware. Mirrors Apple `setHardwareDecoding`.
+    /// which chooses its own decoder. Mirrors Apple `setHardwareDecoding`.
     fun setHardwareDecoding(hardware: Boolean) {}
 
     /// Offset the AUDIO track's timing relative to video (seconds, +/-) to fix a lip-sync drift. mpv's
@@ -311,6 +311,9 @@ interface PlayerEngine {
     /// A label -> value list of live playback stats (resolution, codecs, bitrate, hwdec) for a stats
     /// overlay. Both engines override with what their API exposes. Mirrors Apple `playbackStats`.
     fun playbackStats(): List<Pair<String, String>> = emptyList()
+
+    /** Info sheet only. A null result retires a sample that raced a load or track change. */
+    suspend fun readPlaybackInfo(): List<Pair<String, String>>? = playbackStats()
 
     /// The decoded picture size (width to height) for the binge quality check, null until known. The default
     /// reads the "Resolution" stats row; an engine with a cheaper read overrides it.

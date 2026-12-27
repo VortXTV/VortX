@@ -319,6 +319,9 @@ fun TvSettingsScreen(
         TvCustomizeHomeScreen(
             preferences = homeRailPreferences,
             onBack = { route = TvSettingsRoute.ROOT },
+            onAddons = { route = TvSettingsRoute.ADDONS },
+            onImportedCollections = onImportedCollections,
+            onItem = onItem,
             modifier = modifier,
         )
         return

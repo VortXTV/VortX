@@ -1906,6 +1906,7 @@ fun PlayerScreen(
     LaunchedEffect(pip.isInPip) {
         if (pip.isInPip) {
             partySession?.pauseChat()
+            if (controlSheet.value == ControlSheet.INFO) controlSheet.value = ControlSheet.NONE
             invalidateAutoSkipPending(engine.state.value.positionMs)
             controlsVisible = false
             gestureHud = null
@@ -3852,7 +3853,7 @@ fun PlayerScreen(
             else -> null
         }
     } else null
-    fun playbackInfoActive() = controlSheet.value == ControlSheet.INFO && evidenceActive() &&
+    fun playbackInfoActive() = controlSheet.value == ControlSheet.INFO && !pip.isInPip && !controlsLocked && evidenceActive() &&
         (serverFile == null || (serverRead != null && serverMountMatches(serverFile, sourceSwitchState.playable.playbackLease,
             sourceSwitchState.playable.url) && serverInfoKey(serverFile) == serverRead))
 
@@ -3886,13 +3887,14 @@ fun PlayerScreen(
             if (sheet == ControlSheet.INFO && source != null &&
                 serverRead !is com.vortx.android.mediaserver.JellyfinVideoRoute) playbackSourceFacts(source) else null
         }
-        key(engine, playbackSessionKey, sheet, changedAt, selected, audioOutputMode, audioDelaySeconds, serverRead,
-            playerState.startupEvidence, playerState.metadata, playerState.audioTracks, playerState.subtitleTracks) {
+        key(engine, playbackSessionKey, sheet, changedAt, selected, audioOutputMode, audioDelaySeconds, serverRead, claims,
+            playerState.seekLoad, playerState.startupEvidence, playerState.metadata, playerState.audioTracks, playerState.subtitleTracks) {
             var observed by remember { mutableStateOf(SoundPanelFacts()) }
             var rows by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
             LaunchedEffect(lifecycleOwner, diagnosticsView) {
                 lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     fun current() = controlSheet.value == sheet && evidenceActive() && routeChangedAtMs == changedAt &&
+                        (sheet != ControlSheet.INFO || playbackInfoActive() && playerState.matchesPlaybackInfo(engine.state.value)) &&
                         engine.state.value.audioTracks.singleOrNull { it.selected }?.id == selected
                     try {
                         while (isActive && current()) {
@@ -3903,7 +3905,8 @@ fun PlayerScreen(
                             )
                             if (sheet == ControlSheet.INFO && current()) {
                                 val panel = diagnosticsView.display
-                                val details = samplePlaybackInfo(
+                                val stats = readVisiblePlaybackInfo(::current) { engine.readPlaybackInfo() }
+                                val details = if (stats == null) emptyList() else samplePlaybackInfo(
                                     active = { playbackInfoActive() && diagnosticsView.display === panel },
                                     state = playerState, current = { engine.state.value },
                                     claims = claims, sound = observed,
@@ -3912,7 +3915,7 @@ fun PlayerScreen(
                                             displayModeLabel(it.physicalWidth, it.physicalHeight, it.refreshRate)
                                         }
                                     },
-                                    stats = engine::playbackStats,
+                                    stats = { stats },
                                     displayRatio = {
                                         if (android.os.Build.VERSION.SDK_INT >= 34 && panel != null && panel.isValid) {
                                             runCatching { if (panel.isHdrSdrRatioAvailable) panel.hdrSdrRatio else null }.getOrNull()
@@ -3920,6 +3923,7 @@ fun PlayerScreen(
                                     },
                                 )
                                 rows = when {
+                                    details.isEmpty() -> emptyList()
                                     serverFile == null -> selectedFilePlaybackInfo(details, currentPlayable) {
                                         current() && playbackInfoActive() && sourceSwitchState.playable === currentPlayable
                                     }
@@ -3927,7 +3931,6 @@ fun PlayerScreen(
                                     serverRead is com.vortx.android.mediaserver.JellyfinVideoRoute ->
                                         listOf(context.getString(R.string.jf_video_provider) to
                                             context.getString(R.string.jf_video_info)) + details
-                                    details.isEmpty() -> emptyList()
                                     else -> {
                                         val compatibility = engine.serverFileInfo(serverFile, playerState, observed, panel)
                                         if (compatibility.isNotEmpty() && current() && playbackInfoActive() &&
@@ -4642,6 +4645,7 @@ fun PlayerScreen(
             playbackInfo = {
                 selectedFilePlaybackInfo(infoRows, currentPlayable) {
                     playbackInfoActive() && sourceSwitchState.playable === currentPlayable &&
+                        playerState.matchesPlaybackInfo(engine.state.value) &&
                         lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                 }
             },

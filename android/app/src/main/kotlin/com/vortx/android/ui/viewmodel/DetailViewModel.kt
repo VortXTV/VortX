@@ -30,6 +30,7 @@ import com.vortx.android.debrid.TorBoxWaitShownOnRow
 import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.debrid.withProviderPlay
 import com.vortx.android.catalog.DetailMetaRecoveryPolicy
+import com.vortx.android.catalog.FilmWatchOrders
 import com.vortx.android.downloads.DownloadDiscovery
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadStore
@@ -961,6 +962,21 @@ class DetailViewModel(
     internal var browsingMovie = false
     internal var moviePartyActive: (() -> Boolean)? = null
     private var movieCard: NativeCatalogRepository.MovieCard? = null
+    // The detail and the in-player drawer share the order only for this admitted title.
+    private val _releaseOrder = MutableStateFlow(false)
+    internal val releaseOrder = _releaseOrder.asStateFlow()
+    internal fun currentFilmGuide(guide: FilmWatchOrders.Match, viewer: Any?): Boolean {
+        val profiles = ProfileStore.sharedOrNull() ?: return false
+        val shown = (_meta.value as? UiState.Success)?.data ?: return false
+        return viewer != null && profiles.preparedPlaybackAccess === viewer && profiles.active?.isKids == false &&
+            routeType == MediaType.MOVIE && shown.type == MediaType.MOVIE && isRouteAdmissionCurrent() &&
+            shown.filmGuide?.forRoute(routeId) == guide
+    }
+
+    internal fun setReleaseOrder(guide: FilmWatchOrders.Match, viewer: Any?, release: Boolean) {
+        if (currentFilmGuide(guide, viewer)) _releaseOrder.value = release
+    }
+
     private val _manualMovieRowsOnly = MutableStateFlow(false)
     internal val manualMovieRowsOnly = _manualMovieRowsOnly.asStateFlow()
     private var previewRequest: SourceRequestFence.Token? = null
@@ -1425,6 +1441,15 @@ class DetailViewModel(
 
         fun accepts(row: StreamSource, groups: List<StreamGroup> = visiblePlayerGroups()): Boolean =
             eligible(groups).singleOrNull()?.streams?.singleOrNull() == row
+
+        fun readyForAdvance(update: StreamLoadUpdate, episode: Episode, ctx: SourceListModel.Context): Boolean {
+            // Title matching can fall back across groups. Wait for its full input in that mode.
+            if (episode.id != target || ctx.titleMatchThreshold != 0 || ctx.prefs.isKids) return false
+            return update.readyForAdvance(episode, proof.source.sourceInstallation) { groups ->
+                val matching = eligible(groups)
+                SourceListModel.displayGroups(matching, ctx).singleOrNull()?.streams?.singleOrNull()
+            }
+        }
     }
 
     private fun automaticChoice(target: String, exactRetry: Boolean = false): AutomaticChoice? {
@@ -2197,6 +2222,7 @@ class DetailViewModel(
     }
 
     private fun rebuildForProfile(profileId: String) {
+        _releaseOrder.value = false
         clearRandomEpisodePick()
         resetPlaybackAudioIntent(refreshRanking = false)
         lastAcceptedEpisodeId = null
@@ -2464,6 +2490,9 @@ class DetailViewModel(
                     showServerProgress(progress?.copy(pending = progress.pending || !update.selectionReady,
                         canRetry = progress.canRetry && update.terminal))
                     if (update.selectionReady) sourceSettlement.value = EpisodeSourceSettlement(request, settled = true)
+                    else if (type == MediaType.SERIES && !sourceSettlement.value.settled)
+                        sourceSettlement.value = EpisodeSourceSettlement(request,
+                            partial = update.takeIf { it.settledEpisodeSources.isNotEmpty() })
                     if (type == MediaType.MOVIE && directMovieReply.subscriptionCount.value > 0 && progress == null &&
                         servers.isEmpty() && ctx.prefs.useAddonOrder && ctx.pin == null &&
                         update.isDirectMovieReply(repo::isSourcePoolPublicationCurrent) && displayRaw.isNotEmpty()
@@ -3312,6 +3341,7 @@ class DetailViewModel(
                 _playback.value !is Playback.Resolving && _selectedEpisodeId.value == outgoing &&
                 (_meta.value as? UiState.Success)?.data === detail && selection?.current() != false &&
                 (pending == null || preparedEpisodeSlot.accepts(pending))
+            if (pending != null && current()) pending.requestAdvance()
             val accepted = settleWarm(budget.sourceRemainingMs(), pending?.publication, ::current)
             currentCoroutineContext().ensureActive()
             if (!accepted || !current()) return Result.failure(IllegalStateException("Episode switch superseded"))
@@ -3393,7 +3423,13 @@ class DetailViewModel(
                     }
                 },
             ) { remaining ->
-                withTimeoutOrNull(remaining()) { awaitEpisodeSourceSettlement(sourceSettlement, request) }
+                withTimeoutOrNull(remaining()) {
+                    awaitEpisodeSourceSettlement(sourceSettlement, request) { partial ->
+                        val ctx = lastCtx
+                        selection != null && ctx != null && ctx.requestGeneration == request.generation &&
+                            ownsTarget() && selection.readyForAdvance(partial, target, ctx)
+                    }
+                }
                 if (!ownsTarget()) return@collectRanked emptyList()
                 val settled = sourceModel.awaitSettledTarget(
                     requestGeneration = request.generation,
@@ -3557,6 +3593,7 @@ class DetailViewModel(
                     selection?.accepts(prepared.source, prepared.preparation.groups) != false
             },
             onPublished = {
+                installedRequest?.let { followPreparedSources(it, prepared) }
                 acceptedMount = mounted(prepared.source, incoming)
                 stageSourcePresentation(prepared.source, incoming, sourceSticky.capture(id), explicit = false, continuation = true)
             },
@@ -3577,7 +3614,7 @@ class DetailViewModel(
                 seedPreparedSources(token, adoptedGroups,
                     buildContext(target.id, CanonicalContentIdentity.imdb(metaId.takeIf { it.startsWith("tt") }, target.season, target.episode),
                         token, lastPlayedSource?.let { StreamRanking.signature(it) to it.bingeGroup }),
-                    sourcePublicationId)
+                    sourcePublicationId, settled = !prepared.hasPendingSources)
                 lastPlayedSource = prepared.source
                 lastProviderRenewal = prepared.playable.providerRenewal
                 resumeRef = null
@@ -3605,12 +3642,31 @@ class DetailViewModel(
         ))
     }
 
+    /** The host accepted a complete release while unrelated providers were still replying. */
+    private fun followPreparedSources(request: SourceRequestFence.Token, prepared: PreparedEpisode) {
+        if (!prepared.hasPendingSources) return
+        sourceLoadJob = viewModelScope.launch {
+            prepared.followSources(current = {
+                sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
+                    request.targetId == _selectedEpisodeId.value && isRouteAdmissionCurrent() &&
+                    lastCtx?.requestGeneration == request.generation &&
+                    sourcePublicationBridge.publicationId(request) == prepared.preparation.sourcePublicationId
+            }) { update ->
+                val visible = sourcePublicationBridge.accept(request, update.sourcePublicationId, prepared.preparation.groups)
+                sourceModel.setRawGroups(visible)
+                _streams.value = UiState.Success(SourceListModel.displayGroups(visible, requireNotNull(lastCtx)))
+                if (update.selectionReady) sourceSettlement.value = EpisodeSourceSettlement(request, settled = true)
+            }
+        }
+    }
+
     /** Seed accepted bindings without a provider/cache/contributor fetch or a second player. */
     private fun seedPreparedSources(
         request: SourceRequestFence.Token,
         groups: List<StreamGroup>,
         ctx: SourceListModel.Context,
         sourcePublicationId: String? = null,
+        settled: Boolean = true,
     ) {
         sourcesReady = false
         torbox.reset(request.generation)
@@ -3627,7 +3683,7 @@ class DetailViewModel(
         sourceModel.setMediaServerGroups(emptyList())
         sourceModel.setRawGroups(visible)
         _streams.value = UiState.Success(SourceListModel.displayGroups(visible, ctx))
-        sourceSettlement.value = EpisodeSourceSettlement(request, settled = true)
+        sourceSettlement.value = EpisodeSourceSettlement(request, settled = settled)
         sourcesReady = true
     }
 
@@ -4633,6 +4689,7 @@ class DetailViewModel(
                         ?.takeIf(SourceWarmer::canStageLocally)
                 }, timeoutMs = attemptTimeoutMs,
                     selectionTimeoutMs = NextEpisodePreloadPolicy.selectionWindowMs(attemptTimeoutMs),
+                    advance = PreparedEpisodeSlot.Advance(viewModelScope) { selection.readyForAdvance(it, target, displayContext) },
                     admitResolved = { selection.current() && selection.proof.permits(it) && (!instantOnly || !it.isTorrent) },
                     alternates = { groups -> if (instantOnly) rankPreparation(groups) else emptyList() })
             }

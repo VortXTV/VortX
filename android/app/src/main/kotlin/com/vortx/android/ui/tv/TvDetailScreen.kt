@@ -72,6 +72,7 @@ import com.vortx.android.ratings.MdbListRatings
 import com.vortx.android.ratings.RatingPresentation
 import com.vortx.android.ratings.RatingsFormat
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.ui.components.FilmOrderRail
 import com.vortx.android.ratings.VortXRatingsClient
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.randompick.RandomEpisodePickControls
@@ -1041,6 +1042,13 @@ private fun TvDetailContent(
             // release order, rendered JUST ABOVE More Like This (Apple parity). Hidden for a single-part
             // collection. Each tile resolves its tmdb: id to a tt id before opening, the same fail-soft resolve
             // the More Like This rail uses.
+            val guide = detail.filmGuide?.forRoute(viewModel.routeId)?.takeIf {
+                detail.type == MediaType.MOVIE && viewModel.isRouteAdmissionCurrent() &&
+                    ProfileStore.sharedOrNull()?.activeProfile?.collectAsStateWithLifecycle()?.value?.isKids == false
+            }
+            if (guide != null) {
+                FilmOrderRail(guide, viewModel, tv = true, onOpen = openRelated, modifier = Modifier.padding(top = TvDimens.rowGap))
+            }
             movieCollection?.takeIf { it.parts.size > 1 }?.let { collection ->
                 val (previous, next) = collection.releaseNeighbors()
                 listOf("Previous (Release Order)" to previous, "Next (Release Order)" to next)
@@ -1053,7 +1061,7 @@ private fun TvDetailContent(
                             modifier = Modifier.padding(top = TvDimens.rowGap),
                         )
                     }
-                TvCollectionRail(
+                if (guide == null) TvCollectionRail(
                     collection = collection,
                     onOpen = openRelated,
                     modifier = Modifier.padding(top = TvDimens.rowGap),

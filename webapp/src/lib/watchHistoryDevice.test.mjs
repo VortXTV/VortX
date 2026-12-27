@@ -351,3 +351,45 @@ test("file chooser requires explicit confirmation and never renders a title as m
   assert.equal(get("list").textContent, "");
   dispose();
 });
+
+test("film progress follows confirmed ends and excludes browses, imports and other profiles", async () => {
+  profiles.setActiveProfile("first");
+  const scope = current();
+  await scope.clear();
+  const film = { id: "tt0371746", type: "movie", name: "Iron Man" };
+  store.recordProgress(film, 100, 100);
+  await tick();
+  assert.deepEqual([...store.completedMovieIds()], []);
+  await scope.preview(file()).confirm();
+  await scope.record(true);
+  assert.deepEqual([...store.completedMovieIds()], [], "an imported file does not prove an actual end");
+  store.recordProgress(film, 96, 100);
+  await tick();
+  assert.deepEqual([...store.completedMovieIds()], [], "the resume cutoff is not the end");
+  store.recordProgress(film, 100, 100);
+  await tick();
+  assert.deepEqual([...store.completedMovieIds()], ["tt0371746"]);
+  profiles.setActiveProfile("child");
+  assert.equal(store.completedMovieIds(), null);
+  const different = profiles.addProfile("Other viewer", "B");
+  assert.equal(profiles.activeProfileId(), different.id);
+  assert.deepEqual([...store.completedMovieIds()], []);
+  profiles.setActiveProfile("first");
+  profiles.deleteProfile(different.id);
+  await current().clear();
+  assert.deepEqual([...store.completedMovieIds()], []);
+});
+
+test("confirmed guide completions ignore partial, retired and episodic rows", async () => {
+  const { confirmedMovieIds } = await import("./watchHistoryDevice.ts");
+  const entry = { type: "movie", metaId: "tmdb:1726", videoId: "tt0371746", at: 15, watched: true };
+  const history = { entries: [entry, { ...entry, type: "series", metaId: "tt7777777" },
+    { ...entry, watched: false, metaId: "tt0000001" }], retired: new Map() };
+  assert.deepEqual([...confirmedMovieIds(history)], ["tmdb:1726"]);
+  for (const key of [entry.metaId, entry.videoId]) {
+    history.retired = new Map([[key, 15]]);
+    assert.deepEqual([...confirmedMovieIds(history)], []);
+    history.retired.set(key, 12);
+    assert.deepEqual([...confirmedMovieIds(history)], ["tmdb:1726"]);
+  }
+});

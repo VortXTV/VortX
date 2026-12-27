@@ -1,3 +1,4 @@
+import { filmKey, filmOrder } from "./filmOrder";
 import { readProviderText } from "./responseBytes";
 import { episodeHasAired, isSchedule, sortedVideos } from "./series";
 import type { SourceRowFacts } from "./streamRanking";
@@ -6,6 +7,7 @@ import type { MetaItem, Stream, Video } from "./types";
 export interface BrowseSource {
   addon: string;
   current: boolean;
+  release?: string | null;
   facts: () => SourceRowFacts;
   stream: Stream;
   select: (position: number) => boolean;
@@ -13,10 +15,13 @@ export interface BrowseSource {
 
 export interface PlayerBrowse {
   item: MetaItem;
+  releaseOrder?: boolean;
+  watchedMovies?: () => ReadonlySet<string> | null;
   episode?: Video;
   current: () => boolean;
   sources: (address?: string) => BrowseSource[];
   episodes: () => Video[];
+  spoilerSafe?: boolean;
   watched: (episodes: Video[]) => ReadonlySet<string>;
   related: () => Promise<MetaItem[]>;
   play: (video: Video, stillPlaying?: () => boolean) => void;
@@ -61,11 +66,11 @@ export function sourceLines(values: unknown[]) {
 }
 
 export function relatedTitles(item: MetaItem, choices: MetaItem[], exclude: readonly MetaItem[] = []) {
-  const seen = new Set([item.id, ...exclude.map(part => part.id)]);
+  const seen = new Set([filmKey(item), ...exclude.map(filmKey)]);
   return choices.filter(row => {
     if (!row || isSchedule(row) || row.type !== item.type || !row.name?.trim() || !row.id ||
-        /[\u0000-\u001f\u007f\ud800-\udfff/\\?#@=]/u.test(row.id) || seen.has(row.id)) return false;
-    seen.add(row.id);
+        /[\u0000-\u001f\u007f\ud800-\udfff/\\?#@=]/u.test(row.id) || seen.has(filmKey(row))) return false;
+    seen.add(filmKey(row));
     return true;
   }).slice(0, 24);
 }
@@ -127,10 +132,13 @@ export function browseCatalog(model: PlayerBrowse, signal: AbortSignal) {
     const hits = (await read("find/" + id + "?external_source=imdb_id"))?.[kind + "_results"];
     return Array.isArray(hits) && hits.length === 1 && valid(hits[0]?.id) ? hits[0].id as number : null;
   };
-  const id = find();
+  const guide = movie && same() ? filmOrder(model.item, model.releaseOrder, model.watchedMovies) : null;
+  const id = guide ? Promise.resolve(null) : find();
   const info = id.then(n => n ? read(kind + "/" + n) : null);
   return {
+    guide,
     async group() {
+      if (guide) return same() ? guide : null;
       const n = await id, meta = await info;
       const collection = meta?.belongs_to_collection?.id;
       if (!movie || !n || meta?.id !== n || !valid(collection)) return null;
@@ -138,6 +146,8 @@ export function browseCatalog(model: PlayerBrowse, signal: AbortSignal) {
       return same() && data?.id === collection ? movieGroup(data, n) : null;
     },
     async resolve(item: MetaItem): Promise<MetaItem | null> {
+      if (guide) return same() && item.type === "movie"
+        ? guide.parts.find(part => part.id === item.id) ?? null : null;
       const number = /^tmdb:([1-9]\d{0,9})$/.exec(item.id)?.[1];
       if (!number) return null;
       const details = await read("movie/" + number + "/external_ids");

@@ -611,6 +611,7 @@ export function variantOptions(
   wanted: string,
   releases: ReleaseSnapshot = EMPTY_RELEASES,
   preferKeywords = "",
+  focused?: Stream,
 ): QualityOption[] {
   const playable = groups.flatMap((g) => g.streams).filter((s) => !hasArchive(s) && tierOf(s) === wanted);
   const prefer = preferWords(preferKeywords);
@@ -618,6 +619,8 @@ export function variantOptions(
   // with a Prefer word stands for its flavor over a plainer one.
   const rank = (s: Stream): number =>
     score(s) + preferLift(s, prefer) + (releases.verdict(s) === "dead" ? DEAD_RELEASE_SINK : 0);
+  // A focused choice may represent its flavor only while it is still eligible and not known dead.
+  const held = focused && releases.verdict(focused) !== "dead" ? focused : undefined;
   const bestByKey: Record<string, { score: number; stream: Stream }> = {};
   for (const s of playable) {
     const t = qualityText(s);
@@ -631,7 +634,8 @@ export function variantOptions(
     else if (t.includes("dts-hd") || t.includes("dts hd")) tags.push("DTS-HD");
     const key = tags.length ? tags.join(" · ") : "Standard";
     const sc = rank(s);
-    if (bestByKey[key] && bestByKey[key].score >= sc) continue;
+    const prior = bestByKey[key];
+    if (prior && (prior.stream === held || (s !== held && prior.score >= sc))) continue;
     bestByKey[key] = { score: sc, stream: s };
   }
   return Object.entries(bestByKey)

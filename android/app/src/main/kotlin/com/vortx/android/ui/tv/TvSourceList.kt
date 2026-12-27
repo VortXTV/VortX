@@ -4,6 +4,8 @@ import com.vortx.android.ui.badges.SourceBadgeChooser
 import com.vortx.android.ui.badges.SourceBadgeList
 import com.vortx.android.ui.badges.LocalBadgeArt
 import com.vortx.android.ui.badges.SourceBadge
+import com.vortx.android.ui.badges.PresentedSourceBadge
+import com.vortx.android.ui.badges.arranged
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
@@ -888,7 +890,7 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
             TvSourceBadge(text = "BEST", tint = Color.Transparent, onTint = ink, edge = ink)
             if (cached) {
                 val art = LocalBadgeArt.current
-                if (art == null) TvSourceBadge(text = "Instant", tint = Color.Transparent, onTint = ink)
+                if (art == null || art.prefs.style == "classic") TvSourceBadge(text = "Instant", tint = Color.Transparent, onTint = ink)
                 else SourceBadge(art, "cached", "showsCached on Android TV",
                     (if (enabled) action.fill else colors.artworkFill(VortXGlass.sourceFillAlpha)).compositeOver(colors.surface1))
             }
@@ -1128,14 +1130,16 @@ private fun TvSourceDepthRow(
         // One reading per row, recomputed only when the source or the installed preference reading changes.
         val reading = StreamRanking.reading()
         val facts = previewFacts ?: remember(source, reading, countRevision) { StreamRanking.badgeFacts(source, reading) }
+        val arranged = art?.arranged(facts.quality, facts.pills, facts.facts)
         val cached = facts.showsCached
         val seeders = facts.seeders
         val size = facts.size
         // What a screen reader hears: the add-on, its own text, then the formats spelled out ("Dolby Vision",
         // "18.4 gigabytes", "212 seeders"), the same wording as the phone row. Instant, Pinned and the remembered
         // release stay a state; the label replaces the badge texts, so the release is spoken here.
-        val spokenLabel = remember(source, facts) {
-            sourceRowSpokenLabel(source.addon, sourceAuthoredText(source.title, source.description), StreamRanking.spokenRowFacts(facts))
+        val spokenLabel = remember(source, facts, arranged) {
+            sourceRowSpokenLabel(source.addon, sourceAuthoredText(source.title, source.description),
+                arranged?.joinToString(", ") { it.spoken } ?: StreamRanking.spokenRowFacts(facts))
         }
         val route = if (source.hasServerDecoders) stringResource(R.string.jf_decoder_hint) else LocalTorrentLabel.current(source)
         val spokenState = listOfNotNull(
@@ -1190,7 +1194,10 @@ private fun TvSourceDepthRow(
                         size,
                         seeders?.let { StreamRanking.seedersText(it) },
                     ).joinToString("  ·  ")
-                    if (art != null) {
+                    if (arranged != null) {
+                        Text(source.addon, style = VortXTheme.type.label.copy(color = colors.textPrimary),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    } else if (art != null) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1230,7 +1237,8 @@ private fun TvSourceDepthRow(
                     // the range and audio pills (or a plain junk word), then the quiet facts tail (class, codec, Direct,
                     // language codes). It wraps inside the row, so the couch pane never scrolls a badge strip inside a
                     // focused row.
-                    if (release != null || cached || pinned || facts.pills.isNotEmpty() || facts.tvTail.isNotEmpty()) {
+                    val hasFormats = arranged?.isNotEmpty() ?: (facts.pills.isNotEmpty() || facts.tvTail.isNotEmpty())
+                    if (release != null || cached || pinned || hasFormats) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
@@ -1244,7 +1252,7 @@ private fun TvSourceDepthRow(
                                     onTint = colors.textPrimary,
                                 )
                             }
-                            if (cached && art != null) {
+                            if (cached && art != null && art.prefs.style != "classic") {
                                 SourceBadge(art, "cached", "showsCached on Android TV", if (focused) colors.surface3 else colors.surface1, spokenByRow = true)
                             } else if (cached) {
                                 TvSourceBadge(text = "Instant", tint = colors.control, onTint = colors.textPrimary)
@@ -1252,7 +1260,14 @@ private fun TvSourceDepthRow(
                             if (pinned) {
                                 TvSourceBadge(text = "Pinned", tint = colors.control, onTint = colors.textPrimary, edge = colors.accentBright)
                             }
-                            if (art != null) {
+                            if (art != null && arranged != null) {
+                                arranged.forEach { item ->
+                                    if (art.prefs.style == "classic") {
+                                        TvSourceBadge(item.raw, colors.control, colors.textPrimary,
+                                            edge = colors.accent.takeIf { item.kind == "quality" })
+                                    } else PresentedSourceBadge(art, item)
+                                }
+                            } else if (art != null) {
                                 facts.pills.forEach { pill ->
                                     SourceBadge(art, "pill", pill, spokenByRow = true) {
                                         TvSourceBadge(pill, colors.control, colors.textPrimary)

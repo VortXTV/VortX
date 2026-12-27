@@ -426,6 +426,7 @@ export async function checkMovieFiles(stream: Stream, movie: TorrentItem, signal
 export interface MpvStatus {
   state: "playing" | "idle" | "failed";
   reason?: string;
+  details?: unknown;
 }
 
 // Play and stop share one ordered lane. The generation increments when a request is MADE, so a newer
@@ -584,12 +585,18 @@ export async function onNativeProgress(handler: (progress: NativeProgress, sessi
 }
 
 /** Missing proof is a missed poll. Only the shell can report a playback failure. */
-export async function nativeStatus(): Promise<MpvStatus | null> {
+export async function nativeStatus(includeDetails = false): Promise<MpvStatus | null> {
   const current = captureNativePlayback();
   if (!current() || !activeServer) return null;
-  const status = await activeServer.invoke<MpvStatus & { sessionId?: string }>("mpv_status");
+  const detailsFor = includeDetails ? activeSession : undefined;
+  const status = await activeServer.invoke<MpvStatus & { sessionId?: string }>("mpv_status",
+    detailsFor ? { detailsFor } : undefined);
   if (!current() || !(status?.state === "playing" || status?.state === "idle" || status?.state === "failed")) return null;
   if ((status.reason === "eof" || "sessionId" in status) &&
       (activeSession === undefined || status.sessionId !== activeSession)) return null;
+  // A legacy shell can report playback but cannot bind measurements to this file.
+  if (status.details !== undefined && (!detailsFor || status.sessionId !== detailsFor)) {
+    return { state: status.state, reason: status.reason };
+  }
   return status;
 }

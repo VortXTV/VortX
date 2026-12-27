@@ -1013,6 +1013,9 @@ fun VortXApp(
             CustomizeHomeScreen(
                 preferences = remember(appContext) { com.vortx.android.home.HomeRailPreferences.shared(appContext) },
                 onBack = { showCustomizeHome = false },
+                onAddons = { showCustomizeHome = false; showAppearance = false; showAddons = true },
+                onItem = { showCustomizeHome = false; showAppearance = false; onItem(it) },
+                onImportedCollections = { showCustomizeHome = false; showAppearance = false; openImportedCollections() },
             )
             return@VortXTheme
         }
@@ -2548,6 +2551,7 @@ fun VortXApp(
                             onCatalogItem = onCinemaItem,
                             onQuickView = { item -> quickViewItem = item },
                             onImportedCollections = openImportedCollections,
+                            onAddons = { showAddons = true },
                         )
                     }
                 }

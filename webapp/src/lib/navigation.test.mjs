@@ -109,3 +109,13 @@ test("a title route swapped in place changes the address without a new history e
     globalThis.history = saved;
   }
 });
+
+test("BingeCat links open a dedicated form without submitting text from shared links", async () => {
+  const { hashFor } = await import("./router.ts");
+  const before = location.hash;
+  try {
+    location.hash = "#/bingecat/untrusted%20text";
+    assert.deepEqual(parseRoute(), { name: "search", query: "", bingecat: true });
+    assert.equal(hashFor({ name: "search", query: "local only", bingecat: true }), "#/bingecat/");
+  } finally { location.hash = before; }
+});

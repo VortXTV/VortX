@@ -879,6 +879,7 @@ class ProfileStore private constructor(context: Context) {
         acknowledgedNativeAccount?.id?.takeIf { account ->
             account.isNotBlank() && profiles.none { it.id == profile.id }
         }?.let {
+            com.vortx.android.home.HomeRailPreferences.shared(appContext).homeLayout.forget(it, profile.id)
             com.vortx.android.downloads.DownloadCaptions.removeViewer(appContext.noBackupFilesDir,
                 com.vortx.android.downloads.ServerDownloads.owner(it, profile.id))
         }

@@ -816,15 +816,80 @@ final class AetherEngineController: NSObject, PlayerEngine {
         }
         return facts
     }
+    var playbackInfoGeneration: UInt64? { hasFirstFrame ? mount : nil }
+
     func playbackStats() -> [(String, String)] {
-        guard let player else { return [("Engine", "AetherEngine (not started)")] }
-        var rows: [(String, String)] = [("Engine", "AetherEngine"), ("Route", player.videoRoute),
-                                        ("Video", player.videoFormat), ("Source video", player.sourceVideoFormat),
-                                        ("Audio delivery", player.audioDelivery)]
-        if let profile = player.sourceDolbyVisionProfile { rows.append(("Dolby Vision profile", profile.stringValue)) }
-        if let decoder = player.videoDecoder { rows.append(("Video decoder", decoder)) }
-        if let decoder = player.audioDecoder { rows.append(("Audio decoder", decoder)) }
-        return rows
+        let generation = mount
+        guard hasFirstFrame, ownsMount(generation), let player else { return [] }
+        var rows = [("Player", "AetherEngine")]
+        func add(_ name: String, _ value: String?) {
+            if let value { rows.append((name, value)) }
+        }
+        let selected = player.activeAudioTrackID?.intValue
+        let sample = player.playbackReadings ?? [:]
+        let facts = playbackMetadataFacts()
+        add("Container", PlaybackInfo.container(sample["container"] as? String))
+        let route = player.videoRoute
+        switch route {
+        case "loopback": add("Video path", "AVPlayer · HLS remux")
+        case "remoteBypass": add("Video path", "AVPlayer · HLS")
+        case "software": add("Video path", String(localized: "Sample buffer"))
+        default: break
+        }
+        if let size = PlaybackInfo.resolution(facts.width, facts.height) {
+            add("Resolution", size)
+            add("Video codec", PlaybackInfo.videoCodec(sample["videoCodec"] as? String))
+            add("Frame rate", PlaybackInfo.fps(containerFrameRate()))
+            add("Input range", PlaybackInfo.range(player.sourceVideoFormat))
+            add("Renderer range", PlaybackInfo.range(player.videoFormat))
+            if let profile = player.sourceDolbyVisionProfile?.intValue, (1...10).contains(profile) {
+                add("Dolby Vision profile", String(profile))
+            }
+            // Only the sample-buffer path probes the decoder that actually opened.
+            if route == "software" {
+                add("Video decoder", PlaybackInfo.decoder(player.videoDecoder))
+                add("Decoded pixels", PlaybackInfo.pixels(sample["pixels"] as? String))
+                add("Display buffer", PlaybackInfo.pixels(sample["pixelBuffer"] as? String))
+            }
+            add("Measured FPS", PlaybackInfo.fps(sample["observedFPS"] as? Double))
+            if let count = sample["dropped"] as? Int, count >= 0 { add("Dropped", "\(count) total") }
+        }
+        let delivery = player.audioDelivery
+        let pipeline = player.audioDecoder
+        if player.activeAudioTrackID?.intValue == selected {
+            if facts.audioSelected, let selected {
+                let matches = sample["audioID"] as? Int == selected
+                add("Audio codec", PlaybackInfo.audioCodec(facts.audioCodec))
+                add("Audio format", PlaybackInfo.audioFormat(channels: facts.audioChannels,
+                    layout: matches ? sample["layout"] as? String : nil,
+                    rate: matches ? (sample["sampleRate"] as? Int).map(Double.init) : nil))
+            }
+            if delivery != "droppedNoPipeline", delivery != "noAudioInSource", delivery != "none" {
+                add("Audio pipeline", PlaybackInfo.decoder(pipeline))
+            }
+            switch delivery {
+            case "streamCopy": add("Delivery", String(localized: "Stream copy to renderer"))
+            case "bridged": add("Delivery", String(localized: "Audio bridge"))
+            case "decoded": add("Delivery", String(localized: "Decoded PCM"))
+            case "playerManaged": add("Delivery", String(localized: "Managed by AVPlayer"))
+            case "droppedNoPipeline": add("Delivery", String(localized: "No audio pipeline"))
+            case "noAudioInSource": add("Delivery", String(localized: "No audio track"))
+            default: break
+            }
+        }
+        if let rate = sample["bitrateMbps"] as? Double {
+            // Direct HLS reports declared variant bandwidth, not a packet measurement.
+            add(route == "remoteBypass" ? "Indicated bitrate" : "Stream bitrate", PlaybackInfo.bitrate(rate * 1e6))
+        }
+        if !player.isSeeking, !awaitingSeekCompletion {
+            if route == "software" {
+                let ahead = player.bufferedPosition - player.currentTime
+                if ahead > 0 { add("Buffer", PlaybackInfo.buffer(ahead)) }
+            } else if route == "loopback" || route == "remoteBypass" {
+                add("Buffer", PlaybackInfo.buffer(sample["contiguousBuffer"] as? Double))
+            }
+        }
+        return ownsMount(generation) ? rows : []
     }
 
     func setHardwareDecoding(_ on: Bool) {}

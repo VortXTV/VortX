@@ -170,6 +170,7 @@ import com.vortx.android.integrations.TraktAuth
 import com.vortx.android.ui.components.personalViewer
 import com.vortx.android.ui.components.qrBitmap
 import com.vortx.android.ui.theme.GlassIcon
+import com.vortx.android.ui.theme.LocalGlassOpaque
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.glassAction
@@ -1387,6 +1388,8 @@ internal fun PlayerChrome(
                             dismissOnPick = false,
                         ),
                     )
+                    add(SheetOption(stringResource(R.string.playback_info_title), false, showChevron = true,
+                        detail = liveEngineLabel, dismissOnPick = false, onPick = { openMoreSubsheet(ControlSheet.INFO) }))
                     add(SheetOption("Playback speed", false, detail = "${trimSpeed(speed)}x", onPick = {
                         openMoreSubsheet(ControlSheet.SPEED)
                     }, dismissOnPick = false))
@@ -1506,7 +1509,7 @@ internal fun PlayerChrome(
                     }
                     add(
                         SheetOption(
-                            label = "Playback Info",
+                            label = stringResource(R.string.playback_info_title),
                             selected = false,
                             detail = "›",
                             onPick = { openSheet = ControlSheet.INFO },
@@ -1701,7 +1704,7 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
-            ControlSheet.INFO -> {
+            ControlSheet.INFO -> CompositionLocalProvider(LocalGlassOpaque provides true) {
                 val rows = playbackInfo()
                 val server = playable.playbackLease as? com.vortx.android.mediaserver.MediaServerPlayback
                 // Navigation only. The regular pickers still require the viewer to choose a row.
@@ -1711,9 +1714,9 @@ internal fun PlayerChrome(
                             playbackInfo().isNotEmpty()) openSheet = sheet
                     })
                 ControlSelectionSheet(
-                    title = "Playback Info",
+                    title = stringResource(R.string.playback_info_title),
                     options = buildList {
-                        add(SheetOption("Close", false))
+                        add(SheetOption(stringResource(R.string.playback_info_close), false))
                         if (server != null && rows.isNotEmpty() && !sourceSwitching) {
                             if (serverVideoChoices.isNotEmpty()) add(review("Video tracks", ControlSheet.QUALITY))
                             if (state.audioTracks.isNotEmpty()) add(review("Audio", ControlSheet.AUDIO))
@@ -1722,7 +1725,7 @@ internal fun PlayerChrome(
                                 add(review(sourcesTitle, ControlSheet.SOURCES))
                         }
                     },
-                    accessory = { PlaybackInfoRows(rows, emberAccent) },
+                    accessory = { PlaybackInfoRows(rows, isTvPlayer) },
                     emberAccent = emberAccent,
                     onDismiss = { openSheet = ControlSheet.NONE },
                 )
@@ -2277,27 +2280,6 @@ private fun StreamLinkQrOverlay(link: String, title: String, onDismiss: () -> Un
                 text = "Scan with your phone to open this stream there · Press Back to dismiss.",
                 color = Color.White.copy(alpha = 0.75f),
                 fontSize = 13.sp,
-            )
-        }
-    }
-}
-
-/** A single spoken label per fact. TV viewers can scroll read-only rows without activating a button. */
-@Composable
-private fun PlaybackInfoRows(rows: List<Pair<String, String>>, accent: Color) {
-    val tv = LocalPlayerChromeIsTv.current
-    Column {
-        if (rows.isEmpty()) Text("Playback details unavailable", color = Color.White, fontSize = 15.sp)
-        rows.forEach { (key, value) ->
-            val label = if (key == ACTIVE_ANDROID_ROUTE) stringResource(R.string.player_active_android_route) else key
-            var focused by remember { mutableStateOf(false) }
-            Text(
-                text = "$label · $value",
-                color = if (focused) accent else Color.White,
-                fontSize = 15.sp,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                    .then(if (tv) Modifier.onFocusChanged { focused = it.isFocused }.focusable() else Modifier)
-                    .padding(vertical = 12.dp, horizontal = 4.dp),
             )
         }
     }

@@ -152,6 +152,15 @@ internal object HomeRailPolicy {
 
 class HomeRailPreferences private constructor(context: Context) {
     internal val taste = HomeTaste.local(context)
+    private val layoutFile = context.applicationContext.getSharedPreferences("vortx_home_layout", Context.MODE_PRIVATE)
+    internal val homeLayout = HomeLayoutStore(
+        current = {
+            // Same non-kids, authenticated profile access as Home. This never reads history or changes consent.
+            taste.choice()?.viewer?.let { HomeLayoutStore.Owner(it.account, it.profile, it.epoch, it.access) }
+        },
+        load = { try { layoutFile.getString(it, null) } catch (_: ClassCastException) { null } },
+        persist = { key, value -> layoutFile.edit().putString(key, value).apply() },
+    )
     private val prefs = context.applicationContext.getSharedPreferences(
         com.vortx.android.profile.ProfileStore.PREFS_FILE,
         Context.MODE_PRIVATE,

@@ -6,6 +6,9 @@ import java.security.MessageDigest
 internal val badgeCategories = listOf("quality", "range", "audio", "sourceType", "codec", "direct", "size", "seeders", "languages")
 internal val badgeHex = Regex("#[0-9A-Fa-f]{6}")
 
+internal fun badgeColourInput(text: String): String? = ("#" + text.removePrefix("#"))
+    .takeIf(badgeHex::matches)?.uppercase()
+
 internal data class BadgePreferences(
     val style: String = "classic",
     val seen: Boolean = false,
@@ -89,6 +92,8 @@ internal class BadgeKeys private constructor(private val suffix: String) {
     val style = "vortx.streams.badgeStyle.$suffix"
     val seen = "vortx.streams.badgeStyleChooserSeen.$suffix"
     val tints = "vortx.streams.badgeTints.$suffix"
+    // Local overrides deliberately stay outside the three legacy picker and backup fields.
+    val pack = "vortx.streams.badgePack.$suffix"
     val names = setOf(style, seen, tints)
 
     companion object {

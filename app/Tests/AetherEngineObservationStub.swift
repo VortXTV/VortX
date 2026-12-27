@@ -23,8 +23,18 @@ public struct LoadOptions {
     public var audioDelaySeconds = 0.0
     public init() {}
 }
+public struct LiveTelemetry {
+    public var droppedFrameCount: Int?, instantBitrateMbps: Double?, observedFps: Double?, forwardBufferSeconds: Double?
+    public init(drops: Int) { self.droppedFrameCount = drops }
+}
+public struct DecodedVideoFormat {
+    public struct Frame { public let pixelFormat: String? = "yuv420p10le" }
+    public let frame = Frame(), pixelBufferFormat = "x420"
+    public init() {}
+}
 public struct TrackInfo: Equatable {
     public var id: Int; public var name: String; public var language: String? = nil
+    public var sampleRate = 48000, channelLayout: String? = "stereo"
     public var codec = "aac"; public var channels = 2; public var isDefault = true; public var isForced = false
     public init(id: Int, name: String) { self.id = id; self.name = name }
 }
@@ -106,8 +116,11 @@ public final class AetherPlayerView: NSView {}
     public var volume: Float = 1
     public var softwareDisplaySize: CGSize?
     public var nativePlayerLayer: AVPlayerLayer?
+    public var currentAVPlayer: AVPlayer?, currentAVPlayerItem: AVPlayerItem?
     public var sourceVideoPixelAspectRatio = 1.0
     public var sourceVideoWidth: Int32 = 1920, sourceVideoHeight: Int32 = 1080
+    public var sourceContainerFormat: String?, sourceVideoCodecName: String?
+    public var decodedVideoFormat: DecodedVideoFormat?, liveTelemetry: LiveTelemetry?
     public var sourceVideoFrameRate: Double? = 24
     public var videoFormat = VideoFormat.sdr, sourceVideoFormat = VideoFormat.sdr
     public var sourceDVProfile: Int?

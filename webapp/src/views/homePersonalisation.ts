@@ -37,7 +37,7 @@ export function personaliseBoard(
   const status = document.getElementById("home-status");
   const catalogs = refs.map(catalogKey);
   const pins = refs.map((_, i) => document.getElementById(`feature-${i}`) as HTMLButtonElement | null);
-  const listed = new Set(catalogs.filter((_, i) => pins[i]));
+  const listed = new Set(catalogs.filter((_, i) => pins[i] && !pins[i]?.closest<HTMLElement>(".rail-section")?.hidden));
   const selection = () => viewer?.choices.featured.filter(key => listed.has(key)) ?? [];
   const available = new Map<string, MetaItem[]>();
   const hero = document.getElementById("featured");
@@ -212,7 +212,7 @@ export function personaliseBoard(
     paintFeatured();
     if (featured && results.length) paintPicks();
   }
-  pins.forEach((pin, i) => pin?.closest(".rail-section")?.querySelector(".rail-hide")?.addEventListener("click", () => omit(i)));
+  pins.forEach((pin, i) => pin?.closest(".rail-section")?.querySelector(".rail-hide[data-action]")?.addEventListener("click", () => omit(i)));
   const resume = () => queueMicrotask(paintFeatured);
   hero?.addEventListener("focusout", resume);
   const check = () => { if (!currentBoard() || (viewer && !viewer.current())) retire(); else if (results.length) paintPicks(); };

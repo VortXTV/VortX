@@ -131,11 +131,67 @@ struct SourceBadge: Sendable {
     }
 }
 
+/// Applied after source facts have been admitted. Anything outside the editable
+/// categories, including cache, warning and release evidence, stays visible.
+struct SourceBadgeLayout: Equatable, Sendable {
+    enum Preset: CaseIterable { case all, essentials, technical }
+
+    private(set) var order = SourceBadgeChoice.categories
+    private(set) var hidden = Set<String>()
+    init() {}
+
+    init?(order: [String], hidden: [String]) {
+        guard order.count == SourceBadgeChoice.categories.count, Set(order) == Set(SourceBadgeChoice.categories),
+              hidden.count == Set(hidden).count, Set(hidden).isSubset(of: order) else { return nil }
+        self.order = order
+        self.hidden = Set(hidden)
+    }
+
+    static func preset(_ preset: Preset) -> Self {
+        var layout = Self()
+        switch preset {
+        case .all: break
+        case .essentials: layout.hidden = ["sourceType", "codec", "direct", "seeders"]
+        case .technical: layout.order = ["quality", "codec", "range", "audio", "sourceType", "direct", "size", "seeders", "languages"]
+        }
+        return layout
+    }
+
+    mutating func toggle(_ key: String) {
+        guard order.contains(key) else { return }
+        if hidden.remove(key) == nil { hidden.insert(key) }
+    }
+
+    mutating func move(_ key: String, by offset: Int) {
+        guard offset == 1 || offset == -1, let start = order.firstIndex(of: key), order.indices.contains(start + offset) else { return }
+        order.swapAt(start, start + offset)
+    }
+
+    /// Keep multi-value groups (e.g. DV + HDR10) in parser order.
+    func arrange<T>(_ items: [T], category: (T) -> String?) -> [T] {
+        var fixed: [T] = []
+        var groups: [String: [T]] = [:]
+        for item in items {
+            guard let key = category(item), order.contains(key) else { fixed.append(item); continue }
+            if !hidden.contains(key) { groups[key, default: []].append(item) }
+        }
+        return fixed + order.flatMap { groups[$0] ?? [] }
+    }
+}
+
 /// Player and preview layouts accept only catalogue entries. In particular a
 /// missing quality is not a free-form fallback for an add-on's title or URL.
 struct SourceBadgeSample: Sendable {
-    let badges: [SourceBadge]
-    let note: String?
+    private(set) var badges: [SourceBadge]
+    private(set) var note: String?
+    func applying(_ layout: SourceBadgeLayout?) -> Self {
+        guard let layout else { return self }
+        var result = self
+        result.badges = layout.arrange(badges) { $0.spec.category }
+        if (layout.hidden.contains("quality") && note == "Quality not reported") ||
+            (layout.hidden.contains("seeders") && note == "Seeder count unavailable") { result.note = nil }
+        return result
+    }
     var spoken: String { (badges.map(\.spoken) + [note].compactMap { $0 }).joined(separator: ", ") }
 
     static let example = Self(quality: "4K", pills: ["DV", "ATMOS 7.1"], facts: ["WEB", "HEVC"])
@@ -202,24 +258,33 @@ struct SourceBadgeRow {
     var tail: [Piece] = []
 
     init(quality: String?, addon: String, torrent: Bool, cached: Bool, pills: [String], facts: [String],
-         device: String, release: String? = nil, languageCodes: [String] = []) {
+         device: String, release: String? = nil, languageCodes: [String] = [], layout: SourceBadgeLayout? = nil) {
         func piece(_ kind: String, _ value: String) -> Piece {
             SourceBadge.resolve(kind, value).map(Piece.badge) ?? .keep(value)
         }
-        let compact = device == "appleTvCompact"
+        let compact = layout == nil && device == "appleTvCompact"
         if !compact, let quality { head.append(piece("quality", quality)) }
-        if device.hasPrefix("appleTv") || quality?.uppercased() != addon.uppercased() { head.append(.addon(addon)) }
+        if device.hasPrefix("appleTv") || quality?.uppercased() != addon.uppercased() || layout?.hidden.contains("quality") == true {
+            head.append(.addon(addon))
+        }
         if torrent { head.append(.torrent) }
         if cached { head.append(piece("cached", "showsCached")) }
         guard !compact else { return }
         if let release { head.append(.release(release)) }
         head += pills.map { piece("pill", $0) }
-        guard device != "iPhone" else { return }
+        guard layout != nil || device != "iPhone" else { return }
         let advertised = languageCodes.map { $0.uppercased() }.joined(separator: " ")
         tail = facts.map { value in
             let result = piece("fact", value)
             if case .badge(let badge) = result, badge.spec.id == "languages", value != advertised { return .keep(value) }
             return result
+        }
+        if let layout {
+            head = layout.arrange(head + tail) { piece in
+                if case .badge(let badge) = piece { return badge.spec.category }
+                return nil
+            }
+            tail = []
         }
     }
 }
@@ -248,6 +313,7 @@ struct SourceBadgeChoice: Equatable, Sendable {
         SHA256.hash(data: Data(namespace.utf8)).map { String(format: "%02x", $0) }.joined() + "."
     }
 
+    static let packPrefix = "vortx.streams.localBadgePack.v1."
     static let styleKey = "vortx.streams.badgeStyle"
     static let seenKey = "vortx.streams.badgeStyleChooserSeen"
     static let tintsKey = "vortx.streams.badgeTints"
@@ -301,6 +367,7 @@ struct SourceBadgeChoice: Equatable, Sendable {
     static func removeDeleted(_ ids: Set<String>, prefix: String, defaults: UserDefaults = .standard) {
         let deleted = Set(ids.compactMap { UUID(uuidString: $0)?.uuidString }.map { prefix + $0 })
         guard !deleted.isEmpty else { return }
+        for profile in deleted { defaults.removeObject(forKey: packPrefix + profile) }
         for key in [styleKey, seenKey, tintsKey] {
             guard let entries = defaults.dictionary(forKey: key) else { continue }
             let retained = entries.filter { !deleted.contains($0.key) }
@@ -310,6 +377,7 @@ struct SourceBadgeChoice: Equatable, Sendable {
     }
 
     static func store(_ choice: Self?, profile: String, defaults: UserDefaults = .standard) {
+        if choice == nil { defaults.removeObject(forKey: packPrefix + profile) }
         for (key, value) in [(styleKey, choice?.style as Any?), (seenKey, choice?.seen as Any?), (tintsKey, choice?.json as Any?)] {
             var profiles = defaults.dictionary(forKey: key) ?? [:]
             profiles[profile] = value

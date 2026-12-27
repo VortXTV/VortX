@@ -167,7 +167,8 @@ object SettingsBackup {
     private val SECRET_KEY_PREFIXES = listOf("kcfallback.")
 
     // Source badge preferences can travel in a local file only. Never add them to native global events.
-    private val badgeNamespaces = listOf("vortx.streams.badgeStyle", "vortx.streams.badgeStyleChooserSeen", "vortx.streams.badgeTints")
+    private val badgeNamespaces = listOf("vortx.streams.badgeStyle", "vortx.streams.badgeStyleChooserSeen",
+        "vortx.streams.badgeTints", "vortx.streams.badgePack")
     private fun isBadgeKey(key: String): Boolean = badgeNamespaces.any { key == it || key.startsWith("$it.") }
     private val badgeFileKey = Regex("""vortx\.streams\.badge(?:Style|StyleChooserSeen|Tints)\.[0-9a-f]{64}""")
 

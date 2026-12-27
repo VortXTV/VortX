@@ -40,8 +40,7 @@ const REQUEST_TIMEOUT_MS = 12_000;
 
 // Reserve up to 32 MiB of in-flight catalogue and stream bodies across the page. A waiting
 // request keeps its original deadline and must still belong to the view when a slot opens.
-const readers = new Set<() => void>();
-const foregroundReaders = new Set<() => void>();
+const readers = new Map<() => void, ResourceRead | undefined>();
 const READER_LIMIT = 4;
 let availableReaders = READER_LIMIT;
 
@@ -54,6 +53,7 @@ function providerIssue(error: unknown): string {
 }
 
 interface ResourceRead {
+  privateCatalog?: boolean;
   refind?: boolean;
   foreground?: boolean;
   signal?: AbortSignal;
@@ -61,7 +61,6 @@ interface ResourceRead {
 
 async function resourceJson<T>(url: string, current: () => boolean, read?: ResourceRead, until?: number): Promise<T> {
   if (read?.signal?.aborted) throw new ProviderError("Request cancelled");
-  const queue = read?.foreground ? foregroundReaders : readers;
   const controller = new AbortController();
   // A resumed promise can run ahead of its overdue timer on a busy browser event loop.
   const now = performance.now();
@@ -87,19 +86,22 @@ async function resourceJson<T>(url: string, current: () => boolean, read?: Resou
         resolve();
       };
       const expire = () => {
-        queue.delete(start);
+        readers.delete(start);
         reject(timeoutIssue());
       };
-      queue.add(start);
+      readers.set(start, read);
       controller.signal.addEventListener("abort", expire, { once: true });
     });
     admitted = true;
     check();
     dispatched = true;
     const response = await fetch(url, {
-      signal: controller.signal, headers: { Accept: "application/json" }, cache: read?.refind ? "reload" : "default",
+      signal: controller.signal, headers: { Accept: "application/json" },
+      cache: read?.privateCatalog ? "no-store" : read?.refind ? "reload" : "default",
+      ...(read?.privateCatalog ? { redirect: "error", credentials: "omit", referrerPolicy: "no-referrer" } as const : {}),
     });
     check();
+    if (read?.privateCatalog && response.redirected) throw new ProviderError("Unexpected catalogue redirect");
     if (!response.ok) throw new ProviderError(`HTTP ${response.status}`);
     if (response.status === 206 || response.headers.has("content-range")) throw new ProviderError("Incomplete response");
     if (!response.body?.getReader) throw new ProviderError("Invalid response");
@@ -123,10 +125,14 @@ async function resourceJson<T>(url: string, current: () => boolean, read?: Resou
     clearTimeout(timer);
     read?.signal?.removeEventListener("abort", abort);
     if (admitted) {
-      // A viewer waiting to play gets the next free slot, without evicting a response in flight.
-      const waiting = foregroundReaders.size ? foregroundReaders : readers;
-      const next = waiting.values().next().value;
-      if (next) { waiting.delete(next); next(); }
+      // Next can promote an existing preparation while it waits. Recheck priority at handoff,
+      // retaining FIFO within each class, the original deadline and the four-reader cap.
+      let next: (() => void) | undefined;
+      for (const [start, waiting] of readers) {
+        next ??= start;
+        if (waiting?.foreground) { next = start; break; }
+      }
+      if (next) { readers.delete(next); next(); }
       else availableReaders++;
     }
   }
@@ -303,11 +309,18 @@ function acceptsValue(def: AddonCatalogDef, name: "search" | "skip" | "genre", v
   return !!(def.extraSupported?.includes(name) || (name === "search" && def.extraRequired?.includes(name)));
 }
 
-function acceptsCatalog(def: AddonCatalogDef, purpose: "browse" | "search", query?: string): boolean {
+export function acceptsCatalog(def: AddonCatalogDef, purpose: "browse" | "search", query?: string): boolean {
+  // encodeURIComponent preserves dot segments, which a URL parser then removes from the path.
+  if (def.id === "." || def.id === ".." || def.type === "." || def.type === "..") return false;
   const supplied = purpose === "search" ? "search" : undefined;
   if (def.extra?.some(extra => extra.isRequired && extra.name !== supplied) ||
       def.extraRequired?.some(name => name !== supplied)) return false;
   return purpose === "browse" || ((query === undefined || catalogText(query)) && acceptsValue(def, "search", query));
+}
+
+export function supportsCatalogGenre(ref: CatalogRef, genre: string): boolean {
+  return catalogText(genre) && acceptsCatalog(ref.def, "browse") && acceptsValue(ref.def, "genre", genre) &&
+    supportsResource(ref.addon, "catalog", ref.def.type);
 }
 
 function acceptsOffset(def: AddonCatalogDef, skip: number): boolean {
@@ -358,13 +371,14 @@ function catalogCards(list: unknown): MetaItem[] {
 
 /** A provider cursor belongs to one catalogue selection, including its query. The protocol counts
  * raw entries, while end detection counts distinct typed titles, before any local visibility filter. */
-export function catalogPages(ref: CatalogRef, query?: string) {
+export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?: string; privateCatalog?: boolean }) {
+  const genre = options?.genre;
   const { transportUrl } = ref.addon;
   const { type, id } = ref.def;
   const seen = new Set<string>();
   let skip = 0, loading = false, issue = "";
   const allowed = () => acceptsCatalog(ref.def, query === undefined ? "browse" : "search", query) &&
-    acceptsOffset(ref.def, skip);
+    (genre === undefined || (query === undefined && supportsCatalogGenre(ref, genre))) && acceptsOffset(ref.def, skip);
   let done = !allowed();
   return {
     get done() { return done; },
@@ -378,10 +392,11 @@ export function catalogPages(ref: CatalogRef, query?: string) {
       loading = true;
       const extra: Record<string, string | number> = {};
       if (query !== undefined) extra.search = query;
+      if (genre !== undefined) extra.genre = genre;
       if (skip) extra.skip = skip;
       try {
         const url = catalogUrl(ref, Object.keys(extra).length ? extra : undefined);
-        const data = await resourceJson<CatalogResponse>(url, current, { signal });
+        const data = await resourceJson<CatalogResponse>(url, current, { signal, privateCatalog: options?.privateCatalog });
         if (!current()) return null;
         if (!Array.isArray(data?.metas)) throw new ProviderError("Invalid catalogue");
         const cards = catalogCards(data.metas);
@@ -779,7 +794,7 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
   // Start the only installation eligible for Next in the first batch without moving its row.
   const watched = listing?.watchedInstallation;
   const index = watched ? candidates.findIndex(({ addon }) => watched(addon.transportUrl)) : -1;
-  const priority = index >= READER_LIMIT ? read(candidates[index]) : null;
+  const priority = index >= availableReaders ? read(candidates[index]) : null;
   const groups = await Promise.all(candidates.map((entry, i) => i === index && priority ? priority : read(entry)));
   if (!current()) return [];
   return groups.filter((g): g is StreamGroup => g !== null);

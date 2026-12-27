@@ -93,3 +93,11 @@ object CatalogLayoutPolicy {
 data class CatalogLayout(val hidden: Set<String> = emptySet(), val order: List<String> = emptyList()) {
     val isEmpty: Boolean get() = hidden.isEmpty() && order.isEmpty()
 }
+
+/** Local folder order and visibility are applied only to the profile's existing add-on slots. */
+internal fun HomeLayout.applyHomeLayout(rows: List<Catalog>): List<Catalog> {
+    if (this == HomeLayout()) return rows
+    val arranged = sections(rows.filter(CatalogLayoutPolicy::isAddonCatalog)) { HomeLayout.rowKey(it.id) }.flatMap { it.rows }
+    var next = 0
+    return rows.mapNotNull { row -> if (CatalogLayoutPolicy.isAddonCatalog(row)) arranged.getOrNull(next++) else row }
+}

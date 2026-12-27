@@ -20,7 +20,7 @@ const mocks = {
     export const streamLookup=(...args)=>{const lookup=real(...args); if(f.backup)lookup.more=f.backup;return lookup;};`,
   "../lib/store": `export const installedUrls=()=>f.providers.map(addon=>addon.transportUrl);
     export const captureProgressAdmission=()=>{const a=f.account;return ()=>a===f.account};
-    export const cwPosition=()=>f.resume; export const completedEpisodeIds=()=>new Set(); export const cwProgressForEpisodes=ids=>ids.map(()=>0);export const cwResumeId=()=>null;
+    export const cwPosition=()=>f.resume; export const completedMovieIds=()=>null; export const completedEpisodeIds=()=>new Set(); export const cwProgressForEpisodes=ids=>ids.map(()=>0);export const cwResumeId=()=>null;
     export const inLibrary=()=>false;export const toggleLibrary=()=>{};export const hasNativeAccountProjection=()=>false;
     export const canEditAccountWatchlist=()=>false;export const inAccountWatchlist=()=>false;export const setAccountWatchlist=()=>false;`,
   "../lib/settings": `export const getSettings=()=>({useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en",preferredQuality:0});
@@ -125,7 +125,7 @@ async function setup(hash, legacy = false) {
     if(command==="server_base_url")return legacy ? "http://127.0.0.1:49152" :
       {base:"http://127.0.0.1:49152",contract:1,methods:["mpv_play","mpv_stop","mpv_seek_relative","mpv_set_paused","mpv_status"]};
     if(command==="mpv_play"){f.starts.push(args.start);if(f.failed)throw new Error("fixture");return legacy ? undefined : String(f.starts.length);}
-    if(command==="mpv_status")return f.readStatus ? f.readStatus() : {state:f.status};
+    if(command==="mpv_status")return f.readStatus ? f.readStatus(args) : {state:f.status};
     if(command==="mpv_set_paused" && f.pause)await f.pause.promise;
     if(command==="mpv_stop"&&f.delayed){f.stopped=true;await f.delayed.promise;}
   }},event:{listen:async(_name,fn)=>{f.progress=fn;return()=>{if(f.progress===fn)f.progress=null;};}}};
@@ -990,7 +990,12 @@ test("the native controller targets only the started, admitted session and its s
   assert.equal(native.dismissNativeBrowser(), true);
   assert.equal(f.player.querySelector(".pb-overlay"), null);
   assert.equal(document.activeElement.id, "pl-sources");
-  for (const action of ["tracks","previous","info"]) assert.equal(handle({action}), false);
+  for (const action of ["tracks","previous"]) assert.equal(handle({action}), false);
+  assert.equal(handle({action:"info"}), true);
+  assert.ok(f.player.querySelector(".pl-info")?.contains(document.activeElement));
+  assert.equal(handle({action:"seekForward",multiplier:1}), false);
+  assert.equal(handle({action:"select"}), true);
+  assert.equal(f.player.querySelector(".pl-info"), null);
   assert.equal(handle({action:"playPause",repeat:true}), false);
   assert.equal(handle({action:"seekForward",multiplier:Infinity}), false);
   f.profile.nativeBinding = "another";
@@ -1009,6 +1014,7 @@ test("native controller Next consumes one episode request and a failed start exp
   f.failed = true;
   await press();
   assert.equal(native.nativeGamepadTarget(), null);
+  assert.ok(f.player.querySelector('[data-native-action="info"]').hidden, "a failed player cannot report a decoder");
   f.failed = false;
   await press();
   const handle = native.nativeGamepadTarget();
@@ -1842,4 +1848,158 @@ test("even null archive keys preclude a native file and any torrent command", as
     assert.equal(await desktop.playTorrent(row),false);
   }
   assert.deepEqual(f.commands,before);
+});
+
+test("desktop info requests only the current session, separates opened audio and drops stale replies", async () => {
+  const f = await setup();
+  await press();
+  const requests = [];
+  const sample = {
+    "file-format": "matroska,webm", "video-format": "hevc", "video-params": { w: 3840, h: 2160, gamma: "pq" },
+    "hwdec-current": "videotoolbox", "container-fps": 23.976, "frame-drop-count": 3, "video-bitrate": 8_500_000,
+    "audio-codec-name": "truehd", "audio-params": { "channel-count": 8, samplerate: 48000, format: "floatp" },
+    "current-ao": "coreaudio", "audio-out-params": { "channel-count": 2, samplerate: 44100, format: "float" },
+    "audio-device": "name-secret", "audio-spdif": "truehd", "current-vo": "https://secret.invalid",
+  };
+  const receipt = (sessionId, details) => ({ state: "playing", sessionId, details });
+  let reply = receipt("1", sample);
+  f.readStatus = args => { requests.push(args); return reply; };
+  await pollStatus();
+  assert.equal(requests[0]?.detailsFor, undefined);
+  const button = f.player.querySelector('[data-native-action="info"]');
+  assert.ok(button);
+  f.player.onclick({ target: button });
+  await flush();
+  await pollStatus();
+  const panel = f.player.querySelector(".pl-info");
+  assert.ok(panel?.contains(document.activeElement));
+  assert.equal(requests.at(-1)?.detailsFor, "1");
+  assert.match(panel.textContent, /HEVC/);
+  assert.match(panel.textContent, /3840 × 2160/);
+  assert.match(panel.textContent, /23\.976 fps/);
+  assert.match(panel.textContent, /Hardware.*videotoolbox/i);
+  assert.match(panel.textContent, /TrueHD.*8 ch.*48 kHz/);
+  assert.match(panel.textContent, /CoreAudio.*2 ch.*44\.1 kHz.*PCM/i);
+  assert.match(panel.textContent, /8\.5 Mb\/s/);
+  assert.doesNotMatch(panel.textContent, /secret|passthrough|Atmos|https/i);
+  reply = receipt("2", sample);
+  await pollStatus();
+  assert.doesNotMatch(panel.textContent, /HEVC|TrueHD/, "a foreign reply clears the previous sample");
+  reply = receipt("1", { "video-params": { w: 640, h: 360 }, "hwdec-current": "no" });
+  await pollStatus();
+  assert.match(panel.textContent, /Software/);
+  assert.doesNotMatch(panel.textContent, /3840|8 ch|CoreAudio/i);
+  reply = receipt("1", { "current-ao": "coreaudio", "audio-out-params": {
+    "channel-count": 2, channels: "7.1", samplerate: 48000, format: "s16",
+  }, "video-params": { w: -1, h: 2160 }, "hwdec-current": "no", "audio-spdif": "truehd" });
+  await pollStatus();
+  assert.match(panel.textContent, /2 ch.*48 kHz.*PCM/);
+  assert.doesNotMatch(panel.textContent, /7\.1|2160|Software|truehd/i, "reject a contradictory layout and absent decoder");
+  reply = receipt("1", { "current-ao": "null", "audio-out-params": {
+    "channel-count": 2, samplerate: 48000, format: "spdif-truehd",
+  } });
+  await pollStatus();
+  assert.match(panel.textContent, /silent/);
+  assert.doesNotMatch(panel.textContent, /SPDIF|PCM|TrueHD/i);
+  const delayed = later();
+  reply = delayed.promise;
+  const waiting = pollStatus();
+  assert.equal(native.dismissNativeBrowser(), true);
+  delayed.release(receipt("1", sample));
+  await waiting;
+  assert.equal(f.player.querySelector(".pl-info"), null);
+  assert.equal(document.activeElement, button);
+  await pollStatus();
+  assert.equal(requests.at(-1)?.detailsFor, undefined);
+  assert.equal(desktop.nativePlaybackActive(), true);
+});
+
+test("a native S/PDIF carrier never proves the decoded channels, sample rate or speaker layout", async () => {
+  const f = await setup();
+  await press();
+  const carrier = { format: "spdif-truehd", "channel-count": 8, channels: "7.1", samplerate: 192000 };
+  const pcm = { format: "s16", "channel-count": 2, channels: "stereo", samplerate: 44100 };
+  const sample = { "audio-codec-name": "truehd", "current-ao": "coreaudio",
+    "audio-params": carrier, "audio-out-params": carrier };
+  f.readStatus = () => ({ state: "playing", sessionId: "1", details: sample });
+  const button = f.player.querySelector('[data-native-action="info"]');
+  f.player.onclick({ target: button });
+  await flush();
+  const panel = f.player.querySelector(".pl-info");
+  assert.match(panel.textContent, /TrueHD/);
+  assert.doesNotMatch(panel.textContent, /Decoded audio|Opened audio|8 ch|7\.1|192 kHz|PCM|Atmos|passthrough/i);
+  assert.match(panel.textContent, /Input carrier.*SPDIF-TRUEHD.*Output carrier.*SPDIF-TRUEHD/);
+  sample["audio-params"] = pcm;
+  await pollStatus();
+  assert.match(panel.textContent, /Decoded audio.*2 ch.*stereo.*44\.1 kHz.*Output carrier.*SPDIF-TRUEHD/);
+  assert.doesNotMatch(panel.textContent, /Input carrier|Opened audio|8 ch|7\.1|192 kHz/);
+  sample["audio-params"] = carrier;
+  sample["audio-out-params"] = pcm;
+  await pollStatus();
+  assert.match(panel.textContent, /Input carrier.*SPDIF-TRUEHD.*Opened audio.*2 ch.*44\.1 kHz.*PCM/);
+  assert.doesNotMatch(panel.textContent, /Output carrier|Decoded audio|8 ch|7\.1|192 kHz/);
+  for (const format of ["spdif-unknown", undefined, "opaque-private"]) {
+    sample["audio-params"] = sample["audio-out-params"] = { ...carrier, format };
+    await pollStatus();
+    assert.doesNotMatch(panel.textContent, /carrier|Decoded audio|Opened audio|8 ch|7\.1|192 kHz|PCM|private|spdif/i);
+  }
+});
+
+test("desktop Next closes playback info before lookup and ignores any late measurements", async () => {
+  const f = await setup();
+  await press();
+  const requests = [];
+  const sample = { state: "playing", sessionId: "1", details: { "video-format": "hevc" } };
+  let reply = sample;
+  f.readStatus = args => { requests.push(args?.detailsFor); return reply; };
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="info"]') });
+  await flush();
+  const panel = f.player.querySelector(".pl-info");
+  assert.match(panel.textContent, /HEVC/);
+  const lookup = later(), delayed = later();
+  f.rows = () => lookup.promise;
+  reply = delayed.promise;
+  const waiting = pollStatus();
+  try {
+    f.player.onclick({ target: f.player.querySelector('[data-native-action="next"]') });
+    assert.equal(panel.isConnected, false, "retire the current file's panel immediately");
+    await flush();
+    assert.equal(f.requests.length, 2);
+    delayed.release(sample);
+    await waiting;
+    await flush();
+    reply = sample;
+    await pollStatus();
+    await pollStatus();
+    assert.deepEqual(requests, ["1", "1", undefined, undefined]);
+    assert.equal(f.player.querySelector(".pl-info"), null);
+    assert.equal(desktop.nativePlaybackActive(), true, "the current episode still plays during the lookup");
+  } finally {
+    delayed.release(sample);
+    lookup.release([]);
+    await flush();
+  }
+});
+
+test("remote drawer seating keeps an unwatched episode covered until an intentional focus", async t => {
+  const f = await setup();
+  await press();
+  const focus = FakeElement.prototype.focus;
+  t.mock.method(FakeElement.prototype, "focus", function (...args) {
+    const prior = document.activeElement;
+    if (prior === this) return;
+    prior?.onblur?.();
+    focus.apply(this, args);
+    this.onfocus?.();
+  });
+  f.player.querySelector("#pl-browse").click();
+  const [, next, third] = f.player.querySelectorAll(".pb-episode");
+  assert.equal(document.activeElement, next);
+  assert.ok(next.querySelector(".pb-concealed"));
+  third.focus();
+  assert.equal(third.querySelector(".pb-concealed"), null);
+  next.focus();
+  assert.equal(next.querySelector(".pb-concealed"), null);
+  assert.ok(third.querySelector(".pb-concealed"));
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
 });

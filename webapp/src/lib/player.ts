@@ -1,3 +1,4 @@
+import type { PreviewTarget } from "./hostedPreview";
 import type { PlayerBrowse } from "./playerBrowse";
 import type Hls from "hls.js";
 import { browserPlaybackKeys, type BrowserPlaybackApproval } from "./browserPlaybackKeys";
@@ -49,6 +50,7 @@ import { END_HOLD_SECONDS, LOAD_GRACE_SECONDS, STALL_POLL_MS, decodedFloor, hopT
 import { nearCredits, preparationDue } from "./nextEpisodeTiming";
 import { PreparedEpisodeVideo, type EpisodeVideoOffer } from "./preparedEpisodeVideo";
 import { browserOnline } from "./usenetReleaseMemory";
+import type { UsenetRecovery } from "./usenetRecovery";
 
 /** The slim title context the player needs to record Continue Watching progress. */
 interface CWItem {
@@ -89,6 +91,8 @@ export interface PlayOptions {
   fallbacks?: string[];
   /** Recheck at failure time. Next, a deliberate source choice and autoplay permission are independent. */
   badSourceAutoRetry?: () => boolean;
+  /** Same-file direct links, requested only after this play fails. */
+  usenetRecovery?: UsenetRecovery;
   viewerSelectedSource?: boolean;
   /** Intro / outro segments (seconds) that render a "Skip Intro" / "Skip Outro" button while inside them. */
   skipSegments?: SkipSegment[];
@@ -113,7 +117,7 @@ export interface PlayOptions {
    *  not P2P (see sourceStall). Without it a stall never moves the play. */
   sourceFacts?: ReadonlyMap<string, HopFacts>;
   /** A single current source from Detail. Never persisted or displayed as text. */
-  momentSource?: (url: string) => { identity: string; current: () => boolean } | null;
+  momentSource?: (url: string) => { identity: string; preview?: PreviewTarget; current: () => boolean } | null;
   /** Receiver authority belongs to this row of the current listing. */
   receiverEligible?: (url: string) => boolean;
   /** Non-display veto from the selected source, independent of badges. */
@@ -361,6 +365,7 @@ async function mountAndLoad(
   title: string,
   opts: PlayOptions,
   automaticRetry = false,
+  recoveredPosition?: number,
 ): Promise<void> {
   const { host, vid, isCurrentSource } = source;
   const protectedPlay = opts.protection !== undefined;
@@ -383,7 +388,9 @@ async function mountAndLoad(
   const guard = opts.continuity;
   playedHeight = null;
   playedFloor = 0;
-  const start = sessionIndex === 0 ? guard?.requiredStart : undefined;
+  const start = sessionIndex === 0 ? guard?.requiredStart : recoveredPosition;
+  const retryAllowed = () => recoveredPosition === undefined ||
+    (opts.badSourceAutoRetry?.() === true && opts.usenetRecovery?.current());
   let positioned = start === undefined;
   let refused = false;
   const refuseSwitch = () => {
@@ -395,20 +402,23 @@ async function mountAndLoad(
   };
   if (start !== undefined) {
     const item = opts.item, id = item?.id, resumeId = item?.resumeId;
-    const valid = () => ownsPlay() && guard?.automatic() && !!id && item === opts.item &&
+    // A renewed link is the same file and may be resuming inside the closing seconds.
+    const margin = recoveredPosition === undefined ? START_END_MARGIN_SECONDS : 0;
+    const valid = () => ownsPlay() && guard?.automatic() && retryAllowed() && !!id && item === opts.item &&
       item.id === id && item.resumeId === resumeId && !vid.error &&
-      Number.isFinite(start) && start > 0 && Number.isFinite(vid.duration) && start < vid.duration - START_END_MARGIN_SECONDS;
+      Number.isFinite(start) && (start > 0 || recoveredPosition === 0) &&
+      Number.isFinite(vid.duration) && start < vid.duration - margin;
     const settled = () => {
       // Browsers can round media times, or clamp a seek to a different part of a shorter file.
       if (!valid() || vid.seeking || vid.ended || !Number.isFinite(vid.currentTime) ||
-          vid.currentTime >= vid.duration - START_END_MARGIN_SECONDS || Math.abs(vid.currentTime - start) > 0.25) {
+          vid.currentTime >= vid.duration - margin || Math.abs(vid.currentTime - start) > 0.25) {
         return refuseSwitch();
       }
       positioned = true;
     };
     vid.addEventListener("loadedmetadata", () => {
       if (!valid()) return refuseSwitch();
-      try { vid.currentTime = start; } catch { return refuseSwitch(); }
+      try { if (vid.currentTime !== start) vid.currentTime = start; } catch { return refuseSwitch(); }
       if (vid.seeking) vid.addEventListener("seeked", settled, { once: true });
       else settled();
     }, { once: true });
@@ -425,7 +435,7 @@ async function mountAndLoad(
     const measured = Number.isSafeInteger(height) && height > 0 && Number.isSafeInteger(vid.videoWidth) && vid.videoWidth > 0;
     const floor = measured ? Math.max(decodedFloor(vid.videoWidth, height) ?? 0, height) : 0;
     if (playing && start !== undefined && playedHeight === null &&
-        (!measured || !guard.automatic() || (guard.language && !matchesAudio(vid, guard.language)))) {
+        (!measured || !guard.automatic() || !retryAllowed() || (guard.language && !matchesAudio(vid, guard.language)))) {
       refuseSwitch();
       return false;
     }
@@ -438,7 +448,8 @@ async function mountAndLoad(
     }
     if (requiredHeight !== null && ((measured ? height < requiredHeight || floor < requiredFloor : playing) ||
       (playedHeight === null && !guard.automatic()))) {
-      guard.choose();
+      if (recoveredPosition !== undefined) refuseSwitch();
+      else guard.choose();
       return false;
     }
     if (playing && measured && (height > (playedHeight ?? 0) || floor > playedFloor)) {
@@ -620,6 +631,8 @@ async function mountAndLoad(
   let timingPending = initialSource && opts.skipTimingPending === true;
   let protectedUntil = timingPending ? Infinity : 0;
   let refreshTiming: ((force: boolean) => SkipSegment[] | undefined) | undefined;
+  const recovery = !protectedPlay && !opts.live && !isHls(url) && opts.item && guard && opts.usenetRecovery && subAbort
+    ? wireUsenetRecovery(host, vid, ownsPlay, opts.item, guard, opts.usenetRecovery, subAbort.signal, () => positioned ? undefined : start) : undefined;
   controller = mountControls(host, vid, {
     title,
     canPreviewFrame: capture && file ? clearPicture : undefined,
@@ -631,11 +644,13 @@ async function mountAndLoad(
         vid.src === address.href && (address.origin === location.origin || vid.crossOrigin != null) && clearPicture();
     } : undefined,
     momentSource: file && item ? {
-      url, identity: [item.type, item.id, item.resumeId ?? item.id, opts.subtitleEpisode?.season ?? null,
+      url, preview: capture ? file.preview : undefined,
+      identity: [item.type, item.id, item.resumeId ?? item.id, opts.subtitleEpisode?.season ?? null,
         opts.subtitleEpisode?.episode ?? null, file.identity],
       current: () => ownsPlay() && credited() && playedHeight !== null && file.current(),
     } : undefined,
     canSeek: ownsPlay,
+    onResumeFailedSource: recovery?.resume,
     receiverSource: !protectedPlay && opts.receiverEligible && guard ? {
       url, current: () => ownsPlay() && credited() && playedHeight !== null && !!opts.receiverEligible?.(url),
     } : undefined,
@@ -798,7 +813,7 @@ async function mountAndLoad(
       if (presented && episodeVideo === pending && episodeAdvance === "ready") void pending.tick(vid, allowed, readNext);
     });
   }
-  if (!protectedPlay) wireStallHop(host, vid, opts, ownsPlay);
+  if (!protectedPlay) wireStallHop(host, vid, opts, ownsPlay, recovery);
   // Surface a clear message when the element fails to load or decode (an expired debrid link, a 404, an
   // unsupported codec). Prefer auto-advancing to the next source; only show the terminal message when the
   // chain is exhausted. The hls.js path has its own fatal-error handler.
@@ -831,6 +846,7 @@ async function mountAndLoad(
     }
     reportOutcome({ kind: "failed", code: vid.error?.code ?? 0 });
     if (!ownsPlay()) return; // the outcome observer can start another play synchronously
+    if (recovery) return recovery.fail();
     if (!advanceSource(host, "decode"))
       showError(host, "This source could not be played. It may be offline or an unsupported format. Try another source.");
   });
@@ -1199,6 +1215,87 @@ function showAudioUndecodable(): void {
   );
 }
 
+/** A direct link may expire before metadata or while paused. Remember the last
+ *  settled position, but let only a failure during playback or Resume request a link. */
+function wireUsenetRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () => boolean, item: CWItem,
+  guard: NonNullable<PlayOptions["continuity"]>, recovery: UsenetRecovery, signal: AbortSignal, pendingStart: () => number | undefined) {
+  let paused = false, failed = false, pending = false, finished = false;
+  let position = pendingStart() ?? sessionStartSeconds;
+  let resumedAt: number | null = null;
+  const current = () => !finished && !signal.aborted && owns() && episodeAdvance !== "requested";
+  const remember = () => {
+    if (!signal.aborted && !video.error && !video.seeking && video.readyState > 0 &&
+        Number.isFinite(video.currentTime) && video.currentTime >= 0) {
+      position = video.currentTime;
+    }
+  };
+  video.addEventListener("timeupdate", () => {
+    if (resumedAt !== video.currentTime) resumedAt = null;
+    if (!paused) remember();
+  });
+  video.addEventListener("seeking", () => { resumedAt = null; });
+  video.addEventListener("seeked", remember);
+  video.addEventListener("pause", () => {
+    if (!video.error && !video.ended) { remember(); paused = true; }
+  });
+  const choose = () => {
+    if (!current()) return;
+    finished = true;
+    guard.choose(failed ? undefined : "stall");
+  };
+  const retry = async () => {
+    if (paused || pending || !current() || video.ended) return;
+    const at = video.currentTime;
+    const stalled = () => !video.paused && !video.error && !document.hidden && video.readyState < 3 &&
+      video.currentTime === at && (!video.seeking || pendingStart() !== undefined);
+    const mounted = () => current() && !paused && !video.ended && (failed || stalled());
+    const allowed = () => sessionOptions.badSourceAutoRetry?.() === true && guard.automatic() && recovery.current() &&
+      browserOnline() && (!guard.language || matchesAudio(video, guard.language));
+    if (!mounted() || !allowed()) {
+      if (failed) choose();
+      return;
+    }
+    const label = sessionOptions.sourceFacts?.get(sessionFallbacks[sessionIndex])?.resolution ?? null;
+    const floor = Math.max(requiredFloor, playedFloor, playingFloor(label, video.videoWidth, video.videoHeight) ?? 0);
+    if (!floor) return choose();
+    const saved = position === null && !(at > 0) ? cwPosition(item.resumeId ?? item.id) : 0;
+    // A browser may report the partial seek position even when the requested resume never landed.
+    const offset = pendingStart() ?? (Number.isFinite(at) && at > 0 ? at : position ?? (saved > 5 ? saved : 0));
+    pending = true;
+    try {
+      const target = await recovery.next(floor, signal, mounted);
+      if (!mounted()) return;
+      if (!target || !allowed() || sessionFallbacks.includes(target)) return choose();
+      finished = true;
+      requiredHeight = Math.max(requiredHeight ?? 1, playedHeight ?? 1);
+      requiredFloor = floor;
+      sessionStartSeconds = null;
+      sessionIndex = sessionFallbacks.push(target) - 1;
+      replaceSource(host, failed ? "decode" : "stall", offset, true);
+    } catch { if (mounted()) choose(); }
+    finally { pending = false; }
+  };
+  const resume = () => {
+    if (!current()) return false;
+    if (paused) resumedAt = position;
+    paused = false;
+    if (!failed) return false;
+    void retry();
+    return true;
+  };
+  video.addEventListener("play", resume);
+  return {
+    resume,
+    stall: () => { void retry(); },
+    resuming: () => resumedAt !== null && resumedAt === video.currentTime && resumedAt < video.duration,
+    fail: () => {
+      if (video.error?.code === 1) return;
+      failed = true;
+      void retry();
+    },
+  };
+}
+
 /** Advance to the next source in the fallback chain, rebuilding media on a fresh <video> in place. Returns
  *  false (and does nothing) when the chain is exhausted, so the caller can show its terminal error. `reason`
  *  drives an honest toast so the user understands WHY the source changed. */
@@ -1241,11 +1338,13 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
     sessionFallbacks.splice(sessionIndex + 1, 0, chosen);
   }
   sessionIndex += 1;
-  const nextUrl = sessionFallbacks[sessionIndex];
-  const myToken = playToken; // same session; we're not bumping the token, just swapping the source
+  return replaceSource(host, reason, old && isFinite(old.currentTime) ? old.currentTime : 0);
+}
 
-  // Preserve the resume position across the swap so the new source picks up where the old one failed.
-  const resumeAt = old && isFinite(old.currentTime) ? old.currentTime : 0;
+function replaceSource(host: HTMLElement, reason: "decode" | "silent" | "manual" | "stall", resumeAt: number, recovered = false) {
+  const guard = sessionOptions.continuity;
+  const nextUrl = sessionFallbacks[sessionIndex];
+  const myToken = playToken;
 
   // Tear down just the media (chrome/hls/subs/listeners), keep the overlay open, then rebuild on a new video.
   teardownMedia(host);
@@ -1253,7 +1352,7 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
   host.innerHTML = "";
   const source = beginSource(host, myToken, guard);
   const { vid, ownsPlay } = source;
-  if (guard || resumeAt > 1) {
+  if (!recovered && (guard || resumeAt > 1)) {
     vid.addEventListener(
       "loadedmetadata",
       () => {
@@ -1264,7 +1363,7 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
       { once: true },
     );
   }
-  void mountAndLoad(source, nextUrl, sessionTitle, sessionOptions, reason !== "manual").then(() => {
+  void mountAndLoad(source, nextUrl, sessionTitle, sessionOptions, reason !== "manual", recovered ? resumeAt : undefined).then(() => {
     if (!ownsPlay()) return;
     if (reason === "silent")
       controller?.toast("This source's audio can't be decoded in the browser. Switched to another source.");
@@ -1314,8 +1413,10 @@ const STALL_HOP_MESSAGE = "That source stopped loading. Switched to another sour
  *  no progress for the stall time, it hands over, once per play, to the first later source of the chain that is
  *  at or above the picture playing and not P2P: that source moves up to be next, so the ones passed over stay
  *  in the chain behind it, and playback picks up at the same place. With no such source, while the browser is
- *  offline, or in the source's last seconds, it keeps waiting. */
-function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOptions, isCurrentSource: () => boolean): void {
+ *  offline, or in the source's last seconds, it keeps waiting. An expired direct link
+ *  has its own same-file retry budget and can resume even in the closing seconds. */
+function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOptions, isCurrentSource: () => boolean,
+  recovery?: ReturnType<typeof wireUsenetRecovery>): void {
   const facts = opts.sourceFacts, guard = opts.continuity;
   const url = sessionFallbacks[sessionIndex];
   const review = opts.item && !opts.live && !isLiveType(opts.item.type) && !isHls(url) ? guard?.reviewLower : undefined;
@@ -1333,6 +1434,10 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
     clock = startStallClock(Date.now());
   };
   vid.addEventListener("seeking", restart);
+  if (recovery) vid.addEventListener("play", () => {
+    // A background tab may have slept through every pause sample.
+    if (recovery.resuming()) clock = { ...clock, fineAt: Date.now() };
+  });
   const eligible = () => isCurrentSource() && host.querySelector("video") === vid && !document.hidden &&
     !vid.paused && !vid.ended && !vid.seeking && !vid.error && browserOnline() && vid.readyState < 3 &&
     Number.isFinite(vid.currentTime) && vid.currentTime > 0 && Number.isFinite(vid.duration) &&
@@ -1358,7 +1463,7 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
     const blocked = !!document.hidden || !!vid.error || !!dismissLower ||
       playerPopupOpen(host) || !!host.querySelector("#pl-still:not([hidden])");
     if (blocked) sample.paused = true;
-    const step = observeStall(clock, sample);
+    const step = observeStall(clock, sample, recovery?.resuming());
     clock = step.clock;
     const settledSample = vid.seeking ? { ...sample, paused: true } : sample;
     const starved = filePlayback && !warned && starvation(settledSample, vid.playbackRate ?? 1);
@@ -1368,6 +1473,7 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
     if (dismissLower) { clock = { ...clock, fineAt: sample.now }; return; }
     // A mirror can fail before metadata, during its resume seek, or before any
     // decoded picture. Never require a second frame receipt to return to choices.
+    if (step.due && recovery) return recovery.stall();
     if (step.due && sessionStallFloor !== null && filePlayback && sessionProgressAdmission() &&
         guard.current() && opts.badSourceAutoRetry?.() !== false) {
       window.clearInterval(watch);
@@ -1382,6 +1488,7 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
     if (starved && filePlayback &&
         !blocked && sessionProgressAdmission() && guard.current() && playedHeight) {
       const automatic = !opts.viewerSelectedSource && opts.badSourceAutoRetry?.() !== false && eligible();
+      if (automatic && recovery) return recovery.stall();
       if (automatic && sessionStallFloor !== null) {
         window.clearInterval(watch);
         guard.choose("stall");

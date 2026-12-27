@@ -23,6 +23,7 @@ import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.player.AudioOutputMode
 import com.vortx.android.player.AudioOutputReading
 import com.vortx.android.player.mpvAudioReading
+import com.vortx.android.player.matchesPlaybackInfo
 import com.vortx.android.player.BingeHandoffMark
 import com.vortx.android.player.BingeHandoffTrace
 import com.vortx.android.player.BingePrefetchArmGate
@@ -470,6 +471,7 @@ class MpvPlayer private constructor(
     }
 
     private fun issueSeek(milliseconds: Long, relative: Boolean) {
+        videoStartupProbe.retire()
         withPlaybackClock {
             synchronized(prefetchLock) {
                 val state = _state.value
@@ -565,6 +567,13 @@ class MpvPlayer private constructor(
     // Clock and metadata admission share the load transaction under subtitleGenerationGate.
     private val metadataLoadIdentity = MpvMetadataLoadIdentity()
     private var startupSampleBudget = StartupSampleBudget()
+    @Volatile private var videoInBackground = false
+    // The delayed observation must not wait on subtitleGenerationGate: synchronous native calls hold it.
+    private val videoStartupProbe = MpvVideoStartupProbe(runtimePolicyScope, current = { generation ->
+        val media = playingIdentity
+        if (released.get() || originalPlaybackOwner?.isActive != true || subtitleLoadGeneration.get() != generation ||
+            videoInBackground || playbackStarted || media?.isVideoStartupProbeSource() != true) null else _state.value
+    }, report = { line -> DiagnosticsLog.probe("player") { line } })
     private var startupSample: Pair<MpvMetadataLoadIdentity.Read, MpvStartupSample>? = null
     // Same engine/session across loadfile; publication is null until this exact loaded entry is checked.
     private var audioPresetReconciledRead: MpvMetadataLoadIdentity.Read? = null
@@ -597,6 +606,14 @@ class MpvPlayer private constructor(
         // Use no recovery read here. Diagnostics must never restore a clock after queue overflow.
         if (released.get() || !metadataLoadIdentity.acceptsClock(generation)) return null
         return loadTimingLedger.currentOwner(generation)
+    }
+
+    // FILE_LOADED and the command result can arrive in either order. Require both, once per generation.
+    private fun probeLoadedVideoLocked() {
+        val generation = subtitleLoadGeneration.get()
+        if (metadataLoadIdentity.ownsLoadedEvent(generation) && DiagnosticsLog.probeEnabled) {
+            videoStartupProbe.loaded(generation)
+        }
     }
 
     private val observer = object : MPVLib.EventObserver {
@@ -645,11 +662,13 @@ class MpvPlayer private constructor(
         override fun eventProperty(name: String, value: Boolean) {
             when (name) {
                 PROP_PAUSE -> {
+                    if (value) videoStartupProbe.retire()
                     if (value) synchronized(subtitleGenerationGate) { startupSample = null }
                     _state.update { it.copy(isPaused = value) }
                     pausedStateChanged(value)
                 }
                 PROP_PAUSED_FOR_CACHE -> {
+                    videoStartupProbe.cachePaused(value)
                     if (value) synchronized(subtitleGenerationGate) { startupSample = null }
                     // Before the first frame, [load] holds isBuffering=true as the "connecting" state, and
                     // mpv's initial observer sync delivers paused-for-cache=false for the still-idle core.
@@ -672,6 +691,7 @@ class MpvPlayer private constructor(
         }
 
         override fun eventTerminal(event: MpvTerminalEvent) {
+            videoStartupProbe.retire()
             synchronized(subtitleGenerationGate) {
                 val redirect = event.redirect
                 if (event.reason == MpvTerminalReason.REDIRECT && redirect != null) {
@@ -712,6 +732,7 @@ class MpvPlayer private constructor(
         }
 
         override fun eventStartFile(entryID: Long) {
+            videoStartupProbe.retire()
             val unexpectedPrefetch = removeUnexpectedPrefetchAdvance(entryID)
             val start = synchronized(subtitleGenerationGate) {
                 metadataLoadIdentity.started(if (unexpectedPrefetch) -1L else entryID)
@@ -729,6 +750,7 @@ class MpvPlayer private constructor(
         }
 
         override fun event(id: Int) {
+            videoStartupProbe.event(id)
             when (id) {
                 MPVLib.Event.START_FILE -> {
                     terminalGate.onSourceStarted()
@@ -759,6 +781,7 @@ class MpvPlayer private constructor(
                 MPVLib.Event.FILE_LOADED -> {
                     val owner = synchronized(subtitleGenerationGate) {
                         metadataLoadIdentity.loaded()
+                        probeLoadedVideoLocked()
                         reconcileSessionAudioPresetLocked()
                         currentLoadTimingLocked()
                     }
@@ -875,6 +898,7 @@ class MpvPlayer private constructor(
             if (released.get() || originalPlaybackOwner?.isActive != true) return
             retireAlignment = automaticSubtitleAlignment.takeRetirement()
             val generation = subtitleLoadGeneration.incrementAndGet()
+            videoStartupProbe.retire()
             downloadClock = null
             downloadedCaptions.clear()
             if (!subtitleRetirements.beginSource(generation)) return
@@ -1035,6 +1059,7 @@ class MpvPlayer private constructor(
                 mpv.getPropertyString("playlist/0/id")?.toLongOrNull()?.takeIf { it != previousEntryID }
             } else null
             metadataLoadIdentity.commandReturned(loadGeneration, metadataEntryID, clockFallback)
+            probeLoadedVideoLocked()
             val admission = playable.downloadedPlaybackAdmission
             if (admission != null && admission.ownerToken === originalPlaybackOwner && admission.ownerToken.isActive &&
                 target == playable.url && target.startsWith("file:") && metadataEntryID != null && metadataEntryID >= 0) {
@@ -1146,8 +1171,12 @@ class MpvPlayer private constructor(
     }
 
     override fun play() { mpv.setPropertyString(PROP_PAUSE, "no") }
-    override fun pause() { mpv.setPropertyString(PROP_PAUSE, "yes") }
+    override fun pause() {
+        videoStartupProbe.retire()
+        mpv.setPropertyString(PROP_PAUSE, "yes")
+    }
     override fun togglePause() {
+        videoStartupProbe.retire()
         val paused = mpv.getPropertyString(PROP_PAUSE) == "yes"
         mpv.setPropertyString(PROP_PAUSE, if (paused) "no" else "yes")
     }
@@ -1787,6 +1816,7 @@ class MpvPlayer private constructor(
     /// `hwdec`. Software is the escape hatch for a device whose hardware codec emits green / garbled frames;
     /// hardware stays the default. Mirrors Apple `setHardwareDecoding`.
     override fun setHardwareDecoding(hardware: Boolean) {
+        videoStartupProbe.hardwareRequested(hardware)
         mpv.setPropertyString(PROP_HWDEC, if (hardware) MpvConfig.HWDEC else "no")
     }
 
@@ -1803,13 +1833,17 @@ class MpvPlayer private constructor(
                 val ao = mpv.getPropertyString(PROP_CURRENT_AO)
                 val format = mpv.getPropertyString("audio-out-params/format")
                 val channels = mpv.getPropertyInt(PROP_AUDIO_OUTPUT_CHANNEL_COUNT)
+                val sampleRate = mpv.getPropertyInt("audio-out-params/samplerate")
+                val layout = mpv.getPropertyString("audio-out-params/hr-channels")
                 val delay = mpv.getPropertyDouble(PROP_AUDIO_DELAY)
                 if (!audioOutputCheckActive(generation) || originalPlaybackOwner?.isActive != true ||
                     !metadataLoadIdentity.accepts(read, subtitleLoadGeneration.get(), currentPlayingEntryID()) ||
                     aid != mpv.getPropertyString(PROP_AID)?.toIntOrNull() || ao != mpv.getPropertyString(PROP_CURRENT_AO) ||
                     format != mpv.getPropertyString("audio-out-params/format") ||
-                    channels != mpv.getPropertyInt(PROP_AUDIO_OUTPUT_CHANNEL_COUNT)) return@synchronized null
-                mpvAudioReading(ao, format, channels, delay)
+                    channels != mpv.getPropertyInt(PROP_AUDIO_OUTPUT_CHANNEL_COUNT) ||
+                    sampleRate != mpv.getPropertyInt("audio-out-params/samplerate") ||
+                    layout != mpv.getPropertyString("audio-out-params/hr-channels")) return@synchronized null
+                mpvAudioReading(ao, format, channels, delay, sampleRate, layout)
             }
         }
 
@@ -1974,8 +2008,10 @@ class MpvPlayer private constructor(
         mpv.getPropertyDouble("container-fps")?.takeIf { it > 0 }
             ?.let { stats += "Frame rate" to String.format("%.3f fps", it) }
         mpv.getPropertyString("audio-codec")?.takeIf { it.isNotEmpty() }?.let { stats += "Audio codec" to it }
-        mpv.getPropertyString("audio-params/hr-channels")?.takeIf { it.isNotEmpty() }
-            ?.let { stats += "Channels" to it }
+        if (isMpvPcmInput(mpv.getPropertyString("audio-params/format"))) {
+            mpv.getPropertyString("audio-params/hr-channels")?.takeIf { it.isNotEmpty() }
+                ?.let { stats += "Channels" to it }
+        }
         mpv.getPropertyString(PROP_CURRENT_AO)?.takeIf { it.isNotBlank() && it != "null" }
             ?.let { stats += "Audio output" to it }
         // Performance rows (the on-screen equivalent of a stats overlay): how many decoded frames mpv had to
@@ -1987,6 +2023,20 @@ class MpvPlayer private constructor(
         mpv.getPropertyDouble("demuxer-cache-duration")?.takeIf { it >= 0 }
             ?.let { stats += "Buffer ahead" to String.format("%.1fs", it) }
         return stats
+    }
+
+    override suspend fun readPlaybackInfo(): List<Pair<String, String>>? = withContext(Dispatchers.IO) {
+        val state = _state.value
+        val read = synchronized(subtitleGenerationGate) {
+            if (released.get() || originalPlaybackOwner?.isActive != true) return@withContext null
+            metadataLoadIdentity.capture(subtitleLoadGeneration.get(), currentPlayingEntryID())
+        } ?: return@withContext null
+        readMpvPlaybackInfo(state, active = {
+            synchronized(subtitleGenerationGate) {
+                !released.get() && originalPlaybackOwner?.isActive == true && state.matchesPlaybackInfo(_state.value) &&
+                    metadataLoadIdentity.accepts(read, subtitleLoadGeneration.get(), currentPlayingEntryID())
+            }
+        }, mpv::getPropertyString, mpv::getPropertyInt, mpv::getPropertyDouble)
     }
 
     /// Only the two size reads the binge quality check needs. Every native read is leased by the seam's handle
@@ -2056,6 +2106,8 @@ class MpvPlayer private constructor(
     }
 
     override fun onEnterBackground() {
+        videoInBackground = true
+        videoStartupProbe.retire()
         // Drop video decode off-screen either way (matches Apple enterBackground: `vid=no`), which saves
         // power while backgrounded. Pause the audio too ONLY when "keep playing in the background" is off.
         val pauseInBackground = !com.vortx.android.player.extras.KeepPlayingBackgroundSetting.isEnabled(appContext)
@@ -2068,6 +2120,7 @@ class MpvPlayer private constructor(
 
     override fun onEnterForeground() {
         mpv.setPropertyString(PROP_VID, "auto")
+        videoInBackground = false
     }
 
     /// Grab the current frame as JPEG, downscaled to at most [maxWidth] wide. The libmpv half of the
@@ -2266,6 +2319,7 @@ class MpvPlayer private constructor(
             // Retirement and load-owned publication share one monitor. A callback cannot pass a final
             // released check then publish after a concurrent release has claimed this instance.
             if (!released.compareAndSet(false, true)) return
+            videoStartupProbe.retire()
             retireAlignment = automaticSubtitleAlignment.takeRetirement()
             subtitleSelections.retire()
             downloadClock = null
@@ -2359,13 +2413,16 @@ class MpvPlayer private constructor(
                 },
                 audioSelected = selected != null, audioLanguage = selected?.lang, audioTrackId = selected?.id,
                 audioCodec = if (selected != null) mpv.getPropertyString("audio-codec-name") else null,
-                audioChannels = if (selected != null) mpv.getPropertyInt("audio-params/channel-count") ?: 0 else 0,
+                audioChannels = if (selected != null)
+                    mpvDecodedAudioChannels(mpv::getPropertyString, mpv::getPropertyInt) else 0,
                 dolbyVision = snapshot.dolbyVision?.takeIf {
                     selectedVideoID == mpv.getPropertyString(PROP_VID)?.toIntOrNull()
                 })
             val admitted = if (metadataRead != null && metadataLoadIdentity.accepts(
-                    metadataRead, generation, currentPlayingEntryID())) observed
-                else com.vortx.android.player.PlaybackMetadata()
+                    metadataRead, generation, currentPlayingEntryID())) {
+                videoStartupProbe.tracks(generation, snapshot.selectedH264)
+                observed
+            } else com.vortx.android.player.PlaybackMetadata()
             // Selection can change between independent libmpv property reads. Retain video facts but
             // omit audio rather than combine the old language with the new track's codec/channels.
             val metadata = if (selectedAudioID == mpv.getPropertyString("aid")?.toIntOrNull()) admitted
@@ -2518,6 +2575,7 @@ class MpvPlayer private constructor(
                         }
 
                         override fun surfaceDestroyed(holder: SurfaceHolder) {
+                            videoStartupProbe.retire()
                             runCatching { mpv.detachSurface() }
                         }
                     })

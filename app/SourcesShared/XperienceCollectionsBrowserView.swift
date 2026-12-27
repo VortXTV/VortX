@@ -154,7 +154,7 @@ struct XperienceCollectionsBrowserView: View {
     private var supportNotice: some View {
         card {
             Text("Your Collections library").font(Theme.Typography.cardTitle)
-            Text("Imported folders use the same static collection presentation as VortX collections. Collection pins and folder order stay within Collections; Home keeps your saved section order and visibility.")
+            Text("Imported folders keep their saved presentation in Collections. Choose Home layout to show selected imports on this profile’s Home screen.")
             Text("Unsupported fields stay saved. Animated artwork does not autoplay. You can link a saved catalog source to a collection you create in VortX.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
         }

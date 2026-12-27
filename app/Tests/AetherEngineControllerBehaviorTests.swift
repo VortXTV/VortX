@@ -166,6 +166,7 @@ enum SubtitleFileFetcher {
     var keepsPlayingInBackground = true
     var sourceDolbyVisionProfile: NSNumber?
     var videoDecoder: String?, audioDecoder: String?
+    @objc var playbackReadings: [String: Any] = [:]
     var isDolbyVisionPresented = false
 }
 // This fixture delivers seek completion synchronously so the last actor hop can
@@ -595,6 +596,60 @@ enum SubtitleFileFetcher {
             check(controller.playbackMetadataFacts().pills.isEmpty, "retired metadata cannot describe a successor surface")
             check(controller.chapters().isEmpty && controller.mediaSummary().width == 0 && !controller.hdrAvailable,
                   "retired chapters, summary and HDR capabilities fail closed")
+        }
+        do {
+            let (controller, fake) = fresh()
+            fake.videoWidth = 3840; fake.videoHeight = 2160; fake.videoFrameRate = 23.976
+            fake.videoFormat = "hdr10"; fake.sourceVideoFormat = "dolbyVision"
+            fake.videoRoute = "software"; fake.videoDecoder = "VideoToolbox HEVC (HW)"
+            fake.audioDelivery = "bridged"; fake.audioDecoder = "TrueHD → FLAC bridge"
+            fake.audioTracks = [["id": 0, "codec": "truehd", "channels": 8, "title": "https://example.invalid/secret"]]
+            fake.activeAudioTrackID = 0
+            fake.playbackReadings = ["container": "matroska,webm", "videoCodec": "hevc",
+                "pixelBuffer": "x420", "audioID": 0, "sampleRate": 44100, "layout": "7.1",
+                "dropped": 0, "bitrateMbps": 18.25, "forwardBuffer": 8.5]
+            func rows() -> [String: String] { Dictionary(uniqueKeysWithValues: controller.playbackStats()) }
+            check(rows().isEmpty, "info never reads an unpresented mount")
+            fake.bufferedPosition = 8.5
+            fake.onFirstFrame?()
+            let live = rows()
+            check(live["Container"] == "Matroska / WebM" && live["Video codec"] == "HEVC"
+                && live["Resolution"] == "3840×2160" && live["Frame rate"] == "23.976 fps",
+                "actual source and timing reach the readout")
+            check(live["Input range"] == "Dolby Vision" && live["Renderer range"] == "HDR10"
+                && live["Video decoder"] == "VideoToolbox HEVC (HW)" && live["Display buffer"] == "P010 (x420)",
+                "a sample-buffer route can use hardware and change range before display")
+            check(live["Audio codec"] == "TrueHD" && live["Audio format"] == "8ch · 7.1 · 44.1 kHz"
+                && live["Audio pipeline"] == "TrueHD → FLAC bridge" && live["Passthrough"] == nil,
+                "track zero, native sample rate and bridge delivery remain distinct")
+            check(live["Dropped"] == "0 total" && live["Stream bitrate"] == "18.25 Mbps"
+                && live["Buffer"] == "8.5 s ahead", "real zero drops survive the telemetry boundary")
+            fake.videoRoute = "remoteBypass"
+            fake.bufferedPosition = 500; fake.currentTime = 8
+            check(rows()["Video decoder"] == nil && rows()["Indicated bitrate"] == "18.25 Mbps"
+                && rows()["Stream bitrate"] == nil && rows()["Buffer"] == nil,
+                "native HLS does not prove decoder mode, measured rate or a continuous buffer")
+            fake.videoRoute = "loopback"
+            fake.playbackReadings["contiguousBuffer"] = 2.0
+            check(rows()["Video decoder"] == nil && rows()["Stream bitrate"] == "18.25 Mbps"
+                && rows()["Buffer"] == "2.0 s ahead", "native remux only uses the current loaded range")
+            fake.isSeeking = true
+            check(rows()["Buffer"] == nil, "in-flight seeks hide old native buffer readings")
+            fake.videoRoute = "software"
+            check(rows()["Buffer"] == nil, "in-flight seeks hide old packet cache readings")
+            fake.isSeeking = false
+            fake.playbackReadings["audioID"] = 2
+            fake.videoDecoder = "https://example.invalid/secret"; fake.audioDecoder = "user@example.invalid"
+            fake.playbackReadings["container"] = "/Users/secret"
+            fake.playbackReadings["bitrateMbps"] = Double.nan
+            check(rows()["Audio format"] == "8ch" && rows()["Stream bitrate"] == nil
+                && !rows().values.joined().contains("secret") && !rows().values.joined().contains("@"),
+                "mismatched selection, untrusted strings and invalid metrics never leak")
+            fake.audioDelivery = "droppedNoPipeline"; fake.activeAudioTrackID = nil
+            check(rows()["Audio codec"] == nil && rows()["Delivery"] == "No audio pipeline",
+                "a missing decoder cannot advertise a rendered track")
+            controller.invalidateLoadToken()
+            check(rows().isEmpty, "old engine rows retire synchronously")
         }
         do {
             let (controller, fake) = fresh()

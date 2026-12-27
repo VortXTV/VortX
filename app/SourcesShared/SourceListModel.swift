@@ -583,7 +583,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     }
 
     /// Intermediate replies share a window of about four rebuilds per second.
-    /// The first rows and final ordinary reply can each wake ranking once outside it.
+    /// First rows and contributor settlement can wake ranking outside it.
     private static let coalesceMs = 250
 
     /// Wire the model to its per-screen sources and start the coalesced rebuild pipeline. Idempotent:
@@ -627,12 +627,6 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             core.streamsEpochPublisher.map { _ in () }.eraseToAnyPublisher(),      // ready-stream set really changed
             core.$addons.map { _ in () }.eraseToAnyPublisher(),            // add-on installed/removed (tombstones)
             DebridKeys.shared.objectWillChange.receive(on: DispatchQueue.main).eraseToAnyPublisher(),
-            torbox.$streams.map { _ in () }.eraseToAnyPublisher(),         // TorBox search results replaced
-            torbox.$settlementEpoch.map { _ in () }.eraseToAnyPublisher(), // including empty/error terminal result
-            singularity.$streams.map { _ in () }.eraseToAnyPublisher(),    // Singularity pool results replaced
-            singularity.$settlementEpoch.map { _ in () }.eraseToAnyPublisher(),
-            mediaServers.$groups.map { _ in () }.eraseToAnyPublisher(),    // media-server direct-play groups replaced
-            mediaServers.$settlementEpoch.map { _ in () }.eraseToAnyPublisher(),
             debridCache.$cachedHashes.map { _ in () }.eraseToAnyPublisher(), // cache awareness re-ranks
             trigger.eraseToAnyPublisher(),                                 // context change / manual nudge
             // A usenet release remembered dead or played re-orders and re-labels rows. The memory posts on the
@@ -646,10 +640,21 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 .receive(on: DispatchQueue.main)
                 .map { (_: Notification) -> Void in () }.eraseToAnyPublisher(),
         ]
-        if let jsProvider {
-            events.append(jsProvider.$groups.map { _ in () }.eraseToAnyPublisher())         // JS provider groups replaced
-            events.append(jsProvider.$settlementEpoch.map { _ in () }.eraseToAnyPublisher()) // including empty/error terminal
+        // Server and community groups can be selectable before the last add-on answers.
+        // Keep incremental replies throttled, but wake the same ranker on first rows and
+        // settlement changes (including empty or failed replies). Combine near-simultaneous
+        // changes after @Published's willSet, so the ranker reads one current snapshot.
+        var auxiliaryMilestones: [AnyPublisher<Void, Never>] = []
+        func observeContributor<Row>(_ rows: Published<[Row]>.Publisher, settlement: Published<Int>.Publisher) {
+            events.append(rows.map { _ in () }.eraseToAnyPublisher())
+            auxiliaryMilestones.append(rows.map { !$0.isEmpty }.removeDuplicates().dropFirst()
+                .filter { $0 }.map { _ in () }.eraseToAnyPublisher())
+            auxiliaryMilestones.append(settlement.dropFirst().map { _ in () }.eraseToAnyPublisher())
         }
+        observeContributor(torbox.$streams, settlement: torbox.$settlementEpoch)
+        observeContributor(singularity.$streams, settlement: singularity.$settlementEpoch)
+        observeContributor(mediaServers.$groups, settlement: mediaServers.$settlementEpoch)
+        if let jsProvider { observeContributor(jsProvider.$groups, settlement: jsProvider.$settlementEpoch) }
         // Bind paints the current snapshot. Wake the normal rank on either rising edge,
         // even when the last add-on returns no rows. Never infer settlement here.
         let streamMilestones = core.streamsEpochPublisher
@@ -669,7 +674,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             .map { _ in () }
         Publishers.MergeMany(events)
             .throttle(for: .milliseconds(Self.coalesceMs), scheduler: DispatchQueue.main, latest: true)
-            .merge(with: streamMilestones)
+            .merge(with: streamMilestones, Publishers.MergeMany(auxiliaryMilestones)
+                .debounce(for: .milliseconds(4), scheduler: DispatchQueue.main))
             .sink { [weak self] in MainActor.assumeIsolated { self?.rebuild() } }
             .store(in: &subscriptions)
         // Paint immediately on first bind (back-navigation can arrive with streams already resident).
@@ -1114,7 +1120,6 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 } else {
                     publicationOwner.earlyWatch = nil
                 }
-                // Only the first rows and final ordinary reply bypass the 250 ms window.
                 VXProbe.log("sing", "merged rebuild inst=\(publicationOwner.instanceID) meta=\(metaToken) groups=\(ranked.count) streams=\(streamCount) torbox=\(torboxStreams.count) singularity=\(singularityStreams.count) gen=\(gen)")
                 publicationOwner.publishedGroups = ranked
                 publicationOwner.installQuickFilterIndex(quickFilterIndex)

@@ -890,6 +890,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     private var badgeMetadataRevision: UInt64 = 0
     private var badgeVideoRange: PlaybackMetadataFacts.DynamicRange = .unknown
     private var badgeNativeAudioChannels = 0
+    private var infoFormat = AVPlaybackInfo.Format()
     private var subTracks: [MPVTrack] = []
     /// Source-container audio identities published by the active remux. Unlike AVMediaSelection options these
     /// IDs survive replacement mounts and include every deliverable track without spawning parallel muxers.
@@ -5087,6 +5088,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         if badgeMetadataRevision < UInt64.max { badgeMetadataRevision += 1 }
         badgeMetadataAttempted = false; badgeMetadataItem = nil; badgeMetadataSelection = nil
         badgeVideoRange = .unknown; badgeNativeAudioChannels = 0
+        infoFormat = .init()
     }
 
     /// Owned KVO events invalidate both successful and unavailable samples. No self-published retry loop.
@@ -5134,6 +5136,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     && self.audioGroup.flatMap({ item.currentMediaSelection.selectedMediaOption(in: $0) }) === selection
                     && self.selectedRemuxAudioSourceIndex == sourceAudioIndex
             }
+            var info = AVPlaybackInfo.Format(sourceAudioIndex: sourceAudioIndex)
             var range = self.badgeVideoRange
             let enabledVideo = item.tracks.filter {
                 $0.isEnabled && $0.assetTrack?.mediaType == .video
@@ -5143,6 +5146,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             guard current() else { return }
             for track in video {
                 let formats = (try? await track.load(.formatDescriptions)) ?? []
+                guard current() else { return }
+                info.readVideo(formats)
+                info.frameRate = (try? await track.load(.nominalFrameRate)).map(Double.init)
                 guard current() else { return }
                 let ranges = Set(formats.map { format -> String in
                     let codec = CMFormatDescriptionGetMediaSubType(format)
@@ -5172,12 +5178,16 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             if audio.count == 1, let track = audio.first?.assetTrack {
                 let formats = (try? await track.load(.formatDescriptions)) ?? []
                 guard current() else { return }
+                info.readAudio(formats)
                 let counts = Set(formats.map {
                     CMAudioFormatDescriptionGetStreamBasicDescription($0).map { Int($0.pointee.mChannelsPerFrame) } ?? 0
                 })
                 if counts.count == 1, let count = counts.first, (1...64).contains(count) { channels = count }
             }
             guard current() else { return }
+            // A default SDR display request does not prove the stream is SDR.
+            if range != .unknown, range != .sdr { info.range = range }
+            self.infoFormat = info
             self.badgeVideoRange = range; self.badgeNativeAudioChannels = channels
             self.badgeMetadataTask = nil
             // Through the topology gate: readyToPlay starts this load before the audio and subtitle groups
@@ -5193,24 +5203,67 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// for an HLS asset, which reports no AVAssetTrack objects), which the fingerprint tolerates and rebuilds.
     func containerFrameRate() -> Double { containerFPS }
 
-    /// Live playback stats from AVFoundation's access log (the only per-stream telemetry AVPlayer exposes):
-    /// the negotiated + observed bitrates and the indicated resolution. Empty before playback or when the log
-    /// has no events yet.
+    /// Current-item evidence is available even for local assets with no access log.
     func playbackStats() -> [(String, String)] {
-        guard let event = item?.accessLog()?.events.last else { return [] }
-        var rows: [(String, String)] = []
-        let h = Int(item?.presentationSize.height ?? 0)
-        if h > 0 { rows.append(("Resolution", "\(Int(item?.presentationSize.width ?? 0))×\(h)")) }
-        if event.indicatedBitrate > 0 { rows.append(("Stream bitrate", bitrateString(event.indicatedBitrate))) }
-        if event.observedBitrate > 0 { rows.append(("Observed bitrate", bitrateString(event.observedBitrate))) }
-        if event.numberOfStalls > 0 { rows.append(("Stalls", "\(event.numberOfStalls)")) }
+        guard activeLoadToken != nil, let item, player.currentItem === item,
+              nativeMediaAdmission?() != false else { return [] }
+        var rows = [("Player", "AVPlayer")]
+        func add(_ name: String, _ value: String?) {
+            if let value { rows.append((name, value)) }
+        }
+        let selection = audioGroup.flatMap { item.currentMediaSelection.selectedMediaOption(in: $0) }
+        let current = badgeMetadataItem === item && badgeMetadataSelection === selection
+            && infoFormat.sourceAudioIndex == selectedRemuxAudioSourceIndex
+        let format = current ? infoFormat : AVPlaybackInfo.Format()
+        let signaling = remuxHLSServer?.signaling
+        if remuxHLSServer != nil || remuxRemoteMount != nil { add("Container", "HLS · fMP4") }
+        else if isRemuxMounted { add("Container", "fMP4") }
+        if let width = Int(exactly: item.presentationSize.width), let height = Int(exactly: item.presentationSize.height) {
+            add("Resolution", PlaybackInfo.resolution(width, height))
+        }
+        let signaledCodec = signaling?.videoCodec.split(separator: ".").first.map(String.init)
+        add("Video codec", PlaybackInfo.videoCodec(format.videoCodec ?? signaledCodec))
+        add("Frame rate", PlaybackInfo.fps(format.frameRate) ?? PlaybackInfo.fps(signaling?.fps)
+            ?? PlaybackInfo.fps(remuxRemoteMount?.authoritativeFrameRate))
+        let playingRates = item.tracks.filter { $0.isEnabled && $0.currentVideoFrameRate > 0 }
+        if playingRates.count == 1 {
+            add("Measured FPS", PlaybackInfo.fps(Double(playingRates[0].currentVideoFrameRate)))
+        }
+        add("Input range", PlaybackInfo.range(format.range.rawValue))
+        if let selectedRemuxAudioSourceIndex,
+           let source = remuxSourceAudioTracks.first(where: { $0.sourceIndex == selectedRemuxAudioSourceIndex }) {
+            if source.delivery == .transcode {
+                let input = [PlaybackInfo.audioCodec(source.codec),
+                             PlaybackInfo.audioFormat(channels: source.channels, rate: nil)].compactMap { $0 }
+                if !input.isEmpty { add("Source audio", input.joined(separator: " · ")) }
+                add("Delivery", String(localized: "Transcoded for AVPlayer"))
+            } else if source.delivery == .streamCopy {
+                add("Delivery", String(localized: "Stream copy to AVPlayer"))
+            }
+            let produced = source.outputCodec ?? (source.delivery == .transcode ? nil : source.codec)
+            add("Audio codec", PlaybackInfo.audioCodec(format.audioCodec ?? produced))
+            add("Audio format", PlaybackInfo.audioFormat(channels: format.channels ?? source.activeChannels,
+                layout: format.layout, rate: format.sampleRate))
+        } else if audioGroup == nil || selection != nil {
+            let subtypes = selection?.mediaSubTypes ?? []
+            let selected = subtypes.count == 1 ? AVPlaybackInfo.fourCC(subtypes[0].uint32Value) : nil
+            add("Audio codec", PlaybackInfo.audioCodec(format.audioCodec ?? selected))
+            add("Audio format", PlaybackInfo.audioFormat(channels: format.channels,
+                layout: format.layout, rate: format.sampleRate))
+        }
+        let events = item.accessLog()?.events ?? []
+        add("Indicated bitrate", PlaybackInfo.bitrate(events.last?.indicatedBitrate))
+        add("Transfer rate", PlaybackInfo.bitrate(events.last?.observedBitrate))
+        if let count = AVPlaybackInfo.sum(events.map(\.numberOfDroppedVideoFrames)) { add("Dropped", "\(count) total") }
+        if let count = AVPlaybackInfo.sum(events.map(\.numberOfStalls)) { add("Stalls", String(count)) }
+        let ahead = AVPlaybackInfo.bufferAhead(at: item.currentTime().seconds, ranges: item.loadedTimeRanges.map {
+            let range = $0.timeRangeValue
+            return (range.start.seconds, range.end.seconds)
+        })
+        add("Buffer", PlaybackInfo.buffer(ahead))
+        if player.rate.isFinite, player.rate > 0, player.rate != 1 { add("Speed", "\(player.rate.formatted())×") }
+        if player.isExternalPlaybackActive { add("Output route", String(localized: "External playback")) }
         return rows
-    }
-
-    private func bitrateString(_ bitsPerSecond: Double) -> String {
-        bitsPerSecond >= 1_000_000
-            ? String(format: "%.1f Mbps", bitsPerSecond / 1_000_000)
-            : String(format: "%.0f kbps", bitsPerSecond / 1_000)
     }
 
     /// The codec four-char-code of the selected audible option, lowercased to read like the libmpv codec

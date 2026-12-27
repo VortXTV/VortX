@@ -613,8 +613,21 @@ fn mpv_stop() {
 
 /// The player's current state (`playing` / `idle` / `failed` + reason), for the overlay's state line.
 #[tauri::command]
-fn mpv_status() -> player::PlayerState {
-    player::status()
+async fn mpv_status(details_for: Option<String>) -> serde_json::Value {
+    // Ordinary status checks stay cheap, including on clients without an info panel.
+    if let Some(session) = details_for {
+        if matches!(player::status(), player::PlayerState::Playing) {
+            let sample = tauri::async_runtime::spawn_blocking(move || {
+                player::details_for(&session).map(|details| {
+                    serde_json::json!({"state":"playing", "sessionId":session, "details":details})
+                })
+            });
+            if let Ok(Some(reply)) = sample.await {
+                return reply;
+            }
+        }
+    }
+    serde_json::json!(player::status())
 }
 
 /// Resolve the main window's native handle for mpv embedding (`--wid`): the X11 `Window` / Win32

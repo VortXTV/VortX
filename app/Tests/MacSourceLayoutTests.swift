@@ -43,6 +43,49 @@ enum MacSourceLayoutTests {
                 precondition(line.greenComponent > 0.4, "Missing separator in source render")
             }
         }
+        let suite = "MacSourceLayoutTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "vortx.streams.compactLabels")
+        let profiles = ProfileStore.shared
+        let id = UUID()
+        let viewer = SourceBadgeViewer(profile: id.uuidString, prefix: SourceBadgeChoice.ownerPrefix("one"), epoch: 4)
+        profiles.active = .init(id: id, isKids: false)
+        profiles.sourceBadgeViewer = viewer
+        let visit = profiles.editableBadgeVisit!
+        let facts = SourceRowFacts(quality: "4K", pills: ["DV", "CAM"],
+            facts: ["WEB", "HEVC", "8.3 GB"], showsCached: true, languageCodes: [], flavorTags: [], size: "8.3 GB")
+        let stream = try! JSONDecoder().decode(CoreStream.self, from: Data(#"{"name":"Example"}"#.utf8))
+        var previous: SourceBadgePack?
+        for style in SourceBadgeChoice.styles {
+            var layout = SourceBadgeLayout.preset(.technical)
+            layout.toggle("range")
+            let pack = SourceBadgePack(choice: .init(style: style), layout: layout)
+            precondition(SourceBadgePack.replace(pack, expected: previous, visit: visit, current: profiles.editableBadgeVisit, defaults: defaults))
+            previous = pack
+            let badges = PlayerSourceBadges(style: PlayerSourceBadges.Style(defaults: defaults), name: "Example", facts: facts, stream: stream,
+                                            summary: "Dolby Vision")!
+            precondition(badges.showsDetails && badges.sample?.badges.map(\.spec.id) == [
+                "cached.cached", "warning.cam", "quality.4k", "codec.hevc", "source.web", "size"
+            ], "Player uses the saved order for \(style)")
+            precondition(badges.spoken?.contains("Dolby Vision") == false && badges.spoken?.contains("Unavailable") == true,
+                         "Hidden detail stays out of VoiceOver, release stays in")
+            let compact = paint(badges.line, width: 240)
+            precondition(compact.pixelsHigh > wide.pixelsHigh)
+            profiles.active = .init(id: id, isKids: true)
+            precondition(!badges.showsDetails && badges.spoken == nil && PlayerSourceBadges.Style(defaults: defaults) == nil)
+            profiles.active = .init(id: id, isKids: false)
+            profiles.needsPicker = true
+            precondition(!badges.showsDetails && profiles.editableBadgeVisit == nil)
+            profiles.needsPicker = false
+            profiles.pinChallenge = profiles.active
+            precondition(!badges.showsDetails && profiles.editableBadgeVisit == nil)
+            profiles.pinChallenge = nil
+            profiles.sourceBadgeViewer = SourceBadgeViewer(profile: id.uuidString, prefix: viewer.prefix, epoch: 5)
+            precondition(!badges.showsDetails && badges.spoken == nil)
+            profiles.sourceBadgeViewer = viewer
+        }
+        print("PASS real player badge rendering, spoken order, child, picker, PIN and account switch")
         print("PASS full-width and wrapped Mac badge rows, including fractional placement and following content")
     }
 }

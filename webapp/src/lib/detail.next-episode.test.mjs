@@ -11,7 +11,7 @@ import { createFakeDom } from "./fixtures/fakeDom.mjs";
 // ranking and actions; only transport, storage and the video sink are fixtures.
 const mocks = {
   "../lib/addon": `export const fetchMeta=(a,t,id)=>globalThis.detailFixture.meta(id);
-    export const fetchStreams=(a,t,id,listing)=>globalThis.detailFixture.fetchStreams(id,listing);
+    export const fetchStreams=(a,t,id,listing)=>globalThis.detailFixture.fetchStreams(id,listing,a);
     export const fetchSimilar=async()=>[]; export const fetchSubtitles=async(...args)=>globalThis.detailFixture.subtitles?.(...args)??[];`,
   "../lib/player": `export const play=async(url,title,options)=>{const f=globalThis.detailFixture;f.token++;f.open=true;f.played.push({url,title,options});f.onPlay?.();};
     export const currentPlayToken=()=>globalThis.detailFixture.token; export const setSkipSegments=()=>{globalThis.detailFixture.skipDeliveries++;};
@@ -20,7 +20,7 @@ const mocks = {
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
   "../lib/store": `export const installedUrls=()=>globalThis.detailFixture?.installed ?? [];
     export const captureProgressAdmission=()=>{const scope=globalThis.detailFixture.account;return ()=>scope===globalThis.detailFixture.account};
-    export const cwPosition=()=>0; export const completedEpisodeIds=()=>new Set(); export const cwProgressForEpisodes=ids=>ids.map(()=>0); export const cwResumeId=()=>null;
+    export const cwPosition=()=>0; export const completedMovieIds=()=>null; export const completedEpisodeIds=()=>new Set(); export const cwProgressForEpisodes=ids=>ids.map(()=>0); export const cwResumeId=()=>null;
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
@@ -1320,4 +1320,197 @@ test("a waiting video cannot outlive the account, original choice or a late chan
   assert.equal(await start.onPreloadNextEpisode(), null);
   f.account = "different";
   assert.equal(candidate.current(), false);
+});
+
+const newsBase = "https://news.invalid/manifest.json";
+const otherBase = "https://other.invalid/manifest.json";
+function newsFile(id, route, changes = {}) {
+  const filename = "Harbour.S01E0" + id.at(-1) + ".1080p.English.mp4";
+  return {
+    url: "https://media.invalid/" + route, name: "Usenet 1080p English",
+    behaviorHints: { filename, bingeGroup: "original", videoSize: 1_234_567_890, videoHash: "abcdef0123456789" },
+    ...changes,
+  };
+}
+async function openNews(t, list) {
+  const f = fixture(list);
+  f.installed = [newsBase, otherBase];
+  localStorage.setItem("vortx.web.addons.v1", JSON.stringify(f.installed));
+  t.after(() => { closeDetail(); localStorage.removeItem("vortx.web.addons.v1"); });
+  const read = f.fetchStreams;
+  f.providers = [];
+  f.fetchStreams = (id, listing, providers) => {
+    if (listing.refind) f.providers.push(providers.map(row => row.transportUrl));
+    return read(id, listing);
+  };
+  await openDetail(newHost(), f.installed.map((transportUrl, i) => ({
+    transportUrl, manifest: { id: "news" + i, name: "News", resources: ["stream"] },
+  })), "series", series.id);
+  await action("open-episode", { videoId: "tt7:1:1" }); await flush();
+  await action("play-best");
+  return f;
+}
+const retryNews = (options, floor = 1080, signal = new AbortController().signal) =>
+  options.usenetRecovery.next(floor, signal, () => true);
+
+test("direct Usenet retries only this installed release and file, then re-finds its signed link once", async t => {
+  const id = "tt7:1:1", original = newsFile(id, "edge-a?token=old");
+  const mirror = newsFile(id, "edge-b"), fresh = newsFile(id, "edge-a?token=new");
+  const badHint = fields => newsFile(id, "bad", { behaviorHints: { ...original.behaviorHints, ...fields } });
+  let reads = 0;
+  const f = await openNews(t, () => ++reads === 1 ? [
+    addon(newsBase, original, newsFile(id, "edge-a?token=alias"), badHint({ filename: "Harbour.S01E02.1080p.English.mp4" }),
+      badHint({ videoSize: 1 }), badHint({ videoHash: "aaaabbbbccccdddd" }), badHint({ bingeGroup: "different" }),
+      newsFile(id, "different", { name: "Direct 1080p English" }), newsFile(id, "edge-b", { drm: true }),
+      newsFile(id, "item.nzb"), newsFile(id, "list.m3u8"), newsFile(id, "extra", { nzbUrl: "https://index.invalid/item" }),
+      newsFile(id, "S01E02/other"), newsFile(id, "foreign", { name: "Usenet 1080p Hindi" }),
+      newsFile(id, "low", { name: "Usenet 720p English" }), newsFile(id, "queued", { name: "Usenet uncached" }),
+      newsFile(id, "torrent", { url: undefined, infoHash: "a".repeat(40) }), mirror, { ...mirror }),
+    addon(otherBase, newsFile(id, "other-edge")),
+  ] : [addon(newsBase, original, mirror, fresh)]);
+  const { url, options } = f.played[0];
+  assert.equal(url, original.url);
+  assert.ok(options.usenetRecovery);
+  assert.equal(await retryNews(options), mirror.url);
+  assert.deepEqual(f.refreshes, [], "no provider read while a safe mirror remains");
+  assert.equal(await retryNews(options), fresh.url);
+  assert.equal(options.sourceFacts.get(fresh.url).resolution, 1080);
+  assert.equal(await retryNews(options), null);
+  assert.deepEqual(f.refreshes, [id]);
+  assert.deepEqual(f.providers, [[newsBase]]);
+  assert.equal(f.played.length, 1, "recovery chooses a URL without opening it");
+});
+
+test("prepared Usenet Next lists early without opening media and can repair only the admitted episode", async t => {
+  const next = "tt7:1:2";
+  let reads = 0;
+  const f = await openNews(t, id => [addon(newsBase, newsFile(id, id === next && ++reads > 1 ? "renewed" : id))]);
+  firstFrame(f, 0, 1920, 1080);
+  const options = f.played[0].options;
+  assert.equal(await options.onPreloadNextEpisode(), null);
+  assert.equal(f.calls(next), 1);
+  assert.deepEqual(f.refreshes, []);
+  options.onNextEpisode(); await flush();
+  assert.equal(f.played.length, 2);
+  const incoming = f.played[1].options;
+  assert.equal(incoming.item.resumeId, next);
+  assert.equal(incoming.continuity.minimumHeight, 1080);
+  assert.equal(await retryNews(incoming), newsFile(next, "renewed").url);
+  assert.deepEqual(f.refreshes, [next]);
+  assert.deepEqual(f.providers, [[newsBase]]);
+});
+
+test("a Next miss that already re-found the listing gets no second refresh on media failure", async t => {
+  const next = "tt7:1:2";
+  let reads = 0;
+  const f = await openNews(t, id => [addon(newsBase, ...(id === next && ++reads === 1 ? [] : [newsFile(id, id)]))]);
+  firstFrame(f, 0, 1920, 1080);
+  f.played[0].options.onNextEpisode(); await flush(); await flush();
+  assert.deepEqual(f.refreshes, [next]);
+  assert.equal(await retryNews(f.played[1].options), null);
+  assert.deepEqual(f.refreshes, [next]);
+});
+
+test("direct Usenet recovery is bounded and considers decoded height even before the next frame", async t => {
+  const f = await openNews(t, id => [addon(newsBase, ...Array.from({ length: 10 }, (_, i) => newsFile(id, "file-" + i)))]);
+  const options = f.played[0].options;
+  for (let i = 1; i <= 3; i++) assert.equal(await retryNews(options), "https://media.invalid/file-" + i);
+  assert.equal(await retryNews(options), null);
+  assert.deepEqual(f.refreshes, []);
+  await action("play-best");
+  assert.equal(await retryNews(f.played[1].options, 2160), null);
+  assert.deepEqual(f.refreshes, ["tt7:1:1"]);
+});
+
+test("a deferred Usenet response cannot outlive the exact selection, installation, profile or permission", async t => {
+  for (const retire of ["selection", "provider", "account", "setting", "abort", "close", "file"]) {
+    const reply = deferred();
+    let reads = 0;
+    const selected = newsFile("tt7:1:1", "expired");
+    const f = await openNews(t, id => id.endsWith(":2") ? [] : ++reads === 1 ? [addon(newsBase, selected)] : reply.promise);
+    const controller = new AbortController();
+    const pending = retryNews(f.played[0].options, 1080, controller.signal);
+    assert.equal(reads, 2);
+    if (retire === "selection") await action("open-episode", { videoId: "tt7:1:2" });
+    if (retire === "provider") f.installed = [];
+    if (retire === "account") f.account++;
+    if (retire === "setting") f.checksRetired = true;
+    if (retire === "abort") controller.abort();
+    if (retire === "close") closePlayer();
+    if (retire === "file") selected.behaviorHints.filename = "Another.mp4";
+    reply.resolve([addon(newsBase, newsFile("tt7:1:1", "replacement"))]);
+    assert.equal(await pending, null, retire);
+    closeDetail(); await flush();
+  }
+});
+
+test("Usenet never changes a file selector, even if the listing repeats the same strong file hints", async t => {
+  const id = "tt7:1:1", selected = newsFile(id, "media?file=2&token=old");
+  const fresh = newsFile(id, "media?token=new&file=2");
+  let reads = 0;
+  const f = await openNews(t, () => [addon(newsBase, ...(++reads === 1 ? [
+    selected, newsFile(id, "media?token=old&file=2"), newsFile(id, "media?file=3&token=another"),
+  ] : [selected, fresh]))]);
+  assert.equal(await retryNews(f.played[0].options), fresh.url);
+  assert.deepEqual(f.refreshes, [id]);
+});
+
+test("filename-only Usenet can renew a signed route but cannot try a different file or route", async t => {
+  const id = "tt7:1:1";
+  const file = route => newsFile(id, route, { behaviorHints: { filename: "Harbour.S01E01.1080p.mp4", bingeGroup: "original" } });
+  const first = file("original?token=old");
+  let reads = 0;
+  const f = await openNews(t, () => [addon(newsBase, ...(++reads === 1 ? [first, file("other")] :
+    [first, file("other"), file("original?token=new")]))]);
+  assert.equal(await retryNews(f.played[0].options), file("original?token=new").url);
+  assert.deepEqual(f.refreshes, [id]);
+});
+
+test("an add-on's newspaper marker never triggers a speculative media load", async t => {
+  const f = await openNews(t, id => [addon(newsBase, newsFile(id, id, { name: "📰 1080p English" }))]);
+  firstFrame(f, 0, 1920, 1080);
+  assert.equal(await f.played[0].options.onPreloadNextEpisode(), null);
+  assert.equal(f.calls("tt7:1:2"), 1);
+});
+
+test("changing an episode ID in place cannot retarget a pending Usenet recovery", async t => {
+  const pending = deferred();
+  let reads = 0;
+  const f = await openNews(t, id => ++reads === 1 ? [addon(newsBase, newsFile(id, id))] : pending.promise);
+  const options = f.played[0].options;
+  const retry = retryNews(options);
+  const episode = options.browse.episode;
+  const original = episode.id;
+  try {
+    episode.id = "new-id";
+    pending.resolve([addon(newsBase, newsFile(original, "renewed"))]);
+    assert.equal(await retry, null);
+  } finally { episode.id = original; }
+});
+
+test("a repaired Next episode cannot reopen the previous episode's URL under new labels", async t => {
+  const next = "tt7:1:2";
+  const f = await openNews(t, id => [addon(newsBase, ...(id === next ?
+    [newsFile(id, "two"), newsFile(id, "one"), newsFile(id, "two-mirror")] : [newsFile(id, "one")]))]);
+  firstFrame(f, 0, 1920, 1080);
+  f.played[0].options.onNextEpisode(); await flush();
+  assert.equal(f.played[1].url, newsFile(next, "two").url);
+  assert.equal(await retryNews(f.played[1].options), newsFile(next, "two-mirror").url);
+  assert.deepEqual(f.refreshes, []);
+});
+
+test("TV movie playback can recover a direct Usenet file without opting in to a lower picture", async t => {
+  document.documentElement.classList.add("tv");
+  t.after(() => { document.documentElement.classList.remove("tv"); closeDetail(); });
+  const file = route => newsFile("film", route, {
+    behaviorHints: { filename: "Harbour.2026.1080p.English.mp4", bingeGroup: "original", videoSize: 1_234_567_890 },
+  });
+  const f = fixture(() => [addon(newsBase, file("film"), file("film-mirror"))]);
+  f.meta = async id => ({ type: "movie", name: "Harbour", id });
+  await openDetail(newHost(), [], "movie", "tt9"); await flush();
+  await action("play-best");
+  const options = f.played[0].options;
+  assert.equal(options.continuity.reviewLower, undefined);
+  assert.equal(await retryNews(options), file("film-mirror").url);
+  assert.deepEqual(f.refreshes, []);
 });

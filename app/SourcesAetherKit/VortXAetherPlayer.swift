@@ -382,6 +382,40 @@ public final class VortXAetherPlayer {
     public var mediaChapters: [[String: Any]] {
         engine.mediaChapters.map { ["title": $0.name, "start": $0.startSeconds] }
     }
+    /// Read the engine's existing snapshot only on demand. Keep filenames, track
+    /// titles, user preferences and network identifiers out of the runtime boundary.
+    var playbackReadings: [String: Any] {
+        var result: [String: Any] = [:]
+        result["container"] = engine.sourceContainerFormat
+        result["videoCodec"] = engine.sourceVideoCodecName
+        if let decoded = engine.decodedVideoFormat {
+            result["pixels"] = decoded.frame.pixelFormat
+            result["pixelBuffer"] = decoded.pixelBufferFormat
+        }
+        if let id = engine.activeAudioTrackIndex, let audio = engine.audioTracks.first(where: { $0.id == id }) {
+            result["audioID"] = id
+            result["layout"] = audio.channelLayout
+            result["sampleRate"] = audio.sampleRate
+        }
+        if let live = engine.liveTelemetry {
+            result["observedFPS"] = live.observedFps
+            result["bitrateMbps"] = live.instantBitrateMbps
+            result["dropped"] = live.droppedFrameCount
+        }
+        // A later loaded range may be separated from the playhead by a gap.
+        // Only use the range covering this item’s actual presentation time.
+        if !engine.isSeeking, let native = engine.currentAVPlayer, let item = engine.currentAVPlayerItem,
+           native.currentItem === item {
+            let now = item.currentTime().seconds
+            result["contiguousBuffer"] = item.loadedTimeRanges.compactMap { value -> Double? in
+                let range = value.timeRangeValue
+                let start = range.start.seconds, end = range.end.seconds
+                guard start.isFinite, end.isFinite, start <= now, now <= end else { return nil }
+                return end - now
+            }.max()
+        }
+        return result
+    }
     public var videoFormat: String { String(describing: engine.videoFormat) }
     public var sourceVideoFormat: String { String(describing: engine.sourceVideoFormat) }
     public var sourceDolbyVisionProfile: Int? { engine.sourceDVProfile }

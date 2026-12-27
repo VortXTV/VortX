@@ -43,7 +43,9 @@ import coil3.compose.AsyncImage
 import com.vortx.android.VortXApplication
 import com.vortx.android.catalog.AddonSimilarClient
 import com.vortx.android.catalog.CollectionClient
+import com.vortx.android.catalog.FilmWatchOrders
 import com.vortx.android.catalog.SimilarClient
+import com.vortx.android.catalog.collection
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.model.*
 import com.vortx.android.person.TMDBPersonClient
@@ -141,33 +143,50 @@ private suspend fun <T> optional(block: suspend () -> T): T? = try {
     null
 }
 
+/** Only inputs that can affect a provider result belong in this key. */
+internal data class PlayerBrowseQuery(
+    val id: String,
+    val routeId: String,
+    val type: MediaType,
+    val name: String,
+    val genres: List<String>,
+    val guide: FilmWatchOrders.Match?,
+) {
+    val key = PlayerBrowseText.catalog(id, type) ?: PlayerBrowseText.catalog(routeId, type)
+}
+
+internal fun MetaDetail.browseQuery(routeId: String) = PlayerBrowseQuery(
+    id, routeId, type, name, genres,
+    if (type == MediaType.MOVIE) filmGuide?.forRoute(routeId)?.copy(completed = emptySet()) else null,
+)
+
 private suspend fun titles(
-    detail: MetaDetail,
-    routeId: String,
+    query: PlayerBrowseQuery,
     current: () -> Boolean,
     publish: (PlayerBrowseTitles) -> Unit,
 ) = coroutineScope {
-    val type = detail.type
-    val key = PlayerBrowseText.catalog(detail.id, type) ?: PlayerBrowseText.catalog(routeId, type)
-        ?: return@coroutineScope publish(PlayerBrowseTitles(loading = false))
-    val imdb = optional { TMDBPersonClient.imdbId(key, type) }?.takeIf { it.matches(Regex("tt[0-9]{5,12}")) }
+    val (id, routeId, type, name, genres, guide) = query
+    val key = query.key ?: return@coroutineScope publish(PlayerBrowseTitles(loading = false))
+    val imdb = guide?.current?.imdb ?: optional { TMDBPersonClient.imdbId(key, type) }?.takeIf { it.matches(Regex("tt[0-9]{5,12}")) }
     ensureActive()
     if (!current()) return@coroutineScope
     val recommendations = async {
         if (imdb == null) emptyList() else optional { SimilarClient.similar(imdb, type) }.orEmpty()
     }
     val genre = async {
-        if (detail.genres.isEmpty()) emptyList()
-        else optional { AddonSimilarClient.genreSimilar(type, imdb ?: key, detail.genres, detail.name) }.orEmpty()
+        if (genres.isEmpty()) emptyList()
+        else optional { AddonSimilarClient.genreSimilar(type, imdb ?: key, genres, name) }.orEmpty()
     }
-    val collection = if (imdb != null && type == MediaType.MOVIE) {
+    val collection = if (guide == null && imdb != null && type == MediaType.MOVIE) {
         optional { CollectionClient.collection(imdb, false) }?.takeIf { group ->
             group.parts.size > 1 && group.parts.any { it.id == group.currentPartId }
         }
     } else null
-    val excluded = setOfNotNull(key, imdb, detail.id, routeId, PlayerBrowseText.catalog(routeId, type))
+    val excluded = setOfNotNull(key, imdb, id, routeId, PlayerBrowseText.catalog(routeId, type)) +
+        guide?.current?.aliases.orEmpty()
     publishPlayerBrowseTitles(collection, excluded, current, publish) {
-        recommendations.await() + genre.await()
+        val aliases = guide?.aliases.orEmpty()
+        (recommendations.await() + genre.await()).filterNot { it.type == MediaType.MOVIE && it.id in aliases }
     }
 }
 
@@ -215,13 +234,24 @@ internal fun PlayerBrowserSheet(
     val index = remember(detail.videos, playable, selected) {
         PlayerBrowseIndex.build(detail, playable.playbackContext?.videoId, playable.mediaRef, selected)
     }
-    val key = PlayerBrowseText.catalog(detail.id, detail.type) ?: PlayerBrowseText.catalog(original.routeId, detail.type)
-    var extras by remember(detail.id) { mutableStateOf(PlayerBrowseTitles()) }
+    val query = remember(detail, original.routeId) { detail.browseQuery(original.routeId) }
+    val key = query.key
+    var remote by remember(query) { mutableStateOf(PlayerBrowseTitles()) }
     var posters by remember(detail.id) { mutableStateOf(emptyMap<Int, String>()) }
-    LaunchedEffect(detail.id, detail.genres, key) {
-        titles(detail, original.routeId, current = {
-            current() && (original.meta.value as? UiState.Success)?.data?.id == detail.id
-        }) { extras = it }
+    val release by original.releaseOrder.collectAsStateWithLifecycle()
+    // Make the local rail available even if both recommendation providers are slow.
+    // A changed order or checkmark must not cancel and repeat their work.
+    val extras = remember(remote, query, detail.filmGuide, release) {
+        val guide = detail.filmGuide?.takeIf { query.guide != null }
+        if (guide == null) remote else remote.copy(
+            collection = guide.collection(release),
+            resolvedIds = remote.resolvedIds + guide.current.aliases,
+        )
+    }
+    LaunchedEffect(query) {
+        titles(query, current = {
+            current() && (original.meta.value as? UiState.Success)?.data?.browseQuery(original.routeId) == query
+        }) { remote = it }
     }
     LaunchedEffect(key, index.seasons.size > 1) {
         if (key != null && index.seasons.size > 1) {
@@ -285,7 +315,9 @@ internal fun PlayerBrowseDrawer(
     val latestTitle by rememberUpdatedState(onTitle)
     val latestEpisode by rememberUpdatedState(onEpisode)
     val active by rememberUpdatedState(current)
-    val rows = remember(index, extras) { PlayerBrowseRows(index, extras.collection?.parts.orEmpty(), extras.related) }
+    val rows = remember(index, extras) {
+        PlayerBrowseRows(index, extras.collection?.parts.orEmpty(), extras.related, extras.collection?.currentPartId)
+    }
     var deliberate by remember { mutableStateOf<BrowseFocus?>(null) }
     val focus = deliberate?.takeIf(rows::contains) ?: if (tv) rows.initial() else null
     var lastEpisode by remember { mutableStateOf<String?>(null) }
@@ -420,7 +452,8 @@ internal fun PlayerBrowseDrawer(
                         val anchor = index.anchor
                         LaunchedEffect(chosen, anchor, ids) {
                             val i = if (tv && chosen != null) ids.indexOf(chosen.id)
-                                else if (row == BrowseRow.EPISODES && deliberate == null && lastEpisode == null) anchor else -1
+                                else if (row == BrowseRow.EPISODES && deliberate == null && lastEpisode == null) anchor
+                                else if (row == BrowseRow.COLLECTION && deliberate == null) rows.collectionAnchor else -1
                             if (i >= 0) {
                                 val view = horizontal.layoutInfo
                                 val inView = view.visibleItemsInfo.any {
@@ -465,6 +498,7 @@ internal fun PlayerBrowseDrawer(
                                         label = when {
                                             ep != null -> "S" + ep.season + " E" + ep.episode
                                             row == BrowseRow.SEASONS -> "Season " + id
+                                            item?.watched == true -> "✓ " + item.name
                                             else -> item?.name.orEmpty()
                                         }, art = art, tv = tv, episode = ep != null, caption = caption, score = score,
                                         active = (ep != null && id == index.current) ||

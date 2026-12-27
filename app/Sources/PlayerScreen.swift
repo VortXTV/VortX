@@ -2512,7 +2512,7 @@ struct PlayerScreen: View {
             case .subtitleLanguage(_, let label): label
             case .audio: "Audio"
             case .audioSettings: "Audio Settings"; case .video: "Aspect Ratio"
-            case .sources: "Sources"; case .sourceAudio: "Audio"; case .info: "Playback Info"; case .playerSettings: "Player Settings"
+            case .sources: "Sources"; case .sourceAudio: "Audio"; case .info: String(localized: "Playback info"); case .playerSettings: "Player Settings"
             case .sleep: "Sleep Timer"; case .episodes: "Episodes"; case .quality: "Quality"
             case .chapters: "Chapters"; case .engine: "Player Engine"
             case .queue, .queueItem: "Playback Queue"
@@ -2541,7 +2541,7 @@ struct PlayerScreen: View {
         /// A Timing status line: read only, never capitalised, up to two lines (design 5.10).
         var isStatus: Bool = false
         /// Render the detail on its own line below the label, wrapping in full instead of truncating to
-        /// one line. Used by the Info panel's filename row so a long release name stays fully readable.
+        /// one line.
         var wraps: Bool = false
         var isEnabled: Bool = true
         var accessibilityHint: String = ""
@@ -2888,7 +2888,7 @@ struct PlayerScreen: View {
     @State private var episodeSourceHydrationTask: Task<Void, Never>?
     /// Alternate-source hydration parked by an issued advance until the incoming file's first frame (or its
     /// first load failure), so the add-on fan-out does not compete with the cold open.
-    @State private var deferredEpisodeSourceHydration: (meta: PlaybackMeta, owner: EpisodeSourceOwner)?
+    @State private var deferredEpisodeSourceHydration: (meta: PlaybackMeta, receipt: EpisodeSourceReceipt)?
     @State private var episodeSourceHydrationGeneration = UUID()
     @State private var nextEpisodePreparationTask: Task<Void, Never>?
     @State private var nextSourceJoin: EpisodeSourceJoin?
@@ -3373,7 +3373,8 @@ struct PlayerScreen: View {
     @State private var skipFetchTask: Task<Void, Never>?
 
     // Playback-info overlay rows, refreshed while the Info panel is open.
-    @State private var infoRows: [(String, String)] = []
+    @State private var playbackInfoSample: PlaybackInfoSample?
+    @Environment(\.accessibilityReduceTransparency) private var infoReduceTransparency
 
     // The body is split into three chained views because Xcode 26 cannot type-check the whole modifier
     // chain in reasonable time (Xcode 27 can). Order and behaviour are unchanged.
@@ -11727,7 +11728,7 @@ struct PlayerScreen: View {
                 retainEpisodeSources(sourceReceipt.groups ?? fallback, titleID: es.meta.libraryId, videoID: es.meta.videoId, owner: sourceOwner)
                 // Keep the small prepared set through first-frame validation. Fetch the full panel only
                 // after commit or load failure so it never competes with the incoming file's cold open.
-                deferredEpisodeSourceHydration = sourceReceipt.groups == nil ? (meta: es.meta, owner: sourceOwner) : nil
+                deferredEpisodeSourceHydration = sourceReceipt.needsPanel ? (meta: es.meta, receipt: sourceReceipt) : nil
             }
             if issued, resumeAfterLanguageRetry {
                 resumeAfterLanguageRetry = false
@@ -12396,6 +12397,8 @@ struct PlayerScreen: View {
         }
         actions.append(PlayerTouchOptionAction(id: "lock", title: "Lock player controls",
             icon: "lock") { engageLock() })
+        actions.append(PlayerTouchOptionAction(id: "info", title: String(localized: "Playback info"),
+            icon: "info.circle") { openPanel(.info) })
         actions.append(PlayerTouchOptionAction(id: "settings", title: PlayerTimeChrome.control("Player settings"),
             icon: "gearshape") { openPanel(.playerSettings) })
         actions.append(PlayerTouchOptionAction(id: "external", title: PlayerTimeChrome.control("Play in another app"),
@@ -15403,6 +15406,15 @@ struct PlayerScreen: View {
         return lease.selectedMissingParts(for: media)
     }
 
+    private var playbackInfoPlayer: (any PlayerEngine)? {
+        guard panel == .info, watchPartyScenePhase == .active, keyboardPresentationAvailable,
+              !loadFailed, !castOwnsPlayback, !stillWatchingPrompt, !isLocked, pendingAdvance?.issued != true,
+              callbackBelongsToCommittedMedia(committedLoadToken),
+              !ProfileStore.shared.needsPicker, ProfileStore.shared.pickerPresentation().pinChallenge == nil,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+        return coordinator.player
+    }
+
     private func selectionSheet(_ p: Panel) -> some View {
         ZStack(alignment: .bottom) {
             VortXModalShield().ignoresSafeArea().onTapGesture { close() }
@@ -15432,18 +15444,30 @@ struct PlayerScreen: View {
                 } else {
                     ScrollView {
                         VStack(spacing: 0) {
-                            if p == .info, curDebridRef?.nativeUsenetLease != nil {
-                                UsenetMediaGapRow { selectedMissingParts }
-                                    .padding(.horizontal)
-                                    .foregroundStyle(.white)
-                            }
-                            ForEach(panelRows) { row in
-                                panelRow(row)
+                            if p == .info {
+                                PlaybackInfoReadout(sample: $playbackInfoSample, sourceRows: {
+                                    PlaybackInfo.sourceRows(title: curTitle, stream: curSourceStream,
+                                        groups: mountedSourceEvidence, url: curURL, installation: mountedInstallation,
+                                        profile: ProfileStore.shared.activeID?.uuidString ?? "")
+                                }, currentPlayer: { playbackInfoPlayer })
+                                .padding()
+                                if playbackInfoPlayer != nil, curDebridRef?.nativeUsenetLease != nil {
+                                    UsenetMediaGapRow { selectedMissingParts }
+                                        .padding(.horizontal).padding(.bottom)
+                                        .foregroundStyle(.white)
+                                }
+                            } else {
+                                ForEach(panelRows) { row in
+                                    panelRow(row)
+                                }
                             }
                         }
                     }
                     .frame(maxHeight: 360)
                 }
+            }
+            .background {
+                if p == .info { Color.black.opacity(infoReduceTransparency ? 1 : 0.90) }
             }
             // Selection panel on the shared high-alpha VortX glass panel so it stays legible over bright,
             // moving video, upgrading to Liquid Glass on OS 26. Content is clipped to the same rounded shape
@@ -15940,33 +15964,7 @@ struct PlayerScreen: View {
         case .sourceAudio:
             return audioLanguageFilterRows()
         case .info:
-            var rows: [Row] = []
-            // Title block: what is playing, named at the top of the sheet (movie name, or show · SxE).
-            rows.append(Row(label: "Now Playing", isHeader: true))
-            rows.append(Row(label: curTitle, wraps: true))
-            if let s = currentStream {
-                rows.append(Row(label: "Source", isHeader: true))
-                let release = String(sourceLabel(s).prefix(80))
-                if !release.isEmpty { rows.append(Row(label: "Release", detail: release, wraps: true)) }
-                if let file = s.behaviorHints?.filename, !file.isEmpty {
-                    rows.append(Row(label: "File", detail: file, wraps: true))   // long filenames wrap, never truncate
-                }
-                if let size = StreamRanking.sizeText(s) { rows.append(Row(label: "Size", detail: size)) }
-                if let addon = currentSourceGroups.first(where: {
-                    $0.streams.contains { playableURL(for: $0) == curURL }
-                })?.addon {
-                    rows.append(Row(label: "Add-on", detail: addon))
-                }
-            }
-            let stats = infoRows
-            if !stats.isEmpty {
-                rows.append(Row(label: "Playback", isHeader: true))
-                rows.append(contentsOf: stats.map { Row(label: $0.0, detail: $0.1) })
-            }
-            if StreamRanking.isDolbyVision(curHint ?? "") {
-                rows.append(Row(label: "Source tag", detail: "Dolby Vision", wraps: true))
-            }
-            return rows   // the title block is always present, so the sheet is never empty
+            return [] // The visible readout owns its updates independently of cached menu rows.
         case .chapters:
             let chs = coordinator.player?.editionChapters() ?? []
             if chs.isEmpty { return [Row(label: "No chapters", isHeader: true)] }
@@ -15980,6 +15978,7 @@ struct PlayerScreen: View {
             }
         case .playerSettings:
             var rows: [Row] = []
+            rows.append(Row(label: String(localized: "Playback info"), detail: "›") { openPanel(.info) })
             if isEpisodePlaybackContext {
                 rows.append(Row(label: "Episode list & refresh  ›") { openPanel(.episodes) })
             }
@@ -16007,7 +16006,6 @@ struct PlayerScreen: View {
                     coordinator.player?.setHardwareDecoding(false)
                 })
             }
-            rows.append(Row(label: "Playback Info", detail: "›") { openPanel(.info) })
             if #available(iOS 17.0, *) {
                 rows.append(Row(label: String(localized: "Keyboard shortcuts"), isHeader: true))
                 rows.append(Row(label: String(localized: "Space or K: play/pause · J/L or ←/→: seek · S: skip"), wraps: true, isEnabled: false))
@@ -16176,12 +16174,12 @@ struct PlayerScreen: View {
         guard let deferred = deferredEpisodeSourceHydration else { return }
         deferredEpisodeSourceHydration = nil
         guard let videoID, deferred.meta.videoId == videoID else { return }
-        hydrateEpisodeSources(deferred.meta, owner: deferred.owner)
+        hydrateEpisodeSources(deferred.meta, owner: deferred.receipt.owner, remaining: deferred.receipt)
     }
 
     /// This task is deliberately separate from episode admission: prepared media issues first. A late
     /// completion can only enrich the same mounted/pending video and media generation, never another panel.
-    private func hydrateEpisodeSources(_ target: PlaybackMeta, owner: EpisodeSourceOwner) {
+    private func hydrateEpisodeSources(_ target: PlaybackMeta, owner: EpisodeSourceOwner, remaining: EpisodeSourceReceipt? = nil) {
         episodeSourceHydrationTask?.cancel()
         let generation = UUID()
         episodeSourceHydrationGeneration = generation
@@ -16209,7 +16207,7 @@ struct PlayerScreen: View {
             guard let groups = await EpisodeSourceCollection.collect(seriesID: target.libraryId, videoID: target.videoId,
                 season: target.season, episode: target.episode, title: target.name,
                 providers: owner.providers(seriesID: target.libraryId, videoID: target.videoId, preferring: choice), wantedAddon: choice.addon, deadline: deadline,
-                isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return }
+                isSignedIn: VortXSyncManager.shared.isSignedIn, purpose: .remaining(remaining), isCurrent: admitted), admitted() else { return }
             // Preserve a prepared winner if alternatives are unavailable; never clear a usable selected row.
             if !groups.isEmpty {
                 retainEpisodeSources(groups, titleID: target.libraryId, videoID: target.videoId,
@@ -16307,8 +16305,7 @@ struct PlayerScreen: View {
     }
 
     /// The stream currently on screen: the loaded source whose playable URL matches what mpv is playing.
-    /// Drives the Playback Info panel's source-file rows (release / filename / size). Nil for a pasted
-    /// direct link with no matching loaded source.
+    /// Nil for a pasted direct link with no matching loaded source.
     private var currentStream: CoreStream? {
         curSourceStream ?? currentSourceGroups.flatMap(\.streams).first { playableURL(for: $0) == curURL }
     }
@@ -16586,7 +16583,6 @@ struct PlayerScreen: View {
         playerBrowser = nil
         hideTask?.cancel(); hideTask = nil
         refreshTracks()
-        if p == .info { infoRows = coordinator.player?.playbackStats() ?? [] }
         // Explicit opening retries only failed installed sources; successful (including empty) and
         // in-flight source/key receipts remain latched. Newly installed sources join independently.
         if p == .subtitles { fetchAddonSubtitles(retryFailures: true) }
@@ -16806,7 +16802,6 @@ struct PlayerScreen: View {
             guard !Task.isCancelled else { return }
             refreshTracks()
             if let p = panel { panelRows = rows(for: p) }
-            if panel == .info { infoRows = coordinator.player?.playbackStats() ?? [] }
         }
     }
 

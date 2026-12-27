@@ -90,7 +90,7 @@ function scopeRoots(): HTMLElement[] {
   return roots;
 }
 
-const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /** Is `node` laid out and not hidden? Rect-based so it also works for the position:fixed tabbar/brandbar
  *  (which have no offsetParent). Off-screen-but-scrollable rail cards intentionally still count. */
@@ -234,10 +234,18 @@ function back(canExit = true): boolean {
     navigate({ name: "home" });
     return true;
   }
+  const badges = el("main")?.querySelector<HTMLElement>('[data-badge-editor]:not([hidden])');
+  const dismiss = badges?.querySelector<HTMLElement>('[data-badge-op="cancel"]:not([hidden])') ??
+    badges?.querySelector<HTMLElement>('[data-badge-op="done"]');
+  if (dismiss) { dismiss.click(); return true; }
   if (parseRoute().name !== "home") {
     navigate({ name: "home" });
     return true;
   }
+  const edit = el("edit-catalogs");
+  if (edit?.getAttribute("aria-expanded") === "true") { edit.click(); return true; }
+  const folder = el("main")?.querySelector<HTMLElement>('[data-home-folder][aria-expanded="true"]');
+  if (folder) { folder.click(); return true; }
   if (!canExit) return false;
   exitApp();
   return true;
@@ -306,7 +314,7 @@ function onKeydown(e: KeyboardEvent): void {
       // TV capture clicks before the list can cancel a held OK. A redraw or Back to top can move focus.
       if (e.repeat) {
         const action = (document.activeElement as HTMLElement | null)?.dataset?.action;
-        if (el("source-badge-chooser") || document.activeElement?.closest(".source-results") ||
+        if (el("source-badge-chooser") || document.activeElement?.closest(".source-results, #catalog-dashboard, [data-badge-preferences]") ||
             action === "toggle-sources" || action === "show-filtered" || action === "play-stream") return;
       }
       (document.activeElement as HTMLElement | null)?.click();

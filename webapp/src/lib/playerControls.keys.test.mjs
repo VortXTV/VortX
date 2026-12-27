@@ -1221,3 +1221,226 @@ test("keyboard speed cannot interrupt pinch and a connected receiver clears comm
     assert.ok(!ui.video.style.scale);
   } finally { ui.dispose(); }
 });
+
+test("reported source honours local category order and visibility without changing source facts", async () => {
+  const {badgePackEditor} = await import("./sourceBadges.ts");
+  const editor = badgePackEditor({id:"viewer"});
+  const pack = {version:1,style:"plain",order:["codec","range","audio","sourceType","quality","direct","size","seeders","languages"],hidden:["range"],tints:{}};
+  assert.ok(editor.save(pack));
+  const fact = Object.freeze({quality:"720p",pills:["DV"],facts:["HEVC"],factsLine:"HEVC",showsCached:false});
+  const ui = mount({context:{sourcePresentation:()=>fact}});
+  try {
+    ui.host.querySelector("#pl-settings-btn").click();
+    const info = ui.host.querySelector(".pl-source-details");
+    assert.match(info.innerHTML,/codec.hevc.*quality.720p/);
+    assert.doesNotMatch(info.innerHTML,/range.dv/);
+    assert.deepEqual(fact.pills,["DV"]);
+  } finally { ui.dispose(); editor.save(null); }
+});
+
+test("Playback info measures the element only while visible and keeps release names out of the panel", () => {
+  let samples = 0;
+  const ui = mount({ media: {
+    videoWidth: 1280, videoHeight: 720, readyState: 4, sinkId: "device-secret",
+    currentSrc: "https://media.invalid/secret/2160p.Atmos.HEVC.mkv?token=a",
+    buffered: { length: 2, start: i => [570, 640][i], end: i => [605.5, 800][i] },
+    getVideoPlaybackQuality() { samples++; return { totalVideoFrames: 180, droppedVideoFrames: 2 }; },
+  } });
+  try {
+    assert.equal(samples, 0);
+    assert.equal(padPress(ui, "info"), true);
+    const item = ui.host.querySelector('[data-action="player-info"]');
+    assert.equal(item?.textContent, "Playback info");
+    assert.equal(document.activeElement, item, "Info then OK on a controller");
+    padPress(ui, "select");
+    const panel = ui.host.querySelector(".pl-info");
+    assert.ok(panel?.contains(document.activeElement));
+    assert.equal(ui.controller.gamepadTarget(), panel);
+    assert.match(panel.textContent, /1280 × 720/);
+    assert.match(panel.textContent, /5\.5 s/);
+    assert.match(panel.textContent, /Dropped.*2/);
+    assert.doesNotMatch(panel.textContent, /secret|2160|Atmos|HEVC|mkv|https|Hardware|Software|passthrough/i);
+    assert.equal(samples, 1);
+    const focus = document.activeElement;
+    ui.video.videoWidth = 1920;
+    ui.video.videoHeight = 1080;
+    ui.video.buffered = { length: 0 };
+    tick();
+    assert.equal(samples, 2);
+    assert.equal(document.activeElement, focus);
+    assert.match(panel.textContent, /1920 × 1080/);
+    assert.doesNotMatch(panel.textContent, /1280|5\.5 s/);
+    ui.wheel({ target: panel, deltaY: 150 });
+    focus.dispatchEvent(keydown("ArrowDown"));
+    assert.equal(ui.video.currentTime, 600);
+    assert.equal(ui.video.paused, false);
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(panel.isConnected, false);
+    assert.ok(document.activeElement.isConnected);
+    tick();
+    assert.equal(samples, 2, "closing stops all measurement");
+  } finally { ui.dispose(); }
+});
+
+test("TV Info, visibility and source disposal dismiss the panel without capturing playback controls", () => {
+  const ui = mount({ media: {
+    videoWidth: NaN, videoHeight: 1080, readyState: 4, getVideoPlaybackQuality() { throw Error("private path"); },
+  } });
+  try {
+    const remote = () => ui.stage.dispatchEvent(keydown("Unidentified", { keyCode: 457 }));
+    remote();
+    const panel = ui.host.querySelector(".pl-info");
+    assert.ok(panel);
+    assert.match(panel.textContent, /HTML video/);
+    assert.doesNotMatch(panel.textContent, /private|NaN|1080|Dropped/);
+    document.hidden = true;
+    document.dispatchEvent(new FakeEvent("visibilitychange"));
+    assert.equal(panel.isConnected, false);
+    document.hidden = false;
+    remote();
+    assert.ok(ui.host.querySelector(".pl-info"));
+    document.activeElement.dispatchEvent(keydown("Escape"));
+    assert.equal(ui.host.querySelector(".pl-info"), null);
+    assert.equal(ui.video.paused, false);
+    remote();
+    ui.controller.dispose();
+    assert.equal(ui.host.querySelector(".pl-info"), null);
+  } finally { document.hidden = false; ui.host.remove(); }
+});
+
+test("HLS info follows the playing fragment, never a future level, unparsed declaration or previous audio", () => {
+  const ui = mount({ media: { readyState: 4, videoWidth: 1280, videoHeight: 720 } });
+  const listeners = new Map();
+  class Hls {
+    static Events = { FRAG_PARSING_INIT_SEGMENT: "init", FRAG_CHANGED: "playing", FRAG_BUFFERED: "buffered",
+      AUDIO_TRACK_SWITCHING: "switch", MEDIA_DETACHING: "detach" };
+    media = ui.video;
+    currentLevel = 0;
+    audioTrack = -1;
+    levels = [{ videoCodec: "av01", audioCodec: "ec-3", videoRange: "SDR", bitrate: 99_000_000,
+      attrs: { "VIDEO-RANGE": "PQ" } }, { videoCodec: "vp09" }];
+    on(event, fn) { listeners.set(event, fn); }
+    off(event, fn) { if (listeners.get(event) === fn) listeners.delete(event); }
+    emit(event, data) { listeners.get(event)?.(event, data); }
+  }
+  const hls = new Hls();
+  try {
+    ui.controller.setHls(hls);
+    const frag = { type: "main", level: 0, cc: 7, start: 599, duration: 4, stats: { loaded: 750000, total: 750000 } };
+    hls.emit("init", { frag, tracks: {
+      video: { codec: "avc1.42E01E", levelCodec: "av01", container: "video/mp4" },
+      audio: { codec: "mp4a.40.2", metadata: { channelCount: 2 } },
+    } });
+    hls.emit("buffered", { frag });
+    hls.emit("playing", { frag });
+    hls.emit("init", { frag: { ...frag, start: 603, level: 1 }, tracks: { video: { codec: "vp09" } } });
+    ui.host.querySelector("#pl-settings-btn").click();
+    ui.host.querySelector('[data-action="player-info"]')?.click();
+    const panel = ui.host.querySelector(".pl-info");
+    assert.ok(panel);
+    assert.match(panel.textContent, /H\.264/);
+    assert.match(panel.textContent, /AAC/);
+    assert.match(panel.textContent, /2 ch/);
+    assert.match(panel.textContent, /MP4/);
+    assert.match(panel.textContent, /1\.5 Mb\/s/);
+    assert.match(panel.textContent, /PQ/);
+    assert.doesNotMatch(panel.textContent, /AV1|E-AC-3|VP9|99 Mb|SDR/);
+    hls.emit("switch", {});
+    hls.audioTrack = 1;
+    hls.audioTracks = [{}, { url: "https://private.invalid/audio" }];
+    tick();
+    assert.doesNotMatch(panel.textContent, /AAC|2 ch|private/);
+    const alternate = { ...frag, type: "audio", level: 1 };
+    hls.emit("init", { frag: alternate, tracks: { audio: { codec: "ec-3", metadata: { channelCount: 6 } } } });
+    hls.emit("buffered", { frag: alternate });
+    tick();
+    assert.match(panel.textContent, /E-AC-3.*6 ch/);
+    hls.emit("switch", {});
+    hls.emit("buffered", { frag: { ...alternate } });
+    tick();
+    assert.doesNotMatch(panel.textContent, /E-AC-3|6 ch/, "a reused audio group ID needs fresh parsed metadata");
+    ui.video.currentTime = 604;
+    tick();
+    assert.doesNotMatch(panel.textContent, /H\.264|PQ/);
+    ui.controller.setHls(null);
+    assert.equal(listeners.size, 0);
+    tick();
+    assert.doesNotMatch(panel.textContent, /HLS|MP4/);
+  } finally { ui.dispose(); }
+});
+
+test("a detached info button cannot dismiss, strand or refresh a newer panel", () => {
+  let samples = 0;
+  const ui = mount({ media: { readyState: 4, getVideoPlaybackQuality() { ++samples; } } });
+  try {
+    const remote = () => ui.stage.dispatchEvent(keydown("Info"));
+    remote();
+    const stale = document.activeElement;
+    stale.click();
+    remote();
+    const current = ui.host.querySelector(".pl-info");
+    assert.equal(samples, 2);
+    stale.click();
+    assert.equal(ui.controller.gamepadTarget(), current);
+    assert.ok(current?.contains(document.activeElement));
+    tick();
+    assert.equal(samples, 3);
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(current.isConnected, false);
+  } finally { ui.dispose(); }
+});
+
+test("interval estimates ignore seeks and pause, and remote output never exposes a device ID", () => {
+  const clock = globalThis.performance;
+  let time = 10_000, frames = 250;
+  globalThis.performance = { now: () => time };
+  const ui = mount({ media: {
+    readyState: 4, remote: { state: "connected" }, sinkId: "private-sink", webkitVideoDecodedByteCount: 1000,
+    getVideoPlaybackQuality() { return { totalVideoFrames: frames, droppedVideoFrames: 0 }; },
+  } });
+  try {
+    ui.stage.dispatchEvent(keydown("Info"));
+    const panel = ui.host.querySelector(".pl-info");
+    assert.match(panel.textContent, /Remote playback/);
+    assert.doesNotMatch(panel.textContent, /private-sink|fps|Mb\/s/);
+    time += 1000;
+    frames += 24;
+    ui.video.currentTime++;
+    ui.video.webkitVideoDecodedByteCount += 1_000_000;
+    tick();
+    assert.match(panel.textContent, /24 fps/);
+    assert.match(panel.textContent, /8 Mb\/s/);
+    time += 1000;
+    ui.video.currentTime += 120;
+    tick();
+    assert.doesNotMatch(panel.textContent, /fps|Mb\/s/);
+    ui.video.paused = true;
+    time += 1000;
+    tick();
+    assert.doesNotMatch(panel.textContent, /fps|Mb\/s/);
+    ui.video.seeking = true;
+    tick();
+    assert.doesNotMatch(panel.textContent, /Dropped/);
+  } finally { ui.dispose(); globalThis.performance = clock; }
+});
+
+test("Play, the picture button and gamepad can resume a failed source without replaying its expired address", () => {
+  let admitted = true, expired = true, requests = 0;
+  const ui = mount({ paused: true, context: {
+    canSeek: () => admitted, onResumeFailedSource: () => { requests++; return expired; },
+  } });
+  try {
+    ui.host.querySelector("#pl-play").click();
+    ui.host.querySelector("#pl-bigplay").click();
+    padPress(ui, "playPause");
+    assert.equal(requests, 3);
+    assert.equal(ui.video.paused, true);
+    admitted = false;
+    ui.host.querySelector("#pl-play").click();
+    assert.equal(requests, 3);
+    admitted = true;
+    expired = false;
+    padPress(ui, "playPause");
+    assert.equal(ui.video.paused, false, "an ordinary resume still plays the original video");
+  } finally { ui.dispose(); }
+});

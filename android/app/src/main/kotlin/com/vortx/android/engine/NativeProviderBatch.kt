@@ -164,16 +164,30 @@ internal suspend fun collectNativeProviderBatch(
     }
     val jobs = MutableList(if (remainingPeerMs == null) legs.size else minOf(2, legs.size), ::start)
     try {
-        for (completed in legs.indices) {
+        // Source lookup can queue many replies while the last list is being bound and ranked.
+        // Keep the first receipt and first stream immediate. Combine only already waiting peers,
+        // with no timer and no change to single-resource or metadata grace-period callbacks.
+        val mixed = legs.any { it.request.resource == VortxResourceRequest.Resource.STREAM } &&
+            legs.any { it.request.resource == VortxResourceRequest.Resource.META }
+        var completed = 0
+        while (completed < legs.size) {
             val wait = remainingPeerMs?.invoke()
             if (wait != null && (wait <= 0 || completed == jobs.size)) break
             if (completed > 0 && wait == null && jobs.size < legs.size) jobs += start(jobs.size)
-            val (index, result) = if (wait == null) settled.receive()
+            var reply = if (wait == null) settled.receive()
                 else withTimeoutOrNull(wait) { settled.receive() } ?: break
-            result.getOrNull()?.let { page -> pages[index] = budget.admit(page) }
-            val resource = legs[index].request.resource
-            settledByResource[resource] = (settledByResource[resource] ?: 0) + 1
-            onUpdate(NativeProviderUpdate(pages.filterNotNull(), completed + 1, legs.size, settledByResource.toMap()))
+            val limit = completed + if (mixed && completed > 0) MAX_ACTIVE_STREAMS else 1
+            while (true) {
+                val (index, result) = reply
+                result.getOrNull()?.let { page -> pages[index] = budget.admit(page) }
+                val resource = legs[index].request.resource
+                val count = (settledByResource[resource] ?: 0) + 1
+                settledByResource[resource] = count
+                completed++
+                if (completed >= limit || resource == VortxResourceRequest.Resource.STREAM && count == 1) break
+                reply = settled.tryReceive().getOrNull() ?: break
+            }
+            onUpdate(NativeProviderUpdate(pages.filterNotNull(), completed, legs.size, settledByResource.toMap()))
         }
     } finally { jobs.forEach { it.cancel() }; settled.close() }
 }

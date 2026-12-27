@@ -2259,6 +2259,16 @@ enum StreamRanking {
     /// previously cached torrent cannot become an apparent swarm on reopen.
     static func displayedRowFacts(_ s: CoreStream, debridCached: Bool?) -> SourceRowFacts? {
         guard let parse = rowParseCache.existingValue(for: ScoreStreamKey(s)) else { return nil }
+        return displayFacts(s, parse: parse, debridCached: debridCached)
+    }
+
+    /// The custom player can open directly on an unseen source. Project only advertised
+    /// facts, just as for a warm menu, without populating the detail list's row memo.
+    static func customBadgeFacts(_ s: CoreStream) -> SourceRowFacts {
+        displayFacts(s, parse: parseRow(s), debridCached: nil)
+    }
+
+    private static func displayFacts(_ s: CoreStream, parse: RowParse, debridCached: Bool?) -> SourceRowFacts {
         var result = projectRow(s, parse: parse, debridCached: debridCached == true)
             .admitted(showSwarm: debridCached != nil)
         // Direct URLs retain their existing instant-play ranking. A new

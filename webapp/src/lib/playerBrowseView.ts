@@ -1,6 +1,9 @@
 import { browseCatalog, browseIndex, episodePreview, rating, relatedTitles, sourceLines,
   type BrowseSource, type PlayerBrowse, type SeasonExtras } from "./playerBrowse";
 import { episodeHasAired } from "./series";
+import { getSettings } from "./settings";
+import { STYLE } from "./sourceBadgeSettings";
+import { badgePackEditor, badgePainter, packSettings, sourceBadgeSummary } from "./sourceBadges";
 import type { MetaItem } from "./types";
 import type { ControllerInputEvent } from "./gamepad";
 
@@ -27,7 +30,16 @@ function image(box: HTMLElement, url?: string, focused = false) {
   box.append(img);
 }
 
-function sourceButton(row: BrowseSource) {
+function sourceLabels() {
+  const pack = badgePackEditor()?.pack();
+  const settings = packSettings(getSettings(), pack);
+  const style = settings[STYLE];
+  if (!pack && style === "classic") return;
+  const paint = style === "classic" ? undefined : badgePainter(settings);
+  return (facts: ReturnType<BrowseSource["facts"]>) => sourceBadgeSummary(settings, facts, style, pack, paint);
+}
+
+function sourceButton(row: BrowseSource, summary: ReturnType<typeof sourceLabels>) {
   const node = button("pb-source");
   const { stream } = row;
   const facts = row.facts();
@@ -36,8 +48,16 @@ function sourceButton(row: BrowseSource) {
     node.setAttribute("aria-current", "true");
     labels.append(element("span", "pb-playing", "Playing"));
   }
-  for (const fact of sourceLines([facts.quality, facts.linkLabel, ...facts.pills, ...facts.facts])) {
+  for (const fact of sourceLines(summary ? [facts.linkLabel] : [facts.quality, facts.linkLabel, ...facts.pills, ...facts.facts])) {
     labels.append(element("span", "pb-tag", fact));
+  }
+  if (row.release === "Unavailable" || row.release === "Played fine") {
+    labels.append(element("span", row.release === "Unavailable" ? "pb-tag qtag-dead" : "pb-tag qtag-played", row.release));
+  }
+  if (summary) {
+    const badges = element("span", "sb-style");
+    badges.innerHTML = summary(facts);
+    labels.append(badges);
   }
   const [name, ...lines] = sourceLines([stream.name, stream.title, stream.description, stream.behaviorHints?.filename]);
   node.append(element("strong", "", name || "Source"), labels);
@@ -137,7 +157,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     };
     close.focus({ preventScroll: true });
     if (mode === "sources") {
-      const list = model.sources(controls.address);
+      const list = model.sources(controls.address), summary = sourceLabels();
       const items: HTMLButtonElement[] = [];
       rows.push(items);
       const more = button("pb-more", "More sources");
@@ -149,7 +169,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
           const entry = list[index];
           const label = sourceLines([entry.addon])[0] || "Add-on";
           if (label !== addon) panel.append(element("h3", "", addon = label));
-          const card = sourceButton(entry);
+          const card = sourceButton(entry, summary);
           card.onclick = () => {
             if (!current()) return;
             if (entry.current) { dismiss(); return; }
@@ -178,6 +198,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     if (episodes.length) {
       const { rail, buttons } = row("Episodes");
       const seen = model.watched(episodes);
+      let seating = true;
       const cache = new Map<number, SeasonExtras>();
       let load = 0;
       const render: (() => void)[] = [];
@@ -199,7 +220,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         const box = element("span", "pb-art");
         const caption = element("span", "pb-caption");
         const aired = episodeHasAired(ep);
-        const conceal = ep !== model.episode && !seen.has(ep.id);
+        const conceal = model.spoilerSafe !== false && ep !== model.episode && !seen.has(ep.id);
         if (ep === model.episode) card.setAttribute("aria-current", "true");
         if (!aired) card.setAttribute("aria-disabled", "true");
         card.append(box, element("strong", "", code), caption);
@@ -233,12 +254,13 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         card.onpointermove = e => {
           if (e.pointerType !== "mouse" || target === card || !current()) return;
           hovered = true;
-          card.focus({ preventScroll: true });
+          if (document.activeElement === card) choose();
+          else card.focus({ preventScroll: true });
         };
         card.onpointerleave = e => {
           if (e.pointerType === "mouse" && hovered && document.activeElement === card) card.blur();
         };
-        card.onfocus = choose;
+        card.onfocus = () => { if (!seating) choose(); };
         card.onblur = () => {
           firstTouch = hovered = false;
           if (target === card) reveal(null);
@@ -268,7 +290,9 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         if (revealNow) focus(card);
         schedule(episodes[i].season!);
       };
+      // Seating the remote on Next is automatic and must leave its artwork covered.
       jump(anchor, remote);
+      seating = false;
       if (seasons.length > 1) {
         const list = row("Seasons");
         const art = new Map<number, HTMLElement>();
@@ -302,7 +326,8 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         const card = button("pb-card");
         const box = element("span", "pb-art");
         image(box, item.poster);
-        card.append(box, element("strong", "", item.name));
+        const seen = active && catalog.guide?.completed?.has(item.id);
+        card.append(box, element("strong", "", seen ? "✓ " + item.name : item.name));
         if (active === item.id) card.setAttribute("aria-current", "true");
         card.onclick = async () => {
           if (resolving || !current()) return;
@@ -318,7 +343,11 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         shelf.rail.append(card);
         shelf.buttons.push(card);
       }
-      if (remote && rows.length === 1 && document.activeElement === close) focus(shelf.buttons[0]);
+      const selected = items.findIndex(item => item.id === active);
+      const start = shelf.buttons[selected + 1] ?? shelf.buttons[selected] ?? shelf.buttons[0];
+      if (active) remembered.set(shelf.buttons, start);
+      if (remote && rows.length === 1 && document.activeElement === close) focus(start);
+      else if (active) shelf.rail.scrollLeft = start.offsetLeft - shelf.buttons[0].offsetLeft;
       return shelf.buttons;
     }
     // Reuse the detail read even if the viewer opened the drawer before it finished.
@@ -327,10 +356,16 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     if (!rows.length) message.textContent = "Looking for titles…";
     const related = model.related().then(items => {
       if (!current()) return;
-      const titles = relatedTitles(model.item, items);
+      const titles = relatedTitles(model.item, items, catalog.guide?.parts);
       if (titles.length) movies("More like this", titles);
     });
-    const collection = movie && catalog.group().then(group => {
+    const immediate = catalog.guide;
+    if (immediate && current()) {
+      const label = immediate.name + (model.releaseOrder ? " · Release order" : " · Story order");
+      const total = immediate.completed?.size;
+      movies(label + (total === undefined ? "" : " · " + total + " watched"), immediate.parts, immediate.active);
+    }
+    const collection = movie && !immediate && catalog.group().then(group => {
       if (!group || !current()) return;
       const prior = panel.querySelector(".pb-rail");
       const buttons = movies(group.name, group.parts, group.active);

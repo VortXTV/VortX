@@ -172,6 +172,7 @@ import com.vortx.android.ui.components.cinemaCardFacts
 import com.vortx.android.ui.components.DefaultEpisodeThumb
 import com.vortx.android.ui.components.ErrorState
 import com.vortx.android.ui.components.CinemaEpisodeCard
+import com.vortx.android.ui.components.FilmOrderRail
 import com.vortx.android.ui.components.PosterArt
 import com.vortx.android.ui.components.PosterCard
 import com.vortx.android.ui.components.PrimaryButton
@@ -1171,6 +1172,12 @@ fun DetailScreen(
                     }
                 // DET franchise/collection rail (MOVIES ONLY): the TMDB collection this movie belongs to, in
                 // release order, reusing the More-Like-This rail idiom. Hidden for a single-part collection.
+                val guide = m.data.filmGuide?.forRoute(viewModel.routeId)?.takeIf {
+                    viewer?.isKids == false && m.data.type == MediaType.MOVIE && viewModel.isRouteAdmissionCurrent()
+                }
+                if (guide != null) item {
+                    FilmOrderRail(guide, viewModel, tv = false, onOpen = openRelated)
+                }
                 movieCollection?.takeIf { it.parts.size > 1 }?.let { collection ->
                     val (previous, next) = collection.releaseNeighbors()
                     listOf("Previous (Release Order)" to previous, "Next (Release Order)" to next)
@@ -1179,7 +1186,7 @@ fun DetailScreen(
                                 SimilarRail(MediaType.MOVIE, listOf(neighbor), openRelated, heading)
                             }
                         }
-                    item {
+                    if (guide == null) item {
                         CollectionRail(
                             collection = collection,
                             onOpen = openRelated,
@@ -1964,9 +1971,9 @@ private fun SimilarRail(type: MediaType, titles: List<MetaItem>, onOpen: (MetaIt
 /// ([CollectionClient.collectionRowTitle]); each tile opens the nested detail overlay via [onOpen] (the same
 /// tmdb->tt resolve the More-Like-This rail uses). The caller already hid a single-part collection.
 @Composable
-private fun CollectionRail(collection: CollectionClient.MovieCollection, onOpen: (MetaItem) -> Unit) {
+internal fun CollectionRail(collection: CollectionClient.MovieCollection, onOpen: (MetaItem) -> Unit, filmPosition: Int? = null) {
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-        Column(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
+        if (filmPosition == null) Column(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
             Text(text = "Collection".uppercase(), style = VortXTheme.type.eyebrow)
             Text(
                 text = CollectionClient.collectionRowTitle(collection.name),
@@ -1974,6 +1981,7 @@ private fun CollectionRail(collection: CollectionClient.MovieCollection, onOpen:
             )
         }
         LazyRow(
+            state = androidx.compose.foundation.lazy.rememberLazyListState(filmPosition ?: 0),
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
             contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
         ) {
@@ -1981,7 +1989,7 @@ private fun CollectionRail(collection: CollectionClient.MovieCollection, onOpen:
             // the duplicate-key crash the grid screens guard against, and this list is static per title.
             items(collection.parts) { item ->
                 PosterCard(
-                    title = item.name,
+                    title = if (item.watched) "✓ " + item.name else item.name,
                     subtitle = cinemaCardFacts(item),
                     onClick = { onOpen(item) },
                     modifier = Modifier.width(120.dp),

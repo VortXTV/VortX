@@ -78,3 +78,94 @@ test("optional metadata stays on the fixed origin and late results cannot revive
   assert.equal(await delayed, null);
   assert.equal(calls.length, 1);
 });
+
+test("the current film's larger story is immediately browsable offline and opens only its own films", async () => {
+  const previous = globalThis.fetch;
+  let calls = 0, current = true;
+  globalThis.fetch = async () => { calls++; throw new Error("No service needed"); };
+  try {
+    const controller = new AbortController();
+    const model = { item: { type: "movie", id: "tmdb:movie:1726" }, current: () => current, metadataKey: () => "test" };
+    const catalog = browseCatalog(model, controller.signal);
+    const order = await catalog.group();
+    assert.ok(order, "a known movie should not need an online collection");
+    assert.equal(order.active, "tt0371746");
+    assert.match(order.name, /Marvel/);
+    assert.equal(order.parts[0].id, "tt0458339");
+    assert.equal(order.parts[2].id, order.active);
+    assert.equal((await catalog.resolve(order.parts[0])).name, "Captain America: The First Avenger");
+    assert.equal(await catalog.resolve({ id: "tt2911666", type: "movie" }), null);
+    assert.equal(await catalog.resolve({ id: "tt0458339", type: "series" }), null);
+    assert.equal(await catalog.resolve({ id: "tmdb:1", type: "movie" }), null);
+    assert.equal(calls, 0);
+    current = false;
+    assert.equal(await catalog.group(), null);
+    assert.equal(await catalog.resolve(order.parts[1]), null);
+    current = true;
+    controller.abort();
+    assert.equal(await catalog.group(), null);
+  } finally { globalThis.fetch = previous; }
+});
+
+test("film guides cover each movie once in both orders, accept both aliases and exclude duplicates from recommendations", async () => {
+  const { filmOrder } = await import("./filmOrder.ts");
+  const { default: guides } = await import("./filmOrders.json", { with: { type: "json" } });
+  const seen = new Set();
+  assert.ok(guides.length >= 8);
+  for (const guide of guides) {
+    assert.deepEqual(guide.films.map(f => f.story).sort((a,b) => a-b), guide.films.map((_, i) => i+1));
+    for (const [i, film] of guide.films.entries()) {
+      assert.match(film.imdb, /^tt\d{5,12}$/);
+      assert.ok(Number.isSafeInteger(film.tmdb) && film.tmdb > 0 && film.title.trim());
+      assert.ok(film.year >= (guide.films[i-1]?.year ?? 1900));
+      for (const id of [film.imdb, "tmdb:" + film.tmdb, "tmdb:movie:" + film.tmdb]) {
+        assert.ok(!seen.has(id), id);
+        seen.add(id);
+        const item = { type: "movie", id };
+        assert.equal(filmOrder(item).parts[film.story - 1].id, film.imdb);
+        assert.equal(filmOrder(item, true).parts[i].id, film.imdb);
+        assert.equal(filmOrder({ ...item, type: "series" }), null);
+      }
+    }
+  }
+  assert.ok(seen.size > 300);
+  for (const id of ["tmdb:tv:1726", "tmdb:01726", "kitsu:1726", "tt0371746:1:1", "tt0371746\n", "tt0000000"]) {
+    assert.equal(filmOrder({ id, type: "movie" }), null);
+  }
+  const current = { type: "movie", id: "tt0371746", name: "Iron Man" };
+  const another = { ...current, id: "tt2911666", name: "John Wick" };
+  const duplicate = { ...current, id: "tmdb:movie:1771", name: "Captain America" };
+  assert.deepEqual(relatedTitles(current, [current, another, duplicate], filmOrder(current).parts), [another]);
+});
+
+test("movie guides count completed films once and do not carry them between viewers", async () => {
+  const { filmOrder } = await import("./filmOrder.ts");
+  const item = {id:"tmdb:1726",type:"movie"};
+  const first = filmOrder(item, false, new Set(["tt0371746", "tmdb:1726", "tmdb:movie:1771", "tt2911666"]));
+  assert.deepEqual([...first.completed].sort(), ["tt0371746","tt0458339"]);
+  assert.equal(filmOrder(item, true).completed, null);
+  assert.equal(filmOrder(item, true, new Set()).completed.size, 0);
+  let reads = 0;
+  const watched = () => { reads++; return new Set(["tmdb:1726"]); };
+  assert.equal(filmOrder({ id:"tt0000001", type:"movie" }, false, watched), null);
+  assert.equal(reads, 0);
+  assert.equal(filmOrder(item, false, watched).completed.size, 1);
+  assert.equal(reads, 1);
+});
+
+test("only an admitted current film guide may read viewer completions", async () => {
+  for (const state of ["unknown", "stale", "aborted", "current"]) {
+    const controller = new AbortController();
+    if (state === "aborted") controller.abort();
+    let reads = 0;
+    const catalog = browseCatalog({
+      item: { type: "movie", id: state === "unknown" ? "tt0000000" : "tt0371746" },
+      current: () => state !== "stale", metadataKey: () => "",
+      watchedMovies: () => { reads++; return new Set(["tmdb:1726"]); },
+    }, controller.signal);
+    const group = await catalog.group();
+    assert.equal(!!group, state === "current");
+    if (group) assert.deepEqual([...group.completed], ["tt0371746"]);
+    assert.equal(reads, state === "current" ? 1 : 0);
+  }
+});

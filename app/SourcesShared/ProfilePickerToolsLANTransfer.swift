@@ -45,14 +45,14 @@ final class ProfilePickerToolsLANTransfer {
         let capability: @MainActor @Sendable () throws -> P.Capability
         let ipv4: @MainActor @Sendable () -> String?
         let qr: @MainActor @Sendable (String) -> CGImage?
-        let listener: @MainActor @Sendable () throws -> any ProfilePickerToolsLANListener
+        let listener: @MainActor @Sendable (String?) throws -> any ProfilePickerToolsLANListener
         let timer: @MainActor @Sendable (DispatchQueue, @escaping @Sendable () -> Void,
                                       @escaping @Sendable () -> Void) -> any ProfilePickerToolsLANTimer
         static var production: Self {
             .init(clock: { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 },
                   capability: { try ProfilePickerToolsLANSupport.capability() },
                   ipv4: { VXLocalLANAddress.currentIPv4() }, qr: { ProfilePickerToolsLANSupport.qr($0) },
-                  listener: { try ProfilePickerToolsLANNetworkListener() },
+                  listener: { try ProfilePickerToolsLANNetworkListener(privateAddress: $0) },
                   timer: { queue, tick, cancelled in
                       ProfilePickerToolsLANDispatchTimer(queue: queue, tick: tick, cancelled: cancelled)
                   })
@@ -140,7 +140,7 @@ final class ProfilePickerToolsLANTransfer {
          onChange: @escaping @MainActor @Sendable (P.Owner) -> Void,
          dependencies: Dependencies = .production) throws {
         switch (mode, input) {
-        case (.download, .notAccepted), (.repair, .receive), (.restore, .receive): break
+        case (.download, .notAccepted), (.repair, .receive), (.restore, .receive), (.subtitle, .receive): break
         default: throw Failure.configuration
         }
         self.owner = owner; self.mode = mode; self.liveGrant = liveGrant
@@ -160,12 +160,14 @@ final class ProfilePickerToolsLANTransfer {
     func start() throws {
         guard !started, !networkClosed, !retired else { throw Failure.retired }
         try requireLocalLive()
-        guard let address = dependencies.ipv4() else { failure = .noLAN; retire(); throw Failure.noLAN }
+        guard let address = dependencies.ipv4(), mode != .subtitle || P.Endpoint.privateIPv4(address) else {
+            failure = .noLAN; retire(); throw Failure.noLAN
+        }
         // Validate the exact advertised numeric address before creating any listener.
         do { _ = try P.Endpoint(ipv4: address, port: 1) }
         catch { failure = .noLAN; retire(); throw Failure.noLAN }
         let created: any ProfilePickerToolsLANListener
-        do { created = try dependencies.listener() }
+        do { created = try dependencies.listener(mode == .subtitle ? address : nil) }
         catch { failure = .listener; retire(); throw Failure.listener }
         let box = mailbox
         do {
@@ -219,6 +221,13 @@ final class ProfilePickerToolsLANTransfer {
         return try await withTaskCancellationHandler { try await task.value } onCancel: {
             task.cancel(); self.revokeNow()
         }
+    }
+
+    /// A first-party TV action rechecks the original grant and deadline synchronously,
+    /// including the interval between expiry and the next timer callback.
+    func authorizeSubtitleConfirmation(owner supplied: P.Owner) throws {
+        guard mode == .subtitle, owner == supplied, stage == .reviewOnTV else { throw Failure.stale }
+        try requireLocalLive()
     }
 
     /// Call only after controller inspection/prepare; this is not export or Restore approval.
@@ -315,6 +324,8 @@ final class ProfilePickerToolsLANTransfer {
         notifying = true; defer { notifying = false }; onChange(owner)
     }
 
+    private var subtitleReceived: Bool { mode == .subtitle && policy.inputConsumed }
+
     private func handle(_ event: Event) {
         switch event {
         case .revoke: retire()
@@ -324,7 +335,7 @@ final class ProfilePickerToolsLANTransfer {
         case .listener(let state, let address):
             switch state {
             case .ready(let port):
-                guard !retired, !networkClosed, !listenerTerminal else { listener?.cancel(); return }
+                guard !retired, !networkClosed, !listenerTerminal, !subtitleReceived else { listener?.cancel(); return }
                 do {
                     let actual = try P.Endpoint(ipv4: address, port: port)
                     if let endpoint {
@@ -336,7 +347,7 @@ final class ProfilePickerToolsLANTransfer {
             case .failed: failure = .listener; retire() // cancel is not itself terminal evidence.
             case .cancelled:
                 listenerTerminal = true; listener = nil
-                if !networkClosed { failure = .listener; retire() }
+                if !networkClosed && !subtitleReceived { failure = .listener; retire() }
             }
         case .accepted(let id, let driver): accepted(id, driver: driver)
         case .connection(let id, let state):
@@ -352,7 +363,7 @@ final class ProfilePickerToolsLANTransfer {
         }
     }
     private func accepted(_ id: UUID, driver: any ProfilePickerToolsLANConnection) {
-        guard !networkClosed, !retired, let endpoint else {
+        guard !networkClosed, !retired, !subtitleReceived, let endpoint else {
             driver.cancel(); mailbox.discardUnstarted(id); return
         }
         do {
@@ -407,7 +418,11 @@ final class ProfilePickerToolsLANTransfer {
         try withAuthority { grant, now in try policy.authorize(head, now: now, liveGrant: grant) }
         switch head.route {
         case .bootstrap:
-            try metadata(Page.bytes, kind: .bootstrap, head: head, connection: connection)
+            if mode == .subtitle {
+                try metadata(Page.subtitleBytes, kind: .subtitleBootstrap, head: head, connection: connection)
+            } else {
+                try metadata(Page.bytes, kind: .bootstrap, head: head, connection: connection)
+            }
         case .state:
             let now = dependencies.clock()
             if let lastStateResponse, now - lastStateResponse < 1 { throw P.Refusal.busy }
@@ -450,6 +465,14 @@ final class ProfilePickerToolsLANTransfer {
             let accepted = try withAuthority { grant, now in try policy.commitInput(claim: claim, now: now, liveGrant: grant) }
             // The whole receive was checked above. No later slice from this callback can overflow it.
             try metadata(Data("{\"received\":true}".utf8), kind: .metadata, head: connection.head!, connection: connection)
+            if mode == .subtitle {
+                // Close admission now. Preserve the in-flight acknowledgement and the existing
+                // grant/deadline timer during TV review. No second connection can deliver a file.
+                publication = nil
+                mailbox.closeAdmission()
+                listener?.cancel()
+                for other in connections.values where other.id != connection.id { close(other) }
+            }
             deliverInput(accepted, connection: connection)
         } else if eof {
             try withAuthority { grant, now in try policy.inputEOF(claim: claim, now: now, liveGrant: grant) }
@@ -729,10 +752,17 @@ private final class ProfilePickerToolsLANNetworkConnection: ProfilePickerToolsLA
 }
 private final class ProfilePickerToolsLANNetworkListener: ProfilePickerToolsLANListener, @unchecked Sendable {
     private let listener: NWListener
-    init() throws {
+    init(privateAddress: String?) throws {
         let parameters = NWParameters.tcp
-        parameters.allowLocalEndpointReuse = true
-        parameters.requiredLocalEndpoint = .hostPort(host: "0.0.0.0", port: .any)
+        if let privateAddress {
+            guard let address = IPv4Address(privateAddress) else { throw ProfilePickerToolsLANTransfer.Failure.noLAN }
+            parameters.acceptLocalOnly = true
+            parameters.includePeerToPeer = false
+            parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(address), port: .any)
+        } else {
+            parameters.allowLocalEndpointReuse = true
+            parameters.requiredLocalEndpoint = .hostPort(host: "0.0.0.0", port: .any)
+        }
         listener = try NWListener(using: parameters)
     }
     func start(queue: DispatchQueue, state: @escaping @Sendable (ProfilePickerToolsLANListenerState) -> Void,

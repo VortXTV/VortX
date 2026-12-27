@@ -15,20 +15,27 @@ struct iOSSourceRowBadges: View {
     let compactLabels: Bool
 
     @Environment(\.sourceBadgePalette) private var palette
+    @Environment(\.sourceBadgeLayout) private var layout
 
     var body: some View {
         if let palette {
-            #if os(macOS)
-            let device = "mac"
-            #else
-            let device = compactLabels ? "iPhoneCompactLabels" : "iPhone"
-            #endif
-            SourceBadgeLines(row: SourceBadgeRow(quality: facts.quality, addon: addon, torrent: stream.isTorrent,
-                cached: facts.showsCached, pills: facts.pills, facts: facts.facts,
-                device: device, release: release, languageCodes: facts.languageCodes), palette: palette, pinned: pinned)
+            badges(palette)
+        } else if layout != nil {
+            badges(nil)
         } else {
             classic
         }
+    }
+
+    private func badges(_ palette: SourceBadgeColours?) -> some View {
+        #if os(macOS)
+        let device = "mac"
+        #else
+        let device = compactLabels ? "iPhoneCompactLabels" : "iPhone"
+        #endif
+        return SourceBadgeLines(row: SourceBadgeRow(quality: facts.quality, addon: addon, torrent: stream.isTorrent,
+            cached: facts.showsCached, pills: facts.pills, facts: facts.facts,
+            device: device, release: release, languageCodes: facts.languageCodes, layout: layout), palette: palette, pinned: pinned)
     }
 
     private var classic: some View {

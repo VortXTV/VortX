@@ -18,6 +18,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
@@ -27,6 +28,7 @@ import com.vortx.android.R
 import com.vortx.android.engine.SourceRowFacts
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.ui.components.Badge
+import com.vortx.android.ui.components.BadgeStyle
 import com.vortx.android.ui.screens.SettingsSection
 import com.vortx.android.ui.theme.VortXTheme
 
@@ -37,11 +39,17 @@ private val LocalBadgeList = compositionLocalOf<BadgeListState?> { null }
 internal fun SourceBadgeList(tv: Boolean, playbackPending: Boolean = false,
                              content: @Composable (styled: Boolean) -> Unit) {
     val session = rememberBadgeSession()
-    val styled = !playbackPending && !session.blocked && session.prefs.style != "classic" && session.isCurrent()
-    // Mount selectable rows first. Skip the packaged drawing paths during an automatic launch.
-    var mounted by remember(session.keys, styled) { mutableStateOf(false) }
-    if (styled && !mounted) LaunchedEffect(session.keys) { withFrameNanos { }; mounted = true }
-    val art = if (styled && mounted) rememberBadgeArt(session.prefs, tv) else null
+    val styled = !playbackPending && !session.blocked && if (session.localPack == null) {
+        session.prefs.style != "classic" && session.isCurrent()
+    } else session.isCurrent()
+    // Apply a saved order and visibility before any row paints or speaks. Legacy styling can wait a frame.
+    val art = if (styled && session.localPack != null) {
+        rememberBadgeArt(session.prefs, tv, session.localPack)
+    } else {
+        var mounted by remember(session.keys, styled) { mutableStateOf(false) }
+        if (styled && !mounted) LaunchedEffect(session.keys) { withFrameNanos { }; mounted = true }
+        if (styled && mounted) rememberBadgeArt(session.prefs, tv) else null
+    }
     CompositionLocalProvider(
         LocalBadgeList provides BadgeListState(session, tv, playbackPending),
         LocalBadgeArt provides art,
@@ -83,31 +91,47 @@ internal fun SourceRowFacts.resolutionOnly() =
 
 /** No provider text, handles or links enter either the preview or its spoken description. */
 @Composable
-internal fun SourceFactBadges(art: BadgeArt, facts: SourceRowFacts) {
+internal fun SourceFactBadges(art: BadgeArt, facts: SourceRowFacts, preview: Boolean = false) {
     val cached = if (art.tv) "Instant" else "Cached"
-    val summary = remember(facts, cached) {
-        listOfNotNull(cached.takeIf { facts.showsCached }, StreamRanking.spokenRowFacts(facts).ifBlank { null })
-            .joinToString(", ")
+    val arranged = art.arranged(facts.quality, facts.pills, facts.facts)
+    val summary = remember(facts, cached, arranged) {
+        val formats = arranged?.joinToString(", ") { it.spoken } ?: StreamRanking.spokenRowFacts(facts)
+        listOfNotNull(cached.takeIf { facts.showsCached }, formats.ifBlank { null }).joinToString(", ")
     }
     if (summary.isEmpty()) {
-        Text(stringResource(R.string.badge_no_details), style = VortXTheme.type.label)
+        if (arranged == null || preview) {
+            Text(stringResource(if (arranged == null) R.string.badge_no_details else R.string.badge_preview_empty),
+                style = VortXTheme.type.label)
+        }
         return
     }
     FlowRow(
         modifier = Modifier.clearAndSetSemantics { contentDescription = summary },
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        facts.quality?.let { SourceBadge(art, "quality", it, spokenByRow = true) }
-        if (facts.showsCached) SourceBadge(art, "cached",
-            if (art.tv) "showsCached on Android TV" else "showsCached", spokenByRow = true)
-        facts.pills.forEach { SourceBadge(art, "pill", it, spokenByRow = true) }
-        facts.facts.forEach { SourceBadge(art, "fact", it, spokenByRow = true) }
+        val classic = art.prefs.style == "classic"
+        if (arranged == null) facts.quality?.let {
+            if (classic) Badge(it, style = BadgeStyle.Quality) else SourceBadge(art, "quality", it, spokenByRow = true)
+        }
+        if (facts.showsCached) {
+            if (classic) Badge(cached, style = BadgeStyle.Status)
+            else SourceBadge(art, "cached", if (art.tv) "showsCached on Android TV" else "showsCached", spokenByRow = true)
+        }
+        if (arranged != null) {
+            arranged.forEach { PresentedSourceBadge(art, it) }
+        } else if (classic) {
+            facts.pills.forEach { Badge(it) }
+            if (facts.facts.isNotEmpty()) Text(facts.factsLine, style = VortXTheme.type.label)
+        } else {
+            facts.pills.forEach { SourceBadge(art, "pill", it, spokenByRow = true) }
+            facts.facts.forEach { SourceBadge(art, "fact", it, spokenByRow = true) }
+        }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun BadgePanel(tv: Boolean, close: () -> Unit, content: @Composable ColumnScope.(FocusRequester) -> Unit) {
+internal fun BadgePanel(tv: Boolean, close: () -> Unit, content: @Composable ColumnScope.(FocusRequester) -> Unit) {
     val body: @Composable () -> Unit = {
         val first = remember { FocusRequester() }
         Column(
@@ -136,7 +160,7 @@ private fun BadgePanel(tv: Boolean, close: () -> Unit, content: @Composable Colu
 }
 
 @Composable
-private fun Modifier.badgeClick(onClick: () -> Unit): Modifier {
+internal fun Modifier.badgeClick(onClick: () -> Unit): Modifier {
     val press = remember { BadgePress() }
     return this.onFocusChanged { if (!it.isFocused) press.cancel() }
         .onPreviewKeyEvent {
@@ -156,7 +180,7 @@ private fun Modifier.badgeClick(onClick: () -> Unit): Modifier {
 
 /** A high-contrast D-pad focus ring distinct from the persistent selection. */
 @Composable
-private fun BadgeButton(label: String, onClick: () -> Unit, modifier: Modifier = Modifier,
+internal fun BadgeButton(label: String, onClick: () -> Unit, modifier: Modifier = Modifier,
                         chosen: Boolean = false, quiet: Boolean = false) {
     val colors = VortXTheme.colors
     var focused by remember { mutableStateOf(false) }
@@ -177,34 +201,34 @@ private fun BadgeButton(label: String, onClick: () -> Unit, modifier: Modifier =
     }
 }
 
-private data class Example(val title: Int, val kind: String, val text: String)
-private val samples = linkedMapOf(
-    "quality" to Example(R.string.badge_quality, "quality", "4K"),
-    "range" to Example(R.string.badge_range, "pill", "DV"),
-    "audio" to Example(R.string.badge_audio, "pill", "ATMOS"),
-    "sourceType" to Example(R.string.badge_source_type, "fact", "Remux"),
-    "codec" to Example(R.string.badge_codec, "fact", "HEVC"),
-    "direct" to Example(R.string.badge_direct, "fact", "Direct"),
-    "size" to Example(R.string.badge_size, "fact", "1.1 GB"),
-    "seeders" to Example(R.string.badge_seeders, "fact", "9 seeders"),
-    "languages" to Example(R.string.badge_languages, "fact", "EN ES"),
+internal data class BadgeExample(val title: Int, val kind: String, val text: String)
+internal val badgeExamples = linkedMapOf(
+    "quality" to BadgeExample(R.string.badge_quality, "quality", "4K"),
+    "range" to BadgeExample(R.string.badge_range, "pill", "DV"),
+    "audio" to BadgeExample(R.string.badge_audio, "pill", "ATMOS"),
+    "sourceType" to BadgeExample(R.string.badge_source_type, "fact", "Remux"),
+    "codec" to BadgeExample(R.string.badge_codec, "fact", "HEVC"),
+    "direct" to BadgeExample(R.string.badge_direct, "fact", "Direct"),
+    "size" to BadgeExample(R.string.badge_size, "fact", "1.1 GB"),
+    "seeders" to BadgeExample(R.string.badge_seeders, "fact", "9 seeders"),
+    "languages" to BadgeExample(R.string.badge_languages, "fact", "EN ES"),
 )
 
 @Composable
 internal fun SourceBadgeSettings(isTv: Boolean) {
     val session = rememberBadgeSession()
-    if (session.blocked) return
+    if (session.blocked || session.kids || !session.isCurrent()) return
     val prefs = session.prefs
     var editing by remember(session.keys) { mutableStateOf(false) }
+    var customizing by remember(session.keys) { mutableStateOf(false) }
     SettingsSection(stringResource(R.string.badge_style), stringResource(R.string.badge_style_help)) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                listOf("classic" to R.string.badge_classic, "plain" to R.string.badge_plain,
-                    "tinted" to R.string.badge_tinted).forEach { (id, label) ->
-                    BadgeButton(stringResource(label), { session.update(prefs.choose(id)) }, chosen = prefs.style == id)
-                }
-            }
-            if (prefs.style == "classic") {
+            BadgeStyleButtons(prefs.style) { session.update(prefs.choose(it)) }
+            if (session.localPack != null) {
+                val art = rememberBadgeArt(prefs, isTv, session.localPack)
+                BadgeEditorPreview(art)
+                Text(stringResource(R.string.badge_local_active), style = VortXTheme.type.label)
+            } else if (prefs.style == "classic") {
                 Badge("DV")
             } else {
                 val art = rememberBadgeArt(prefs, isTv)
@@ -213,6 +237,10 @@ internal fun SourceBadgeSettings(isTv: Boolean) {
                     BadgeButton(stringResource(R.string.badge_colours), { editing = true })
                     if (editing) BadgeColours(art, session) { editing = false }
                 }
+            }
+            BadgeButton(stringResource(R.string.badge_edit), { customizing = true })
+            if (customizing) key(session.keys) {
+                SourceBadgeEditor(isTv, session) { customizing = false }
             }
         }
     }
@@ -228,7 +256,7 @@ private fun BadgeColours(art: BadgeArt, session: BadgeSession, done: () -> Unit)
             if (current == null) {
                 Text(stringResource(R.string.badge_colours), style = VortXTheme.type.sectionTitle)
                 Text(stringResource(R.string.badge_colour_help), style = VortXTheme.type.body)
-                samples.forEach { (id, sample) ->
+                badgeExamples.forEach { (id, sample) ->
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         BadgeButton(stringResource(sample.title), { category = id },
                             modifier = if (id == "quality") Modifier.focusRequester(first) else Modifier)
@@ -245,8 +273,8 @@ private fun BadgeColours(art: BadgeArt, session: BadgeSession, done: () -> Unit)
 }
 
 @Composable
-private fun TintPicker(art: BadgeArt, id: String, first: FocusRequester, update: (BadgePreferences) -> Unit) {
-    val sample = samples.getValue(id)
+internal fun TintPicker(art: BadgeArt, id: String, first: FocusRequester, update: (BadgePreferences) -> Unit) {
+    val sample = badgeExamples.getValue(id)
     val custom = art.prefs.tints[id]
     fun setTint(value: String?) = update(art.prefs.copy(
         tints = if (value == null) art.prefs.tints - id else art.prefs.tints + (id to value)))
@@ -274,6 +302,15 @@ private fun TintPicker(art: BadgeArt, id: String, first: FocusRequester, update:
                 .border(2.dp, if (custom == hex) Color.White else Color.Transparent, CircleShape)
                 .padding(3.dp).background(Color(android.graphics.Color.parseColor(hex)), CircleShape))
         }
+    }
+    var entered by remember(custom) { mutableStateOf(custom.orEmpty()) }
+    val colour = badgeColourInput(entered)
+    OutlinedTextField(entered, { if (it.length <= 7) entered = it }, singleLine = true,
+        label = { Text(stringResource(R.string.badge_hex)) },
+        modifier = Modifier.fillMaxWidth().testTag("badge-hex"), isError = entered.isNotBlank() && colour == null)
+    if (colour != null) {
+        BadgeButton(stringResource(R.string.badge_hex_apply), { setTint(colour) },
+            Modifier.testTag("badge-hex-apply"), chosen = colour == custom)
     }
     if (!art.tv) {
         var free by remember(custom) { mutableStateOf(false) }

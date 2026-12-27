@@ -197,16 +197,18 @@ fun TvCollectionRail(
     collection: CollectionClient.MovieCollection,
     onOpen: (MetaItem) -> Unit,
     modifier: Modifier = Modifier,
+    filmPosition: Int? = null,
 ) {
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
     ) {
-        Column(modifier = Modifier.padding(horizontal = TvDimens.edge)) {
+        if (filmPosition == null) Column(modifier = Modifier.padding(horizontal = TvDimens.edge)) {
             Text(text = "Collection".uppercase(), style = VortXTheme.type.eyebrow)
             Text(text = CollectionClient.collectionRowTitle(collection.name), style = VortXTheme.type.sectionTitle)
         }
         LazyRow(
+            state = androidx.compose.foundation.lazy.rememberLazyListState(filmPosition ?: 0),
             contentPadding = PaddingValues(horizontal = TvDimens.edge),
             horizontalArrangement = Arrangement.spacedBy(TvDimens.cardGap),
         ) {

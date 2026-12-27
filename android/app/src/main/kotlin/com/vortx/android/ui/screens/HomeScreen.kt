@@ -60,9 +60,15 @@ import com.vortx.android.home.HomeRail
 import com.vortx.android.ui.home.PhoneHeroPolicy
 import com.vortx.android.ui.home.PhoneHeroRequest
 import com.vortx.android.ui.HomeRowItem
+import com.vortx.android.ui.homeRowsWithFolders
+import com.vortx.android.ui.homeFolderReturnIndex
+import com.vortx.android.ui.components.HomeFolderButton
+import com.vortx.android.ui.components.HomeLayoutButton
+import com.vortx.android.ui.components.rememberHomeLayout
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.collectionsHubSlot
 import com.vortx.android.ui.homeRowKey
+import com.vortx.android.ui.homePagingIndex
 import com.vortx.android.ui.homeRowsWithHub
 import com.vortx.android.ui.normalizeHomeCatalogs
 import com.vortx.android.ui.components.TraktHomeBadges
@@ -99,6 +105,7 @@ fun HomeScreen(
     onCatalogItem: ((MetaItem) -> Unit)? = null,
     onQuickView: ((MetaItem) -> Unit)? = null,
     onImportedCollections: (() -> Unit)? = null,
+    onAddons: (() -> Unit)? = null,
 ) {
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) { viewModel.refreshContinueWatchingOnFocus() }
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -124,16 +131,20 @@ fun HomeScreen(
 
     when (val s = state) {
         is UiState.Loading -> LoadingColumn(modifier)
-        is UiState.Error -> ErrorState(s.message, onRetry = viewModel::load, modifier = modifier)
+        is UiState.Error -> Column(modifier.fillMaxSize()) {
+            HomeLayoutButton(false, onAddons, onImportedCollections, Modifier.padding(VortXTheme.spacing.edge), onItem = onItem)
+            ErrorState(s.message, onRetry = viewModel::load, modifier = Modifier.weight(1f))
+        }
         is UiState.Success ->
             // Belt-and-braces: the ViewModel never publishes an empty Success today, but if that
             // contract ever regresses, render the composed empty state -- a bare black Home screen
             // (a symptom seen on device) must be unrepresentable here.
             if (s.data.isEmpty()) {
-                EmptyState(
-                    "No Home rows are visible. Turn rows back on in Settings > Appearance > Customize Home.",
-                    modifier,
-                )
+                Column(modifier.fillMaxSize()) {
+                    HomeLayoutButton(false, onAddons, onImportedCollections, Modifier.padding(VortXTheme.spacing.edge), onItem = onItem)
+                    EmptyState("No Home rows are visible. Turn rows back on in Settings > Appearance > Customize Home.",
+                        Modifier.weight(1f))
+                }
             } else {
                 TraktHomeBadges(viewModel, s.data) {
                     HomeContent(
@@ -148,6 +159,7 @@ fun HomeScreen(
                         onCatalogItem,
                         onQuickView,
                         onImportedCollections,
+                        onAddons,
                         lastStreamStore,
                         viewModel,
                         modifier,
@@ -170,6 +182,7 @@ private fun HomeContent(
     onCatalogItem: ((MetaItem) -> Unit)?,
     onQuickView: ((MetaItem) -> Unit)?,
     onImportedCollections: (() -> Unit)?,
+    onAddons: (() -> Unit)?,
     lastStreamStore: LastStreamStore,
     viewModel: HomeViewModel,
     modifier: Modifier,
@@ -204,17 +217,30 @@ private fun HomeContent(
     LaunchedEffect(forYouUi) { if (interestsPicker == null && viewModel.claimFirstRunOffer()) openInterests(true) }
     val forYouContext = androidx.compose.ui.platform.LocalContext.current
     val forYouText = remember(forYouContext) { com.vortx.android.foryou.ForYouText(forYouContext) }
-    val rows = remember(visibleCatalogs, hubShown, hubOrder, forYouUi.showInvite) {
+    val access = rememberHomeLayout()
+    val layout = access?.layout
+    var expanded by androidx.compose.runtime.saveable.rememberSaveable(access?.owner?.key) { mutableStateOf<String?>(null) }
+    var returning by remember(access?.owner) { mutableStateOf<String?>(null) }
+    val baseRows = remember(visibleCatalogs, hubShown, hubOrder, forYouUi.showInvite) {
         com.vortx.android.ui.homeRowsWithForYou(
             homeRowsWithHub(visibleCatalogs, if (hubShown) collectionsHubSlot(visibleCatalogs, hubOrder) else null),
             hubOrder, forYouUi.showInvite,
         )
     }
+    val rows = remember(baseRows, layout, expanded) {
+        if (layout == null) baseRows else homeRowsWithFolders(baseRows, layout, expanded)
+    }
+    fun toggleFolder(id: String) {
+        if (expanded == id) { returning = id; expanded = null } else expanded = id
+    }
+    androidx.activity.compose.BackHandler(enabled = expanded != null && interestsPicker == null) {
+        expanded?.let(::toggleFolder)
+    }
     interestsPicker?.let { open ->
         com.vortx.android.ui.foryou.ForYouPickerDialog(open.first, open.second, com.vortx.android.ui.foryou.phoneForYouChip,
             VortXTheme.spacing.edge) { open.first.close(); if (interestsPicker === open) interestsPicker = null }
     }
-    val lastCatalogId = visibleCatalogs.lastOrNull()?.id
+    val pagingIndex = remember(rows) { homePagingIndex(rows) }
     // The featured hero is the first item of the first rail (Continue Watching, else the leading add-on
     // catalog) -- the SAME data the rails below already render. It now loads that title's real
     // backdrop/poster art (see [HeroHeader]), so the earlier large-screen gate (which hid the hero on
@@ -223,6 +249,17 @@ private fun HomeContent(
     // art plus the height cap in [HeroHeader], the panel reads as intentional at any width. The blank
     // hero the device round hit was this billboard never binding any image at all.
     val homeListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    LaunchedEffect(returning, rows) {
+        val id = returning ?: return@LaunchedEffect
+        homeFolderReturnIndex(rows, id)?.let { index ->
+            val before = 1 + listOf(catalogLayoutNote, onDiscover != null, initialHero != null).count { it }
+            homeListState.scrollToItem(before + index)
+        }
+        returning = null
+    }
+    LaunchedEffect(rows, expanded) {
+        if (expanded != null && rows.none { it is HomeRowItem.FolderRow && it.folder.id == expanded }) expanded = null
+    }
     LaunchedEffect(catalogLayoutNote) {
         if (!catalogLayoutNote) return@LaunchedEffect
         // The note usually turns up after Home is drawn, as more catalogs load. A keyed list keeps the row that
@@ -250,12 +287,15 @@ private fun HomeContent(
         // A single explicit doorway keeps Home and Discover connected without duplicating Discover's
         // filters or creating a second navigation owner. It is optional for callers such as previews.
         item(key = "vortx.home.surprise") {
-            com.vortx.android.ui.randompick.HomeSurpriseControl(
-                onPick = {
-                    viewModel.pickHomeSurprise()?.let { onItem(it); true } ?: false
-                },
+            androidx.compose.foundation.layout.FlowRow(
                 modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
-            )
+                horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+            ) {
+                com.vortx.android.ui.randompick.HomeSurpriseControl(
+                    onPick = { viewModel.pickHomeSurprise()?.let { onItem(it); true } ?: false },
+                )
+                HomeLayoutButton(false, onAddons, onImportedCollections, onItem = onItem)
+            }
         }
         onDiscover?.let { discover ->
             item {
@@ -290,18 +330,20 @@ private fun HomeContent(
                 )
             }
         }
-        itemsIndexed(rows, key = { _, row -> homeRowKey(row) }) { _, row ->
+        itemsIndexed(rows, key = { _, row -> homeRowKey(row) }) { index, row ->
+            if (index == pagingIndex) LaunchedEffect(visibleCatalogs.size, homeRowKey(row)) { viewModel.loadMoreRows() }
             when (row) {
                 HomeRowItem.HubRow ->
                     CollectionsHub(collections, viewModel::openCollection, viewModel::retryCollectionsHub,
                         onImportedCollections = onImportedCollections)
                 HomeRowItem.ForYouHeader -> com.vortx.android.ui.foryou.ForYouHeaderPhone { openInterests(false) }
                 HomeRowItem.ForYouInvite -> com.vortx.android.ui.foryou.ForYouInvitePhone { openInterests(false) }
+                is HomeRowItem.FolderRow -> {
+                    HomeFolderButton(row, false, expanded == row.folder.id, layout?.pinned?.contains(row.folder.id) == true,
+                        Modifier.padding(horizontal = VortXTheme.spacing.edge)) { toggleFolder(row.folder.id) }
+                }
                 is HomeRowItem.CatalogRow -> {
                     val catalog = row.catalog
-                    if (catalog.id == lastCatalogId) {
-                        LaunchedEffect(rows.size, catalog.id) { viewModel.loadMoreRows() }
-                    }
                     // The leading Continue Watching rail carries the editorial kicker, like tvOS.
                     val eyebrow = when (catalog.id) {
                         "continue" -> "Pick up where you left off"

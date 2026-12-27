@@ -2395,7 +2395,8 @@ HANDOFF = "private struct TopShelfHandoff: ViewModifier"
 HOME_BODY = "var body: some View {\n        homeForYouHandlers"
 HOME_APPLIED = ("homeForYouHandlers .modifier(TopShelfHandoff(forYouRows: forYouRows, offer: { (rows: "
                 "[ForYouRowsModel.Row]) -> Void in offerShelfRecommendations(rows: rows) }))")
-HOME_CHAINS = ("private var homeSeedHandlers: some View", "private var homeChangeHandlers: some View",
+HOME_CHAINS = ("private var homeSeedHandlers: some View", "private var homeHistoryHandlers: some View",
+               "private var homeChangeHandlers: some View",
                "private var homeForYouHandlers: some View")
 ROWS_TRIGGER = ".onChange(of: forYouRows.interestRows)"
 ROWS_ACTION = ("(_: [ForYouRowsModel.Row], rows: [ForYouRowsModel.Row]) in offer(rows) "

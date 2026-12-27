@@ -263,8 +263,21 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
     private val nativeWatchlist by lazy { com.vortx.android.engine.NativeWatchlistAccess(nativeAccounts) }
     private val nativeForYou by lazy { com.vortx.android.engine.NativeForYouAccess(nativeAccounts) }
     private val nativeStreamingAuth by lazy { com.vortx.android.engine.NativeStreamingAuthRepository(nativeAccounts, applicationScope) }
+    private val filmOrders by lazy {
+        try {
+            assets.open("filmOrders.json").bufferedReader().use { com.vortx.android.catalog.FilmWatchOrders(it.readText()) }
+        } catch (_: java.io.IOException) {
+            null
+        } catch (_: org.json.JSONException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
     private val nativeRepository: NativeCatalogRepository by lazy { NativeCatalogRepository(AndroidNativePlaybackResolver(this), nativeAccounts.changes.map { Unit },
         { check(syncManager?.signOut() == true) { "Account sign-out could not be stored securely" } },
+        filmOrders = { filmOrders },
         captureReclaimAdmission = { session, owner ->
             syncManager?.let { manager -> com.vortx.android.engine.captureNativeReclaimAdmission(nativeAccounts, session, owner,
                 { if (syncManager === manager) manager.sessionOwnerSnapshot() else com.vortx.android.sync.SessionOwnerSnapshot.UnknownOrUnavailable(0) },

@@ -389,6 +389,20 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             if (audio && !video && activeMetadata().audioSelected)
                 acceptStartupEvidence(PlaybackStartupEvidence.AUDIO_ONLY)
         }
+        override fun onVideoDecoderInitialized(eventTime: AnalyticsListener.EventTime, decoderName: String,
+            initializedTimestampMs: Long, initializationDurationMs: Long) {
+            metadataInputs.decoder(exoMetadataEventContext(eventTime), video = true, decoderName)
+        }
+        override fun onAudioDecoderInitialized(eventTime: AnalyticsListener.EventTime, decoderName: String,
+            initializedTimestampMs: Long, initializationDurationMs: Long) {
+            metadataInputs.decoder(exoMetadataEventContext(eventTime), video = false, decoderName)
+        }
+        override fun onVideoDecoderReleased(eventTime: AnalyticsListener.EventTime, decoderName: String) {
+            metadataInputs.releaseDecoder(exoMetadataEventContext(eventTime), video = true, decoderName)
+        }
+        override fun onAudioDecoderReleased(eventTime: AnalyticsListener.EventTime, decoderName: String) {
+            metadataInputs.releaseDecoder(exoMetadataEventContext(eventTime), video = false, decoderName)
+        }
         override fun onVideoInputFormatChanged(eventTime: AnalyticsListener.EventTime,
             format: Format, decoderReuseEvaluation: DecoderReuseEvaluation?) {
             metadataInputs.observeCurrent(exoMetadataCurrentContext(eventTime))
@@ -1756,7 +1770,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         video?.let { v ->
             if (v.width > 0 && v.height > 0) stats += "Resolution" to "${v.width}x${v.height}"
             v.codecs?.let { stats += "Video codec" to it }
-            if (v.frameRate > 0f) stats += "Frame rate" to String.format("%.3f fps", v.frameRate)
+            if (v.frameRate > 0f) stats += "Frame rate" to String.format(java.util.Locale.ROOT, "%.3f fps", v.frameRate)
             if (v.bitrate != Format.NO_VALUE) stats += "Video bitrate" to "${v.bitrate / 1000} kbps"
         }
         audio?.takeIf { matchingAudioTrackId(it) != null }?.let { a ->
@@ -1770,9 +1784,46 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             counters.ensureUpdated()
             if (counters.droppedBufferCount >= 0) stats += "Dropped frames" to counters.droppedBufferCount.toString()
         }
-        val aheadMs = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
-        if (player.duration != C.TIME_UNSET) stats += "Buffer ahead" to String.format("%.1fs", aheadMs / 1000.0)
+        val buffered = player.bufferedPosition
+        val current = player.currentPosition
+        if (buffered >= 0L && current >= 0L) {
+            val aheadMs = (buffered - current).coerceAtLeast(0L)
+            stats += "Buffer ahead" to String.format(java.util.Locale.ROOT, "%.1fs", aheadMs / 1000.0)
+        }
         return stats
+    }
+
+    override suspend fun readPlaybackInfo(): List<Pair<String, String>>? {
+        if (metadataInputs.isReleased || originalPlaybackOwner?.isActive != true ||
+            Looper.myLooper() !== player.applicationLooper) return null
+        val (video, audio) = activeInputFormats()
+        if (video == null && audio == null) return null
+        val voice = audio?.takeIf { matchingAudioTrackId(it) != null }
+        val pictureDecoder = metadataInputs.decoderFor(video = true)
+        val soundDecoder = metadataInputs.decoderFor(video = false)
+        val components = media3DecoderDetails(pictureDecoder?.name?.takeIf { video != null },
+            soundDecoder?.name?.takeIf { voice != null })
+        val (nowVideo, nowAudio) = activeInputFormats()
+        if (originalPlaybackOwner?.isActive != true || nowVideo !== video || nowAudio !== audio ||
+            pictureDecoder !== metadataInputs.decoderFor(video = true) ||
+            soundDecoder !== metadataInputs.decoderFor(video = false) ||
+            (voice != null && matchingAudioTrackId(voice) == null)) return null
+        return buildList {
+            add("Player" to "Media3")
+            (video ?: voice)?.containerMimeType?.let { add("Container" to it) }
+            video?.sampleMimeType?.let { add("Video format" to it) }
+            video?.colorInfo?.let { color ->
+                if (color.lumaBitdepth == color.chromaBitdepth && color.lumaBitdepth > 0)
+                    add("Video bit depth" to "${color.lumaBitdepth}-bit")
+                when (color.colorSpace) {
+                    C.COLOR_SPACE_BT709 -> add("Color primaries" to "BT.709")
+                    C.COLOR_SPACE_BT2020 -> add("Color primaries" to "BT.2020")
+                }
+            }
+            voice?.bitrate?.takeIf { it >= 1000 }?.let { add("Audio bitrate" to "${it / 1000} kbps") }
+            addAll(components)
+            addAll(playbackStats())
+        }
     }
 
     /// Source frame rate + pixel size for the Match-Frame-Rate display switch, from Media3's decoded

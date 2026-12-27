@@ -1,12 +1,15 @@
 import { actionOf, escapeHtml } from "../lib/dom";
 import { currentOfflineHost, offlineStatus, refreshOfflineStatus } from "../lib/offlineStorage";
-import { TINTS, chooseBadgeStyle, readTints } from "../lib/sourceBadgeSettings";
+import { STYLE, TINTS, chooseBadgeStyle, readTints, type BadgeSettings } from "../lib/sourceBadgeSettings";
+import { badgePackEditor, packSettings } from "../lib/sourceBadges";
+import { badgeEditorButton, badgeEditorPanel, wireBadgeEditor } from "./sourceBadgeEditor";
 import { sourceMarks, onMarkChange } from "../lib/sourceMarks";
 import { badgeStyleControls, badgeColours, markControls, wireMarkControls } from "./sourceBadgeControls";
 import { themeControls, wireThemeControls } from "./themeControls";
 import { historyPanel, wireHistoryPanel } from "./historyPanel";
 import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "../lib/account";
 import { sessionOwner } from "../lib/vault";
+import { previewEditor } from "../lib/hostedPreview";
 import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
 import { sourcePreferenceEditor } from "../lib/sourcePreferences";
 import { exportBackup, hasWatchClockWarning, importBackup } from "../lib/store";
@@ -146,10 +149,12 @@ let host: HTMLElement | null = null;
 let logoutNotice = "";
 let releasesNotice = "";
 let captions: ReturnType<typeof captionEditor>;
+let previews: ReturnType<typeof previewEditor>;
 let retryEditor: ReturnType<typeof badSourceAutoRetrySetting> = null;
 let skipEditor: ReturnType<typeof autoSkipKindSetting> = null;
 let sourceEditor: ReturnType<typeof sourcePreferenceEditor> = null;
 let markEditor: ReturnType<typeof sourceMarks> = null;
+let badgePanel: ReturnType<typeof wireBadgeEditor>;
 let checkTheme: ReturnType<typeof wireThemeControls>;
 let diagnostic: ReturnType<typeof playbackSample>;
 let closeHistory: (() => void) | undefined;
@@ -158,6 +163,7 @@ if (typeof window !== "undefined") {
   window.addEventListener("vortx:theme-refreshed", () => checkTheme?.());
   window.addEventListener("storage", event => {
     if (event.key?.startsWith("vortx.web.theme-colours.")) checkTheme?.(event.key);
+    if (event.key?.startsWith("vortx.web.source-badges.")) badgePanel?.current();
   });
 }
 
@@ -181,17 +187,21 @@ function refreshPermissionSwitches(next: Settings): void {
 onBrowserPermissionsChange(refreshPermissionSwitches);
 
 onMarkChange(() => {
+  badgePanel?.current();
   const panel = host?.querySelector<HTMLElement>("[data-mark-editor]");
   if (panel && !markEditor?.choices()) panel.textContent = "Reopen Settings to see your badges.";
 });
 
 export function disposeSettingsHistory(): void {
+  badgePanel?.dispose();
+  badgePanel = undefined;
   closeHistory?.();
   closeHistory = undefined;
 }
 
 export function renderSettings(target: HTMLElement): void {
   diagnostic?.dispose();
+  const preview = badgePanel?.snapshot();
   disposeSettingsHistory();
   host = target;
   const expanded = target.querySelector<HTMLDetailsElement>(".sb-options")?.open;
@@ -200,15 +210,18 @@ export function renderSettings(target: HTMLElement): void {
   sourceEditor = sourcePreferenceEditor();
   if (sourceEditor?.id !== active.id) sourceEditor = null;
   const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
+  previews = unavailable || active.kids ? undefined : previewEditor(active.id, active.nativeBinding);
   retryEditor = unavailable || active.kids ? null : badSourceAutoRetrySetting(active.id, active.nativeBinding);
   const skipViewer = unavailable || active.kids ? null : viewerLocal("auto-skip-kinds");
   skipEditor = skipViewer && skipViewer.id === active.id && skipViewer.binding === active.nativeBinding
     ? autoSkipKindSetting(skipViewer) : null;
   markEditor = unavailable || active.kids ? null : sourceMarks(active);
+  const badgeEditor = unavailable || active.kids ? null : badgePackEditor(active);
   const s = getSettings("permissions");
   if (!previous || !captions?.current()) captions = captionEditor();
   else captions.refresh();
   const style = captions.look();
+  const look = packSettings(s, badgeEditor?.pack());
   target.innerHTML = `
     <div class="settings-page">
       <h1 class="t-screen settings-title">Settings</h1>
@@ -232,7 +245,7 @@ export function renderSettings(target: HTMLElement): void {
       ${notificationsSection(s.episodeAlerts)}
       ${streamsSection(s)}
       ${usenetReleasesSection()}
-      ${appearanceSection(s.accentID, s.background, s.textScale, s.performance)}
+      ${appearanceSection(s.accentID, s.background, s.textScale, s.performance, badgeEditor ? look : null)}
       ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming, s.subOnlyPreferred, s.audioFallbackLang, s.subtitleFallbackLang)}
       ${subtitleStyleSection(style.subtitleScale, style.subtitleFont, style.subtitleColor, style.subtitleEdge, style.subBrightness,
         sample(style), captionRows(captions, row))}
@@ -249,11 +262,12 @@ export function renderSettings(target: HTMLElement): void {
       .forEach(button => { button.disabled = true; });
   }
   wireSettings(target);
-  wireMarkControls(target, markEditor, s);
+  wireMarkControls(target, markEditor, look);
   checkTheme = wireThemeControls(target, active);
   closeHistory = wireHistoryPanel(target, active.id, active.nativeBinding);
   const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable]);
   wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles());
+  badgePanel = wireBadgeEditor(target, badgeEditor, s, preview, rerender);
   diagnostic = playbackSample(target, active);
   const status = target.querySelector<HTMLElement>("[data-offline-status]");
   if (status && !unavailable && !active.kids) void refreshOfflineStatus(status);
@@ -388,6 +402,32 @@ function metadataSection(mdblistKey: string, tmdbKey: string): string {
   );
 }
 
+function previewRow(): string {
+  if (!previews) return "";
+  const input = previews.enabled ? "" : `<input id="preview-server" class="field" type="url" maxlength="270"
+    placeholder="https://previews.example" aria-label="Trusted preview server" aria-describedby="preview-disclosure preview-status"
+    autocomplete="off" autocapitalize="none" spellcheck="false" />`;
+  const control = `<div class="preview-server">
+    <span class="settings-row-sub" id="preview-disclosure">When you hover over the seek bar or scrub, your server can see your IP address, IMDb ID and episode numbers. Video links, file hashes and account details stay private.</span>
+    ${input}
+    <button type="button" class="chip" data-action="preview-permission" aria-describedby="preview-disclosure preview-status">
+      ${previews.enabled ? "Turn off previews from server" : "Allow previews for this session"}</button>
+    <span class="settings-row-sub" role="status" id="preview-status">${previews.enabled
+      ? "Allowed until you switch profiles, sign out, close this tab or reload."
+      : "Enter a trusted HTTPS domain and optional port, without paths or credentials."}</span>
+    <details class="settings-row-sub">
+      <summary tabindex="0">Server setup</summary>
+      <p>Allow CORS reads without cookies or redirects. Serve WebVTT (up to 256 KiB) and JPEG (up to 3 MiB) with the same base path, for example
+        <code>/movie/tt1234567</code> or <code>/series/tt1234567/1/2</code>, ending in <code>.vtt</code> and <code>.jpg</code>.</p>
+      <p>After WEBVTT, put <code>NOTE VORTX-EDITION-V1 EDITION JPEG</code> in its own block. Replace EDITION with the lowercase SHA-256 digest
+        of <code>video:hash:size</code> using the 16-digit lowercase OpenSubtitles hash and file size in bytes. Replace JPEG with the lowercase SHA-256 digest of the image bytes.</p>
+      <p>Use 2–400 consecutive cues spanning the video, with equal tiles up to 640 × 360 in row order. Each cue names its sibling image, for example
+        <code>2.jpg#xywh=0,0,160,90</code>.</p>
+    </details></div>`;
+  return row("Preview server", control,
+    "Requires browser access to matching VORTX-EDITION-V1 WebVTT and JPEG files. Otherwise the player uses local previews.");
+}
+
 /** The Playback fields the screen shows beyond the first four arguments. */
 type PlaybackRowFields = Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "verticalSwipes" | "trailerLanguage" | "autoSkipDelaySeconds"
   | "trailerAutoplayAllowed" | "trailerAutoplaySound" | "trailerAutoplayOrder" | "trailerAutoplayTeasersOnly"
@@ -398,7 +438,7 @@ function playbackSection(
   skipStep: number,
   preferredQuality: number,
   autoplay: boolean,
-  player: PlaybackRowFields & Pick<Settings, "onlineSkipSuggestions">,
+  player: PlaybackRowFields & Pick<Settings, "onlineSkipSuggestions" | "spoilerSafe">,
   badSourceAutoRetry?: boolean,
   skipKinds?: AutoSkipKinds,
 ): string {
@@ -418,6 +458,7 @@ function playbackSection(
     "set-skip",
     "skip",
   );
+  const protect = !!activeProfile().kids || !!activeProfile().restricted;
   const body =
     row("Direct links only", toggle("toggle-direct", directLinksOnly), "Hide torrent and magnet sources; only direct and debrid links play") +
     row("Preferred quality", quality, "Auto-play the best source at or under this resolution") +
@@ -425,6 +466,9 @@ function playbackSection(
       badSourceAutoRetry === undefined, "Automatically retry failed sources"),
       badSourceAutoRetry === undefined ? "Unavailable for this profile or browser." :
         "If playback fails or stalls, retry or switch to a matching source. You can always choose a source yourself.") +
+    row("Spoiler-safe mode", toggle("toggle-spoiler-safe", protect || player.spoilerSafe, protect, "Spoiler-safe mode"),
+      "Hide unwatched episode images, titles and summaries. Hover, move focus or tap once to reveal an episode.") +
+    previewRow() +
     row("Online skip suggestions", toggle("toggle-online-skip", player.onlineSkipSuggestions, false, "Online skip suggestions"),
       "Send the IMDb ID and episode numbers to VortX for optional skip times when playback starts. Built-in chapters work without this.") +
     row("Skip step", skip, "How far the player skip controls jump") +
@@ -650,7 +694,7 @@ function usenetReleasesSection(): string {
   );
 }
 
-function appearanceSection(accentID: string, background: string, textScale: number, performance: Performance): string {
+function appearanceSection(accentID: string, background: string, textScale: number, performance: Performance, badges: Settings | null): string {
   const swatches = ACCENTS.map(
     (a) =>
       `<button class="swatch${a.id === accentID ? " selected" : ""}" style="--sw:${a.base}" data-action="set-accent" aria-pressed="${a.id === accentID}" data-accent="${a.id}" title="${a.label}" aria-label="${a.label}"></button>`,
@@ -671,9 +715,12 @@ function appearanceSection(accentID: string, background: string, textScale: numb
   const body =
     row("Import theme", themeControls, "Choose a VortX theme file up to 64 KB. This browser uses only the accent and background colours. Custom styles and layout are ignored.") +
     row("Accent", `<div class="swatches">${swatches}</div>`) +
-    row("Badge style", badgeStyleControls(getSettings()), "How the details on each source look. Classic is today's look.") +
-    badgeColours(getSettings()) +
-    row("Personal source badges", markControls(markEditor, getSettings()),
+    (badges ? '<div data-badge-preferences>' +
+      row("Badge style", badgeStyleControls(badges), "Choose Tinted to customise each colour.") +
+      badgeColours(badges) +
+      row("Custom source badges", badgeEditorButton, "Choose details, reorder them or import a layout. Custom layouts keep style and colour edits on this device.") +
+      badgeEditorPanel + '</div>' : row("Custom source badges", "", "Unavailable for this profile or browser.")) +
+    row("Personal source badges", markControls(markEditor, badges ?? getSettings()),
       "Choose a detail for each symbol. Badges only label matching sources and leave playback and list order unchanged.") +
     row("Background", bg) +
     row("App text size", stepper("text-size", Math.round(textScale * 100), textScale <= TEXT_MIN + 0.001, textScale >= TEXT_MAX - 0.001, "text")) +
@@ -894,11 +941,11 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       diagnostic?.click(hit.node);
       return true;
     case "badge-style":
-      return commit(chooseBadgeStyle(d.style ?? ""));
+      return changeBadge(hit.node, chooseBadgeStyle(d.style ?? ""));
     case "badge-tint":
-      return changeTint(d.category, d.tint);
+      return changeTint(hit.node, d.category, d.tint);
     case "badge-reset":
-      return commit({ [TINTS]: "{}" });
+      return changeBadge(hit.node, { [TINTS]: "{}" });
     case "set-accent":
       if (hit.node.hasAttribute("disabled") || checkTheme?.() === false) return true;
       return commit({ accentID: d.accent ?? "vortx" });
@@ -933,6 +980,20 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ stillWatchingPrompt: !getSettings().stillWatchingPrompt });
     case "set-still-watching-after":
       return commit({ stillWatchingAfterEpisodes: parseStillWatchingEpisodes(Number(d.episodes)) });
+    case "preview-permission": {
+      if (!previews || !host?.contains(hit.node)) return true;
+      const field = host.querySelector<HTMLInputElement>("#preview-server");
+      if (previews.enabled ? previews.stop() : previews.allow(field?.value.trim() ?? "")) rerender();
+      else {
+        const status = host.querySelector("#preview-status");
+        if (status) status.textContent = "Check the HTTPS domain or reopen Settings for the current profile.";
+        field?.focus();
+      }
+      return true;
+    }
+    case "toggle-spoiler-safe":
+      if (!host?.contains(hit.node) || activeProfile().kids || activeProfile().restricted) return true;
+      return commit({ spoilerSafe: !getSettings().spoilerSafe });
     case "toggle-online-skip":
     case "toggle-autoplay":
     case "toggle-trailer-sound": {
@@ -1125,12 +1186,21 @@ function captionSetting(node: HTMLElement, patch: Partial<SubtitleLook>): boolea
   return true;
 }
 
-function changeTint(category?: string, colour?: string): boolean {
+function changeBadge(node: HTMLElement, patch: Partial<BadgeSettings>): boolean {
+  if (!host?.contains(node) || !badgePanel?.current()) return true;
+  const pack = badgePanel.local();
+  if (!pack) return commit(patch);
+  badgePanel.change({ ...pack, style: patch[STYLE] ?? pack.style,
+    tints: patch[TINTS] === undefined ? pack.tints : readTints(patch[TINTS]) });
+  return true;
+}
+
+function changeTint(node: HTMLElement, category?: string, colour?: string): boolean {
   if (!category) return false;
-  const tints = readTints(getSettings()[TINTS]);
+  const tints: Record<string,string> = { ...(badgePanel?.local()?.tints ?? readTints(getSettings()[TINTS])) };
   if (colour) tints[category] = colour;
   else delete tints[category];
-  return commit({ [TINTS]: JSON.stringify(tints) });
+  return changeBadge(node, { [TINTS]: JSON.stringify(tints) });
 }
 
 /** Persist a settings patch, re-render the screen, and report the click as consumed. */
@@ -1183,7 +1253,7 @@ function downloadBackup(): void {
 /** Attach change listeners for the native <select> controls (languages) + the text inputs (keys/filters). */
 function wireSettings(target: HTMLElement): void {
   target.querySelectorAll<HTMLInputElement>("input[data-colour]").forEach(input =>
-    input.addEventListener("change", () => changeTint(input.dataset.colour, input.value)));
+    input.addEventListener("change", () => changeTint(input, input.dataset.colour, input.value)));
   target.querySelectorAll<HTMLSelectElement>("select[data-select]").forEach((sel) => {
     sel.addEventListener("change", () => {
       if (!sel.isConnected) return;

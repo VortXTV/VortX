@@ -934,7 +934,11 @@ struct DetailView: View {
     /// each a PosterCard that opens its detail, mirroring the More-Like-This rail exactly. Shown only when
     /// the collection has more than one entry (a one-item "collection" is not a franchise).
     @ViewBuilder private var collectionSection: some View {
-        if let collection, collection.parts.count > 1 {
+        if liveChannelPage == nil, type == "movie", effectiveType == "movie",
+           let viewer = profiles.activeID, PlayerBrowseMenu.viewerReady,
+           let match = FilmWatchOrders.bundled?.match(type: effectiveType, ids: [id, metaRequestID, ratingsImdbID].compactMap { $0 }) {
+            FilmOrderRail(match: match, viewer: viewer)
+        } else if let collection, collection.parts.count > 1 {
             VStack(alignment: .leading, spacing: Theme.Space.md) {
                 RailHeader(eyebrow: "Collection", title: TMDBClient.collectionRowTitle(collection.name))
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -5703,6 +5707,7 @@ struct CoreStreamList: View {
                                      lastPlayed: lastPlayed, release: release, compact: compactLabels)
                 if let swarm = facts.swarmDescription, compactLabels || facts.seeders == nil {
                     Text(verbatim: swarm).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textPrimary)
+                        .modifier(SourceBadgeStandardDetail(duplicate: facts.seeders != nil))
                 }
                 if compactLabels && stream.mediaServerSelectionID == nil {
                     // Compact rows (#117): one parsed line ("4K · Remux · DV · Atmos · 12.4 GB") from the
@@ -5714,6 +5719,7 @@ struct CoreStreamList: View {
                         .foregroundStyle(Theme.Palette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                         .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
+                        .modifier(SourceBadgeStandardDetail(release: showsRelease ? StreamRanking.releaseLabel(stream) : nil))
                 } else {
                     if let name = stream.name, !name.isEmpty {
                         Text(name).font(Theme.Typography.cardTitle)

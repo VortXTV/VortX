@@ -283,6 +283,7 @@ fun TvShell(
                     } else HomeWithPinnedFolders(tv = true, onPlay = onPlayDownloaded) {
                         TvHomeScreen(viewModel<HomeViewModel>(factory = factory), onItem, modifier = Modifier.weight(1f), reselectSignal = reselectSignal,
                             onImportedCollections = onImportedCollections?.let { open -> { open(true) } },
+                            onAddons = { changeDestination(TvDestination.ADDONS) },
                             importedReturnSignal = if (importedFromHome) importedReturnSignal else 0,
                             partyRoom = partyRoom,
                             onLocalResume = onLocalResume)

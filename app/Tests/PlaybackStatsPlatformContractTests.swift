@@ -42,13 +42,13 @@ private func compactSwift(_ source: String) -> String {
 private func hasPlatformSafeDroppedRow(_ source: String) -> Bool {
     guard let droppedRow = section(
         in: source,
-        from: "let dropped = getInt(\"frame-drop-count\")",
+        from: "if let dropped = diagnosticInt(\"frame-drop-count\"), dropped >= 0 {",
         to: "// --- Audio"
     ) else {
         return false
     }
     let expected = #"""
-        let dropped = getInt("frame-drop-count")
+        if let dropped = diagnosticInt("frame-drop-count"), dropped >= 0 {
         #if os(tvOS)
         if let rate = lastReceiptFrameDropsPerMinute {
             rows.append(("Dropped", "\(dropped) total, \(String(format: "%.0f", rate))/min"))
@@ -58,6 +58,7 @@ private func hasPlatformSafeDroppedRow(_ source: String) -> Bool {
         #else
         rows.append(("Dropped", "\(dropped) total"))
         #endif
+        }
     """#
     return compactSwift(droppedRow) == compactSwift(expected)
 }
@@ -82,7 +83,7 @@ private enum PlaybackStatsPlatformContractTests {
         let playbackStatsStart = controller.range(of: "func playbackStats()")?.lowerBound
         let mutationRange = playbackStatsStart.map { $0..<controller.endIndex }
         let unguardedMutant = controller.replacingOccurrences(
-            of: "        #if os(tvOS)\n        if let rate = lastReceiptFrameDropsPerMinute {",
+            of: "            #if os(tvOS)\n            if let rate = lastReceiptFrameDropsPerMinute {",
             with: "        if let rate = lastReceiptFrameDropsPerMinute {",
             options: [],
             range: mutationRange

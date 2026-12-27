@@ -422,6 +422,7 @@ private fun XperiencePreview(viewModel: XperienceCollectionsViewModel, original:
 private fun XperienceBrowser(viewModel: XperienceCollectionsViewModel, original: Browser, tv: Boolean, onItem: (MetaItem) -> Unit,
     modifier: Modifier, fallbackFocus: FocusRequester) {
     // IDs select only original document nodes; source indices remain original folder indices.
+    val layout = com.vortx.android.ui.components.rememberHomeLayout()
     val collection = original.document.collections.firstOrNull { it.id == original.collectionId }
     val folder = collection?.folders?.firstOrNull { it.id == original.folderId }
     val listState = rememberLazyListState()
@@ -441,9 +442,28 @@ private fun XperienceBrowser(viewModel: XperienceCollectionsViewModel, original:
         verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(vertical = 16.dp)) {
         item { Text(original.label, style = VortXTheme.type.sectionTitle, maxLines = 2, overflow = TextOverflow.Ellipsis) }
         when (original.page) {
-            XperienceCollectionsViewModel.Page.COLLECTIONS -> items(original.document.collections.sortedByDescending { it.pinToTop }, key = { it.id }) { entry ->
-                XperienceAction(entry.title, tv, detail = stringResource(if (entry.pinToTop) R.string.xperience_pinned else R.string.xperience_collection)) {
-                    viewModel.openCollection(original, entry.id)
+            XperienceCollectionsViewModel.Page.COLLECTIONS -> {
+                if (layout != null) item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        XperienceAction(stringResource(R.string.home_layout_apply), tv, enabled = !original.loading,
+                            detail = stringResource(R.string.home_layout_apply_detail)) {
+                            viewModel.applyHomeLayout(original, layout)
+                        }
+                        if (original.loading) CircularProgressIndicator()
+                        original.layoutResult?.let { result ->
+                            XperienceMessage(when {
+                                result.full -> stringResource(R.string.home_layout_limit)
+                                result.added == 0 -> stringResource(R.string.home_layout_unmatched)
+                                else -> stringResource(R.string.home_layout_imported, result.added, result.skipped)
+                            })
+                        }
+                    }
+                }
+                items(original.document.collections.sortedByDescending { it.pinToTop }, key = { it.id }) { entry ->
+                    XperienceAction(entry.title, tv, enabled = !original.loading,
+                        detail = stringResource(if (entry.pinToTop) R.string.xperience_pinned else R.string.xperience_collection)) {
+                        viewModel.openCollection(original, entry.id)
+                    }
                 }
             }
             XperienceCollectionsViewModel.Page.FOLDERS -> {

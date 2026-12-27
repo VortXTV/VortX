@@ -2814,8 +2814,8 @@ def apple_subtitle_receipt(receipt_path):
     print('PASS apple-subtitle-receipt')
 
 
-DOVI_POLICY_SHA = 'f46c891c881f05c904acaf8b36e3127935905c23e9f66706fede0548c5a7de90'
-DOVI_BOOTSTRAP_OPERATOR_SHA = 'fc88799a93fb674a535fc51895b27d9b67c14fda57a05261ce6dcd35218f1906'
+DOVI_POLICY_SHA = '03e67d7f29bdcafb6801f12ce58f275967b35babdbf1179b8028d83d28c79f2f'
+DOVI_BOOTSTRAP_OPERATOR_SHA = '9f60cb054664cf41782a89ad6325540545bbc2f730b604d9e99bd4faeba55e44'
 # These functions are embedded independently in the producer and consumer.
 # Neither maintained reader imports or executes the native producer helper.
 DOVI_PROFILE = 'native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8'
@@ -3066,12 +3066,20 @@ def dv_inputs(rows, budget, work):
             host_build.get('globallyInstalled') is False and host_build.get('operatorSHA256')==DOVI_BOOTSTRAP_OPERATOR_SHA==dv_hash(bodies['hostToolOperator']) and
             host_build.get('vendorIndexSHA256')==dv_hash(bodies['vendorIndex']), 'built host tool provenance')
     bootstrap,bootstrap_admission=(dv_json(bodies[key]) for key in ('bootstrapInputs','bootstrapAdmission'))
+    dv_need(bootstrap.get('policySHA256')==DOVI_POLICY_SHA and
+            pins.get('hostToolBuildSHA256')==dv_hash(bodies['hostToolBuild']),'host bootstrap policy and reviewed build')
+    for key in ('operatorSHA256','sourceCrateSHA256','packageLockSHA256','compilerSHA256','vendorIndexSHA256',
+                'vendorCaptureSHA256','sourceDirectory','command','executionCommand','environment',
+                'executionTimeoutSeconds','sandboxProfileSHA256'):
+        dv_need(key in bootstrap and key in host_build and dv_equal(bootstrap[key],host_build[key]),
+                'host bootstrap/build conservation')
     dv_need(host_build.get('bootstrapInputsSHA256')==dv_hash(bodies['bootstrapInputs']) and
             host_build.get('bootstrapAdmissionSHA256')==dv_hash(bodies['bootstrapAdmission']) and
             bootstrap_admission.get('scope')=='cargo-c-host-bootstrap-only' and bootstrap_admission.get('sourceInputsAccepted') is True and
             bootstrap_admission.get('inputsSHA256')==dv_hash(bodies['bootstrapInputs']),'actual compiler bootstrap receipt binding')
-    for key in ('toolchainRoot','toolchainNodes','vendorNodes','appleTools','hostNativeTools','sdks','sandboxExec'):
-        dv_need(dv_equal(bootstrap[key],pins[key]),'host bootstrap/final provider conservation')
+    for key in ('schema','profile','sourceCommit','cargoCCommit','toolchainRoot','toolchainNodes','cargoCRoot',
+                'vendorRoot','vendorNodes','appleTools','hostNativeTools','sdks','sandboxExec'):
+        dv_need(key in bootstrap and key in pins and dv_equal(bootstrap[key],pins[key]),'host bootstrap/final provider conservation')
     source=work/'dist/dovi-inputs/host-source/cargo-c-0.10.26+cargo-0.100.0';target=work/'dist/dovi-inputs/host-target'
     expected_command=[str(roots['toolchainRoot']/'bin/cargo'),'build','--frozen','--offline','--release','--features=vendored-openssl','--bin=cargo-cinstall','-j1',
       '--manifest-path='+str(source/'Cargo.toml'),'--target-dir='+str(target),'-vv']
@@ -3370,7 +3378,7 @@ def dv_fat(body, expected):
     return result
 
 
-DOVI_INSTALLED_HELPERS = {'Sources/BuildScripts/dovi-source-build.py': '42c0cea1b6ff2dfd64a26d3b5078654910dbca4d10ec786c8f14a85179ce1984', 'Sources/BuildScripts/dovi-source-map.json': '7662a50dee5cf02f35f5da56bed11808fa0e6a7f04c46ddbff05bab8557a30d3', 'Sources/BuildScripts/dovi-source-policy.json': 'f46c891c881f05c904acaf8b36e3127935905c23e9f66706fede0548c5a7de90'}
+DOVI_INSTALLED_HELPERS = {'Sources/BuildScripts/dovi-source-build.py': '2e22527acfe50d50f92b39b4a8a5c5e633452f3cd2cc1913287654e5957b9554', 'Sources/BuildScripts/dovi-source-map.json': '7662a50dee5cf02f35f5da56bed11808fa0e6a7f04c46ddbff05bab8557a30d3', 'Sources/BuildScripts/dovi-source-policy.json': '03e67d7f29bdcafb6801f12ce58f275967b35babdbf1179b8028d83d28c79f2f'}
 PLACEBO_INSTALLED_HELPERS = {'Sources/BuildScripts/placebo-source-build.py': 'ed2b5b2c2fd45b6c03b6cf0ea5fc707b080f05bdb6f40dd270594ae2acdca617'}
 
 def _dovi_file(path, logical, maximum=16*1024**2):
@@ -4031,6 +4039,7 @@ CURRENT_UNTRACKED_FILES['apple'][DOVI_SOURCE_ROOT] = {}
 CURRENT_UNTRACKED_FILES['apple']['_native-mpvkit'].update(DOVI_INSTALLED_HELPERS)
 CURRENT_UNTRACKED_FILES['apple']['_native-mpvkit'].update(PLACEBO_INSTALLED_HELPERS)
 CURRENT_RECIPE_PATHS.add('scripts/native-media-hosted/dovi-source-policy.json')
+CURRENT_RECIPE_PATHS.add('scripts/native-media-hosted/cargo-c-host-operator.py')
 SOURCE_MAX_FILE = 64 * 1024**2
 SOURCE_MAX_TOTAL = 2 * 1024**3
 SOURCE_MAX_ENTRIES = 100000

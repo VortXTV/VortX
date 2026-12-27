@@ -1,0 +1,467 @@
+import SwiftUI
+
+struct HomeCatalogueEditorLink: View {
+    @ObservedObject private var store = HomeCatalogueStore.shared
+    @ObservedObject private var profiles = ProfileStore.shared
+    @State private var presented: HomeCatalogueStore.Owner?
+
+    var body: some View {
+        if profiles.active?.isKids == false, let owner = store.owner {
+            Button { presented = owner } label: {
+                Label("Home layout", systemImage: "folder.badge.gearshape")
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
+            .accessibilityHint("Organise catalogues and choose Xperience collections for this profile")
+            #if os(tvOS)
+            .fullScreenCover(item: $presented, onDismiss: { store.editorClosed.send(owner) }) {
+                HomeCatalogueEditor(owner: $0)
+            }
+            #else
+            .sheet(item: $presented, onDismiss: { store.editorClosed.send(owner) }) {
+                HomeCatalogueEditor(owner: $0)
+            }
+            #endif
+        }
+    }
+}
+
+/// Keep only opaque source IDs and display labels. The editor starts from exactly the enabled,
+/// non-removed catalogues allowed by the profile's existing catalogue preferences.
+@MainActor struct HomeCatalogueInventory {
+    struct Item {
+        let title: String
+        let addon: String
+        let instance: Int
+    }
+    var ids: [String] = []
+    var items: [String: Item] = [:]
+    var bingeCat: [String] = []
+    var installed = false
+    var canSearch = false
+    var canBrowse = false
+    var searchOnly = 0
+    var hidden = 0
+
+    init() {}
+
+    init(core: CoreBridge) {
+        let legacyHidden = CatalogPrefsStore.hidden()
+        let rank = CatalogOrderSnapshot(CatalogPrefsStore.order())
+        let allowed = Dictionary(uniqueKeysWithValues: core.allCatalogs.map { ($0.key, $0) })
+        installed = core.addonsForManagement.contains { HomeCatalogueLayout.isBingeCat($0.transportUrl) }
+        let available = BingeCatCatalogue.choices(installed: core.addons,
+            disabled: ProfileStore.activeDisabledAddons(), hidden: legacyHidden, layout: .init())
+        let byID = Dictionary(uniqueKeysWithValues: available.map { ($0.id, $0) })
+        let layout = HomeCatalogueStore.shared.layout
+        for source in available where layout.visible(source.id) && (layout.members[source.id].map { layout.visible($0) } ?? true) {
+            if source.searchable { canSearch = true }
+            if source.browseable { canBrowse = true }
+            if !source.browseable && source.searchable { searchOnly += 1 }
+        }
+        var order: [(id: String, rank: Int)] = []
+        for (index, addon) in core.addons.enumerated() {
+            let recognised = HomeCatalogueLayout.isBingeCat(addon.transportUrl)
+            for catalog in addon.manifest.catalogs {
+                guard catalog.permitsHome else { continue }
+                let key = CatalogLayoutKey.make(base: addon.transportUrl, type: catalog.type, id: catalog.id)
+                guard let info = allowed[key] else { continue }
+                guard !legacyHidden.contains(key) else { hidden += 1; continue }
+                let id = HomeCatalogueLayout.catalogue(key)
+                guard items[id] == nil else { continue }
+                if recognised && byID[id]?.browseable != true { continue }
+                items[id] = .init(title: byID[id]?.title ?? info.title, addon: recognised ? "BingeCat" : info.addonName, instance: index + 1)
+                order.append((id, rank.rank(key)))
+                if recognised { bingeCat.append(id) }
+            }
+        }
+        ids = order.sorted { $0.rank < $1.rank }.map(\.id)
+    }
+}
+
+private struct HomeCatalogueEditor: View {
+    let owner: HomeCatalogueStore.Owner
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var profiles = ProfileStore.shared
+    @ObservedObject private var store = HomeCatalogueStore.shared
+    @ObservedObject private var rails = HomeRailPreferences.shared
+    @ObservedObject private var prefs = CatalogPreferences.shared
+    @StateObject private var imports = XperienceCollectionsViewModel()
+    @ObservedObject private var collections = ForYouStore.shared
+    @State private var inventory = HomeCatalogueInventory()
+    @State private var editingName = false
+    @State private var renaming: String?
+    @State private var name = ""
+    @State private var choosingFolder: String?
+    @State private var removal: String?
+    @State private var resetting = false
+    @State private var message: String?
+    @State private var showAddons = false
+
+    private var layout: HomeCatalogueLayout { store.layout }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if profiles.active?.isKids == false, store.owner == owner {
+                    editor
+                } else {
+                    Text("This profile changed. Reopen Home layout to continue.")
+                        .onAppear { dismiss() }
+                }
+            }
+            .background(Theme.Palette.canvas.ignoresSafeArea())
+            .onReceive(CoreBridge.shared.$addons.receive(on: DispatchQueue.main)) { _ in refreshInventory() }
+            .onReceive(CoreBridge.shared.homeProfilePublished) { _ in refreshInventory() }
+            .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)
+                .receive(on: DispatchQueue.main)) { _ in refreshInventory() }
+            .onValueChange(of: store.revision) { _ in refreshInventory() }
+            .onValueChange(of: prefs.order) { _ in refreshInventory() }
+            .onValueChange(of: prefs.hidden) { _ in refreshInventory() }
+            .onReceive(imports.store.revisionEvents) { _ in imports.retireIfStale() }
+        }
+        #if os(macOS)
+        .frame(minWidth: 480, idealWidth: 680, minHeight: 540, idealHeight: 760)
+        #endif
+        #if os(tvOS)
+        .fullScreenCover(isPresented: $showAddons) { addons }
+        #else
+        .sheet(isPresented: $showAddons) { addons }
+        #endif
+    }
+
+    private var addons: some View {
+        VStack {
+            HStack {
+                Spacer()
+                Button("Done") { showAddons = false }.buttonStyle(ChipButtonStyle())
+            }
+            .padding(Theme.Space.md)
+            AddonsView()
+        }
+        .background(Theme.Palette.canvas.ignoresSafeArea())
+        #if os(macOS)
+        .frame(minWidth: 560, minHeight: 620)
+        #endif
+    }
+
+    private var editor: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
+                HStack {
+                    Text("Home layout").screenTitleStyle()
+                    Spacer()
+                    Button("Done") { dismiss() }.buttonStyle(ChipButtonStyle(selected: true))
+                }
+                Text("Changes appear immediately on Home for this profile on this device.")
+                    .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+                if let message {
+                    Text(message).font(Theme.Typography.label).foregroundStyle(Theme.Palette.warn)
+                }
+                xperience
+                bingeCat
+                catalogueSection
+                Button("Reset layout", role: .destructive) { resetting = true }
+                    .buttonStyle(ChipButtonStyle()).disabled(layout == .init())
+            }
+            .frame(maxWidth: 1100, alignment: .leading)
+            .padding(.horizontal, Theme.Space.screenInset)
+            .padding(.vertical, Theme.Space.lg)
+        }
+        .onAppear {
+            refreshInventory()
+            if store.owner == owner { imports.reload() }
+        }
+        .onDisappear { imports.stop() }
+        .confirmationDialog("Reset layout?", isPresented: $resetting, titleVisibility: .visible) {
+            Button("Reset layout", role: .destructive) {
+                update { $0 = .init() }
+                choosingFolder = nil
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Remove local folders, pins, order and visibility choices. Installed add-ons, imported collections and account preferences stay unchanged.")
+        }
+        .confirmationDialog("Remove folder?", isPresented: Binding(
+            get: { removal != nil }, set: { if !$0 { removal = nil } }
+        ), titleVisibility: .visible, presenting: removal) { id in
+            Button("Remove folder", role: .destructive) { update { $0.removeFolder(id) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("The catalogues return to the main list. Hidden catalogues stay hidden.")
+        }
+        .alert(renaming == nil ? "New folder" : "Rename folder", isPresented: $editingName) {
+            TextField("Folder name", text: $name)
+            Button("Save") { saveName() }
+            Button("Cancel", role: .cancel) { name = "" }
+        } message: { Text("Choose a unique name up to 80 characters.") }
+    }
+
+    private var xperience: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.md) {
+            Text("Xperience").sectionTitleStyle()
+            Text("Choose which saved collections appear under Smart Collections on Home. Xperience imports keep their folders and layouts.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            NavigationLink {
+                XperienceCollectionsBrowserView()
+                    #if os(macOS)
+                    .macBackAffordance()
+                    #endif
+            } label: {
+                Label("Import or update", systemImage: "square.and.arrow.down")
+            }
+            .buttonStyle(ChipButtonStyle())
+            NavigationLink {
+                HomeCatalogueExportView(owner: owner)
+                    #if os(macOS)
+                    .macBackAffordance()
+                    #endif
+            } label: {
+                Label("Export folders", systemImage: "square.and.arrow.up")
+            }
+            .buttonStyle(ChipButtonStyle())
+            if rails.isHidden(.smartCollections) {
+                Text("Smart Collections is hidden in Customize Home.").foregroundStyle(Theme.Palette.warn)
+            }
+            if collections.ready, collections.profileID == profiles.activeID {
+                let saved = imports.isLive ? imports.namespaces.flatMap(CurationImportProjection.collections) : []
+                collectionRows(collections.richCollections + saved)
+            }
+            if !imports.isLive, let error = imports.message {
+                Text(error).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                Button("Reload collections") { if owner == store.owner { imports.reload() } }
+                    .buttonStyle(ChipButtonStyle())
+            }
+        }
+    }
+
+    private func collectionRows(_ definitions: [CurationCollection]) -> some View {
+        let choices = layout.collectionChoices(definitions, editing: true)
+        let defaults = Set(choices.filter(\.collection.pinned).map(\.id))
+        let ids = choices.map(\.id)
+        return ForEach(choices) { choice in
+            let collection = choice.collection
+            VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                Text(collection.name).font(Theme.Typography.cardTitle)
+                Text("\(collection.folders.count) folders").font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+                controls(id: choice.id, siblings: ids, title: collection.name,
+                         defaults: defaults, visibleByDefault: collection.home)
+            }
+            .padding(Theme.Space.md).vortxSettingsCard()
+        }
+    }
+
+    private var bingeCat: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            Text("BingeCat").sectionTitleStyle()
+            if inventory.canBrowse || inventory.canSearch {
+                FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
+                    if inventory.canBrowse {
+                        NavigationLink {
+                            HomeBingeCatView(owner: owner, search: false)
+                                #if os(macOS)
+                                .macBackAffordance()
+                                #endif
+                        } label: { Label("Browse BingeCat", systemImage: "rectangle.grid.2x2") }
+                    }
+                    if inventory.canSearch {
+                        NavigationLink {
+                            HomeBingeCatView(owner: owner, search: true)
+                                #if os(macOS)
+                                .macBackAffordance()
+                                #endif
+                        } label: { Label("Search BingeCat", systemImage: "magnifyingglass") }
+                    }
+                }
+                .buttonStyle(ChipButtonStyle())
+            }
+            if !inventory.bingeCat.isEmpty {
+                Text("\(inventory.bingeCat.count) browse catalogues · \(inventory.searchOnly) search only")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                if let first = inventory.bingeCat.first, let folder = layout.members[first],
+                   inventory.bingeCat.allSatisfy({ layout.members[$0] == folder }),
+                   let title = layout.folders.first(where: { $0.id == folder })?.title {
+                    Label("Grouped in \(title)", systemImage: "folder.fill")
+                        .font(Theme.Typography.label)
+                }
+                Button {
+                    var next = layout
+                    guard next.groupBingeCat(inventory.bingeCat) != nil else {
+                        message = String(localized: "Remove a folder before creating another.")
+                        return
+                    }
+                    save(next)
+                } label: {
+                    Label("Group catalogues", systemImage: "folder.badge.plus")
+                }
+                .buttonStyle(ChipButtonStyle())
+            } else {
+                if inventory.installed {
+                    if inventory.canSearch {
+                        Text("This installation offers search only. Choose Search BingeCat to look up a title.")
+                    } else {
+                        Text("No BingeCat catalogues are available. Check the installation and your visibility settings.")
+                    }
+                } else {
+                    #if os(tvOS)
+                    Text("Open bingecat.com/stremio/configure on your phone, then use Add-ons to install your configured manifest.")
+                    #else
+                    Link("Configure BingeCat", destination: URL(string: "https://bingecat.com/stremio/configure")!)
+                    Text("Copy your configured manifest into Add-ons, then return here to group your catalogues.")
+                    #endif
+                }
+                Button { showAddons = true } label: { Label("Open Add-ons", systemImage: "plus.app") }
+                    .buttonStyle(ChipButtonStyle())
+            }
+        }
+        .font(Theme.Typography.body)
+        .padding(Theme.Space.md).vortxSettingsCard()
+    }
+
+    @ViewBuilder private var catalogueSection: some View {
+        Text("Catalogue folders").sectionTitleStyle()
+        if rails.isHidden(.addonCatalogs) {
+            Text("Add-on Catalogs is hidden in Customize Home.").foregroundStyle(Theme.Palette.warn)
+        }
+        if inventory.hidden > 0 {
+            Text("Catalogues hidden in Customize catalogs stay hidden here.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+        }
+        if inventory.ids.isEmpty {
+            Text("No browse catalogues are available. Check Add-ons or Customize catalogs.")
+                .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+        }
+        Button {
+            renaming = nil
+            name = ""
+            editingName = true
+        } label: { Label("New folder", systemImage: "folder.badge.plus") }
+        .buttonStyle(ChipButtonStyle())
+        let groups = layout.groups(inventory.ids, editing: true)
+        let ids = groups.map(\.id)
+        ForEach(groups) { group in
+            if let folder = layout.folders.first(where: { $0.id == group.id }) {
+                folderCard(folder, siblings: ids, children: group.children)
+                ForEach(group.children, id: \.self) { id in
+                    catalogue(id, siblings: group.children)
+                        .padding(.leading, Theme.Space.lg)
+                }
+            } else {
+                catalogue(group.id, siblings: ids)
+            }
+        }
+    }
+
+    private func folderCard(_ folder: HomeCatalogueLayout.Folder, siblings: [String], children: [String]) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            Label(folder.title, systemImage: "folder.fill").font(Theme.Typography.cardTitle)
+            if children.isEmpty {
+                Text("Choose Move to folder on a catalogue. Empty folders stay off Home.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            }
+            controls(id: folder.id, siblings: siblings, title: folder.title)
+            FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
+                Button("Rename folder") {
+                    name = folder.title
+                    renaming = folder.id
+                    editingName = true
+                }
+                Button("Remove folder", role: .destructive) { removal = folder.id }
+            }
+            .buttonStyle(ChipButtonStyle())
+        }
+        .padding(Theme.Space.md).vortxSettingsCard()
+    }
+
+    @ViewBuilder private func catalogue(_ id: String, siblings: [String]) -> some View {
+        if let item = inventory.items[id] {
+            VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                Text(item.title).font(Theme.Typography.cardTitle)
+                Text("\(item.addon) · Installed instance \(item.instance)")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                controls(id: id, siblings: siblings, title: item.title)
+                if !layout.folders.isEmpty {
+                    Button { choosingFolder = choosingFolder == id ? nil : id } label: {
+                        Label("Move to folder", systemImage: "folder")
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: choosingFolder == id))
+                    if choosingFolder == id {
+                        FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
+                            if layout.members[id] != nil {
+                                Button("Move out of folder") { move(id, into: nil) }
+                            }
+                            ForEach(layout.folders) { folder in
+                                Button(folder.title) { move(id, into: folder.id) }
+                                    .disabled(layout.members[id] == folder.id)
+                            }
+                            Button("Cancel") { choosingFolder = nil }
+                        }
+                        .buttonStyle(ChipButtonStyle())
+                    }
+                }
+            }
+            .padding(Theme.Space.md).vortxSettingsCard()
+        }
+    }
+
+    private func controls(id: String, siblings: [String], title: String,
+                          defaults: Set<String> = [], visibleByDefault: Bool = true) -> some View {
+        let shown = layout.visible(id, byDefault: visibleByDefault)
+        let pinned = layout.pins[id] ?? defaults.contains(id)
+        let sameSection = siblings.filter { (layout.pins[$0] ?? defaults.contains($0)) == pinned }
+        return FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
+            Button { update { $0.visibility[id] = !shown } } label: {
+                Label(shown ? "Shown" : "Hidden", systemImage: shown ? "eye" : "eye.slash")
+            }
+            .buttonStyle(ChipButtonStyle(selected: shown))
+            .accessibilityLabel(shown ? Text("Hide \(title)") : Text("Show \(title)"))
+            Button { update { $0.pins[id] = !pinned } } label: {
+                Label(pinned ? "Unpin" : "Pin", systemImage: pinned ? "pin.fill" : "pin")
+            }
+            .buttonStyle(ChipButtonStyle(selected: pinned))
+            .accessibilityLabel(pinned ? Text("Unpin \(title)") : Text("Pin \(title)"))
+            Button { update { $0.move(id, by: -1, among: sameSection) } } label: {
+                Label("Move up", systemImage: "chevron.up").labelStyle(.iconOnly)
+            }
+            .buttonStyle(ChipButtonStyle()).disabled(sameSection.first == id)
+            .accessibilityLabel("Move \(title) up")
+            Button { update { $0.move(id, by: 1, among: sameSection) } } label: {
+                Label("Move down", systemImage: "chevron.down").labelStyle(.iconOnly)
+            }
+            .buttonStyle(ChipButtonStyle()).disabled(sameSection.last == id)
+            .accessibilityLabel("Move \(title) down")
+        }
+    }
+
+    private func refreshInventory() {
+        guard owner == store.owner else { dismiss(); return }
+        inventory = HomeCatalogueInventory(core: .shared)
+    }
+
+    private func saveName() {
+        var next = layout
+        let valid = renaming.map { next.rename($0, to: name) } ?? (next.createFolder(name) != nil)
+        name = ""
+        guard valid else {
+            message = String(localized: "Use a unique folder name up to 80 characters, without links.")
+            return
+        }
+        save(next)
+    }
+
+    private func move(_ id: String, into folder: String?) {
+        update { $0.place(id, in: folder) }
+        choosingFolder = nil
+    }
+
+    private func update(_ change: (inout HomeCatalogueLayout) -> Void) {
+        guard owner == store.owner else { dismiss(); return }
+        var next = layout
+        change(&next)
+        save(next)
+    }
+
+    private func save(_ next: HomeCatalogueLayout) {
+        message = store.save(next, for: owner) ? nil : String(localized: "Could not save this layout. Reopen Home layout and try again.")
+    }
+}

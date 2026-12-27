@@ -21,6 +21,10 @@ internal class ExoMetadataInputs {
     private data class Input(val context: Context, val format: Format)
     private data class Output(val context: Context, val atMs: Long, val device: Int?, val config: AudioTrackConfig,
                               val route: Media3RoutedAudio.Binding?, val fresh: Boolean = true)
+    // Identity matters even if a renderer is replaced by another with the same component name.
+    class Decoder(val context: Context, val name: String)
+    private var videoDecoder: Decoder? = null
+    private var audioDecoder: Decoder? = null
     private var output: Output? = null
     val routeProbe: Media3RoutedAudio.Binding? get() = output?.route
     private var load: Load? = null
@@ -39,6 +43,7 @@ internal class ExoMetadataInputs {
     fun fail() {
         load?.dolby?.retire()
         load = null; current = null; video = null; audio = null; output = null
+        videoDecoder = null; audioDecoder = null
     }
 
     fun dolbyVision(input: Format, tracks: Tracks): DolbyVisionInput? {
@@ -76,10 +81,28 @@ internal class ExoMetadataInputs {
             !context.period.isAd && context.period.windowSequenceNumber >= 0L
 
     fun observeCurrent(context: Context?) {
-        if (context != current) output = null
+        if (context != current) {
+            output = null
+            if (videoDecoder?.context == current) videoDecoder = null
+            if (audioDecoder?.context == current) audioDecoder = null
+        }
         if (context == null) current = null
         else if (accepts(context)) current = context
     }
+    fun decoder(context: Context?, video: Boolean, name: String) {
+        if (context == null || !accepts(context)) return
+        val decoder = Decoder(context, name)
+        if (video) videoDecoder = decoder else audioDecoder = decoder
+    }
+    fun releaseDecoder(context: Context?, video: Boolean, name: String) {
+        val decoder = (if (video) videoDecoder else audioDecoder) ?: return
+        if ((context == null || context == decoder.context) && decoder.name == name) {
+            if (video) videoDecoder = null else audioDecoder = null
+        }
+    }
+    fun decoderFor(video: Boolean): Decoder? =
+        (if (video) videoDecoder else audioDecoder)?.takeIf { it.context == current && accepts(current) }
+
     fun video(context: Context?, format: Format) {
         if (accepts(context)) video = Input(requireNotNull(context), format)
     }
@@ -89,11 +112,15 @@ internal class ExoMetadataInputs {
     fun disableVideo(context: Context?) {
         // Input events describe the reading period; disable describes the playing period.
         // A same-load disable retires even a prebuffered successor's decoder input.
-        if (context == null || accepts(context)) video = null
+        if (context == null || accepts(context)) {
+            video = null
+            videoDecoder = null
+        }
     }
     fun disableAudio(context: Context?) {
         if (context == null || accepts(context)) {
             audio = null
+            audioDecoder = null
             output = null
         }
     }
@@ -122,7 +149,7 @@ internal class ExoMetadataInputs {
         // over a different output, so a fresh direct read can still show where it is routed.
         val fresh = observed.fresh && observed.atMs > routeChangedAtMs && observed.device == mediaDeviceId
         if (!fresh && observed.fresh) output = if (observed.route == null) null else observed.copy(fresh = false)
-        val format = media3AudioReading(observed.config.encoding, observed.config.channelConfig)
+        val format = media3AudioReading(observed.config.encoding, observed.config.channelConfig, observed.config.sampleRate)
         if (observed.route != null && live != null) return (format ?: AudioOutputReading()).copy(activeRoute = live)
         return format.takeIf { fresh }
     }

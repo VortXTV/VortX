@@ -1841,6 +1841,7 @@ final class CoreBridge: ObservableObject {
         rawAddonsByUrl = [:]; manifestPreviewCache = [:]
         AddonPairingClient.retireViewer()
         boardCatalogTotal = 0; boardPageInFlight = false; boardRowPageInFlight = [:]; boardRowExhausted = []
+        homeCatalogueIndex = nil; homeCatalogueOwner = nil; homeCatalogueWindowActive = false
         deferredBoardRowPages = [:]; deferredBoardRangeDepth = nil
         beforeNotifications() // synchronous,nonescaping; only original detached handles
         cancelLegacy(); cancelEffects()
@@ -3312,6 +3313,7 @@ final class CoreBridge: ObservableObject {
             let owns = { self.originalMetadataClearAuthorityIsCurrent(clear) }
             guard owns() else { return }
             self.continueWatching = []; guard owns() else { return }
+            self.homeCatalogueIndex = nil; self.homeCatalogueOwner = nil; self.homeCatalogueWindowActive = false
             self.boardRows = []; guard owns() else { return }
             self.discover = nil; guard owns() else { return }
             self.library = nil; guard owns() else { return }
@@ -3323,31 +3325,52 @@ final class CoreBridge: ObservableObject {
     /// Load the Home board: every catalog of every installed addon, then fetch the first `rows`.
     /// (Targets the `board` field specifically, `search` is also a CatalogsWithExtra.)
     @MainActor
-    func loadBoard(rows: Int = 30) {
+    func loadBoard(rows: Int = 30, forLive: Bool = false) {
         guard !enginePublicationBlocked else { return }
-        let installedCatalogTotal = installedCatalogs(
+        let windowed = !forLive && usesHomeCatalogueWindow
+        let installedCatalogTotal = windowed ? 0 : installedCatalogs(
             includeTombstoned: true,
             includeDisabled: true
         ).count
-        let requestedRows = CatalogPrefsStore.order().isEmpty
+        let requestedRows = windowed || CatalogPrefsStore.order().isEmpty
             ? rows
             : HomeCatalogLoadPolicy.fullLoadDepth(
                 current: rows,
                 engineCatalogTotal: boardCatalogTotal,
                 installedCatalogTotal: installedCatalogTotal
             )
-        boardRowsLoaded = requestedRows
+        // A sparse range is not evidence that any contiguous prefix has been loaded.
+        boardRowsLoaded = windowed ? 0 : requestedRows
+        homeCatalogueIndex = nil
+        homeCatalogueOwner = nil
+        homeCatalogueWindowActive = windowed
         boardPageInFlight = false
         boardRowPageInFlight = [:]   // catalogs reload from page 1, so engine indices reset (#95)
         boardRowExhausted = []
         deferredBoardRowPages = [:]; deferredBoardRangeDepth = nil
-        dispatch(action: ["action": "Load",
-                          "args": ["model": "CatalogsWithExtra",
-                                   "args": ["type": NSNull(), "extra": []]]],
-                 field: "board")
-        dispatch(action: ["action": "CatalogsWithExtra",
-                          "args": ["action": "LoadRange", "args": ["start": 0, "end": requestedRows]]],
-                 field: "board")
+        guard dispatch(action: ["action": "Load",
+                                "args": ["model": "CatalogsWithExtra",
+                                         "args": ["type": NSNull(), "extra": []]]],
+                       field: "board") else { return }
+        if windowed {
+            // Load synchronously publishes request identities, with no title payloads yet.
+            // Select from this exact plan, never from the previous viewer or an add-on count.
+            guard let board = decode(CoreBoardState.self, field: "board") else { return }
+            let index = HomeCatalogueIndex(board: board, planning: true, disabled: ProfileStore.activeDisabledAddons())
+            let gated = HomeCatalogueStore.shared.owner == nil || HomeRailPreferences.shared.isHidden(.addonCatalogs)
+            let request = gated ? nil : homeDemand(index).range
+            // An empty tail settles the synthetic Load placeholders without reading a single
+            // catalogue when all rows are hidden or inside unopened folders.
+            dispatchHomeCatalogueRange(request ?? index.count...index.count)
+            if boardPageInFlight {
+                homeCatalogueIndex = index
+                homeCatalogueOwner = HomeCatalogueStore.shared.planningOwner
+            }
+            return
+        }
+        boardPageInFlight = dispatch(action: ["action": "CatalogsWithExtra",
+            "args": ["action": "LoadRange", "args": ["start": 0, "end": requestedRows]]], field: "board")
+        if boardPageInFlight { homeCatalogueOwner = HomeCatalogueStore.shared.planningOwner }
     }
 
     /// How wide a board window (catalog-row count) has been requested so far; grows as the user scrolls
@@ -3384,8 +3407,60 @@ final class CoreBridge: ObservableObject {
     /// Home was permanently capped at its first 30 catalogs.
     @MainActor
     func loadBoardNextPage(step: Int = 30) {
-        guard boardHasNextPage, !boardPageInFlight else { return }
+        guard boardHasNextPage, !boardPageInFlight, !usesHomeCatalogueWindow else { return }
         widenBoardRange(to: boardRowsLoaded + step)
+    }
+
+    private var homeCatalogueIndex: HomeCatalogueIndex?
+    private var homeCatalogueOwner: HomeCatalogueStore.Owner?
+    private var homeCatalogueWindowActive = false
+
+    @MainActor private var usesHomeCatalogueWindow: Bool {
+        let store = HomeCatalogueStore.shared
+        return store.planningOwner != nil && (store.owner == nil || store.layout.customisesCatalogues || !CatalogPrefsStore.hidden().isEmpty
+            || HomeRailPreferences.shared.isHidden(.addonCatalogs))
+    }
+
+    @MainActor private func homeDemand(_ index: HomeCatalogueIndex) -> HomeCatalogueDemand {
+        let store = HomeCatalogueStore.shared
+        return index.demand(layout: store.layout, window: store.window,
+                            hidden: CatalogPrefsStore.hidden(), order: CatalogPrefsStore.order())
+    }
+
+    @MainActor var homeCatalogueAdmitted: Bool {
+        guard let owner = HomeCatalogueStore.shared.owner, owner == homeCatalogueOwner else { return false }
+        return boardPageInFlight || homeCatalogueIndex != nil
+    }
+
+    @MainActor var homeCatalogueDemand: HomeCatalogueDemand? {
+        guard let index = homeCatalogueIndex, homeCatalogueAdmitted, usesHomeCatalogueWindow else { return nil }
+        return homeDemand(index)
+    }
+
+    @MainActor private func dispatchHomeCatalogueRange(_ range: ClosedRange<Int>) {
+        boardPageInFlight = dispatch(action: ["action": "CatalogsWithExtra",
+            "args": ["action": "LoadRange", "args": ["start": range.lowerBound, "end": range.upperBound]]],
+            field: "board")
+    }
+
+    /// A page receipt is also the continuation for its next disjoint run. Never replace
+    /// a loading range, a retry or a horizontal page, even on an intermediate publication.
+    @MainActor func refreshHomeCatalogueDemand() {
+        guard !enginePublicationBlocked, let index = homeCatalogueIndex, !index.loading,
+              !boardPageInFlight, boardRowPageInFlight.isEmpty,
+              let owner = homeCatalogueOwner, owner == HomeCatalogueStore.shared.owner else { return }
+        if usesHomeCatalogueWindow {
+            homeCatalogueWindowActive = true
+            guard !HomeRailPreferences.shared.isHidden(.addonCatalogs),
+                  let range = homeDemand(index).range else { return }
+            dispatchHomeCatalogueRange(range)
+        } else if homeCatalogueWindowActive {
+            homeCatalogueWindowActive = false
+            // Reset resumes the ordinary first window. The separate Live and saved legacy
+            // order consumers still retain their explicit full-range behaviour.
+            if CatalogPrefsStore.order().isEmpty { widenBoardRange(to: 30) }
+            else { ensureCatalogOrderRangeLoaded(installedCatalogTotal: 0) }
+        }
     }
 
     /// Every non-restart widening shares the row-page fence, including late order hydration
@@ -3485,6 +3560,7 @@ final class CoreBridge: ObservableObject {
     /// restoration that ran against an interim add-on roster.
     @MainActor
     private func ensureCatalogOrderRangeLoaded(installedCatalogTotal: Int) {
+        guard !usesHomeCatalogueWindow else { return }
         let needed = HomeCatalogLoadPolicy.fullLoadDepth(
             current: boardRowsLoaded,
             engineCatalogTotal: boardCatalogTotal,
@@ -3511,7 +3587,7 @@ final class CoreBridge: ObservableObject {
         // disabled / tombstone filters still apply where rows are built and listed.
         let needed = installedCatalogs(includeTombstoned: true, includeDisabled: true).count
         if boardRows.isEmpty {
-            loadBoard(rows: max(needed, 30))
+            loadBoard(rows: max(needed, 30), forLive: true)
             return
         }
         widenBoardRange(to: needed)
@@ -6546,6 +6622,7 @@ final class CoreBridge: ObservableObject {
     }
     private struct NativeLegacyBoardSample: Sendable {
         let state: CoreBoardState?
+        let index: HomeCatalogueIndex?
         let rows: [CoreBoardRow]
         #if os(tvOS)
         let shelf: NativeShelfCatalogBoard
@@ -6889,6 +6966,8 @@ final class CoreBridge: ObservableObject {
             guard self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "board"),
                   self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "ctx") else { return }
             self.boardCatalogTotal = sample.state?.catalogs.count ?? 0
+            self.homeCatalogueIndex = sample.index
+            self.homeCatalogueOwner = HomeCatalogueStore.shared.planningOwner
             #if os(tvOS)
             // The synchronous publisher first announces the old board. Never pair it with the new grant.
             self.shelfCatalogBoard = nil
@@ -6902,6 +6981,7 @@ final class CoreBridge: ObservableObject {
             }
             #endif
             self.boardPageInFlight = false
+            self.refreshHomeCatalogueDemand()
             if !CatalogPrefsStore.order().isEmpty {
                 self.ensureCatalogOrderRangeLoaded(installedCatalogTotal: 0)
                 guard self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "board"),
@@ -6953,10 +7033,11 @@ final class CoreBridge: ObservableObject {
             let left = preferences.order.rank(lhs.element.id), right = preferences.order.rank(rhs.element.id)
             return left != right ? left < right : lhs.offset < rhs.offset
         }.map(\.element)
+        let index = board.map { HomeCatalogueIndex(board: $0, disabled: preferences.disabled) }
         #if os(tvOS)
-        return .init(state: board, rows: ordered, shelf: NativeShelfCatalogBoard(receipt: receipt, board: board))
+        return .init(state: board, index: index, rows: ordered, shelf: NativeShelfCatalogBoard(receipt: receipt, board: board))
         #else
-        return .init(state: board, rows: ordered)
+        return .init(state: board, index: index, rows: ordered)
         #endif
     }
 
@@ -7129,7 +7210,7 @@ final class CoreBridge: ObservableObject {
         for addon in ctx.profile.addons {
             guard !disabledAddons.contains(ProfileAddonPreferencesPolicy.identity(addon.transportUrl)) else { continue }
             guard !ghostBases.contains(AddonTombstones.normalize(addon.transportUrl)) else { continue }
-            for catalog in addon.manifest.catalogs {
+            for catalog in addon.manifest.catalogs where includeDisabled || catalog.permitsHome {
                 let key = Self.catalogKey(base: addon.transportUrl, type: catalog.type, id: catalog.id)
                 guard seen.insert(key).inserted else { continue }
                 out.append(CatalogInfo(key: key,
@@ -7148,6 +7229,7 @@ final class CoreBridge: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.publicationStillCurrent(publicationToken) else { return }
             self.boardRows = rows
+            self.refreshHomeCatalogueDemand()
         }
     }
 

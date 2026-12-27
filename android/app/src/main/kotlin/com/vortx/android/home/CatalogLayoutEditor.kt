@@ -1,8 +1,6 @@
 package com.vortx.android.home
 
 import com.vortx.android.model.InstalledAddon
-import org.json.JSONArray
-import org.json.JSONObject
 
 /**
  * The catalog list behind Customize Home on phone and TV. It lists the Home catalogs of this profile's
@@ -10,7 +8,16 @@ import org.json.JSONObject
  * kept in place so they can be shown again, exactly like Apple's catalog manager.
  */
 object CatalogLayoutEditor {
-    data class Entry(val key: String, val name: String, val type: String, val addonName: String, val hidden: Boolean)
+    data class Entry(
+        val key: String, val name: String, val type: String, val addonName: String, val hidden: Boolean,
+        val bingeCat: Boolean = false, val installation: Int? = null,
+    ) {
+        val localId = HomeLayout.rowKey(key)
+        override fun toString() = "Catalogue($localId)"
+    }
+    internal data class Inventory(
+        val entries: List<Entry>, val bingeCatInstalled: Boolean, val bingeCatSearch: Int, val queries: List<Entry>,
+    )
 
     fun entries(addons: List<InstalledAddon>, layout: CatalogLayout): List<Entry> = arranged(catalogs(addons), layout)
 
@@ -18,9 +25,34 @@ object CatalogLayoutEditor {
      * Every Home catalog of the enabled [addons], in their order, each listed once. This reads every manifest,
      * so the editor does it once per load and keeps the result.
      */
-    fun catalogs(addons: List<InstalledAddon>): List<Entry> {
+    fun catalogs(addons: List<InstalledAddon>): List<Entry> = inventory(addons).entries
+
+    internal fun inventory(addons: List<InstalledAddon>, checkActive: () -> Unit = {}): Inventory {
         val seen = HashSet<String>()
-        return addons.filterNot { it.isDisabled }.flatMap { addon -> homeCatalogs(addon).filter { seen.add(it.key) } }
+        val entries = mutableListOf<Entry>()
+        val queries = mutableListOf<Entry>()
+        var installed = false
+        var search = 0
+        val enabled = addons.filterNot { it.isDisabled }
+        val sameNames = enabled.groupingBy { it.name }.eachCount()
+        for ((index, addon) in enabled.withIndex()) {
+            checkActive()
+            val bingeCat = HomeCatalogueSource.isBingeCat(addon.transportUrl)
+            if (bingeCat) installed = true
+            val manifest = HomeCatalogueSource.parse(addon.rawDescriptorJson, bingeCat, checkActive)
+            if (bingeCat) search += manifest.searchOnly
+            val addonName = manifest.name?.takeIf(HomeLayout::validLabel) ?: addon.name.takeIf(HomeLayout::validLabel).orEmpty()
+            val installation = (index + 1).takeIf { (sameNames[addon.name] ?: 0) > 1 }
+            if (bingeCat) manifest.search.forEach { catalog ->
+                val key = CatalogLayoutKey.of(addon.transportUrl, catalog.type, catalog.id)
+                queries += Entry(key, catalog.title, catalog.type, addonName, false, true, installation)
+            }
+            for (catalog in manifest.browse) {
+                val key = CatalogLayoutKey.of(addon.transportUrl, catalog.type, catalog.id)
+                if (seen.add(key)) entries.add(Entry(key, catalog.title, catalog.type, addonName, false, bingeCat, installation))
+            }
+        }
+        return Inventory(entries, installed, search, queries.distinctBy { it.localId })
     }
 
     /** [catalogs] under [layout]: the saved order first, and hidden catalogs kept in place and marked. */
@@ -81,24 +113,4 @@ object CatalogLayoutEditor {
         return if (lower.contains(type.lowercase()) || lower.contains(typeLabel.lowercase())) name else "$name $typeLabel"
     }
 
-    /** Catalogs that can be a Home row: well formed, and needing no search text or other required input. */
-    private fun homeCatalogs(addon: InstalledAddon): List<Entry> {
-        val manifest = runCatching { JSONObject(addon.rawDescriptorJson).optJSONObject("manifest") }.getOrNull()
-            ?: return emptyList()
-        val catalogs = manifest.optJSONArray("catalogs") ?: return emptyList()
-        val addonName = manifest.optString("name").ifBlank { addon.name }
-        return (0 until catalogs.length()).mapNotNull { index ->
-            val catalog = catalogs.optJSONObject(index) ?: return@mapNotNull null
-            val type = catalog.optString("type")
-            val id = catalog.optString("id")
-            if (type.isBlank() || id.isBlank() || needsInput(catalog)) return@mapNotNull null
-            Entry(CatalogLayoutKey.of(addon.transportUrl, type, id), catalog.optString("name").ifBlank { id }, type, addonName,
-                hidden = false)
-        }
-    }
-
-    private fun needsInput(catalog: JSONObject): Boolean {
-        val extras: JSONArray = catalog.optJSONArray("extra") ?: return false
-        return (0 until extras.length()).any { extras.optJSONObject(it)?.optBoolean("isRequired") == true }
-    }
 }

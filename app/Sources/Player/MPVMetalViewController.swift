@@ -6987,19 +6987,25 @@ final class MPVMetalViewController: PlatformViewController {
         setString("audio-spdif", spdif ?? "")
     }
 
-    /// Live numbers for the player's "Playback info" overlay. Deliberately verbose: this panel is the field
-    /// diagnostic for the audio (#78/#101) and HDR/DV (#76) reports, so it surfaces the player, the active
-    /// audio output (AO) + what it actually opened, the route, and passthrough state - not just the source.
+    var playbackInfoGeneration: UInt64? { loadProvenance.activeEntryID.map { UInt64(bitPattern: $0) } }
+
+    /// A read-only sample of this mounted file. Do not consume the frame-presentation
+    /// receipt or use requested output settings as evidence of what actually opened.
     func playbackStats() -> [(String, String)] {
-        guard mpv != nil else { return [] }
-        var rows: [(String, String)] = []
-        rows.append(("Player", "libmpv"))   // this overlay is the libmpv path; the AVPlayer path (HLS/DV) has its own
-        // --- Video ---
+        guard mpv != nil, let owner = activeLoadToken, callbackLoadToken(requiresLoadedFile: true) == owner,
+              nativeMediaAdmission?() != false else { return [] }
+        var rows = [("Player", "VortX Player (mpv)")]
+        func add(_ key: String, _ value: String?) {
+            if let value { rows.append((key, value)) }
+        }
+        add("Container", PlaybackInfo.container(getString("file-format")))
         let w = getInt("video-params/w"), h = getInt("video-params/h")
-        if w > 0 { rows.append(("Video", "\(w)×\(h)  \(getString("video-format") ?? getString("video-codec") ?? "")")) }
+        add("Resolution", PlaybackInfo.resolution(w, h))
+        add("Video codec", PlaybackInfo.videoCodec(getString("video-format")))
+        add("Decoded pixels", PlaybackInfo.pixels(getString("video-params/hw-pixelformat"))
+            ?? PlaybackInfo.pixels(getString("video-params/pixelformat")))
         let gamma = getString("video-params/gamma") ?? ""
         if w > 0, h > 0, callbackLoadToken(requiresLoadedFile: true) != nil {
-            let primaries = getString("video-params/primaries") ?? ""
             let range = switch PlaybackMetadataFacts.mpvRange(gamma) {
             case .pq: "HDR (PQ)"
             case .hlg: "HLG"
@@ -7007,7 +7013,9 @@ final class MPVMetalViewController: PlatformViewController {
             case .dolbyVision: "Dolby Vision"
             case .unknown: "Unknown"
             }
-            rows.append(("Input range", primaries.isEmpty ? range : "\(range)  \(primaries)"))
+            let primaries = getString("video-params/primaries") ?? ""
+            let known = ["bt.709", "bt.2020", "display-p3", "dci-p3"].contains(primaries)
+            rows.append(("Input range", known && range != "Unknown" ? "\(range) · \(primaries)" : range))
             if let appliedDynamicRange {
                 let target = appliedDynamicRange == .dolbyVision ? "Dolby Vision" : appliedDynamicRange.rawValue.uppercased()
                 rows.append(("Renderer request", target))
@@ -7015,52 +7023,75 @@ final class MPVMetalViewController: PlatformViewController {
             rows.append(("Display HDR output", "Unknown"))
         }
         let activeDecoder = getString("hwdec-current")
-        if MPVHardwareDecodePolicy.isSoftwareFallback(
-            requested: requestedHardwareDecoder, active: activeDecoder) {
-            rows.append(("Decode", "software (VideoToolbox unavailable)"))
-        } else {
-            rows.append(("Decode", activeDecoder ?? "software"))
+        if w > 0, h > 0 {
+            if MPVHardwareDecodePolicy.isSoftwareFallback(requested: requestedHardwareDecoder, active: activeDecoder) {
+                add("Video decoder", String(localized: "software (VideoToolbox unavailable)"))
+            } else {
+                switch activeDecoder {
+                case "no": add("Video decoder", String(localized: "Software"))
+                case "videotoolbox": add("Video decoder", String(localized: "Hardware · VideoToolbox"))
+                case "videotoolbox-copy": add("Video decoder", String(localized: "Hardware · VideoToolbox copy"))
+                default: break
+                }
+            }
+            add("Frame rate", PlaybackInfo.fps(diagnosticDouble("container-fps")))
+            add("Measured FPS", PlaybackInfo.fps(diagnosticDouble("estimated-vf-fps")))
+            add("Video bitrate", PlaybackInfo.bitrate(diagnosticDouble("video-bitrate")))
+            if let count = diagnosticInt("decoder-frame-drop-count"), count >= 0 {
+                add("Decoder drops", String(count))
+            }
         }
-        let fps = getDouble("container-fps")
-        if fps > 0 { rows.append(("FPS", String(format: "%.3f", fps))) }
-        // TOTAL AND RATE. This row used to show the bare cumulative frame-drop count, which reads as a burst:
-        // the Beta 13 report was "57 dropped frames" on a title that had been playing for 51 minutes with the
-        // last drop long behind it. The rate comes from the delta the 30-second receipt path already computes
-        // (FramePresentationDiagnosticsSnapshot.frameDropsPerMinute); no counter is added here, and before the
-        // first receipt of a mount (or off tvOS, where the receipt carries no frame-presentation snapshot) the
-        // row honestly shows the total alone rather than inventing a rate.
-        let dropped = getInt("frame-drop-count")
-        #if os(tvOS)
-        if let rate = lastReceiptFrameDropsPerMinute {
-            rows.append(("Dropped", "\(dropped) total, \(String(format: "%.0f", rate))/min"))
-        } else {
+        // tvOS already measures a rate on its separate 30-second receipt.
+        if let dropped = diagnosticInt("frame-drop-count"), dropped >= 0 {
+            #if os(tvOS)
+            if let rate = lastReceiptFrameDropsPerMinute {
+                rows.append(("Dropped", "\(dropped) total, \(String(format: "%.0f", rate))/min"))
+            } else {
+                rows.append(("Dropped", "\(dropped) total"))
+            }
+            #else
             rows.append(("Dropped", "\(dropped) total"))
+            #endif
         }
-        #else
-        rows.append(("Dropped", "\(dropped) total"))
-        #endif
-        // --- Audio (the soundbar / Atmos / passthrough diagnosis) ---
-        if let audio = getString("audio-codec-name") {
-            let ch = getInt("audio-params/channel-count"), sr = getInt("audio-params/samplerate")
-            var s = audio
-            if ch > 0 { s += "  \(ch)ch" }
-            if sr > 0 { s += "  \(sr / 1000)kHz" }
-            rows.append(("Audio in", s))
+        // --- Audio ---
+        if let track = diagnosticInt(MPVProperty.aid), track > 0 {
+            let audioStart = rows.count
+            add("Audio codec", PlaybackInfo.audioCodec(getString("audio-codec-name")))
+            // Encoded IEC carriers can report stereo at 192 kHz regardless of the
+            // programme. Only a known PCM format describes decoded samples.
+            let pcm = ["u8", "u8p", "s16", "s16p", "s32", "s32p", "float", "floatp", "double", "doublep"]
+            func pcmFormat(_ key: String) -> String? {
+                PlaybackInfo.audioFormat(channels: diagnosticInt("\(key)/channel-count"),
+                    layout: getString("\(key)/channels"), rate: diagnosticDouble("\(key)/samplerate"))
+            }
+            if let format = getString("audio-params/format"), pcm.contains(format) {
+                add("Audio format", pcmFormat("audio-params"))
+            }
+            add("Audio bitrate", PlaybackInfo.bitrate(diagnosticDouble("audio-bitrate")))
+            let driver = getString("current-ao")
+            switch driver {
+            case "avfoundation": add("Audio driver", "AVFoundation")
+            case "audiounit": add("Audio driver", "Audio Unit")
+            case "coreaudio", "coreaudio_exclusive": add("Audio driver", "Core Audio")
+            case "null": add("Audio driver", String(localized: "No audio output"))
+            default: break
+            }
+            if let driver, !driver.isEmpty, driver != "null", let format = getString("audio-out-params/format") {
+                if pcm.contains(format) {
+                    let parts = ["PCM", pcmFormat("audio-out-params")].compactMap { $0 }
+                    add("Audio output", parts.joined(separator: " · "))
+                } else if ["spdif-ac3", "spdif-dts", "spdif-dts-hd", "spdif-eac3", "spdif-truehd",
+                           "spdif-aac", "spdif-mp3"].contains(format) {
+                    add("Audio output", "IEC 61937")
+                }
+            }
+            if diagnosticInt(MPVProperty.aid) != track { rows.removeSubrange(audioStart...) }
         }
-        // The active AO is THE discriminator for #78/#101: "avfoundation" = the route opened via Apple's path
-        // (the fix), "audiounit" = the old path that goes silent on continuous-audio HDMI / "null" = no sound.
-        if let ao = getString("current-ao") { rows.append(("Audio out (AO)", ao)) }
-        let oc = getInt("audio-out-params/channel-count"), osr = getInt("audio-out-params/samplerate")
-        if oc > 0 { rows.append(("AO opened", osr > 0 ? "\(oc)ch  \(osr / 1000)kHz" : "\(oc)ch")) }
-        #if canImport(UIKit)
-        if let port = outputPortType?.rawValue { rows.append(("Route", port)) }
-        #endif
-        let spdif = getString("audio-spdif") ?? ""
-        rows.append(("Passthrough", spdif.isEmpty ? "off (decoding to PCM)" : "on"))
-        let cache = getDouble("demuxer-cache-duration")
-        if cache > 0 { rows.append(("Buffer", String(format: "%.0fs ahead", cache))) }
-        let speed = getDouble("speed")
-        if speed > 0, abs(speed - 1) > 0.01 { rows.append(("Speed", "\(speed.formatted())×")) }
+        add("Buffer", PlaybackInfo.buffer(diagnosticDouble("demuxer-cache-duration")))
+        if let speed = diagnosticDouble("speed"), speed > 0, speed <= 100, abs(speed - 1) > 0.01 {
+            add("Speed", "\(speed.formatted())×")
+        }
+        guard callbackLoadToken(requiresLoadedFile: true) == owner, nativeMediaAdmission?() != false else { return [] }
         return rows
     }
 

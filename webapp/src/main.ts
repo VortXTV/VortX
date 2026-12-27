@@ -1,4 +1,5 @@
 import "./styles/app.css";
+import "./styles/catalogDashboard.css";
 import "./styles/playerBrowse.css";
 import "./styles/tv.css"; // 10-foot presentation; scoped under html.tv, inert unless the TV layer turns on
 import "./styles/controller.css"; // game controller focus ring; scoped under html.controller-focus
@@ -159,7 +160,7 @@ async function renderRoute(route: Route): Promise<void> {
       return;
     }
     case "search": {
-      renderSearchShell(mainHost(), route.query);
+      renderSearchShell(mainHost(), route.query, route.bingecat);
       wireSearchForm();
       if (route.query) await loadSearch(addons, route.query);
       return;

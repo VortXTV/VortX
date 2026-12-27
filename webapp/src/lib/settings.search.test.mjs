@@ -804,3 +804,65 @@ test("a click on a stale checked switch cannot grant a permission withdrawn in a
     assert.equal(action(name).getAttribute("aria-checked"), "false");
   }
 });
+
+test("spoiler-safe mode defaults on, is searchable and needs an explicit off choice", () => {
+  const key = "toggle-spoiler-safe";
+  assert.equal(action(key)?.getAttribute("aria-checked"), "true");
+  apply("spoiler");
+  assert.ok(visible().includes("Playback"));
+  action(key).click();
+  assert.equal(getSettings().spoilerSafe, false);
+  assert.equal(action(key)?.getAttribute("aria-checked"), "false");
+  action(key).click();
+  assert.equal(getSettings().spoilerSafe, true);
+});
+
+test("a preview server is local to this tab and viewer, with no request or saved permission", async t => {
+  t.mock.method(globalThis, "fetch", async () => { assert.fail("Settings must not test the server"); });
+  const field = () => get("#preview-server");
+  const button = () => action("preview-permission");
+  assert.ok(field());
+  assert.equal(scope('[data-action="preview-permission"]'), "This session");
+  assert.match(get("#preview-disclosure").textContent, /hover over the seek bar or scrub/i);
+  assert.match(button().getAttribute("aria-describedby"), /preview-disclosure/);
+  const setup = get(".preview-server details");
+  assert.ok(setup);
+  assert.match(setup.textContent, /NOTE VORTX-EDITION-V1/);
+  assert.match(setup.textContent, /SHA-256/);
+  assert.match(setup.textContent, /CORS/);
+  apply("preview server");
+  assert.ok(visible().includes("Playback"));
+  field().value = "https://account:secret@pictures.invalid/token";
+  button().click();
+  assert.match(get("#preview-status").textContent, /HTTPS domain/);
+  assert.doesNotMatch(host.textContent, /secret/);
+  field().value = "https://pictures.invalid/";
+  button().click();
+  assert.equal(field(), null);
+  assert.match(button().textContent, /Turn off/);
+  assert.doesNotMatch(host.innerHTML, /pictures.invalid/);
+  assert.doesNotMatch(JSON.stringify([...values]), /pictures.invalid/);
+  button().click();
+  assert.ok(field());
+  const original = button();
+  field().value = "https://pictures.invalid";
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  original.click();
+  renderSettings(host);
+  assert.ok(field(), "a stale grant button cannot authorize another viewer");
+  field().value = "https://pictures.invalid";
+  button().click();
+  assert.equal(field(), null);
+  window.dispatchEvent(new Event("pagehide"));
+  renderSettings(host);
+  assert.ok(field());
+});
+
+test("a restricted viewer cannot lift spoiler covers or permit a preview host", () => {
+  profiles.setNativeProfiles("fixture", [
+    { id: "child", name: "Child", look: {}, binding: "two", restricted: true, kids: true },
+  ]);
+  renderSettings(host);
+  assert.equal(action("preview-permission"), null);
+  assert.equal(action("toggle-spoiler-safe")?.disabled, true);
+});

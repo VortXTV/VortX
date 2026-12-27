@@ -365,11 +365,17 @@ function forgetLocalPlayback(id: string): void {
     const { session, revision, mode } = sessionOwner();
     const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(revision);
     if (!owns()) return;
+    const home = canonicalJSONHashSync([session?.account.id ?? null, id, null], "home-viewer-v1");
+    if (!owns()) return;
+    try { localStorage.removeItem("vortx.web.catalog-layout.v1." + home); } catch { /* Playback cleanup can still proceed. */ }
     // Mirror viewerLocal with the non-owner slot from captionStyleProfile.
     const slot = [session?.account.id ?? null, id, null, `captions.${id}`];
     const skipKey = "vortx.web.auto-skip-kinds." + canonicalJSONHashSync(slot, "auto-skip-kinds-v1");
     if (!owns()) return;
     try { localStorage.removeItem(skipKey); } catch { /* Continue with the saved moments. */ }
+    const badges = "vortx.web.source-badges." + canonicalJSONHashSync(slot, "source-badges-v1");
+    if (!owns()) return;
+    try { localStorage.removeItem(badges); } catch { /* Continue with the saved moments. */ }
     const digest = canonicalJSONHashSync(slot, "saved-moments-v1");
     const prefix = `vortx.web.saved-moments.${digest}.`;
     for (let i = localStorage.length - 1; i >= 0; i--) {

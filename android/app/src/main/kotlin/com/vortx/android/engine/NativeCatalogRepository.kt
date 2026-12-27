@@ -268,6 +268,7 @@ internal class NativeCatalogRepository(
     private val awaitPreferredPoolDeadline: suspend () -> Unit = {
         delay((StreamRanking.WANTED_SOURCE_DEADLINE_SECONDS * 1_000).toLong())
     },
+    private val filmOrders: () -> com.vortx.android.catalog.FilmWatchOrders? = { null },
     private val sessionProvider: () -> VortxNativeSession,
 ) : CatalogRepository, AuthRepository, PagedCatalogSearch {
     private data class CatalogSpec(val addon: VortxResourceAddon, val catalog: JSONObject) {
@@ -816,6 +817,38 @@ internal class NativeCatalogRepository(
             check(originalCurrent()) { "Original Xperience snapshot changed" }
             XperienceCatalogRequestOutcome.Loaded(candidate, admitted, items, originalCount, supportsSkip)
         }
+    }
+
+    /** Dedicated browse/search retains the original viewer and installation through every page. */
+    internal suspend fun bingeCatPage(row: String, query: String?, admits: SearchAdmission): Result<BingeCatPage> = attempt {
+        val mounted = session()
+        val read = mounted.read()
+        val slot = "home-bingecat"
+        fun current() = admits(mounted, read.owner.profileID) && mounted.retainsPlaybackOwner(read.owner)
+        check(current())
+        val caller = currentCoroutineContext()
+        val (request, addons) = checkNotNull(bingeCatRequest(registry(mounted, read), row, query) { caller.ensureActive() })
+        val addon = addons.single()
+        val spec = catalogSpecs(addon).single { it.type == request.type && it.id == request.id }
+        suspend fun fetch(previous: CatalogCursor?): BingeCatPage {
+            val extras = request.extra + previous?.let { listOf("skip" to it.offset.toString()) }.orEmpty()
+            require(canLoad(spec, extras.mapTo(hashSetOf()) { it.first }) && extras.all { spec.accepts(it.first, it.second) })
+            currentCoroutineContext().ensureActive()
+            check(current())
+            val page = mounted.load(slot, read.owner, listOf(spec.request(extras) to addons)).single()
+            currentCoroutineContext().ensureActive()
+            check(current() && page.groups.singleOrNull()?.let { it.addonId == addon.id && it.status == "ready" } == true)
+            val admitted = policyPage(mounted, page, read, slot, listOf(page))
+            val items = EngineState.parseCatalogs(VortxResourceProjection.board(listOf(admitted), addons))
+                .flatMap { it.items }.distinctBy { it.type to it.id }
+            val cursor = CatalogCursor(mounted, spec, page, previous)
+            currentCoroutineContext().ensureActive()
+            return mounted.publish(slot, read.owner, listOf(page)) {
+                check(current())
+                BingeCatPage(items, ::current, if (cursor.more) suspend { attempt { fetch(cursor) } } else null)
+            }
+        }
+        fetch(null)
     }
 
     private class XperienceDescriptorFault : Exception()
@@ -2238,22 +2271,41 @@ internal class NativeCatalogRepository(
                     }
                 }
             }
+            val allStreams = update.resourceSettled(VortxResourceRequest.Resource.STREAM, addons.size)
+            // Only a watched release can use this narrower signal. Wait for every metadata peer
+            // (including embedded files) and a complete stream response from that same installation.
+            val confirmed = if (!allStreams && type == MediaType.SERIES && shown == null && !context.downloadOnly &&
+                !context.partyLookup && linked == null && indexerFinished && context.isPoolRetired() &&
+                !parental(read) && update.resourceSettled(VortxResourceRequest.Resource.META, addons.size))
+                currentDetail?.serverEpisode(episodeId)?.takeIf { it.mayAutoAdvance() } else null
+            val settledSources = if (confirmed == null) emptyMap() else {
+                val finished = update.pages.mapNotNull { page ->
+                    if (page.request != stream) return@mapNotNull null
+                    val group = page.groups.singleOrNull()?.takeIf { it.status == "ready" } ?: return@mapNotNull null
+                    page.sourceUrls[group.addonId]
+                }.toSet()
+                buildMap {
+                    for (group in bound) if (group.base in finished) {
+                        group.streams.firstNotNullOfOrNull { it.sourceInstallation }?.let { put(it, confirmed) }
+                    }
+                }
+            }
             StreamLoadUpdate(bound, update.settled, update.total, terminal,
-                selectionReady = terminal || serversFinished && indexerFinished && bound.any { it.streams.isNotEmpty() } &&
-                    update.resourceSettled(VortxResourceRequest.Resource.STREAM, addons.size),
-                sourcePublicationId = context.sourcePublicationId)
+                selectionReady = terminal || serversFinished && indexerFinished && bound.any { it.streams.isNotEmpty() } && allStreams,
+                sourcePublicationId = context.sourcePublicationId, settledEpisodeSources = settledSources)
         }?.let { snapshot ->
             // Keep progressive rows visible. Only automatic selection waits for required contributors.
-            if (!snapshot.selectionReady || !SourceDecisions.settlementEnabled) return@let snapshot
+            val maySelect = snapshot.selectionReady || snapshot.settledEpisodeSources.isNotEmpty()
+            if (!maySelect || !SourceDecisions.settlementEnabled) return@let snapshot
             // Required stream work can settle before unrelated metadata and background receipts.
-            val allowed = SourceDecisions.allowSelection(snapshot.selectionReady, snapshot.timedOut) {
+            val allowed = SourceDecisions.allowSelection(maySelect, snapshot.timedOut) {
                 coroutine.isActive && context.isCurrent()
             }
             // A newer provider receipt may have arrived while the query ran outside the lock.
             session.publishIfLatestReceipt(slot, read.owner, update.pages, ticket) {
                 coroutine.ensureActive()
                 check(sessionProvider() === session && synchronized(this@NativeCatalogRepository) { !context.closed })
-                if (allowed) snapshot else snapshot.copy(selectionReady = false)
+                if (allowed) snapshot else snapshot.copy(selectionReady = false, settledEpisodeSources = emptyMap())
             }
         }
         try { coroutineScope {
@@ -2467,9 +2519,13 @@ internal class NativeCatalogRepository(
             detail.copy(name = cached?.name ?: name?.takeUnless { it.isBlank() || it == detail.id } ?: detail.name,
                 poster = cached?.poster ?: saved?.poster ?: resume?.optStringOrNull("poster"))
         }
-        return display.copy(watchedVideoIds = watched, libraryItem = LibraryItemInfo(detail.id, saved == null, saved == null,
+        val titles = playback.getJSONObject("watchedTitles")
+        val guide = if (detail.type == MediaType.MOVIE && !provisional && !parental(read)) {
+            filmOrders()?.completed(detail.id) { titles.optInt(it, 0) }
+        } else null
+        return display.copy(watchedVideoIds = watched, filmGuide = guide, libraryItem = LibraryItemInfo(detail.id, saved == null, saved == null,
             resume?.optStringOrNull("videoId"), resume?.getLong("offsetMs") ?: 0, resume?.getLong("durationMs") ?: 0,
-            playback.getJSONObject("watchedTitles").optInt(detail.id, 0)))
+            titles.optInt(detail.id, 0)))
     }
 
     override suspend fun library(requestJson: String?): Result<LibraryResult> = attempt {

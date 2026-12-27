@@ -1,12 +1,14 @@
 import type { PlayerBrowse } from "./playerBrowse";
 import { mountPlayerBrowser } from "./playerBrowseView";
+import { infoKey, openInfo } from "./playbackInfo";
+import { observeHlsInfo, webInfoReader } from "./webPlaybackInfo";
 import type Hls from "hls.js";
 import { animationScale } from "./animationScale";
 import { readPlayerVolume, VOL_KEY } from "./playerVolume";
 import { mountReceiver, observeOutput, type ReceiverSource } from "./playerReceiver";
 import { liveDVR, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
 import { icon } from "./icons";
-import { sourceBadgeSummary } from "./sourceBadges";
+import { badgePackEditor, sourceBadgeSummary } from "./sourceBadges";
 import type { SourceRowFacts } from "./streamRanking";
 import { mountFrameSave, scrubFrames } from "./scrubFrames";
 import { chapterAt, createKeySeek, editingKey, playerKey, sameKey, type PlayerKey } from "./playerSeek";
@@ -124,6 +126,7 @@ export interface PlayerControlsCtx {
   skipStep: number;
   canSeek?: () => boolean;
   onShowSources?: () => boolean;
+  onResumeFailedSource?: () => boolean;
   speedMemory?: SpeedMemory;
   live?: boolean;
   liveChannel?: LiveChannelLookup;
@@ -257,7 +260,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     video.addEventListener(type, listener, options);
     mediaListeners.push([type, listener]);
   };
-  let openMenu: "settings" | "subs" | null = null;
+  let openMenu: "settings" | "subs" | "info" | null = null;
+  let info: ReturnType<typeof openInfo> | undefined;
+  let hlsInfo: ReturnType<typeof observeHlsInfo>;
+  let infoTimer = 0;
   let sleepTimer = 0;
   let sleepMins = 0;
   let autoMuted = false; // set when the player muted itself for autoplay (drives the tap-for-sound scrim)
@@ -397,9 +403,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // ---- play/pause ----
   const mounted = () => !disposed && stage.isConnected && video.isConnected !== false;
   const ownsVideo = () => mounted() && (ctx.canSeek?.() ?? true);
+  const resume = () => {
+    if (ownsVideo() && !ctx.onResumeFailedSource?.()) void video.play().catch(() => undefined);
+  };
   const togglePlay = () => {
     if (!ownsVideo()) return;
-    if (video.paused || video.ended) void video.play().catch(() => undefined);
+    if (video.paused || video.ended) resume();
     else video.pause();
   };
   const renderPlay = () => {
@@ -813,9 +822,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     now: () => Date.now(),
     isPlaying: () => playbackActive() && ownsVideo(),
     pause: () => video.pause(),
-    resume: () => { if (ownsVideo()) void video.play().catch(() => undefined); },
+    resume,
     show: (reason) => {
       browser?.dismiss(false);
+      info?.dismiss(false);
       endHold();
       cancelSeek();
       const text = $("pl-still-text");
@@ -880,6 +890,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let shownMoments: ReturnType<NonNullable<typeof moments>> = null;
   let momentNotice = "";
   const closeMenus = () => {
+    info?.dismiss(false);
     settingsMenu.hidden = true;
     settingsMenu.querySelector(".pl-moments")?.remove();
     shownMoments = null;
@@ -887,6 +898,37 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     subsMenu.hidden = true;
     openMenu = null;
     timing.menuClosed();
+  };
+  const showInfo = () => {
+    if (document.hidden || !ownsVideo() || stillWatching.isPrompting() || timing.earOpen() ||
+        previewTime !== null || pinch || holdFrom || browser?.panel()) return;
+    const invoker = openMenu === "settings" ? $("pl-settings-btn") : stage;
+    closeMenus();
+    openMenu = "info";
+    show();
+    let source = hls;
+    let read = webInfoReader(video, source, hlsInfo);
+    info = openInfo(stage, read(), restore => {
+      window.clearTimeout(infoTimer);
+      info = undefined;
+      openMenu = null;
+      if (restore && ownsVideo()) {
+        invoker?.focus({ preventScroll: true });
+        show();
+      }
+    });
+    const current = info;
+    const refresh = () => {
+      if (info !== current) return;
+      if (!ownsVideo() || document.hidden || !current.panel.isConnected) return current.dismiss(false);
+      if (source !== hls) {
+        source = hls;
+        read = webInfoReader(video, source, hlsInfo);
+      }
+      current.update(read());
+      infoTimer = window.setTimeout(refresh, 1000);
+    };
+    infoTimer = window.setTimeout(refresh, 1000);
   };
   let audioChoices: (() => void)[] = [];
   let subtitleChoices: TextTrack[] = [];
@@ -925,11 +967,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       (ctx.canSeek?.() ?? true) && video.isConnected !== false ? liveDVR(video, hls, programme, now) : undefined;
   const buildSettingsMenu = () => {
     const focused = focusedItem(settingsMenu);
-    const sections: string[] = [];
+    const sections = ['<button type="button" class="pl-menu-item" role="menuitem" data-action="player-info">Playback info</button>'];
     const source = !sourceRetired && ctx.sourcePresentation?.();
     if (source) {
       sections.push(`<div class="pl-source-details"><div class="pl-menu-h">Reported source</div>
-        <div class="sb-sample">${sourceBadgeSummary(getSettings(), source)}</div></div>`);
+        <div class="sb-sample">${sourceBadgeSummary(getSettings(), source, undefined, badgePackEditor()?.pack())}</div></div>`);
     }
     if (ctx.live && (ctx.liveProgramme || ctx.liveChannel)) {
       const now = Date.now();
@@ -1201,6 +1243,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       !openMenu && previewTime === null && !pinch && (ctx.canSeek?.() ?? true),
   }) : undefined;
   const dismissSurface = (): boolean => {
+    if (info) { info.dismiss(); return true; }
     if (browser?.dismiss()) return true;
     if (stillWatching.isPrompting()) {
       // Back offers Stop, but only an explicit choice can leave or resume playback.
@@ -1221,12 +1264,22 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // whole player too.
   const onDocKeydown = (e: KeyboardEvent) => {
     if (e.defaultPrevented || editingKey(e)) return;
-    if (browser?.key(e)) {
+    if (info?.key(e) || (!info && browser?.key(e))) {
       e.preventDefault();
       e.stopImmediatePropagation();
       return;
     }
-    if (browser?.panel()) return;
+    if (info || browser?.panel()) return;
+    // TV remotes without an Info key can reach Playback info via OK on the neutral picture.
+    const tvOK = (e.key === "Enter" || e.key === "Select") && document.documentElement.classList.contains("tv") &&
+      !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey;
+    if (!openMenu && !stillWatching.isPrompting() && !timing.earOpen() &&
+        (infoKey(e) || (tvOK && e.target === stage))) {
+      if (!e.repeat) showInfo();
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
     // A key sent to a hidden button may reveal the bar, but must not also navigate.
     if ((e.key === "Enter" || e.key === " " || e.key === "Select") && stage.classList.contains("pl-hidden") &&
         channelButtons.some(({ button }) => button === e.target)) {
@@ -1266,7 +1319,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const value = btn.dataset.value ?? "";
     // A keyboard or remote activation is a click with no pointer detail.
     if (action && timing.click(action, value, (e as MouseEvent).detail > 0)) return;
-    if (action === "player-live-edge" || action === "player-live-restart") {
+    if (action === "player-info") {
+      if (openMenu === "settings" && settingsMenu.contains(btn)) showInfo();
+    } else if (action === "player-live-edge" || action === "player-live-restart") {
       if (disposed || openMenu !== "settings" || !settingsMenu.contains(btn) || document.hidden) return;
       const now = Date.now();
       const programme = ctx.liveProgramme?.(now);
@@ -1520,7 +1575,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   stage.addEventListener("pointerdown", show);
   stage.addEventListener("focusin", show);
   const hideNow = (): boolean => {
-    if (browser?.panel()) return false;
+    if (info || browser?.panel()) return false;
     if (stage.classList.contains("pl-hidden")) return false;
     if (channelButtons.some(({ button }) => button === document.activeElement)) stage.focus({ preventScroll: true });
     clearChannelPreview();
@@ -1847,7 +1902,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     return Math.abs(next) >= WHEEL_STEP_PX ? { total: 0, step: next < 0 ? 1 : -1 } : { total: next, step: 0 };
   };
   const onWheel = (e: WheelEvent) => {
-    if (e.ctrlKey || e.metaKey) return;
+    if (info || e.ctrlKey || e.metaKey) return;
     const target = e.target as Node | null;
     if (target && (settingsMenu.contains(target) || subsMenu.contains(target) || earBar.contains(target))) return;
     const scale = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1;
@@ -2056,6 +2111,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         previewTime !== null || scrubPointer !== null || holdFrom || pinch || heldRate !== null) return null;
     if (stillDialog && !stillDialog.hidden) return stillDialog;
     if (document.activeElement?.closest('input:not([type=range]),textarea,select,[contenteditable],[role=textbox]')) return null;
+    if (info) return info.panel;
     if (timing.earOpen()) return earBar;
     if (browser?.panel()) return browser.panel();
     return openMenu === "subs" ? subsMenu : openMenu === "settings" ? settingsMenu : stage;
@@ -2068,6 +2124,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const gamepad = ({ action, multiplier, repeat }: ControllerInputEvent): boolean => {
     const root = gamepadTarget();
     if (!root || !(ctx.canSeek?.() ?? true)) return false;
+    if (info) return info.gamepad(action, repeat);
     if (browser?.panel()) return browser.gamepad({ action, repeat });
     if (!repeat && root === stage && browser) {
       if (action === "sources" && browser.open("sources", true)) return true;
@@ -2156,7 +2213,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     seekKey: keys.press,
     retirePicture() { frameSave?.hide(); scaling?.retire(); },
     setHls(next: Hls | null) {
-      if (hls && next !== hls) scaling?.retire();
+      if (next !== hls) {
+        if (hls) scaling?.retire();
+        hlsInfo?.dispose();
+        hlsInfo = next ? observeHlsInfo(next) : undefined;
+      }
       hls = next;
       syncSpeed();
       if (openMenu === "settings") buildSettingsMenu();
@@ -2200,6 +2261,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     },
     dispose() {
       disposed = true;
+      info?.dismiss(false);
+      hlsInfo?.dispose();
       browser?.dispose();
       for (const [type, listener] of mediaListeners) video.removeEventListener(type, listener);
       mediaListeners.length = 0;

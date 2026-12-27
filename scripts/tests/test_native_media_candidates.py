@@ -3,6 +3,7 @@ import ast
 import base64
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -115,7 +116,7 @@ for name in names:
             self.assertNotIn(name, names)
             names.add(name)
             self.assertEqual(hashlib.sha256((ROOT / name).read_bytes()).hexdigest(), expected)
-        self.assertEqual(len(names), 37)
+        self.assertEqual(len(names), 38)
         self.assertEqual(names, {
             'scripts/assemble-mpvkit-dvfel.sh',
             'scripts/build-mpvkit-dvfel.sh',
@@ -152,6 +153,7 @@ for name in names:
             'scripts/native-media-hosted/build.sh',
             'scripts/native-media-hosted/evidence.py',
             'scripts/native-media-hosted/dovi-source-policy.json',
+            'scripts/native-media-hosted/cargo-c-host-operator.py',
             'scripts/verify-mpvkit-dvfel-apple-tls.sh',
             'scripts/verify-mpvkit-dvfel-artifacts.sh',
         })
@@ -618,6 +620,9 @@ for name in names:
         self.assertEqual(sha(map_body), consumer.DOVI_MAP_SHA)
         policy, mapping = json.loads(policy_body), json.loads(map_body)
         build = added_file('dovi-source-build.py').decode()
+        self.assertEqual(policy['bootstrapOperatorSHA256'], consumer.DOVI_BOOTSTRAP_OPERATOR_SHA)
+        self.assertIn(f"DOVI_BOOTSTRAP_OPERATOR_SHA = '{consumer.DOVI_BOOTSTRAP_OPERATOR_SHA}'", build)
+        self.assertIn(f"DOVI_POLICY_SHA = '{consumer.DOVI_POLICY_SHA}'", build)
         abi = ast.literal_eval(build.split('ABI_PROBE = ', 1)[1].splitlines()[0]).encode()
         self.assertEqual(sha(abi), policy['abiProbeSourceSHA256'])
         self.assertEqual(len(mapping['blobs']), 209)
@@ -712,17 +717,6 @@ for name in names:
             'hostNativeTools': {name: {'path': '/usr/bin/' + ('clang++' if name == 'clangxx' else name)}
                                 for name in ('clangxx', 'cmake', 'make', 'perl', 'ranlib')},
             'sdks': sdks, 'sandboxExec': {'path': '/usr/bin/sandbox-exec', 'sha256': sha(b'fixture')}}
-        bootstrap = encode(pins)
-        admission = encode({'profile': pins['profile'], 'inputsPayloadSHA256': sha(bootstrap),
-                            'sourceInputsAccepted': True})
-        bootstrap_admission = encode({'scope': 'cargo-c-host-bootstrap-only',
-                                      'sourceInputsAccepted': True, 'inputsSHA256': sha(bootstrap)})
-        pins.update(admissionReceiptPath=str(root / 'admission.json'), admissionReceiptSHA256=sha(admission))
-        inputs = encode(pins)
-        write(root / 'admission.json', admission)
-        write(root / 'bootstrap-inputs.json', bootstrap)
-        write(root / 'bootstrap-admission.json', bootstrap_admission)
-        write(root / 'inputs.json', inputs)
 
         cargo = str(tool / 'bin/cargo')
         clang = pins['appleTools']['clang']['path']
@@ -755,15 +749,31 @@ for name in names:
         host_prefix = [pins['sandboxExec']['path'], '-D', 'SOURCE=' + str(host_source),
                        '-D', 'VENDOR=' + pins['vendorRoot'], '-D', 'TOOLCHAIN=' + str(tool),
                        '-p', consumer.DOVI_SANDBOX_PROFILE]
-        write(root / 'cargo-c-build.json', encode({
+        host_request = {
             'schema': 1, 'sourceCrateSHA256': sha(host_crate), 'packageLockSHA256': sha(host_lock),
-            'compilerSHA256': tools['bin/rustc'], 'cargoCinstallSHA256': tool_binary['sha256'],
-            'compiled': True, 'downloadedExecutable': False, 'globallyInstalled': False,
-            'operatorSHA256': sha(operator), 'vendorIndexSHA256': sha(vendor_index),
-            'vendorCaptureSHA256': sha(vendor), 'bootstrapInputsSHA256': sha(bootstrap),
-            'bootstrapAdmissionSHA256': sha(bootstrap_admission), 'sourceDirectory': str(host_source),
-            'command': host_command, 'executionCommand': host_prefix + host_command, 'executionTimeoutSeconds': 600,
-            'sandboxProfileSHA256': sha(consumer.DOVI_SANDBOX_PROFILE.encode()), 'environment': host_env}))
+            'compilerSHA256': tools['bin/rustc'], 'operatorSHA256': sha(operator),
+            'vendorIndexSHA256': sha(vendor_index), 'vendorCaptureSHA256': sha(vendor),
+            'sourceDirectory': str(host_source), 'command': host_command, 'executionCommand': host_prefix + host_command,
+            'executionTimeoutSeconds': 600, 'sandboxProfileSHA256': sha(consumer.DOVI_SANDBOX_PROFILE.encode()),
+            'environment': host_env}
+        # The pre-build request has no installed binary. Only the second review sees the build record.
+        bootstrap = encode({**{k: v for k, v in pins.items() if k != 'cargoCNodes'}, **host_request,
+                            'policySHA256': sha(policy_body)})
+        bootstrap_admission = encode({'scope': 'cargo-c-host-bootstrap-only',
+                                      'sourceInputsAccepted': True, 'inputsSHA256': sha(bootstrap)})
+        host_build = encode({**host_request, 'cargoCinstallSHA256': tool_binary['sha256'], 'compiled': True,
+                             'downloadedExecutable': False, 'globallyInstalled': False,
+                             'bootstrapInputsSHA256': sha(bootstrap), 'bootstrapAdmissionSHA256': sha(bootstrap_admission)})
+        pins['hostToolBuildSHA256'] = sha(host_build)
+        admission = encode({'profile': pins['profile'], 'inputsPayloadSHA256': sha(encode(pins)),
+                            'sourceInputsAccepted': True})
+        pins.update(admissionReceiptPath=str(root / 'admission.json'), admissionReceiptSHA256=sha(admission))
+        inputs = encode(pins)
+        write(root / 'bootstrap-inputs.json', bootstrap)
+        write(root / 'bootstrap-admission.json', bootstrap_admission)
+        write(root / 'cargo-c-build.json', host_build)
+        write(root / 'admission.json', admission)
+        write(root / 'inputs.json', inputs)
 
         names = policy['requiredSymbols']
         header = ('#ifndef DOVI_H\n#define DOVI_H\n/* SPDX-License-Identifier: MIT */\n' +
@@ -829,6 +839,36 @@ for name in names:
         with redirect_stdout(io.StringIO()):
             MODULE.apple_dovi_builds(work)
             MODULE.apple_dovi_receipt(receipt)
+        # Recompute surrounding fixture hashes so only the cross-phase mismatch can reject each case.
+        rows = json.loads(receipt.read_bytes())['sourceInputs']
+        for module in (MODULE, consumer):
+            self.assertIn(inspect.getsource(module.dv_inputs), build)
+            module.dv_inputs(rows, [0], work)
+        for field in ('operatorSHA256', 'policySHA256', 'profile', 'cargoCRoot', 'command',
+                      'executionTimeoutSeconds', 'hostToolBuildSHA256'):
+            for missing in (False, True):
+                before, after = json.loads(bootstrap), json.loads(inputs)
+                target = after if field == 'hostToolBuildSHA256' else before
+                if missing:
+                    target.pop(field)
+                else:
+                    target[field] = '0' * 64
+                changed = {'bootstrapInputs': encode(before)}
+                changed['bootstrapAdmission'] = encode({**json.loads(bootstrap_admission),
+                                                        'inputsSHA256': sha(changed['bootstrapInputs'])})
+                changed['hostToolBuild'] = encode({**json.loads(host_build),
+                    'bootstrapInputsSHA256': sha(changed['bootstrapInputs']),
+                    'bootstrapAdmissionSHA256': sha(changed['bootstrapAdmission'])})
+                if field != 'hostToolBuildSHA256':
+                    after['hostToolBuildSHA256'] = sha(changed['hostToolBuild'])
+                payload = {k: v for k, v in after.items() if k not in ('admissionReceiptPath', 'admissionReceiptSHA256')}
+                changed['admission'] = encode({**json.loads(admission), 'inputsPayloadSHA256': sha(encode(payload))})
+                changed['inputs'] = encode({**after, 'admissionReceiptSHA256': sha(changed['admission'])})
+                mixed = {**rows, **{key: inline(rows[key]['path'], body) for key, body in changed.items()}}
+                for module in (MODULE, consumer):
+                    with self.subTest(reader=module.__name__, field=field, missing=missing), self.assertRaisesRegex(
+                            ValueError, 'host bootstrap'):
+                        module.dv_inputs(mixed, [0], work)
         return group, synthetic_tar(native_files, True), vendor, receipt.read_bytes(), thin, header
 
     def test_hosted_apple_python_capability_matches_the_packaging_reader(self):
@@ -863,13 +903,21 @@ for name in names:
         self.assertEqual(MODULE.CURRENT_SOURCE_PROFILE, consumer.PROFILE)
         self.assertEqual(consumer.PROFILE, "original-http-sparse-native-reference-reader-v2-dependencies-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-candidate")
         self.assertEqual(MODULE.CURRENT_RECIPE_PATHS, consumer.RECIPE_PATHS)
-        self.assertEqual(len(consumer.RECIPE_PATHS), 37)
+        self.assertEqual(len(consumer.RECIPE_PATHS), 38)
         manifest = ROOT / "scripts/native-media-hosted/inputs.sha256"
         self.assertEqual(hashlib.sha256(manifest.read_bytes()).hexdigest(), consumer.PROFILE_MANIFEST_SHA256)
         recipe = dict((name, checksum) for checksum, name in
                       (line.split("  ", 1) for line in manifest.read_text().splitlines()))
         reviewed = manifest.read_bytes()
         self.assertEqual(consumer.reviewed_recipe(reviewed), recipe)
+        operator = 'scripts/native-media-hosted/cargo-c-host-operator.py'
+        self.assertEqual(recipe[operator], consumer.DOVI_BOOTSTRAP_OPERATOR_SHA)
+        self.assertEqual(recipe[operator], MODULE.DOVI_BOOTSTRAP_OPERATOR_SHA)
+        workflow = (ROOT / consumer.WORKFLOW).read_text()
+        self.assertEqual(workflow.count(consumer.PROFILE_MANIFEST_SHA256 + ' ' + consumer.INPUT_MANIFEST +
+                                        ' | shasum -a 256 -c -'), 2)
+        with self.assertRaises(ValueError):
+            consumer.reviewed_recipe(reviewed.replace(f'{recipe[operator]}  {operator}\n'.encode(), b''))
         first, _, rest = reviewed.partition(b"\n")
         for changed in (rest, reviewed + first + b"\n",
                         first[:66] + b"scripts/unexpected.patch\n" + rest):
@@ -3821,7 +3869,7 @@ objcpp_link_args = [{ldflags}]
         pins = re.findall(r"https://files\.pythonhosted\.org/packages/[^'\s]+", tools)
         self.assertEqual(len(pins), 9)
         expected = {
-            "meson-1.13.0-py3-none-any.whl": "7a0a42fbad2c72b18cfb78c6149e2005a8c425081380f7c6efdfd724afa389e2",
+            "meson-1.13.1-py3-none-any.whl": "a00d772ab99f1388b360f9641563927261b27856f61d0f34e3efee791967acf7",
             "jinja2-3.1.6-py3-none-any.whl": "85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67",
             "markupsafe-3.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl": "8e124f974786f831d6043728e38296969d3579db8896fe004682f5758e613581",
             "jsonschema-4.26.0-py3-none-any.whl": "d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce",
@@ -3831,6 +3879,9 @@ objcpp_link_args = [{ldflags}]
             "rpds_py-2026.9.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": "addeda51556dac7c1a2f14cda62db8b621cd12afba3091d03a96c72932387eab",
             "typing_extensions-4.16.0-py3-none-any.whl": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
         }
+        self.assertIn("https://files.pythonhosted.org/packages/03/61/"
+                      "c3c6dffe016ccdbb39811912124207cbc184720c37db79fc16536c738038/"
+                      "meson-1.13.1-py3-none-any.whl#sha256=" + expected["meson-1.13.1-py3-none-any.whl"], pins)
         self.assertEqual({url.rsplit("/", 1)[1].split("#sha256=")[0]:
                           url.rsplit("#sha256=", 1)[1] for url in pins}, expected)
         manifest_hash = hashlib.sha256((ROOT / "scripts/native-media-hosted/inputs.sha256").read_bytes()).hexdigest()
@@ -3848,7 +3899,8 @@ objcpp_link_args = [{ldflags}]
                       'metadata.version != expected_version', 'not origin.is_relative_to(tools)',
                       'not Path(metadata.locate_file("")).resolve().is_relative_to(tools)']:
             self.assertIn(fence, preflight)
-        for version in ["1.13.0", "3.1.6", "3.0.4", "4.26.0", "26.1.0",
+        self.assertIn('("meson", "mesonbuild", "1.13.1")', preflight)
+        for version in ["3.1.6", "3.0.4", "4.26.0", "26.1.0",
                         "2025.9.1", "0.37.0", "2026.9.1", "4.16.0"]:
             self.assertIn('"' + version + '"', preflight)
         self.assertIn('jinja_module.Environment().from_string', preflight)

@@ -1,6 +1,7 @@
 package com.vortx.android.ui.viewmodel
 
 import com.vortx.android.data.SourcePreparation
+import com.vortx.android.data.StreamLoadUpdate
 import com.vortx.android.engine.BingeCandidates
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.debrid.DebridOwnerToken
@@ -13,7 +14,13 @@ import com.vortx.android.player.PlayerSourceSwitchResolution
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.produceIn
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -70,12 +77,31 @@ internal class PreparedEpisode(
     val source: StreamSource,
     playable: Playable,
     val preparation: SourcePreparation,
+    private val remaining: ReceiveChannel<StreamLoadUpdate>? = null,
 ) : AutoCloseable {
+    val hasPendingSources get() = remaining != null
+
+    /** Continue the same lookup after host acceptance. Retiring the foreground also retires the producer. */
+    suspend fun followSources(current: () -> Boolean, publish: (StreamLoadUpdate) -> Unit) {
+        val replies = remaining ?: return
+        try {
+            while (true) {
+                // A late provider failure leaves the admitted rows intact.
+                val update = replies.receiveCatching().getOrNull() ?: return
+                currentCoroutineContext().ensureActive()
+                if (!current() || !preparation.isCurrent() || update.sourcePublicationId != preparation.sourcePublicationId) return
+                publish(update)
+                if (update.terminal) return
+            }
+        } finally { replies.cancel() }
+    }
+
     val playable = playable.copy(playbackLease = playable.playbackLease?.let(::PreparedPlaybackLease))
     val nextVideo = NextVideoSlot(episodeId, this.playable, source.videoSize)
     private var closed = false
     override fun close() {
         synchronized(this) { if (closed) return; closed = true }
+        remaining?.cancel()
         nextVideo.close()
         try { playable.playbackLease?.close() } finally { preparation.close() }
     }
@@ -123,6 +149,30 @@ internal class PreparedEpisodeSlot<C : Any>(
 ) {
     data class Ticket<C>(val generation: Long, val capture: C) {
         val publication = CompletableDeferred<Unit>()
+        val advanceRequested = CompletableDeferred<Unit>()
+        fun requestAdvance() { advanceRequested.complete(Unit) }
+    }
+
+    /** The view owns the lookup because the preload task retires as soon as the host can claim it. */
+    class Advance(val scope: CoroutineScope, val matches: (StreamLoadUpdate) -> Boolean)
+
+    private suspend fun awaitSelection(ticket: Ticket<C>, replies: ReceiveChannel<StreamLoadUpdate>,
+        advance: Advance): StreamLoadUpdate? {
+        var requested = false
+        var latest: StreamLoadUpdate? = null
+        while (true) {
+            val open = select {
+                if (!requested) ticket.advanceRequested.onAwait { requested = true; true }
+                replies.onReceiveCatching { result ->
+                    result.exceptionOrNull()?.let { throw it }
+                    latest = result.getOrNull()
+                    result.isSuccess
+                }
+            }
+            if (!open) return null
+            // The matching group may already be waiting when the viewer presses Next.
+            latest?.takeIf { it.selectionReady || requested && advance.matches(it) }?.let { return it }
+        }
     }
 
     @Synchronized fun pendingTicket(): Ticket<C>? =
@@ -274,15 +324,28 @@ internal class PreparedEpisodeSlot<C : Any>(
         selectionTimeoutMs: Long = timeoutMs,
         admitResolved: (Playable) -> Boolean = { true },
         alternates: (List<StreamGroup>) -> List<StreamSource> = { emptyList() },
+        advance: Advance? = null,
     ): Boolean {
+        var remaining: ReceiveChannel<StreamLoadUpdate>? = null
         var produced: PreparedEpisode? = null
         var retained = false
         try {
             retained = withTimeoutOrNull(timeoutMs) {
                 if (!accepts(ticket) || !preparation.isCurrent()) return@withTimeoutOrNull false
-                withTimeoutOrNull(selectionTimeoutMs.coerceIn(0L, timeoutMs)) {
-                    preparation.updates().first { it.selectionReady }
+                val selected = withTimeoutOrNull(selectionTimeoutMs.coerceIn(0L, timeoutMs)) {
+                    val updates = preparation.updates()
+                    if (advance == null) updates.firstOrNull { it.selectionReady }
+                    else {
+                        // Each receipt is a complete snapshot. Keep only the latest during host handoff.
+                        val replies = updates.buffer(Channel.CONFLATED).produceIn(advance.scope)
+                        remaining = replies
+                        awaitSelection(ticket, replies, advance)
+                    }
                 } ?: return@withTimeoutOrNull false
+                if (selected.selectionReady) {
+                    remaining?.cancel()
+                    remaining = null
+                }
                 if (!accepts(ticket) || !preparation.isCurrent()) return@withTimeoutOrNull false
                 val pick = choose(preparation.groups) ?: return@withTimeoutOrNull false
                 val candidates = BingeCandidates.ordered(pick, alternates(preparation.groups))
@@ -293,7 +356,7 @@ internal class PreparedEpisodeSlot<C : Any>(
                     else preparation.resolve(candidate)
                 } ?: return@withTimeoutOrNull false
                 val playable = resolved.getOrNull() ?: return@withTimeoutOrNull false
-                val value = PreparedEpisode(episodeId, source, playable, preparation).also { produced = it }
+                val value = PreparedEpisode(episodeId, source, playable, preparation, remaining).also { produced = it }
                 currentCoroutineContext().ensureActive()
                 if (!accepts(ticket) || !preparation.isCurrent() || !admitResolved(playable)) return@withTimeoutOrNull false
                 if (playable.isTorrent && !warmTorrent(playable)) return@withTimeoutOrNull false
@@ -324,6 +387,7 @@ internal class PreparedEpisodeSlot<C : Any>(
             return retained
         } finally {
             if (!retained) {
+                remaining?.cancel()
                 synchronized(this) { if (ready === produced) ready = null }
                 runCatching { produced?.close() ?: preparation.close() }
             }

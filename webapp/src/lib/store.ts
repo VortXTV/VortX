@@ -726,12 +726,14 @@ export function openWatchHistory(id: string, binding?: string, mounted: () => bo
     const profile = nativeProjection.profiles.find(row => row.id === selected.id);
     return profile && nativeWatchHistory(profile) ? selected : null;
   }
-  return historyArchive(id, binding, viewer, () => {
+  return historyArchive(id, binding, viewer, (completedOnly) => {
     const target = mediaTarget(profileStore.selectedStorageProfile());
     if (!target || target.id !== id || target.binding !== binding || target.kids) return null;
     const { profile, key } = target;
     const native = profile ? nativeWatchHistory(profile) : null;
     if (profile && !native) return null;
+    // Continue Watching is partial progress. Avoid scanning it for a film rail.
+    if (completedOnly) return native ?? { entries: [], skipped: 0, retired: new Map<string, number>() };
     const entries = [...(native?.entries ?? [])];
     const known = homeProgress.get(key(CW_KEY));
     for (const row of rawCW(target)) {
@@ -744,6 +746,15 @@ export function openWatchHistory(id: string, binding?: string, mounted: () => bo
     return { entries, skipped: native?.skipped ?? 0, retired: native?.retired ?? new Map<string, number>(),
       canonical: native?.canonical };
   }, mounted);
+}
+
+/** Reuse the history viewer gate without parsing or promoting imported files. */
+export function completedMovieIds(): ReadonlySet<string> | null {
+  try {
+    const target = mediaTarget(profileStore.selectedStorageProfile());
+    if (!target || target.kids) return null;
+    return openWatchHistory(target.id, target.binding)?.watchedMovies() ?? null;
+  } catch { return null; }
 }
 
 /** Every stored progress entry (one per played id), most-recently-watched first. */

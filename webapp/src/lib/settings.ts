@@ -77,6 +77,7 @@ export interface Settings extends BadgeSettings {
   // The apps' "Auto-skip intro, recap & credits" (stremiox.autoSkipDelaySeconds): seconds of real playback before a
   // known segment is skipped, 0 = Off. Device-local: never in the account sync lists.
   autoSkipDelaySeconds: number;
+  spoilerSafe: boolean; // Hide unwatched episode details on this browser.
   onlineSkipSuggestions: boolean; // Browser-only consent to request title or episode timings.
   // The apps' "Still watching prompt" (vortx.stillWatchingPrompt) and "Ask after this many episodes"
   // (vortx.stillWatchingAfterEpisodes). Device-local: never in the account sync lists.
@@ -202,6 +203,7 @@ const DEFAULTS: Settings = {
   directLinksOnly: false,
   skipStep: 10,
   autoSkipDelaySeconds: DEFAULT_AUTO_SKIP_DELAY_SECONDS,
+  spoilerSafe: true,
   onlineSkipSuggestions: false,
   stillWatchingPrompt: true,
   stillWatchingAfterEpisodes: DEFAULT_STILL_WATCHING_AFTER_EPISODES,
@@ -329,6 +331,7 @@ export function canonicalizeSettings(s: Settings): Settings {
     stillWatchingPrompt: canonBool(s.stillWatchingPrompt, DEFAULTS.stillWatchingPrompt),
     stillWatchingAfterEpisodes: parseStillWatchingEpisodes(s.stillWatchingAfterEpisodes),
     subtitleScale: canonSubScale(typeof s.subtitleScale === "number" && Number.isFinite(s.subtitleScale) ? s.subtitleScale : 1),
+    spoilerSafe: s.spoilerSafe !== false,
     onlineSkipSuggestions: s.onlineSkipSuggestions === true,
     subtitleAutoTiming: typeof s.subtitleAutoTiming === "boolean" ? s.subtitleAutoTiming : DEFAULTS.subtitleAutoTiming,
     audioFallbackLang: typeof s.audioFallbackLang === "string" && /^[a-z]{2}$/.test(s.audioFallbackLang) ? s.audioFallbackLang : "",

@@ -42,6 +42,7 @@ import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HomeCatalogLayout
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeRailSurface
+import com.vortx.android.ui.components.HomeLayoutButton
 import com.vortx.android.ui.components.CatalogLayoutEditorState
 import com.vortx.android.ui.components.catalogLayoutChangeMessage
 import com.vortx.android.ui.components.catalogLayoutTitle
@@ -55,6 +56,9 @@ fun TvCustomizeHomeScreen(
     preferences: HomeRailPreferences,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onAddons: (() -> Unit)? = null,
+    onImportedCollections: (() -> Unit)? = null,
+    onItem: ((com.vortx.android.model.MetaItem) -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     val layout by preferences.state.collectAsStateWithLifecycle()
@@ -75,6 +79,7 @@ fun TvCustomizeHomeScreen(
                     "Move or hide Home rows. Continue Watching always stays first.",
                     style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                 )
+                HomeLayoutButton(true, onAddons, onImportedCollections, existing = catalogs, onItem = onItem)
                 if (taste != null) {
                     TvHomeEditorAction(
                         label = if (taste.enabled) "History recommendations on" else "History recommendations off",
@@ -227,7 +232,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.catalogLayoutItems(ed
         }
     }
     val entries = editor.entries
-    itemsIndexed(entries, key = { _, entry -> "catalog:${entry.key}" }) { index, entry ->
+    itemsIndexed(entries, key = { _, entry -> "catalog:${entry.localId}" }) { index, entry ->
         val title = catalogLayoutTitle(entry)
         val shown = !entry.hidden
         val toggleFocus = remember { FocusRequester() }

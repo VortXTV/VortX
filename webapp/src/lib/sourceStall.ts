@@ -123,8 +123,9 @@ function inEndHold(position: number, duration: number): boolean {
 /** Read one sample. Progress, a pause, the end or data in hand marks the source as fine; a stall is the time since
  *  it last was, so it is measured from the last progress seen rather than from the first sample that saw none.
  *  Due once it has lasted the stall time and the load's grace is over, and never in the last seconds of a known
- *  length. Offline, the watch starts again as for a new load, so nothing is due until the grace after reconnecting. */
-export function observeStall(clock: StallClock, sample: StallSample): { readonly clock: StallClock; readonly due: boolean } {
+ *  length. A same-file resume that has not yet moved can still recover its exact position in the closing seconds.
+ *  Offline, the watch starts again as for a new load, so nothing is due until the grace after reconnecting. */
+export function observeStall(clock: StallClock, sample: StallSample, resumingSameFile = false): { readonly clock: StallClock; readonly due: boolean } {
   const position = Number.isFinite(sample.currentTime) ? sample.currentTime : 0;
   if (!sample.online) return { clock: { ...startStallClock(sample.now), lastTime: position }, due: false };
   const moved = clock.lastTime !== null && Math.abs(position - clock.lastTime) > PROGRESS_EPSILON_SECONDS;
@@ -134,7 +135,7 @@ export function observeStall(clock: StallClock, sample: StallSample): { readonly
   const due = waiting && !moved &&
     sample.now - fineAt >= STALL_HOP_SECONDS * 1000 &&
     sample.now - clock.loadAt >= LOAD_GRACE_SECONDS * 1000 &&
-    !inEndHold(position, sample.duration);
+    (resumingSameFile || !inEndHold(position, sample.duration));
   return { clock: next, due };
 }
 

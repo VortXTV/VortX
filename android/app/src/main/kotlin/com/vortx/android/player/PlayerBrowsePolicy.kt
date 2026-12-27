@@ -56,6 +56,7 @@ internal class PlayerBrowseRows(
     val index: PlayerBrowseIndex,
     collection: List<MetaItem>,
     related: List<MetaItem>,
+    currentPartId: String? = null,
 ) {
     private val keys = buildMap<BrowseRow, List<String>> {
         if (index.episodes.isNotEmpty()) put(BrowseRow.EPISODES, index.episodes.map { it.id })
@@ -63,11 +64,20 @@ internal class PlayerBrowseRows(
         if (collection.isNotEmpty()) put(BrowseRow.COLLECTION, collection.map { it.id })
         if (related.isNotEmpty()) put(BrowseRow.RELATED, related.map { it.id })
     }
+    val collectionAnchor = keys[BrowseRow.COLLECTION]?.let { ids ->
+        val current = ids.indexOf(currentPartId)
+        (current + 1).coerceAtMost(ids.lastIndex)
+    } ?: 0
     val rows = keys.keys.toList()
     fun ids(row: BrowseRow) = keys[row].orEmpty()
     fun contains(cell: BrowseFocus) = cell.id in ids(cell.row)
     fun initial(): BrowseFocus? = rows.firstOrNull()?.let { first ->
-        BrowseFocus(first, ids(first)[if (first == BrowseRow.EPISODES) index.anchor else 0])
+        val at = when (first) {
+            BrowseRow.EPISODES -> index.anchor
+            BrowseRow.COLLECTION -> collectionAnchor
+            else -> 0
+        }
+        BrowseFocus(first, ids(first)[at])
     }
 
     // null signals Up back to the transport controls.

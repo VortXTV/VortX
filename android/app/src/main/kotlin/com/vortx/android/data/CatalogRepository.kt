@@ -17,6 +17,7 @@ import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
 import com.vortx.android.model.PlaybackContext
+import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import kotlinx.coroutines.delay
@@ -156,6 +157,8 @@ data class StreamLoadUpdate(
     val selectionOnly: Boolean = false,
     /** Direct rows may be tapped while this movie's ordinary Watch decision is still pending. */
     val manualMovieRowsOnly: Boolean = false,
+    /** Installation-specific completeness only. An advance still needs the accepted release and current owner. */
+    internal val settledEpisodeSources: Map<SourceInstallation, Episode> = emptyMap(),
 )
 
 /// The seam between the UI and the engine. The Compose screens depend only on this interface, so the

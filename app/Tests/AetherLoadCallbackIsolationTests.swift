@@ -150,6 +150,7 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     var mediaChapters: [[String: Any]] = []
     var videoFormat = "sdr", sourceVideoFormat = "sdr", audioDelivery = "pcm", videoRoute = "fake"
     var sourceDolbyVisionProfile: Int?
+    var playbackReadings: [String: Any] = [:]
     var videoDecoder: String?, audioDecoder: String?
     var isDolbyVisionPresented = false
 }

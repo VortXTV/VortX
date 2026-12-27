@@ -168,9 +168,8 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         ?? EpisodeResolutionBudget(episodeID: videoId, origin: .manual, now: ProcessInfo.processInfo.systemUptime)
     guard resolutionBudget.episodeID == videoId else { return nil }
     // The source the viewer picked BY HAND for this show (`SeriesSourceSticky`, keyed on the show id `seriesId`).
-    // PlayerScreen also drives its binge auto-next through THIS resolver (a Continue-Watching resume launch), so
-    // like the detail-page `loadEpisodeStream` and tvOS it must honor the pick. Settlement waits for every raw
-    // contributor or the request deadline; only then does `best` prefer it with sticky + provider-health terms.
+    // The in-player resolver waits for the complete watched installation when known,
+    // and for the full inventory when selecting without an installation.
     let choice = SeriesSourceSticky.snapshot(for: seriesId)
     let requiredChoice = SeriesSourceSticky.resolvingChoice
     let sticky = choice.source
@@ -188,7 +187,9 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
             season: v.season, episode: v.episode, title: seriesName, indexSeasonFallback: defaultSeason,
             providers: sourceOwner.providers(seriesID: seriesId, videoID: v.id, preferring: choice), wantedAddon: wantedAddon,
             deadline: deadline,
-            isSignedIn: VortXSyncManager.shared.isSignedIn, refind: refind, isCurrent: admitted), admitted() else { return nil }
+            isSignedIn: VortXSyncManager.shared.isSignedIn,
+            purpose: preserveChosenRelease ? .advance(EpisodeSourceCollection.receipt) : .all,
+            refind: refind, isCurrent: admitted), admitted() else { return nil }
         let groups = preserveChosenRelease
             ? sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
                                           cachedHashes: providers?.hashes ?? [], directOnly: false)
@@ -5651,7 +5652,11 @@ struct iOSDetailView: View {
     /// NavigationLink to iOSDetailView), so it honors the same poster orientation / hide-labels settings.
     /// Rendered only when the collection has more than one entry (a one-item "collection" is not a franchise).
     @ViewBuilder private var collectionSection: some View {
-        if let collection, collection.parts.count > 1 {
+        if liveChannelPage == nil, type == "movie", effectiveType == "movie",
+           let viewer = profiles.activeID, PlayerBrowseMenu.viewerReady,
+           let match = FilmWatchOrders.bundled?.match(type: effectiveType, ids: [id, metaRequestID, ratingsImdbID].compactMap { $0 }) {
+            FilmOrderRail(match: match, viewer: viewer)
+        } else if let collection, collection.parts.count > 1 {
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 iOSRailHeader(eyebrow: "Collection", title: TMDBClient.collectionRowTitle(collection.name))
                     .padding(.horizontal, Theme.Space.md)
@@ -7650,7 +7655,8 @@ struct iOSEpisodeStreams: View {
                 defaultVideoID: meta.behaviorHints?.defaultVideoId,
                 providers: sourceOwner.providers(seriesID: meta.id, videoID: v.id, preferring: choice), wantedAddon: wantedAddon,
                 deadline: deadline,
-                isSignedIn: VortXSyncManager.shared.isSignedIn, refind: refind, isCurrent: admitted), admitted() else { return nil }
+                isSignedIn: VortXSyncManager.shared.isSignedIn, purpose: .advance(EpisodeSourceCollection.receipt),
+                refind: refind, isCurrent: admitted), admitted() else { return nil }
             // A source selected automatically for a different episode must still match the watched release.
             let groups = sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
                                                     cachedHashes: providers.hashes, directOnly: false)
@@ -7713,11 +7719,10 @@ struct iOSEpisodeStreams: View {
         let expectedAddonCapabilities = EpisodeSourceInventory(legacyAddons: account.addons)
         return iOSNextEpisodePreparationContext(
             seriesID: meta.id, seriesName: meta.name, defaultSeason: season,
-            defaultVideoID: meta.behaviorHints?.defaultVideoId, poster: meta.poster,
+            poster: meta.poster,
             sources: expectedSources, legacyAddons: account.addons,
             continuity: rememberedQuality, binge: lastBinge,
             pin: sourcePin, cachedHashes: debridCache.cachedHashes,
-            signedInToVortX: VortXSyncManager.shared.isSignedIn,
             videos: {
                 let current = core.metaDetails?.meta
                 guard current?.id == meta.id, let videos = current?.videos, !videos.isEmpty else {
@@ -9554,6 +9559,7 @@ struct iOSStreamLabel: View {
                 #endif
                 if let swarm = facts.swarmDescription, !showsFacts || facts.seeders == nil {
                     Text(verbatim: swarm).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textPrimary)
+                        .modifier(SourceBadgeStandardDetail(duplicate: facts.seeders != nil))
                 }
                 if !compactLabels || stream.mediaServerSelectionID != nil {
                     let lines = SourcePresentationPolicy.text(

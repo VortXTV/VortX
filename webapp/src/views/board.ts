@@ -1,11 +1,13 @@
 import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
-import { catalogRefs, catalogPages, type CatalogRef } from "../lib/addon";
+import { catalogRefs, catalogPages, supportsResource, type CatalogRef } from "../lib/addon";
 import { escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { hashFor } from "../lib/router";
 import { icon } from "../lib/icons";
 import { continueWatching, hiddenRailCount, isRailHidden, libraryText, retirePosterSaves, savedPosterItems } from "../lib/store";
 import { catalogLayout } from "./catalogLayout";
+import { isBingeCat } from "../lib/homeLayout";
+import { dashboardShell } from "./catalogDashboard";
 import { personaliseBoard } from "./homePersonalisation";
 import { previewFeatured } from "./featuredTrailer";
 import { canDisplaySavedPosters, onSessionAuthority, sessionOwner } from "../lib/vault";
@@ -25,6 +27,7 @@ function railKey(ref: CatalogRef): string {
 /** A missing route cannot identify a catalogue choice or form a usable request. */
 function homeCatalogs(addons: Addon[]): CatalogRef[] {
   return catalogRefs(addons).filter(({ addon, def }) => libraryText(addon.transportUrl) &&
+    (!isBingeCat(addon.transportUrl) || supportsResource(addon, "catalog", def.type)) &&
     (addon.manifest.id == null || libraryText(addon.manifest.id)) && libraryText(def.type) && libraryText(def.id));
 }
 
@@ -32,30 +35,23 @@ function homeCatalogs(addons: Addon[]): CatalogRef[] {
 export function renderBoardShell(host: HTMLElement, addons: Addon[]) {
   const order = addonOrder(addons, "catalog", "home");
   const refs = homeCatalogs(order.addons);
-  if (!refs.length) {
+  if (!refs.length && !order.bound) {
     host.innerHTML = emptyBoard();
     return order;
   }
-  // Skip hidden rails, but keep the ORIGINAL index so loadBoard's rail-body-${i} lookups stay aligned
-  // (a hidden rail simply has no body element, so loadBoard skips it).
-  const layout = order.bound ? catalogLayout(refs) : undefined;
+  // Synced exclusions have no mounted rail. Local hides keep their original request index for live edits.
+  const layout = order.bound ? catalogLayout(refs, order.addons) : undefined;
   const rails = (layout?.indices ?? refs.map((_, i) => i))
     .map(i => {
       const ref = refs[i];
-      if (layout?.hidden.has(i) || isRailHidden(railKey(ref))) return "";
+      if (layout?.blocked.has(i) || isRailHidden(railKey(ref))) return "";
       const title = escapeHtml(layout?.names[i] ?? railTitle(ref));
       return `
-      <section class="rail-section" aria-labelledby="rail-${i}">
+      <section class="rail-section" aria-labelledby="rail-${i}"${layout?.hidden.has(i) ? " hidden" : ""}>
         <div class="rail-head">
           <h2 class="rail-title" id="rail-${i}">${title}</h2>
           <button type="button" id="feature-${i}" data-feature class="board-unhide" hidden aria-label="Feature ${title} from ${escapeHtml(libraryText(ref.addon.manifest.name) ? ref.addon.manifest.name : "catalog")}">Feature</button>
-          <button class="rail-hide" data-action="hide-rail" data-rail-key="${escapeHtml(railKey(ref))}" title="Hide this row" aria-label="Hide ${title}">×</button>
-        </div>
-        <div class="board-tools" data-catalog-controls hidden role="group" aria-labelledby="rail-${i}">
-          <button class="board-unhide" id="catalog-up-${i}" type="button">Move up</button>
-          <button class="board-unhide" id="catalog-down-${i}" type="button">Move down</button>
-          <input class="search-input" id="catalog-name-${i}" aria-label="Row name, leave blank to restore" maxlength="60" autocomplete="off" placeholder="${escapeHtml(railTitle(ref))}">
-          <button class="board-unhide" id="catalog-save-${i}" type="button">Save name</button>
+          <button class="rail-hide"${layout?.editable ? "" : ` data-action="hide-rail" data-rail-key="${escapeHtml(railKey(ref))}"`} title="Hide this row" aria-label="Hide ${title}">×</button>
         </div>
         <div class="rail" id="rail-body-${i}" role="list">${railSkeleton()}</div>
       </section>`;
@@ -64,14 +60,12 @@ export function renderBoardShell(host: HTMLElement, addons: Addon[]) {
   const hidden = hiddenRailCount();
   const tools = `<div class="board-tools">
     <span id="home-status" role="status"></span>
-    <button class="board-unhide" id="edit-catalogs" type="button" aria-expanded="false" hidden>Edit rows</button>
-    <button class="board-unhide" id="catalog-reset" type="button" hidden>Reset order and names</button>
-    <span id="catalog-status" role="status"></span>
+    <button class="board-unhide" id="edit-catalogs" type="button" aria-expanded="false" aria-controls="catalog-dashboard" hidden>Home layout</button>
     <button class="board-unhide" id="featured-auto" type="button" hidden>Automatic spotlight</button>
     <button class="board-unhide" id="home-taste" type="button" hidden>Use my history and Library for Top Picks</button>
     <button class="board-unhide" id="home-restore-picks" type="button" hidden>Restore dismissed picks</button>
     <button id="rail-unhide" class="board-unhide" data-action="show-hidden"${hidden ? "" : " hidden"}>Show ${hidden} hidden row${hidden === 1 ? "" : "s"}</button></div>`;
-  host.innerHTML = `<div class="board">${tools}<section class="featured" id="featured" aria-label="Featured" hidden></section>${order.bound ? continueWatchingRail() : ""}${topPicksPlaceholder()}${rails}</div>`;
+  host.innerHTML = `<div class="board">${tools}${layout?.editable ? dashboardShell() : ""}<section class="featured" id="featured" aria-label="Featured" hidden></section>${order.bound ? continueWatchingRail() : ""}${topPicksPlaceholder()}<div id="home-catalogs">${refs.length ? rails : emptyBoard()}</div></div>`;
   return { ...order, layout };
 }
 
@@ -138,6 +132,8 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
       if (slot) { slot.innerHTML = ""; slot.hidden = true; }
     }
     const tools = document.getElementById("home-status")?.closest(".board-tools");
+    document.getElementById("catalog-dashboard")?.remove();
+    document.getElementById("home-catalogs")?.remove();
     tools?.closest(".board")?.querySelectorAll(".rail-section").forEach(row => row.remove());
     if (tools) {
       tools.innerHTML = `<span role="status">Home has changed.</span>
@@ -146,77 +142,106 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
     }
   };
   if (!current()) { retire(); return; }
-  order.layout?.bind(current, railTitle);
   const board = personaliseBoard(metadata, refs, current, posterCard, pool => mountFeatured(pool, current, () => order.bound), retire);
   // Retire this board's queued and active rails immediately. Detail may still share its metadata.
-  const rails = new AbortController();
+  const readers = new Map<number, AbortController>();
+  const offered = new Map<number, MetaItem[]>();
+  const layout = order.layout?.bind(current, railTitle, (i, hide, changed) => {
+    if (changed) {
+      readers.get(i)?.abort();
+      offered.delete(i);
+      board.omit(i);
+      const body = document.getElementById("rail-body-" + i);
+      if (body) body.innerHTML = railSkeleton();
+    }
+    if (hide) {
+      if (!offered.has(i)) readers.get(i)?.abort();
+      board.omit(i);
+    } else {
+      const prior = offered.get(i);
+      if (prior) board.offer(i, prior);
+      else {
+        document.getElementById("rail-body-" + i)?.closest(".rail-section")?.classList.remove("rail-empty");
+        void fill(refs[i], i);
+      }
+    }
+  }, retire);
   releaseBoard = () => {
-    rails.abort();
+    readers.forEach(reader => reader.abort());
+    layout?.dispose();
     board.dispose();
   };
-  await Promise.all(
-    refs.map(async (ref, i) => {
-      const body = document.getElementById(`rail-body-${i}`);
-      if (!body || !current()) return;
-      const pages = catalogPages(ref);
-      const mounted = () => current() && document.getElementById("rail-body-" + i) === body &&
-        !order.layout?.hidden.has(i) && !isRailHidden(railKey(ref));
-      const pending: MetaItem[] = [];
-      let painted = false;
-      let failure: HTMLElement | undefined;
-      async function advance(pressed?: HTMLButtonElement) {
-        if (!mounted() || !body || (pressed && pressed.parentNode !== body)) return;
-        if (!pending.length) {
-          const rows = await pages.read(mounted, rails.signal);
-          if (!rows || !mounted()) return;
-          const metas = rows.filter(item => libraryText(item.id) && libraryText(item.type));
-          if (!painted && metas.length) board.offer(i, metas);
-          for (const meta of metas) pending.push(meta);
+  await Promise.all(refs.map(fill));
+
+  async function fill(ref: CatalogRef, i: number) {
+    const body = document.getElementById(`rail-body-${i}`);
+    if (!body || !current() || order.layout?.hidden.has(i)) return;
+    const reader = new AbortController();
+    readers.set(i, reader);
+    const genre = order.layout?.genres.get(i);
+    const pages = catalogPages(ref, undefined, { genre, privateCatalog: genre !== undefined || isBingeCat(ref.addon.transportUrl) });
+    const mounted = () => !reader.signal.aborted && current() && document.getElementById("rail-body-" + i) === body &&
+      !order.layout?.hidden.has(i) && !isRailHidden(railKey(ref));
+    const pending: MetaItem[] = [];
+    let painted = false;
+    let failure: HTMLElement | undefined;
+    async function advance(pressed?: HTMLButtonElement) {
+      if (!mounted() || !body || (pressed && pressed.parentNode !== body)) return;
+      if (!pending.length) {
+        const rows = await pages.read(mounted, reader.signal);
+        if (!rows || !mounted()) return;
+        const metas = rows.filter(item => libraryText(item.id) && libraryText(item.type));
+        if (!painted && metas.length) {
+          const art = metas.filter(m => httpUrl(m.background) || httpUrl(m.poster)).slice(0, 5);
+          offered.set(i, art);
+          board.offer(i, art);
         }
-        const focused = pressed && document.activeElement === pressed;
-        pressed?.remove();
-        failure?.remove();
-        failure = undefined;
-        const items = pending.splice(0, 30);
-        const html = items.map(item => posterCard(item)).join("");
-        if (!painted) {
-          body.innerHTML = html;
-          painted = !!html;
-          if (focused && painted) body.querySelector<HTMLElement>("a.poster")?.focus();
-        } else if (html) {
-          const batch = document.createElement("div");
-          batch.innerHTML = html;
-          const cards = Array.from(batch.children);
-          cards.forEach(card => body.appendChild(card));
-          if (focused) (cards[0] as HTMLElement)?.focus();
-        }
-        if (html) board.rendered(i, items);
-        if (!painted) board.omit(i);
-        if (pending.length || !pages.done) {
-          const button = document.createElement("button");
-          button.type = "button";
-          button.className = "chip catalog-more";
-          if (pages.failed) {
-            failure = document.createElement("span");
-            failure.setAttribute("role", "status");
-            failure.className = "muted small";
-            failure.textContent = pages.issue;
-            body.appendChild(failure);
-          }
-          button.textContent = pages.failed ? "Retry" : "Load more";
-          button.addEventListener("click", () => void advance(button));
-          body.appendChild(button);
-          if (focused && !html) button.focus();
-        } else if (!painted) {
-          body.closest(".rail-section")?.classList.add("rail-empty");
-        } else if (focused && !html) {
-          const cards = body.querySelectorAll<HTMLElement>("a.poster");
-          cards[cards.length - 1]?.focus();
-        }
+        for (const meta of metas) pending.push(meta);
       }
-      await advance();
-    }),
-  );
+      const focused = pressed && document.activeElement === pressed;
+      pressed?.remove();
+      failure?.remove();
+      failure = undefined;
+      const items = pending.splice(0, 30);
+      const html = items.map(item => posterCard(item)).join("");
+      if (!painted) {
+        body.innerHTML = html;
+        painted = !!html;
+        if (focused && painted) body.querySelector<HTMLElement>("a.poster")?.focus();
+      } else if (html) {
+        const batch = document.createElement("div");
+        batch.innerHTML = html;
+        const cards = Array.from(batch.children);
+        cards.forEach(card => body.appendChild(card));
+        if (focused) (cards[0] as HTMLElement)?.focus();
+      }
+      if (html) board.rendered(i, items);
+      if (!painted) board.omit(i);
+      if (pending.length || !pages.done) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "chip catalog-more";
+        if (pages.failed) {
+          failure = document.createElement("span");
+          failure.setAttribute("role", "status");
+          failure.className = "muted small";
+          failure.textContent = pages.issue;
+          body.appendChild(failure);
+        }
+        button.textContent = pages.failed ? "Retry" : "Load more";
+        button.addEventListener("click", () => void advance(button));
+        body.appendChild(button);
+        if (focused && !html) button.focus();
+      } else if (!painted) {
+        body.closest(".rail-section")?.classList.add("rail-empty");
+      } else if (focused && !html) {
+        const cards = body.querySelectorAll<HTMLElement>("a.poster");
+        cards[cards.length - 1]?.focus();
+      }
+      layout?.rendered(i);
+    }
+    await advance();
+  }
 }
 
 // ---- Featured hero (the Home billboard) ----
@@ -463,7 +488,7 @@ export function initSavedPosters(): void {
 /** A single poster card linking to the detail route (an anchor, so it is keyboard-focusable). When a
  *  `progress` fraction (0..1) is given, a thin watched-progress track is drawn under the art (used by
  *  the Continue Watching rail); omitted everywhere else, so other grids are unchanged. */
-export function posterCard(item: MetaItem, progress?: number): string {
+export function posterCard(item: MetaItem, progress?: number, current = false, watched = false): string {
   const name = escapeHtml(item.name ?? "");
   const art = httpUrl(item.poster);
   const href = hashFor({ name: "detail", type: item.type, id: item.id });
@@ -475,10 +500,10 @@ export function posterCard(item: MetaItem, progress?: number): string {
       ? `<span class="cw-progress" aria-hidden="true"><span style="width:${Math.min(100, Math.round(progress * 100))}%"></span></span>`
       : "";
   return `
-    <a class="poster" role="listitem" href="${escapeHtml(href)}" title="${name}">
+    <a class="poster" role="listitem"${current ? ' aria-current="true"' : ""} href="${escapeHtml(href)}" title="${name}">
       ${inner}${bar}
       <span class="poster-saved" role="img" aria-label="Saved in Library"${savedHrefs.has(href) ? "" : " hidden"}>${icon("bookmarkFill")}</span>
-      <span class="poster-name">${name}</span>
+      <span class="poster-name">${watched ? '<span role="img" aria-label="Watched">✓</span> ' : ""}${name}</span>
     </a>`;
 }
 
@@ -511,8 +536,8 @@ function railSkeleton(): string {
 function emptyBoard(): string {
   return `
     <div class="empty-state">
-      <h2>No catalogs yet</h2>
-      <p>Add a catalog or stream add-on to start browsing. Cinemeta should load by default - if you see
-        this, the network blocked it. Check your connection and reload.</p>
+      <h2>No Home catalogues yet</h2>
+      <p>Enable a browseable catalogue in Add-ons to show rows here. Search-only catalogues stay in Search.</p>
+      <a class="board-unhide" href="#/addons">Open Add-ons</a>
     </div>`;
 }
