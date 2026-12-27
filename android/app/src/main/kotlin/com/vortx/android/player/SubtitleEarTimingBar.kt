@@ -37,11 +37,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vortx.android.R
 import com.vortx.android.player.subtitles.SubtitleEarTool
-import com.vortx.android.ui.theme.vortxGlassPanel
+import com.vortx.android.ui.theme.vortxPlayerPanel
 
 /**
  * "Time it by ear" (design S3, task K7): a compact bar at the top of the picture, its own surface beside the
@@ -63,7 +64,7 @@ internal fun SubtitleEarTimingBar(
     Column(
         modifier = modifier
             .widthIn(max = 560.dp)
-            .vortxGlassPanel(RoundedCornerShape(16.dp))
+            .vortxPlayerPanel(RoundedCornerShape(16.dp))
             // Arrow presses stay on the bar: the controls under it are not part of this tool, and an arrow
             // that reached the player could move the playhead between the two presses. A pair of controls
             // moves between its two with left and right first.
@@ -134,7 +135,7 @@ private fun RemoteQuestion(emberAccent: Color, onAnswer: (SubtitleEarTool.First)
 private fun Prompt(@StringRes text: Int) {
     Text(
         text = stringResource(text),
-        color = Color.White.copy(alpha = 0.85f),
+        color = Color.White.copy(alpha = .94f),
         fontSize = 14.sp,
         textAlign = TextAlign.Center,
     )
@@ -153,12 +154,17 @@ private fun BarButton(
     val shape = RoundedCornerShape(10.dp)
     Text(
         text = stringResource(label),
-        color = if (done) emberAccent else Color.White,
+        color = Color.White,
         fontSize = 15.sp,
-        fontWeight = FontWeight.SemiBold,
+        fontWeight = if (done) FontWeight.Black else FontWeight.SemiBold,
+        textDecoration = if (done) TextDecoration.Underline else null,
         modifier = modifier
             .clip(shape)
-            .border(if (focused) 2.dp else 1.dp, if (focused) emberAccent else Color.White.copy(alpha = 0.45f), shape)
+            .border(
+                if (focused) 3.dp else if (done) 2.dp else 1.dp,
+                if (focused) Color.White else if (done) emberAccent else Color.White.copy(alpha = 0.45f),
+                shape,
+            )
             .onFocusChanged { focused = it.isFocused }
             .clickable(role = Role.Button, onClick = onClick)
             .heightIn(min = 48.dp)

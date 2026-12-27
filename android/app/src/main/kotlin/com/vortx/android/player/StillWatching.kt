@@ -24,7 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.glassAction
-import com.vortx.android.ui.theme.vortxGlassPanel
+import com.vortx.android.ui.theme.vortxPlayerPanel
 import com.vortx.android.ui.theme.vortxGlassProminent
 import com.vortx.android.ui.theme.vortxPlayerGlass
 
@@ -90,7 +90,7 @@ fun StillWatchingOverlay(
             modifier = Modifier
                 .widthIn(max = 420.dp)
                 .padding(horizontal = 32.dp)
-                .vortxGlassPanel(RoundedCornerShape(22.dp))
+                .vortxPlayerPanel(RoundedCornerShape(22.dp))
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp),

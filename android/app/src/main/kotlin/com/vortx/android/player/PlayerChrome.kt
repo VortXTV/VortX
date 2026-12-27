@@ -173,10 +173,10 @@ import com.vortx.android.ui.theme.GlassIcon
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.glassAction
-import com.vortx.android.ui.theme.glassFill
+import com.vortx.android.ui.theme.artworkFill
 import com.vortx.android.ui.theme.rememberGlassOpaque
 import com.vortx.android.ui.theme.vortxGlass
-import com.vortx.android.ui.theme.vortxGlassPanel
+import com.vortx.android.ui.theme.vortxPlayerPanel
 import com.vortx.android.ui.theme.vortxGlassProminent
 import com.vortx.android.ui.theme.vortxPlayerGlass
 import kotlin.math.roundToInt
@@ -2649,7 +2649,7 @@ private fun SubtitleLinePickerSheet(
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
                 .heightIn(max = 560.dp)
-                .vortxGlassPanel(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                .vortxPlayerPanel(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 16.dp, vertical = 12.dp)
                 .then(tvOverlayFocusTrapModifier(isTvPlayer)),
@@ -2658,7 +2658,7 @@ private fun SubtitleLinePickerSheet(
             Text(text = strings.lineTitle, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp,
                 modifier = Modifier.padding(bottom = 4.dp))
             if (waiting) {
-                Text(text = strings.linePrompt, color = Color.White.copy(alpha = 0.75f), fontSize = 14.sp)
+                Text(text = strings.linePrompt, color = Color.White.copy(alpha = .94f), fontSize = 14.sp)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2669,7 +2669,7 @@ private fun SubtitleLinePickerSheet(
                         .padding(vertical = 10.dp, horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(text = strings.linePause, color = emberAccent, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Text(text = strings.linePause, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                 }
             } else {
                 // Search moves to the best match, so a remote goes from the words straight to the line.
@@ -2697,12 +2697,12 @@ private fun SubtitleLinePickerSheet(
                         unfocusedTextColor = Color.White,
                         focusedBorderColor = emberAccent,
                         unfocusedBorderColor = Color.White.copy(alpha = 0.35f),
-                        focusedLabelColor = emberAccent,
-                        unfocusedLabelColor = Color.White.copy(alpha = 0.7f),
-                        focusedLeadingIconColor = Color.White.copy(alpha = 0.7f),
-                        unfocusedLeadingIconColor = Color.White.copy(alpha = 0.7f),
+                        focusedLabelColor = Color.White,
+                        unfocusedLabelColor = Color.White.copy(alpha = .94f),
+                        focusedLeadingIconColor = Color.White.copy(alpha = .94f),
+                        unfocusedLeadingIconColor = Color.White.copy(alpha = .94f),
                         focusedTrailingIconColor = Color.White,
-                        unfocusedTrailingIconColor = Color.White.copy(alpha = 0.7f),
+                        unfocusedTrailingIconColor = Color.White.copy(alpha = .94f),
                         cursorColor = emberAccent,
                     ),
                     modifier = Modifier.fillMaxWidth().focusRequester(searchFocus),
@@ -2710,7 +2710,7 @@ private fun SubtitleLinePickerSheet(
                 // Present while the lines are listed, so TalkBack says "No lines match your search" as it appears.
                 Box(modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite }) {
                     if (rows.findsNothing) {
-                        Text(text = strings.lineNoMatch, color = Color.White.copy(alpha = 0.75f), fontSize = 14.sp,
+                        Text(text = strings.lineNoMatch, color = Color.White.copy(alpha = .94f), fontSize = 14.sp,
                             modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp))
                     }
                 }
@@ -2730,7 +2730,7 @@ private fun SubtitleLinePickerSheet(
                                 .padding(vertical = 8.dp, horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(text = lineClock(line.shownStartMs), color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp,
+                            Text(text = lineClock(line.shownStartMs), color = Color.White.copy(alpha = .94f), fontSize = 13.sp,
                                 modifier = Modifier.width(72.dp))
                             Text(text = line.text.replace('\n', ' '), color = Color.White, fontSize = 15.sp, maxLines = 2,
                                 modifier = Modifier.weight(1f))
@@ -2821,7 +2821,7 @@ private fun ControlSelectionSheet(
                 .heightIn(max = 560.dp)
                 .then(errorBacking)
                 .then(if (styledSources) Modifier else Modifier.verticalScroll(rememberScrollState()))
-                .vortxGlassPanel(sheetShape)
+                .vortxPlayerPanel(sheetShape)
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 16.dp, vertical = 12.dp)
                 // Sheets are modal D-pad regions: their rows must exhaust locally before focus can
@@ -2841,13 +2841,13 @@ private fun ControlSelectionSheet(
                     VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha, emberAccent)
                 } else null
                 val labelStyle = if (selection != null) LocalTextStyle.current else raisedText
-                val detailInk = selection?.ink ?: Color.White.copy(alpha = .88f)
+                val detailInk = selection?.ink ?: Color.White.copy(alpha = .94f)
                 var focused by remember { mutableStateOf(false) }
                 val shape = RoundedCornerShape(8.dp)
                 val face = if (selection != null || styledSources || focused) {
                     Modifier.vortxGlass(shape, highlight = .28f, shadow = VortXGlass.Shadow.disc,
                         activeFill = if (focused) Color.White else null,
-                        fill = selection?.fill ?: VortXTheme.colors.glassFill(
+                        fill = selection?.fill ?: VortXTheme.colors.artworkFill(
                             if (styledSources) VortXGlass.sourceFillAlpha else VortXGlass.playerControlFillAlpha,
                         ))
                 } else Modifier.clip(shape)
@@ -3023,7 +3023,7 @@ private fun VolumeSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
-                .vortxGlassPanel(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                .vortxPlayerPanel(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .then(if (isTvPlayer) Modifier else Modifier.verticalScroll(rememberScrollState()))
                 .padding(horizontal = 16.dp, vertical = 12.dp)
@@ -3069,7 +3069,7 @@ internal fun PlayerLevelControls(
     ) {
         Text(
             text = if (muted) "Unmute" else "Mute",
-            color = if (muted) emberAccent else Color.White,
+            color = Color.White,
             fontWeight = if (muted) FontWeight.SemiBold else FontWeight.Normal,
             fontSize = 15.sp,
             modifier = Modifier.weight(1f),
@@ -3078,7 +3078,7 @@ internal fun PlayerLevelControls(
             Icon(
                 imageVector = Icons.Filled.Check,
                 contentDescription = null,
-                tint = emberAccent,
+                tint = Color.White,
                 modifier = Modifier.size(20.dp),
             )
         }

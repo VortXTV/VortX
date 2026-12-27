@@ -6793,7 +6793,7 @@ struct TVPlayerView: View {
                                 if row.isStatus {
                                     Text(row.label)
                                         .font(Theme.Typography.body)
-                                        .foregroundStyle(Theme.Palette.textSecondary)
+                                        .foregroundStyle(Color.white.opacity(0.94))
                                         .lineLimit(2)
                                         .fixedSize(horizontal: false, vertical: true)
                                         .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.xs)
@@ -6801,7 +6801,7 @@ struct TVPlayerView: View {
                                 } else if row.isHeader {
                                     Text(row.label.uppercased())
                                         .font(Theme.Typography.eyebrow).tracking(1)
-                                        .foregroundStyle(Theme.Palette.textTertiary)
+                                        .foregroundStyle(Color.white.opacity(0.94))
                                         .padding(.horizontal, Theme.Space.lg).padding(.top, Theme.Space.md).padding(.bottom, 2)
                                         .id(i)
                                 } else {
@@ -6817,10 +6817,10 @@ struct TVPlayerView: View {
                                         Spacer()
                                         if row.isSelected {
                                             Image(systemName: "checkmark")
-                                                .foregroundStyle(i == optionRow ? Theme.Palette.onAccent : Theme.Palette.accent)
+                                                .foregroundStyle(i == optionRow ? Theme.Palette.onAccent : Color.white)
                                         } else if !row.detail.isEmpty, row.sourceBadges?.showsDetails != true {
                                             Text(row.detail)
-                                                .foregroundStyle(i == optionRow ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
+                                                .foregroundStyle(i == optionRow ? Theme.Palette.onAccent : Color.white.opacity(0.94))
                                         }
                                     }
                                     .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.sm)
@@ -6847,7 +6847,7 @@ struct TVPlayerView: View {
             .frame(maxHeight: .infinity)
             // High-alpha side panel glass that stays legible over bright moving video. Docked to the
             // trailing edge so its shadow is thrown inward, grounding the right-edge slide-in.
-            .vortxGlassPanel(in: Rectangle(), dockedTo: .trailing)
+            .vortxPlayerPanel(in: Rectangle(), dockedTo: .trailing)
         }
         .ignoresSafeArea()
         .task(id: showOptions) {
@@ -11291,7 +11291,7 @@ struct TVPlayerView: View {
             Text(text)
         }
         .font(Theme.Typography.label)
-        .foregroundStyle(Theme.Palette.textTertiary)
+        .foregroundStyle(Color.white.opacity(0.94))
         .accessibilityHidden(true)
     }
 
@@ -12378,8 +12378,7 @@ struct TVPlayerView: View {
                                 Text(segment.label).fontWeight(.semibold)
                             }
                         }
-                        .padding(.leading, Theme.Space.xl).padding(.vertical, Theme.Space.md)
-                        .padding(.trailing, Theme.Space.sm)
+                        .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.md)
                         .foregroundStyle(Theme.Palette.onAccent)
                         .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                         .overlay {
@@ -16308,7 +16307,7 @@ struct TVPlayerView: View {
         return rows
     }
 
-    /// "Still watching?" modal: a dimming scrim plus a centered warm-glass card with Continue / Stop. Raised
+    /// "Still watching?" modal: a dimming scrim plus a centered player panel with Continue / Stop. Raised
     /// after a long unattended stretch so a stream does not play all night; the two pills mirror the Up Next
     /// band's focus styling (highlighted with an accent rim). Left/Right move focus, Select activates.
     private var stillWatchingOverlay: some View {
@@ -16318,7 +16317,7 @@ struct TVPlayerView: View {
                 Text("Still watching?")
                     .font(.title.weight(.bold)).foregroundStyle(Theme.Palette.textPrimary)
                 Text("Playback paused after a long stretch with no activity.")
-                    .font(.title3).foregroundStyle(Theme.Palette.textSecondary)
+                    .font(.title3).foregroundStyle(Color.white.opacity(0.94))
                     .multilineTextAlignment(.center)
                 HStack(spacing: 28) {
                     stillWatchingButton("Continue", systemImage: "play.fill", highlighted: !stillWatchingWantsStop)
@@ -16328,8 +16327,7 @@ struct TVPlayerView: View {
             }
             .padding(.horizontal, 56).padding(.vertical, 44)
             .frame(maxWidth: 820)
-            .vortxGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous),
-                        fillAlpha: VortXGlass.cardFillAlpha, shadow: .card)
+            .vortxPlayerPanel(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         }
         .transition(.opacity)
         .animation(.easeOut(duration: 0.15), value: stillWatchingWantsStop)
@@ -16763,7 +16761,7 @@ struct TVWatchPartyRoomPresentation: View {
 
     var body: some View {
         ZStack {
-            Theme.Palette.canvas.opacity(model.phoneCodeURL != nil || showInviteQR ? 0.94 : 0.5)
+            Theme.Palette.canvas.opacity(model.phoneCodeURL != nil || showInviteQR ? 0.94 : VortXGlass.playerPanelShade)
                 .ignoresSafeArea()
             if scenePhase == .active, let phone = model.phoneCodeURL {
                 TVWatchPartyQR(code: phone, pairing: true,

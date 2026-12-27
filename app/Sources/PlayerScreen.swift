@@ -10550,7 +10550,7 @@ struct PlayerScreen: View {
                 Text("Still watching?")
                     .font(.title2.weight(.bold)).foregroundStyle(.white)
                 Text("Playback paused after a long stretch with no activity.")
-                    .font(.subheadline).foregroundStyle(.white.opacity(0.7))
+                    .font(.subheadline).foregroundStyle(.white.opacity(0.94))
                     .multilineTextAlignment(.center)
                 HStack(spacing: 12) {
                     Button { stopStillWatching() } label: {
@@ -10574,9 +10574,7 @@ struct PlayerScreen: View {
             }
             .padding(24)
             .frame(maxWidth: 420)
-            // Shared VortX warm-glass card (matches the Up Next / panel surfaces), upgrading to Liquid Glass on OS 26.
-            .vortxGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous),
-                        fillAlpha: VortXGlass.cardFillAlpha, shadow: .card)
+            .vortxPlayerPanel(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             .padding(.horizontal, 32)
         }
         .transition(.opacity)
@@ -13502,7 +13500,7 @@ struct PlayerScreen: View {
                                 Text(segment.label).fontWeight(.semibold)
                             }
                         }
-                        .padding(.leading, 22).padding(.vertical, 12).padding(.trailing, 12)
+                        .padding(.horizontal, 17).padding(.vertical, 12)
                         .foregroundStyle(Theme.Palette.onAccent)
                         .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                         .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
@@ -15372,7 +15370,7 @@ struct PlayerScreen: View {
             // first so the inner selected-row fills round with it; the glass shape / stroke / shadow match.
             // Background only; panel rows and their apply() logic are unchanged.
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .vortxGlassPanel(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .vortxPlayerPanel(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             .frame(maxWidth: 560)
             .padding()
             .tint(Theme.Palette.accent)
@@ -15384,7 +15382,7 @@ struct PlayerScreen: View {
         if row.isStatus {
             Text(row.label)
                 .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.75))
+                .foregroundStyle(.white.opacity(0.94))
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -15392,7 +15390,7 @@ struct PlayerScreen: View {
         } else if row.isHeader {
             Text(row.label.uppercased())
                 .font(.caption2.weight(.semibold)).tracking(1)
-                .foregroundStyle(Theme.Palette.textTertiary)
+                .foregroundStyle(Color.white.opacity(0.94))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal).padding(.top, 16).padding(.bottom, 4)
         } else {
@@ -15412,7 +15410,7 @@ struct PlayerScreen: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(row.label).foregroundStyle(.white)
                         if !row.detail.isEmpty {
-                            Text(row.detail).font(.subheadline).foregroundStyle(.white.opacity(0.55))
+                            Text(row.detail).font(.subheadline).foregroundStyle(.white.opacity(0.94))
                                 .fixedSize(horizontal: false, vertical: true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -15432,7 +15430,7 @@ struct PlayerScreen: View {
                         if row.selected {
                             Image(systemName: "checkmark").foregroundStyle(row.selected ? Theme.Palette.onAccent : Theme.Palette.accent)
                         } else if !row.detail.isEmpty, row.sourceBadges?.showsDetails != true {
-                            Text(row.detail).font(.subheadline).foregroundStyle(row.selected ? Theme.Palette.onAccent : .white.opacity(0.86)).lineLimit(1)
+                            Text(row.detail).font(.subheadline).foregroundStyle(row.selected ? Theme.Palette.onAccent : .white.opacity(0.94)).lineLimit(1)
                         }
                     }
                     .padding(.horizontal).padding(.vertical, 13)

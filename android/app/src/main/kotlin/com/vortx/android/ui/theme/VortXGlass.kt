@@ -111,6 +111,7 @@ object VortXGlass {
     const val navigationFillAlpha = 0.24f
     const val sourceFillAlpha = 0.24f
     const val playerControlFillAlpha = 0.22f
+    const val playerPanelShade = 0.60f
     const val episodeShadeAlpha = 0.64f
     const val seekBufferedAlpha = 0.78f
     const val seekRemainingAlpha = 0.52f
@@ -401,6 +402,14 @@ fun Modifier.vortxGlassField(shape: Shape = VortXShapes.control): Modifier =
     vortxGlass(shape = shape, fillAlpha = VortXGlass.fieldFillAlpha, shadow = VortXGlass.Shadow.pill)
 
 /// Panels keep the same tint as controls, with a deeper outside shadow.
+@Composable
+fun Modifier.vortxPlayerPanel(shape: Shape): Modifier = vortxGlass(
+    shape = shape,
+    fill = if (rememberGlassOpaque()) VortXTheme.colors.surface1.copy(alpha = 1f)
+        else VortXGlass.scrimColor.copy(alpha = VortXGlass.playerPanelShade),
+    shadow = VortXGlass.Shadow.panel,
+)
+
 @Composable
 fun Modifier.vortxGlassPanel(shape: Shape): Modifier =
     vortxGlass(shape = shape, fillAlpha = VortXGlass.panelFillAlpha, shadow = VortXGlass.Shadow.panel)

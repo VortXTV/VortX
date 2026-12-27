@@ -46,6 +46,7 @@
   --glass-navigation: var(--accent-navigation);
   --glass-source: var(--accent-source);
   --glass-player: var(--accent-tint);
+  --glass-player-panel: rgba(0, 0, 0, 0.6);
   --glass-selected: var(--accent-selected);
   --glass-selected-ink: var(--on-selected);
   --glass-primary: var(--accent-primary);
@@ -114,6 +115,7 @@
     --glass-choice: var(--bg);
     --glass-choice-ink: var(--text);
     --glass-player: var(--bg);
+    --glass-player-panel: var(--bg);
     --glass-episode-shade: var(--bg);
     --seek-remaining: var(--muted-2);
     --seek-buffered: var(--text);
@@ -3033,7 +3035,8 @@ video::cue {
   overflow-y: auto;
   padding: 0.4rem;
   border-radius: 14px;
-  background: var(--glass-navigation);
+  --muted: #eeeeee;
+  background: var(--glass-player-panel);
   border: 1px solid rgba(255,255,255,0.12);
   box-shadow: 0 12px 40px rgba(0,0,0,0.5);
 }
@@ -3114,7 +3117,8 @@ video::cue {
   max-width: calc(100% - 2rem);
   padding: 0.45rem 0.5rem 0.45rem 1rem;
   border-radius: 999px;
-  background: var(--glass-fill);
+  --muted: #eeeeee;
+  background: var(--glass-player-panel);
   border: 1px solid rgba(255,255,255,0.14);
   box-shadow: 0 10px 32px rgba(0,0,0,0.45);
   cursor: default;
@@ -3306,7 +3310,8 @@ video::cue {
   padding: 1.5rem;
   border: 1px solid rgba(255,255,255,0.16);
   border-radius: 22px;
-  background: var(--glass-fill);
+  --muted: #eeeeee;
+  background: var(--glass-player-panel);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
   color: #fff;
   text-align: center;

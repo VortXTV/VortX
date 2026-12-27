@@ -197,6 +197,7 @@ class GlassTokensParityTest {
         assertAlpha(alpha, "navigation", VortXGlass.navigationFillAlpha)
         assertAlpha(alpha, "source", VortXGlass.sourceFillAlpha)
         assertAlpha(alpha, "playerControl", VortXGlass.playerControlFillAlpha)
+        assertAlpha(alpha, "playerPanel", VortXGlass.playerPanelShade)
         assertAlpha(alpha, "episodeShade", VortXGlass.episodeShadeAlpha)
         assertAlpha(alpha, "seekBuffered", VortXGlass.seekBufferedAlpha)
         assertAlpha(alpha, "seekRemaining", VortXGlass.seekRemainingAlpha)

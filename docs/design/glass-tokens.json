@@ -49,6 +49,7 @@
     "navigation": 0.24,
     "source": 0.24,
     "playerControl": 0.22,
+    "playerPanel": 0.60,
     "primary": 0.94,
     "episodeShade": 0.64,
     "seekRemaining": 0.52,

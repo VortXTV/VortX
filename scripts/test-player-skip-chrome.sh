@@ -23,7 +23,29 @@ assert(/PlayerSkipChromePolicy\.bottomPadding\(\s*sharesChrome: skipSharesChrome
        'Skip uses the same measured bar height before and after pointer movement');
 const pill = source.slice(source.indexOf('private func skipPill('));
 const manual = pill.slice(0, pill.indexOf('.accessibilityLabel(segment.skipNowLabel)'));
-assert(/\.padding\(\.trailing, 12\)[\s\S]*\.contentShape\(RoundedRectangle\(cornerRadius: Theme\.Radius\.control, style: \.continuous\)\)\s*\}\s*\.buttonStyle\(\.plain\)\s*$/.test(manual),
+const tv = readFileSync('app/SourcesTV/TVPlayerView.swift', 'utf8');
+const tvPill = tv.slice(tv.indexOf('private func skipPill('));
+const tvManual = tvPill.slice(0, tvPill.indexOf('.accessibilityLabel(segment.skipNowLabel)'));
+for (const label of [manual, tvManual]) {
+    assert.match(label, /\.padding\(\.horizontal, /, 'center the skip symbol and countdown together');
+    assert.doesNotMatch(label, /\.padding\(\.(leading|trailing),/, 'Cancel owns its own spacing');
+}
+for (const player of [source, tv]) {
+    const host = player === tv ? 'private var optionsPanel:' : 'private func selectionSheet(';
+    const sheet = player.split(host)[1].split('\n    }')[0];
+    assert.match(sheet, /\.vortxPlayerPanel\(in:/, 'every choice in the shared player sheet needs the dark face');
+    const still = player.split("private var stillWatchingOverlay: some View {")[1].split("\n    }")[0];
+    assert.match(still, /\.vortxPlayerPanel\(in:/);
+    assert.match(still, /white\.opacity\(0\.94\)/);
+}
+const timing = readFileSync('app/SourcesShared/SubtitleTimingViews.swift', 'utf8');
+const linePicker = timing.split('struct SubtitleLinePickerView: View {')[1].split('struct SubtitleEarTimingBar: View {')[0];
+assert.doesNotMatch(linePicker, /textSecondary|textTertiary/);
+assert.match(timing.split('struct SubtitleEarTimingBar: View {')[1], /\.vortxPlayerPanel\(in: Capsule/);
+assert.match(tv.split('private func lineSearchHint(')[1].split('\n    }')[0], /white\.opacity\(0\.94\)/);
+assert.match(glass, /static let playerPanelShade = 0\.60\b/);
+assert.match(glass, /func vortxPlayerPanel[\s\S]*?faceTint: Color\.black\.opacity\(VortXGlass\.playerPanelShade\)/);
+assert(/\.padding\(\.horizontal, 17\)[\s\S]*\.contentShape\(RoundedRectangle\(cornerRadius: Theme\.Radius\.control, style: \.continuous\)\)\s*\}\s*\.buttonStyle\(\.plain\)\s*$/.test(manual),
        'the whole padded Skip label must receive clicks without claiming Cancel or the video');
 assert(source.includes('!loadFailed, !stillWatchingPrompt,'), 'modal suppresses elevated manual Skip');
 assert(source.includes('(!skipSharesChrome || !skipEditActive)'), 'Mac editor suppresses competing Skip action');
