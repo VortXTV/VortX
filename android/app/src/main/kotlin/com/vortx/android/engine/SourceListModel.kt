@@ -382,6 +382,7 @@ class SourceListModel(
         ctx.automaticBinge,
         ctx.unhealthyAddons.sorted().joinToString(","),
         ctx.prefs.cacheTag,
+        ctx.sourceAudioHint,
         ctx.directLinksOnly,
         ctx.disabledAddons.sorted().joinToString(","),
         ctx.contentId,
@@ -483,7 +484,10 @@ class SourceListModel(
                 automaticBinge = ctx.automaticBinge,
             )
             return SourceListState(
-                groups = SourceSortPolicy.captureOrder(assembled, ranked, releases, ctx.sourceAudioHint),
+                // The unscored feed already follows the provider response with known-dead rows last.
+                // Keep its row identities and avoid building a redundant reverse-order map.
+                groups = if (ctx.prefs.useAddonOrder && ctx.sourceAudioHint.isNullOrBlank()) ranked
+                    else SourceSortPolicy.captureOrder(assembled, ranked, releases, ctx.sourceAudioHint),
                 best = best,
                 qualityPrefs = SourceListState.QualityPrefs(ctx.prefs),
                 hadRawGroups = raw.isNotEmpty(),

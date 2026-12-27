@@ -14,7 +14,15 @@ const values = new Map();
 globalThis.sessionStorage = { getItem: () => null };
 globalThis.localStorage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: (key) => values.delete(key) };
 const nodes = new Map(), intervals = new Map(), timeouts = new Map(); let timer = 0;
-const node = () => ({ innerHTML: "", hidden: false, classList: { add() {}, remove() {} }, addEventListener() {}, closest: () => ({ classList: { add() {} } }) });
+const node = () => {
+  const classes = new Set();
+  const classList = {
+    add: (...names) => names.forEach(name => classes.add(name)),
+    remove: (...names) => names.forEach(name => classes.delete(name)),
+    contains: name => classes.has(name),
+  };
+  return { innerHTML: "", hidden: false, classList, addEventListener() {}, closest: () => ({ classList: { add() {} } }) };
+};
 globalThis.document = { hidden: false, getElementById: (id) => nodes.get(id) ?? null, documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} } } };
 globalThis.window = new EventTarget();
 Object.assign(window, { matchMedia: () => ({ matches: false }), setInterval: (fn) => { const id = ++timer; intervals.set(id, fn); return id; }, clearInterval: (id) => intervals.delete(id), setTimeout: (fn) => { const id = ++timer; timeouts.set(id, fn); return id; }, clearTimeout: (id) => timeouts.delete(id) });
@@ -65,6 +73,24 @@ test("a newer board load owns reused rail nodes even when the older request comp
   first.resolve(new Response(JSON.stringify({ metas: [media("old board")] }), { status: 200 })); await old;
   assert.equal(reads, 2);
   assert.match(body.innerHTML, /new board/); assert.doesNotMatch(body.innerHTML, /old board/);
+});
+
+test("audible playback holds both the rotation timer and a swap already fading", () => {
+  disposeFeatured(); nodes.clear(); const host = node(); nodes.set("featured", host);
+  mountFeatured([media("first"), media("second")]);
+  const roll = [...intervals.values()][0];
+  host.classList.add("preview-audible"); roll();
+  assert.equal(timeouts.size, 0);
+  host.classList.remove("preview-audible"); roll();
+  const pending = [...timeouts.values()][0];
+  assert.equal(host.classList.contains("is-swapping"), true);
+  host.classList.add("preview-audible"); timeouts.clear(); pending();
+  assert.equal(host.classList.contains("is-swapping"), false);
+  assert.match(host.innerHTML, /first/);
+  host.classList.remove("preview-audible"); roll();
+  const resumed = [...timeouts.values()][0]; timeouts.clear(); resumed();
+  assert.match(host.innerHTML, /second/);
+  disposeFeatured();
 });
 
 test("disposing the hero clears the fade and a queued stale callback cannot repaint a replacement hero", () => {
