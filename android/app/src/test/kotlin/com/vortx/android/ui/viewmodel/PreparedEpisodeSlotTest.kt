@@ -67,6 +67,37 @@ class PreparedEpisodeSlotTest {
         override fun close() { if (!adopted && current) { current = false; closes++ } }
     }
 
+    @Test fun exactAdvanceReusesOneInFlightPreparationAndClaimsItOnlyOnce() = runTest {
+        val policy = NextEpisodePreloadPolicy()
+        val owner = NextEpisodePreloadTaskOwner(this) { testScheduler.currentTime }
+        val target = NextEpisodePreloadPolicy.Target("episode-2", 7)
+        val attempt = requireNotNull(policy.evaluate(target, 400_000, 1_000_000, testScheduler.currentTime))
+        val preparation = Preparation()
+        val slot = PreparedEpisodeSlot<Int>({ it == 1 })
+        val ticket = slot.begin(1)
+        val resolve = preparation.resolveAction
+        preparation.resolveAction = { kotlinx.coroutines.delay(135); resolve() }
+        owner.launch(target, prepare = {
+            slot.prepare(ticket, target.episodeId, preparation, { preparation.source })
+                .also { kotlinx.coroutines.delay(1_000) } // optional post-publication work must not hold up the switch
+        }, onComplete = { policy.complete(attempt, it, testScheduler.currentTime) }, attempt = attempt)
+        runCurrent()
+        val pending = requireNotNull(slot.pendingTicket())
+        assertSame(ticket, pending)
+        assertNull(slot.claim(target.episodeId))
+        assertTrue(owner.handoff(policy, target, pending.publication, 20_000) { slot.accepts(pending) })
+        assertEquals(135L, testScheduler.currentTime)
+        assertNull(slot.pendingTicket())
+        val claim = requireNotNull(slot.claim(target.episodeId))
+        assertSame(ticket, claim.ticket)
+        assertNull(slot.claim(target.episodeId))
+        assertEquals(1, preparation.fetches)
+        assertEquals(1, preparation.resolves)
+        claim.episode.close()
+        runCurrent()
+        assertEquals(1, preparation.closes)
+    }
+
     @Test fun speculativeWinnerKeepsMetadataButCannotFallThroughToAProviderOrAnotherChoice() = runTest {
         var owner = 0
         val staged = mutableListOf<Int>()

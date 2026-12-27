@@ -7,11 +7,13 @@ struct PlayerTitleRequest: Identifiable {
     let title: MetaPreview
     let viewer: PlaybackMutationTarget
     let owner: EpisodeSourceOwner
+    let savedOrder: PlayerSavedOrder.Authority?
 
     @MainActor var canPresent: Bool {
         let queue = PlaybackTitleQueue.shared
         return owner.isCurrent && viewer.stillOwnsCurrentContext(core: .shared)
             && PlayerBrowseMenu.viewerReady && queue.route == nil && queue.editorID == nil
+            && savedOrder?.isCurrent != false
     }
 }
 
@@ -93,6 +95,7 @@ struct PlayerBrowseMenu {
     var collection = [MetaPreview]()
     var collectionTitle = ""
     var currentMovieID: String?
+    private(set) var savedOrderProof: PlayerSavedOrder.Proof?
     var similar = [MetaPreview]()
     var loading = true
     var imdb: String?
@@ -146,6 +149,7 @@ struct PlayerBrowseMenu {
 
     var isCurrent: Bool {
         owner.isCurrent && viewer.stillOwnsCurrentContext(core: .shared) && Self.viewerReady
+            && savedOrderProof?.isCurrent != false
     }
 
     func matches(_ current: PlaybackMeta?, episode: Int, source: Int) -> Bool {
@@ -160,13 +164,15 @@ struct PlayerBrowseMenu {
     mutating func restoreRemoteSelection(from previous: Self) -> Bool {
         guard remote, previous.remote, previous.meta == meta,
               policy.restoreRemoteSelection(from: previous.policy) else { return false }
-        if !previous.loading {
+        if !previous.loading || !previous.collection.isEmpty {
+            guard previous.savedOrderProof?.revalidate() != false else { return false }
+            savedOrderProof = previous.savedOrderProof
             similar = previous.similar
             collection = previous.collection
             collectionTitle = previous.collectionTitle
             currentMovieID = previous.currentMovieID
             imdb = previous.imdb
-            loading = false
+            loading = previous.loading
         }
         return policy.focus.map(contains) ?? true
     }
@@ -234,8 +240,17 @@ struct PlayerBrowseMenu {
 
     func accessibilityID(_ cell: Cell) -> String { "\(cell.key).\(id)" }
 
-    mutating func installCollection(_ result: TMDBClient.CollectionChronology?) {
-        guard allowsTitles, meta.type == "movie", let result else { return }
+    mutating func installCollection(_ result: TMDBClient.CollectionChronology?, saved: PlayerSavedOrder?) {
+        guard allowsTitles, meta.type == "movie", collection.isEmpty else { return }
+        if let saved, saved.proof.isCurrent {
+            savedOrderProof = saved.proof
+            collectionTitle = saved.name
+            currentMovieID = saved.currentMovieID
+            collection = saved.movies
+            seedRemoteFocus()
+            return
+        }
+        guard let result else { return }
         let id = "tmdb:\(result.currentTMDBID)"
         let titles = result.collection.parts.filter { $0.type == "movie" && PlayerBrowsePolicy.publicID($0.id, type: $0.type) }
         guard titles.count > 1, titles.contains(where: { $0.id == id }) else { return }
@@ -248,7 +263,7 @@ struct PlayerBrowseMenu {
     mutating func installSimilar(_ items: [MetaPreview]) {
         var seen = Set([meta.libraryId, currentMovieID, imdb].compactMap { $0 })
         seen.formUnion(collection.map(\.id))
-        similar = PlayerBrowsePolicy.related(items, excluding: seen)
+        similar = PlayerBrowsePolicy.related(items, excluding: seen, type: meta.type)
         loading = false
         seedRemoteFocus()
     }
@@ -275,8 +290,11 @@ struct PlayerBrowseMenu {
             return episode.id == policy.current ? .current : .episode(episode.id)
         case .collection, .related:
             guard let title = title(cell) else { return nil }
+            let proof = cell.row == .collection ? savedOrderProof : nil
+            guard proof?.revalidate() != false else { return nil }
             if title.id == currentMovieID { return .current }
-            return .title(PlayerTitleRequest(title: title, viewer: viewer, owner: owner))
+            return .title(PlayerTitleRequest(title: title, viewer: viewer, owner: owner,
+                                             savedOrder: proof?.authority))
         }
     }
 }

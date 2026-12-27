@@ -271,7 +271,8 @@ fun PlayerScreen(
     onSwitchSource: (suspend (source: StreamSource, playAdmission: (() -> Boolean)?, automatic: Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
     /// Resolve the chosen episode's best source without tearing down the healthy engine, exactly like
     /// [onSwitchSource]. Null keeps the episode picker inert (no resolver wired).
-    onSwitchEpisode: (suspend (episodeId: String, playAdmission: (() -> Boolean)?, automatic: Boolean, advance: Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
+    onSwitchEpisode: (suspend (episodeId: String, playAdmission: (() -> Boolean)?, automatic: Boolean,
+        advance: Boolean, requestCurrent: () -> Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
     /// Fired when an episode switch is ACCEPTED, so the host can advance its own history identity (a new
     /// engine playback session for the new episode) even when the replacement Playable is value-equal.
     onEpisodeSwitched: (Playable, acceptedRevision: Long, automatic: Boolean) -> Unit = { _, _, _ -> },
@@ -1390,6 +1391,7 @@ fun PlayerScreen(
     LaunchedEffect(pendingEpisodeSwitch?.authority) {
         val pending = pendingEpisodeSwitch ?: return@LaunchedEffect
         val resolver = currentOnSwitchEpisode
+        val outgoingRevision = sourceSwitchState.revision
         val playAdmission: (() -> Boolean)? = if (pending.automatic || pending.retry) null else {
             { sourceSwitchCoordinator.isCurrent(pending.authority) && pending.providerGesture?.invoke() == true }
         }
@@ -1397,8 +1399,11 @@ fun PlayerScreen(
             coordinator = sourceSwitchCoordinator,
             pending = pending,
             resolver = { episode ->
-                resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry, pending.advance)
-                    ?: Result.failure(IllegalStateException())
+                resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry, pending.advance) {
+                    !playerExitRequested && !sourceSwitchState.playable.serverAccessEnded() &&
+                        sourceSwitchCoordinator.isCurrent(pending.authority) &&
+                        sourceSwitchState.pendingEpisodeSwitch === pending && sourceSwitchState.revision == outgoingRevision
+                } ?: Result.failure(IllegalStateException())
             },
             currentState = { sourceSwitchState },
             publishState = { accepted, acknowledgePublished ->

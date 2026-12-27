@@ -2891,6 +2891,7 @@ struct PlayerScreen: View {
     @State private var deferredEpisodeSourceHydration: (meta: PlaybackMeta, owner: EpisodeSourceOwner)?
     @State private var episodeSourceHydrationGeneration = UUID()
     @State private var nextEpisodePreparationTask: Task<Void, Never>?
+    @State private var nextSourceJoin: EpisodeSourceJoin?
     @State private var nextEpisodePreparationGeneration = 0
     @State private var nextEpisodeAttemptPolicy = PreparedEpisodeAttemptPolicy()
     @State private var showShare = false             // system share sheet
@@ -3406,6 +3407,10 @@ struct PlayerScreen: View {
         playerSceneBase
         .task(id: jellyfinWatchLoad) { await syncJellyfinWatchIfNeeded() }
         .onValueChange(of: watchPartyScenePhase) { phase in
+            if phase != .active {
+                if let target = nextSourceJoin?.withdraw() { presentStillWatching(pendingNext: target) }
+                nextSourceJoin?.cancel()
+            }
             watchPartyPanelModel?.setChatForeground(phase == .active)
             if phase == .active { restoreWatchPartyPlayer() }
         }
@@ -5254,6 +5259,7 @@ struct PlayerScreen: View {
                         seekBy: { delta in
                             AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
                             guard delta.isFinite, currentTime.isFinite else { return }
+                            nextSourceJoin?.withdraw()
                             if handleDeferredResumeUserSeek(.relative(delta)) {
                                 pendingPlayerStep = nil
                                 publishWatchPartyControl("seek", position: currentTime)
@@ -5275,6 +5281,7 @@ struct PlayerScreen: View {
                             AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
                             guard position.isFinite else { return }
                             pendingPlayerStep = nil
+                            nextSourceJoin?.withdraw()
                             if handleDeferredResumeUserSeek(.absolute(position)) {
                                 publishWatchPartyControl("seek", position: currentTime)
                                 return
@@ -5771,6 +5778,8 @@ struct PlayerScreen: View {
             // with empty creds. Fired for the finishing episode before any in-place advance opens a new session.
             if !effectivelyLive, let m = curMeta, !holdsSeekProgress(loadToken) { ScrobbleCoordinator.shared.playbackStopped(m, position: max(currentTime, suppressedResumeFloor ?? 0), duration: historyDuration, sessionToken: playbackSessionID) }
             if completionOnly { return }
+            // An interruption can park Next before the outgoing EOF or pause event arrives.
+            if stillWatchingPrompt && pendingStillWatchingEpisodeId != nil { return }
             if sleepAtEpisodeEnd {
                 // Sleep timer set to "End of episode": this one finished, so stop here. Do NOT auto-advance,
                 // and do NOT finishedWatching (that would clear the whole series from Continue Watching).
@@ -7297,6 +7306,7 @@ struct PlayerScreen: View {
     }
 
     private func viewerPause() {
+        nextSourceJoin?.withdraw()
         repeatedBuffering.reset()
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
         if googleCast.state.owned { googleCast.setPaused(true); return }
@@ -10688,6 +10698,7 @@ struct PlayerScreen: View {
     /// until the incoming file's first frame commits it. `curMeta` still names the outgoing episode for that
     /// whole window, so next-episode preparation must not run from it.
     private var episodeAdvanceInFlightTarget: String? {
+        if let flight = nextSourceJoin, flight.isWaiting { return flight.episodeID }
         if let pending = pendingAdvance { return pending.meta.videoId }
         // The resolution owner outlives a successful admission, so it is not itself an in-flight signal.
         if switchingEpisode || episodeResolveGeneration != nil {
@@ -10802,6 +10813,7 @@ struct PlayerScreen: View {
     /// minutes old. A refresh keeps the same source: the old value stays retained until a same-source re-warm
     /// succeeds, and a definite HTTP error on that re-warm drops it so the advance resolves cold.
     private func warmNextIfNeeded() {
+        guard nextSourceJoin?.isWaiting != true else { return }
         guard downloadedPlayback == nil else { return }
         guard let warm = warmNextEpisode, canNextEpisode, let i = episodeIndex else { return }
         let nextID = allEpisodeRefs[i + 1].id
@@ -10879,10 +10891,35 @@ struct PlayerScreen: View {
         )
         // A refresh re-warms the value the viewer will advance into; it never selects a source again.
         let retained = attempt.refreshesReadyValue ? preparedEpisode : nil
+        nextSourceJoin?.cancel()
+        let sourceJoin: EpisodeSourceJoin?
+        if !attempt.refreshesReadyValue && preparedEpisode == nil {
+            let viewer = playbackMutationTarget, session = playbackSessionID
+            let original = curMeta, route = curURL, load = coordinator.player?.activeLoadToken
+            let source = sourceSwitchGeneration, episode = episodeSwitchGeneration, retry = resumeRetryGeneration
+            sourceJoin = EpisodeSourceJoin(episodeID: nextID, generation: generation,
+                                           sourceDeadline: request.deadline) { [weak player = coordinator.player] in
+                guard let player, let load, coordinator.player === player, player.activeLoadToken == load,
+                      committedLoadToken == load, !playbackExited, !castOwnsPlayback, !loadFailed,
+                      !switchingEpisode, pendingAdvance == nil, downloadedPlayback == nil,
+                      playbackSessionID == session, curMeta == original, curURL == route,
+                      sourceSwitchGeneration == source, episodeSwitchGeneration == episode,
+                      resumeRetryGeneration == retry, nextEpisodePreparationGeneration == generation,
+                      viewer == playbackMutationTarget, viewer.stillOwnsCurrentContext(core: core),
+                      sourceOwner.isCurrent, SeriesSourceSticky.admits(choice), seriesStickyKey.map({ SeriesSourceSticky.currentSnapshot(for: $0) }) == choice,
+                      ownsWatchedRelease else { return false }
+                return WatchedRelease.isSuccessor(
+                    nextID, after: curMeta?.videoId, in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) },
+                    releaseDate: automaticReleaseDate(nextID)
+                )
+            }
+        } else { sourceJoin = nil }
+        nextSourceJoin = sourceJoin
         let rewarm = rewarmNextEpisode
         preparingEpisodeID = nextID
         DiagnosticsLog.log("binge", "next prepare trigger target=\(VXProbeRedaction.identityToken(nextID)) generation=\(generation) attempt=\(attempt.sequence) credits=\(attempt.nearCredits ? "Y" : "N") refresh=\(attempt.refreshesReadyValue ? "Y" : "N")")
         nextEpisodePreparationTask = Task { @MainActor in
+            defer { sourceJoin?.finish() }
             guard sourceOwner.isCurrent, SeriesSourceSticky.admits(choice), episodeHasAired(nextID) else {
                 if generation == nextEpisodePreparationGeneration, preparingEpisodeID == nextID {
                     invalidatePreparedEpisode(reason: "source owner retired before preparation")
@@ -10902,7 +10939,9 @@ struct PlayerScreen: View {
                 result = rewarmOutcome?.refreshed
             } else {
                 result = await SeriesSourceSticky.$resolvingChoice.withValue(choice) {
-                    await warm(request)
+                    await EpisodeSourceJoin.$current.withValue(sourceJoin) {
+                        await warm(request)
+                    }
                 }
             }
             guard sourceOwner.isCurrent, preparingEpisodeID == nextID,
@@ -11040,6 +11079,8 @@ struct PlayerScreen: View {
             )
             preparedEpisode?.preparedRemux?.abandon(reason: "different episode requested")
         }
+        nextSourceJoin?.cancel()
+        nextSourceJoin = nil
         nextEpisodePreparationGeneration &+= 1
         nextEpisodePreparationTask?.cancel()
         nextEpisodePreparationTask = nil
@@ -11117,6 +11158,8 @@ struct PlayerScreen: View {
         nextVideo.invalidate()
         // Every in-session reason (source, audio, continuity, owner change) also retires the persisted pick.
         if !keepPersistedPick { removePersistedPreparedPick() }
+        nextSourceJoin?.cancel()
+        nextSourceJoin = nil
         nextEpisodePreparationGeneration &+= 1
         nextEpisodePreparationTask?.cancel()
         nextEpisodePreparationTask = nil
@@ -11222,6 +11265,7 @@ struct PlayerScreen: View {
     }
 
     private func invalidateEpisodeResolution() {
+        nextSourceJoin?.cancel()
         clearPendingManualEpisodeNavigation(reason: "episode resolution cancelled")
         episodeResolutionTask?.cancel()
         episodeResolutionDeadlineTask?.cancel()
@@ -11317,7 +11361,8 @@ struct PlayerScreen: View {
     /// chrome stays put and only the video reloads, the same feel as an in-player source switch.
     @discardableResult
     private func goToEpisode(_ videoId: String, autoAdvance: Bool = false,
-                             origin: EpisodeResolutionBudget.Origin? = nil) -> Bool {
+                             origin: EpisodeResolutionBudget.Origin? = nil,
+                             inheritedBudget: EpisodeResolutionBudget? = nil) -> Bool {
         guard downloadedPlayback == nil else { return false }
         // Between taking the preload and issuing the load there is no pendingAdvance yet.
         // Play Now and EOF can both arrive in that window. Keep the original task and deadline.
@@ -11336,7 +11381,9 @@ struct PlayerScreen: View {
         // Another episode reached in place is a binge pick; a retry or audio restart of this one keeps its scope.
         let advancesEpisode = videoId != curMeta?.videoId
         episodeInventoryUnavailable = false
-        playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
+        if inheritedBudget == nil, nextSourceJoin?.isWaiting != true || nextSourceJoin?.episodeID != videoId {
+            playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
+        }
         cancelDirectResumeInventoryRefresh()
         clearPendingManualEpisodeNavigation(reason: "episode replacement")
         let refreshedMetadata = loadedSeriesVideoMetadata.first { $0.id == videoId }
@@ -11367,6 +11414,23 @@ struct PlayerScreen: View {
                 "binge",
                 "episode reentry ignored target=\(VXProbeRedaction.identityToken(videoId)); retained preparation preserved"
             )
+            return true
+        }
+        let resolutionBudget = inheritedBudget ?? EpisodeResolutionBudget(episodeID: videoId,
+            origin: origin ?? (autoAdvance ? .automatic : .manual), now: ProcessInfo.processInfo.systemUptime)
+        if inheritedBudget == nil, watchPartyScenePhase == .active,
+           resolutionBudget.origin == .manual || resolutionBudget.origin == .automatic,
+           let flight = nextSourceJoin,
+           flight.isWaiting || (preparedEpisode == nil && preparingEpisodeID == videoId && nextEpisodePreparationTask?.isCancelled == false),
+           flight.join(episodeID: videoId, generation: nextEpisodePreparationGeneration,
+                       startedAt: resolutionBudget.startedAt, admissionDeadline: resolutionBudget.admissionDeadline,
+                       resume: { [weak flight] in
+               guard let flight, nextSourceJoin === flight,
+                     loadedSeriesVideoMetadata.first(where: { $0.id == videoId }) == refreshedMetadata,
+                     resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return }
+               _ = goToEpisode(videoId, autoAdvance: autoAdvance, origin: origin,
+                                 inheritedBudget: resolutionBudget)
+           }) {
             return true
         }
         // Keep this through nil results, duplicate outgoing files and rejected player commands.
@@ -11419,8 +11483,6 @@ struct PlayerScreen: View {
             sourceGeneration: mediaGeneration,
             videoID: videoId
         )
-        let resolutionBudget = EpisodeResolutionBudget(episodeID: videoId,
-            origin: origin ?? (autoAdvance ? .automatic : .manual), now: ProcessInfo.processInfo.systemUptime)
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         let sourceReceipt = EpisodeSourceReceipt(videoID: videoId, owner: sourceOwner)
         armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget)
@@ -12715,6 +12777,7 @@ struct PlayerScreen: View {
     /// A9: single logged choke point for a seek so the exportable trail shows every jump (reason, from, to,
     /// duration). maybeResume / nudgeResume and the automatic-skip path log their own dedicated lines.
     private func issueSeek(to target: Double, reason: String) {
+        if target.isFinite && reason != "automatic-skip" { nextSourceJoin?.withdraw() }
         pendingPlayerStep = nil
         #if VORTX_AETHER_ENGINE
         let handlerStart = DispatchTime.now().uptimeNanoseconds
@@ -12768,6 +12831,7 @@ struct PlayerScreen: View {
     }
 
     private func seekBy(_ delta: Double) {
+        if delta.isFinite && currentTime.isFinite { nextSourceJoin?.withdraw() }
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
         if googleCast.state.owned { pendingPlayerStep = nil; googleCast.seek(by: delta); return }
         #endif
@@ -12847,7 +12911,10 @@ struct PlayerScreen: View {
                 thumbnails: scrubThumbnails,
                 onScrubChanged: { showScrubPreview(at: $0) },
                 onEditingChanged: { editing in
-                    if editing { watchedDwell.reset() }
+                    if editing {
+                        nextSourceJoin?.withdraw()
+                        watchedDwell.reset()
+                    }
                     scrubbing = editing
                     if editing {
                         scrubTarget = currentTime; hideTask?.cancel(); hideTask = nil
@@ -13467,6 +13534,7 @@ struct PlayerScreen: View {
     /// Otherwise the old five-second automatic seek would still jump to EOF behind the dismissed band.
     private func watchCredits() {
         guard hasStartedPlaying, !loadFailed else { return }
+        nextSourceJoin?.withdraw()
         if let segment = currentSkip, segment.kind == .credits {
             AutoSkipCountdownPolicy.cancel(state: &autoSkipCountdown, segment: segment)
         }

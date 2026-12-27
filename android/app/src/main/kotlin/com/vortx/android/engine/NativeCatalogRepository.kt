@@ -1480,7 +1480,55 @@ internal class NativeCatalogRepository(
 
     override suspend fun meta(type: MediaType, id: String): Result<MetaDetail> = liveMeta(type, id, null)
 
-    internal suspend fun liveMeta(type: MediaType, id: String, station: LiveStationSelection?): Result<MetaDetail> {
+    // Only the opening screen receives this one-use proof. A copy, cached preview or
+    // another screen cannot spend it, and it never becomes a source or account receipt.
+    internal class SeriesOpening(val clock: TimeSource = TimeSource.Monotonic) {
+        internal val proof = java.util.concurrent.atomic.AtomicReference<SeriesProof?>()
+    }
+
+    internal class SeriesProof(
+        val shown: MetaDetail, val session: VortxNativeSession, val owner: VortxNativeOwner,
+        val mount: PlaybackOwnerToken, val ticket: java.util.UUID, val request: VortxResourceRequest,
+        val addons: List<VortxResourceAddon>, val page: VortxResourceSnapshot, val received: kotlin.time.TimeMark,
+        val foreground: Long, val update: Long,
+    )
+
+    private fun ordinarySeriesOwner(read: VortxNativeRead) = !parental(read) &&
+        read.owner.profileID == read.owner.scope.ownerProfileID &&
+        profile(read).optJSONObject("account")?.optString("kind") in setOf("local_only", "shared", "own") &&
+        read.state.optJSONObject("websiteProfileEditPending")?.optJSONArray("events")?.length() == 0 &&
+        read.state.optJSONObject("websiteAddonEditPending")?.optJSONArray("events")?.length() == 0
+
+    private fun publicSeriesMetadata(page: VortxResourceSnapshot, addons: List<VortxResourceAddon>): VortxResourceAddon? {
+        val group = page.groups.singleOrNull() ?: return null
+        val winner = addons.singleOrNull { it.id == group.addonId } ?: return null
+        if (winner.transportUrl != "https://v3-cinemeta.strem.io/manifest.json" ||
+            page.sourceUrls != mapOf(winner.id to winner.transportUrl)) return null
+        if ((group.contentBytes ?: return null) > 512 * 1024L) return null
+        // Do not let a different metadata provider take the winner's precedence.
+        if (addons.any { other ->
+                if (other == winner) false else {
+                    val resources = other.manifestJson?.let(::JSONObject)?.optJSONArray("resources") ?: return@any true
+                    (0 until resources.length()).any { i ->
+                        val entry = resources.opt(i)
+                        (entry as? String ?: (entry as? JSONObject)?.optString("name")).let { it.isNullOrBlank() || it == "meta" }
+                    }
+                }
+            }) return null
+        val raw = group.items(page.request.resource).singleOrNull() ?: return null
+        fun eligible(item: JSONObject) = !item.liveOrScheduled() && !item.optBoolean("live") &&
+            !item.has("streams") && !item.has("stream") && !item.has("url") &&
+            !item.optBoolean("draft") && !item.optBoolean("isDraft") && !item.optBoolean("private")
+        val videos = raw.optJSONArray("videos") ?: return null
+        if (!eligible(raw) || videos.length() == 0 || (0 until videos.length()).any {
+                videos.optJSONObject(it)?.let(::eligible) != true
+            }) return null
+        return winner
+    }
+
+    internal suspend fun liveMeta(type: MediaType, id: String, station: LiveStationSelection?,
+                                  opening: SeriesOpening? = null): Result<MetaDetail> {
+        opening?.proof?.set(null)
         val started = TimeSource.Monotonic.markNow()
         val mount = PlaybackOwnerEpoch.capture()
         return attempt {
@@ -1491,6 +1539,8 @@ internal class NativeCatalogRepository(
             val request = VortxResourceRequest(VortxResourceRequest.Resource.META, type.id, id)
             val caller = currentCoroutineContext()
             var primary: MetaDetail? = null
+            var winningPage: VortxResourceSnapshot? = null
+            var received: kotlin.time.TimeMark? = null
             var firstAt = 0L
             var eligible = false
             var choices = emptyList<Episode>()
@@ -1533,6 +1583,8 @@ internal class NativeCatalogRepository(
                             appliedAddonOrder = emptyList()) ?: return@publish
                         check(detail.id == id && detail.type == type) { "Native metadata identity mismatch" }
                         primary = detail
+                        winningPage = page
+                        received = opening?.clock?.markNow()
                         firstAt = started.elapsedNow().inWholeMilliseconds
                         eligible = mount != null && type == MediaType.SERIES && detail.videos.isEmpty() &&
                             allowed.groups.singleOrNull()?.items(request.resource)?.singleOrNull()?.let {
@@ -1557,6 +1609,19 @@ internal class NativeCatalogRepository(
                 caller.ensureActive()
                 check(stationCurrent() && sessionProvider() === session && stillAllowed()) { "Metadata approval retired" }
                 if (station?.exclusive != true) synchronized(this@NativeCatalogRepository) { detailCache[type to id] = read.owner to detail }
+                val receipt = winningPage
+                if (opening != null && station == null && type == MediaType.SERIES && mount != null &&
+                    CanonicalContentIdentity.imdb(id) == id && detail.videos.isNotEmpty() && choices.isEmpty() &&
+                    receipt?.request == request && lastPages.any { it === receipt } &&
+                    ordinarySeriesOwner(read) && ordinarySeriesOwner(latest) && PlaybackOwnerEpoch.isCurrent(mount)) {
+                    // Keep a bounded reference under the session lock. Parse only if the first
+                    // source request can use it, off the lock and after its pool/indexer checks.
+                    val length = receipt.groups.singleOrNull()?.contentJson?.length
+                    if (length != null && length <= 512 * 1024) {
+                        opening.proof.set(SeriesProof(result, session, owner, mount, ticket, request, addons,
+                            receipt, checkNotNull(received), downloadSourceRevision.get(), session.updates.value))
+                    }
+                }
                 val approved = choices
                 if (approved.isEmpty() || mount == null) result else result.withEpisodeChoices {
                     if (PlaybackOwnerEpoch.isCurrent(mount) && session.retainsMetaTicket(owner, ticket) && stillAllowed())
@@ -1868,7 +1933,22 @@ internal class NativeCatalogRepository(
         }
     }
 
+    internal fun initialSeriesStreams(detail: MetaDetail, episodeId: String, profileId: String, opening: SeriesOpening,
+                                      forceRefresh: Boolean = false): Flow<StreamLoadUpdate> = flow {
+        val proof = opening.proof.getAndSet(null)
+        val context = sourceContext(MediaType.SERIES, detail.id, episodeId, null, prepared = false)
+        val episode = detail.videos.singleOrNull { it.id == episodeId }
+        val carried = proof?.takeIf {
+            !forceRefresh && it.shown === detail && profileId == it.owner.profileID &&
+                episode != null && episode.hasExplicitSeason && episode.hasExplicitEpisode && episode.mayAutoAdvance() &&
+                CanonicalContentIdentity.imdb(detail.id, episode.season, episode.episode) == episodeId &&
+                detail.videos.count { it.season == episode.season && it.episode == episode.episode } == 1
+        }
+        sourceUpdates(context, opening = carried).collect { emit(it) }
+    }.flowOn(Dispatchers.IO)
+
     private fun sourceUpdates(context: SourceContext, shown: MetaDetail? = null,
+                              opening: SeriesProof? = null,
                               wantedAddon: String? = null, movieDetail: CompletableDeferred<MetaDetail?>? = null,
                               movieReady: MovieReady? = null): Flow<StreamLoadUpdate> = flow {
         synchronized(this@NativeCatalogRepository) {
@@ -1890,7 +1970,21 @@ internal class NativeCatalogRepository(
         // Keep a configured slot even while an earlier installation is still responding.
         val addonSlots = addons.withIndex().associate { it.value.transportUrl to it.index }
         val sourceBatch = VortxResourceProjection.SourceBatch(metaRequest, stream, addons, foregroundMovie, preferredVideo)
-        val legs = addons.map { NativeProviderLeg(metaRequest, it) } + addons.map(sourceBatch::streamLeg)
+        // Only elide the read. Never inject another slot's page into a fresh source
+        // receipt, provider budget, embedded-stream projection, indexer or pool.
+        fun SeriesProof.currentOpening() = foreground == downloadSourceRevision.get() &&
+            update == session.updates.value && PlaybackOwnerEpoch.isCurrent(mount) &&
+            received.elapsedNow().inWholeMilliseconds in 0L..999L &&
+            context.isCurrent() && session.retainsMetaTicket(owner, ticket)
+        val skip = opening?.takeIf {
+            indexerScope == null && context.isPoolRetired() && it.session === session &&
+                it.owner == read.owner && it.request == metaRequest && it.addons == addons &&
+                ordinarySeriesOwner(read) && it.currentOpening()
+        }?.let { proof ->
+            try { publicSeriesMetadata(proof.page, addons)?.takeIf { proof.currentOpening() } }
+            catch (_: org.json.JSONException) { null }
+        }
+        val legs = addons.filterNot { it == skip }.map { NativeProviderLeg(metaRequest, it) } + addons.map(sourceBatch::streamLeg)
         val coroutine = currentCoroutineContext()
         // Capture once on the request's IO lane, before issuing resource requests. Never
         // substitute a newer permission during partial updates of this same selection.

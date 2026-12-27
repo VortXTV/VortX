@@ -1377,6 +1377,8 @@ struct CoreContinueWatchingRow: View {
         )
         let usesSeriesLifecycle = EpisodePlaybackIdentity.usesSeriesLifecycle(type: entry.type)
         let startsUpNext = upNextLock != nil
+        let selectionEpoch = ContinueWatchingPreferences.selectionEpoch
+        let credential = CredentialScopeRegistry.shared.capture()
         // This action may have been captured while rendering a card long before the actual tap.
         func ownsRememberedRequest() -> Bool {
             startsUpNext || LastStreamStore.entry(for: item.id, profileID: pid) == entry
@@ -1460,6 +1462,28 @@ struct CoreContinueWatchingRow: View {
                 )
                 return
             }
+            @MainActor func launchIsCurrent() -> Bool {
+                !Task.isCancelled && continueWatchingRequestID == requestID
+                    && presenter.requestGeneration == presentation && presenter.request == nil
+                    && profiles.activeID == pid && ContinueWatchingPreferences.selectionEpoch == selectionEpoch
+                    && CredentialScopeRegistry.shared.isCurrent(credential)
+                    && upNextStartIsCurrent(upNextLock)
+                    && intent?.isCurrent(core: core, profiles: profiles) != false
+                    && (traktSessionID == nil || TraktAuth.storedSessionID == traktSessionID)
+            }
+            @MainActor func launchEpisodes(requirePreparedRow: Bool) async -> [CoreVideo]? {
+                guard usesSeriesLifecycle else { return [] }
+                let proof = requirePreparedRow
+                    ? EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).watchedRelease(preparedChoice) : nil
+                return await bridge.awaitCWLaunchEpisodes(for: item.id, isCurrent: launchIsCurrent, sourceReady: {
+                    guard requirePreparedRow else { return true }
+                    let groups = bridge.streamGroups(forStreamId: entry.videoId)
+                    guard let exact = proof?.preparedRow(in: groups, url: resolvedURL, season: entry.season, episode: entry.episode)
+                    else { return false }
+                    return (exact.streams.first?.requestHeaders ?? [:]) == (entry.headers ?? [:])
+                })
+            }
+            guard launchIsCurrent() else { return }
             if refreshed, let service = entry.debridService.flatMap(DebridService.init(rawValue:)),
                let hash = entry.infoHash, !hash.isEmpty {
                 // Fresh link for the SAME source: play it as an EXPLICIT pick (no silent hop) so the resume
@@ -1469,15 +1493,8 @@ struct CoreContinueWatchingRow: View {
                 let requestType = usesSeriesLifecycle ? "series" : entry.type
                 bridge.loadMeta(type: requestType, id: item.id,
                                 streamType: requestType, streamId: entry.videoId)
-                let eps = await prefetchEpisodes(bridge, itemID: item.id,
-                                                 usesSeriesLifecycle: usesSeriesLifecycle)
-                guard !Task.isCancelled, continueWatchingRequestID == requestID,
-                      presenter.requestGeneration == presentation, presenter.request == nil,
-                      upNextStartIsCurrent(upNextLock),
-                      intent?.isCurrent(core: core, profiles: profiles) != false else { return }
-                guard traktSessionID == nil
-                        || TraktAuth.storedSessionID == traktSessionID else { return }
-                guard profiles.activeID == pid, ownsRememberedRequest() else { return }
+                guard let eps = await launchEpisodes(requirePreparedRow: false),
+                      launchIsCurrent(), ownsRememberedRequest() else { return }
                 let groups = bridge.streamGroups(forStreamId: entry.videoId)
                 let source = resumeSource(entry: entry, url: resolvedURL, groups: groups,
                                           forceDirect: true)
@@ -1516,15 +1533,8 @@ struct CoreContinueWatchingRow: View {
                 bridge.loadMeta(type: requestType, id: item.id,
                                 streamType: requestType, streamId: entry.videoId)
             }
-            let eps = await prefetchEpisodes(bridge, itemID: item.id,
-                                             usesSeriesLifecycle: usesSeriesLifecycle)
-            guard !Task.isCancelled, continueWatchingRequestID == requestID,
-                  presenter.requestGeneration == presentation, presenter.request == nil,
-                  upNextStartIsCurrent(upNextLock),
-                  intent?.isCurrent(core: core, profiles: profiles) != false else { return }
-            guard traktSessionID == nil
-                    || TraktAuth.storedSessionID == traktSessionID else { return }
-            guard profiles.activeID == pid, ownsRememberedRequest() else { return }
+            guard let eps = await launchEpisodes(requirePreparedRow: startsUpNext),
+                  launchIsCurrent(), ownsRememberedRequest() else { return }
             var groups = bridge.streamGroups(forStreamId: entry.videoId)
             if startsUpNext {
                 guard isActive, detailTarget == nil, upNextStartIsCurrent(upNextLock) else { return }
@@ -1625,22 +1635,6 @@ struct CoreContinueWatchingRow: View {
         return EpisodePlaybackIdentity.boundVideoID(
             requestedVideoID: entry.videoId, bindingSucceeded: succeeded
         )
-    }
-
-    /// Direct-resume episode prefetch (mirrors iOSRootView's CW-resume prefetch): hand the player its
-    /// episode list BEFORE it mounts so auto-advance never depends on the in-player backfill race.
-    /// Bounded ~1.5s; a miss returns [] and playback starts exactly as today (the player's own loader
-    /// plus the EOF last-chance retry remain the backstop). The raw unsorted videos are byte-equivalent
-    /// to what the in-player backfill sets (loadedEpisodes = vids), the proven 0.3.11 behavior.
-    @MainActor
-    private func prefetchEpisodes(_ bridge: CoreBridge, itemID: String,
-                                  usesSeriesLifecycle: Bool) async -> [CoreVideo] {
-        guard usesSeriesLifecycle else { return [] }
-        for _ in 0 ..< 6 {
-            if let vids = bridge.metaDetails?.appleCWLaunchEpisodes(for: itemID), !vids.isEmpty { return vids }
-            try? await Task.sleep(for: .milliseconds(250))
-        }
-        return []
     }
 }
 

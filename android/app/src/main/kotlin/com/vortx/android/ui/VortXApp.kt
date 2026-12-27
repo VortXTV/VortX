@@ -1234,7 +1234,7 @@ fun VortXApp(
             // cancel its network work rather than merely fencing a stale completion.
             val preloadPolicy = remember(historyIdentity, advanceVm) { NextEpisodePreloadPolicy() }
             val preloadScope = rememberCoroutineScope()
-            val preloadTaskOwner = remember(historyIdentity, advanceVm) { NextEpisodePreloadTaskOwner(preloadScope) }
+            val preloadTaskOwner = remember(historyIdentity, advanceVm) { NextEpisodePreloadTaskOwner(preloadScope) { android.os.SystemClock.elapsedRealtime() } }
             DisposableEffect(historyIdentity, advanceVm) {
                 onDispose {
                     advanceVm?.stopNextVideo()
@@ -1359,7 +1359,7 @@ fun VortXApp(
                             (it.routeType == MediaType.MOVIE || it.routeType == MediaType.SERIES) &&
                             pendingQueueToken == null
                     }?.let { vm ->
-                        PlayerBrowseHost(vm, current = {
+                        PlayerBrowseHost(vm, owner = historyOwnerToken, current = {
                             ownsReplacement() && !retryingSource && !manualSourcePick &&
                                 pendingQueueToken == null &&
                                 historyOwnerToken != null && queueOwnerIsSelected(historyOwnerToken)
@@ -1406,13 +1406,16 @@ fun VortXApp(
                         }
                     },
                     onSwitchEpisode = advanceVm?.takeIf { it === mountedVm && !retryingSource && !manualSourcePick }?.let { vm ->
-                        { episodeId, playAdmission, automatic, advance ->
+                        { episodeId, playAdmission, automatic, advance, requestCurrent ->
                             upNext = null
-                            // A manual episode target makes the current warm irrelevant immediately.
-                            // The accepted transition re-keys the owner; a failed resolver may later
-                            // re-admit a fresh warm through the policy instead of keeping hidden I/O alive.
-                            preloadTaskOwner.cancel()
-                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance)
+                            val identity = historyIdentity
+                            val target = NextEpisodePreloadPolicy.Target(episodeId, identity.acceptedRevision)
+                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance) { remaining, publication, current ->
+                                preloadTaskOwner.handoff(preloadPolicy, target, publication, remaining) {
+                                    requestCurrent() && ownsReplacement() && historyIdentity === identity &&
+                                        !retryingSource && !manualSourcePick && current()
+                                }
+                            }
                         }
                     },
                     episodeHandoffRequest = episodeHandoffRequest,
@@ -1476,6 +1479,7 @@ fun VortXApp(
                         ) ?: return@onWarmNext prefetch
                         preloadTaskOwner.launch(
                             target = target,
+                            attempt = attempt,
                             prepare = {
                                 if (attempt.kind == NextEpisodePreloadPolicy.AttemptKind.REWARM) {
                                     vm.rewarmPreparedNextEpisode(next.id)

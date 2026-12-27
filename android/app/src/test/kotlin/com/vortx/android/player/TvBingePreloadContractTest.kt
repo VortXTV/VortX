@@ -91,6 +91,35 @@ class TvBingePreloadContractTest {
     }
 
     @Test
+    fun `TV keeps a pending preload through natural end until the acknowledged switch can claim it`() {
+        val ended = source("ui/tv/TvApp.kt").substringAfter("onEnded = {").substringBefore("onSourceFailed =")
+        val accepted = ended.substringAfter("vm.nextEpisode() != null) {").substringBefore("} else")
+        assertTrue(accepted.contains("episodeHandoffRequest = PlayerEpisodeHandoffRequest("))
+        assertFalse(accepted.contains("cancelPreload()") || accepted.contains("preloadTaskOwner.cancel()"))
+        assertTrue(ended.contains("exitPlayer()"))
+    }
+
+    @Test
+    fun `phone and TV settle only the exact admitted advance within its existing source budget`() {
+        for (path in listOf("ui/tv/TvApp.kt", "ui/VortXApp.kt")) {
+            val app = source(path)
+            val advance = app.substringAfter("onSwitchEpisode =").substringBefore("episodeHandoffRequest =")
+            assertTrue(advance.contains("preloadTaskOwner.handoff("))
+            assertTrue(advance.contains("requestCurrent() && ownsReplacement()"))
+            assertTrue(advance.contains("historyIdentity === identity"))
+            assertFalse(advance.contains("preloadTaskOwner.cancel()") || advance.contains("cancelPreload()"))
+        }
+        val vm = source("ui/viewmodel/DetailViewModel.kt").substringAfter("suspend fun resolveEpisodeSwitch(")
+            .substringBefore("private fun preparedEpisodeResolution(")
+        assertTrue(vm.contains("selection != null && nextEpisode()?.id == episodeId && !hasPreparedNextEpisode(episodeId)"))
+        assertTrue(vm.contains("preparedEpisodeSlot.accepts(pending)"))
+        val budget = vm.indexOf("val budget = episodeBudget()")
+        val settle = vm.indexOf("settleWarm(budget.sourceRemainingMs()")
+        val claim = vm.indexOf("preparedEpisodeSlot.claim(target.id)")
+        assertTrue(budget >= 0 && budget < settle && settle < claim && claim < vm.indexOf("startSourceLoad(target.id"))
+    }
+
+    @Test
     fun `both hosts cancel source warm scheduling before and after manual resolve`() {
         for (path in listOf("ui/tv/TvApp.kt", "ui/VortXApp.kt")) {
             val app = source(path)

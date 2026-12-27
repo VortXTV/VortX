@@ -275,6 +275,8 @@ final class iOSNextEpisodePreparer: ObservableObject {
         guard let best = candidates.first, admitted(), let selection = EpisodePreparationSelection(best) else { return nil }
         let url = selection.url
         let canWarm = selection.speculativeURL == url
+        // Even a future authorized range read or remux must never hold a Next command.
+        if canWarm { EpisodeSourceJoin.current?.finish() }
         let signature = StreamRanking.signature(best)
         let dolbyVision = StreamRanking.isDolbyVision(signature)
         let remuxMode = canWarm ? VortXPreparedRemuxCallerPolicy.mode(avPlayerActive: request.prepareLocalAVPlayerRemux,

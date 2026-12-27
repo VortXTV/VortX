@@ -10,6 +10,7 @@ import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlayerSourceSwitchCommitGate
 import com.vortx.android.player.PlayerSourceSwitchResolution
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
@@ -120,7 +121,13 @@ internal class PreparedEpisodeSlot<C : Any>(
         PreparedTransportProbe.probe(url, userAgent, TRANSPORT_PROBE_BYTES, TRANSPORT_PROBE_TIMEOUT_MS)
     },
 ) {
-    data class Ticket<C>(val generation: Long, val capture: C)
+    data class Ticket<C>(val generation: Long, val capture: C) {
+        val publication = CompletableDeferred<Unit>()
+    }
+
+    @Synchronized fun pendingTicket(): Ticket<C>? =
+        active?.takeIf { readyAt == null && !it.publication.isCompleted && accepts(it) }
+
     /** [transport] is the final URL the ready value's probe captured, if any; the claimer decides whether to open it. */
     data class Claim<C>(val ticket: Ticket<C>, val episode: PreparedEpisode, val transport: PreparedTransport? = null)
     /** A read of the ready value for the next episode's prefetch arm; the value stays in the slot. */
@@ -302,6 +309,7 @@ internal class PreparedEpisodeSlot<C : Any>(
                 }
             } == true
             if (retained) produced?.let { value ->
+                ticket.publication.complete(Unit)
                 try {
                     captureTransport(value)
                 } catch (cancelled: CancellationException) {

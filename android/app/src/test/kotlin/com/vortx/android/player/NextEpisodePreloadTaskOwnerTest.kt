@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -14,11 +15,113 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.advanceTimeBy
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NextEpisodePreloadTaskOwnerTest {
     private val target = NextEpisodePreloadPolicy.Target("episode-2", generation = 1L)
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun `failed warm and exhausted budgets fall back once without restarting the clock`() = kotlinx.coroutines.test.runTest {
+        for ((sourceBudget, attemptBudget, expected) in listOf(
+            Triple(5_000L, 5_000L, 75L), Triple(40L, 5_000L, 40L), Triple(5_000L, 30L, 30L),
+            Triple(5_000L, 5_000L, 350L),
+        )) {
+            val owner = NextEpisodePreloadTaskOwner(this) { testScheduler.currentTime }
+            val policy = NextEpisodePreloadPolicy()
+            val start = testScheduler.currentTime
+            val attempt = requireNotNull(policy.evaluate(target, 400_000, 1_000_000, start, attemptBudget))
+            var attempts = 0
+            var stopped = false
+            owner.launch(target, prepare = {
+                attempts++
+                try { delay(if (expected == 350L) 5_000L else 75L); false } finally { stopped = true }
+            }, onComplete = { policy.complete(attempt, it, testScheduler.currentTime) }, attempt = attempt)
+            runCurrent()
+            assertTrue(owner.handoff(policy, target, CompletableDeferred(), sourceBudget) { true })
+            runCurrent()
+            assertEquals(expected, testScheduler.currentTime - start)
+            assertEquals(1, attempts)
+            assertTrue(stopped)
+            assertTrue(policy.activeAttempt == null)
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun `Back and owner changes abort the handoff and cannot cancel a newer lease`() = kotlinx.coroutines.test.runTest {
+        for (scenario in listOf("back", "caller cancelled", "admission lost", "same target", "new revision")) {
+            val owner = NextEpisodePreloadTaskOwner(this) { testScheduler.currentTime }
+            val policy = NextEpisodePreloadPolicy()
+            val publication = CompletableDeferred<Unit>()
+            var admitted = true
+            var replacementReady = false
+            fun start(next: NextEpisodePreloadPolicy.Target, replacement: Boolean) {
+                val attempt = requireNotNull(policy.evaluate(next, 400_000, 1_000_000, testScheduler.currentTime))
+                owner.launch(next, prepare = { delay(200); true }, onComplete = {
+                    policy.complete(attempt, it, testScheduler.currentTime)
+                    if (replacement) replacementReady = it
+                }, attempt = attempt)
+            }
+            start(target, false)
+            runCurrent()
+            val switch = async { owner.handoff(policy, target, publication, 20_000) { admitted } }
+            runCurrent()
+            assertFalse(switch.isCompleted)
+            when (scenario) {
+                "back" -> owner.cancel()
+                "caller cancelled" -> switch.cancel()
+                "admission lost" -> { admitted = false; publication.complete(Unit) }
+                else -> {
+                    policy.invalidate()
+                    start(if (scenario == "same target") target else target.copy(generation = 2), true)
+                }
+            }
+            runCurrent()
+            assertTrue(scenario, switch.isCompleted)
+            if (!switch.isCancelled) assertFalse(scenario, switch.await())
+            advanceTimeBy(200)
+            runCurrent()
+            assertEquals(scenario, scenario == "same target" || scenario == "new revision", replacementReady)
+            owner.cancel()
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun `already ready rewarm expired manual and unrelated targets never wait`() = kotlinx.coroutines.test.runTest {
+        for (scenario in listOf("finished", "producer stopped", "ready", "rewarm", "expired", "manual", "other episode", "old revision")) {
+            var now = 0L
+            val owner = NextEpisodePreloadTaskOwner(this) { now }
+            val policy = NextEpisodePreloadPolicy()
+            var attempt = requireNotNull(policy.evaluate(target, 400_000, 1_000_000, now))
+            if (scenario == "rewarm") {
+                policy.complete(attempt, true, now)
+                now = 300_000
+                attempt = requireNotNull(policy.evaluate(target, 910_000, 1_000_000, now,
+                    retained = NextEpisodePreloadPolicy.Retained.TRANSPORT))
+                assertEquals(NextEpisodePreloadPolicy.AttemptKind.REWARM, attempt.kind)
+            }
+            val publication = CompletableDeferred<Unit>()
+            if (scenario == "ready") publication.complete(Unit)
+            owner.launch(target, prepare = {
+                if (scenario == "producer stopped") throw CancellationException("Producer stopped")
+                if (scenario != "finished") delay(2_000)
+                true
+            }, onComplete = { policy.complete(attempt, it, now) }, attempt = attempt)
+            runCurrent()
+            if (scenario == "expired") now = attempt.deadlineMs
+            val requested = when (scenario) {
+                "other episode" -> target.copy(episodeId = "episode-4")
+                "old revision" -> target.copy(generation = 0)
+                else -> target
+            }
+            val start = testScheduler.currentTime
+            val accepted = owner.handoff(policy, requested, publication.takeUnless { scenario == "manual" }, 20_000) { true }
+            assertEquals(scenario, scenario != "old revision", accepted)
+            assertEquals(scenario, start, testScheduler.currentTime)
+            owner.cancel()
+        }
+    }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test fun `dispatch queue cannot restart an already elapsed attempt deadline`() = kotlinx.coroutines.test.runTest {

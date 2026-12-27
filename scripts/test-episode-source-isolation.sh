@@ -17,6 +17,27 @@ xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -wa
   "$episode_test_dir/MetaPreview.swift" app/SourcesShared/PlayerBrowsePolicy.swift app/Tests/PlayerBrowsePolicyTests.swift \
   -o "$episode_test_dir/player-browser"
 "$episode_test_dir/player-browser"
+# Read-only saved movie list. Compile the genuine register and authority models against the
+# existing synthetic CoreBridge up to the read/seed boundary, with no write or export APIs.
+{
+  echo 'import Foundation'
+  sed -n '/^indirect enum VortxJSON:/,/^}$/p' app/SourcesShared/VortxResourceBridge.swift
+  sed -n '/^enum VortxNativeError:/,/^}$/p' app/SourcesShared/VortxNativeRuntime.swift
+  sed -n '/^struct NativePlaylistReceiptOwner:/,/^}$/p' app/SourcesShared/NativePlaylistCloudReceiptLedger.swift
+  echo 'enum VortxNativeHostPreferences {'
+  sed -n '/^    static let maxClock:/p; /^    static func validActor(/p' app/SourcesShared/VortxNativeHostPreferences.swift
+  echo '}'
+  sed '/^    func prepareNativePlaylistExportBudget(/,$d' app/Tests/SavedPlaylistStoreHostCollaborators.swift
+  echo '    var nativePlaylistChangeRevision: UInt64 = 0'
+  echo '}'
+} > "$episode_test_dir/PlayerSavedOrderHost.swift"
+xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
+  "$episode_test_dir/MetaPreview.swift" "$episode_test_dir/PlayerSavedOrderHost.swift" \
+  app/SourcesShared/PlayerBrowsePolicy.swift app/SourcesShared/PlaybackTitleQueuePolicy.swift \
+  app/SourcesShared/VortxNativeHostFieldMutation.swift app/SourcesShared/VortxNativePlaylist.swift \
+  app/SourcesShared/PlayerSavedOrder.swift app/Tests/PlayerSavedOrderTests.swift \
+  -o "$episode_test_dir/player-saved-order"
+"$episode_test_dir/player-saved-order"
 xcodebuild -version
 sw_vers -productVersion
 uname -m

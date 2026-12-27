@@ -1,10 +1,18 @@
 package com.vortx.android.player
 
+import com.vortx.android.catalog.CollectionClient
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
+import com.vortx.android.playlists.SavedMovieList
+import com.vortx.android.playlists.SavedPlaylistHandle
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -71,6 +79,117 @@ class PlayerBrowseTest {
         val dup = show.copy(videos = episodes + episodes[2])
         assertEquals(1, PlayerBrowseIndex.build(dup, "1:2", null, null).anchor)
         assertEquals(4, PlayerBrowseIndex.build(show, "3:1", null, null).anchor)
+    }
+
+    @Test fun movieCollectionIsUsableWhileOneRecommendationProviderIsPending() = runBlocking {
+        val collection = CollectionClient.MovieCollection(1, "Franchise", movies.take(2), movies.first().id)
+        val pending = CompletableDeferred<List<MetaItem>>()
+        val updates = mutableListOf<PlayerBrowseTitles>()
+        val job = launch(start = CoroutineStart.UNDISPATCHED) {
+            publishPlayerBrowseTitles(collection, setOf(movies[2].id), { true }, { updates += it }) {
+                listOf(movies[1], movies[3]) + pending.await()
+            }
+        }
+        val early = updates.toList()
+        pending.complete(listOf(movies[2], movies[4], movies[3]))
+        job.join()
+
+        val ids = setOf(movies[2].id)
+        assertEquals(listOf(PlayerBrowseTitles(collection, resolvedIds = ids)), early)
+        assertEquals(early + PlayerBrowseTitles(collection, movies.slice(3..4), false, ids), updates)
+        val film = PlayerBrowseIndex(emptyList(), null, 0)
+        val first = PlayerBrowseRows(film, early.single().collection!!.parts, emptyList())
+        val focus = first.move(first.initial(), 1, 0, null)!!
+        val loaded = PlayerBrowseRows(film, updates.last().collection!!.parts, updates.last().related)
+        assertEquals(BrowseFocus(BrowseRow.COLLECTION, movies[1].id), focus)
+        assertTrue(loaded.contains(focus))
+        assertEquals(BrowseRow.RELATED, loaded.move(focus, 0, 1, null)?.row)
+    }
+
+    @Test fun changedOwnerAndCancelledSearchCannotPublishLateRows() = runBlocking {
+        val collection = CollectionClient.MovieCollection(1, "Franchise", movies.take(2), movies.first().id)
+        val updates = mutableListOf<PlayerBrowseTitles>()
+        var current = true
+        publishPlayerBrowseTitles(collection, emptySet(), { current }, { updates += it }) {
+            current = false
+            movies
+        }
+        publishPlayerBrowseTitles(collection, emptySet(), { current }, { updates += it }) { movies }
+        assertEquals(listOf(PlayerBrowseTitles(collection)), updates)
+
+        updates.clear()
+        val job = launch {
+            publishPlayerBrowseTitles(null, emptySet(), { true }, { updates += it }) {
+                cancel()
+                movies
+            }
+        }
+        job.join()
+        assertTrue(job.isCancelled)
+        assertTrue(updates.isEmpty())
+    }
+
+    @Test fun unnamedCollectionHasAHeadingAndNamedCollectionKeepsItsTitle() {
+        val collection = CollectionClient.MovieCollection(1, "Two movies", movies.take(2), movies.first().id)
+        assertEquals("Two movies", PlayerBrowseTitles(collection).collectionHeading)
+        for (blank in listOf("", "   ")) {
+            assertEquals(CollectionClient.collectionRowTitle(""), PlayerBrowseTitles(collection.copy(name = blank)).collectionHeading)
+        }
+    }
+
+    @Test fun knownMovieAliasesAreAvailableBeforeRelatedResultsAndAfterwards() = runBlocking {
+        val imdb = movies.first().copy(id = "tt123456")
+        val group = CollectionClient.MovieCollection(1, "First films", movies.take(2), movies.first().id)
+        val list = SavedMovieList(SavedPlaylistHandle("first", Any()), "Custom",
+            listOf(imdb, movies[0], movies[4]))
+        val other = SavedMovieList(SavedPlaylistHandle("second", Any()), "Other", movies.take(2))
+        val updates = mutableListOf<PlayerBrowseTitles>()
+        publishPlayerBrowseTitles(group, setOf(imdb.id), { true }, { updates += it }) { movies }
+        assertEquals(2, updates.size)
+        for (update in updates) {
+            val aliases = update.playingAliases(imdb.id, imdb.id)
+            val result = requireNotNull(playerMovieOrder(listOf(list), aliases))
+            assertEquals(imdb.id, result.second.currentPartId)
+            assertEquals(listOf(imdb, movies[4]), result.second.parts)
+            assertNull(playerMovieOrder(listOf(list, other), aliases))
+            assertTrue(imdb.id in update.playingAliases(movies[0].id, movies[0].id))
+        }
+    }
+
+    @Test fun uniqueSavedOrderKeepsItsNameExactIdsAndCurrentMovieThroughRelatedUpdates() {
+        val alias = movies.first().copy(id = "tmdb:movie:1")
+        val list = SavedMovieList(SavedPlaylistHandle("list", Any()), "Across franchises",
+            listOf(movies[3], alias, movies[0], movies[2]))
+        val (handle, collection) = requireNotNull(playerMovieOrder(listOf(list), setOf("tmdb:1")))
+        assertSame(list.handle, handle)
+        assertEquals(alias.id, collection.currentPartId)
+        assertEquals(listOf(movies[3], alias, movies[2]), collection.parts)
+        var current = true
+        val order = PlayerSavedOrder(collection, { current }) { true }
+        val fallback = PlayerBrowseTitles(CollectionClient.MovieCollection(1, "Franchise", movies.take(2)),
+            listOf(movies[0], movies[2], movies[7]), false)
+        val early = order.overlay(PlayerBrowseTitles(), null)
+        val late = order.overlay(fallback, "existing")
+        assertEquals(list.name, early.collectionHeading)
+        assertEquals(list.name, late.collectionHeading)
+        assertEquals(listOf(movies[7]), late.related)
+        assertEquals("existing", late.collection!!.parts[1].poster)
+        assertEquals(early.collection!!.parts.map { it.id }, late.collection!!.parts.map { it.id })
+        current = false
+        assertSame(fallback, order.overlay(fallback, null))
+    }
+
+    @Test fun noSavedOrderForAmbiguityDuplicatesOnlyOpaqueIdsOrOtherMovies() {
+        fun list(vararg items: MetaItem) = SavedMovieList(SavedPlaylistHandle("list", Any()), "Order", items.toList())
+        val playing = setOf("tmdb:1", "tt123456")
+        val first = list(movies[0], movies[1])
+        val second = list(movies[3], movies[1].copy(id = "tt123456"))
+        assertNull(playerMovieOrder(listOf(first, second), playing))
+        assertNull(playerMovieOrder(listOf(first), setOf("tmdb:99")))
+        assertNull(playerMovieOrder(listOf(list(movies[0], movies[0].copy(id = "tt123456"))), playing))
+        assertNull(playerMovieOrder(listOf(list(movies[0], movies[1].copy(id = "private:item"))), playing))
+        assertNull(playerMovieOrder(listOf(list(movies[0], movies[1].copy(type = MediaType.SERIES))), playing))
+        assertNull(playerMovieOrder(emptyList(), playing))
     }
 
     @Test fun compactCaptionsAndRealCollections() {

@@ -33,6 +33,17 @@ import Foundation
         precondition(!menu.move(horizontal: 0, vertical: -1, counts: counts))
         menu.focus(nil)
         precondition(menu.concealed(2))
+        var touch = menu
+        touch.focus(.init(row: .episodes, index: 2))
+        precondition(!touch.concealed(2))
+        precondition(touch.clearsPreview(onDragIn: .episodes, focusedInput: false))
+        precondition(!touch.clearsPreview(onDragIn: .seasons, focusedInput: false))
+        precondition(!touch.clearsPreview(onDragIn: nil, focusedInput: true))
+        precondition(!touch.clearsPreview(onDragIn: .episodes, focusedInput: true))
+        if touch.clearsPreview(onDragIn: nil, focusedInput: false) { touch.focus(nil) }
+        precondition(touch.concealed(2) && touch.episodeStart == 2)
+        touch.focus(.init(row: .seasons, index: 1))
+        precondition(!touch.clearsPreview(onDragIn: nil, focusedInput: false))
         let unmasked = Policy(ordered: items, current: "3:1", watched: [], protect: false, now: now)
         precondition(!unmasked.concealed(2) && unmasked.anchor == 4)
         let future = Policy(ordered: [items[0], episode(1, 2, now.addingTimeInterval(60))],
@@ -73,8 +84,21 @@ import Foundation
         let pool = (1...50).map(film)
         let head = [pool[0], pool[1], pool[2], pool[2], pool[3]]
         let excluded = Set(["tmdb:1", "tmdb:2"])
-        precondition(Policy.related(head, excluding: excluded) == [pool[2], pool[3]])
-        precondition(Policy.related(head + pool, excluding: excluded) == Array(pool[2..<26]))
+        precondition(Policy.related(head, excluding: excluded, type: "movie") == [pool[2], pool[3]])
+        precondition(Policy.related(head + pool, excluding: excluded, type: "movie") == Array(pool[2..<26]))
+        func entry(_ id: String, _ type: String) -> MetaPreview {
+            .init(id: id, type: type, name: "Example", poster: nil, posterShape: nil, popularity: nil)
+        }
+        let typedFilm = entry("tmdb:movie:1", "movie")
+        let shortFilm = pool[0]
+        let typedShow = entry("tmdb:tv:1", "series")
+        let shortShow = entry("tmdb:1", "series")
+        let mixed = [typedFilm, shortShow, shortFilm, typedShow, pool[1]]
+        precondition(Policy.related(mixed, excluding: [], type: "movie") == [typedFilm, shortShow, pool[1]])
+        precondition(Policy.related(mixed, excluding: ["tmdb:1"], type: "movie") == [shortShow, pool[1]])
+        precondition(Policy.related(mixed, excluding: ["tmdb:1"], type: "series") == [typedFilm, pool[1]])
+        precondition(Policy.related([shortFilm, typedShow, pool[1]], excluding: [typedFilm.id], type: "movie")
+            == [typedShow, pool[1]])
         let duplicates = Policy(ordered: items + [items[0]], current: "1:2", watched: [], protect: true, now: now)
         precondition(duplicates.episodes.count == 4 && duplicates.episodes.first?.id == "1:2")
         precondition(Policy.teaser("One two  three\nfour five six") == "One two three four five…")

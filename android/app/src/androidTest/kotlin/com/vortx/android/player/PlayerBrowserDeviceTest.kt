@@ -17,6 +17,7 @@ import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -48,6 +49,7 @@ class PlayerBrowserDeviceTest {
         movie: Boolean = false,
         extras: PlayerBrowseTitles = titles,
         episodes: PlayerBrowseIndex = index,
+        order: PlayerSavedOrder? = null,
     ) {
         val detail = if (movie) show.copy(type = MediaType.MOVIE, videos = emptyList()) else show
         var showing by mutableStateOf(true)
@@ -55,7 +57,7 @@ class PlayerBrowserDeviceTest {
             if (showing) PlayerBrowseDrawer(
                 detail, if (movie) PlayerBrowseIndex(emptyList(), null, 0) else episodes, extras, emptyMap(),
                 null, true, tv, Color.Yellow, { admitted }, { played = it.id }, { opened = it.id },
-                { closing = true; showing = false },
+                { closing = true; showing = false }, order,
             )
         }
         compose.waitForIdle()
@@ -165,6 +167,39 @@ class PlayerBrowserDeviceTest {
         press(Key.DirectionRight)
         press(Key.DirectionCenter)
         compose.runOnIdle { assertEquals(second.id, opened); assertNull(played) }
+    }
+
+    @Test fun unnamedCollectionStillHasAVisibleHeading() {
+        val collection = CollectionClient.MovieCollection(1, "   ", listOf(first, second), first.id)
+        mount(tv = true, movie = true, extras = titles.copy(collection = collection))
+        compose.onNodeWithText(CollectionClient.collectionRowTitle("")).assertIsDisplayed()
+        press(Key.DirectionRight)
+        press(Key.DirectionCenter)
+        compose.runOnIdle { assertEquals(second.id, opened); assertNull(played) }
+    }
+
+    @Test fun savedMovieOpensTheExactOriginalIdWithoutResolvingIt() {
+        val saved = second.copy(id = "tmdb:movie:19")
+        val collection = CollectionClient.MovieCollection(0, "Saved movies", listOf(first, saved), first.id)
+        val order = PlayerSavedOrder(collection, { true }) { true }
+        mount(movie = true, extras = order.overlay(titles, null), order = order)
+        compose.onNodeWithText(saved.name).performClick()
+        compose.runOnIdle { assertEquals(saved.id, opened); assertNull(played) }
+    }
+
+    @Test fun movingFocusCancelsLateSavedChoice() {
+        val gate = CompletableDeferred<Boolean>()
+        val collection = CollectionClient.MovieCollection(0, "Saved movies", listOf(first, second), first.id)
+        val order = PlayerSavedOrder(collection, { true }) { gate.await() }
+        mount(tv = true, movie = true, extras = order.overlay(titles, null), order = order)
+        press(Key.DirectionRight)
+        press(Key.DirectionCenter)
+        press(Key.DirectionLeft)
+        press(Key.DirectionRight)
+        gate.complete(true)
+        compose.runOnIdle { assertNull(opened); assertFalse(closing) }
+        press(Key.DirectionCenter)
+        compose.runOnIdle { assertEquals(second.id, opened) }
     }
 
     @Test fun standaloneFilmHasOnlySimilarTitles() {

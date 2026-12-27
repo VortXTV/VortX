@@ -728,7 +728,7 @@ fun TvApp(
             val preloadPolicy = remember(historyIdentity, playerOwnerKey) { NextEpisodePreloadPolicy() }
             val preloadScope = rememberCoroutineScope()
             val preloadTaskOwner = remember(historyIdentity, playerOwnerKey) {
-                NextEpisodePreloadTaskOwner(preloadScope)
+                NextEpisodePreloadTaskOwner(preloadScope) { android.os.SystemClock.elapsedRealtime() }
             }
             fun cancelPreload() {
                 preloadTaskOwner.cancel()
@@ -876,7 +876,7 @@ fun TvApp(
                         (it.routeType == MediaType.MOVIE || it.routeType == MediaType.SERIES) &&
                         !advancingEpisode && pendingQueuePlay == null
                 }?.let { vm ->
-                    PlayerBrowseHost(vm, current = {
+                    PlayerBrowseHost(vm, owner = historyOwnerToken, current = {
                         ownsReplacement() && !retryingSource && !manualSourcePick &&
                             !advancingEpisode && pendingQueuePlay == null &&
                             queueOwnerIsSelected(historyOwnerToken)
@@ -917,13 +917,21 @@ fun TvApp(
                     }
                 },
                 onSwitchEpisode = playerVm?.takeIf { it === launchedPlayerViewModel && !retryingSource }?.let { vm ->
-                    { episodeId, playAdmission, automatic, advance ->
+                    { episodeId, playAdmission, automatic, advance, requestCurrent ->
                         check(!retryingSource) { "Source retry in progress" }
                         check(launchedPlayerPrincipal == currentPlayerPrincipal) { "Playback owner changed" }
-                        cancelPreload()
                         val sequence = ++episodeResolveSequence
+                        val identity = historyIdentity
+                        val target = NextEpisodePreloadPolicy.Target(episodeId, identity.acceptedRevision)
                         advancingEpisode = true
-                        try { vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance) } finally {
+                        try {
+                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance) { remaining, publication, current ->
+                                preloadTaskOwner.handoff(preloadPolicy, target, publication, remaining) {
+                                    requestCurrent() && ownsReplacement() && historyIdentity === identity &&
+                                        sequence == episodeResolveSequence && !retryingSource && !manualSourcePick && current()
+                                }
+                            }
+                        } finally {
                             if (sequence == episodeResolveSequence) advancingEpisode = false
                         }
                     }
@@ -984,6 +992,7 @@ fun TvApp(
                     ) ?: return@onWarmNext prefetch
                     preloadTaskOwner.launch(
                         target = target,
+                        attempt = attempt,
                         prepare = {
                             if (attempt.kind == NextEpisodePreloadPolicy.AttemptKind.REWARM) {
                                 vm.rewarmPreparedNextEpisode(next.id)
@@ -1006,7 +1015,7 @@ fun TvApp(
                     if (launchedPlayerPrincipal != currentPlayerPrincipal || launchedPlayerViewModel !== playerVm) {
                         exitPlayer()
                     } else if (!advancingEpisode && vm != null && vm.nextEpisode() != null) {
-                        cancelPreload()
+                        // The accepted episode switch claims or retires the matching preparation.
                         retryingSource = false
                         episodeHandoffRequest = PlayerEpisodeHandoffRequest(++episodeHandoffSequence, requireNotNull(vm.nextEpisode()), automatic = true)
                     } else if (!advancingEpisode && episodeHandoffRequest == null) {

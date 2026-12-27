@@ -40,11 +40,16 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import com.vortx.android.VortXApplication
 import com.vortx.android.catalog.AddonSimilarClient
 import com.vortx.android.catalog.CollectionClient
 import com.vortx.android.catalog.SimilarClient
+import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.model.*
 import com.vortx.android.person.TMDBPersonClient
+import com.vortx.android.playlists.SavedMovieList
+import com.vortx.android.playlists.SavedPlaylistDetail
+import com.vortx.android.playlists.SavedPlaylistHandle
 import com.vortx.android.ratings.EpisodeScores
 import com.vortx.android.ratings.VortXRatingsClient
 import com.vortx.android.ui.UiState
@@ -52,15 +57,22 @@ import com.vortx.android.ui.prefs.HomeDiscoverPreferences
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.resolveRelatedDetailTitle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 /** The still-mounted detail owns navigation. Never carry a stream URL between titles. */
 class PlayerBrowseHost internal constructor(
     internal val vm: DetailViewModel,
+    internal val owner: ContinueWatchingOwner?,
     internal val current: () -> Boolean,
     internal val open: (MetaItem) -> Unit,
 )
@@ -69,7 +81,57 @@ internal data class PlayerBrowseTitles(
     val collection: CollectionClient.MovieCollection? = null,
     val related: List<MetaItem> = emptyList(),
     val loading: Boolean = true,
-)
+    val resolvedIds: Set<String> = emptySet(),
+) {
+    fun playingAliases(detailId: String, routeId: String): Set<String> =
+        resolvedIds + setOfNotNull(detailId, routeId, collection?.currentPartId)
+
+    val collectionHeading: String
+        get() = collection?.name.orEmpty().ifBlank { CollectionClient.collectionRowTitle("") }
+}
+
+/** Compare canonical public keys only. Cards and navigation retain the original saved IDs. */
+internal fun playerMovieOrder(
+    lists: List<SavedMovieList>,
+    playing: Set<String>,
+): Pair<SavedPlaylistHandle, CollectionClient.MovieCollection>? {
+    val aliases = playing.mapNotNull { PlayerBrowseText.catalog(it, MediaType.MOVIE) }.toSet()
+    val anchor = aliases.firstOrNull() ?: return null
+    return lists.asSequence().mapNotNull { list ->
+        val parts = linkedMapOf<String, MetaItem>()
+        for (movie in list.movies) {
+            if (movie.type != MediaType.MOVIE || movie.name.isBlank()) return@mapNotNull null
+            val id = PlayerBrowseText.catalog(movie.id, movie.type) ?: return@mapNotNull null
+            parts.putIfAbsent(if (id in aliases) anchor else id, movie)
+        }
+        val current = parts[anchor] ?: return@mapNotNull null
+        if (parts.size < 2) return@mapNotNull null
+        // A local display row only. Never use this ID for TMDB queries or queue operations.
+        list.handle to CollectionClient.MovieCollection(0, list.name, parts.values.toList(), current.id)
+    }.singleOrNull()
+}
+
+internal class PlayerSavedOrder(
+    val movies: CollectionClient.MovieCollection,
+    val current: () -> Boolean,
+    val certify: suspend () -> Boolean,
+) {
+    fun overlay(fallback: PlayerBrowseTitles, poster: String?): PlayerBrowseTitles {
+        if (!current()) return fallback
+        val art = (fallback.collection?.parts.orEmpty() + fallback.related).mapNotNull { card ->
+            val id = PlayerBrowseText.catalog(card.id, card.type) ?: return@mapNotNull null
+            card.poster?.let { id to it }
+        }.toMap()
+        val hidden = mutableSetOf<String>()
+        val cards = movies.parts.map { card ->
+            val id = requireNotNull(PlayerBrowseText.catalog(card.id, card.type))
+            hidden.add(id)
+            card.copy(poster = art[id] ?: poster?.takeIf { card.id == movies.currentPartId })
+        }
+        return fallback.copy(collection = movies.copy(parts = cards),
+            related = PlayerBrowseText.related(fallback.related, hidden))
+    }
+}
 
 private suspend fun <T> optional(block: suspend () -> T): T? = try {
     block()
@@ -79,13 +141,18 @@ private suspend fun <T> optional(block: suspend () -> T): T? = try {
     null
 }
 
-private suspend fun titles(detail: MetaDetail, routeId: String, current: () -> Boolean): PlayerBrowseTitles = coroutineScope {
+private suspend fun titles(
+    detail: MetaDetail,
+    routeId: String,
+    current: () -> Boolean,
+    publish: (PlayerBrowseTitles) -> Unit,
+) = coroutineScope {
     val type = detail.type
     val key = PlayerBrowseText.catalog(detail.id, type) ?: PlayerBrowseText.catalog(routeId, type)
-        ?: return@coroutineScope PlayerBrowseTitles(loading = false)
+        ?: return@coroutineScope publish(PlayerBrowseTitles(loading = false))
     val imdb = optional { TMDBPersonClient.imdbId(key, type) }?.takeIf { it.matches(Regex("tt[0-9]{5,12}")) }
     ensureActive()
-    if (!current()) return@coroutineScope PlayerBrowseTitles(loading = false)
+    if (!current()) return@coroutineScope
     val recommendations = async {
         if (imdb == null) emptyList() else optional { SimilarClient.similar(imdb, type) }.orEmpty()
     }
@@ -98,8 +165,27 @@ private suspend fun titles(detail: MetaDetail, routeId: String, current: () -> B
             group.parts.size > 1 && group.parts.any { it.id == group.currentPartId }
         }
     } else null
-    val excluded = setOfNotNull(key, imdb, detail.id, routeId) + collection?.parts.orEmpty().map { it.id }
-    PlayerBrowseTitles(collection, PlayerBrowseText.related(recommendations.await() + genre.await(), excluded), false)
+    val excluded = setOfNotNull(key, imdb, detail.id, routeId, PlayerBrowseText.catalog(routeId, type))
+    publishPlayerBrowseTitles(collection, excluded, current, publish) {
+        recommendations.await() + genre.await()
+    }
+}
+
+internal suspend fun publishPlayerBrowseTitles(
+    collection: CollectionClient.MovieCollection?,
+    excluded: Set<String>,
+    current: () -> Boolean,
+    publish: (PlayerBrowseTitles) -> Unit,
+    related: suspend () -> List<MetaItem>,
+) {
+    currentCoroutineContext().ensureActive()
+    if (!current()) return
+    // The franchise can be browsed while the related providers are still running.
+    if (collection != null) publish(PlayerBrowseTitles(collection, resolvedIds = excluded))
+    val hidden = excluded + collection?.parts.orEmpty().map { it.id }
+    val items = PlayerBrowseText.related(related(), hidden)
+    currentCoroutineContext().ensureActive()
+    if (current()) publish(PlayerBrowseTitles(collection, items, false, excluded))
 }
 
 @Composable
@@ -113,12 +199,13 @@ internal fun PlayerBrowserSheet(
     dismiss: () -> Unit,
 ) {
     val original = remember { host.vm }
+    val owner = remember { host.owner }
     val live by rememberUpdatedState(host)
     val latestDismiss by rememberUpdatedState(dismiss)
     val state by original.meta.collectAsStateWithLifecycle()
     val selected by original.selectedEpisodeId.collectAsStateWithLifecycle()
     val detail = (state as? UiState.Success)?.data
-    fun current() = original === live.vm && live.current() && original.meta.value === state
+    fun current() = original === live.vm && owner == live.owner && live.current() && original.meta.value === state
     if (detail == null || detail.type != original.routeType || !current()) {
         LaunchedEffect(Unit) { latestDismiss() }
         return
@@ -132,9 +219,9 @@ internal fun PlayerBrowserSheet(
     var extras by remember(detail.id) { mutableStateOf(PlayerBrowseTitles()) }
     var posters by remember(detail.id) { mutableStateOf(emptyMap<Int, String>()) }
     LaunchedEffect(detail.id, detail.genres, key) {
-        val result = titles(detail, original.routeId, ::current)
-        ensureActive()
-        if (current()) extras = result
+        titles(detail, original.routeId, current = {
+            current() && (original.meta.value as? UiState.Success)?.data?.id == detail.id
+        }) { extras = it }
     }
     LaunchedEffect(key, index.seasons.size > 1) {
         if (key != null && index.seasons.size > 1) {
@@ -143,8 +230,37 @@ internal fun PlayerBrowserSheet(
             if (current()) posters = art
         }
     }
+    // Saved orders have their own revision and never restart the collection or recommendation work.
+    val store = if (detail.type == MediaType.MOVIE && key != null && owner?.usesEngineHistory == true &&
+        owner.principal.startsWith("account.")) {
+        (context.applicationContext as? VortXApplication)?.savedPlaylistStore
+    } else null
+    LaunchedEffect(store, owner) {
+        if (store != null && owner != null && current()) store.prepareMovieLists(owner)
+    }
+    val revision = store?.changes?.collectAsStateWithLifecycle()?.value
+    val playing = extras.playingAliases(detail.id, original.routeId)
+    var saved by remember(store, owner, revision, detail.id, playing) { mutableStateOf<PlayerSavedOrder?>(null) }
+    LaunchedEffect(store, owner, revision, detail.id, playing) {
+        if (store == null || owner == null || revision == null || !current()) return@LaunchedEffect
+        val match = optional {
+            withContext(Dispatchers.IO) {
+                val lists = store.movieLists(owner) ?: return@withContext null
+                playerMovieOrder(lists, playing)
+            }
+        } ?: return@LaunchedEffect
+        ensureActive()
+        val (handle, movies) = match
+        if (current() && store.movieListCurrent(owner, handle, revision)) {
+            saved = PlayerSavedOrder(movies, current = { store.movieListCurrent(owner, handle, revision) }) {
+                withContext(Dispatchers.IO) { store.detail(owner, handle) is SavedPlaylistDetail.Supported }
+            }
+        }
+    }
+    val order = saved?.takeIf { it.current() }
+    val visible = remember(extras, order, detail.poster) { order?.overlay(extras, detail.poster) ?: extras }
     PlayerBrowseDrawer(
-        detail, index, extras, posters, key, protect, tv, accent, ::current, onEpisode, onTitle, dismiss,
+        detail, index, visible, posters, key, protect, tv, accent, ::current, onEpisode, onTitle, dismiss, order,
     )
 }
 
@@ -162,7 +278,9 @@ internal fun PlayerBrowseDrawer(
     onEpisode: (Episode) -> Unit,
     onTitle: (MetaItem) -> Unit,
     dismiss: () -> Unit,
+    order: PlayerSavedOrder? = null,
 ) {
+    val latestOrder by rememberUpdatedState(order)
     val latestDismiss by rememberUpdatedState(dismiss)
     val latestTitle by rememberUpdatedState(onTitle)
     val latestEpisode by rememberUpdatedState(onEpisode)
@@ -183,11 +301,12 @@ internal fun PlayerBrowseDrawer(
             if (active()) ratings[season] = result
         }
     }
-    val scope = rememberCoroutineScope()
-    var pendingTitle by remember { mutableStateOf<MetaItem?>(null) }
+    val scope = androidx.compose.runtime.key(detail.id, order) { rememberCoroutineScope() }
+    var pendingTitle by remember(detail.id, order) { mutableStateOf<Job?>(null) }
     val episodeScroll = rememberLazyListState(initialFirstVisibleItemIndex = index.anchor)
     val vertical = rememberLazyListState()
     fun focusOn(next: BrowseFocus?) {
+        if (next != deliberate) pendingTitle?.cancel()
         if (next?.row == BrowseRow.EPISODES) lastEpisode = next.id
         deliberate = next
     }
@@ -215,16 +334,20 @@ internal fun PlayerBrowseDrawer(
                 latestDismiss()
             }
             BrowseRow.COLLECTION, BrowseRow.RELATED -> {
+                if (latestOrder !== order || order?.current?.invoke() == false) return
                 val group = extras.collection
                 val items = if (card.row == BrowseRow.COLLECTION) group?.parts.orEmpty() else extras.related
                 val title = items.firstOrNull { it.id == card.id } ?: return
                 if (title.id == group?.currentPartId) { latestDismiss(); return }
-                pendingTitle = title
-                scope.launch {
+                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    pendingTitle = currentCoroutineContext().job
                     try {
-                        val item = resolveRelatedDetailTitle(title)
+                        val item = if (card.row == BrowseRow.COLLECTION && order != null) {
+                            if (optional { order.certify() } != true) return@launch
+                            title
+                        } else resolveRelatedDetailTitle(title)
                         ensureActive()
-                        if (active() && pendingTitle == title) latestTitle(item)
+                        if (active() && latestOrder === order && order?.current?.invoke() != false) latestTitle(item)
                     } finally {
                         pendingTitle = null
                     }
@@ -234,11 +357,15 @@ internal fun PlayerBrowseDrawer(
     }
     val remote = remember { FocusRequester() }
     val missing = deliberate?.let { !rows.contains(it) } == true
-    LaunchedEffect(missing) { if (missing) latestDismiss() }
-    if (missing) return
+    LaunchedEffect(missing) {
+        if (missing) {
+            if (detail.type == MediaType.MOVIE) focusOn(null) else latestDismiss()
+        }
+    }
+    if (missing && detail.type != MediaType.MOVIE) return
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         LaunchedEffect(tv) { if (tv) remote.requestFocus() }
-        LaunchedEffect(focus?.row) {
+        LaunchedEffect(focus?.row, rows.rows) {
             if (tv && focus != null) {
                 val i = rows.rows.indexOf(focus.row)
                 if (i >= 0) vertical.scrollToItem(i)
@@ -291,7 +418,7 @@ internal fun PlayerBrowseDrawer(
                         val horizontal = if (row == BrowseRow.EPISODES) episodeScroll else rememberLazyListState()
                         val chosen = focus?.takeIf { it.row == row }
                         val anchor = index.anchor
-                        LaunchedEffect(chosen, anchor) {
+                        LaunchedEffect(chosen, anchor, ids) {
                             val i = if (tv && chosen != null) ids.indexOf(chosen.id)
                                 else if (row == BrowseRow.EPISODES && deliberate == null && lastEpisode == null) anchor else -1
                             if (i >= 0) {
@@ -305,7 +432,7 @@ internal fun PlayerBrowseDrawer(
                         val heading = when (row) {
                             BrowseRow.EPISODES -> "Episodes"
                             BrowseRow.SEASONS -> "Seasons"
-                            BrowseRow.COLLECTION -> extras.collection?.name.orEmpty()
+                            BrowseRow.COLLECTION -> extras.collectionHeading
                             BrowseRow.RELATED -> "More like this"
                         }
                         Text(heading, Modifier.padding(start = 18.dp, bottom = 8.dp), color = Color.White,

@@ -5847,16 +5847,34 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         // Both stream surfaces count as resident: an episode whose sources are meta-embedded (metaStreams,
         // the HTTP/HLS add-on shape, #122) must not force a redundant re-dispatch here.
         let hasEpStreams = core.metaDetails?.allStreamGroups.contains { $0.request.path.id == entry.videoId } ?? false
-        if core.metaDetails?.meta?.id != item.id || (core.metaDetails?.meta?.videos?.isEmpty ?? true) || !hasEpStreams {
+        let launchVideos: [CoreVideo]
+        let needsLaunchMetadata = core.metaDetails?.meta?.id != item.id
+            || (core.metaDetails?.meta?.videos?.isEmpty ?? true) || !hasEpStreams
+        if needsLaunchMetadata {
             core.loadMeta(type: "series", id: item.id, streamType: "series", streamId: entry.videoId)
-            for _ in 0 ..< 6 {
-                if let rows = core.metaDetails?.appleCWLaunchEpisodes(for: item.id), !rows.isEmpty { break }
-                try? await Task.sleep(for: .milliseconds(250))
-                guard stillCurrent() else { return nil }
-            }
+        }
+        // A resident group can still be loading, or belong to a different provider.
+        if needsLaunchMetadata || startsPreparedUpNext {
+            let proof = startsPreparedUpNext ? EpisodeSourceOwner(core: core, account: account).watchedRelease(preparedChoice) : nil
+            guard let videos = await core.awaitCWLaunchEpisodes(for: item.id, isCurrent: {
+                stillCurrent() && ProfileStore.shared.activeID == pid && account.credentialBoundaryGeneration == accountBoundary
+                    && (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession)
+            }, sourceReady: {
+                guard startsPreparedUpNext else { return true }
+                let groups = core.streamGroups(forStreamId: entry.videoId)
+                guard let exact = proof?.preparedRow(in: groups, url: playURL, season: entry.season, episode: entry.episode)
+                else { return false }
+                return (exact.streams.first?.requestHeaders ?? [:]) == (entry.headers ?? [:])
+            }) else { return nil }
+            guard stillCurrent(), !Task.isCancelled, ProfileStore.shared.activeID == pid,
+                  account.credentialBoundaryGeneration == accountBoundary,
+                  expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
+            launchVideos = videos
+        } else {
+            launchVideos = core.metaDetails?.appleCWLaunchEpisodes(for: item.id) ?? []
         }
         let season = entry.season ?? 1
-        let allSeriesVideos = (core.metaDetails?.appleCWLaunchEpisodes(for: item.id) ?? []).orderedBySeasonEpisode
+        let allSeriesVideos = launchVideos.orderedBySeasonEpisode
         // Keep this exact-metadata path alive even when the launch inventory is empty or partial. PlayerScreen
         // supplies only a CoreVideo admitted by its request-owned authoritative refresh, so a later S2E1 cannot
         // be rejected merely because this direct-resume snapshot was mounted before that backfill arrived.

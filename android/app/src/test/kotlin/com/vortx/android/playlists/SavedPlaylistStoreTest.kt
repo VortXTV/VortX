@@ -264,6 +264,63 @@ class SavedPlaylistStoreTest {
         ),
     )
 
+    @Test fun movieListsAreReadOnlyAndRequireTheOriginalOwnerRegisterAndGeneration() = runTest {
+        val id = UUID(8L, 41L)
+        val field = NativePlaylist.field(id)
+        val original = document(id.toString(), "Watch order", 2)
+        val mixed = document(UUID(8L, 42L).toString(), "Mixed", 2).copy(entries =
+            original.entries.mapIndexed { i, entry -> if (i == 1) entry.copy(type = "series") else entry })
+        val gateway = FakeGateway(accountID, profileID, actorID, JSONObject()
+            .put(field, register(NativePlaylist.encodedValue(original)))
+            .put(NativePlaylist.field(UUID.fromString(mixed.id)), register(NativePlaylist.encodedValue(mixed)))
+            .put("playlist.v2.opaque", register(JSONObject().put("schema", 2))))
+        var active = owner
+        val persistence = MemoryQueuePersistence()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val queue = PlaybackQueueStore(persistence, this, { active }, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, { active }, dispatcher)
+        runCurrent()
+        val revision = store.changes.value
+        val calls = gateway.publications
+        val list = requireNotNull(store.movieLists(owner)).single()
+        assertEquals(calls + 1, gateway.publications)
+        assertEquals(original.name, list.name)
+        assertEquals(original.entries.map { it.contentID }, list.movies.map { it.id })
+        gateway.nativeAccessForbidden = true
+        assertTrue(store.movieListCurrent(owner, list.handle, revision))
+        assertFalse(store.movieListCurrent(otherOwner, list.handle, revision))
+        gateway.nativeAccessForbidden = false
+        active = owner.copy(revision = 9L)
+        assertNull(store.movieLists(owner))
+        assertNull(store.movieLists(active))
+        active = owner
+        gateway.accountCurrent = false
+        assertNull(store.detail(owner, list.handle))
+        gateway.accountCurrent = true
+        gateway.replaceRegister(field, NativePlaylist.encodedValue(original.copy(name = "Updated")))
+        assertNull(store.detail(owner, list.handle))
+        runCurrent()
+        assertFalse(store.movieListCurrent(owner, list.handle, store.changes.value))
+        val fresh = requireNotNull(store.movieLists(owner)).single()
+        assertEquals("Updated", fresh.name)
+        assertTrue(persistence.writes.isEmpty())
+        assertEquals(0, gateway.writes)
+
+        gateway.failNextWrite = true
+        val rename = requireNotNull(store.captureRename(owner, fresh.handle, "Not published"))
+        val edit = async { store.commit(rename) }
+        runCurrent()
+        assertEquals(SavedPlaylistWriteResult.DraftRetained, edit.await())
+        assertTrue(requireNotNull(store.movieLists(owner)).isEmpty())
+        store.invalidateAuthority()
+        assertFalse(store.movieListCurrent(owner, fresh.handle, store.changes.value))
+        assertNull(store.movieLists(owner))
+        store.prepareMovieLists(owner)
+        runCurrent()
+        assertTrue(requireNotNull(store.movieLists(owner)).isEmpty())
+        store.close()
+    }
+
     @Test fun `future playlists are read only and no content crosses owner boundary`() = runTest {
         val id = "00000000-0000-0000-0000-000000000301"
         val field = NativePlaylist.field(UUID.fromString(id))

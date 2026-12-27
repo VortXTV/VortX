@@ -91,6 +91,9 @@ internal sealed interface SavedPlaylistDetail {
     ) : SavedPlaylistDetail
 }
 
+/** A read-only catalog projection of one published register. No queue or draft contents. */
+internal class SavedMovieList(val handle: SavedPlaylistHandle, val name: String, val movies: List<MetaItem>)
+
 internal class SavedPlaylistDraftHandle internal constructor(
     val editID: String,
     internal val opaque: Any,
@@ -540,6 +543,40 @@ internal class SavedPlaylistStore(
             )
         }
     }
+
+    /** Reopening after a profile change may find a retired catalog and no outstanding reload. */
+    fun prepareMovieLists(owner: ContinueWatchingOwner) {
+        val needed = synchronized(monitor) {
+            !closed && loadJob?.isActive != true && (publication as? Publication.Ready)?.source?.owner != owner
+        }
+        if (needed) requestReload()
+    }
+
+    /** One off-main certification for the whole catalog. Map entries outside the native lock. */
+    fun movieLists(owner: ContinueWatchingOwner): List<SavedMovieList>? {
+        val lists = certifiedRead(owner) { source ->
+            val certificate = sourceCertificate(source)
+            val editing = drafts.keys.filter { it.partition == source.partition }.map { it.field }.toSet()
+            source.records.values.mapNotNull { record ->
+                if (record.field in editing) return@mapNotNull null
+                val document = (record.projection as? NativePlaylist.Projection.Supported)?.document
+                    ?: return@mapNotNull null
+                SavedPlaylistHandle(record.field, PlaylistObservation(certificate, record)) to document
+            }
+        } ?: return null
+        return lists.mapNotNull { (handle, document) ->
+            if (document.entries.size < 2) return@mapNotNull null
+            val movies = document.entries.map { entry ->
+                if (entry.type != MediaType.MOVIE.id) return@mapNotNull null
+                queueCandidate(entry) ?: return@mapNotNull null
+            }
+            SavedMovieList(handle, document.name, movies)
+        }
+    }
+
+    /** UI freshness check only. Opening a card also re-certifies [detail] on IO. */
+    fun movieListCurrent(owner: ContinueWatchingOwner, handle: SavedPlaylistHandle, revision: Long): Boolean =
+        capturedPlaylist(owner, handle) != null && changes.value == revision
 
     /** Returns no content unless the supplied complete queue owner and original target are current. */
     fun detail(owner: ContinueWatchingOwner, handle: SavedPlaylistHandle): SavedPlaylistDetail? {

@@ -70,11 +70,20 @@ struct PlayerBrowsePolicy {
                          options: .regularExpression) != nil
     }
 
-    static func related(_ items: [MetaPreview], excluding excluded: Set<String>) -> [MetaPreview] {
-        var seen = excluded
+    /// TMDB movie and TV numbers overlap. Qualify the short form only for comparison.
+    static func comparisonID(_ id: String, type: String) -> String {
+        guard id.hasPrefix("tmdb:") else { return id }
+        let number = id.dropFirst(5)
+        guard !number.contains(":") else { return id }
+        let kind = type == "movie" ? "movie" : "tv"
+        return "tmdb:\(kind):\(number)"
+    }
+
+    static func related(_ items: [MetaPreview], excluding excluded: Set<String>, type: String) -> [MetaPreview] {
+        var seen = Set(excluded.map { comparisonID($0, type: type) })
         var results = [MetaPreview]()
         for item in items where !item.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            publicID(item.id, type: item.type) && seen.insert(item.id).inserted {
+            publicID(item.id, type: item.type) && seen.insert(comparisonID(item.id, type: item.type)).inserted {
             results.append(item)
             if results.count == 24 { break }
         }
@@ -100,6 +109,11 @@ struct PlayerBrowsePolicy {
         guard episodes.indices.contains(index) else { return true }
         let id = episodes[index].id
         return protect && id != current && !watched.contains(id) && focus != Cell(row: .episodes, index: index)
+    }
+
+    /// A nil rail identifies a vertical scroll of the whole drawer.
+    func clearsPreview(onDragIn rail: Row?, focusedInput: Bool) -> Bool {
+        !focusedInput && focus?.row == .episodes && (rail == nil || rail == .episodes)
     }
 
     static func teaser(_ raw: String?) -> String {

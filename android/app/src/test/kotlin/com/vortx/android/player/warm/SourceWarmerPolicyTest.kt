@@ -93,6 +93,10 @@ class SourceWarmerPolicyTest {
     fun `focus and both player shells deny speculative requests`() {
         fun sourceFile(file: String) = File("src/main/kotlin/com/vortx/android/$file.kt").readText()
         val warmer = sourceFile("player/warm/SourceWarmer")
+        val opened = warmer.substringAfter("fun warmFromGroups(").substringBefore("\n    }")
+        val allow = opened.indexOf("if (!canReadMediaBeforePlay")
+        assertTrue("No rerank of every arriving source when early reads are off",
+            allow >= 0 && allow < opened.indexOf("pickWarmUrl(groups)"))
         val cw = warmer.substringAfter("fun warmForContinueWatching(").substringBefore("\n    }")
         val gate = cw.indexOf("if (!canReadMediaBeforePlay || !isAllowed()) return")
         assertTrue(gate >= 0 && cw.indexOf("repo.streams(") > gate)

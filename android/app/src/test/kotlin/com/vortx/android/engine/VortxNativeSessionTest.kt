@@ -2,6 +2,13 @@ package com.vortx.android.engine
 
 import com.vortx.android.data.SearchPageAction
 import com.vortx.android.data.SearchPageSnapshot
+import com.vortx.android.debrid.DebridOwnerScope
+import com.vortx.android.debrid.DebridOwnerToken
+import com.vortx.android.nzb.NzbIndexerConfig
+import com.vortx.android.nzb.NzbIndexerStore
+import com.vortx.android.nzb.NzbSearchReport
+import com.vortx.android.singularity.SourceIndexAuthorization
+import com.vortx.android.singularity.SourceIndexLifecycle
 import com.vortx.android.data.searchPagesForDisplay
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -129,6 +136,7 @@ class VortxNativeSessionTest {
         val release = CountDownLatch(1)
         val fixture = JSONObject(File("../../test/fixtures/native-resource-contract.json").readText())
         var observeRequest: ((JSONObject) -> Unit)? = null
+        var suppliesResource: ((JSONObject) -> Boolean)? = null
         var emptyStreams = false
         var failedStreams = false
         var failedCatalog = ""
@@ -159,7 +167,8 @@ class VortxNativeSessionTest {
                 else -> fixture.getJSONObject("catalog")
             }
             val addons = input.getJSONArray("addons")
-            val noGroups = (emptyStreams && request.getString("resource") == "stream") ||
+            val noGroups = suppliesResource?.invoke(input) == false ||
+                (emptyStreams && request.getString("resource") == "stream") ||
                 (emptyCatalogGroups && request.getString("resource") == "catalog")
             return JSONObject().put("kind", "resource_result").put("requestId", input.getString("requestId")).put("generation", input.getLong("generation"))
                 .put("request", request).put("cancelled", false).put("groups", JSONArray((0 until if (noGroups) 0 else addons.length()).map {
@@ -544,10 +553,14 @@ class VortxNativeSessionTest {
     private fun catalogFixture(
         transport: Transport, hidden: Set<String> = emptySet(), secondProvider: String? = null, catalogs: JSONArray? = null,
         runtime: Runtime = Runtime(),
+        manifestUrl: String = "https://fixture.invalid/manifest.json",
+        fixtureScope: VortxAccountScope = scope,
+        configure: (JSONObject) -> Unit = {},
     ): VortxNativeSession {
-        val store = Store(); open(runtime, store).close()
+        val store = Store()
+        VortxNativeSession.open(fixtureScope, "Owner", runtime, store, transport, true).close()
         val state = JSONObject(store.value!!)
-        val addon = JSONObject().put("transportUrl", "https://fixture.invalid/manifest.json").put("flags", JSONObject()).put("manifest", JSONObject()
+        val addon = JSONObject().put("transportUrl", manifestUrl).put("flags", JSONObject()).put("manifest", JSONObject()
             .put("id", "fixture").put("name", "Fixture").put("catalogs", JSONArray().put(JSONObject().put("type", "series").put("id", "popular")
                 .put("extra", JSONArray().put(JSONObject().put("name", "search")).put(JSONObject().put("name", "skip"))))).put("resources", JSONArray(listOf("catalog", "meta", "stream", "subtitles"))))
         addon.getJSONObject("manifest").getJSONArray("catalogs").put(JSONObject().put("type", "series").put("id", "broken")
@@ -574,8 +587,9 @@ class VortxNativeSessionTest {
         }
         if (hidden.isNotEmpty()) state.getJSONObject("roster").getJSONObject("profiles")
             .getJSONObject("owner").getJSONObject("parental").put("kids", true)
+        configure(state)
         store.value = state.toString()
-        return VortxNativeSession.open(scope, "Owner", bindings, store, transport)
+        return VortxNativeSession.open(fixtureScope, "Owner", bindings, store, transport)
     }
 
     private fun catalogTitles(vararg ids: String) = JSONArray(ids.map { id ->
@@ -1203,6 +1217,141 @@ class VortxNativeSessionTest {
             repo.meta(MediaType.TV, "same").getOrThrow()
             assertEquals(setOf("meta" to "https://fixture.invalid/manifest.json", "meta" to selected),
                 synchronized(requests) { requests.toSet() })
+        }
+    }
+
+    @Test fun seriesOpeningElidesOnlyTheDuplicatePublicDescription() = runBlocking {
+        suspend fun checkOpening(case: String, expectedMeta: Int) {
+            val transport = Transport()
+            val title = "tt1234567"
+            val episode = "$title:1:2"
+            val raw = transport.fixture.getJSONObject("meta").getJSONObject("meta").put("id", title)
+            val row = raw.getJSONArray("videos").getJSONObject(0).put("id", episode)
+            if (case != "embedded") row.remove("streams")
+            if (case == "live") raw.put("isLive", true)
+            if (case == "draft") row.put("isDraft", true)
+            val calls = java.util.Collections.synchronizedList(mutableListOf<String>())
+            transport.observeRequest = {
+                val request = it.getJSONObject("request")
+                calls += request.getString("resource") + "/" + request.getString("id")
+            }
+            val url = if (case == "configured") "https://fixture.invalid/manifest.json"
+                else "https://v3-cinemeta.strem.io/manifest.json"
+            val clock = kotlin.time.TestTimeSource()
+            val opening = NativeCatalogRepository.SeriesOpening(clock)
+            catalogFixture(transport, manifestUrl = url).use { session ->
+                val repo = NativeCatalogRepository { session }
+                val detail = repo.liveMeta(MediaType.SERIES, title, null, opening).getOrThrow()
+                assertEquals(listOf("meta/$title"), calls.toList())
+                if (case == "expired") clock += kotlin.time.Duration.parse("1s")
+                if (case == "replaced") repo.meta(MediaType.SERIES, title).getOrThrow()
+                if (case == "foreground") {
+                    repo.streamUpdates(MediaType.SERIES, title, episode, forceRefresh = true).toList()
+                    calls.clear()
+                }
+                if (case == "owner") {
+                    session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")))
+                    session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "owner")))
+                }
+                if (case == "epoch") com.vortx.android.player.PlaybackOwnerEpoch.invalidate()
+                val shown = if (case == "copy") detail.copy() else detail
+                val target = if (case == "mismatch") "$title:1:3" else episode
+                val profile = if (case == "profile") "guest" else "owner"
+                val updates = repo.initialSeriesStreams(shown, target, profile, opening,
+                    forceRefresh = case == "refresh").toList()
+                assertEquals(case, expectedMeta, calls.count { it == "meta/$title" })
+                assertEquals(case, 1, calls.count { it == "stream/$target" })
+                assertTrue(case, updates.last().terminal)
+                assertTrue(case, updates.last().groups.isNotEmpty())
+                assertTrue(case, updates.none { it.selectionReady && it.groups.isEmpty() })
+                if (case == "regular") {
+                    repo.initialSeriesStreams(detail, episode, "owner", opening).toList()
+                    assertEquals(2, calls.count { it == "meta/$title" })
+                    assertEquals(2, calls.count { it == "stream/$episode" })
+                    repo.streamUpdates(MediaType.SERIES, title, episode, forceRefresh = true).toList()
+                    assertEquals(3, calls.count { it == "meta/$title" })
+                    assertEquals(3, calls.count { it == "stream/$episode" })
+                }
+            }
+        }
+        checkOpening("regular", 1)
+        for (case in listOf("copy", "expired", "embedded", "live", "draft", "configured", "refresh",
+                "profile", "epoch", "mismatch", "owner")) checkOpening(case, 2)
+        checkOpening("foreground", 1)
+        checkOpening("replaced", 3)
+    }
+
+    @Test fun seriesOpeningKeepsStreamOnlyPeerAndRequiresFreshMetadataForOtherParticipants() = runBlocking {
+        val account = "00000000-0000-0000-0000-000000000001"
+        val viewer = VortxAccountScope("account.$account", "owner")
+        val cinema = "https://v3-cinemeta.strem.io/manifest.json"
+        val peer = "https://streams.invalid/manifest.json"
+        val title = "tt1234567"
+        val episode = "$title:1:2"
+        for (case in listOf("mixed", "competing", "profile edit", "addon edit", "pool", "indexer")) {
+            val transport = Transport()
+            val raw = transport.fixture.getJSONObject("meta").getJSONObject("meta").put("id", title)
+            raw.getJSONArray("videos").getJSONObject(0).put("id", episode).remove("streams")
+            val calls = java.util.concurrent.CopyOnWriteArrayList<Pair<String, String>>()
+            transport.observeRequest = { input ->
+                val request = input.getJSONObject("request")
+                calls += input.getJSONArray("addons").getJSONObject(0).getString("transportUrl") to
+                    request.getString("resource") + "/" + request.getString("id")
+            }
+            // Unsupported resource legs yield no groups. The competing metadata peer
+            // also returns nothing, so Cinemeta wins the detail race deterministically.
+            transport.suppliesResource = { input ->
+                val resource = input.getJSONObject("request").getString("resource")
+                val url = input.getJSONArray("addons").getJSONObject(0).getString("transportUrl")
+                url == cinema && resource == "meta" || url == peer && resource == "stream"
+            }
+            catalogFixture(transport, secondProvider = peer, manifestUrl = cinema, fixtureScope = viewer,
+                configure = { state ->
+                    val records = state.getJSONObject("nativeSync").getJSONObject("addons")
+                        .getJSONObject("owner").getJSONObject("records")
+                    fun manifest(url: String) = records.getJSONObject(url).getJSONObject("value").getJSONObject("manifest")
+                    manifest(cinema).put("id", "com.linvo.cinemeta").put("resources", JSONArray(listOf("catalog", "meta")))
+                    val resources = JSONArray().put(JSONObject().put("name", "stream").put("types", JSONArray(listOf("series"))))
+                    if (case == "competing") resources.put("meta")
+                    manifest(peer).put("id", "fixture.streams").put("catalogs", JSONArray()).put("resources", resources)
+                    if (case == "profile edit") state.put("websiteProfileEditPending",
+                        NativeWebsiteProfileEdits.retain(viewer, JSONObject().put("events", JSONArray()),
+                            JSONObject().put("eventId", "awaiting-review").put("roster",
+                                JSONArray().put(JSONObject().put("id", "owner").put("name", "Pending")))))
+                    if (case == "addon edit") state.put("websiteAddonEditPending",
+                        NativeWebsiteAddonEdits.retain(viewer, NativeWebsiteAddonEdits.emptyPending(),
+                            WebsiteAddonFixtures.event().put("scope", viewer.accountID)))
+                }).use { session ->
+                val queries = java.util.concurrent.CopyOnWriteArrayList<String>()
+                var lease: SourceIndexAuthorization? = null
+                val pool = if (case != "pool") null else NativeSourceIndexSource(this@runBlocking,
+                    captureAuthorization = { original, owner ->
+                        SourceIndexLifecycle.issue({ original === session && original.acceptsSourceOwner(owner) },
+                            { null }).also { lease = it }
+                    }, fetch = { id, _ -> queries.add(id); emptyList() }, contribute = { _, _, _ -> })
+                val installed = NzbIndexerStore.Scope(DebridOwnerToken(DebridOwnerScope.Account(account), 1), "owner")
+                val document = NzbIndexerStore.Document(1L, listOf(NzbIndexerConfig("one", "One", "https://one.invalid/api")))
+                val indexer = if (case != "indexer") null else NzbSourceAggregator(
+                    captureScope = { installed }, readScope = { NzbIndexerStore.Read.Ready(document) },
+                    keyFor = { _, _, _ -> "fixture" }, scopeCurrent = { it == installed },
+                    searchReleases = { _, _, query, _ ->
+                        queries.add("${query.seriesImdbId}:${query.season}:${query.episode}")
+                        NzbSearchReport(Result.success(emptyList()))
+                    })
+                try {
+                    val repo = NativeCatalogRepository(nzbSourceAggregator = indexer, sourceIndexSource = pool) { session }
+                    val opening = NativeCatalogRepository.SeriesOpening(kotlin.time.TestTimeSource())
+                    val detail = repo.liveMeta(MediaType.SERIES, title, null, opening).getOrThrow()
+                    assertEquals(case, 1, calls.count { it == (cinema to "meta/$title") })
+                    assertTrue(case, calls.none { it.second.startsWith("stream/") } && queries.isEmpty())
+                    val updates = repo.initialSeriesStreams(detail, episode, "owner", opening).toList()
+                    assertEquals(case, if (case == "mixed") 1 else 2, calls.count { it == (cinema to "meta/$title") })
+                    assertEquals(case, 1, calls.count { it == (peer to "stream/$episode") })
+                    assertTrue(case, updates.last().terminal && updates.last().groups.any { it.base == peer && it.streams.isNotEmpty() })
+                    assertTrue(case, updates.none { it.selectionReady && it.groups.isEmpty() })
+                    assertEquals(case, if (pool != null || indexer != null) listOf(episode) else emptyList<String>(), queries.toList())
+                } finally { lease?.close() }
+            }
         }
     }
 

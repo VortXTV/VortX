@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// The player holds the menu only while the bottom drawer is open. In
@@ -32,6 +33,20 @@ struct PlayerBrowserView: View {
                 .frame(width: frame.size.width, height: frame.size.height)
             }
             .foregroundStyle(.white)
+            .onReceive(CoreBridge.shared.$nativePlaylistChangeRevision.dropFirst()) { revision in
+                // This also fires for unrelated preference edits. Only a saved row owns a revision.
+                if menu?.id == snapshot.id, let proof = menu?.savedOrderProof,
+                   proof.authority.revision != revision { close() }
+            }
+            .onReceive(SavedPlaylistStore.shared.objectWillChange.receive(on: DispatchQueue.main)) { _ in
+                if menu?.id == snapshot.id, menu?.savedOrderProof?.isCurrent == false { close() }
+            }
+            .onReceive(ProfileStore.shared.$activeID.removeDuplicates().dropFirst()) { _ in
+                if menu?.id == snapshot.id { close() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: StremioAccount.credentialBoundaryDidChange)) { _ in
+                if menu?.id == snapshot.id { close() }
+            }
             .task(id: snapshot.id) { await loadTitles(snapshot) }
             .task(id: snapshot.id) { await loadPosters(snapshot) }
             .task(id: snapshot.policy.activeSeason) { await loadScores(snapshot) }
@@ -85,6 +100,13 @@ struct PlayerBrowserView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, snapshot.remote ? 30 : 8)
                 }
+                #if os(iOS)
+                .simultaneousGesture(DragGesture(minimumDistance: 14).onChanged { drag in
+                    guard abs(drag.translation.height) > abs(drag.translation.width),
+                          menu?.policy.clearsPreview(onDragIn: nil, focusedInput: keyboardIsActive) == true else { return }
+                    focus(nil, in: snapshot)
+                })
+                #endif
                 .onAppear {
                     if snapshot.remote, let focus = snapshot.policy.focus, focus.row != .episodes {
                         vertical.scrollTo(focus.row, anchor: .top)
@@ -144,7 +166,7 @@ struct PlayerBrowserView: View {
                 .padding(.leading, inset(snapshot))
                 #if !os(tvOS)
                 .simultaneousGesture(DragGesture(minimumDistance: 14).onChanged { _ in
-                    if row == .episodes && menu?.policy.focus?.row == row {
+                    if menu?.policy.clearsPreview(onDragIn: row, focusedInput: keyboardIsActive) == true {
                         focus(nil, in: snapshot)
                     }
                 })
@@ -229,10 +251,19 @@ struct PlayerBrowserView: View {
         menu?.imdb = imdb
         async let similar = Self.related(type: type, key: imdb ?? key, meta: snapshot.catalog)
         async let recommendations = Self.recommended(type: type, imdb: imdb, current: current)
-        if type == "movie", let imdb {
-            let collection = await TMDBClient.movieCollectionChronology(imdbID: imdb, type: type)
+        if type == "movie", snapshot.collection.isEmpty {
+            // Resolve one first row before recommendations appear. A late collection must never
+            // replace a focused row or move its remote selection.
+            var collection: TMDBClient.CollectionChronology?
+            if let imdb {
+                collection = await TMDBClient.movieCollectionChronology(imdbID: imdb, type: type)
+                guard active(id) else { return }
+            }
+            let tmdb = collection.map { "tmdb:\($0.currentTMDBID)" }
+            let aliases = [snapshot.meta.libraryId, key, imdb, tmdb].compactMap { $0 }
+            let saved = await PlayerSavedOrder.load(matching: aliases)
             guard active(id) else { return }
-            menu?.installCollection(collection)
+            menu?.installCollection(collection, saved: saved)
         }
         let items = await recommendations + similar
         guard active(id) else { return }

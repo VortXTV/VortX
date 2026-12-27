@@ -262,7 +262,36 @@ extension CoreCWItem {
     /// backdrop art, so the details can never collide with content that scrolled up.
     @Published private(set) var detailsVisible = true
     private var pending: Task<Void, Never>?
-    private var pendingEnrichment: Task<Void, Never>?
+    // One ordered provider chain per admitted page, grant and exact title. A warm subscriber
+    // may keep the request alive after focus moves, but can never publish to the current card.
+    private struct EnrichmentKey: Hashable {
+        let grant: UUID
+        let id: String
+        let type: String
+        let providers: [URL]
+    }
+    private struct Enrichment {
+        let ticket: UUID
+        let task: Task<Void, Never>
+        var warm: Bool
+        var focus: UUID?
+    }
+    private var enrichments: [EnrichmentKey: Enrichment] = [:]
+    private var focusedEnrichment: EnrichmentKey?
+    private var pendingEnrichment: Task<Void, Never>? {
+        focusedEnrichment.flatMap { enrichments[$0]?.task }
+    }
+
+    private func detachFocus(unless next: EnrichmentKey? = nil) {
+        guard let key = focusedEnrichment, key != next else { return }
+        if enrichments[key]?.warm == true {
+            enrichments[key]?.focus = nil
+        } else {
+            pendingEnrichment?.cancel()
+            enrichments[key] = nil
+        }
+        focusedEnrichment = nil
+    }
     // The previous disk format has no grant. Never adopt its artwork or text on a cold start.
     private static var enrichmentAccess: TVArtworkAccess?
     private static var enrichmentCache: [String: FocusedHero] = [:]
@@ -275,10 +304,23 @@ extension CoreCWItem {
         hero != nil && id == artworkID && artworkAccess?.isCurrent == true
     }
 
+    private var artworkSuspended = false
+
+    func resumeArtwork() {
+        guard artworkSuspended else { return }
+        artworkSuspended = false
+        guard let hero, let access = artworkAccess, access.isCurrent else { return }
+        // A warm read may have finished offscreen or still be in flight.
+        let restored = Self.resolve(hero, access: access)
+        if hero != restored { self.hero = restored }
+        enrichIfNeeded(restored)
+    }
+
     /// Keep the selected card for Back, but retire callbacks from the previous presentation.
     func suspendArtwork() {
+        artworkSuspended = true
         pending?.cancel()
-        pendingEnrichment?.cancel()
+        detachFocus()
         guard hero != nil else { return }
         objectWillChange.send()
         artworkID = UUID()
@@ -302,11 +344,13 @@ extension CoreCWItem {
     }
 
     func resetFocus() {
+        artworkSuspended = false
         serverSelection = nil
         pending?.cancel()
         pending = nil
-        pendingEnrichment?.cancel()
-        pendingEnrichment = nil
+        for request in enrichments.values { request.task.cancel() }
+        enrichments.removeAll()
+        focusedEnrichment = nil
         artworkAccess = nil
         if hero != nil { hero = nil }
     }
@@ -331,9 +375,11 @@ extension CoreCWItem {
         pending = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 150_000_000)
             guard !Task.isCancelled, self?.artworkAccess?.id == access.id, access.isCurrent else { return }
-            self?.hero = resolved
+            // A warm read can finish during the debounce, before there is a focus subscriber.
+            let settled = Self.resolve(hero, access: access)
+            self?.hero = settled
             self?.detailsVisible = showsDetails
-            self?.enrichIfNeeded(resolved)
+            self?.enrichIfNeeded(settled)
         }
     }
 
@@ -441,13 +487,29 @@ extension CoreCWItem {
     /// Fill in synopsis / rating / year / genres (and better art) for heroes that came from sparse
     /// library data. Only visible providers serving this title are eligible.
     private func enrichIfNeeded(_ hero: FocusedHero, apply: Bool = true) {
-        if apply { pendingEnrichment?.cancel() }
         guard hero.overview == nil, let access = artworkAccess, Self.prepareCache(access),
-              Self.enrichmentCache[hero.id]?.type != hero.type else { return }
-        let focus = artworkID
+              Self.enrichmentCache[hero.id]?.type != hero.type else {
+            if apply { detachFocus() }
+            return
+        }
         let candidates = Self.metaURLs(for: hero, access: access)
+        let key = EnrichmentKey(grant: access.id, id: hero.id, type: hero.type, providers: candidates)
+        if apply { detachFocus(unless: key) }
         guard !candidates.isEmpty else { return }
+        if apply { focusedEnrichment = key }
+        if enrichments[key] != nil {
+            if apply { enrichments[key]?.focus = artworkID }
+            else { enrichments[key]?.warm = true }
+            return
+        }
+        let ticket = UUID()
         let task = Task { [weak self] in
+            defer {
+                if self?.enrichments[key]?.ticket == ticket {
+                    self?.enrichments[key] = nil
+                    if self?.focusedEnrichment == key { self?.focusedEnrichment = nil }
+                }
+            }
             for url in candidates {
                 guard !Task.isCancelled, self?.artworkAccess?.id == access.id, access.isCurrent else { return }
                 var request = URLRequest(url: url)
@@ -478,17 +540,18 @@ extension CoreCWItem {
                                            overview: meta.description, genreLine: genreLine,
                                            logo: meta.logo ?? hero.logo,
                                            allowsUltraHD: meta.background != nil || hero.allowsUltraHD == true)
-                await MainActor.run {
-                    guard !Task.isCancelled, self?.artworkAccess?.id == access.id, Self.prepareCache(access),
-                          !apply || self?.permitsArtwork(focus) == true else { return }
-                    Self.storeEnrichment(hero.id, enriched)
-                    guard apply, let self, self.permitsArtwork(focus) else { return }
-                    self.hero = Self.resolve(hero, access: access)   // re-resolve so the live progress tail merges in
-                }
+                guard !Task.isCancelled, let self, self.artworkAccess?.id == access.id, Self.prepareCache(access),
+                      let request = self.enrichments[key], request.ticket == ticket else { return }
+                let focused = request.focus.map(self.permitsArtwork) == true
+                guard request.warm || focused else { return }
+                // Detail may already have supplied a newer accepted value while the warm read was running.
+                if Self.enrichmentCache[hero.id]?.type != hero.type { Self.storeEnrichment(hero.id, enriched) }
+                guard focused, let current = self.hero, current.id == hero.id, current.type == hero.type else { return }
+                self.hero = Self.resolve(current, access: access)
                 return
             }
         }
-        if apply { pendingEnrichment = task }
+        enrichments[key] = Enrichment(ticket: ticket, task: task, warm: !apply, focus: apply ? artworkID : nil)
     }
 
     private struct MetaProvider: Decodable {
@@ -690,7 +753,11 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
         // hero shows the logo in place of the serif title text, matching the iOS/Mac hero. Re-runs per hero.
         .task(id: visibleID) { await loadHeroLogo(visibleID) }
         .onDisappear { model.suspendArtwork(); heroLogo = nil }
-        .onChange(of: visible) { if !visible { model.suspendArtwork(); heroLogo = nil } }
+        .onAppear { if visible { model.resumeArtwork() } }
+        .onChange(of: visible) {
+            if visible { model.resumeArtwork() }
+            else { model.suspendArtwork(); heroLogo = nil }
+        }
         .onReceive(profiles.$activeID) { id in
             if id != profiles.activeID { model.resetFocus() }
         }

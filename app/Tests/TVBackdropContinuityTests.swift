@@ -11,6 +11,8 @@ import Foundation
         guard let response, let url = request.url, let host = url.host else { preconditionFailure("unexpected request") }
         precondition(request.cachePolicy == .reloadIgnoringLocalCacheData)
         hosts.append(host)
+        // Two overlapping readers must never overwrite the gate's pending continuation.
+        guard response.continuation == nil else { throw URLError(.resourceUnavailable) }
         let art = await response.wait()!
         let body = Data("{\"meta\":{\(identity)\"background\":\"\(art)\",\"description\":\"\(art)\"}}".utf8)
         return (body, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
@@ -155,6 +157,88 @@ extension FocusedItemModel {
         print("PASS typed poster return, page growth, removal, duplicate, interrupted layout, tab reset and viewer change")
     }
 
+    @MainActor static func sharedHeroRequests() async throws {
+        let session = URLSession.shared
+        defer { session.response = nil }
+        func sparse(_ id: String, _ line: String = "Movie") -> FocusedHero {
+            FocusedHero(id: id, type: "movie", title: id, backdrop: "seed", metaLine: line, overview: nil)
+        }
+        let requests = session.hosts.count
+        let model = FocusedItemModel()
+        model.seedIfEmpty(nil)
+        let first = Gate()
+        session.response = first
+        model.warm([sparse("warm"), sparse("warm")])
+        await first.untilWaiting()
+        model.focus(sparse("warm", "Movie  ·  52% watched"))
+        await model.settle()
+        first.release("shared")
+        await model.metadataCompletion?.value
+        guard session.hosts.count == requests + 1, model.hero?.overview == "shared",
+              model.hero?.metaLine.hasSuffix("52% watched") == true else {
+            print("FAIL warm and focus must share one request and keep live progress")
+            exit(1)
+        }
+
+        let seeded = FocusedItemModel()
+        let second = Gate()
+        session.response = second
+        seeded.seedIfEmpty(sparse("seed-and-warm"))
+        await second.untilWaiting()
+        let metadata = seeded.metadataCompletion
+        seeded.warm([sparse("seed-and-warm")])
+        seeded.suspendArtwork()
+        second.release("warm-only")
+        await metadata?.value
+        precondition(session.hosts.count == requests + 2 && seeded.hero?.overview == nil,
+                     "a warm subscriber may keep a request alive but cannot resurrect retired focus")
+        precondition(FocusedItemModel.cachedHero(for: "seed-and-warm")?.overview == "warm-only")
+
+        let during = Gate()
+        session.response = during
+        model.warm([sparse("during-dwell")])
+        await during.untilWaiting()
+        model.focus(sparse("during-dwell"))
+        during.release("arrived-during-dwell")
+        await model.settle()
+        precondition(session.hosts.count == requests + 3 && model.hero?.overview == "arrived-during-dwell",
+                     "resolve the cache again after the focus debounce")
+
+        let retired = Gate()
+        session.response = retired
+        let restart = FocusedItemModel()
+        restart.seedIfEmpty(sparse("restart"))
+        await retired.untilWaiting()
+        let previous = restart.metadataCompletion
+        restart.resetFocus()
+        let fresh = Gate()
+        session.response = fresh
+        restart.seedIfEmpty(sparse("restart"))
+        await fresh.untilWaiting()
+        retired.release("stale")
+        await previous?.value
+        precondition(FocusedItemModel.cachedHero(for: "restart") == nil)
+        fresh.release("replacement")
+        await restart.metadataCompletion?.value
+        precondition(session.hosts.count == requests + 5 && restart.hero?.overview == "replacement")
+        seeded.resumeArtwork()
+        precondition(seeded.hero?.overview == "warm-only" && session.hosts.count == requests + 5)
+        let returning = FocusedItemModel()
+        let active = Gate()
+        session.response = active
+        returning.seedIfEmpty(sparse("returning"))
+        await active.untilWaiting()
+        returning.warm([sparse("returning")])
+        let outstanding = returning.metadataCompletion
+        returning.suspendArtwork()
+        returning.resumeArtwork()
+        active.release("on-return")
+        await outstanding?.value
+        precondition(returning.hero?.overview == "on-return" && session.hosts.count == requests + 6,
+                     "Back must rejoin an in-flight warm request and keep its current grant")
+        print("PASS shared hero reads, progress, suspended focus, warm completion during dwell and owner reset")
+    }
+
     @MainActor static func main() async throws {
         try posterReturn()
         let frame = TVBackdropFrame<String>()
@@ -292,6 +376,7 @@ extension FocusedItemModel {
         }
         URLSession.shared.response = nil
         URLSession.shared.identity = ""
+        try await sharedHeroRequests()
         model.seedIfEmpty(hero("same"))
         precondition(model.hero == hero("same"))
         note(replacement, "B")

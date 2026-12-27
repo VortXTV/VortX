@@ -132,6 +132,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
@@ -843,6 +844,7 @@ class DetailViewModel(
     @Volatile private var metaRecoveryAttempted = false
     private val detailMutationFence = DetailMutationFence()
     private val detailMutationMutex = Mutex()
+    private var seriesOpening: NativeCatalogRepository.SeriesOpening? = null
     private val seriesOwner = PlaybackOwnerEpoch.capture()
     private val seriesViewer = seriesAccess()
 
@@ -1854,7 +1856,16 @@ class DetailViewModel(
         return result?.getOrNull()
     }
 
+    private fun ordinarySeriesOpening() = type == MediaType.SERIES && liveStation == null &&
+        continueWatchingAdmission == null && initialPreferredEpisode == null && explicitManualEpisodeId == null &&
+        metaId == id && !metaRecoveryAttempted && !MediaServerRepository.hasServers &&
+        seriesOwner?.let(PlaybackOwnerEpoch::isCurrent) == true && seriesViewer != null && seriesAccess() === seriesViewer
+
     private suspend fun routeMeta(): Result<MetaDetail> {
+        if (repo is NativeCatalogRepository && ordinarySeriesOpening() && sourceRequestFence.currentToken() == null) {
+            val candidate = NativeCatalogRepository.SeriesOpening()
+            return repo.liveMeta(type, metaId, null, candidate).also { if (it.isSuccess) seriesOpening = candidate }
+        }
         val station = liveStation ?: return repo.meta(type, metaId)
         val native = repo as? NativeCatalogRepository
         if (native == null || !isRouteAdmissionCurrent()) return Result.failure(IllegalStateException("Station unavailable"))
@@ -2283,6 +2294,7 @@ class DetailViewModel(
         sourceModel.setRawGroups(emptyList())
 
         val detail = (_meta.value as? UiState.Success)?.data
+        val firstSeries = seriesOpening.also { seriesOpening = null }
         // The final settlement can arrive after the description has replaced the card.
         val openedWithMovieCard = detail != null && movieCard?.detail === detail
         // [metaId] is the route id, or the `tt` a non-`tt` catalog id was recovered to (see
@@ -2353,6 +2365,10 @@ class DetailViewModel(
             } else if (repo is NativeCatalogRepository && detail != null && detail.id == metaId &&
                 detail.type == type && MediaServerRepository.hasServers) {
                 repo.mediaServerStreams(detail, episodeId, wantedAddon = wantedAddon)
+            } else if (repo is NativeCatalogRepository && detail != null && episodeId != null &&
+                firstSeries != null && request.generation == 1L && !forceRefresh && wantedAddon == null && advanceHint == null &&
+                detail.type == type && detail.id == id && ordinarySeriesOpening()) {
+                repo.initialSeriesStreams(detail, episodeId, request.profileId, firstSeries)
             } else repo.streamUpdates(
                 type = type,
                 id = metaId,
@@ -2408,7 +2424,8 @@ class DetailViewModel(
                     // admission/title-match policy as the coalescer. Keep [raw] for model/capture/cache:
                     // contribution capture intentionally precedes viewer-only display filtering.
                     val displayContext = lastCtx?.takeIf { it.requestGeneration == request.generation } ?: ctx
-                    val displayRaw = SourceListModel.displayGroups(raw, displayContext)
+                    // This receipt may paint combined server rows or skip publication altogether.
+                    val displayRaw by lazy(LazyThreadSafetyMode.NONE) { SourceListModel.displayGroups(raw, displayContext) }
                     if (awaitingMovieChoice) {
                         previewRequest = request
                         _manualMovieRowsOnly.value = true
@@ -2448,8 +2465,8 @@ class DetailViewModel(
                         canRetry = progress.canRetry && update.terminal))
                     if (update.selectionReady) sourceSettlement.value = EpisodeSourceSettlement(request, settled = true)
                     if (type == MediaType.MOVIE && directMovieReply.subscriptionCount.value > 0 && progress == null &&
-                        servers.isEmpty() && displayRaw.isNotEmpty() && ctx.prefs.useAddonOrder && ctx.pin == null &&
-                        update.isDirectMovieReply(repo::isSourcePoolPublicationCurrent)
+                        servers.isEmpty() && ctx.prefs.useAddonOrder && ctx.pin == null &&
+                        update.isDirectMovieReply(repo::isSourcePoolPublicationCurrent) && displayRaw.isNotEmpty()
                     ) directMovieReply.tryEmit(request to _streams.value)
                     // Smart Source Selection auto-pick (viewer opt-in, once per episode tap): play the
                     // best-ranked source of the FRESH raw groups straight away. Ranked directly (not via
@@ -3273,6 +3290,7 @@ class DetailViewModel(
         switchIsCurrent: (() -> Boolean)? = null,
         automatic: Boolean = false,
         advance: Boolean = false,
+        settleWarm: (suspend (Long, Deferred<Unit>?, () -> Boolean) -> Boolean)? = null,
     ): Result<PlayerSourceSwitchResolution> {
         if (type != MediaType.SERIES || _playback.value is Playback.Resolving) {
             return Result.failure(IllegalStateException())
@@ -3284,6 +3302,20 @@ class DetailViewModel(
         // Play now and keyboard Next are deliberate gestures, but neither chooses a different release.
         val selection = if (automatic || advance) automaticChoiceForAdvance(target.id)
             ?: return Result.failure(IllegalStateException("Choose a source to continue this episode.")) else null
+        val budget = episodeBudget()
+        if (settleWarm != null) {
+            val outgoing = _selectedEpisodeId.value
+            val pending = if (selection != null && nextEpisode()?.id == episodeId && !hasPreparedNextEpisode(episodeId)) {
+                preparedEpisodeSlot.pendingTicket()?.takeIf { it.capture.episodeId == episodeId }
+            } else null
+            fun current() = isRouteAdmissionCurrent() && sourceSwitchCommitGate.isValid() &&
+                _playback.value !is Playback.Resolving && _selectedEpisodeId.value == outgoing &&
+                (_meta.value as? UiState.Success)?.data === detail && selection?.current() != false &&
+                (pending == null || preparedEpisodeSlot.accepts(pending))
+            val accepted = settleWarm(budget.sourceRemainingMs(), pending?.publication, ::current)
+            currentCoroutineContext().ensureActive()
+            if (!accepted || !current()) return Result.failure(IllegalStateException("Episode switch superseded"))
+        }
         // Claim before startSourceLoad advances the outgoing request fence. A warm hit does not
         // load providers or resolve again; host acceptance alone installs its source-list context.
         preparedEpisodeSlot.claim(target.id)?.let { claimed ->
@@ -3338,7 +3370,6 @@ class DetailViewModel(
                 restorePresentation(previousPresentation)
             }
         }
-        val budget = episodeBudget()
         return budget.outer(discard = { it.getOrNull()?.discard() }) { withEpisodeSwitchCancellationRollback(::restorePreviousTargetIfCurrent) {
             val preference = bingePreference()
             val instantOnly = preference?.keepsInstantSource == true
