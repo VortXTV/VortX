@@ -23,6 +23,7 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
   let timer: number | undefined;
   let video: HTMLVideoElement | undefined;
   let mute: HTMLButtonElement | undefined;
+  let releaseOverlay: (() => void) | undefined;
   const observer = new IntersectionObserver(entries => {
     for (const entry of entries) {
       if (!entry.isIntersecting || entry.intersectionRatio < 0.25) {
@@ -50,6 +51,81 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
   function silence() {
     if (video) video.muted = true;
     mute?.remove();
+    releaseOverlay?.();
+    releaseOverlay = undefined;
+  }
+
+  // A successful audible start owns this slot until playback stops or the viewer moves on.
+  // Only the text and scrim recede. No input is consumed, including the gesture that wakes them.
+  function followAudiblePreview(clip: HTMLVideoElement) {
+    const contrast = window.matchMedia("(prefers-contrast: more), (forced-colors: active), (prefers-reduced-transparency: reduce)");
+    const inputs = ["pointerdown", "pointermove", "touchstart", "touchmove", "wheel", "scroll", "keydown", "focusin", "focusout", "input", "click"];
+    const interruptions = ["pause", "waiting", "seeking", "stalled"];
+    let playing = true;
+    let idle: number | undefined;
+    // Track inspection is optional in browsers. Respect a known video-only result.
+    const media = clip as HTMLVideoElement & { mozHasAudio?: boolean; audioTracks?: { length: number } };
+    const hasSound = () => !clip.muted && clip.volume > 0 &&
+      media.mozHasAudio !== false && media.audioTracks?.length !== 0;
+    const audible = () => playing && !clip.paused && !clip.ended && !clip.seeking && hasSound();
+    // play() can succeed while the first frame or a later frame is stuck. Neither a DOM event
+    // nor a gesture renews this deadline. Only a moving media clock can keep the slot occupied.
+    let observed = clip.currentTime;
+    let interruptedAt = observed;
+    const verifyProgress = () => {
+      if (!hasSound() || !visible() || !(clip.currentTime > observed)) return stop();
+      observed = clip.currentTime;
+      timer = window.setTimeout(verifyProgress, 10000);
+    };
+    window.clearTimeout(timer);
+    timer = window.setTimeout(verifyProgress, 10000);
+    const wake = () => {
+      window.clearTimeout(idle);
+      host.classList.remove("preview-idle");
+      if (!audible() || contrast.matches) return;
+      const before = clip.currentTime;
+      idle = window.setTimeout(() => {
+        if (audible() && visible() && !contrast.matches && !host.contains(document.activeElement) &&
+            document.hasFocus?.() !== false && clip.readyState >= 3 && clip.currentTime > before) {
+          host.classList.add("preview-idle");
+        }
+      }, 5000);
+    };
+    const sync = () => {
+      host.classList.toggle("preview-audible", audible());
+      wake();
+    };
+    const interrupt = () => { interruptedAt = clip.currentTime; playing = false; sync(); };
+    const resume = () => { playing = true; sync(); };
+    // A network stall can recover without a second 'playing' event when buffered data never ran out.
+    const progress = () => {
+      if (!playing && !clip.paused && !clip.seeking && clip.readyState >= 3 && clip.currentTime > interruptedAt) resume();
+    };
+    for (const type of inputs) document.addEventListener(type, wake, { capture: true, passive: true });
+    for (const type of interruptions) clip.addEventListener(type, interrupt);
+    clip.addEventListener("playing", resume);
+    clip.addEventListener("timeupdate", progress);
+    clip.addEventListener("volumechange", sync);
+    contrast.addEventListener?.("change", wake);
+    window.addEventListener("blur", wake);
+    window.addEventListener("focus", wake);
+    sync();
+    return () => {
+      window.clearTimeout(idle);
+      for (const type of inputs) document.removeEventListener(type, wake, true);
+      for (const type of interruptions) clip.removeEventListener(type, interrupt);
+      clip.removeEventListener("playing", resume);
+      clip.removeEventListener("timeupdate", progress);
+      clip.removeEventListener("volumechange", sync);
+      contrast.removeEventListener?.("change", wake);
+      window.removeEventListener("blur", wake);
+      window.removeEventListener("focus", wake);
+      host.classList.remove("preview-audible", "preview-idle");
+      if (!request.signal.aborted) {
+        window.clearTimeout(timer);
+        timer = window.setTimeout(stop, 10000);
+      }
+    };
   }
 
   function lowerVolume(clip: HTMLVideoElement, level?: number) {
@@ -131,6 +207,7 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
       if (!visible()) return stop();
       clip.classList.add("playing");
       if (!clip.muted && clip.volume > 0) {
+        releaseOverlay = followAudiblePreview(clip);
         mute = document.createElement("button");
         mute.type = "button";
         mute.className = "chip";

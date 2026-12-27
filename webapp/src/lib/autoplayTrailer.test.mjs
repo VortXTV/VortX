@@ -118,27 +118,33 @@ async function hero(t, config, play = async () => {}, readOnlyVolume = false) {
     if (tag !== "video") return;
     const player = new FakeElement(tag);
     if (readOnlyVolume) Object.defineProperty(player, "volume", { get: () => 1, set: () => {} });
-    return Object.assign(player, { volume: 1, paused: true, pause() { this.paused = true; }, load() {},
+    return Object.assign(player, { volume: 1, currentTime: 0, readyState: 4, paused: true, pause() { this.paused = true; }, load() {},
       async play() { starts.push(this.muted); await play(this); this.paused = false; } });
   } });
   globalThis.document = document;
   document.documentElement.style = { setProperty() {}, removeProperty() {} };
-  const timers = new Map();
+  const timers = new Map(), intervals = new Map();
   let tick = 0;
   Object.assign(window, { matchMedia: () => ({ matches: false }), setTimeout(fn, ms) { timers.set(++tick, { fn, ms }); return tick; },
-    clearTimeout(id) { timers.delete(id); }, setInterval() { return 0; }, clearInterval() {} });
+    clearTimeout(id) { timers.delete(id); },
+    setInterval(fn, ms) { intervals.set(++tick, { fn, ms }); return tick; }, clearInterval(id) { intervals.delete(id); } });
   document.body.innerHTML = '<section id="featured"></section>';
   const settings = await import("./settings.ts" + query);
   settings.updateSettings(config);
   const board = await import("../views/board.ts" + query);
   t.after(() => board.disposeFeatured());
-  const open = async () => {
-    board.mountFeatured([movie]);
+  const open = async (items = [movie]) => {
+    board.mountFeatured(items);
     for (const notify of observers) notify(true);
     for (const [id, { fn, ms }] of [...timers]) if (ms < 5000) { timers.delete(id); fn(); }
     await flush();
   };
-  return { open, board, starts, settings, observers, video: () => document.getElementById("featured").querySelector("video") };
+  const tickFor = duration => {
+    for (const [id, { fn, ms }] of [...timers]) if (duration === ms) { timers.delete(id); fn(); }
+    for (const { fn, ms } of [...intervals.values()]) if (duration === ms) fn();
+  };
+  const host = document.getElementById("featured");
+  return { open, board, starts, settings, observers, host, tickFor, video: () => host.querySelector("video") };
 }
 
 test("fresh installs and disabled autoplay create no media and make no preview requests", async t => {
@@ -367,4 +373,137 @@ test("oversized TMDB video metadata is cancelled before reading and a labelled t
   assert.equal(url, "https://trailer.vortx.tv/yt/" + first.key);
   assert.equal(cancelled, 1);
   assert.equal(reads, 0);
+});
+
+test("an audible preview keeps its place, softens only while advancing and wakes without eating input", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
+  await f.open([movie, { ...movie, id: "tt5678900", name: "Next" }]);
+  const clip = f.video();
+  const dim = () => f.host.classList.contains("preview-idle");
+  f.tickFor(5000); // No progress yet.
+  assert.equal(dim(), false);
+  clip.dispatchEvent(new FakeEvent("playing"));
+  clip.currentTime += 4;
+  f.tickFor(5000);
+  assert.equal(dim(), true);
+  f.tickFor(6000);
+  f.tickFor(280);
+  clip.currentTime += 6;
+  f.tickFor(10000); // Real progress keeps audible previews alive beyond the silent clip limit.
+  assert.equal(f.video(), clip);
+  for (const type of ["pointerdown", "pointermove", "keydown", "touchstart", "wheel", "focusin", "input", "scroll"]) {
+    const event = new FakeEvent(type);
+    assert.equal(document.dispatchEvent(event), true);
+    assert.equal(event.propagationStopped, false);
+    assert.equal(dim(), false, type);
+    clip.currentTime += 5;
+    f.tickFor(5000);
+    assert.equal(dim(), true, type);
+  }
+  const link = f.host.querySelector("a");
+  link.focus();
+  link.dispatchEvent(new FakeEvent("focusin"));
+  clip.currentTime += 5;
+  f.tickFor(5000);
+  assert.equal(dim(), false, "focused controls should stay readable");
+  clip.dispatchEvent(new FakeEvent("ended"));
+  assert.equal(f.video(), null);
+  link.blur();
+  link.dispatchEvent(new FakeEvent("focusout", { bubbles: true }));
+  f.tickFor(6000);
+  assert.equal(f.host.classList.contains("preview-audible"), false);
+  assert.equal(f.host.classList.contains("is-swapping"), true);
+});
+
+test("a buffering, muted, finished or retired preview immediately gives the text back", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
+  await f.open();
+  const clip = f.video();
+  const idle = () => {
+    clip.currentTime += 5;
+    f.tickFor(5000);
+    return f.host.classList.contains("preview-idle");
+  };
+  assert.equal(idle(), true);
+  for (const type of ["waiting", "pause", "seeking", "stalled"]) {
+    clip.dispatchEvent(new FakeEvent(type));
+    assert.equal(idle(), false, type);
+    clip.dispatchEvent(new FakeEvent("playing"));
+    assert.equal(idle(), true);
+  }
+  f.settings.updateSettings({ trailerAutoplaySound: false });
+  assert.equal(idle(), false);
+  assert.equal(clip.muted, true);
+  f.board.disposeFeatured();
+  clip.dispatchEvent(new FakeEvent("playing"));
+  assert.equal(idle(), false);
+  assert.equal(f.video(), null);
+});
+
+test("silent playback and a request for stronger contrast keep the full overlay", async t => {
+  const f = await hero(t, prefs);
+  await f.open();
+  const full = () => {
+    f.video().currentTime += 5;
+    f.tickFor(5000);
+    assert.equal(f.host.classList.contains("preview-idle"), false);
+  };
+  full();
+  f.settings.updateSettings({ trailerAutoplaySound: true });
+  window.matchMedia = query => ({ matches: query.includes("prefers-contrast") });
+  await f.open();
+  assert.equal(f.video().muted, false);
+  full();
+});
+
+test("a resolved play promise alone cannot pin a frozen hero", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
+  await f.open();
+  f.video().dispatchEvent(new FakeEvent("timeupdate"));
+  f.tickFor(10000);
+  assert.equal(f.video(), null);
+  assert.equal(f.host.classList.contains("preview-audible"), false);
+});
+
+test("a frozen media clock releases a dimmed hero even with repeated events", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
+  await f.open();
+  const clip = f.video();
+  clip.currentTime += 6;
+  f.tickFor(5000);
+  assert.equal(f.host.classList.contains("preview-idle"), true);
+  f.tickFor(10000);
+  assert.equal(f.video(), clip);
+  clip.dispatchEvent(new FakeEvent("waiting"));
+  clip.dispatchEvent(new FakeEvent("timeupdate"));
+  assert.equal(f.host.classList.contains("preview-audible"), false);
+  f.tickFor(10000);
+  assert.equal(f.video(), null);
+  assert.equal(f.host.classList.contains("preview-idle"), false);
+});
+
+for (const trackInfo of [{ mozHasAudio: false }, { audioTracks: { length: 0 } }]) {
+  test("a known video-only clip leaves the hero readable with " + Object.keys(trackInfo)[0], async t => {
+    const f = await hero(t, { ...prefs, trailerAutoplaySound: true }, clip => Object.assign(clip, trackInfo));
+    await f.open();
+    f.video().currentTime += 5;
+    f.tickFor(5000);
+    assert.equal(f.host.classList.contains("preview-idle"), false);
+    assert.equal(f.host.classList.contains("preview-audible"), false);
+  });
+}
+
+test("a brief interruption just before the watchdog wakes text without ending a moving preview", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
+  await f.open();
+  const clip = f.video();
+  clip.currentTime = 9.99;
+  clip.dispatchEvent(new FakeEvent("waiting"));
+  f.tickFor(10000);
+  assert.equal(f.video(), clip);
+  assert.equal(f.host.classList.contains("preview-idle"), false);
+  clip.dispatchEvent(new FakeEvent("playing"));
+  clip.currentTime += 8;
+  f.tickFor(10000);
+  assert.equal(f.video(), clip);
 });

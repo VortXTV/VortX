@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.view.MotionEvent
 import android.view.animation.AnticipateInterpolator
 import androidx.activity.ComponentActivity
+import kotlinx.coroutines.flow.MutableSharedFlow
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
@@ -33,6 +34,13 @@ import java.util.Locale
 /// once per process, not per Activity instance) -- see that class's doc comment for why that matters
 /// (engine double-init / event-listener orphaning safety across Activity recreation).
 class MainActivity : ComponentActivity() {
+    internal val previewInput = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        previewInput.tryEmit(Unit)
+    }
+
     // Observe trigger axes only while a player owns them. Android still handles the stick and D-pad.
     internal var playerGamepadMotion: ((MotionEvent) -> Unit)? = null
 

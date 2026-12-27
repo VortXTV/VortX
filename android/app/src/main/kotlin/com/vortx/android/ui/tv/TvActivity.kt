@@ -12,6 +12,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import com.vortx.android.tv.AndroidListProvider
 import com.vortx.android.tv.LaunchResult
 import androidx.activity.ComponentActivity
+import kotlinx.coroutines.flow.MutableSharedFlow
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
@@ -60,6 +61,13 @@ internal val LocalTvListHost = staticCompositionLocalOf<TvActivity?> { null }
 /// way the phone does (the source ranking's `isKids` gate lives inside [DetailViewModel], so it applies on
 /// TV with no extra code). Splash + edge-to-edge mirror [com.vortx.android.MainActivity].
 class TvActivity : ComponentActivity() {
+    internal val previewInput = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        previewInput.tryEmit(Unit)
+    }
+
     private val deepLinks = ActivityDeepLinkDelivery()
     internal var listToken by mutableStateOf<String?>(null)
     private var requestId: Long? = null

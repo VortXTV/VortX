@@ -78,7 +78,9 @@ import com.vortx.android.ui.components.preferredArtworkCandidates
 import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.rememberReducedMotion
+import com.vortx.android.ui.tv.HeroTrailerChrome
 import com.vortx.android.ui.tv.HeroTrailerLayer
+import com.vortx.android.ui.tv.trailerOverlay
 import com.vortx.android.ui.viewmodel.HomeViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -379,9 +381,11 @@ private fun PhoneHeroHeader(
     }
     val index = selectedIndex.toInt().coerceIn(0, candidates.lastIndex)
     val selected = candidates[index]
-    LaunchedEffect(selectedIdentity, candidateIds, interactionHeld, reducedMotion) {
-        if (!PhoneHeroPolicy.shouldRotate(candidates.size, reducedMotion, interactionHeld)) return@LaunchedEffect
+    val chrome = remember(selected.type, selected.id) { HeroTrailerChrome() }
+    LaunchedEffect(selectedIdentity, candidateIds, interactionHeld, reducedMotion, chrome.playing) {
+        if (chrome.playing || !PhoneHeroPolicy.shouldRotate(candidates.size, reducedMotion, interactionHeld)) return@LaunchedEffect
         delay(PhoneHeroPolicy.ROTATION_INTERVAL_MS)
+        if (chrome.playing) return@LaunchedEffect
         val next = PhoneHeroPolicy.nextIndex(index, candidates.size, forward = true)
         selectedIndex = next.toLong()
         selectedIdentity = PhoneHeroPolicy.identity(candidates[next])
@@ -474,48 +478,50 @@ private fun PhoneHeroHeader(
             )
         }
         if (trailerVisible) {
-            HeroTrailerLayer(item, reducedMotion, phone = true, modifier = Modifier.fillMaxSize())
+            HeroTrailerLayer(item, reducedMotion, chrome, phone = true, modifier = Modifier.fillMaxSize())
         }
         Column(modifier = Modifier.align(Alignment.BottomStart).padding(VortXTheme.spacing.edge)) {
-            if (PhoneHeroPolicy.shouldShowLogo(logoUrl, failedLogoUrl)) {
-                AsyncImage(
-                    model = logoUrl,
-                    contentDescription = item.name,
-                    contentScale = ContentScale.Fit,
-                    alignment = Alignment.BottomStart,
-                    modifier = Modifier.heightIn(max = 96.dp).fillMaxWidth(0.64f),
-                    onError = { failedLogoUrl = logoUrl },
-                )
-            } else {
-                Text(text = item.type.label.uppercase(), style = VortXTheme.type.eyebrow)
-                Text(
-                    text = item.name,
-                    style = VortXTheme.type.hero,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = VortXTheme.spacing.xs),
-                )
-            }
-            val meta = listOfNotNull(
-                item.year,
-                item.imdbRating?.let { "★ $it" },
-                item.genres.firstOrNull(),
-            ).joinToString("   ·   ")
-            if (meta.isNotBlank()) {
-                Text(
-                    text = meta,
-                    style = VortXTheme.type.label.copy(color = colors.textSecondary),
-                    modifier = Modifier.padding(top = 4.dp),
-                )
-            }
-            item.description?.takeIf { it.isNotBlank() }?.let { synopsis ->
-                Text(
-                    text = synopsis,
-                    style = VortXTheme.type.body.copy(color = colors.textSecondary),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = VortXTheme.spacing.sm),
-                )
+            Column(Modifier.trailerOverlay(chrome)) {
+                if (PhoneHeroPolicy.shouldShowLogo(logoUrl, failedLogoUrl)) {
+                    AsyncImage(
+                        model = logoUrl,
+                        contentDescription = item.name,
+                        contentScale = ContentScale.Fit,
+                        alignment = Alignment.BottomStart,
+                        modifier = Modifier.heightIn(max = 96.dp).fillMaxWidth(0.64f),
+                        onError = { failedLogoUrl = logoUrl },
+                    )
+                } else {
+                    Text(text = item.type.label.uppercase(), style = VortXTheme.type.eyebrow)
+                    Text(
+                        text = item.name,
+                        style = VortXTheme.type.hero,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = VortXTheme.spacing.xs),
+                    )
+                }
+                val meta = listOfNotNull(
+                    item.year,
+                    item.imdbRating?.let { "★ $it" },
+                    item.genres.firstOrNull(),
+                ).joinToString("   ·   ")
+                if (meta.isNotBlank()) {
+                    Text(
+                        text = meta,
+                        style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+                item.description?.takeIf { it.isNotBlank() }?.let { synopsis ->
+                    Text(
+                        text = synopsis,
+                        style = VortXTheme.type.body.copy(color = colors.textSecondary),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = VortXTheme.spacing.sm),
+                    )
+                }
             }
             onDirectResume?.takeIf { PhoneHeroPolicy.identity(item) == directResumeIdentity }?.let { resume ->
                 GlassButton(

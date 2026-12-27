@@ -89,6 +89,7 @@ internal fun TvAmbientHero(item: MetaItem?, modifier: Modifier = Modifier, trail
     val heroSpec: FiniteAnimationSpec<Float> =
         if (stillBackdrop) snap() else tween(VortXMotion.HERO_MS, easing = VortXMotion.easing)
 
+    val chrome = remember(item?.type, item?.id) { HeroTrailerChrome() }
     Box(modifier = modifier.background(colors.canvas).clipToBounds()) {
         // 1) Backdrop layer: the still art (with Ken Burns) plus the base legibility scrims, crossfaded.
         if (backdrop != VisualEffects.Backdrop.OFF) {
@@ -97,11 +98,11 @@ internal fun TvAmbientHero(item: MetaItem?, modifier: Modifier = Modifier, trail
             }
         }
 
-        if (trailerVisible) HeroTrailerLayer(item, reducedMotion, phone = false, modifier = Modifier.fillMaxSize())
+        if (trailerVisible) HeroTrailerLayer(item, reducedMotion, chrome, phone = false, modifier = Modifier.fillMaxSize())
 
         // 3) Metadata overlay: logo/title, year, rating, genre, synopsis on the lower-left band, crossfaded
         //    in lockstep with the backdrop so it always reads over whichever layer (still or clip) is behind.
-        Crossfade(targetState = item, animationSpec = heroSpec, label = "tvHeroOverlay") { current ->
+        Crossfade(targetState = item, modifier = Modifier.trailerOverlay(chrome), animationSpec = heroSpec, label = "tvHeroOverlay") { current ->
             if (current != null) TvHeroOverlay(current)
         }
     }
@@ -109,7 +110,7 @@ internal fun TvAmbientHero(item: MetaItem?, modifier: Modifier = Modifier, trail
 
 /** Dispose the entire resolver and player while the hero is covered or its owner is changing. */
 @Composable
-internal fun HeroTrailerLayer(item: MetaItem?, reducedMotion: Boolean, phone: Boolean, modifier: Modifier) {
+internal fun HeroTrailerLayer(item: MetaItem?, reducedMotion: Boolean, chrome: HeroTrailerChrome, phone: Boolean, modifier: Modifier) {
     if (item == null || !item.mayAutoplayTrailer() || reducedMotion) return
     if (LocalTvHeroCovered.current || !LocalWindowInfo.current.isWindowFocused) return
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
@@ -132,6 +133,7 @@ internal fun HeroTrailerLayer(item: MetaItem?, reducedMotion: Boolean, phone: Bo
                 sound = autoplay.sound,
                 muted = settings.muted,
                 volume = settings.volume,
+                chrome = chrome,
                 reducedMotion = reducedMotion,
                 modifier = modifier,
             )

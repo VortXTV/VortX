@@ -2,6 +2,8 @@ package com.vortx.android.ui.tv
 
 import android.content.Context
 import android.graphics.Color as AndroidColor
+import android.view.accessibility.AccessibilityManager
+import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
@@ -19,12 +21,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -36,12 +40,15 @@ import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.vortx.android.MainActivity
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
 import com.vortx.android.player.isOrdinaryDash
 import com.vortx.android.trailer.TrailerAutoplay
 import com.vortx.android.trailer.TrailerCoordinator
 import com.vortx.android.trailer.ambientTrailerVolume
+import com.vortx.android.trailer.audibleTrailer
+import com.vortx.android.trailer.observeTrailerIdle
 import com.vortx.android.trailer.autoplayTrailerId
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.CancellationException
@@ -49,7 +56,48 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 
-/// The hero owns a lightweight looping player. Its only audio opt-in is the active viewer's preview
+internal class HeroTrailerChrome {
+    var playing by mutableStateOf(false)
+    var idle by mutableStateOf(false)
+}
+
+/** Keep animation frame reads on the layer. A wake or interruption restores contrast at once. */
+@Composable
+internal fun Modifier.trailerOverlay(chrome: HeroTrailerChrome): Modifier {
+    if (!chrome.playing) return this
+    val idle = chrome.idle
+    val opacity = animateFloatAsState(
+        targetValue = if (idle) 0.55f else 1f,
+        animationSpec = if (idle) tween(400) else snap(),
+        label = "trailerOverlay",
+    )
+    return graphicsLayer { alpha = opacity.value }
+}
+
+@Composable
+private fun TrailerIdleMonitor(chrome: HeroTrailerChrome) {
+    val activity = LocalActivity.current ?: return
+    val input = when (activity) {
+        is MainActivity -> activity.previewInput
+        is TvActivity -> activity.previewInput
+        else -> return
+    }
+    val manager = remember(activity) { activity.getSystemService(AccessibilityManager::class.java) } ?: return
+    var enabled by remember(manager) { mutableStateOf(manager.isEnabled) }
+    DisposableEffect(manager) {
+        val listener = AccessibilityManager.AccessibilityStateChangeListener { enabled = it }
+        manager.addAccessibilityStateChangeListener(listener)
+        enabled = manager.isEnabled
+        onDispose { manager.removeAccessibilityStateChangeListener(listener) }
+    }
+    if (!enabled) {
+        LaunchedEffect(chrome, input) {
+            observeTrailerIdle(input) { chrome.idle = it }
+        }
+    }
+}
+
+/// The hero owns a lightweight player. Its only audio opt-in is the active viewer's preview
 /// setting. Manual trailers continue to use the detail screen and its separate language override.
 /// Seconds of settled focus before the ambient trailer resolves. Mirrors Apple `HomeHeroTrailerModel`'s 3s
 /// settle: flicking catalog-to-catalog re-arms this timer, so only the item the viewer lands on resolves.
@@ -103,6 +151,7 @@ internal fun TvHeroAmbientTrailer(
     sound: Boolean,
     muted: Boolean,
     volume: Double,
+    chrome: HeroTrailerChrome,
     reducedMotion: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -111,9 +160,10 @@ internal fun TvHeroAmbientTrailer(
     val colors = VortXTheme.colors
     var showClip by remember(playable.url) { mutableStateOf(false) }
     var failed by remember(playable.url) { mutableStateOf(false) }
+    var ended by remember(playable.url) { mutableStateOf(false) }
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val player = remember(playable.url, lifecycle) { buildAmbientTrailerPlayer(context, playable) }
+    val player = remember(playable.url, lifecycle, chrome) { buildAmbientTrailerPlayer(context, playable) }
     DisposableEffect(player, lifecycle) {
         // A paused activity may not receive a Compose frame. Stop audio immediately on the event.
         val observer = LifecycleEventObserver { _, event ->
@@ -131,25 +181,40 @@ internal fun TvHeroAmbientTrailer(
             override fun onPlayerError(error: PlaybackException) {
                 failed = true
             }
+
+            override fun onEvents(player: Player, events: Player.Events) {
+                ended = player.playbackState == Player.STATE_ENDED
+                chrome.playing = audibleTrailer(
+                    showClip && !failed && !ended,
+                    player.isPlaying,
+                    player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO),
+                    player.volume,
+                )
+            }
         }
         player.addListener(listener)
         onDispose {
+            chrome.playing = false
+            chrome.idle = false
             lifecycle.removeObserver(observer)
             player.removeListener(listener)
             player.release()
         }
     }
 
-    LaunchedEffect(player, sound, muted, volume, showClip, failed) {
-        val visible = showClip && !failed && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+    if (chrome.playing && !reducedMotion) TrailerIdleMonitor(chrome)
+    LaunchedEffect(player, sound, muted, volume, showClip, failed, ended) {
+        val visible = showClip && !failed && !ended && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         val output = ambientTrailerVolume(sound, visible, muted, volume)
+        // Silent motion can loop. An audible clip finishes once and returns to artwork.
+        player.repeatMode = if (output > 0f || ended) Player.REPEAT_MODE_OFF else Player.REPEAT_MODE_ALL
         player.setAudioAttributes(AudioAttributes.DEFAULT, output > 0f)
         player.volume = output
     }
 
     // Reveal alpha: instant when reduced motion, else a soft cross-fade. Hidden until the first frame and
     // dropped back to 0 on a load failure, so a missing/slow/dead clip never leaves a black band.
-    val revealAlpha = if (showClip && !failed) 1f else 0f
+    val revealAlpha = if (showClip && !failed && !ended) 1f else 0f
     val fadeSpec = if (reducedMotion) snap<Float>() else tween(HERO_TRAILER_FADE_MS)
     val animatedAlpha by animateFloatAsState(
         targetValue = revealAlpha,
@@ -182,6 +247,7 @@ internal fun TvHeroAmbientTrailer(
             Modifier
                 .fillMaxSize()
                 .alpha(animatedAlpha)
+                .trailerOverlay(chrome)
                 .background(
                     Brush.verticalGradient(
                         0.0f to colors.canvas.copy(alpha = 0.35f),
@@ -195,6 +261,7 @@ internal fun TvHeroAmbientTrailer(
             Modifier
                 .fillMaxSize()
                 .alpha(animatedAlpha)
+                .trailerOverlay(chrome)
                 .background(
                     Brush.horizontalGradient(
                         0f to colors.canvas.copy(alpha = 0.6f),

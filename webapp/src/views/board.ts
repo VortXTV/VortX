@@ -319,14 +319,14 @@ export function mountFeatured(pool: MetaItem[], current: () => boolean = () => t
         releaseFeatured = undefined;
         return;
       }
-      if (motion.matches || !available() || !current()) return;
+      if (motion.matches || !available() || !current() || host.classList.contains("preview-audible")) return;
       host.classList.add("is-swapping");
       fade = window.setTimeout(() => {
         if (mine !== revision) return;
         fade = undefined;
         host.classList.remove("is-swapping");
         // Focus may have entered Play while the old title was fading out.
-        if (!motion.matches && available() && current()) paint(1);
+        if (!motion.matches && available() && current() && !host.classList.contains("preview-audible")) paint(1);
       }, HERO_FADE_MS);
     }, HERO_ROTATE_MS);
   };

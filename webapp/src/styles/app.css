@@ -1819,13 +1819,19 @@ input:focus-visible {
   gap: var(--space-sm);
   max-width: min(760px, 92%);
   padding: 0 var(--space-edge) var(--space-lg);
-  transition: opacity var(--dur-state) var(--ease);
   /* Fade + rise in per item; `backwards` fill reverts after so the cross-fade-out still works. */
   animation: heroRise 0.6s var(--ease) backwards;
 }
 .featured.is-swapping .featured-bg,
 .featured.is-swapping .featured-content {
   opacity: 0;
+  transition: opacity var(--dur-state) var(--ease);
+}
+/* Apply the transition only on the way down. The first input restores full contrast immediately. */
+.featured.preview-idle:not(.is-swapping):not(:focus-within) .featured-content,
+.featured.preview-idle:not(.is-swapping):not(:focus-within) .featured-scrim {
+  opacity: 0.55;
+  transition: opacity 400ms var(--ease);
 }
 @keyframes kenburns {
   from {
