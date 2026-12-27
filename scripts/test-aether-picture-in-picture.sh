@@ -34,7 +34,15 @@ mailbox = block(av, "final class AVPlayerPiPDelegateBridge:", "// A main-actor o
                                  mailbox.replace("os(tvOS)", "os(tvOS) || TV_PIP_FIXTURE"))
 button = block(host, "private struct AVPlayerPictureInPictureButton", "\n    #endif")
 protocol = block(host, "@MainActor private protocol PlayerPictureInPictureControlling", "extension AVPlayerEngineController:")
+# Typecheck the actual label path without the unrelated preference readers.
+# The synthetic controller deliberately replaces UserDefaults with a disposable store.
+chrome = pathlib.Path("app/Sources/Player/PlayerTimeChrome.swift").read_text()
+control = block(chrome, "    static func control(_ label:", "\n    static func seek(")
 (out/"Button.swift").write_text("import SwiftUI\n"+protocol+"""
+private enum PlayerTimeChrome {
+    private typealias Core = PlayerTimeLabelCore
+""" + control + """
+}
 extension AetherPictureInPicture: PlayerPictureInPictureControlling {}
 extension View { func playerControlSurface(in: Circle) -> some View { self } }
 """+button+"\n")
@@ -101,7 +109,7 @@ sources=("$player/AetherEngine/AetherPictureInPicture.swift" app/SourcesAetherBr
          "$player/PlaybackMetadataFacts.swift" "$player/AetherEngine/AetherPlaybackTrace.swift"
          app/Tests/AetherSubtitleControllerFixtures.swift app/SourcesAetherKit/VortXAetherBridgePlayer.swift)
 for sdk in iphoneos appletvos; do
-  if [[ "$sdk" == iphoneos ]]; then target=ios16.0; extras=("$dir/Button.swift")
+  if [[ "$sdk" == iphoneos ]]; then target=ios16.0; extras=("$dir/Button.swift" app/SourcesShared/PlayerTimeLabel.swift)
   else target=tvos18.0; extras=(-D TV_PIP_FIXTURE); fi
   xcrun --sdk "$sdk" swiftc -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" -target "arm64-apple-$target" \
     -typecheck "${flags[@]}" "${shared[@]}" "${sources[@]}" "${extras[@]}"
