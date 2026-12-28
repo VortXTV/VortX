@@ -83,21 +83,22 @@ internal fun MusicButton(tv: Boolean, room: WatchPartyRoom?, current: () -> Bool
             profiles.isUnrestrictedAdult(roster) && !manager.pickerFileRecoveryPaused.value &&
             app.isPickerRosterCurrent(manager, roster) && access?.isCurrent() == true &&
             room?.showing != true && (room?.session?.state?.value?.phase).soloMusic()
-        if (!allowed()) return@key
-        val anchor = remember { FocusRequester() }
-        var open by remember { mutableStateOf(false) }
-        var returning by remember { mutableStateOf(false) }
-        OfflineButton(stringResource(R.string.music_title), tv, Modifier.focusRequester(anchor)) { if (allowed()) open = true }
-        LaunchedEffect(returning) {
-            if (returning && tv) {
-                withFrameNanos { }
-                anchor.musicFocus()
-                returning = false
+        if (allowed()) {
+            val anchor = remember { FocusRequester() }
+            var open by remember { mutableStateOf(false) }
+            var returning by remember { mutableStateOf(false) }
+            OfflineButton(stringResource(R.string.music_title), tv, Modifier.focusRequester(anchor)) { if (allowed()) open = true }
+            LaunchedEffect(returning) {
+                if (returning && tv) {
+                    withFrameNanos { }
+                    anchor.musicFocus()
+                    returning = false
+                }
             }
-        }
-        if (open) {
-            if (tv) TvAmbientBlocker()
-            MusicRoom(tv, { open && allowed() }) { open = false; returning = true }
+            if (open) {
+                if (tv) TvAmbientBlocker()
+                MusicRoom(tv, { open && allowed() }) { open = false; returning = true }
+            }
         }
     }
 }

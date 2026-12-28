@@ -2717,6 +2717,111 @@ struct PlayerScreen: View {
 
     // MARK: - System Now Playing (#157)
 
+    private var systemNextTrackContext: NowPlayingNextTrackContext? {
+        guard allowsWholeEpisodeChoices, acceptsPlayerCommand(), !reconnecting, !buffering,
+              !startingAirPlayVideo, !skipDBPreviewing, !persistenceBlockedForExit,
+              playerBrowser == nil, subtitleTiming.earTool == nil, holdSpeedPress == nil,
+              engineSurfaceTransfer == nil, avToMPVHandoff == nil, !avToMPVHandoffBlocked,
+              episodeAdvanceInFlightTarget == nil, pendingManualEpisodeNavigation == nil,
+              terminalFinalityRefreshGeneration == nil, !nativeDebridFreshLinkRecovery.freshLinkInFlight,
+              liveNavigation == nil, stationSession == nil,
+              let current = curMeta, current.type == "series",
+              let player = coordinator.player, let load = player.activeLoadToken, load == committedLoadToken,
+              assetSanityAttempt.isAccepted(owner: load),
+              FullscreenPlaybackGate.shared.ownsOnlyPlayer(playbackGateToken)
+        else { return nil }
+        #if os(iOS)
+        guard UIApplication.shared.applicationState != .background || PlaybackSettings.keepPlayingInBackground
+        else { return nil }
+        #if !CINEMA_UI_SMOKE_RENDERER
+        guard !googleCast.state.connecting, !googleCast.state.suspended else { return nil }
+        #endif
+        #endif
+        if let native = player as? AVPlayerEngineController,
+           native.isPictureInPictureActive || native.isPictureInPictureTransitioning
+                || native.player.isExternalPlaybackActive || native.player.reasonForWaitingToPlay == .interstitialEvent {
+            return nil
+        }
+        #if os(iOS) && VORTX_AETHER_ENGINE
+        if let pip = (player as? AetherEngineController)?.pictureInPicture,
+           pip.isPictureInPictureActive || pip.isPictureInPictureTransitioning {
+            return nil
+        }
+        #endif
+        let endPromptPossible = !upNextSuppressed && !skipTimingPending
+            && (upNextRemainingSeconds != nil || currentSkip?.kind == .credits)
+
+        return .init(load: load, episodeGeneration: episodeSwitchGeneration,
+                     sourceGeneration: sourceSwitchGeneration, episodeID: current.videoId, videoReady: videoWidth > 0 && videoHeight > 0,
+                     sourceAnchored: seriesItemAnchored, paused: isPaused, endPromptPossible: endPromptPossible)
+    }
+
+    /// Resolve authority and inventory on a substantive change, then again on command dispatch.
+    private var systemNextTrackOffer: NowPlayingNextTrackOffer? {
+        guard let context = systemNextTrackContext, let current = curMeta, let player = coordinator.player,
+              ["http", "https"].contains((curURL ?? url).scheme?.lowercased() ?? "")
+        else { return nil }
+        #if os(iOS)
+        guard foregroundRecoveryAllowed,
+              !AVAudioSession.sharedInstance().currentRoute.outputs.contains(where: { $0.portType == .airPlay })
+        else { return nil }
+        #endif
+        guard let target = NowPlayingNextTrackOffer.successor(of: current.videoId, inventory: manualEpisodeNavigationInventory),
+              let row = allEpisodeRefs.first(where: { $0.id == target }), row.labelScope.allows(current.libraryId),
+              episodeHasAired(target), visibleEpisodeEnd == nil,
+              AppleEpisodeResolverAdmission.route(videoID: target,
+                  refreshedMetadata: loadedSeriesVideoMetadata.first(where: { $0.id == target }),
+                  idResolver: loadEpisode, metadataResolver: loadEpisodeWithMetadata) != nil,
+              player.replayReady,
+              core.isUnrestrictedActiveAdult(playbackMutationTarget),
+              ProfileStore.shared.nativeProfileError == nil,
+              ProfileStore.shared.pickerPresentation().pinChallenge == nil,
+              ownsWatchedRelease
+        else { return nil }
+        let media = player.mediaSummary()
+        guard media.width > 0, media.height > 0 else { return nil }
+        return .init(load: context.load, episodeGeneration: context.episodeGeneration,
+                     sourceGeneration: context.sourceGeneration, episodeID: target)
+    }
+
+    private func refreshSystemNextTrack(revalidate: Bool = false) {
+        NowPlayingCenter.setNextTrack(owner: playbackGateToken, context: systemNextTrackContext, revalidate: revalidate,
+                                      current: { systemNextTrackOffer },
+                                      perform: { performManualNextEpisodeButton() })
+    }
+
+    private var systemNextTrackObservers: some View {
+        Color.clear
+        .onValueChange(of: systemNextTrackContext) { _ in refreshSystemNextTrack() }
+        .onReceive(FullscreenPlaybackGate.shared.$activePlayers.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            refreshSystemNextTrack()
+        }
+        .onReceive(core.$addons.map { addons in addons.map { [$0.transportUrl, $0.manifest.name] } }
+            .removeDuplicates().dropFirst().map { _ in () }
+            .merge(with: ProfileStore.shared.$nativeProfileError.map { $0 != nil }
+                .removeDuplicates().dropFirst().map { _ in () })
+            .receive(on: DispatchQueue.main)) { _ in
+            refreshSystemNextTrack(revalidate: true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVPlayerInterstitialEventMonitor.currentEventDidChangeNotification)
+            .receive(on: DispatchQueue.main)) { event in
+            guard let monitor = event.object as? AVPlayerInterstitialEventMonitor,
+                  let player = coordinator.player as? AVPlayerEngineController,
+                  monitor.primaryPlayer === player.player else { return }
+            refreshSystemNextTrack(revalidate: true)
+        }
+        .background {
+            if let native = coordinator.player as? AVPlayerEngineController {
+                Color.clear.onReceive(native.player.publisher(for: \.isExternalPlaybackActive)
+                    .removeDuplicates().dropFirst().receive(on: DispatchQueue.main)) { _ in
+                    refreshSystemNextTrack()
+                }
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
     /// What the Lock Screen / Control Center / Mac menu-bar card should show for what is playing RIGHT NOW.
     /// Built from the LIVE identity (`curTitle` / `curMeta`), never the immutable launch props, so a binge
     /// advance or an in-player source hop re-publishes the new episode. Series carry the show name +
@@ -3773,6 +3878,7 @@ struct PlayerScreen: View {
             }
             watchPartyPanelModel?.setChatForeground(phase == .active)
             if phase == .active { restoreWatchPartyPlayer() }
+            refreshSystemNextTrack()
         }
         .onValueChange(of: watchPartyCommittedLoad) { _ in
             invalidateWatchPartyOwner()
@@ -3797,6 +3903,7 @@ struct PlayerScreen: View {
         playerSceneWithPartyPlaybackObservers
         .onReceive(ProfileStore.shared.$activeID.dropFirst()) { next in
             if next != ProfileStore.shared.activeID {
+                NowPlayingCenter.disableNextTrack(owner: playbackGateToken)
                 _ = scrubThumbnails.bind(nil)
                 invalidateLocalTrickplayCapture()
             }
@@ -3817,16 +3924,19 @@ struct PlayerScreen: View {
             if !watchPartyEnabled { invalidateWatchPartyOwner() }
         }
         .onReceive(ProfileStore.shared.$profiles.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            refreshSystemNextTrack(revalidate: true)
             if replayTools.isActive, replayInput == nil { replayTools.cancel() }
             if watchPartyPanelModel?.profileIsCurrent == false { invalidateWatchPartyOwner() }
         }
         .onReceive(ProfileStore.shared.$pickedThisLaunch.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            refreshSystemNextTrack(revalidate: true)
             if replayTools.isActive, replayInput == nil { replayTools.cancel() }
             if watchPartyPanelModel?.profileIsCurrent == false { invalidateWatchPartyOwner() }
         }
         .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)
             .merge(with: NotificationCenter.default.publisher(for: CoreBridge.xperienceContextChangedNote))
             .receive(on: DispatchQueue.main)) { _ in
+            refreshSystemNextTrack(revalidate: true)
             if replayTools.isActive, replayInput == nil { replayTools.cancel() }
         }
         .onValueChange(of: speed) { value in
@@ -3963,8 +4073,10 @@ struct PlayerScreen: View {
             establishSubtitleTimingScopeIfAvailable()
         }
         .onValueChange(of: allowsWholeEpisodeChoices) { _ in retireChangedAutomaticTarget() }
+        .background { systemNextTrackObservers }
         .onValueChange(of: authoritativeSeriesEpisodes?.rows) { _ in
             retireChangedAutomaticTarget()
+            refreshSystemNextTrack(revalidate: true)
             seasonSubtitles.reconcileInventory(seasonSubtitleInventory)
             if let session = downloadSubtitleSession, session.seasonCopy, session.file?.source.permitsUse() == false {
                 session.retire()
@@ -3973,6 +4085,7 @@ struct PlayerScreen: View {
         }
         .onValueChange(of: allEpisodeRefs) { _ in
             consumePendingManualEpisodeNavigationIfReady()
+            refreshSystemNextTrack(revalidate: true)
         }
         // Position writes refresh the countdown themselves; a new or cleared duration must too.
         .onValueChange(of: duration) { _ in refreshUpNextRemaining() }
@@ -3983,21 +4096,23 @@ struct PlayerScreen: View {
             episodeInventoryUnavailable = false
             hydrateDirectResumeSeriesInventory()
         }
-        .onDisappear {
-            liveWatch?.suspend()
-            liveWatch = nil
-            invalidateWatchPartyOwner()
-            replayTools.cancel()
-            embeddedContributionLoad?.retire(); embeddedContributionLoad = nil
-            embeddedContributionTask?.cancel(); embeddedContributionTask = nil
-            FullscreenPlaybackGate.shared.playerDidDisappear(playbackGateToken)
-            retireSeasonSubtitles()
-            if privatePlayback == nil { RecentPlayback.shared.record(.closed, screen: playbackGateToken) }
-            #if os(iOS)
-            ApplePlaybackLifecycle.shared.unmount(playbackGateToken)
-            #endif
-        }
+        .onDisappear { retirePlayerContent() }
         .privatePlaybackLifetime(privatePlayback, controlsVisible: controlsVisible, close: leavePlayback)
+    }
+
+    private func retirePlayerContent() {
+        liveWatch?.suspend()
+        liveWatch = nil
+        invalidateWatchPartyOwner()
+        replayTools.cancel()
+        embeddedContributionLoad?.retire(); embeddedContributionLoad = nil
+        embeddedContributionTask?.cancel(); embeddedContributionTask = nil
+        FullscreenPlaybackGate.shared.playerDidDisappear(playbackGateToken)
+        retireSeasonSubtitles()
+        if privatePlayback == nil { RecentPlayback.shared.record(.closed, screen: playbackGateToken) }
+        #if os(iOS)
+        ApplePlaybackLifecycle.shared.unmount(playbackGateToken)
+        #endif
     }
 
     #if os(iOS) || os(macOS)
@@ -4712,6 +4827,7 @@ struct PlayerScreen: View {
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
             .receive(on: DispatchQueue.main)) { _ in
             refreshAutoSkipSettings()
+            refreshSystemNextTrack()
         }
         .onReceive(ConnectivityMonitor.shared.$networkUse.map(\.saving).removeDuplicates()) { saving in
             if saving { pauseNetworkPrefetch() }
@@ -4764,7 +4880,7 @@ struct PlayerScreen: View {
             if shouldUploadTrickplay {
                 scrubThumbnails.finishAndUploadIfNeeded(srcHeight: videoHeight)   // tag the set's source height (tvOS parity)
             }
-            NowPlayingCenter.clear()   // drop the Lock Screen / Control Center now-playing on close
+            NowPlayingCenter.clear(owner: playbackGateToken)
             #if os(iOS)
             IOSPlaybackIdleTimer.release(playbackIdleTimerOwner)
             PlayerOrientation.release()                       // hand orientation back to the user's rotation lock
@@ -4779,7 +4895,13 @@ struct PlayerScreen: View {
         // advance the published episode and the loaded file agree by construction, so only a pending
         // advance needs reconciling on return to foreground. Pairs with (never replaces) the mpv seam's
         // enterForeground, which restores video decode. macOS never suspends: not wired there.
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .merge(with: NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification))
+            .receive(on: DispatchQueue.main)) { _ in
+            refreshSystemNextTrack(revalidate: true)
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            refreshSystemNextTrack()
             foregroundVisit = UUID()
             suspendedAt = Date()   // only read on the way back in; see revalidateMountOnForeground
             suspendedTimePos = currentTime   // ... paired with the play head, so a mount that kept playing is provable
@@ -5812,6 +5934,7 @@ struct PlayerScreen: View {
                     // DISTINCT from the toggle now: the system sends the command it wants, so routing an
                     // explicit "play" into a toggle paused a playing film (#157).
                     NowPlayingCenter.wireCommands(
+                        owner: playbackGateToken,
                         play: {
                             viewerPlay()
                             publishWatchPartyControl("play", position: currentTime)
@@ -5866,6 +5989,7 @@ struct PlayerScreen: View {
                         stepSeconds: seekStepSeconds,
                         canScrub: NowPlayingPolicy.allowsScrubbing(duration: duration, isLive: effectivelyLive))
                     updateNowPlaying(at: d, force: true)   // publish the card immediately, not on the next tick
+                    refreshSystemNextTrack()
                     fetchPooledSubtitles()          // community-subtitle pool (P2/P3), fail-soft + gated
                     uploadEmbeddedSubtitlesIfNeeded()   // best-effort pooling of the file's own text tracks (P4)
                     applyPersistedVolume()          // restore the saved in-player volume + mute (D5)
@@ -6130,6 +6254,7 @@ struct PlayerScreen: View {
                 // Reflect the play/pause state on the Lock Screen immediately (timePos stops ticking while
                 // paused, so without this the now-playing rate would stay stuck at "playing").
                 updateNowPlaying(force: true)
+                refreshSystemNextTrack()
                 // External sync (Trakt) live scrobble pause/resume. Scrobble ONLY: this handler persists
                 // nothing else (no resume-point write). Additive + fail-soft + gated inside the coordinator;
                 // a no-op with empty creds. Live content is excluded (parity with the start/stop hooks).
@@ -11458,9 +11583,9 @@ struct PlayerScreen: View {
         isEpisodePlaybackContext && (directResumeInventoryRefreshPending || canNextEpisode)
     }
 
-    private func requestManualEpisodeNavigation(_ direction: AppleManualEpisodeNavigationIntent.Direction) {
-        guard privatePlayback == nil else { return }
-        guard isEpisodePlaybackContext, !playbackExited, let m = curMeta else { return }
+    @discardableResult
+    private func requestManualEpisodeNavigation(_ direction: AppleManualEpisodeNavigationIntent.Direction) -> Bool {
+        guard privatePlayback == nil, isEpisodePlaybackContext, !playbackExited, let m = curMeta else { return false }
         let intent = AppleManualEpisodeNavigationIntent(
             direction: direction,
             sessionID: playbackSessionID,
@@ -11482,13 +11607,14 @@ struct PlayerScreen: View {
         ) {
         case .navigate(let target):
             clearPendingManualEpisodeNavigation(reason: "manual target available")
-            _ = goToEpisode(target)
-            return
+            return goToEpisode(target)
         case .waitForInventory:
             pendingManualEpisodeNavigation = intent
             DiagnosticsLog.log("binge", "manual episode navigation queued direction=\(direction == .next ? "next" : "previous")")
+            return true
         case .unavailable:
             clearPendingManualEpisodeNavigation(reason: "accepted episode boundary")
+            return false
         }
     }
 
@@ -11532,6 +11658,12 @@ struct PlayerScreen: View {
         guard pendingManualEpisodeNavigation != nil else { return }
         pendingManualEpisodeNavigation = nil
         DiagnosticsLog.log("binge", "manual episode navigation cleared reason=\(reason)")
+    }
+
+    @discardableResult
+    private func performManualNextEpisodeButton() -> Bool {
+        if duration > 0 { reportProgress(currentTime) }
+        return requestManualEpisodeNavigation(.next)
     }
 
     private func goToNextEpisode() { requestManualEpisodeNavigation(.next) }
@@ -13493,8 +13625,12 @@ struct PlayerScreen: View {
                 ? PlayerTouchIconButton(icon: "backward.end.fill", label: PlayerTimeChrome.control("Previous episode")) { goToPrevEpisode() } : nil,
             next: isLive ? liveChannelButton(previous: false) : (showsNextEpisodeControl || hasNext)
                 ? PlayerTouchIconButton(icon: "forward.end.fill", label: PlayerTimeChrome.control("Next episode")) {
-                    if duration > 0 { reportProgress(currentTime) }
-                    if showsNextEpisodeControl { goToNextEpisode() } else { onNext() }
+                    if showsNextEpisodeControl {
+                        performManualNextEpisodeButton()
+                    } else {
+                        if duration > 0 { reportProgress(currentTime) }
+                        onNext()
+                    }
                 } : nil,
             backward: { seekBy(-seekStepSeconds) },
             forward: { seekBy(seekStepSeconds) },
@@ -13659,8 +13795,7 @@ struct PlayerScreen: View {
             }
             if showsNextEpisodeControl {
                 iconButton("forward.end.fill", label: PlayerTimeChrome.control("Next episode")) {
-                    if duration > 0 { reportProgress(currentTime) }   // flush before advancing (floor-guarded)
-                    goToNextEpisode()
+                    performManualNextEpisodeButton()
                 }
             } else if hasNext {
                 iconButton("forward.end.fill", label: PlayerTimeChrome.control("Next episode")) {
@@ -18781,6 +18916,7 @@ struct PlayerScreen: View {
     /// the cover down - so a stuck load can never trap the user with a Task still spinning. Routed from
     /// the always-present pre-start close button, the error-overlay Back, and the top-bar chevron.
     @MainActor private func leavePlayback() {
+        NowPlayingCenter.disableNextTrack(owner: playbackGateToken)
         if playerBrowser?.mini != nil { clearPlayerBrowser() }
         liveWatch?.suspend()
         liveWatch = nil

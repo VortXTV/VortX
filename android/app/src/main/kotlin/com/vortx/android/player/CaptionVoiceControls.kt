@@ -50,74 +50,75 @@ internal fun rememberCaptionVoice(
     val latest by rememberUpdatedState(source)
     return key(owner, engine, selection, primary, file, lifecycle, timing.ratio, timing.handSeconds, timing.statusRows) {
         var menu by remember { mutableStateOf<CaptionVoiceMenu?>(null) }
-        if (sheet != ControlSheet.SUBTITLE && sheet != ControlSheet.CAPTION_VOICE && menu?.active == null) return@key null
-        DisposableEffect(Unit) { onDispose { menu?.stop?.invoke() } }
-        LaunchedEffect(Unit) {
-            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                fun admitted() = isActive && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-                    owner.admit { true } && engine.isSubtitleSelectionCurrent(selection) &&
-                    engine.secondarySubtitleId < 0 && engine.primarySubtitleId == primary &&
-                    (engine.hasUnlistedPrimarySubtitle || primary >= 0 && engine.state.value.subtitleTracks.any {
-                        it.id == primary && it.selected
-                    })
-                if (!admitted()) return@repeatOnLifecycle
-                val timeline = source.timing.voiceTimeline(file.subtitleKey, file.cues) ?: return@repeatOnLifecycle
-                fun current() = admitted() && timeline.current()
-                fun playing() = latest.wantsPlayback() && engine.state.value.let {
-                    !it.isPaused && !it.isBuffering && !it.seekPending && !it.hasError && !it.hasEnded
-                }
-                fun unavailable() {
-                    if (current()) Toast.makeText(context, R.string.caption_voice_failed, Toast.LENGTH_SHORT).show()
-                }
-                val output = CaptionVoiceOutput(context)
-                try {
-                    val voices = output.connect()
-                    if (voices.isEmpty() || !current()) return@repeatOnLifecycle
-                    val playback = CaptionVoicePlayback.create(timeline.cues, timeline.offsetMs, { text, pace, level ->
-                        val voice = menu?.active ?: return@create false
-                        output.speak(voice, text, pace, level) {
-                            current() && playing() && rate == pace && audible == level && menu?.active == voice
-                        }
-                    }, output::stop) ?: return@repeatOnLifecycle
-                    lateinit var picker: CaptionVoiceMenu
-                    fun stop() {
-                        playback.retire()
-                        if (menu === picker) menu = null
+        if (sheet == ControlSheet.SUBTITLE || sheet == ControlSheet.CAPTION_VOICE || menu?.active != null) {
+            DisposableEffect(Unit) { onDispose { menu?.stop?.invoke() } }
+            LaunchedEffect(Unit) {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                    fun admitted() = isActive && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                        owner.admit { true } && engine.isSubtitleSelectionCurrent(selection) &&
+                        engine.secondarySubtitleId < 0 && engine.primarySubtitleId == primary &&
+                        (engine.hasUnlistedPrimarySubtitle || primary >= 0 && engine.state.value.subtitleTracks.any {
+                            it.id == primary && it.selected
+                        })
+                    if (!admitted()) return@repeatOnLifecycle
+                    val timeline = source.timing.voiceTimeline(file.subtitleKey, file.cues) ?: return@repeatOnLifecycle
+                    fun current() = admitted() && timeline.current()
+                    fun playing() = latest.wantsPlayback() && engine.state.value.let {
+                        !it.isPaused && !it.isBuffering && !it.seekPending && !it.hasError && !it.hasEnded
                     }
-                    picker = CaptionVoiceMenu(voices, { choice ->
-                        if (menu === picker && current() && choice in voices) {
-                            val ready = try { output.select(choice) } catch (_: RuntimeException) { false }
-                            if (ready && current() && menu === picker) picker.active = choice else {
-                                stop()
-                                unavailable()
+                    fun unavailable() {
+                        if (current()) Toast.makeText(context, R.string.caption_voice_failed, Toast.LENGTH_SHORT).show()
+                    }
+                    val output = CaptionVoiceOutput(context)
+                    try {
+                        val voices = output.connect()
+                        if (voices.isEmpty() || !current()) return@repeatOnLifecycle
+                        val playback = CaptionVoicePlayback.create(timeline.cues, timeline.offsetMs, { text, pace, level ->
+                            val voice = menu?.active ?: return@create false
+                            output.speak(voice, text, pace, level) {
+                                current() && playing() && rate == pace && audible == level && menu?.active == voice
                             }
+                        }, output::stop) ?: return@repeatOnLifecycle
+                        lateinit var picker: CaptionVoiceMenu
+                        fun stop() {
+                            playback.retire()
+                            if (menu === picker) menu = null
                         }
-                    }, ::stop)
-                    menu = picker
-                    while (menu === picker && current()) {
-                        if (picker.active == null) {
-                            delay(160)
-                            continue
+                        picker = CaptionVoiceMenu(voices, { choice ->
+                            if (menu === picker && current() && choice in voices) {
+                                val ready = try { output.select(choice) } catch (_: RuntimeException) { false }
+                                if (ready && current() && menu === picker) picker.active = choice else {
+                                    stop()
+                                    unavailable()
+                                }
+                            }
+                        }, ::stop)
+                        menu = picker
+                        while (menu === picker && current()) {
+                            if (picker.active == null) {
+                                delay(160)
+                                continue
+                            }
+                            if (output.hasError) { unavailable(); break }
+                            if (!playing()) playback.interrupt()
+                            else if (!playback.sample(engine.currentPositionMs, rate, audible, SystemClock.elapsedRealtime(),
+                                    engine.state.value.seekRevision)) {
+                                unavailable()
+                                break
+                            }
+                            delay(60)
                         }
-                        if (output.hasError) { unavailable(); break }
-                        if (!playing()) playback.interrupt()
-                        else if (!playback.sample(engine.currentPositionMs, rate, audible, SystemClock.elapsedRealtime(),
-                                engine.state.value.seekRevision)) {
-                            unavailable()
-                            break
-                        }
-                        delay(60)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: RuntimeException) {
+                        if (menu?.active != null) unavailable()
+                    } finally {
+                        menu?.stop?.invoke()
+                        output.close()
                     }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: RuntimeException) {
-                    if (menu?.active != null) unavailable()
-                } finally {
-                    menu?.stop?.invoke()
-                    output.close()
                 }
             }
-        }
-        menu
+            menu
+        } else null
     }
 }

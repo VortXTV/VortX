@@ -167,9 +167,10 @@ private fun rememberFavouriteApps(): FavouriteApps? {
             }
             FavouriteApps(app, pins, scope)
         }
-        if (!state.pins.current()) return@key null
-        LaunchedEffect(state) { state.reload() }
-        state
+        if (state.pins.current()) {
+            LaunchedEffect(state) { state.reload() }
+            state
+        } else null
     }
 }
 

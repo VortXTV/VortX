@@ -267,6 +267,68 @@ for (const side of [0, 1]) {
   });
 }
 
+test("system Next retains only a confirmed and still-owned episode from Detail", async () => {
+  for (const mode of ["normal", "gap", "last", "stale episode", "stale viewer", "closed"]) {
+    const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+    if (mode === "gap") f.meta = async () => ({ ...series, videos: [series.videos[0], series.videos[2]] });
+    try {
+      await watchEpisode(newHost(), mode === "last" ? 3 : 1);
+      const { url, options } = f.played[0];
+      if (mode === "gap" || mode === "last") {
+        assert.equal(options.systemNextAllowed, undefined, mode);
+        if (mode === "gap") assert.equal(typeof options.onNextEpisode, "function", "the manual chooser survives");
+        continue;
+      }
+      assert.equal(options.systemNextAllowed(url), true, mode);
+      assert.equal(options.systemNextAllowed("https://media.invalid/unknown"), false);
+      assert.equal(f.calls("tt7:1:2"), 0, "eligibility never opens a new lookup");
+      if (mode === "normal") {
+        firstFrame(f, 0, 1920, 1080);
+        options.onPrepareNextEpisode();
+        await flush();
+        options.onNextEpisode();
+        assert.equal(f.played[1].options.item.resumeId, "tt7:1:2");
+        assert.equal(f.calls("tt7:1:2"), 1, "the same manual action reuses the prepared listing");
+      } else {
+        if (mode === "stale episode") options.browse.episodes()[1].episode = 9;
+        if (mode === "stale viewer") f.account++;
+        if (mode === "closed") closePlayer();
+        assert.equal(options.systemNextAllowed(url), false, mode);
+        assert.equal(f.calls("tt7:1:2"), 0, mode);
+      }
+    } finally { closeDetail(); }
+  }
+});
+
+test("system Next refresh leaves the episode sequence alone and confirms the exact order on dispatch", async () => {
+  for (const duplicate of [0, 1]) {
+    const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+    try {
+      await watchEpisode(newHost(), 1);
+      const { url, options } = f.played[0];
+      const episodes = options.browse.episodes();
+      const unrelated = episodes[2];
+      let id = unrelated.id;
+      let reads = 0;
+      Object.defineProperty(unrelated, "id", { get() { reads++; return id; } });
+
+      for (let tick = 0; tick < 50; tick++) assert.equal(options.systemNextAllowed(url, false), true);
+      assert.equal(reads, 0, "holding the same target never enumerates unrelated episodes");
+      assert.equal(options.systemNextAllowed(url, true), true);
+      assert.ok(reads > 0, "a real press confirms the complete episode sequence");
+
+      id = episodes[duplicate].id;
+      assert.equal(options.systemNextAllowed(url, true), false, "an in-place duplicate makes the press ambiguous");
+      reads = 0;
+      assert.equal(options.systemNextAllowed(url, false), false, "a rejected sequence cannot register on the next tick");
+      assert.equal(reads, 0);
+      assert.equal(f.calls("tt7:1:2"), 0);
+      assert.equal(f.played.length, 1);
+      assert.equal(typeof options.onNextEpisode, "function", "the manual selection path is retained");
+    } finally { closeDetail(); }
+  }
+});
+
 test("the last episode has no next one to prepare", async () => {
   const f = fixture((id) => [addon("a", row(id, "A 1080p WEB-DL"))]);
   await watchEpisode(newHost(), 3);

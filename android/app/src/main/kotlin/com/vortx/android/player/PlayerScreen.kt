@@ -1967,22 +1967,6 @@ fun PlayerScreen(
         !engine.state.value.hasEnded && !engine.state.value.hasError && !castOwned &&
         withCurrentSubtitleOwnerState { true }
 
-    // System MediaSession over the live engine: headset/Bluetooth transport, the Android TV
-    // now-playing row, assistant play/pause. Scoped to this composition (no background playback
-    // exists to outlive it); rebuilt with the engine on a mid-session ExoPlayer fallback.
-    PlayerMediaSessionEffect(
-        engine = engine,
-        playable = currentPlayable,
-        speed = speed,
-        rewindInput = rewindInput,
-        setUserPlaying = ::userSetPlaying,
-        onUserSeek = {
-            invalidateDownloadedEnd()
-            skipSeekRevision++
-            invalidateAutoSkipPending(engine.state.value.positionMs)
-        },
-    )
-
     // BAD-SOURCE DISPATCH: hand the verdict to the host's auto-retry ladder exactly once per source.
     // Every bad-source class funnels through here -- a dead link (hasError), a silent stall
     // (stallError), a wrong/junk file (runtimeMismatch) -- so the ladder is the single recovery
@@ -3380,6 +3364,8 @@ fun PlayerScreen(
         }
     }
 
+    fun playManualNext(episode: Episode) = requestEpisodeSwitch(episode, advance = true)
+
     // When playback reaches its natural end, hand the ended signal to the host: the phone shell's Up
     // Next auto-advance for a series episode with a successor, or a plain return to the detail page
     // otherwise ([onEnded] defaults to [onBack]). GATED on ended-and-not-errored: a failed source must
@@ -3411,7 +3397,7 @@ fun PlayerScreen(
                     controlSheet.value == ControlSheet.NONE && subtitleTimingUi.ear == null && replay?.looping != true &&
                     canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
                     currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded()
-            }, play = { requestEpisodeSwitch(it, advance = true) }, sources = currentOnEpisodeSources, pause = ::userTogglePlayback)
+            }, play = ::playManualNext, sources = currentOnEpisodeSources, pause = ::userTogglePlayback)
         val offerPostPlay = rememberPostPlay(playbackSessionKey, currentPlayable, browseHost, isTvPlayer, eligible = {
             val final = engine.state.value
             final.hasEnded && !final.hasError && final.durationMs > 0 && !final.seekPending &&
@@ -3626,6 +3612,65 @@ fun PlayerScreen(
     fun keyboardOverlayOpen() = controlSheet.value != ControlSheet.NONE || showSkipEditor || partyPanelOpen ||
         castChooserOpen || castOwned || stillWatchingPrompt || subtitleTimingUi.ear != null
     val overlayOpen = keyboardOverlayOpen()
+
+    // Keep media-session setup outside the large player composition's generated method.
+    @Composable
+    fun bindSystemMediaSession(): (() -> Boolean)? {
+        val profiles = com.vortx.android.profile.ProfileStore.sharedOrNull()
+        val route = episodeEnd?.vm
+        fun currentNext(): SystemNextOffer<Episode>? {
+            val host = episodeEnd ?: return null
+            val state = engine.state.value
+            val lifecycle = lifecycleOwner.lifecycle.currentState
+            val intent = playbackIntent.snapshot()
+            if (!lifecycle.isAtLeast(Lifecycle.State.CREATED) ||
+                !lifecycle.isAtLeast(Lifecycle.State.STARTED) && pauseWhenBackgrounded() ||
+                intent.blockers.isNotEmpty() || intent.sourceTerminal || !playbackIntent.isBound(engine) ||
+                isLocalSession || currentPlayable.privateSession != null || currentPlayable.isTrailer || currentPlayable.isLive ||
+                currentPlayable.downloadedPlaybackAdmission != null || currentPlayable.mediaRef?.isSeries != true ||
+                sourceSwitchState.currentSource?.externalUrl != null || sourceSwitchState.currentSource == null ||
+                !state.hasPlaybackReceipt() || state.startupEvidence == PlaybackStartupEvidence.AUDIO_ONLY ||
+                state.durationMs <= 0 || isJunkDuration(state.durationMs, currentPlayable) ||
+                // Media3's existing transport proof requires the active seekable item and rejects ad periods.
+                engine is ExoPlayerEngine && !engine.canReplay(state.seekLoad) ||
+                !evidenceActive() || !sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) ||
+                sourceSwitchState.playable !== currentPlayable || currentOnSwitchEpisode == null ||
+                awaitingQuality || showStartupCover || controlsLocked || keyboardOverlayOpen() || sidebarFocused ||
+                sleepAtEpisodeEnd || replay?.looping == true || pip.isInPip || hostActivity?.isInPictureInPictureMode == true ||
+                castManager.state.value.isConnected ||
+                !canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) ||
+                host.watchingCredits || host.holdsCredits ||
+                !currentPlayable.providerIsCurrent() || currentPlayable.serverAccessEnded()
+            ) return null
+            val roster = profiles?.pickerRoster?.value ?: return null
+            if (!profiles.isUnrestrictedAdult(roster) ||
+                trackViewer?.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication)) != true ||
+                !withCurrentSubtitleOwnerState { true }) return null
+            return host.next()?.let { SystemNextOffer(it, state.seekLoad, state.seekRevision) }
+        }
+        return PlayerMediaSessionEffect(
+            engine = engine,
+            source = playbackSessionKey,
+            playable = currentPlayable,
+            speed = speed,
+            rewindInput = rewindInput,
+            setUserPlaying = ::userSetPlaying,
+            onUserSeek = {
+                invalidateDownloadedEnd()
+                skipSeekRevision++
+                invalidateAutoSkipPending(engine.state.value.positionMs)
+            },
+            readNext = ::currentNext,
+            playNext = ::playManualNext,
+            observeNext = listOfNotNull(
+                lifecycleOwner.lifecycle.currentStateFlow, castManager.state, partySession?.state,
+                route?.meta, route?.selectedEpisodeId, profiles?.pickerRoster, profiles?.activeProfile,
+                subtitleSyncManager?.sessionOwnerPresentation,
+            ),
+        )
+    }
+    val windowMediaNext = bindSystemMediaSession()
+
     // Once the TV player is mounted, Back clears its visible chrome before leaving playback.
     // Child sheets handle their own Back. The earlier exit handler still covers startup.
     BackHandler(enabled = isTvPlayer && !playerExitRequested) {
@@ -4486,7 +4531,9 @@ fun PlayerScreen(
                         userEdgeSeek(false)
                         return@onKeyEvent true
                     }
-                    else -> Unit
+                    else -> if (event.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_MEDIA_NEXT &&
+                        event.nativeKeyEvent.repeatCount == 0 && windowMediaNext?.invoke() == true
+                    ) return@onKeyEvent true
                 }
                 if (controlsLocked) {
                     // Locked: swallow everything except Back/Escape (leaving the player must always

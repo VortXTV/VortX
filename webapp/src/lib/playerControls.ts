@@ -32,10 +32,12 @@ import { escapeHtml } from "./dom";
 import { setLabel, setText } from "./domText";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
 import { normalSpeed, setRate, speedChoice, SPEEDS, type SpeedMemory } from "./playbackSpeed";
-import { onSessionAuthority } from "./vault";
+import { onSessionAuthority, sessionOwner } from "./vault";
 import { playerWindow } from "./desktop";
 import { mountMiniPlayer, type PlayerDisplay } from "./miniPlayer";
-import { onProfilesChange } from "./profiles";
+import { onProfilesChange, selectedStorageProfile } from "./profiles";
+import { capturePosterViewer } from "./posterOwner";
+import { mountSystemNext } from "./systemNext";
 import { savedMoments, type MomentSource } from "./savedMoments";
 import { playbackChoices } from "./playbackChoices";
 import { openSeasonFiles } from "./seasonFilesView";
@@ -192,6 +194,8 @@ export interface PlayerControlsCtx {
   hasNextEpisode?: boolean;
   /** Play the next episode. */
   onNextEpisode?: () => void;
+  /** The main browser player still owns a confirmed manual Next target. */
+  systemNextAllowed?: (confirm: boolean) => boolean;
   /** A single episode's automatic advance. A retired source has no authority. */
   autoAdvance?: { status(): "ready" | "stay" | "requested" | null; staying?(): boolean; stay(keepWarm?: boolean): void };
   upNext?: UpNext;
@@ -312,6 +316,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let previewSource: string | undefined;
   let disposed = false;
   let mini: ReturnType<typeof mountMiniPlayer> | undefined;
+  let systemNext: ReturnType<typeof mountSystemNext> | undefined;
   // pause() and load() can queue events after the next source has reused the same control IDs.
   const mediaListeners: [string, EventListener][] = [];
   const onMedia = (type: string, listener: EventListener, options?: AddEventListenerOptions) => {
@@ -768,6 +773,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     renderTime();
     renderClock();
     scheduleClockTick();
+    systemNext?.refresh();
   });
 
   // ---- fullscreen / pip / cast ----
@@ -790,8 +796,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const offReceiver = onProfilesChange(refreshOutput);
 
   // ---- next episode ----
-  const nextButton = $("pl-next");
-  nextButton?.addEventListener("click", () => ctx.onNextEpisode?.());
+  const nextButton = $<HTMLButtonElement>("pl-next");
+  const requestNextEpisode = () => {
+    try { ctx.onNextEpisode?.(); }
+    finally { systemNext?.refresh(); }
+  };
+  nextButton?.addEventListener("click", requestNextEpisode);
   const skipCorner = host.querySelector<HTMLElement>(".pl-corner");
   let upcoming: ReturnType<typeof mountUpNext> | undefined;
   if (skipCorner && ctx.upNext && ctx.autoAdvance) {
@@ -809,7 +819,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       },
       hold: keepWarm => { ctx.autoAdvance?.stay(keepWarm); renderSkip(); },
       restore: () => { if (mounted()) stage.focus({ preventScroll: true }); },
-      advance: choose => { if (choose) ctx.upNext?.choose(); else ctx.onNextEpisode?.(); },
+      advance: choose => { if (choose) ctx.upNext?.choose(); else requestNextEpisode(); },
     });
   }
   const stayBtn = $("pl-stay");
@@ -2479,7 +2489,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
   }
   const routeSound = () => sound.current() ? sound.refresh() : refreshSound();
-  const zoomOutput = observeOutput(video, () => { trackChanged(); postPlay?.dismiss(); resetZoom(); tuning?.reset(); replay?.refresh(); together?.refresh(); refreshStationOutput(); routeSound(); mini?.refresh(); });
+  const zoomOutput = observeOutput(video, () => { trackChanged(); postPlay?.dismiss(); resetZoom(); tuning?.reset(); replay?.refresh(); together?.refresh(); refreshStationOutput(); routeSound(); mini?.refresh(); systemNext?.refresh(); });
   onMedia("webkitcurrentplaybacktargetiswirelesschanged", routeSound);
   onMedia("loadedmetadata", sound.refresh);
   onMedia("play", sound.refresh);
@@ -3167,7 +3177,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     });
     if (target.kind === "none") return false;
     if (target.kind === "chapter") skipTo(target.seconds);
-    else ctx.onNextEpisode?.();
+    else requestNextEpisode();
     return true;
   };
 
@@ -3207,6 +3217,56 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     });
   } else video.disablePictureInPicture = true;
 
+  let stopSystemNext: (() => void) | undefined;
+  if (nextButton && ctx.onNextEpisode && ctx.systemNextAllowed && !ctx.privatePlayback && !ctx.protectedPlayback && !ctx.live &&
+      sessionOwner().session && selectedStorageProfile()?.kids === false) {
+    const viewerCurrent = capturePosterViewer();
+    let loading = false;
+    const nextAction = mountSystemNext(confirm => !loading && ownsVideo() && !host.hidden && !host.classList.contains("hidden") &&
+      !mini?.active() && onDemand() && video.readyState >= 2 && video.videoWidth > 0 && !video.error && !video.seeking &&
+      !video.srcObject && !video.mediaKeys && zoomOutput.local() && !remoteSound(video) &&
+      !document.pictureInPictureElement && !("webkitPresentationMode" in video && video.webkitPresentationMode === "picture-in-picture") &&
+      !nextButton.disabled && (!nextButton.hidden || (!!upcoming?.visible() && !upcoming.held())) &&
+      !stillWatching.isPrompting() && !panelOpen() && actions.panel.hidden && previewTime === null &&
+      scrubPointer === null && !holdFrom && !pinch && !replay?.busy() &&
+      !skipSegments.some(s => s.kind === "preview" && s.start <= video.currentTime && video.currentTime < s.end) &&
+      !host.querySelector(".player-error, .advisory-notice") &&
+      !document.body.querySelector(".trailer-overlay, .pin-prompt, .profile-picker, dialog[open], [aria-modal=true]:not([hidden])") &&
+      ctx.shortcutsAllowed?.() !== false && viewerCurrent() && ctx.systemNextAllowed?.(confirm) === true, requestNextEpisode);
+    systemNext = nextAction;
+    const observer = typeof MutationObserver === "function" ? new MutationObserver(nextAction.refresh) : undefined;
+    observer?.observe(document.body, {
+      subtree: true, childList: true, attributes: true,
+      attributeFilter: ["hidden", "open", "aria-modal", "aria-hidden", "disabled"],
+    });
+    const retire = () => { nextAction.dispose(); observer?.disconnect(); };
+    for (const event of ["loadstart", "emptied", "waiting"]) onMedia(event, () => { loading = true; nextAction.refresh(); });
+    for (const event of ["loadeddata", "canplay", "playing"]) onMedia(event, () => { loading = false; nextAction.refresh(); });
+    for (const event of ["timeupdate", "durationchange", "play", "pause", "ended", "error", "seeking", "seeked",
+      "enterpictureinpicture", "leavepictureinpicture", "webkitpresentationmodechanged", "webkitcurrentplaybacktargetiswirelesschanged"]) {
+      onMedia(event, nextAction.refresh);
+    }
+    for (const event of ["encrypted", "waitingforkey", "webkitneedkey"]) onMedia(event, retire);
+    const storageChanged = (event: StorageEvent) => { if (viewerStorageChanged(event)) retire(); else nextAction.refresh(); };
+    const offNextViewer = onSessionAuthority(retire);
+    const offNextProfile = onProfilesChange(nextAction.refresh);
+    document.addEventListener("visibilitychange", nextAction.refresh);
+    window.addEventListener("storage", storageChanged);
+    window.addEventListener("vortx:profile-changed", retire);
+    window.addEventListener("vortx:addons-changed", nextAction.refresh);
+    window.addEventListener("pagehide", retire);
+    stopSystemNext = () => {
+      retire();
+      offNextViewer();
+      offNextProfile();
+      document.removeEventListener("visibilitychange", nextAction.refresh);
+      window.removeEventListener("storage", storageChanged);
+      window.removeEventListener("vortx:profile-changed", retire);
+      window.removeEventListener("vortx:addons-changed", nextAction.refresh);
+      window.removeEventListener("pagehide", retire);
+    };
+  }
+
   // initial paint
   syncSpeed();
   renderPlay();
@@ -3216,6 +3276,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   scheduleClockTick();
   show();
   if (stage.isConnected && !host.contains(document.activeElement)) stage.focus({ preventScroll: true });
+  systemNext?.refresh();
 
   return {
     host, video,
@@ -3261,6 +3322,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       }
       const changed = hls !== next;
       hls = next;
+      systemNext?.refresh();
       if (changed) refreshInfo?.();
       syncSpeed();
       if (openMenu === "settings") buildSettingsMenu();
@@ -3313,15 +3375,18 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     atEpisodeEnd(next: () => void) {
       renderStay();
       stillWatching.atEpisodeEnd(next);
+      systemNext?.refresh();
     },
     setSkipSegments(segments: SkipSegment[]) {
       frames?.hide();
       skipSegments = segments;
       renderSkip(); // re-evaluate against the current time so a Skip button can appear right away
       renderTime(); // the credits time comes from the same segments
+      systemNext?.refresh();
     },
     dispose() {
       disposed = true;
+      stopSystemNext?.();
       dropPreview();
       document.removeEventListener("visibilitychange", hidePreview);
       mini?.dispose();

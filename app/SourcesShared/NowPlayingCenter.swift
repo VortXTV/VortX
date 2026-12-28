@@ -1,9 +1,93 @@
+import Foundation
 import MediaPlayer
 #if canImport(UIKit)
 import UIKit
 #elseif canImport(AppKit)
 import AppKit
 #endif
+
+/// The cheap inputs observed during rendering and transport. Source and viewer authority and
+/// episode inventory are resolved only when this context changes or a publisher invalidates it.
+struct NowPlayingNextTrackContext: Equatable {
+    let load: PlayerLoadToken
+    let episodeGeneration: Int
+    let sourceGeneration: Int
+    let episodeID: String
+    let videoReady: Bool
+    let sourceAnchored: Bool
+    let paused: Bool
+    let endPromptPossible: Bool
+}
+
+struct NowPlayingNextTrackOffer: Equatable {
+    let load: PlayerLoadToken
+    let episodeGeneration: Int
+    let sourceGeneration: Int
+    let episodeID: String
+
+    /// A manual button can wait for inventory or resolve legacy IDs. System Next requires a
+    /// unique, numbered neighbour in the already accepted manual order.
+    static func successor(of currentID: String, inventory: [AppleManualEpisodeNavigationCandidate]) -> String? {
+        guard let index = inventory.firstIndex(where: { $0.id == currentID }),
+              index + 1 < inventory.count else { return nil }
+        let target = inventory[index + 1].id
+        guard WatchedRelease.isSuccessor(target, after: currentID,
+                in: inventory.map { ($0.id, $0.season, $0.episode) }) else { return nil }
+        return target
+    }
+}
+
+/// A callback belongs to one uninterrupted offer. Retain both positive and negative admission
+/// across steady playback. Dispatch checks current playback again, bypassing the observation.
+@MainActor
+final class NowPlayingNextTrackRegistration {
+    private struct Observation: Equatable {
+        let owner: UUID
+        let context: NowPlayingNextTrackContext
+    }
+
+    private struct Target {
+        let owner: UUID
+        let offer: NowPlayingNextTrackOffer
+        let generation: UUID
+        let current: @MainActor @Sendable () -> NowPlayingNextTrackOffer?
+        let perform: @MainActor @Sendable () -> Bool
+    }
+
+    private var observation: Observation?
+    private var target: Target?
+    var generation: UUID? { target?.generation }
+
+    func update(owner: UUID, context: NowPlayingNextTrackContext?, revalidate: Bool = false,
+                current: @escaping @MainActor @Sendable () -> NowPlayingNextTrackOffer?,
+                perform: @escaping @MainActor @Sendable () -> Bool) -> UUID? {
+        guard let context else {
+            clear(owner: owner)
+            return generation
+        }
+        let observed = Observation(owner: owner, context: context)
+        guard revalidate || observation != observed else { return generation }
+        observation = observed
+        guard let offer = current() else { target = nil; return nil }
+        let generation = UUID()
+        target = .init(owner: owner, offer: offer, generation: generation, current: current, perform: perform)
+        return generation
+    }
+
+    func dispatch(_ generation: UUID, revokeTarget: () -> Void) -> Bool {
+        guard let target, target.generation == generation else { return false }
+        let current = target.current()
+        clear(owner: target.owner)
+        revokeTarget()
+        guard current == target.offer else { return false }
+        return target.perform()
+    }
+
+    func clear(owner: UUID) {
+        if observation?.owner == owner { observation = nil }
+        if target?.owner == owner { target = nil }
+    }
+}
 
 /// Drives the system Now Playing surface and routes its remote controls back into the player, on EVERY Apple
 /// surface: the Apple TV Control Center "Now Playing" card and Siri Remote transport (tvOS), the Lock Screen
@@ -46,6 +130,9 @@ enum NowPlayingCenter {
     private static var artworkURL: String?
     private static var artworkTask: Task<Void, Never>?
     private static var commandGeneration: UUID?
+    private static var commandOwner: UUID?
+    private static let nextTrack = NowPlayingNextTrackRegistration()
+    private static var nextTrackTarget: Any?
 
     // MARK: - Publishing
 
@@ -178,13 +265,16 @@ enum NowPlayingCenter {
     ///   - seekTo: absolute position, for a drag on the system progress bar.
     ///   - canScrub: whether position control is meaningful (false for live / durationless streams, where the
     ///     commands stay disabled instead of silently swallowing the input).
-    static func wireCommands(play: @escaping @MainActor @Sendable () -> Void,
+    static func wireCommands(owner: UUID,
+                             play: @escaping @MainActor @Sendable () -> Void,
                              pause: @escaping @MainActor @Sendable () -> Void,
                              togglePause: @escaping @MainActor @Sendable () -> Void,
                              seekBy: @escaping @MainActor @Sendable (Double) -> Void,
                              seekTo: @escaping @MainActor @Sendable (Double) -> Void,
                              stepSeconds: Double,
                              canScrub: Bool) {
+        if let commandOwner { disableNextTrack(owner: commandOwner) }
+        commandOwner = owner
         let original = UUID()
         commandGeneration = original
         let c = MPRemoteCommandCenter.shared()
@@ -227,12 +317,49 @@ enum NowPlayingCenter {
             return performCommand(original: original) { seekTo(position) }
         }
 
-        // Explicitly off: left enabled with no target these still advertise themselves to the system, which
-        // draws dead next/previous buttons on the card. Episode navigation lives in the player's own chrome.
+        // The player enables Next separately once its committed load has a manual episode successor.
         c.nextTrackCommand.isEnabled = false
         c.previousTrackCommand.isEnabled = false
         c.seekForwardCommand.isEnabled = false
         c.seekBackwardCommand.isEnabled = false
+    }
+
+    static func setNextTrack(owner: UUID, context: NowPlayingNextTrackContext?, revalidate: Bool = false,
+                             current: @escaping @MainActor @Sendable () -> NowPlayingNextTrackOffer?,
+                             perform: @escaping @MainActor @Sendable () -> Bool) {
+        guard owner == commandOwner else { return }
+        let previous = nextTrack.generation
+        let generation = nextTrack.update(owner: owner, context: context, revalidate: revalidate,
+                                          current: current, perform: perform)
+        guard generation != previous else { return }
+        removeNextTrackTarget()
+        guard let generation, let original = commandGeneration else { return }
+        let command = MPRemoteCommandCenter.shared().nextTrackCommand
+        nextTrackTarget = command.addTarget { @Sendable _ in
+            performCommand(original: original, accepting: {
+                nextTrack.dispatch(generation) {
+                    // The command is already invalid. Change MediaPlayer's target list after its
+                    // current callback can return, and leave any replacement registered in that turn.
+                    DispatchQueue.main.async {
+                        if nextTrack.generation == nil { removeNextTrackTarget() }
+                    }
+                }
+            })
+        }
+        command.isEnabled = true
+    }
+
+    static func disableNextTrack(owner: UUID) {
+        guard owner == commandOwner else { return }
+        nextTrack.clear(owner: owner)
+        removeNextTrackTarget()
+    }
+
+    private static func removeNextTrackTarget() {
+        let command = MPRemoteCommandCenter.shared().nextTrackCommand
+        command.isEnabled = false
+        if let target = nextTrackTarget { command.removeTarget(target) }
+        nextTrackTarget = nil
     }
 
     /// Preserve synchronous command status/action ordering without assuming MediaPlayer's callback queue.
@@ -241,9 +368,17 @@ enum NowPlayingCenter {
     private nonisolated static func performCommand(
         original: UUID, action: @escaping @MainActor @Sendable () -> Void
     ) -> MPRemoteCommandHandlerStatus {
-        let perform: @MainActor @Sendable () -> MPRemoteCommandHandlerStatus = {
-            guard commandGeneration == original else { return .commandFailed }
+        performCommand(original: original, accepting: {
             action()
+            return true
+        })
+    }
+
+    private nonisolated static func performCommand(
+        original: UUID, accepting action: @escaping @MainActor @Sendable () -> Bool
+    ) -> MPRemoteCommandHandlerStatus {
+        let perform: @MainActor @Sendable () -> MPRemoteCommandHandlerStatus = {
+            guard commandGeneration == original, action() else { return .commandFailed }
             return .success
         }
         if Thread.isMainThread {
@@ -269,7 +404,10 @@ enum NowPlayingCenter {
     /// Tear the Now Playing session down when the player closes. Clearing the info dictionary is what removes
     /// the card from Control Center; dropping the targets is what stops a stale closure holding the last
     /// player alive and swallowing transport presses meant for whatever plays next.
-    static func clear() {
+    static func clear(owner: UUID) {
+        guard owner == commandOwner else { return }
+        disableNextTrack(owner: owner)
+        commandOwner = nil
         commandGeneration = nil
         artworkTask?.cancel(); artworkTask = nil
         artwork = nil; artworkURL = nil

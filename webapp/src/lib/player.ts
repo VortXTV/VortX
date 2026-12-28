@@ -133,6 +133,8 @@ export interface PlayOptions {
   /** Play the next episode; when present the player shows a "Next Episode" affordance (and auto-advances
    *  near the end for a series). Undefined for movies / the last episode. */
   onNextEpisode?: (reason?: "eof") => void;
+  /** Retain the manual Next target from Detail. Confirm its exact order only for a system press. */
+  systemNextAllowed?: (url: string, confirm: boolean) => boolean;
   upNext?: UpNext;
   /** Told how each source in the chain turned out (see SourceOutcome), e.g. to remember a dead link. */
   onSourceOutcome?: (url: string, outcome: SourceOutcome) => void;
@@ -372,7 +374,8 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
     opts = {
       ...opts, privatePlayback: true, fallbacks: opts.fallbacks?.filter(address => privateDirect(address, opts)),
       advisory: undefined, browse: undefined, preloadedRow: undefined, onSourceOutcome: undefined, onSourceMedia: undefined,
-      upNext: undefined, onNextEpisode: undefined, onPrepareNextEpisode: undefined, onPreloadNextEpisode: undefined,
+      upNext: undefined, onNextEpisode: undefined, systemNextAllowed: undefined,
+      onPrepareNextEpisode: undefined, onPreloadNextEpisode: undefined,
       receiverEligible: undefined, momentSource: undefined, seriesSubtitleCurrent: undefined,
     };
   }
@@ -906,6 +909,12 @@ async function mountAndLoad(
     creditScenes: browse && !opts.privatePlayback ? () => scenes : undefined,
     hasNextEpisode: !!opts.onNextEpisode,
     onNextEpisode: nextEpisode,
+    systemNextAllowed: localTitle && item?.type === "series" && nextEpisode && opts.systemNextAllowed ? confirm =>
+      ownsPlay() && positioned && credited() && !dismissLower && episodeAdvance !== "requested" &&
+      !nativePlaybackOwned() && (requiredHeight === null || playedHeight !== null) &&
+      (!guard?.language || matchesAudio(vid, guard.language)) && !!vid.src && vid.currentSrc === vid.src &&
+      (hls ? clearStream === hls && hls.media === vid && hls.url === url && hls.latestLevelDetails?.live === false
+        : vid.src === new URL(url, globalThis.location?.href).href) && opts.systemNextAllowed?.(url, confirm) === true : undefined,
     upNext: !channel && !opts.privatePlayback && opts.item?.type === "series" && opts.upNext && nextEpisode ? {
       ...opts.upNext,
       choose: () => advanceTo(() => opts.upNext?.choose()),

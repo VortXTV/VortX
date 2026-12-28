@@ -1,15 +1,23 @@
 package com.vortx.android.player
 
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.os.Looper
+import android.view.KeyEvent
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -22,14 +30,21 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import coil3.request.allowHardware
 import coil3.toBitmap
+import com.vortx.android.R
+import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /// The system MediaSession for the player (issue #77): headset/Bluetooth transport buttons, the
 /// Android TV now-playing surface, and assistant "pause"/"resume" all drive the session, which
@@ -42,11 +57,8 @@ import java.util.concurrent.atomic.AtomicInteger
 /// player behind a session" shape: we declare a State snapshot + command set, it handles the Player
 /// surface, threading checks, and listener diffing.
 ///
-/// SCOPE, deliberately: the session lives exactly as long as the player composition (no
-/// MediaSessionService, no media notification). VortX has no background playback (the lifecycle
-/// observer pauses + drops decode at ON_STOP), so a service would advertise controls for playback
-/// that cannot be running; in PiP the activity never stops, so the session stays live there, which
-/// is the one "backgrounded but playing" state the app has.
+/// The session and its notification live as long as the mounted player composition. Playback
+/// in the background follows the player's lifecycle and existing background playback setting.
 ///
 /// D-PAD SAFETY (the TV contract): a MediaSession routes MEDIA transport keys (play/pause/ffwd/rew,
 /// headset hook) only. D-pad arrows/center arrive through the ordinary window input pipeline into
@@ -63,7 +75,12 @@ internal class EngineSessionPlayer(
     private val onUserSeek: () -> Unit,
     looper: Looper,
     private val rewindInput: RewindInput,
+    private val readNext: () -> SystemNextOffer<Episode>?,
+    private val playNext: (Episode) -> Unit,
 ) : SimpleBasePlayer(looper) {
+
+    private val next = SystemEpisodeNext<Episode>()
+    val nextToken: Any? get() = next.token
 
     /// The playback speed the chrome last applied (the engine does not republish it). Feeds the
     /// session's PlaybackParameters so controller position extrapolation stays honest at 1.25x.
@@ -133,7 +150,11 @@ internal class EngineSessionPlayer(
         // progress bar the engine will ignore. Mirrors Apple `NowPlayingPolicy.allowsScrubbing`.
         val canScrub = NowPlayingPolicy.allowsScrubbing(s.durationMs, isLive)
         return State.Builder()
-            .setAvailableCommands(if (canScrub) SEEKABLE_COMMANDS else PLAYBACK_ONLY_COMMANDS)
+            .setAvailableCommands(when {
+                !canScrub -> PLAYBACK_ONLY_COMMANDS
+                nextToken != null -> SEEKABLE_WITH_NEXT_COMMANDS
+                else -> SEEKABLE_COMMANDS
+            })
             .setPlaybackState(playbackState)
             .setPlayWhenReady(!s.isPaused, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
             .setPlaylist(listOf(itemDataFor(s.durationMs)))
@@ -151,6 +172,10 @@ internal class EngineSessionPlayer(
     }
 
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
+        if (seekCommand == Player.COMMAND_SEEK_TO_NEXT) {
+            if (isSystemNextSeek(mediaItemIndex, positionMs, seekCommand)) next.dispatch(readNext(), playNext)
+            return Futures.immediateVoidFuture()
+        }
         onUserSeek()
         // TIME_UNSET is "the default position" (a seek-to-start class command); everything else is
         // an absolute target, which the engine clamps against its own duration.
@@ -162,12 +187,23 @@ internal class EngineSessionPlayer(
         return Futures.immediateVoidFuture()
     }
 
-    override fun handleRelease(): ListenableFuture<*> = Futures.immediateVoidFuture()
+    override fun handleRelease(): ListenableFuture<*> {
+        next.retire()
+        return Futures.immediateVoidFuture()
+    }
+
+    /** Used by the focused window and older notification cards, through the same Media3 command. */
+    fun seekToPublishedNext(expected: Any? = nextToken): Boolean {
+        if (expected == null || expected !== nextToken || !isCommandAvailable(Player.COMMAND_SEEK_TO_NEXT)) return false
+        seekToNext()
+        return nextToken !== expected
+    }
 
     /// Republish the current engine snapshot to session controllers. Called on the session looper
     /// (main) for every engine state emission; SimpleBasePlayer diffs, so a no-change emission
     /// (the common once-a-second position tick, served via [positionSupplier]) fires no events.
-    fun publishFromEngine() {
+    fun publishFromEngine(refreshNext: Boolean = true) {
+        if (refreshNext) next.publish(readNext())
         invalidateState()
     }
 
@@ -202,9 +238,7 @@ internal class EngineSessionPlayer(
         private const val SESSION_SEEK_INCREMENT_MS = 10_000L
 
         /// What controllers may drive with a real, seekable VOD duration: transport + seek + metadata
-        /// reads. No playlist editing, no stop (Back is the app's exit gesture), no next/previous (the Up
-        /// Next auto-advance is the host's flow, not a session command, and a bogus "next" button on the
-        /// lockscreen that no-ops would read as broken).
+        /// reads for the current item only. Queue access and stop stay outside the media controller.
         private val SEEKABLE_COMMANDS = Player.Commands.Builder()
             .addAll(
                 Player.COMMAND_PLAY_PAUSE,
@@ -214,9 +248,12 @@ internal class EngineSessionPlayer(
                 Player.COMMAND_SEEK_TO_DEFAULT_POSITION,
                 Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
                 Player.COMMAND_GET_METADATA,
-                Player.COMMAND_GET_TIMELINE,
                 Player.COMMAND_RELEASE,
             )
+            .build()
+
+        private val SEEKABLE_WITH_NEXT_COMMANDS = SEEKABLE_COMMANDS.buildUpon()
+            .add(Player.COMMAND_SEEK_TO_NEXT)
             .build()
 
         /// A LIVE / durationless stream: play/pause + metadata only. Withholding the seek commands is what
@@ -227,7 +264,6 @@ internal class EngineSessionPlayer(
                 Player.COMMAND_PLAY_PAUSE,
                 Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
                 Player.COMMAND_GET_METADATA,
-                Player.COMMAND_GET_TIMELINE,
                 Player.COMMAND_RELEASE,
             )
             .build()
@@ -244,73 +280,159 @@ internal class EngineSessionPlayer(
 @Composable
 internal fun PlayerMediaSessionEffect(
     engine: PlayerEngine,
+    source: PlayerPlaybackSessionKey,
     playable: Playable,
     speed: Float,
     setUserPlaying: (Boolean) -> Unit,
     onUserSeek: () -> Unit,
     rewindInput: RewindInput,
-) {
-    if (playable.privateSession != null) return
+    readNext: () -> SystemNextOffer<Episode>?,
+    playNext: (Episode) -> Unit,
+    observeNext: List<StateFlow<*>>,
+): (() -> Boolean)? {
+    if (playable.privateSession != null) return null
     val context = LocalContext.current
     val currentSpeed by rememberUpdatedState(speed)
-    DisposableEffect(engine, playable.url, rewindInput) {
+    // Refresh callbacks within one load. An older session can never see a successor's callbacks.
+    val currentReadNext by key(engine, source) { rememberUpdatedState(readNext) }
+    val currentPlayNext by key(engine, source) { rememberUpdatedState(playNext) }
+    val currentObservers by rememberUpdatedState(observeNext)
+    val windowPlayer = remember(engine, source) { AtomicReference<EngineSessionPlayer?>(null) }
+    DisposableEffect(engine, source, rewindInput) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        val player = EngineSessionPlayer(engine, playable, setUserPlaying, onUserSeek, Looper.getMainLooper(), rewindInput)
+        val player = EngineSessionPlayer(engine, playable, setUserPlaying, onUserSeek, Looper.getMainLooper(), rewindInput,
+            readNext = { currentReadNext() }, playNext = { currentPlayNext(it) })
+        player.publishFromEngine()
         // Fail-soft: a session build failure (an OEM MediaSessionManager quirk) must never take
         // playback down with it; the player simply runs session-less, as it did before this file.
         val session = runCatching {
             MediaSession.Builder(context, player)
+                .setCallback(NextMediaKeyCallback)
                 .setId("vortx-player-${SESSION_SEQUENCE.incrementAndGet()}")
                 .apply { sessionActivityIntent(context)?.let { setSessionActivity(it) } }
                 .build()
         }.getOrNull()
+        if (session != null) windowPlayer.set(player)
         val nowPlaying = NowPlayingItem.from(playable)
-        // The system media notification (the lockscreen / quick-settings card). Posted once the session
-        // exists and re-posted on a play/pause flip + when the poster lands, so the card mirrors the live
-        // engine. Fail-soft: a build / post failure (an OEM quirk, POST_NOTIFICATIONS denied) never takes
-        // playback down; the session still drives headset / assistant / Android Auto without it.
-        session?.let { postPlaybackNotification(context, it, nowPlaying, engine.state.value.isPaused) }
-        // Every engine emission republishes through the adapter (diffed there); a play/pause flip re-posts
-        // the notification so the card's transport is honest. The speed hint rides its own snapshot flow
-        // because the engine does not publish speed.
+        val legacyNext = session?.let { legacyNextButton(context, player) }
+        var lastPaused: Boolean? = null
+        var lastNext: Any? = null
+        fun refreshNotification(force: Boolean = false) {
+            if (session == null) return
+            val paused = engine.state.value.isPaused
+            val nextToken = player.nextToken
+            if (!force && paused == lastPaused && nextToken === lastNext) return
+            lastPaused = paused
+            lastNext = nextToken
+            val legacyAction = runCatching { legacyNext?.update(nextToken) }.getOrNull()
+            postPlaybackNotification(context, session, nowPlaying, paused, legacyAction)
+        }
+        fun refresh() {
+            player.publishFromEngine()
+            refreshNotification()
+        }
         scope.launch {
-            var lastPaused: Boolean? = null
-            engine.state.collect { s ->
-                player.publishFromEngine()
-                if (session != null && s.isPaused != lastPaused) {
-                    lastPaused = s.isPaused
-                    postPlaybackNotification(context, session, nowPlaying, s.isPaused)
-                }
+            var previous: NextEngineState? = null
+            engine.state.collect { state ->
+                val now = NextEngineState(state.seekLoad, state.seekRevision, state.durationMs, state.isPaused,
+                    state.hasPlaybackReceipt(), state.startupEvidence)
+                // Position updates do not need to re-read the selected episode.
+                player.publishFromEngine(refreshNext = previous != now)
+                previous = now
+                refreshNotification()
+            }
+        }
+        scope.launch { snapshotFlow { currentReadNext() }.collect { refresh() } }
+        scope.launch {
+            snapshotFlow { currentObservers }.collectLatest { observers ->
+                combine(observers) { Unit }.collect { refresh() }
             }
         }
         scope.launch { snapshotFlow { currentSpeed }.collect { player.setSpeedHint(it) } }
         // Decode the poster OFF the main thread and attach it once (Apple `beginArtwork`): a missing / slow
-        // poster never delays the card, and a value-equal re-key never refetches (the URL keys the effect).
+        // poster never delays the card. This runs once per mounted source.
         scope.launch {
             val bytes = loadNowPlayingArtwork(context, playable.posterUrl) ?: return@launch
             player.setArtwork(bytes)
-            session?.let { postPlaybackNotification(context, it, nowPlaying, engine.state.value.isPaused) }
+            refreshNotification(force = true)
         }
         onDispose {
+            windowPlayer.set(null)
             scope.cancel()
+            runCatching { legacyNext?.close() }
             cancelPlaybackNotification(context)
             runCatching { session?.release() }
             runCatching { player.release() }
         }
     }
+    return { windowPlayer.get()?.seekToPublishedNext() == true }
 }
+
+private data class NextEngineState(
+    val load: Long,
+    val seekRevision: Long,
+    val durationMs: Long,
+    val paused: Boolean,
+    val ready: Boolean,
+    val evidence: PlaybackStartupEvidence,
+)
+
+@androidx.annotation.OptIn(markerClass = [UnstableApi::class])
+private object NextMediaKeyCallback : MediaSession.Callback {
+    override fun onMediaButtonEvent(session: MediaSession, controllerInfo: MediaSession.ControllerInfo, intent: Intent): Boolean {
+        val key = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_KEY_EVENT, KeyEvent::class.java) ?: return false
+        // Let Media3 validate and dispatch one real press. A held key cannot advance a second load.
+        return key.keyCode == KeyEvent.KEYCODE_MEDIA_NEXT && (key.action != KeyEvent.ACTION_DOWN || key.repeatCount > 0)
+    }
+}
+
+/** Older media cards render notification actions. The intent identifies only its current offer. */
+private class LegacyNextNotification(
+    private val context: Context,
+    private val player: EngineSessionPlayer,
+) : BroadcastReceiver() {
+    // A notification from before a process restart cannot address the new player's receiver.
+    private val action = "${context.packageName}.playback.${UUID.randomUUID()}.NEXT"
+    private var serial = 0
+    private var token: Any? = null
+    private var pending: PendingIntent? = null
+
+    init {
+        ContextCompat.registerReceiver(context, this, IntentFilter(action), ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == action && intent.getIntExtra("offer", 0) == serial) player.seekToPublishedNext(token)
+    }
+
+    fun update(next: Any?): PendingIntent? {
+        if (next === token) return pending
+        pending?.cancel()
+        token = next
+        serial++
+        pending = next?.let {
+            PendingIntent.getBroadcast(context, serial, Intent(action).setPackage(context.packageName)
+                .putExtra("offer", serial), PendingIntent.FLAG_IMMUTABLE)
+        }
+        return pending
+    }
+
+    fun close() {
+        update(null)
+        runCatching { context.unregisterReceiver(this) }
+    }
+}
+
+private fun legacyNextButton(context: Context, player: EngineSessionPlayer): LegacyNextNotification? =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) null else
+        runCatching { LegacyNextNotification(context.applicationContext, player) }.getOrNull()
 
 /// Post (or refresh) the system media notification for [session] -- the lockscreen / quick-settings media
 /// card. A media3 [androidx.media3.session.MediaStyleNotificationHelper.MediaStyle] binds the notification
-/// to the session token, so the system card draws its transport from the session's own commands + state
-/// (which is why this needs no hand-wired action PendingIntents) and its artwork from the session metadata
-/// (attached off-thread by [EngineSessionPlayer.setArtwork]).
+/// to the session token. Android 13 and later draw transport from the session's commands and current
+/// state. Older media cards can use the notification's explicit Next action.
 ///
-/// DIVERGENCE from Apple (documented deliberately): this is a composition-scoped notification, NOT a
-/// standalone foreground `MediaSessionService`. VortX has no background playback (the lifecycle observer
-/// pauses + drops decode at ON_STOP), so a service that outlived the UI would advertise controls for
-/// playback that cannot run -- the exact reason [EngineSessionPlayer]'s scope doc gives for having no
-/// service. The card therefore lives exactly as long as the player, and is cancelled on dispose.
+/// The card belongs to the player composition and is cancelled on disposal.
 ///
 /// Fail-soft at every step: no channel, POST_NOTIFICATIONS denied (API 33+), or an OEM quirk simply leaves
 /// the card unshown; the session still drives headset / Bluetooth / assistant / Android Auto.
@@ -320,17 +442,23 @@ private fun postPlaybackNotification(
     session: MediaSession,
     item: NowPlayingItem,
     isPaused: Boolean,
+    legacyNext: PendingIntent?,
 ) {
     runCatching {
         if (!canPostNotifications(context)) return
         ensurePlaybackChannel(context)
+        val style = androidx.media3.session.MediaStyleNotificationHelper.MediaStyle(session)
         val builder = androidx.core.app.NotificationCompat.Builder(context, PLAYBACK_CHANNEL_ID)
             .setSmallIcon(if (isPaused) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play)
             .setContentTitle(NowPlayingPolicy.primaryTitle(item))
-            .setStyle(androidx.media3.session.MediaStyleNotificationHelper.MediaStyle(session))
+            .setStyle(style)
             .setOngoing(!isPaused)
             .setSilent(true)
             .setVisibility(androidx.core.app.NotificationCompat.VISIBILITY_PUBLIC)
+        if (legacyNext != null) {
+            builder.addAction(android.R.drawable.ic_media_next, context.getText(R.string.pad_episode_next), legacyNext)
+            style.setShowActionsInCompactView(0)
+        }
         NowPlayingPolicy.secondaryLine(item)?.let { builder.setContentText(it) }
         sessionActivityIntent(context)?.let { builder.setContentIntent(it) }
         androidx.core.app.NotificationManagerCompat.from(context)

@@ -4180,9 +4180,10 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const target = next === "choose" ? undefined : next;
   const from = episode && { id: episode.id, season: episode.season, number: episode.episode };
   const to = target && { id: target.id, season: target.season, number: target.episode };
-  const exact = () => !!target && !!to && !!episode && !!from && owner?.meta === meta &&
+  const sameNextPair = () => !!target && !!to && !!episode && !!from && owner?.meta === meta &&
     episode.id === from.id && episode.season === from.season && episode.episode === from.number &&
-    target.id === to.id && target.season === to.season && target.episode === to.number && nextEpisode(episode) === target;
+    target.id === to.id && target.season === to.season && target.episode === to.number;
+  const exact = () => !!episode && sameNextPair() && nextEpisode(episode) === target;
 
   const promptSettings = next ? upNextSettings(profileID, nativeBinding) : null;
   const allowedAtEnd = () => exact() && promptSettings?.read()?.autoplay === true;
@@ -4433,6 +4434,13 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     ? (url: string) => url === watchedAddress && panelCurrent()
       ? stationPanel ??= station.panel?.(provider, panelCurrent) : undefined
     : undefined;
+  // Next was resolved once from the full sequence above. Keep the two rows pinned
+  // during refreshes and recheck the complete order only when the system action is pressed.
+  const nextRows = target ? meta?.videos : undefined;
+  const nextRowCount = nextRows?.length;
+  const fromIndex = nextRows && episode ? nextRows.indexOf(episode) : -1;
+  const toIndex = nextRows && target ? nextRows.indexOf(target) : -1;
+  let nextOrderRetired = false;
   const playing = play(stream.url, title, {
     providerBound: !!owner?.onDemand,
     titleTracks: liveProgramme || owner?.onDemand ? undefined : titleTracks(meta),
@@ -4608,6 +4616,25 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       },
     } : undefined,
     upNext: endPrompt(() => token),
+    systemNextAllowed: owner && meta && episode && target && nextRows && !owner.onDemand ? (url, confirm) => {
+      const row = byUrl.get(url);
+      if (nextOrderRetired || !row || row.url !== url || row.externalUrl || row.ytId || row.behaviorHints?.notWebReady ||
+          declaresProtection(row) || isSchedule(row as Parameters<typeof isSchedule>[0]) ||
+          !current() || token !== currentPlayToken() || owner.groups !== groupsAtPlay || owner.streamsLoading ||
+          !owner.sourcesCurrent?.() || !owner.listingCurrent?.() || !sameNextPair() ||
+          meta.videos !== nextRows || nextRows.length !== nextRowCount ||
+          nextRows[fromIndex] !== episode || nextRows[toIndex] !== target ||
+          meta.type !== "series" || meta.id !== owner.id || isSchedule(meta) || owner.incompleteEpisodes || owner.liveChannel ||
+          owner.liveEpisodes.has(episode) || owner.liveEpisodes.has(target) ||
+          owner.ambiguousEpisodes?.has(episode.id) || owner.ambiguousEpisodes?.has(target.id) ||
+          !episodeHasAired(episode) || !episodeHasAired(target)) return false;
+      const labels = owner.mix || owner.privatePlayback || !episode.season ? undefined : owner.labels;
+      if (labels && (!labels.current() || !owner.chartCurrent?.() || labels.applies(target, "skip"))) return false;
+      if (!confirm || exact()) return true;
+      // An in-place change elsewhere can break adjacency without moving either row.
+      nextOrderRetired = true;
+      return false;
+    } : undefined,
     onNextEpisode: owner && next ? reason => {
       if (current()) void playEpisodeById(next, owner, token, ownsProfile, () => automatic() ? watched : null,
         "next", reason === "eof" ? allowedAtEnd : exact);
