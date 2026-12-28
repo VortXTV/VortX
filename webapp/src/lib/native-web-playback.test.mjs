@@ -2677,3 +2677,25 @@ test("series shuffle remote Back collapses the options while the drawer Close bu
   assert.equal(document.activeElement, find("#pl-browse"));
   assert.deepEqual(f.requests, ["tt9:1:1"]);
 });
+
+test("Up next desktop source choice confirms one destination and never creates the next torrent", async () => {
+  const f = await setup();
+  await press();
+  f.progress({ payload: { sessionId: "1", positionMs: 97000, durationMs: 100000 } });
+  const choose = f.player.querySelector("#up-next-source");
+  choose.focus();
+  assert.equal(f.player.querySelector("#up-next").hidden, false);
+  assert.doesNotMatch(f.player.innerHTML, /Part 2/);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+  choose.click();
+  await flush();
+  choose.click();
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+  assert.equal(f.creates.length, 1);
+  assert.equal(f.starts.length, 1);
+  assert.equal(desktop.nativePlaybackOwned(), false);
+  assert.equal(document.activeElement, f.detail.querySelector('[data-action="play-stream"]'));
+  await press('[data-action="play-stream"]');
+  assert.deepEqual(f.starts, [75, 75]);
+  assert.equal(f.creates.length, 2);
+});

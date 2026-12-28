@@ -3683,6 +3683,7 @@ struct FullBleedBackdrop: View {
 private typealias SourceRow = SourceQuickFilterPolicy.Row
 
 struct CoreStreamList: View {
+    @Environment(\.manualMovieSources) private var manualMovieSources
     @Environment(\.seriesMixStart) private var seriesMixStart
     @State private var requestedManualSources = false
     @Environment(\.manualEpisodeSourceID) private var manualEpisodeSourceID
@@ -4645,6 +4646,11 @@ struct CoreStreamList: View {
             sourcesOwner = NativeDownloadOwner()
             sourceList.bind(core: core, torbox: torboxSearch, singularity: sourceIndex,
                             mediaServers: mediaServers, debridCache: debridCache)
+            if let manualMovieSources, let meta, meta.type == "movie", meta.libraryId == manualMovieSources,
+               !requestedManualSources {
+                requestedManualSources = true
+                showAllSources = true
+            }
             if let manualEpisodeSourceID, let meta, meta.videoId == manualEpisodeSourceID, !requestedManualSources {
                 requestedManualSources = true
                 showAllSources = true

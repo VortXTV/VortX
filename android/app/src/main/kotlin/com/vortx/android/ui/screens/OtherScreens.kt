@@ -39,6 +39,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.ContinueShelfArt
+import com.vortx.android.ui.components.ContinueShelfSurface
+import com.vortx.android.ui.components.LocalContinueShelf
+import com.vortx.android.ui.components.activate
+import com.vortx.android.ui.components.continueCard
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -50,6 +55,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -358,17 +365,28 @@ fun LibraryScreen(
                 is UiState.Error -> ErrorState(landing.message, onRetry = landingViewModel::retry)
                 is UiState.Success -> if (landing.data.continueWatching.isNotEmpty()) {
                     CompositionLocalProvider(LocalCardTrailerAdmission provides { _, owner -> owner == landing.data.owner }) {
-                        PosterRail(
-                            catalog = Catalog("continue", "Continue Watching", landing.data.continueWatching),
-                            onItem = { item ->
-                                landingViewModel.localContinueWatchingResume(landing.data.owner, item)?.let(onDirectResume)
-                            },
-                            onContinueDetails = { item ->
-                                landingViewModel.localContinueWatchingResume(landing.data.owner, item)?.let(onContinueDetails)
-                            },
-                            onRemoveFromContinueWatching = landingViewModel::removeFromContinueWatching,
-                            eyebrow = "Pick up where you left off",
-                        )
+                        val row = Catalog("continue", "Continue Watching", landing.data.continueWatching)
+                        ContinueShelfSurface(landing.data.owner, listOf(row), current = { landingViewModel.state.value === landing }) { rows ->
+                            val shelf = LocalContinueShelf.current
+                            PosterRail(
+                                catalog = rows.single(),
+                                onItem = { item ->
+                                    landingViewModel.localContinueWatchingResume(landing.data.owner, item)?.let {
+                                        shelf.activate(it, false, onDirectResume, onContinueDetails)
+                                    }
+                                },
+                                onContinueDetails = { item ->
+                                    landingViewModel.localContinueWatchingResume(landing.data.owner, item)?.let(onContinueDetails)
+                                },
+                                onRemoveFromContinueWatching = { item ->
+                                    if (landingViewModel.state.value === landing &&
+                                        landingViewModel.localContinueWatchingResume(landing.data.owner, item) != null) {
+                                        landingViewModel.removeFromContinueWatching(item)
+                                    }
+                                },
+                                eyebrow = "Pick up where you left off",
+                            )
+                        }
                     }
                 }
             }
@@ -956,7 +974,7 @@ internal fun PosterGrid(
     // Always remember a fallback state (unconditional Composable call); use the hoisted one when supplied.
     val ownGridState = rememberLazyGridState()
     LazyVerticalGrid(
-        columns = GridCells.Adaptive(minSize = if (cinemaSearch) 280.dp else 112.dp),
+        columns = GridCells.Adaptive(minSize = if (cinemaSearch || onContinueDetails != null) 280.dp else 112.dp),
         state = gridState ?: ownGridState,
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(VortXTheme.spacing.edge),
@@ -978,11 +996,13 @@ internal fun PosterGrid(
             items(section.items, key = ::searchResultItemKey) { item ->
                 LibraryTimeCard(finishPlan, item) {
                     RecommendationPoster(item, edits) {
+                        val card = if (onContinueDetails != null) continueCard(item, tv = false) else null
                         PosterCard(
                             title = item.name,
-                            subtitle = cinemaCardFacts(item),
+                            subtitle = item.continueWatchingUnavailableMessage ?: cinemaCardFacts(item),
+                            modifier = if (card != null) Modifier.semantics { contentDescription = card.accessibleName } else Modifier,
                             onClick = { if (watch.canOpen(homeCatalog) && edits?.current() != false) onItem(item) },
-                            moviePlayItem = item.takeIf { onRemove != null || homeCatalog != null },
+                            moviePlayItem = item.takeIf { card == null && (onRemove != null || homeCatalog != null) },
                             progress = item.progress,
                             watched = item.watched || homeCatalog != null && watch?.board?.dimmed(homeCatalog, item) == true,
                             menuItem = item,
@@ -994,12 +1014,13 @@ internal fun PosterGrid(
                             onDetails = onContinueDetails?.let { open -> { open(item) } },
                             onRemoveFromContinueWatching = onRemoveFromContinueWatching?.let { remove -> { remove(item) } },
                             cinema = true,
-                            landscape = true.takeIf { cinemaSearch },
-                            showLabels = true.takeIf { cinemaSearch },
-                            description = item.description.takeIf { cinemaSearch },
+                            landscape = true.takeIf { cinemaSearch || card != null },
+                            showLabels = card?.options?.labels ?: true.takeIf { cinemaSearch },
+                            description = card?.notes ?: item.description.takeIf { cinemaSearch },
                             art = {
                                 if (homeCatalog?.id == HOME_RECENT_ID) HomeHistoryArt(item)
                                 else if (item.serverTitleOnly) com.vortx.android.ui.components.DefaultPosterArt(item.name)
+                                else if (card != null) ContinueShelfArt(item, card) { CinemaLandscapeArt(item, showStatus = false) }
                                 else if (cinemaSearch) CinemaLandscapeArt(item)
                                 else PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating)
                             },

@@ -149,7 +149,8 @@ internal fun nativeContinueWatchingItem(item: JSONObject, saved: List<MetaItem>)
         preferredEpisode = continueWatchingEpisodeFromVideoIdentity(type, item.optStringOrNull("videoId"))
             // A finished latest episode keeps its series here with no offset, flagged watched: up next.
             ?.let { if (item.optBoolean("watched") && offset == 0L) it.copy(upNext = true) else it },
-        continueWatchingActivityAtMillis = item.optLong("updatedAt", 0).takeIf { it > 0 })
+        continueWatchingActivityAtMillis = ContinueTiming.activityMillis(item.opt("updatedAt")))
+        .let { it.copy(continueTiming = ContinueTiming.from(it, item)) }
 }
 
 /** Immutable installed projection bound to one original owner/bucket. Neither candidates nor
@@ -1318,10 +1319,20 @@ internal class NativeCatalogRepository(
     }.flowOn(Dispatchers.IO)
 
     private fun cw(read: VortxNativeRead): List<MetaItem> {
-        val saved = savedItems(read)
-        return visibleLocal(playback(read).getJSONArray("continueWatching").objects().map { item ->
-            nativeContinueWatchingItem(item, saved)
-        }, read)
+        val saved = savedItems(read).groupBy(MetaItem::id)
+        val projection = playback(read)
+        val watched = projection.optJSONObject("watchedVideoIdsByTitle")
+        val rows = projection.getJSONArray("continueWatching").objects().map { row ->
+            nativeContinueWatchingItem(row, saved[row.optString("metaId")].orEmpty())
+        }
+        return visibleLocal(rows, read).map { item ->
+            val timing = item.continueTiming ?: return@map item
+            if (item.type != MediaType.SERIES) return@map item
+            val schedule = synchronized(this) {
+                detailCache[item.type to item.id]?.takeIf { it.first == read.owner }?.second?.continueSchedule
+            } ?: return@map item
+            item.copy(continueTiming = timing.withSchedule(item, schedule, watched))
+        }
     }
     private fun playback(read: VortxNativeRead, captured: VortxNativeSession = session()): JSONObject = captured.resolve(
         JSONObject().put("kind", "profile_playback").put("profileId", read.owner.profileID), read.owner).checkedPlayback(read)

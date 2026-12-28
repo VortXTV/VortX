@@ -1,4 +1,5 @@
 import { mountHistoryStats, statsMount } from "./historyStats";
+import { offlineSupported } from "../lib/offlineStorage";
 import { bindMovieWatchBadges } from "./movieWatchBadges";
 import { bindPosterOwner, capturePosterViewer } from "../lib/posterOwner";
 import {
@@ -199,7 +200,8 @@ export function renderLibrary(host: HTMLElement, addons: Addon[] = [], mixes?: M
   }).join("");
   const note = native ? `<p>Account Watchlist changes sync automatically and stay queued offline. Save keeps a separate browser-local bookmark; native Account Library membership is managed in VortX.</p>` : "";
   const mixSection = '<section class="rail-section" id="series-mixes" aria-labelledby="mix-title" hidden></section>';
-  host.innerHTML = `<div class="board">${viewer ? statsMount : ""}${viewer && hasTitles ? finishControls() : ""}${sections}${note}${mixSection}${mdblistSectionHtml()}</div>`;
+  const offline = offlineSupported() ? '<div><a class="chip" href="#/offline">Offline</a></div>' : "";
+  host.innerHTML = `<div class="board">${offline}${viewer ? statsMount : ""}${viewer && hasTitles ? finishControls() : ""}${sections}${note}${mixSection}${mdblistSectionHtml()}</div>`;
   const board = host.querySelector?.<HTMLElement>(".board");
   if (board) bindPosterOwner(board, capturePosterViewer());
   const identity = viewer?.current()?.identity;

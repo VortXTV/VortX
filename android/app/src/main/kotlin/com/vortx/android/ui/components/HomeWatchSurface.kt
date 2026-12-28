@@ -126,13 +126,23 @@ private fun HomeWatchRows(
         LocalCardTrailerAdmission provides { _, expected ->
             owner == expected && viewModel.homeWatchCurrent(rows, owner, generation)
         },
-    ) { content(shown) }
+    ) {
+        ContinueShelfSurface(owner, shown,
+            current = { owner != null && viewModel.homeWatchCurrent(rows, owner, generation) },
+            access = access, content = content)
+    }
     RecommendationUndo(edits)
 }
 
 /** A history card can reuse previously cached artwork, but never consults posters, ratings or metadata services. */
 @Composable
 internal fun BoxScope.HomeHistoryArt(item: MetaItem) {
+    CachedPosterArt(item, ContentScale.Crop)
+    SavedPosterBadge(item.type.id, item.id)
+}
+
+@Composable
+internal fun BoxScope.CachedPosterArt(item: MetaItem, contentScale: ContentScale) {
     DefaultPosterArt(item.name)
     val context = LocalContext.current
     item.poster?.let { poster ->
@@ -140,7 +150,6 @@ internal fun BoxScope.HomeHistoryArt(item: MetaItem) {
             ImageRequest.Builder(context).data(poster).networkCachePolicy(CachePolicy.DISABLED)
                 .diskCachePolicy(CachePolicy.READ_ONLY).memoryCachePolicy(CachePolicy.READ_ONLY).build()
         }
-        AsyncImage(request, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        AsyncImage(request, item.name, Modifier.fillMaxSize(), contentScale = contentScale)
     }
-    SavedPosterBadge(item.type.id, item.id)
 }

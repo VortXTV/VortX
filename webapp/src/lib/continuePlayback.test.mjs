@@ -494,3 +494,301 @@ test("the first confirmed picture releases the progress check so the player's ow
   f.store.recordProgress({ ...series, resumeId: "tt72:1:2" }, 42, 120);
   assert.ok(guard.current() && guard.automatic());
 });
+
+const cwControl = name => document.getElementById("cw-" + name);
+const cwCard = () => document.getElementById("home-viewing").querySelector("a.poster");
+
+for (const mode of ["sources", "play"]) {
+  for (const advanced of [false, true]) test("Home " + mode + " hides the " +
+      (advanced ? "adjacent" : "partly viewed") + " episode preview until requested", async t => {
+    const index = advanced ? 2 : 1;
+    const meta = { ...series, videos: series.videos.map((video, i) => i !== index ? video : {
+      ...video, title: "Hidden finale", overview: "Hidden plot", thumbnail: "https://art.invalid/hidden.jpg",
+    }) };
+    const f = await setup(t, meta, "tt72:1:2", false, null,
+      [{ ...series, resumeId: "tt72:1:2", position: advanced ? 119 : 19, duration: 120, updatedAt: 100 }]);
+    cwControl("options").click();
+    cwControl(mode).click();
+    cwCard().click();
+    await tick();
+    assert.equal(f.requests.at(-1), "/stream/series/tt72:1:" + (index + 1) + ".json");
+    assert.equal(f.plays.length, mode === "sources" ? 0 : 1);
+    assert.doesNotMatch(f.host.innerHTML, /Hidden finale|Hidden plot|hidden\.jpg/);
+  });
+}
+
+test("Continue Watching buttons edit only this viewer's Home settings and preserve names, progress and keyboard focus", async t => {
+  const f = await setup(t, { ...movie, poster: "https://art.invalid/poster.jpg" });
+  const prior = new Map(f.local.values);
+  assert.ok(cwControl("options"));
+  cwControl("options").click();
+  assert.equal(cwControl("play").getAttribute("aria-pressed"), "true");
+  assert.ok(cwCard().querySelector("img"));
+  assert.match(cwCard().textContent, /2 min left/);
+  for (const field of ["art", "badges", "labels", "details"]) {
+    const button = cwControl(field);
+    button.focus();
+    button.click();
+    assert.equal(document.activeElement, cwControl(field));
+  }
+  assert.equal(cwCard().querySelector("img"), null);
+  assert.equal(cwCard().querySelector(".cw-badge"), null);
+  assert.equal(cwCard().querySelector(".poster-name"), null);
+  assert.match(cwCard().getAttribute("aria-label"), /Details.*River.*2 min left/);
+  assert.equal(cwCard().querySelector(".cw-progress span").getAttribute("style"), "width:26%");
+  assert.equal(cwCard().getAttribute("href"), "#/detail/movie/tt71");
+  assert.equal(cwCard().dispatchEvent(new FakeEvent("click", { bubbles: true, pointerType: "touch" })), true);
+  assert.deepEqual(f.visits, []);
+  assert.deepEqual(f.requests, []);
+  for (const [key, value] of prior) assert.equal(f.local.values.get(key), value);
+  const changes = [...f.local.values].filter(([key]) => !prior.has(key));
+  assert.equal(changes.length, 1);
+  assert.match(changes[0][0], /^vortx\.web\.home\.v1\./);
+  assert.doesNotMatch(changes[0][1], /https|River|tt71/);
+  const board = await import("../views/board.ts" + f.query);
+  const reload = () => board.loadBoard(f.addons, board.renderBoardShell(document.getElementById("main"), f.addons));
+  await reload();
+  assert.equal(cwControl("details").getAttribute("aria-pressed"), "true");
+  f.local.setItem("vortx.web.activeProfile.v1", "other");
+  f.store.recordProgress(movie, 35, 100);
+  await reload();
+  assert.equal(cwControl("play").getAttribute("aria-pressed"), "true");
+  assert.ok(cwCard().querySelector(".poster-name"));
+});
+
+test("direct Finish within choices keep Unknown separate, recover an empty rail and never start a lookup", async t => {
+  const at = Date.now();
+  const rows = [movie, { ...movie, id: "tt74", name: "Long" }, { ...movie, id: "tt75", name: "Uncertain" }]
+    .map((item, i) => ({ ...item, resumeId: item.id, position: 30, duration: [1830, 1830.001, 0][i], updatedAt: at - i }));
+  const f = await setup(t, movie, movie.id, false, null, rows);
+  const names = id => document.getElementById(id)?.closest(".rail-section").querySelectorAll("a.poster")
+    .map(node => node.getAttribute("title"));
+  assert.ok(cwControl("30"));
+  cwControl("30").click();
+  assert.deepEqual(names("rail-cw"), ["River"]);
+  assert.deepEqual(names("rail-cw-unknown"), ["Uncertain"]);
+  cwControl("60").click();
+  assert.deepEqual(names("rail-cw"), ["River", "Long"]);
+  cwControl("idle").click();
+  assert.equal(cwCard(), null);
+  assert.match(document.getElementById("home-viewing").textContent, /No matches/);
+  cwControl("all").click();
+  assert.deepEqual(names("rail-cw"), ["River", "Long", "Uncertain"]);
+  assert.deepEqual(f.requests, []);
+  assert.equal(f.local.getItem("vortx.web.cw.v1"), JSON.stringify(rows));
+});
+
+for (const tv of [false, true]) test((tv ? "TV OK" : "Touch") + " can choose an exact episode source without starting playback", async t => {
+  const f = await setup(t, series, undefined, tv);
+  assert.ok(cwControl("options"));
+  cwControl("options").click();
+  cwControl("sources").click();
+  f.card = cwCard();
+  assert.match(f.card.getAttribute("aria-label"), /Choose a source.*Seaside/);
+  assert.deepEqual(f.requests, []);
+  if (tv) {
+    window.tizen = {};
+    globalThis.MutationObserver = class { observe() {} };
+    globalThis.requestAnimationFrame = () => 0;
+    const { initTvPlatform } = await import("./tvnav.ts" + f.query);
+    initTvPlatform();
+    f.card.focus();
+    f.card.dispatchEvent(keydown("Enter"));
+    f.card.dispatchEvent(keydown("Enter", { repeat: true }));
+  } else f.card.dispatchEvent(new FakeEvent("click", { bubbles: true, pointerType: "touch", button: 0 }));
+  await tick();
+  assert.equal(f.visits.length, 1);
+  assert.deepEqual(f.requests, ["/meta/series/tt72.json", "/stream/series/tt72:1:2.json"]);
+  assert.deepEqual(f.plays, []);
+  const button = f.host.querySelector('[data-action="play-stream"]');
+  assert.ok(button);
+  assert.equal(document.activeElement, button);
+  await f.detail.handleDetailClick(button);
+  await tick();
+  assert.equal(f.plays.length, 1);
+  const { options } = f.plays[0];
+  assert.equal(options.viewerSelectedSource, true);
+  assert.equal(options.item.resumeId, "tt72:1:2");
+  assert.equal(options.startSeconds, undefined, "manual source selection uses the player's live saved position");
+  assert.equal(f.store.cwPosition(options.item.resumeId), 31.25);
+});
+
+test("a same-profile settings change arriving before storage notification cannot turn a stale tap into Play", async t => {
+  const f = await setup(t, movie);
+  const { openHomeChoices } = await import("./homeChoices.ts" + f.query);
+  const other = openHomeChoices();
+  assert.ok(other.save({ ...other.choices, watch: { visibility: "show", split: false, recent: false, row: { action: "details" } } }));
+  await f.click();
+  assert.deepEqual(f.requests, []);
+});
+
+test("only an admitted series Detail inventory can populate dates and counts on return to Home", async t => {
+  const now = Date.now();
+  const meta = { ...series, videos: series.videos.map((v, i) => ({
+    ...v, released: new Date(now + (i - 1.5) * 86400000).toISOString(),
+  })) };
+  const f = await setup(t, meta);
+  await f.click();
+  f.detail.closeDetail();
+  location.hash = "#/";
+  const board = await import("../views/board.ts" + f.query);
+  const reload = () => board.loadBoard(f.addons, board.renderBoardShell(document.getElementById("main"), f.addons));
+  const before = f.requests.length;
+  await reload();
+  assert.match(cwCard().textContent, /2 aired left/);
+  assert.match(cwCard().textContent, /Next.*in 1 day/);
+  cwControl("latest").click();
+  assert.match(cwCard().textContent, /Last aired/);
+  f.local.removeItem("vortx.web.addons.v1");
+  await reload();
+  assert.doesNotMatch(cwCard().textContent, /aired left|Next/);
+  assert.equal(f.requests.length, before);
+});
+
+test("a failed Home write leaves the action and filter intact, and filter buttons communicate the time limit", async t => {
+  const f = await setup(t, movie);
+  const button = cwControl("30");
+  f.local.fault = (phase, key) => {
+    if (phase === "before-set" && key.startsWith("vortx.web.home.v1.")) throw Error("No room");
+  };
+  button.click();
+  assert.match(cwControl("status").textContent, /Could not save/);
+  assert.equal(cwControl("all").getAttribute("aria-pressed"), "true");
+  assert.equal(cwControl("play").getAttribute("aria-pressed"), "true");
+  assert.deepEqual(f.requests, []);
+  assert.equal(button.getAttribute("aria-label"), "Finish within 30 min");
+  assert.equal(button.closest(".rail-section").querySelector("h2")?.id, "rail-cw");
+});
+
+test("a withdrawn Continue Watching source choice never exposes a stale listing or starts a play", async t => {
+  const f = await setup(t, series);
+  cwControl("options").click();
+  cwControl("sources").click();
+  f.card = cwCard();
+  const pending = deferred();
+  f.streams = pending.promise;
+  f.card.click();
+  await tick();
+  assert.ok(f.host.querySelector("[data-cancel-resume]"));
+  f.store.clearProgress(series.id, series.type);
+  pending.resolve([media]);
+  await tick();
+  assert.deepEqual(f.plays, []);
+  assert.equal(f.host.querySelector('[data-action="play-stream"]'), null);
+  assert.equal(f.host.querySelector("[data-cancel-resume]"), null);
+});
+
+test("desktop movie picker waits for a deliberate source and can cancel during resolution", async t => {
+  globalThis.__TAURI__ = { core: { invoke: () => assert.fail("No native command expected") } };
+  t.after(() => { delete globalThis.__TAURI__; });
+  const f = await setup(t, movie);
+  cwControl("options").click();
+  cwControl("sources").click();
+  f.card = cwCard();
+  const pending = deferred();
+  f.streams = pending.promise;
+  f.card.click();
+  await tick();
+  assert.equal(f.requests.at(-1), "/stream/movie/tt71.json");
+  f.host.querySelector("[data-cancel-resume]").click();
+  pending.resolve([media]);
+  await tick();
+  assert.equal(location.hash, "#/");
+  assert.deepEqual(f.plays, []);
+  assert.equal(f.host.querySelector('[data-action="play-stream"]'), null);
+});
+
+test("profile and installation events discard even an unread series projection before the next Home", async t => {
+  const f = await setup(t, series);
+  const board = await import("../views/board.ts" + f.query);
+  const { continueRows, rememberContinueEpisodes } = await import("./continueView.ts" + f.query);
+  board.initSavedPosters();
+  const videos = series.videos.map((v, i) => ({ ...v, released: "2021-01-0" + (i + 1) }));
+  const rows = f.store.continueWatching();
+  for (const event of ["vortx:profile-changed", "vortx:addons-changed"]) {
+    let checks = 0;
+    rememberContinueEpisodes(series.id, videos, videos, new Set(), () => { checks++; return true; });
+    const before = checks;
+    window.dispatchEvent(new Event(event));
+    const view = continueRows(rows, {}, null, () => new Set());
+    assert.equal(view.facts.get(rows[0]).lastAir, undefined);
+    assert.equal(checks, before, "discard the previous grant, even when this title was never mounted on Home");
+  }
+});
+
+test("Home never inherits counts or dates from a Detail listing with a raw veto on a different episode", async t => {
+  const f = await setup(t, series);
+  const board = await import("../views/board.ts" + f.query);
+  for (const patch of [{ live: true }, { behaviorHints: { isReleased: false } }, { series_id: "tt999" }, { video_id: "elsewhere" }]) {
+    f.meta = { ...series, videos: series.videos.map((v, i) => ({
+      ...v, released: "2026-01-0" + (i + 1), ...(i === 2 ? patch : {}),
+    })) };
+    location.hash = "#/detail/series/tt72";
+    await f.detail.openDetail(f.host, f.addons, series.type, series.id);
+    f.detail.closeDetail();
+    location.hash = "#/";
+    await board.loadBoard(f.addons, board.renderBoardShell(document.getElementById("main"), f.addons));
+    assert.doesNotMatch(cwCard().textContent, /aired left|Next/, JSON.stringify(patch));
+    assert.equal(f.requests.some(path => path.includes("/stream/")), false);
+  }
+});
+
+test("an incomplete or withdrawn series response retires a prior complete Home inventory, including nested hints", async t => {
+  const f = await setup(t, series);
+  const board = await import("../views/board.ts" + f.query);
+  const dated = series.videos.map((v, i) => ({ ...v, released: "2021-03-0" + (i + 1) }));
+  const revisit = async patch => {
+    f.meta = { ...series, videos: dated, ...patch };
+    location.hash = "#/detail/series/tt72";
+    await f.detail.openDetail(f.host, f.addons, series.type, series.id);
+    f.detail.closeDetail();
+    location.hash = "#/";
+    await board.loadBoard(f.addons, board.renderBoardShell(document.getElementById("main"), f.addons));
+    return cwCard().textContent;
+  };
+  assert.match(await revisit({ complete: true, hasMore: false }), /3 aired left/);
+  for (const flag of [{ hasMore: true }, { partial: true }, { complete: false }, { isIncomplete: true },
+    { withdrawn: true }, { private: true }, { is_available: false }, { has_more: true }, { isPrivate: true }]) {
+    for (const patch of [flag, { behaviorHints: flag }]) assert.doesNotMatch(await revisit(patch), /aired left|Next/, JSON.stringify(patch));
+  }
+  assert.equal(f.requests.some(path => path.includes("/stream/")), false);
+});
+
+test("a local finish outside the listing makes a count unknown even with history recording off", async t => {
+  const meta = { ...series, videos: series.videos.slice(0, 2).map((v, i) => ({ ...v, released: "2021-03-0" + (i + 1) })) };
+  const f = await setup(t, meta);
+  const board = await import("../views/board.ts" + f.query);
+  f.store.recordProgress({ ...series, resumeId: "tt72:1:3" }, 120, 120);
+  location.hash = "#/detail/series/tt72";
+  await f.detail.openDetail(f.host, f.addons, series.type, series.id);
+  f.detail.closeDetail();
+  location.hash = "#/";
+  await board.loadBoard(f.addons, board.renderBoardShell(document.getElementById("main"), f.addons));
+  assert.doesNotMatch(cwCard().textContent, /aired left/);
+  assert.match(cwCard().textContent, /S1E2/);
+});
+
+test("a full local finish log cannot prove a remaining count, while the verified date and progress still apply", async t => {
+  const meta = { ...series, videos: Array.from({ length: 102 }, (_, i) => ({
+    id: "tt72:1:" + (i + 1), episode: i + 1, season: 1, released: "2021-03-20",
+  })) };
+  const f = await setup(t, meta, "tt72:1:102");
+  const board = await import("../views/board.ts" + f.query);
+  const finish = ep => f.store.recordProgress({ ...series, resumeId: "tt72:1:" + ep }, 120, 120);
+  for (let i = 1; i <= 99; i++) finish(i);
+  location.hash = "#/detail/series/tt72";
+  await f.detail.openDetail(f.host, f.addons, series.type, series.id);
+  f.detail.closeDetail();
+  location.hash = "#/";
+  await board.loadBoard(f.addons, board.renderBoardShell(document.getElementById("main"), f.addons));
+  cwControl("latest").click();
+  assert.match(cwCard().textContent, /3 aired left/);
+  for (const ep of [100, 101]) {
+    finish(ep);
+    assert.equal(f.store.webProgressTombstones().length, 100);
+    assert.doesNotMatch(cwCard().textContent, /aired left/);
+    assert.match(cwCard().textContent, /S1E102.*2 min left.*Last aired 2021-03-20/);
+    assert.ok(cwCard().querySelector(".cw-progress"));
+  }
+  assert.equal(f.store.completedEpisodeIds(series.id, meta.videos.map(row => row.id)).size, 100);
+});

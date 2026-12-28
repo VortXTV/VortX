@@ -73,7 +73,7 @@ class GlassControlWiringTest {
         assertFalse("No strip behind the scrubber", "Gradient(" in transport || ".background(" in transport)
         assertTrue(chrome.substringAfter("private fun PlaybackIconButton(").substringBefore("private fun ChromeIcon(")
             .contains("VortXGlass.playerControlFillAlpha"))
-        val next = source("ui/VortXApp").substringAfter("fun UpNextOverlay(").substringBefore("fun RetryingSourceOverlay(")
+        val next = source("player/EpisodeEndCard")
         assertTrue("The episode label has its own shadow", "VortXGlass.inkShadow" in next)
         assertTrue("The primary episode action stays filled", "vortxGlassProminent(" in next)
         assertTrue("The secondary action stays visible", "glassAction(VortXGlass.chipSelectedAlpha)" in next)

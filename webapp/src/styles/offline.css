@@ -1,0 +1,40 @@
+.offline-home {
+  max-width: 65rem;
+  margin-inline: auto;
+  padding-block: var(--space-md) var(--space-lg);
+  overflow-wrap: anywhere;
+}
+.offline-home h1 { margin-top: var(--space-md); }
+.offline-home h2 { font-size: 1.1rem; }
+.offline-home p { margin-block: var(--space-xs); line-height: 1.45; }
+.offline-home [role="status"] { min-height: 1.5em; }
+.offline-home ul { padding: 0; list-style: none; }
+.offline-home .chip {
+  min-height: 44px;
+  white-space: normal;
+  justify-content: center;
+}
+.offline-home .chip:focus-visible { outline: 3px solid var(--text); outline-offset: 3px; }
+.offline-home [data-offline-confirm] { color: var(--danger-text); }
+.offline-row, .offline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+.offline-row {
+  justify-content: space-between;
+  margin-block: var(--space-sm);
+  padding: var(--space-md);
+  background: var(--surface);
+  border-radius: var(--radius-card);
+}
+.offline-row > div:first-child { flex: 1 1 16rem; min-width: 0; }
+.offline-row progress { max-width: 100%; accent-color: var(--accent-bright); }
+.offline-home video {
+  display: block;
+  width: 100%;
+  max-height: 62vh;
+  background: #000;
+  margin-block: var(--space-sm);
+}

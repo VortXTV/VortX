@@ -6,6 +6,8 @@ import com.vortx.android.iptv.LiveGuidePolicy
 import com.vortx.android.model.AddonOrder
 import com.vortx.android.model.AuthState
 import com.vortx.android.model.Catalog
+import com.vortx.android.model.ContinueSchedule
+import com.vortx.android.model.ContinueTiming
 import com.vortx.android.model.cwItemIsFinished
 import com.vortx.android.model.mergeDiscoverPreviews
 import com.vortx.android.model.DiscoverCatalogOption
@@ -312,7 +314,7 @@ internal object EngineState {
             }
             // Treat a finished engine row as a terminal state for its alias component. Otherwise an older alias
             // can survive the prune and resurrect the movie/episode the engine just removed from the rail.
-            candidates += item to ContinueWatchingDedupe.Identity(
+            candidates += item.copy(continueTiming = ContinueTiming.from(item, obj, legacy = true)) to ContinueWatchingDedupe.Identity(
                 id = item.id,
                 type = typeRaw,
                 aliases = listOfNotNull(videoId),
@@ -585,6 +587,7 @@ internal object EngineState {
             directors = parseCredits(metaObj, "director", "directors").map { it.name },
             writers = parseCredits(metaObj, "writer", "writers").map { it.name },
             videos = parseVideos(metaObj),
+            continueSchedule = ContinueSchedule.from(metaObj),
             libraryItem = parseLibraryItemInfo(root.optJSONObject("libraryItem")),
             watchedVideoIds = parseWatchedVideoIds(root),
             trailerYouTubeId = youtube,
@@ -1029,7 +1032,7 @@ internal object EngineState {
     }
 
     // Keep only a transient veto. Providers may use either casing or snake case in hints.
-    private val parentKeys = listOf("series", "title", "parent", "meta").flatMap { listOf("${it}Id", "${it}ID", "${it}_id") }
+    private val parentKeys = listOf("series", "title", "parent", "meta", "show").flatMap { listOf("${it}Id", "${it}ID", "${it}_id") }
     private val videoKeys = listOf("videoId", "videoID", "video_id", "episodeId", "episodeID", "episode_id")
     private val partKeys = listOf("partId", "partID", "part_id", "partNumber", "part_number")
     private val specialFlags = listOf("special", "isSpecial", "is_special", "isTrailer", "is_trailer", "isPart", "is_part")
@@ -1037,18 +1040,26 @@ internal object EngineState {
 
     private fun JSONObject.shuffleOnDemand(): Boolean {
         fun allowed(row: JSONObject) = scheduleAliases.all { row.isNull(it) || row.opt(it) == false }
-        return onDemandMetadata() && allowed(this) && optJSONObject("behaviorHints")?.let(::allowed) != false
+        return onDemandMetadata() && allowed(this) && optJSONObject("behaviorHints")?.let(::allowed) != false &&
+            (isNull("behavior_hints") || optJSONObject("behavior_hints")?.let { it.onDemandMetadata() && allowed(it) } == true)
     }
 
     private fun JSONObject.shuffleAllowed(parent: String): Boolean {
         val video = opt("id") as? String ?: return false
+        fun matches(row: JSONObject, key: String, actual: String) =
+            row.isNull(key) || row.opt(key)?.toString()?.toIntOrNull()?.let { it == opt(actual)?.toString()?.toIntOrNull() } == true
         fun allowed(row: JSONObject) = row.onDemandEpisode(parent) &&
+            (row.isNull("id") || row.opt("id") == video) &&
+            matches(row, "season", "season") && matches(row, "seasonNumber", "season") &&
+            matches(row, "season_number", "season") && matches(row, "episode", "episode") &&
+            matches(row, "episodeNumber", "episode") && matches(row, "episode_number", "episode") &&
             parentKeys.all { row.isNull(it) || row.opt(it) == parent } &&
             videoKeys.all { row.isNull(it) || row.opt(it) == video } && partKeys.all(row::isNull) &&
             specialFlags.all { row.isNull(it) || row.opt(it) == false } && row.opt("trailer") != true &&
             (!row.has("isReleased") || row.opt("isReleased") == true) &&
             (!row.has("is_released") || row.opt("is_released") == true)
-        return shuffleOnDemand() && allowed(this) && optJSONObject("behaviorHints")?.let(::allowed) != false
+        return shuffleOnDemand() && allowed(this) && optJSONObject("behaviorHints")?.let(::allowed) != false &&
+            (isNull("behavior_hints") || optJSONObject("behavior_hints")?.let(::allowed) == true)
     }
 
     private fun parseVideos(meta: JSONObject): List<Episode> {

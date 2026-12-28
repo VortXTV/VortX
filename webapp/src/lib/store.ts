@@ -12,6 +12,7 @@ import {
   canonicalPlaybackIdentity,
   continueWatchingIdentityKeys,
   episodeFinishKeys,
+  episodeFinishForSeries,
   isEpisodeFinishKey,
   foldContinueWatching,
   identityKeysIntersect,
@@ -496,6 +497,16 @@ export function homeProfile(accountId?: string) {
       try { return openWatchHistory(target.id, target.binding)?.confirmed() ?? null; }
       catch { return null; }
     },
+    finishedEpisodes(series: string, ids: string[]) {
+      try {
+        const archive = openWatchHistory(target.id, target.binding);
+        if (!archive) return null;
+        const { ids: done, limited } = playedEpisodeIds(target, series, ids, "inventory");
+        if (limited) return "limited" as const;
+        for (const id of archive.markedEpisodes(series)) done.add(id);
+        return done;
+      } catch { return null; } // Unreadable finishes cannot mean that all episodes remain.
+    },
     libraryTimes() {
       const older: CWEntry[] = [];
       const progress = profile ? foldContinueWatching(rawCW(target, undefined, older), cwIdentity).concat(older) : this.history();
@@ -967,7 +978,7 @@ export function unplayedEpisodes(seriesId: string, ids: readonly string[]): stri
   const rows = target.profile ? [...local, ...rawCW(target)] : local;
   const decisions = new Set(rows.map(row => canonicalPlaybackIdentity(row.resumeId, row.type)));
   if (decisions.has(canonicalPlaybackIdentity(seriesId, "series"))) return [];
-  const finished = playedEpisodeIds(target, seriesId, ids, true);
+  const finished = playedEpisodeIds(target, seriesId, ids, true).ids;
   return ids.filter(id => !finished.has(id) && !decisions.has(canonicalPlaybackIdentity(id, "series")));
 }
 
@@ -977,7 +988,7 @@ export function completedEpisodeIds(seriesId: string, resumeIds: readonly string
   manual?.clear();
   const target = mediaTarget();
   if (!target || target.kids || !seriesId) return new Set();
-  const result = playedEpisodeIds(target, seriesId, resumeIds);
+  const result = playedEpisodeIds(target, seriesId, resumeIds).ids;
   // A mark is for display. Preserve the actual playback evidence used by Series Mixes.
   if (!acceptMark) return result;
   try {
@@ -990,22 +1001,34 @@ export function completedEpisodeIds(seriesId: string, resumeIds: readonly string
   return result;
 }
 
+const episodeFinishLimit = 100;
+
 function playedEpisodeIds(target: NonNullable<ReturnType<typeof mediaTarget>>, seriesId: string,
-  resumeIds: readonly string[], strict = false) {
+  resumeIds: readonly string[], strict: boolean | "inventory" = false) {
   const result = new Set<string>();
-  const markers = readCWTombstones(target.key(CW_TOMBSTONE_KEY), strict);
+  const markers = readCWTombstones(target.key(CW_TOMBSTONE_KEY), !!strict).filter(isEpisodeFinish);
+  // The log is bounded across all titles. Once full, absence can mean eviction.
+  // A pending copy of a local finish must not count toward the limit twice.
+  let limited = markers.length >= episodeFinishLimit;
   if (target.profile) {
     const scope = target.profile.main ? "" : target.profile.id;
-    markers.push(...(nativePending().progress[scope]?.tombstones ?? []));
+    const pending = (nativePending().progress[scope]?.tombstones ?? []).filter(isEpisodeFinish);
+    limited ||= pending.length >= episodeFinishLimit;
+    markers.push(...pending);
   }
-  const finished = new Set(markers.filter(isEpisodeFinish).flatMap(marker => marker.keys));
+  const finished = new Set(markers.flatMap(marker => marker.keys));
   if (finished.size) {
     const title = { id: seriesId, type: "series" };
+    const missing = strict === "inventory" ? new Set([...finished].filter(key => episodeFinishForSeries(key, seriesId))) : null;
     for (const id of resumeIds) {
-      if ([...episodeFinishKeys(title, id)].some(key => finished.has(key))) result.add(id);
+      for (const key of episodeFinishKeys(title, id)) if (finished.has(key)) {
+        result.add(id);
+        missing?.delete(key);
+      }
     }
+    if (missing?.size) throw Error("Incomplete episode listing");
   }
-  return result;
+  return { ids: result, limited };
 }
 
 /** The PLAYED id to resume for a title (e.g. the last-watched episode id of a series), or null if the
@@ -1115,7 +1138,7 @@ export function mergeCWTombstones(left: CWTombstone[], right: CWTombstone[]): CW
   // A run through a long season must not evict deliberate title dismissals.
   let episodes = 0, titles = 0;
   return merged.sort((a, b) => b.removedAt - a.removedAt)
-    .filter((marker) => isEpisodeFinish(marker) ? ++episodes <= 100 : ++titles <= 100);
+    .filter((marker) => isEpisodeFinish(marker) ? ++episodes <= episodeFinishLimit : ++titles <= 100);
 }
 
 function writeCWTombstone(key: string, keys: Set<string>, removedAt: number): void {

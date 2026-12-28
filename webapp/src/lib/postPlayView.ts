@@ -21,7 +21,35 @@ export function showPostPlay(host: HTMLElement, model: PlayerBrowse, current: ()
   const dismissButton = root.querySelector<HTMLButtonElement>(".post-play-dismiss")!;
   const list = root.querySelector<HTMLElement>(".post-play-list")!;
   const buttons = [dismissButton];
-  const background = Array.from(host.children).filter(node => !node.hasAttribute("inert"));
+  for (const [index, { item, collection }] of picks.entries()) {
+    const { id, type, name } = item;
+    const label = collection ? "Next in collection" : "More like this";
+    const year = /^(?:18|19|20)\d{2}\b/.exec(item.releaseInfo ?? "")?.[0];
+    const title = year ? name + " (" + year + ")" : name;
+    const button = document.createElement("button");
+    button.className = "post-play-choice";
+    button.type = "button";
+    button.setAttribute("aria-label", label + " · Open details for " + title);
+    button.appendChild(document.createElement("span")).textContent = label;
+    button.appendChild(document.createElement("strong")).textContent = title;
+    button.addEventListener("click", () => {
+      if (!host.contains(root)) return;
+      // A hidden title or an intervening history change must never redirect a stale click to a new row.
+      const pick = read()?.[index];
+      if (!panel.dismiss(false)) return;
+      if (pick && pick.item.id === id && pick.item.type === type && pick.item.name === name &&
+          pick.collection === collection && model.current()) model.open(pick.item);
+    });
+    buttons.push(list.appendChild(button));
+  }
+  const panel = endPanel(host, root, buttons, closed);
+  return panel;
+}
+
+/** Retire a finished player's controls together, preserving a press already in progress. */
+export function endPanel(host: HTMLElement, root: HTMLElement, buttons: HTMLElement[], closed: (restore: boolean) => void) {
+  const dismissButton = buttons[0];
+  const background = Array.from(host.children).filter(node => node !== root && !node.hasAttribute("inert"));
   let active = true;
   const dismiss = (restore = true) => {
     if (!active) return false;
@@ -49,30 +77,9 @@ export function showPostPlay(host: HTMLElement, model: PlayerBrowse, current: ()
     event.stopPropagation();
     if (event.target === root) dismiss();
   });
-  for (const [index, { item, collection }] of picks.entries()) {
-    const { id, type, name } = item;
-    const label = collection ? "Next in collection" : "More like this";
-    const year = /^(?:18|19|20)\d{2}\b/.exec(item.releaseInfo ?? "")?.[0];
-    const title = year ? name + " (" + year + ")" : name;
-    const button = document.createElement("button");
-    button.className = "post-play-choice";
-    button.type = "button";
-    button.setAttribute("aria-label", label + " · Open details for " + title);
-    button.appendChild(document.createElement("span")).textContent = label;
-    button.appendChild(document.createElement("strong")).textContent = title;
-    button.addEventListener("click", () => {
-      if (!active || !host.contains(root)) return;
-      // A hidden title or an intervening history change must never redirect a stale click to a new row.
-      const pick = read()?.[index];
-      dismiss(false);
-      if (pick && pick.item.id === id && pick.item.type === type && pick.item.name === name &&
-          pick.collection === collection && model.current()) model.open(pick.item);
-    });
-    buttons.push(list.appendChild(button));
-  }
   for (const node of background) node.setAttribute("inert", "");
-  host.appendChild(root);
-  dismissButton.focus({ preventScroll: true });
+  if (!host.contains(root)) host.appendChild(root);
+  if (!root.contains(document.activeElement)) dismissButton.focus({ preventScroll: true });
 
   const move = (delta: number, repeat: boolean, wrap = false) => {
     if (!active) return;

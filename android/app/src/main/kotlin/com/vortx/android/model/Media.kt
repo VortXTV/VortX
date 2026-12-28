@@ -220,6 +220,7 @@ data class MetaItem(
     @Transient internal val previewRelease: String? = null,
     @Transient internal val groupPreview: com.vortx.android.home.GroupPreview? = null,
     @Transient internal val discoverFacts: DiscoverFacts? = null,
+    @Transient internal val continueTiming: ContinueTiming? = null,
 ) {
     /// The formatted "resume 1:03" affordance for a Continue Watching card, or null when there is
     /// nothing to resume (mirrors Apple `CoreCWItem.resumeSeconds` -> `resumeTimecode`).
@@ -264,7 +265,7 @@ data class Episode(
     /** Keep missing catalogue coordinates distinct from the display defaults of zero. */
     val hasExplicitSeason: Boolean = true,
     val hasExplicitEpisode: Boolean = true,
-    /** A client-only provider veto for shuffle. Manual browsing retains the original row. */
+    /** A client-only provider veto for shuffle and automatic episode transitions. Manual browsing retains the original row. */
     @Transient internal val shuffleBlocked: Boolean = false,
 ) {
     /** UTC lower bound for automatic selection. A supplied but invalid date cannot become an
@@ -359,6 +360,7 @@ data class MetaDetail(
     @Transient internal val filmGuide: com.vortx.android.catalog.FilmWatchOrders.Match? = null,
     /** Positive evidence from this exact catalogue response. Absence of a successor proves nothing. */
     @Transient internal val seriesFinaleId: String? = null,
+    @Transient internal val continueSchedule: ContinueSchedule? = null,
 ) {
     // Keep a role-bearing cast intact when a separate TMDB lookup finishes later.
     internal fun displayCast(enriched: List<CastMember>): List<CastMember> = when {

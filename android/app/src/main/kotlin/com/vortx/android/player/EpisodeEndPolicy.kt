@@ -1,0 +1,117 @@
+package com.vortx.android.player
+
+import com.vortx.android.catalog.DetailMetaRecoveryPolicy
+import com.vortx.android.catalog.DetailMetaRecoveryPolicy.CatalogIdShape
+import com.vortx.android.catalog.catalogueArtworkUrl
+import com.vortx.android.engine.automaticEpisode
+import com.vortx.android.model.Episode
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaDetail
+import com.vortx.android.model.Playable
+import com.vortx.android.skip.SkipSegment
+import com.vortx.android.skip.SkipSegments
+import com.vortx.android.skip.SkipTimeline
+
+internal data class EpisodeEndOptions(
+    val autoplay: Boolean = true, val title: Boolean = true, val description: Boolean = true,
+    val artwork: Boolean = true, val countdown: Boolean = true, val compact: Boolean = false,
+) {
+    fun encode(): Int = listOf(autoplay, title, description, artwork, countdown, compact)
+        .foldIndexed(0) { i, bits, enabled -> if (enabled) bits or (1 shl i) else bits }
+
+    // Only this projection can reach text, spoken labels and image requests. No show title fallback.
+    fun preview(episode: Episode, protected: Boolean) = EpisodeEndPreview(
+        episode.season, episode.episode,
+        if (protected || !title) null else episode.title.trim().takeIf(String::isNotEmpty),
+        if (protected || !description) null else episode.overview?.trim()?.takeIf(String::isNotEmpty),
+        if (protected || !artwork) null else episode.thumbnail.catalogueArtworkUrl(),
+    )
+
+    companion object {
+        fun decode(bits: Int?): EpisodeEndOptions {
+            if (bits == null) return EpisodeEndOptions()
+            val safe = bits.takeIf { it in 0..63 } ?: 0
+            fun enabled(bit: Int) = safe and bit != 0
+            return EpisodeEndOptions(enabled(1), enabled(2), enabled(4), enabled(8), enabled(16), enabled(32))
+        }
+    }
+}
+
+internal data class EpisodeEndPreview(
+    val season: Int, val episode: Int, val title: String?, val description: String?, val artwork: String?,
+)
+
+internal enum class EndChoice { PLAY, SOURCES, CANCEL, AUTO }
+
+/** One terminal offer. Count only time the viewer actually had to act, including after a lifecycle gap. */
+internal class EpisodeEndClock {
+    private var remainingMs = 6_000L
+    private var lastActive: Long? = null
+    private var consumed = false
+
+    fun tick(now: Long, running: Boolean): Int {
+        val delta = lastActive?.let { now - it }
+        if (running && delta != null && delta in 1L..1_250L) remainingMs = (remainingMs - delta).coerceAtLeast(0)
+        lastActive = now.takeIf { running }
+        return ((remainingMs + 999) / 1_000).toInt()
+    }
+
+    fun claim(choice: EndChoice, current: Boolean): Boolean {
+        if (consumed) return false
+        if (current && choice == EndChoice.AUTO && (remainingMs > 0 || lastActive == null)) return false
+        consumed = true
+        return current
+    }
+}
+
+internal fun Playable.matchesEndSelection(detail: MetaDetail, selected: String, routeId: String = detail.id): Boolean {
+    if (privateSession != null || isTrailer || isLive || downloadedPlaybackAdmission != null ||
+        detail.type != MediaType.SERIES || selected.isBlank()) return false
+    val row = detail.automaticEpisode(selected) ?: return false
+    if (!row.hasExplicitSeason || !row.hasExplicitEpisode || row.season <= 0 || row.episode <= 0) return false
+    val context = playbackContext
+    if (context != null && (!context.hasExplicitSeason || !context.hasExplicitEpisode ||
+            context.contentId != detail.id || context.videoId != selected ||
+            context.type != detail.type.id || context.season != row.season || context.episode != row.episode)) return false
+    if (watchPartyVideoId != null && watchPartyVideoId != selected) return false
+    val ref = mediaRef
+    if (ref != null && (!ref.isSeries || ref.season != null && ref.season != row.season ||
+            ref.episode != null && ref.episode != row.episode)) return false
+    // Episode IDs may be opaque and reused across shows. Compare every available same-provider ID.
+    fun agreesWithRef(series: CatalogIdShape): Boolean? = when (series) {
+        is CatalogIdShape.Imdb -> ref?.imdb?.equals(series.id, ignoreCase = true)
+        is CatalogIdShape.Tmdb -> if (series.media == DetailMetaRecoveryPolicy.TmdbMedia.MOVIE) false
+            else ref?.tmdb?.let { it == series.id }
+        else -> null
+    }
+    val effective = DetailMetaRecoveryPolicy.catalogIdShape(detail.id)
+    val matchingSeries = agreesWithRef(effective)
+    if (matchingSeries == false) return false
+    // Recovery changes a non-IMDb route to the IMDb ID already recorded by this playback.
+    if (routeId != detail.id && (context == null || effective !is CatalogIdShape.Imdb || effective.id != detail.id ||
+            !DetailMetaRecoveryPolicy.isRecoverableNonImdb(routeId) ||
+            agreesWithRef(DetailMetaRecoveryPolicy.catalogIdShape(routeId)) == false)) return false
+    if (context != null || watchPartyVideoId != null) return true
+    return matchingSeries == true && ref?.season == row.season && ref.episode == row.episode
+}
+
+internal fun MetaDetail.acceptsEndDestination(next: Episode) = next.sameEndDestination(automaticEpisode(next.id))
+
+internal fun Episode.sameEndDestination(current: Episode?) = this == current && id.isNotBlank() &&
+    hasExplicitSeason && hasExplicitEpisode && season > 0 && episode > 0 && mayAutoAdvance()
+
+internal fun PlayerState.stillEnded(current: PlayerState) =
+    hasEnded && current.hasEnded && !current.hasError && current.engineFallbackReason == null &&
+        (!current.seekPending || seekPending && current.seekTargetMs == durationMs && seekTargetMs == durationMs) &&
+        current.durationMs > 0 && current.durationMs == durationMs && current.seekLoad == seekLoad &&
+        current.seekRevision == seekRevision
+
+/** No percentage heuristic. A prompt before EOF needs the active, final, story-safe credits span. */
+internal fun SkipTimeline.canOfferCredits(state: PlayerState, waiting: Boolean): Boolean {
+    if (waiting || state.hasEnded || state.hasError || state.isBuffering || state.isPaused || state.seekPending ||
+        state.engineFallbackReason != null || state.positionMs !in 1 until state.durationMs ||
+        holdsAdvance(state.positionMs)) return false
+    val segment = SkipSegments.activeAt(segments, state.positionMs) ?: return false
+    return segment.kind == SkipSegment.Kind.CREDITS && !segment.manualOnly && !segment.serverPrompt &&
+        segment.end.isFinite() && segment.end * 1_000 >= state.durationMs - 1_000
+}

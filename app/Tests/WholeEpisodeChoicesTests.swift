@@ -15,6 +15,19 @@ enum WholeEpisodeChoicesTests {
         }
         let a = row("start", 1), b = row("filler-example", 2), c = row("recap-example", 3), d = row("story", 4)
         let show = "show-one", rows = [a, b, c, d]
+        func permits(_ title: String, _ first: String, _ second: String, mount: Episode? = nil) -> Bool {
+            let from = row(first, 1)
+            return WholeEpisodeIndex.ordinary(series: title, after: 0, current: mount ?? from,
+                                               rows: [from, row(second, 2)]).target == second
+        }
+        let id = "tt1234567", start = id + ":1:1", next = id + ":1:2"
+        check(permits(id, start, next) && permits("tmdb:123", "tmdb:123:1:1", "tmdb:123:1:2"), "known series")
+        check(permits("show", "current", "next") && permits("kitsu:123", "kitsu:123:1", "kitsu:123:2"), "provider keys")
+        check(!permits(id, start, "tt7654321:1:2") && !permits(id, "tt7654321:1:1", next), "wrong show")
+        check(!permits(id, start, id + ":4:7") && !permits(id, id + ":4:7", next), "wrong episode")
+        check(!permits(id, start, next, mount: row("old", 1)) && !permits(id, start, next, mount: row(start, 8)), "wrong mount")
+        check(!permits("show", start, "tt7654321:1:2"), "ambiguous series parent")
+        check(!permits("tmdb:123", "tmdb:123:1:1", "tmdb:555:1:2"), "foreign TMDB")
         var book = WholeEpisodeChoices()
         func page(_ episodes: [Episode] = rows, series: String = "show-one") -> WholeEpisodeIndex {
             WholeEpisodeIndex(series: series, rows: episodes, choices: book)

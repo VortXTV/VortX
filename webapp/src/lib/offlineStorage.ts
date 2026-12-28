@@ -20,6 +20,15 @@ export function currentOfflineHost(): OfflineHost {
     storage: "unknown", availableBytes: null, lifetime: "none", reader: "none", owner: "none", media: "none" };
 }
 
+/** Direct media uses the webview on desktop too. No filesystem or shell bridge. */
+export function offlineSupported(): boolean {
+  try {
+    return currentOfflineHost().platform !== "tv" && globalThis.isSecureContext === true &&
+      typeof indexedDB?.open === "function" && typeof crypto.randomUUID === "function" && !!crypto.subtle &&
+      typeof URL.createObjectURL === "function" && typeof URL.revokeObjectURL === "function";
+  } catch { return false; }
+}
+
 export function offlineDecision(host: OfflineHost, request: {operation: "save" | "read" | "clear"; bytes: number}) {
   if (host?.version !== 1 || host.platform !== "browser") return { action: "refuse", reason: "host" };
   if (host.storage === "evicted") return { action: "reconcile", reason: "evicted" };
@@ -48,9 +57,10 @@ async function storageReport(host: OfflineHost): Promise<OfflineHost> {
 }
 
 export function offlineStatus(host: OfflineHost): string {
-  if (host.platform === "desktop") return "VortX desktop can’t keep a playable copy on this computer.";
+  const supported = offlineSupported();
+  if (host.platform === "desktop" && !supported) return "VortX desktop can’t keep a playable copy on this computer.";
   if (host.platform === "tv") return "This TV uses the web player, which can’t store videos for offline playback.";
-  const reason = "The web player can’t reopen saved videos offline.";
+  const reason = supported ? "Keep clear MP4 videos for this profile on this device." : "The web player can’t reopen saved videos offline.";
   if (host.storage === "denied") return reason + " This browser blocked the storage check.";
   if (host.storage === "unknown") return reason + " Browser storage details are unavailable.";
   if (host.storage === "evicted") return reason + " This browser cleared its local data.";
@@ -63,7 +73,7 @@ export function offlineStatus(host: OfflineHost): string {
 
 export async function refreshOfflineStatus(node: HTMLElement): Promise<OfflineHost> {
   const host = currentOfflineHost();
-  const report = host.platform === "browser" ? await storageReport(host) : host;
+  const report = host.platform === "browser" || offlineSupported() ? await storageReport(host) : host;
   const current = currentOfflineHost();
   const live = current.platform === host.platform ? report : current;
   if (node.isConnected) node.textContent = offlineStatus(live);

@@ -312,6 +312,12 @@ internal suspend fun openDownloadedPlayback(
         refreshSeasonBoundaryOnMount = true)
 }
 
+/** Opening the Offline shelf never opts a legacy series into a network metadata refresh. */
+internal suspend fun openOfflinePlayback(
+    context: Context, record: DownloadRecord, selection: DownloadedSelection,
+): Playable? = openDownloadedPlaybackWithResume(context, record, selection, episodeTitle = null,
+    refreshSeasonBoundaryOnMount = false)
+
 private suspend fun openDownloadedPlaybackWithResume(
     context: Context,
     record: DownloadRecord,
@@ -324,8 +330,11 @@ private suspend fun openDownloadedPlaybackWithResume(
         refreshSeasonBoundaryOnMount) ?: return null
     val bound = local.playbackContext ?: return null
     val native = nativeDownloads(context)
-    // Shared title history has no proof of the saved cut.
-    val resume = if (record.serverOriginal != null) 0L else if (native != null) {
+    val resume = if (record.remoteURL == OfflineSource.MARKER) {
+        val estimate = native?.downloadFinishTimes(listOf(record), bound.owner.profileId, selection.ownerToken)
+        OfflineSource.resume(record, estimate?.current()?.get(record)?.remainingMs)
+    // Other server editions have no proof that shared title history matches the saved cut.
+    } else if (record.serverOriginal != null) 0L else if (native != null) {
         native.downloadedResumePositionMs(bound, selection.ownerToken, continueWatchingMs)
     } else if (!selection.owner.usesEngineHistory) {
         val entry = ProfileStore.sharedOrNull()?.watch?.get(bound.contentId)
@@ -474,7 +483,8 @@ private suspend fun openDownloadedPlayback(
         ) ?: return@withContext null
         accepted.localPlayable(file.toURI().toString(), selection.owner).copy(episodeTitle = episodeTitle)
     } ?: return null
-    val launchFile = if (refreshSeasonBoundaryOnMount && target.type == "series") DownloadedSeasonFile(record) else null
+    val launchFile = if (refreshSeasonBoundaryOnMount && target.type == "series" &&
+        record.remoteURL != OfflineSource.MARKER) DownloadedSeasonFile(record) else null
     val admission = readDownloadedAdmission(context, target, record.id, initial.selection, launchFile) ?: return null
     return prepared.copy(downloadedPlaybackAdmission = admission).takeIf(::isDownloadedPlaybackAdmissionCurrent)
 }

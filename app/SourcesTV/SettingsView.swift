@@ -834,6 +834,9 @@ struct SettingsView: View {
                       selection: Binding(get: { badSourceAutoRetry ? "1" : "0" }, set: { badSourceAutoRetry = ($0 == "1") }))
             Text("Retry a failed load and try another eligible source if needed. Turn off to retry or choose a source yourself.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            if let choices = EpisodeEndSettings(core: core) {
+                choices.id(profiles.activeID)
+            }
             WholeEpisodeSettingsLink(core: core)
             PostPlaySettings()
             choiceRow(String(localized: "Still watching prompt"), [("0", "Off"), ("1", "On")],

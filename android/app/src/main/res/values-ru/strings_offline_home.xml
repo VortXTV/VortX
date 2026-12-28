@@ -1,0 +1,32 @@
+<resources>
+    <string name="offline_title">Без интернета</string>
+    <string name="offline_manage">Управление загрузками</string>
+    <string name="offline_storage">На устройстве · файлов %1$d · %2$s</string>
+    <string name="offline_available">Свободно на устройстве · %1$s</string>
+    <string name="offline_capacity_unknown">Не удалось определить свободное место</string>
+    <string name="offline_refresh">Обновить</string>
+    <string name="offline_empty">Готовых файлов пока нет. Сохраните поддерживаемый файл через меню «Ещё» в плеере или проверьте загрузки.</string>
+    <string name="offline_filtered">Нет сохранённых файлов подходящей длительности.</string>
+    <string name="offline_unavailable">Не удалось открыть файл. Обновите список, чтобы проверить копию и права доступа.</string>
+    <string name="offline_delete_failed">Не удалось удалить копию. Обновите список загрузок.</string>
+    <string name="offline_fallback">Сохранённое видео</string>
+    <string name="offline_play">Смотреть офлайн</string>
+    <string name="offline_delete">Удалить</string>
+    <string name="offline_cancel">Отмена</string>
+    <string name="offline_delete_title">Удалить сохранённый файл?</string>
+    <string name="offline_delete_detail">Удалить «%1$s» с этого устройства? История просмотров сохранится.</string>
+    <string name="offline_save">Сохранить для просмотра офлайн</string>
+    <string name="offline_offer">Сохранить этот MP4 на устройстве</string>
+    <string name="offline_expected">Примерный размер · %1$s</string>
+    <string name="offline_unknown">Размер станет известен после начала загрузки</string>
+    <string name="offline_confirm">%1$s\n%2$s\n\nФайл будет загружен заново через ваше подключение. Можно сохранить только поддерживаемые незащищённые файлы MP4 со встроенными дорожками. До завершения загрузки не закрывайте видео и не сворачивайте приложение. Отменить загрузку можно в меню «Ещё».</string>
+    <string name="offline_starting">Проверка файла и свободного места…</string>
+    <string name="offline_stop">Отменить сохранение</string>
+    <string name="offline_progress">Сохранено %1$s из %2$s</string>
+    <string name="offline_done">Сохранено в разделе «Библиотека · Загрузки · Без интернета»</string>
+    <string name="offline_cancelled">Сохранение отменено</string>
+    <string name="offline_space">Освободите место в загрузках и повторите попытку.</string>
+    <string name="offline_busy">Все слоты загрузки заняты. Попробуйте позже.</string>
+    <string name="offline_exists">Файл уже сохранён. Если он пропал, удалите запись в разделе «Управление загрузками» и повторите попытку.</string>
+    <string name="offline_failed">Не удалось сохранить файл. Проверьте подключение и свободное место или выберите другой незащищённый MP4.</string>
+</resources>

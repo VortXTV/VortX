@@ -331,6 +331,12 @@ function back(canExit = true): boolean {
   }
 
   if (fallback) { fallback.click(); return true; }
+  if (parseRoute().name === "offline") {
+    const cancel = el("main")?.querySelector<HTMLElement>("[data-offline-cancel]:not([hidden]), [data-offline-stop]");
+    if (cancel) cancel.click();
+    else navigate({ name: "library" });
+    return true;
+  }
   if (parseRoute().name === "live") {
     const wallBack = el("live-multiview")?.querySelector<HTMLElement>('[data-wall="back"]');
     if (wallBack) { wallBack.click(); return true; }

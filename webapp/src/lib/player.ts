@@ -2,6 +2,7 @@ import { changeVolume } from "./playerVolume";
 import { playedMovie } from "./movieCoverage";
 import type { StartAdvisory } from "./contentAdvisories";
 import type { PreviewTarget } from "./hostedPreview";
+import type { UpNext } from "./upNext";
 import type { PlayerBrowse } from "./playerBrowse";
 import { replayCaptions } from "./replayCaptions";
 import type Hls from "hls.js";
@@ -116,7 +117,8 @@ export interface PlayOptions {
   skipTimingPending?: boolean;
   /** Play the next episode; when present the player shows a "Next Episode" affordance (and auto-advances
    *  near the end for a series). Undefined for movies / the last episode. */
-  onNextEpisode?: () => void;
+  onNextEpisode?: (reason?: "eof") => void;
+  upNext?: UpNext;
   /** Told how each source in the chain turned out (see SourceOutcome), e.g. to remember a dead link. */
   onSourceOutcome?: (url: string, outcome: SourceOutcome) => void;
   /** Only the currently playing file can report its duration and in-band language codes. */
@@ -350,7 +352,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
     opts = {
       ...opts, privatePlayback: true, fallbacks: opts.fallbacks?.filter(address => privateDirect(address, opts)),
       advisory: undefined, browse: undefined, preloadedRow: undefined, onSourceOutcome: undefined, onSourceMedia: undefined,
-      onNextEpisode: undefined, onPrepareNextEpisode: undefined, onPreloadNextEpisode: undefined,
+      upNext: undefined, onNextEpisode: undefined, onPrepareNextEpisode: undefined, onPreloadNextEpisode: undefined,
       receiverEligible: undefined, momentSource: undefined, seriesSubtitleCurrent: undefined,
     };
   }
@@ -800,6 +802,11 @@ async function mountAndLoad(
           vid.src === url && (!vid.currentSrc || vid.currentSrc === url)),
     } : undefined,
     privatePlayback: opts.privatePlayback,
+    offlineSource: capture && file && item && !channel && !playlist && !opts.privatePlayback ? {
+      url, title: item.name + (opts.subtitleEpisode ? ` · S${opts.subtitleEpisode.season} E${opts.subtitleEpisode.episode}` : ""),
+      current: () => !dismissLower && episodeAdvance !== "requested" && !hls && clearPicture() &&
+        opts.replayEligible?.(url) === true,
+    } : undefined,
     canPreviewFrame: capture && file ? clearPicture : undefined,
     canSaveFrame: capture ? () => {
       if (playlist) return !!clearStream && clearStream === hls && !!attachedPicture && vid.src === attachedPicture &&
@@ -835,12 +842,16 @@ async function mountAndLoad(
     creditScenes: browse && !opts.privatePlayback ? () => scenes : undefined,
     hasNextEpisode: !!opts.onNextEpisode,
     onNextEpisode: nextEpisode,
+    upNext: !channel && !opts.privatePlayback && opts.item?.type === "series" && opts.upNext && nextEpisode ? {
+      ...opts.upNext,
+      choose: () => advanceTo(() => opts.upNext?.choose()),
+    } : undefined,
     autoAdvance: opts.item && nextEpisode ? {
       status: () => ownsPlay() && vid.currentTime >= protectedUntil ? episodeAdvance : null,
-      stay: () => {
-        if (ownsPlay() && episodeAdvance === "ready") {
+      stay: keepWarm => {
+        if (ownsPlay() && episodeAdvance !== "requested") {
           episodeAdvance = "stay";
-          episodeVideo?.cancel();
+          if (!keepWarm) episodeVideo?.cancel();
         }
       },
     } : undefined,
@@ -998,7 +1009,7 @@ async function mountAndLoad(
   wireKeyboard(host, vid, selectSubtitle, ownsPlay, nextEpisode);
   wireMobileAudio(vid, ownsPlay);
   wireAudioFailure(host, vid, ownsPlay);
-  wireNextEpisodePreparation(vid, opts, () => credited() && ownsPlay());
+  wireNextEpisodePreparation(vid, opts, () => episodeAdvance === "ready" && credited() && ownsPlay());
   const readNext = opts.onPreloadNextEpisode;
   if (readNext && opts.onNextEpisode && opts.item?.type === "series" && !opts.live && !protectedPlay) {
     const pending = new PreparedEpisodeVideo();
@@ -1987,7 +1998,7 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
  *  play that follows is marked as this advance, so the count of episodes in a row carries on into it. */
 function advanceAfterEnded(admitted: () => boolean): void {
   const next = sessionOptions.onNextEpisode;
-  const current = () => admitted() && episodeAdvance === "ready";
+  const current = () => admitted() && episodeAdvance === "ready" && (sessionOptions.upNext?.automatic() ?? true);
   if (!current()) return;
   if (!next) return controller?.atFeatureEnd?.();
   const rollOn = (): void => {
@@ -1995,7 +2006,7 @@ function advanceAfterEnded(admitted: () => boolean): void {
     if (!current()) return;
     episodeAdvance = "requested";
     bingeAdvancePending = true;
-    next();
+    next("eof");
   };
   if (controller) controller.atEpisodeEnd(rollOn);
   else rollOn();

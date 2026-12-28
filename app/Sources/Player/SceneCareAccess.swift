@@ -129,7 +129,10 @@ import UIKit
         installed = (target, next, viewer, DownloadSubtitleLifetime())
         if changed { locally { next.prune() } }
         let root = DownloadSubtitleFile.applicationSupport
-        for id in next.deleted { DownloadSubtitleFile.removeProfile(id, namespace: namespace, in: root) }
+        for id in next.deleted {
+            OfflineLibrary.shared.retire(profile: id, namespace: namespace)
+            DownloadSubtitleFile.removeProfile(id, namespace: namespace, in: root)
+        }
         for id in ids {
             DownloadSubtitleFile.reconcileSeason(id, namespace: namespace, roster: next.stamps[id],
                                                 viewer: id == binding.profileID ? viewer : nil, in: root)
@@ -155,6 +158,7 @@ import UIKit
         locally {
             for raw in deleted {
                 guard let id = UUID(uuidString: raw), id != UserProfile.ownerID, id.uuidString != primary else { continue }
+                OfflineLibrary.shared.retire(profile: id, namespace: scope.storageNamespace)
                 DownloadSubtitleFile.removeProfile(id, namespace: scope.storageNamespace, in: DownloadSubtitleFile.applicationSupport)
                 SceneCareStore.forget(id)
             }

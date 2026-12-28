@@ -47,6 +47,7 @@ enum DevicePlaybackMemory {
         "vortx.streams.sourceLimits.patternSync.", "vortx.preferAddonSDH.",
         "vortx.local.movieWatchCounts.v1.", "vortx.local.cinemaIntro.v1.", "vortx.local.sceneCare.v1.", "vortx.local.readingGlossary.v1.",
         "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
+        "vortx.local.episodeEnd.v1.",
         "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.",
         "vortx.local.postPlay.v1.",
     ] + LiveTVPreferences.profileKeyPrefixes

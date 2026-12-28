@@ -1074,6 +1074,9 @@ struct iOSSettingsView: View {
                 .tint(Theme.Palette.accent)
             Text("Retry a failed load and try another eligible source if needed. Turn off to retry or choose a source yourself.")
                 .font(.caption).foregroundStyle(.secondary)
+            if let choices = EpisodeEndSettings(core: core) {
+                choices.id(profiles.activeID)
+            }
             WholeEpisodeSettingsLink(core: core)
             PostPlaySettings()
             Toggle("Still watching prompt", isOn: $stillWatchingPromptEnabled)
@@ -2579,6 +2582,8 @@ private enum SettingsSearchSection: String, SettingsSectionItem {
                                "xperience", "nuvio", "collections.json", "import collections"]
         case .stremioMirror: return ["mirror", "two-way sync", "add-ons", "library", "continue watching"]
         case .playback: return ["direct links only", "audio output", "video upscaling", "streaming cache",
+                                "up next", "autoplay next episode", "show episode title", "show episode description",
+                                "show episode artwork", "show countdown", "compact up next",
                                 "filler", "recap", "filler and recap episodes",
                                 "hide filler on series pages", "skip filler during autoplay",
                                 "hide recaps on series pages", "skip recaps during autoplay",

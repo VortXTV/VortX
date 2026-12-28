@@ -1047,6 +1047,7 @@ struct PosterCard: View {
     var onFocus: (() -> Void)? = nil   // browse pages report focus to drive the hero backdrop
     var directPlay: (() -> Void)? = nil   // Continue Watching: resume the same link straight into the player
     var onDetails: (() -> Void)? = nil    // Continue Watching: open the full detail page from the long-press menu
+    var watching: CWDisplayDecoration? = nil
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @ObservedObject private var apiKeys = ApiKeys.shared
     @ObservedObject private var l10n = LocalizedMetadataStore.shared   // localized title/poster override
@@ -1059,7 +1060,10 @@ struct PosterCard: View {
     /// Cinematic 16:9 landscape pill vs legacy 2:3 portrait poster, per the Appearance setting. Gated on
     /// a TMDB key: without one every backdrop falls back to the blurred-poster composite, so keyless
     /// users keep the clean portrait grid until they add a key (Settings > API keys).
-    private var landscape: Bool { (!privateArtwork || serverTitleOnly) && catalogPrefs.landscapeCards && apiKeys.hasTMDB }
+    private var landscape: Bool {
+        watching?.options.art != .poster && (!privateArtwork || serverTitleOnly) && catalogPrefs.landscapeCards && apiKeys.hasTMDB
+    }
+    private var hidesLabels: Bool { watching?.hidesLabels(catalogPrefs.hidePosterLabels) ?? catalogPrefs.hidePosterLabels }
     /// A rendered catalog card retains the minimum engine preview needed for a menu action after the
     /// backing board/discover/search page has been unloaded. CoreBridge still prefers its resident raw
     /// engine preview and accepts this only after canonical id/type validation.
@@ -1110,9 +1114,9 @@ struct PosterCard: View {
         return Group {
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 Group {
-                    if serverTitleOnly {
+                    if serverTitleOnly || watching?.options.art == .title {
                         ServerTitleArt(title: displayTitle, type: type, accent: Theme.Palette.accent,
-                                       showTitle: catalogPrefs.hidePosterLabels)
+                                       showTitle: hidesLabels)
                             .frame(width: cardWidth, height: landscape ? (cardWidth * 9 / 16).rounded() : cardWidth * 1.5)
                             .clipShape(RoundedRectangle(cornerRadius: catalogPrefs.posterRadius.radius, style: .continuous))
                     } else if landscape {
@@ -1134,8 +1138,11 @@ struct PosterCard: View {
                             ProgressStripe(value: progress).padding(Theme.Space.xs)
                         }
                     }
+                    .overlay(alignment: .topLeading) {
+                        CWStatusBadge(decoration: watching).padding(.top, landscape ? 44 : 0)
+                    }
                     .overlay(alignment: .bottomTrailing) {
-                        if let resumeSeconds, let timecode = resumeTimecode(resumeSeconds) {
+                        if watching?.showsTimecode != false, let resumeSeconds, let timecode = resumeTimecode(resumeSeconds) {
                             Text(timecode)
                                 .font(.system(size: 15, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(.white)
@@ -1160,13 +1167,17 @@ struct PosterCard: View {
                     .overlay(alignment: .topTrailing) {
                         if let moviePlays { MovieWatchBadge(count: moviePlays) }
                     }
-                if !catalogPrefs.hidePosterLabels {
+                if !hidesLabels {
                     Text(displayTitle)
                         .font(.system(size: 18, weight: .medium))
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .foregroundStyle(Theme.Palette.textSecondary)
                         .frame(width: cardWidth, alignment: .leading)
+                }
+                if let episode = watching?.episodeLabel {
+                    Text(episode).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true).frame(width: cardWidth, alignment: .leading)
                 }
             }
             // Read the card as one element so VoiceOver says the title and the resume

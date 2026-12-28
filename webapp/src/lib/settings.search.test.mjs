@@ -400,6 +400,43 @@ test("manual intros and recaps are independent local profile choices and respect
   intro().click();
 });
 
+test("Up next switches save independently for this viewer, retain keyboard focus and retire with the profile", async () => {
+  const button = field => get('[data-action="up-next"][data-category="' + field + '"]');
+  const enabled = field => button(field)?.getAttribute("aria-checked");
+  const owner = profiles.activeProfileId();
+  const original = JSON.stringify(getSettings());
+  const fields = ["autoplay", "title", "description", "artwork", "countdown", "compact"];
+  const secondary = profiles.addProfile("Other episode viewer", "moon").id;
+  try {
+    renderSettings(host);
+    apply("up next");
+    assert.deepEqual(visible(), ["Playback"]);
+    assert.equal(scope('[data-action="up-next"]'), "This profile on this browser");
+    for (const field of fields) {
+      assert.equal(enabled(field), String(field !== "compact"), field);
+      button(field).focus();
+      button(field).click();
+      assert.equal(enabled(field), String(field === "compact"), field);
+      assert.equal(document.activeElement, button(field));
+    }
+    const stale = button("title");
+    const key = (await import("./viewerLocal.ts")).viewerLocal("up-next").key;
+    assert.doesNotMatch(key + values.get(key), /Other episode viewer|PrivateViewer/);
+    assert.equal(JSON.stringify(getSettings()), original);
+    profiles.setActiveProfile(owner);
+    renderSettings(host);
+    handleSettingsClick(stale);
+    assert.equal(enabled("title"), "true");
+    assert.equal(enabled("autoplay"), "true");
+    profiles.deleteProfile(secondary);
+    assert.equal(values.has(key), false);
+  } finally {
+    profiles.setActiveProfile(owner);
+    if (profiles.profiles().some(p => p.id === secondary)) profiles.deleteProfile(secondary);
+    apply("");
+  }
+});
+
 test("after credits suggestions are an explicit profile choice and a stale switch cannot opt a viewer in", async () => {
   const button = () => action("toggle-post-play");
   const owner = profiles.activeProfileId();
@@ -1224,6 +1261,19 @@ test("spoiler-safe mode defaults on, is searchable and needs an explicit off cho
   assert.equal(action(key)?.getAttribute("aria-checked"), "false");
   action(key).click();
   assert.equal(getSettings().spoilerSafe, true);
+});
+
+test("Up next cannot reuse a stale spoiler opt-out after another tab withdraws it", () => {
+  const key = "vortx.web.settings.v1";
+  updateSettings({ spoilerSafe: false });
+  try {
+    assert.equal(getSettings("episode-preview").spoilerSafe, false);
+    for (const raw of [JSON.stringify({ spoilerSafe: true }), "broken", null]) {
+      if (raw) values.set(key, raw);
+      else values.delete(key);
+      assert.equal(getSettings("episode-preview").spoilerSafe, true);
+    }
+  } finally { updateSettings({ spoilerSafe: true }); }
 });
 
 test("a preview server is local to this tab and viewer, with no request or saved permission", async t => {

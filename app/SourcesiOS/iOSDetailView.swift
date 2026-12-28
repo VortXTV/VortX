@@ -340,6 +340,8 @@ private struct SeasonStripHeightPreferenceKey: PreferenceKey {
 /// SwiftUI API is gated with `#if os(tvOS)`; this compiles on iOS 16 and
 /// macOS.
 struct iOSDetailView: View {
+    @Environment(\.manualMovieSources) private var manualMovieSources
+    @State private var jumpedToMovieSources = false
     @Environment(\.cinemaCompactBottomInset) private var compactBottomInset
     @Environment(\.liveChannelPage) private var liveChannelPage
     let id: String
@@ -1037,6 +1039,14 @@ struct iOSDetailView: View {
                 #endif
                 }
                 .overlay(alignment: .top) { pinnedSeasonStrip(proxy: proxy) }
+                .task(id: manualMovieSources == id && meta?.id == id && !isEpisodic) {
+                    guard manualMovieSources == id, meta?.id == id, effectiveType == "movie",
+                          !isEpisodic, !jumpedToMovieSources, initialContinueWatchingIntent?.isCurrent() != false else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    jumpedToMovieSources = true
+                    proxy.scrollTo(Self.sourcesAnchor, anchor: .top)
+                }
                 #if !os(tvOS)
                 .supplementalEpisodeDestination($supplementalChoice, requestedID: metaRequestID, core: core, profiles: profiles)
                 // Shell quick-view playback uses the ordinary episode destination. Register it on

@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.downloads.OfflineSource
 import com.vortx.android.downloads.ServerDownloads
 import com.vortx.android.downloads.playableDownloadResumeMs
 import com.vortx.android.model.DownloadRecord
@@ -15,7 +16,7 @@ import org.json.JSONObject
  * a downloaded file can also have an older exact resume or a completed watch (full replay). */
 internal class NativeFinishTime(playback: JSONObject, library: JSONObject) {
     private data class Video(val type: String, val title: String, val id: String)
-    private data class Point(val video: Video, val at: Long, val time: FinishTime?, val active: Boolean)
+    private data class Point(val video: Video, val at: Long, val time: FinishTime?, val active: Boolean, val duration: Long? = null)
     private val units = mutableMapOf<Video, Point>()
     private val titles = mutableMapOf<Pair<String, String>, Point>()
     private val retained = playback.optJSONObject("resumeById")
@@ -52,7 +53,7 @@ internal class NativeFinishTime(playback: JSONObject, library: JSONObject) {
         val offset = row.number("offsetMs")?.takeIf { it in 0L..duration } ?: return unavailable()
         val cleared = retained?.has(video.id) == true && retained.isNull(video.id)
         val resume = if (completed || cleared) 0L else playableDownloadResumeMs(offset, duration)
-        return Point(video, at, FinishTime(duration - resume), !completed && !cleared && (offset == 0L || resume > 0))
+        return Point(video, at, FinishTime(duration - resume), !completed && !cleared && (offset == 0L || resume > 0), duration)
     }
 
     private fun <K> keep(map: MutableMap<K, Point>, key: K, next: Point) {
@@ -141,9 +142,17 @@ internal class NativeFinishTime(playback: JSONObject, library: JSONObject) {
 
     fun downloads(records: List<DownloadRecord>, cached: (String) -> MetaDetail?): Map<DownloadRecord, FinishTime> = buildMap {
         for (record in records) {
-            if (record.state != DownloadState.COMPLETED || ServerDownloads.scoped(record)) continue
+            if (record.state != DownloadState.COMPLETED) continue
             val video = Video(record.type, record.contentId, record.videoId)
             val current = units[video]
+            if (ServerDownloads.scoped(record)) {
+                // The verified player copy has a measured runtime. Other editions still
+                // cannot borrow an unrelated title clock or a cached runtime.
+                val duration = OfflineSource.duration(record) ?: continue
+                if (current == null) put(record, FinishTime(duration))
+                else if (current.duration == duration && current.time != null) put(record, current.time)
+                continue
+            }
             val time = when (record.type) {
                 "series" -> {
                     if ((record.season ?: -1) < 0 || (record.episode ?: 0) <= 0 ||

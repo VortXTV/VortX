@@ -431,10 +431,12 @@ test("episode media uses only its own observations and leaves Skip and Up Next f
   assert.ok(notice());
   video().currentTime = 1799;
   fire(video(), "timeupdate");
-  assert.equal(host.querySelector("#pl-next").hidden, false);
-  assert.equal(host.querySelector("#pl-stay").hidden, false);
+  assert.equal(host.querySelector("#up-next").hidden, false);
+  assert.equal(host.querySelector("#up-next-play").disabled, false);
+  assert.equal(host.querySelector("#up-next-stay").disabled, false);
+  assert.equal(host.querySelector("#pl-next").hidden, true, "avoid a duplicate Next control");
   controllerNavigate("back");
-  assert.equal(host.querySelector("#pl-stay").hidden, true, "Back cancels Up Next first");
+  assert.equal(host.querySelector("#up-next").hidden, true, "Back cancels Up Next first");
   assert.equal(host.querySelector("#pl-next").hidden, false);
   assert.ok(notice());
   controllerNavigate("back");

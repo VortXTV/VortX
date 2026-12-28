@@ -44,12 +44,13 @@ internal object ServerDownloads {
     }
 
     fun visible(row: DownloadRecord, viewer: String?): Boolean {
+        if (row.remoteURL == OfflineSource.MARKER) return OfflineSource.visible(row, OfflineOwner.currentKey())
         val ref = row.serverOriginal ?: return !scoped(row)
         return (row.remoteURL == MARKER || recovered(row)) && ref.owner == viewer && row.headers == null
     }
 
     fun scoped(row: DownloadRecord) = row.serverOriginal != null || row.remoteURL == UNBOUND ||
-        row.remoteURL == MARKER || row.remoteURL == RECOVERED
+        row.remoteURL == MARKER || row.remoteURL == RECOVERED || row.remoteURL == OfflineSource.MARKER
 
     /** A recovered copy uses only the viewer and opaque edition fields of the local index.
      * It can never be used as a server grant, a playback locator or a resumable job. */
@@ -62,7 +63,8 @@ internal object ServerDownloads {
     fun requiresConsent(source: StreamSource): Boolean = source.isMediaServer ||
         source.vortxProvider?.let { runCatching { UUID.fromString(it).toString().equals(it, true) }.getOrDefault(false) } == true
 
-    fun visible(row: DownloadRecord) = !scoped(row) || visible(row, viewer())
+    fun visible(row: DownloadRecord) = !scoped(row) ||
+        visible(row, if (row.remoteURL == OfflineSource.MARKER) null else viewer())
 
     fun visibleRows(rows: List<DownloadRecord>): List<DownloadRecord> {
         if (rows.none(::scoped)) return rows
@@ -104,11 +106,21 @@ internal object ServerDownloads {
         if (value == null) return null
         val owner = value.opt("owner") as? String ?: return null
         val edition = value.opt("edition") as? String ?: return null
-        return ServerOriginalReference(owner, edition).takeIf { digestPattern.matches(owner) && digestPattern.matches(edition) }
+        val duration = when (val raw = value.opt("playerDurationMs")) {
+            null -> null
+            is Int -> raw.toLong()
+            is Long -> raw
+            else -> return null
+        }
+        val witness = value.opt("playerFileWitness")?.let { (it as? String)?.takeIf(digestPattern::matches) ?: return null }
+        if ((duration == null) != (witness == null)) return null
+        return ServerOriginalReference(owner, edition, duration, witness)
+            .takeIf { digestPattern.matches(owner) && digestPattern.matches(edition) }
     }
 
     /** Old streaming records have no proven owner. Keep files and identity, strip reusable transport. */
     fun sanitize(row: DownloadRecord, declared: Boolean = false): DownloadRecord {
+        if (OfflineSource.duration(row) != null) return row
         if (recovered(row)) return row.copy(poster = null, sourceName = "Recovered copy", qualityText = null,
             taskIdentifier = null, retryNote = null, errorText = null)
         if (row.remoteURL == MARKER && row.serverOriginal != null && row.headers == null &&

@@ -17,7 +17,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.vortx.android.R
 import com.vortx.android.VortXApplication
-import com.vortx.android.downloads.DownloadGroup
+import com.vortx.android.downloads.OfflineInventory
 import com.vortx.android.downloads.DownloadStore
 import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.model.DownloadRecord
@@ -36,6 +36,7 @@ import kotlinx.coroutines.withContext
 
 internal class OfflinePlanner(
     val plan: OfflineTimePlan,
+    val inventory: OfflineInventory?,
     val limit: FinishWithin,
     val checking: Boolean,
     val failed: Boolean,
@@ -65,25 +66,26 @@ internal fun rememberOfflinePlanner(
     var limit by remember(token, prepared, profile, readyOnly) { mutableStateOf(FinishWithin.OFF) }
     var retry by remember { mutableStateOf(0) }
     val inventory by key(completed, token, prepared, profile, readyOnly, retry, lifecycle) {
-        produceState<Result<List<DownloadGroup>>?>(null) {
+        produceState<Result<OfflineInventory>?>(null) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                if (!current() || completed.isEmpty()) {
-                    value = Result.success(emptyList())
+                if (!current()) {
+                    value = null
                     return@repeatOnLifecycle
                 }
                 val result = try {
-                    Result.success(withContext(Dispatchers.IO) { DownloadStore.readyDownloads(completed) })
+                    Result.success(withContext(Dispatchers.IO) { DownloadStore.offlineInventory(completed) })
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
                     Result.failure(failure)
                 }
-                value = if (current()) result else Result.success(emptyList())
+                value = result.takeIf { current() }
             }
         }
     }
-    val readyGroups = inventory?.getOrNull().orEmpty().takeIf { current() }.orEmpty()
-    val ready = remember(readyGroups) { readyGroups.flatMap { it.records } }
+    val storage = inventory?.getOrNull()?.takeIf { current() }
+    val ready = remember(storage) { storage?.sizes?.keys?.toList().orEmpty() }
+    val readyGroups = remember(ready) { DownloadStore.groupedDownloads(ready) }
     val app = LocalContext.current.applicationContext as? VortXApplication
     val snapshot by key(ready, token, prepared, profile, readyOnly, lifecycle) {
         produceState<FinishTimes<DownloadRecord>?>(null) {
@@ -100,7 +102,7 @@ internal fun rememberOfflinePlanner(
     val times = snapshot?.current().orEmpty()
     val groups = if (readyOnly) readyGroups else remember(records) { DownloadStore.groupedDownloads(records) }
     val plan = remember(groups, ready, times, limit) { limit.downloads(groups, ready, times) }
-    return OfflinePlanner(plan, limit, completed.isNotEmpty() && inventory == null, inventory?.isFailure == true,
+    return OfflinePlanner(plan, storage, limit, inventory == null, inventory?.isFailure == true,
         retry = { retry++ }, select = { if (current()) limit = it })
 }
 

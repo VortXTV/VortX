@@ -1,4 +1,4 @@
-import { addonOrder } from "../lib/addonOrder";
+import { addonOrder, affectsAddonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
 import { catalogRefs, catalogPages, supportsResource, type CatalogRef } from "../lib/addon";
 import { escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
@@ -10,6 +10,8 @@ import { type CWEntry, hiddenRailCount, isRailHidden, libraryText, retirePosterS
 import { catalogLayout } from "./catalogLayout";
 import { bindPosterOwner } from "../lib/posterOwner";
 import { openHomeChoices } from "../lib/homeChoices";
+import { retireContinueEpisodes, type ContinueView } from "../lib/continueView";
+import { continueCard, continueTools, type ContinueCard } from "./continueCards";
 import { bindHomeWatch, type ResumeVisit } from "./homeWatch";
 import { catalogueName, liveCatalogue, watchLiveCatalogue } from "./liveCatalogue";
 import { bindHomeStations } from "./liveHome";
@@ -91,20 +93,29 @@ function topPicksPlaceholder(): string {
 }
 
 /** Partition the existing, already deduplicated rail without changing its actions or order. */
-export function viewingRails(rows: CWEntry[], split: boolean, recent: MetaItem[]): string {
+export function viewingRails(progress: CWEntry[], split: boolean, recent: MetaItem[], view?: ContinueView, expanded = false): string {
+  const rows = view?.rows ?? progress;
+  let controls = view ? continueTools(view, expanded) : "";
   function rail(items: CWEntry[], id: string, suffix = "") {
-    return items.length ? `
+    if (!items.length) return "";
+    const tools = controls;
+    controls = "";
+    return `
       <section class="rail-section" aria-labelledby="${id}">
         <h2 class="rail-title" id="${id}">Continue Watching${suffix}</h2>
+        ${tools}
         <div class="rail" role="list">${items.map(item => removableCard(item, "cw", "Remove from Continue Watching",
-          item.duration > 0 ? item.position / item.duration : undefined)).join("")}</div>
-      </section>` : "";
+          item.duration > 0 ? item.position / item.duration : undefined, view && continueCard(item, view))).join("")}</div>
+      </section>`;
   }
-  const watching = split
+  const sections = (split
     ? rail(rows.filter(row => row.type === "movie"), "rail-cw-movies", " · Movies") +
       rail(rows.filter(row => row.type === "series"), "rail-cw-series", " · Series") +
       rail(rows.filter(row => row.type !== "movie" && row.type !== "series"), "rail-cw-other", " · Other")
-    : rail(rows, "rail-cw");
+    : rail(rows, "rail-cw")) + (view ? rail(view.unknown, "rail-cw-unknown",
+      view.options.mode === "idle" ? " · Unknown activity date" : " · Unknown time left") : "");
+  const watching = controls ? `<section class="rail-section" aria-labelledby="rail-cw">
+    <h2 class="rail-title" id="rail-cw">Continue Watching</h2>${controls}</section>` : sections;
   if (!recent.length) return watching;
   return watching + `
     <section class="rail-section" data-local-history aria-labelledby="rail-recent">
@@ -527,6 +538,7 @@ export function initSavedPosters(): void {
   function refresh(): void {
     const owner = sessionOwner();
     if (revision !== owner.revision) {
+      retireContinueEpisodes();
       retirePosterSaves();
       revision = owner.revision;
     }
@@ -542,9 +554,11 @@ export function initSavedPosters(): void {
   }
   onSessionAuthority(refresh);
   for (const event of ["vortx:library-changed", "vortx:profile-changed", "vortx:addons-changed"]) {
+    if (event !== "vortx:library-changed") window.addEventListener(event, retireContinueEpisodes);
     window.addEventListener(event, refresh);
   }
   window.addEventListener("storage", ({ key }) => {
+    if (affectsAddonOrder(key)) retireContinueEpisodes();
     if (!key || key.startsWith("vortx.web.library.v1") || key.startsWith("vortx.web.activeProfile.v1") ||
         key === "vortx.web.profiles.v1") refresh();
   });
@@ -554,32 +568,34 @@ export function initSavedPosters(): void {
 /** A single poster card linking to the detail route (an anchor, so it is keyboard-focusable). When a
  *  `progress` fraction (0..1) is given, a thin watched-progress track is drawn under the art (used by
  *  the Continue Watching rail); omitted everywhere else, so other grids are unchanged. */
-export function posterCard(item: MetaItem, progress?: number, current = false, watched = false, resume = false): string {
+export function posterCard(item: MetaItem, progress?: number, current = false, watched = false, resume = false, card?: ContinueCard): string {
   const name = escapeHtml(catalogueName(item));
-  const art = httpUrl(item.poster);
+  const art = card?.art === false ? "" : httpUrl(item.poster);
   const movie = item.type === "movie" && !isSchedule(item) ? " data-focus-movie" : "";
   const href = hashFor({ name: "detail", type: item.type, id: item.id });
   const inner = art
     ? `<img class="poster-art" loading="lazy" referrerpolicy="no-referrer" src="${escapeHtml(art)}" alt="${name}" />`
     : `<div class="poster-art poster-art-empty" aria-hidden="true">${name.slice(0, 1)}</div>`;
+  const caption = card?.labels === false ? "" :
+    `<span class="poster-name">${watched ? '<span role="img" aria-label="Watched">✓</span> ' : ""}${name}</span>`;
   const bar =
     progress !== undefined && progress > 0
       ? `<span class="cw-progress" aria-hidden="true"><span style="width:${Math.min(100, Math.round(progress * 100))}%"></span></span>`
       : "";
   return `
-    <a class="poster" ${resume ? `aria-label="Resume ${name}"` : 'role="listitem"'}${movie}${trailerTitle(item) ? " data-trailer-title" : ""}${current ? ' aria-current="true"' : ""} href="${escapeHtml(href)}" title="${escapeHtml(item.name ?? "")}">
+    <a class="poster" ${card ? `aria-label="${card.spoken}"` : resume ? `aria-label="Resume ${name}"` : 'role="listitem"'}${movie}${trailerTitle(item) ? " data-trailer-title" : ""}${current ? ' aria-current="true"' : ""} href="${escapeHtml(href)}" title="${escapeHtml(item.name ?? "")}">
       ${inner}${bar}
       <span class="poster-saved" role="img" aria-label="Saved in Library"${savedHrefs.has(href) ? "" : " hidden"}>${icon("bookmarkFill")}</span>
-      <span class="poster-name">${watched ? '<span role="img" aria-label="Watched">✓</span> ' : ""}${name}</span>
+      ${caption}${card?.badge ?? ""}
     </a>`;
 }
 
 /** A poster card wrapped with a remove (×) control, for the Continue Watching + Library rails. The button
  *  is a SIBLING of the card anchor (not nested) so clicking it removes rather than navigating. */
-export function removableCard(item: MetaItem, kind: "cw" | "lib" | "watchlist", label: string, progress?: number): string {
+export function removableCard(item: MetaItem, kind: "cw" | "lib" | "watchlist", label: string, progress?: number, card?: ContinueCard): string {
   const resume = kind === "cw" && (item.type === "movie" || item.type === "series");
-  const details = resume ? `<a class="card-details" href="${escapeHtml(hashFor({ name: "detail", type: item.type, id: item.id }))}" aria-label="Details for ${escapeHtml(item.name ?? "")}">Details</a>` : "";
-  return `<div class="card-wrap"${resume ? ' role="listitem"' : ""}>${posterCard(item, progress, false, false, resume)}${details}<button class="card-remove" type="button" data-action="remove-saved" data-id="${escapeHtml(item.id)}" data-type="${escapeHtml(item.type ?? "")}" data-kind="${kind}" aria-label="${escapeHtml(label)}">×</button></div>`;
+  const details = resume && card?.action !== "details" ? `<a class="card-details" href="${escapeHtml(hashFor({ name: "detail", type: item.type, id: item.id }))}" aria-label="Details for ${escapeHtml(item.name ?? "")}">Details</a>` : "";
+  return `<div class="card-wrap"${card ? ' data-cw-card' : ""}${resume || card ? ' role="listitem"' : ""}>${posterCard(item, progress, false, false, resume, card)}${details}<button class="card-remove" type="button" data-action="remove-saved" data-id="${escapeHtml(item.id)}" data-type="${escapeHtml(item.type ?? "")}" data-kind="${kind}" aria-label="${escapeHtml(label)}">×</button></div>`;
 }
 
 const RAIL_TYPE_LABEL: Record<string, string> = { movie: "Movies", series: "Series", channel: "Channels", tv: "TV" };

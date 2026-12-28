@@ -409,8 +409,17 @@ if (typeof window !== "undefined") window.addEventListener?.("storage", event =>
 /** Read the persisted settings, merged over defaults (tolerant of corrupt / partial JSON) and forced onto the
  *  app's vocabulary. The canonicalize step is what stops a browser that still holds pre-fix values (this key
  *  long predates the fix) from feeding a legacy id straight back into the account on the next write-up. */
-export function getSettings(refresh?: "permissions"): Settings {
+export function getSettings(refresh?: "permissions" | "episode-preview"): Settings {
   if (cache) {
+    // A stale opt-out must never uncover a still or title. A disclosure check
+    // can withhold the preview, but cannot import another tab's settings.
+    if (refresh === "episode-preview" && !cache.spoilerSafe) {
+      try {
+        const raw = localStorage.getItem(KEY);
+        if (raw && JSON.parse(raw)?.spoilerSafe === false) return cache;
+      } catch { /* Unavailable storage cannot grant a disclosure. */ }
+      return { ...cache, spoilerSafe: true };
+    }
     // Storage events are asynchronous. Recheck at disclosure, playback and write boundaries,
     // keeping ordinary rendering on the existing in-memory fast path.
     if (refresh === "permissions") {

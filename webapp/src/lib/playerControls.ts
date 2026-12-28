@@ -1,3 +1,5 @@
+import { mountUpNext } from "./upNextView";
+import type { UpNext } from "./upNext";
 import type { PlayerBrowse } from "./playerBrowse";
 import { mountVideoReplay, type ReplaySource } from "./videoReplay";
 import { showPostPlay } from "./postPlayView";
@@ -10,6 +12,7 @@ import type Hls from "hls.js";
 import { animationScale } from "./animationScale";
 import { mountShortcuts } from "./playbackShortcuts";
 import { changeVolume, readPlayerVolume, VOL_KEY } from "./playerVolume";
+import { mountOfflineSave, type OfflineSource } from "./offlinePlayer";
 import { mountReceiver, observeOutput, type ReceiverSource } from "./playerReceiver";
 import { liveDVR, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
 import { icon } from "./icons";
@@ -154,6 +157,7 @@ export interface PlayerControlsCtx {
   momentSource?: MomentSource;
   canPreviewFrame?: () => boolean;
   canSaveFrame?: () => boolean;
+  offlineSource?: OfflineSource;
   receiverSource?: ReceiverSource;
   /** Intro / outro segments for a Skip button (empty when none are known). */
   skipSegments?: SkipSegment[];
@@ -164,7 +168,8 @@ export interface PlayerControlsCtx {
   /** Play the next episode. */
   onNextEpisode?: () => void;
   /** A single episode's automatic advance. A retired source has no authority. */
-  autoAdvance?: { status(): "ready" | "stay" | "requested" | null; stay(): void };
+  autoAdvance?: { status(): "ready" | "stay" | "requested" | null; stay(keepWarm?: boolean): void };
+  upNext?: UpNext;
   /** Manually advance to the next fallback source (present only when a fallback exists). */
   onTryNextSource?: () => void;
   /** The play session's automatic skip memory (player.ts), so a source fallback keeps the segments the viewer
@@ -369,6 +374,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         <button type="button" class="pl-menu-item" role="menuitem" data-action="player-info">Playback info</button>
         <button type="button" class="pl-menu-item" role="menuitem" aria-haspopup="dialog" data-player-edit>Customize player controls</button>
         <button type="button" class="pl-menu-item" role="menuitem" aria-haspopup="dialog" data-problem-open hidden>Record a problem</button>
+        ${ctx.offlineSource && !ctx.privatePlayback && !ctx.live ? '<button type="button" class="pl-menu-item" role="menuitem" id="pl-offline" hidden>Save for offline</button>' : ""}
         <div data-player-secondary></div>
         <div id="pl-menu-choices"></div>
       </div>
@@ -692,6 +698,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       ctx.onSeasonPreferencesChanged?.();
       replay?.refresh();
     }
+    if (ctx.upNext) renderStay();
     if (!settings.verticalSwipes && !touchVolume.hidden) endHold();
     touchVolume.hidden = !settings.verticalSwipes;
     renderer.refresh();
@@ -728,21 +735,50 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const offReceiver = onProfilesChange(refreshOutput);
 
   // ---- next episode ----
-  $("pl-next")?.addEventListener("click", () => ctx.onNextEpisode?.());
+  const nextButton = $("pl-next");
+  nextButton?.addEventListener("click", () => ctx.onNextEpisode?.());
+  const skipCorner = host.querySelector<HTMLElement>(".pl-corner");
+  let upcoming: ReturnType<typeof mountUpNext> | undefined;
+  if (skipCorner && ctx.upNext && ctx.autoAdvance) {
+    upcoming = mountUpNext(skipCorner, ctx.upNext, {
+      clock(confirm) {
+        if (confirm) skipSegments = ctx.refreshSkipTiming?.(true) ?? skipSegments;
+        const state = ctx.autoAdvance?.status();
+        if ((state !== "ready" && !(state === "stay" && upcoming?.held())) ||
+            !ownsVideo() || !onDemand() || video.seeking || video.error || previewTime !== null ||
+            stillWatching.isPrompting() || document.hidden || video.readyState < 2) return null;
+        const position = video.currentTime;
+        return { position, duration: video.duration, rate: video.playbackRate, ended: video.ended,
+          paused: video.paused || video.readyState < 3,
+          credits: skipSegments.some(s => s.kind === "credits" && position >= s.start && position < s.end) };
+      },
+      hold: keepWarm => { ctx.autoAdvance?.stay(keepWarm); renderSkip(); },
+      restore: () => { if (mounted()) stage.focus({ preventScroll: true }); },
+      advance: choose => { if (choose) ctx.upNext?.choose(); else ctx.onNextEpisode?.(); },
+    });
+  }
   const stayBtn = $("pl-stay");
   const backBtn = stage.querySelector<HTMLElement>(".pl-back");
   let backConsumed = false;
   const renderStay = () => {
     if (!stayBtn || disposed) return;
     const t = video.currentTime;
-    const visible = !video.ended && (nearCredits(t, video.duration) ||
+    const card = upcoming?.refresh() ?? false;
+    if (nextButton && nextButton.hidden !== card) {
+      nextButton.hidden = card;
+      stage.classList.toggle("pl-upcoming", card);
+    }
+    const visible = (!upcoming || !Number.isFinite(video.duration)) && !video.ended && (nearCredits(t, video.duration) ||
       skipSegments.some(s => s.kind === "credits" && t >= s.start && t < s.end)) &&
       ctx.autoAdvance?.status() === "ready";
-    if (!stayBtn.hidden === visible) return;
-    stayBtn.hidden = !visible;
-    skipCorner?.classList.toggle("up-next", visible);
+    if (stayBtn.hidden === visible) stayBtn.hidden = !visible;
+    skipCorner?.classList.toggle("up-next", visible || card);
   };
   const dismissUpcoming = (action: "back" | "stay"): boolean => {
+    if (upcoming?.visible()) {
+      if (action === "back" && activeSeg?.kind !== "credits" && cancelCountdown()) return true;
+      return upcoming.dismiss();
+    }
     if (disposed || !stayBtn || stayBtn.hidden || stillWatching.isPrompting() || ctx.autoAdvance?.status() !== "ready") return false;
     const focused = [stayBtn, backBtn, skipCancel].some(button => button === document.activeElement);
     // Short episodes can offer Stay during an intro, recap or preview. Back cancels that countdown
@@ -785,7 +821,6 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // running starts again on the new source.
   const skipBtn = $("pl-skipseg");
   const skipCancel = $("pl-skipseg-cancel");
-  const skipCorner = host.querySelector<HTMLElement>(".pl-corner");
   let activeSeg: SkipSegment | null = null;
   let skipDisposed = false;
   const skipViewer = viewerLocal("auto-skip-kinds");
@@ -1526,6 +1561,13 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (!e.repeat) dismissSurface();
       return;
     }
+    if (!panelOpen() && !stillWatching.isPrompting() && upcoming?.key(e,
+        document.documentElement.classList.contains("tv") && e.target instanceof HTMLElement &&
+        (e.target === stage || e.target.matches(".pl-bar button")))) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
     if (postPlay?.key(e) || problem?.key(e) || (!stillWatching.isPrompting() && actions.key(e)) || info?.key(e) || (!info && browser?.key(e))) {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -1608,7 +1650,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     // Removal restores focus to Save. A held remote button must not activate that new target.
     if (openMenu === "settings" && e.repeat && (e.key === "Enter" || e.key === " ") &&
         e.target instanceof HTMLElement && settingsMenu.contains(e.target) &&
-        (e.target.dataset.action?.startsWith("player-moment-") || e.target.dataset.action === "player-live-alternative" ||
+        (e.target.id === "pl-offline" || e.target.dataset.action?.startsWith("player-moment-") || e.target.dataset.action === "player-live-alternative" ||
           e.target.dataset.action === "player-recording" || e.target.hasAttribute("data-replay") || e.target.hasAttribute("data-scene"))) {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -1843,6 +1885,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     stageRoot.appendChild(n);
     window.setTimeout(() => n.remove(), 2600);
   };
+
+  const saveOffline = $<HTMLButtonElement>("pl-offline");
+  const stopOffline = saveOffline && ctx.offlineSource ? mountOfflineSave(saveOffline, video, ctx.offlineSource,
+    message => { seekStatus.textContent = message; flash(message); }) : undefined;
 
   // ---- subtitle timing notice (design 5.10) ----
   // One quiet slot, set as plain text: a newer notice replaces the one showing and restarts the one timer, so
@@ -2182,7 +2228,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
     if (e.isPrimary === false) return;
     // Hiding Stay here on press can retarget the release click to the bare picture.
-    suppressClick = e.target === stayBtn && stayBtn?.hidden === true;
+    suppressClick = (e.target === stayBtn && stayBtn?.hidden === true) ||
+      (e.target instanceof HTMLElement && e.target.id === "up-next-stay" && !upcoming?.visible());
     if (!picture(e.target) || e.button !== 0 || !canGesture()) return;
     const volume = e.pointerType === "touch" && e.target === touchVolume;
     const width = e.pointerType === "touch" && e.target === touchSeek && onDemand()
@@ -2432,6 +2479,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     renderSkip();
   };
   onMedia("timeupdate", onTime);
+  if (upcoming) document.addEventListener("visibilitychange", renderStay);
+  if (upcoming) for (const event of ["pause", "playing", "waiting", "ratechange", "seeking", "error", "ended"]) {
+    onMedia(event, renderStay);
+  }
   onMedia("progress", renderProgress);
   onMedia("seeked", () => {
     renderStay();
@@ -2458,6 +2509,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     // A temporary viewer can still change speed. Repeat and borrowed captions belong
     // to the original play, even if a second notification switches straight back.
     replayRetired = true;
+    upcoming?.clear();
     if (sceneBadge) { sceneBadge.hidden = true; setText(sceneBadge, ""); }
     if (introPromptSeconds && !readSkip()) {
       introPromptSeconds = 0;
@@ -2467,6 +2519,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const refreshViewer = (event: StorageEvent) => {
     reading?.storage(event);
+    if (upcoming) renderStay();
     if (skipViewer && event.key === skipViewer.key && ownsVideo()) {
       // A roster rename retires old controls. Only the original account, profile and binding may refresh this play.
       const updated = readSkip();
@@ -2585,10 +2638,16 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const hidden = root === stage && stage.classList.contains("pl-hidden");
     noteStillHere();
     show();
+    if (root === stage && upcoming?.visible() && action === "moveUp" && !repeat &&
+        (document.activeElement === stage || stage.querySelector(".pl-bottom")?.contains(document.activeElement))) {
+      upcoming.buttons[0].focus();
+      return true;
+    }
     if (move || action === "select") {
       const items = gamepadButtons(root);
       if (!items.length) return false;
-      const index = hidden ? -1 : items.findIndex(btn => btn === document.activeElement);
+      const index = hidden && !upcoming?.root.contains(document.activeElement)
+        ? -1 : items.findIndex(btn => btn === document.activeElement);
       if (index < 0) (items.find(btn => btn.id === "pl-play") ?? items[0])?.focus();
       else if (!move) items[index]?.click();
       else if (items[index + move]) items[index + move]?.focus();
@@ -2750,6 +2809,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     },
     dispose() {
       disposed = true;
+      upcoming?.dispose();
+      document.removeEventListener("visibilitychange", renderStay);
       menuBack = undefined;
       postPlay?.dismiss(false);
       shortcuts?.dispose();
@@ -2800,6 +2861,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       receiver.dispose();
       frames?.dispose();
       frameSave?.dispose();
+      stopOffline?.();
       renderer.dispose();
       reading?.dispose();
       window.removeEventListener?.("vortx:addons-changed", checkSource);

@@ -48,6 +48,7 @@ import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.engine.serverEpisode
 import com.vortx.android.engine.TvSeriesPlan
 import com.vortx.android.engine.WatchedRelease
+import com.vortx.android.engine.automaticEpisode
 import com.vortx.android.engine.automaticSuccessor
 import com.vortx.android.ui.episodes.EpisodeAdvance
 import com.vortx.android.engine.SourceDecisions
@@ -847,6 +848,16 @@ class DetailViewModel(
     val routeId: String get() = id
     val routeType: MediaType get() = type
     internal val choosingDownloadSource: Boolean get() = continueWatchingAdmission?.peerTarget != null
+    private var continueChoiceConsumed = false
+
+    internal fun takeContinueSourceChoice(detail: MetaDetail, selected: String?): Boolean {
+        if (continueWatchingAdmission?.sourceChoice == null || continueChoiceConsumed ||
+            (_meta.value as? UiState.Success)?.data !== detail || selected != _selectedEpisodeId.value ||
+            !isRouteAdmissionCurrent() || !continueSourceTarget(continueWatchingAdmission, detail, selected)) return false
+        continueChoiceConsumed = true
+        return true
+    }
+
     internal val movieFiles = com.vortx.android.engine.MovieFileChooser()
 
     /// The EFFECTIVE meta/source id: the route [id] first, swapped ONCE by [loadMetaWithRecovery] to a
@@ -4751,7 +4762,9 @@ class DetailViewModel(
         val detail = (_meta.value as? UiState.Success)?.data ?: return null
         val currentId = _selectedEpisodeId.value ?: return null
         val plan = episodeAdvance
-        return if (plan == null) automaticSuccessor(detail.videos, currentId) else plan.next(detail.videos, currentId)
+        if (detail.automaticEpisode(currentId) == null) return null
+        val next = if (plan == null) automaticSuccessor(detail.videos, currentId) else plan.next(detail.videos, currentId)
+        return next?.takeIf { it == detail.automaticEpisode(it.id) }
     }
 
     /** Invalidate every outstanding next-episode warm publication and its cached source. */

@@ -2438,3 +2438,196 @@ test("controller Back cancels a keyboard hold even when it only hides the contro
   assert.equal(v.muted, false);
   assert.ok(player.isPlayerOpen());
 });
+
+async function upNextFixture({ autoplay = true, countdown = true, segments = [], ...options } = {}) {
+  const events = [];
+  let active = true;
+  const upNext = {
+    read: () => active ? { code: "S1E2", title: "A quiet morning", description: "A new dawn",
+      artwork: "https://still.invalid/next.jpg", compact: false, countdown, autoplay } : null,
+    automatic: () => active && autoplay,
+    choose: () => events.push("sources"),
+  };
+  await player.play("https://media.test/one.mp4", "Show", {
+    item: { id: "tt44", type: "series", name: "Show", resumeId: "tt44:1:1" },
+    onNextEpisode: () => events.push("play"), upNext, skipSegments: segments, ...options,
+  });
+  const v = video();
+  v.paused = false;
+  return { v, events, retire: () => { active = false; } };
+}
+
+test("Up next counts real playback, clears on seek and stale metadata, and never advances on a timer", async () => {
+  const { v, events, retire } = await upNextFixture();
+  atCredits(v, 1399);
+  assert.equal($("up-next").hidden, true);
+  atCredits(v, 1479.5);
+  assert.equal($("up-next").hidden, false);
+  assert.match($("up-next-status").textContent, /Autoplay/);
+  assert.equal($("up-next-time").textContent, "21s");
+  assert.equal($("up-next-title").textContent, "A quiet morning");
+  assert.equal($("up-next-description").textContent, "A new dawn");
+  assert.equal($("up-next-art").getAttribute("src"), "https://still.invalid/next.jpg");
+  v.pause();
+  now += HOUR;
+  assert.match($("up-next-status").textContent, /paused/i);
+  assert.equal($("up-next-time").textContent, "21s");
+  assert.deepEqual(events, []);
+  await v.play();
+  v.seeking = true;
+  v.dispatchEvent(new FakeEvent("seeking"));
+  assert.equal($("up-next").hidden, true);
+  assert.equal($("up-next-art").getAttribute("src"), null);
+  v.seeking = false;
+  atCredits(v, 1499);
+  const choice = $("up-next-source");
+  retire();
+  choice.click();
+  atCredits(v, 1499.8);
+  assert.equal($("up-next").hidden, true);
+  assert.equal($("up-next-title").textContent, "");
+  end(v);
+  assert.deepEqual(events, []);
+});
+
+for (const autoplay of [true, false]) {
+  test("Up next offers explicit source and credits actions with the countdown hidden and autoplay " + autoplay, async () => {
+    const { v, events } = await upNextFixture({ autoplay, countdown: false });
+    atCredits(v);
+    assert.equal($("up-next").hidden, false);
+    assert.match($("up-next-status").textContent, autoplay ? /Autoplay at end/ : /Autoplay off/);
+    assert.equal($("up-next-time").textContent, "");
+    assert.equal($("up-next-time").hidden, true);
+    assert.equal($("up-next-stay").textContent, "Watch credits");
+    const button = $("up-next-source");
+    button.focus();
+    button.dispatchEvent(new FakeEvent("pointerenter", { bubbles: true }));
+    assert.deepEqual(events, []);
+    button.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0 }));
+    end(v);
+    assert.deepEqual(events, [], "EOF cannot win between the press and release");
+    button.click();
+    button.click();
+    end(v);
+    assert.deepEqual(events, ["sources"]);
+  });
+}
+
+test("Up next autoplay off leaves media preparation and the manual Play next action available at EOF", async () => {
+  let prepared = 0;
+  const { v, events } = await upNextFixture({ autoplay: false, onPrepareNextEpisode: () => prepared++ });
+  atCredits(v, 1470);
+  assert.equal(prepared, 1);
+  end(v);
+  assert.deepEqual(events, []);
+  assert.equal($("up-next").hidden, false);
+  $("up-next-play").click();
+  $("up-next-source").click();
+  assert.deepEqual(events, ["play"]);
+});
+
+test("Up next TV focus reaches Watch credits and Choose source, with Back cancelling both autoplay and credit skip", async () => {
+  document.documentElement.classList.add("tv");
+  try {
+    const { v, events } = await upNextFixture({ segments: [{ kind: "credits", start: 1300, end: 1498 }] });
+    atCredits(v, 1310);
+    $("pl-stage").focus();
+    press("ArrowUp");
+    assert.equal(document.activeElement, $("up-next-stay"));
+    press("ArrowRight");
+    assert.equal(document.activeElement, $("up-next-source"));
+    press("Escape");
+    assert.equal(document.activeElement, $("pl-stage"));
+    assert.equal($("up-next").hidden, true);
+    playFor(7);
+    assert.equal(v.currentTime, 1317);
+    end(v);
+    assert.deepEqual(events, []);
+    press("n");
+    assert.deepEqual(events, ["play"]);
+  } finally { document.documentElement.classList.remove("tv"); }
+});
+
+test("Up next recomputes chapter protection on a button press even if the track changed in place", async () => {
+  const { v, events } = await upNextFixture();
+  const cue = { text: "End sequence", startTime: 1485, endTime: 1497 };
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues: [cue] }];
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  atCredits(v, 1450);
+  assert.equal($("up-next").hidden, false);
+  cue.text = "Post-credits scene";
+  $("up-next-source").click();
+  assert.deepEqual(events, []);
+  assert.equal($("up-next").hidden, true);
+  atCredits(v, 1498);
+  assert.equal($("up-next").hidden, false);
+  $("up-next-source").click();
+  assert.deepEqual(events, ["sources"]);
+});
+
+test("Up next suppresses a last-frame release click on the picture, keeps credits, and still allows a deliberate Next", async () => {
+  const { v, events } = await upNextFixture();
+  atCredits(v);
+  $("up-next-stay").dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0 }));
+  $("pl-stage").click();
+  assert.equal(v.paused, false);
+  end(v);
+  assert.deepEqual(events, []);
+  press("n");
+  assert.deepEqual(events, ["play"]);
+});
+
+test("Up next clears on tab withdrawal and refreshes during a pause without rearming autoplay", async () => {
+  const { v, events, retire } = await upNextFixture();
+  atCredits(v, 1450);
+  v.pause();
+  try {
+    document.hidden = true;
+    document.dispatchEvent(new FakeEvent("visibilitychange"));
+    assert.equal($("up-next").hidden, true);
+    assert.equal($("up-next-art").getAttribute("src"), null);
+    document.hidden = false;
+    document.dispatchEvent(new FakeEvent("visibilitychange"));
+    assert.equal($("up-next").hidden, false);
+    retire();
+    storageChange("vortx.web.profiles.v1");
+    assert.equal($("up-next").hidden, true);
+    end(v);
+    assert.deepEqual(events, []);
+  } finally { document.hidden = false; }
+});
+
+test("Up next identifies automatic EOF separately from the viewer's Play next request", async () => {
+  for (const automatic of [true, false]) {
+    const requests = [];
+    const { v } = await upNextFixture({ onNextEpisode: reason => requests.push(reason) });
+    atCredits(v, 1499);
+    if (!automatic) $("up-next-play").click();
+    end(v);
+    assert.deepEqual(requests, [automatic ? "eof" : undefined]);
+    player.close();
+  }
+});
+
+test("Up next gamepad can enter from the transport and select a source while other controls fade", async () => {
+  const { v, events } = await upNextFixture();
+  atCredits(v, 1475);
+  $("pl-play").focus();
+  player.handlePlayerGamepad({ action: "moveUp" });
+  assert.equal(document.activeElement, $("up-next-stay"));
+  player.handlePlayerGamepad({ action: "moveRight" });
+  assert.equal(document.activeElement, $("up-next-source"));
+  $("pl-stage").classList.add("pl-hidden");
+  player.handlePlayerGamepad({ action: "select" });
+  assert.deepEqual(events, ["sources"]);
+});
+
+test("a remounted retired end panel cannot open a title", async () => {
+  const { showPostPlay } = await import("./postPlayView.ts");
+  const model = afterCreditsModel();
+  const panel = showPostPlay(host, model.browse, () => true, () => {});
+  assert.ok(panel.dismiss());
+  host.appendChild(panel.root);
+  panel.root.querySelector(".post-play-choice").click();
+  assert.deepEqual(model.opened, []);
+});

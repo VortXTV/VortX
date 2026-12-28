@@ -1,3 +1,4 @@
+import { reliableMetadata } from "./continueView";
 import { canonicalPlaybackIdentity } from "./continue-watching-dedupe";
 import { episodeHasAired, isSchedule, sortedVideos } from "./series";
 import type { MetaItem, Video } from "./types";
@@ -15,12 +16,12 @@ export function flagEpisodeConflicts(series: string, raw: readonly Video[], vide
     if (typeof row?.id === "string") {
       const key = "id:" + canonicalPlaybackIdentity(row.id, "series");
       count(key);
-      const facts = row as Video & Record<string, unknown>;
-      if ([facts.seriesId, facts.metaId, facts.parentId].some(parent => parent != null && parent !== series) ||
-          (facts.videoId != null && facts.videoId !== row.id) ||
-          (facts.type != null && facts.type !== "episode" && facts.type !== "series") ||
-          isSchedule(row as Video & Parameters<typeof isSchedule>[0]) || facts.isSpecial || facts.special ||
-          facts.isTrailer || facts.isReleased === false) conflicts.add(key);
+      // Retain contradictory provider evidence even though display rows strip hints.
+      // Accept an exact coordinate, a single absolute number, or an opaque key.
+      const encoded = row.id.includes(":");
+      if (row.id === series || row.id !== row.id.trim() || !reliableMetadata(series, row, row) ||
+          (encoded && row.id !== series + ":" + row.season + ":" + row.episode &&
+            !(row.season === 1 && row.id === series + ":" + row.episode))) conflicts.add(key);
     }
     if (Number.isInteger(row?.season) && Number.isInteger(row?.episode)) count(row.season + ":" + row.episode);
   }

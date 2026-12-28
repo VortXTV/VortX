@@ -103,7 +103,10 @@ import Foundation
         let libraryTask = libraryCW.range(of: "Task { @MainActor in")!.lowerBound
         precondition(ownerCheck < libraryTask && libraryCW.contains("&& owner.stillOwnsCurrentContext(core: core)"))
         precondition(libraryCW.components(separatedBy: "guard stillCurrent() else { return }").count == 3)
-        precondition(root.contains("items: shelf.items, onTap: { resumeLibraryContinueWatching($0, producer: shelf.owner) }"))
+        precondition(root.contains("let grouped = display.groups(shelf.items)"))
+        precondition(root.contains("HomeContinueSection.sections(items: grouped.items, split: false)"))
+        precondition(root.contains("display.unknownSections(grouped.unknown)"))
+        precondition(root.contains("items: group.items, onTap: { resumeLibraryContinueWatching($0, producer: shelf.owner) }"))
         let tvCW = try String(contentsOfFile: "app/SourcesTV/HomeView.swift", encoding: .utf8)
         let tvResume = tvCW.components(separatedBy: "private func directResume(_ item:")[1]
             .components(separatedBy: "private func resumeSource")[0]

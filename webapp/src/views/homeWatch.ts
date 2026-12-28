@@ -1,3 +1,5 @@
+import { continueOptions, continueRows, type ContinueView } from "../lib/continueView";
+import { editContinueOptions } from "./continueCards";
 import { bindMovieWatchBadges } from "./movieWatchBadges";
 import { bindPosterOwner, capturePosterViewer } from "../lib/posterOwner";
 import { continueWatchingIdentityKeys } from "../lib/continue-watching-dedupe";
@@ -24,6 +26,7 @@ const href = ({ id, type }: MetaItem) => hashFor({ name: "detail", type, id });
 /** Only the press on a painted progress card carries this offer. A title URL never does. */
 export interface ResumeVisit {
   entry: CWEntry;
+  chooseSource?: boolean;
   current: () => boolean;
 }
 
@@ -35,9 +38,12 @@ function resumeVisit(entry: CWEntry, viewer: NonNullable<Viewer>): ResumeVisit |
       (nativeAccepted ? !hasNativeAccountProjection() : !position || !duration) ||
       (type === "movie" && resumeId !== id)) return;
   const admitted = captureProgressAdmission();
+  const action = continueOptions(options(viewer).row).action;
+  if (action === "details") return;
   const current = () => {
     const live = viewer.current();
-    if (!live || !admitted() || hasWatchClockWarning()) return false;
+    if (!live || !viewer.ownsChoices() || action !== continueOptions(options(viewer).row).action ||
+        !admitted() || hasWatchClockWarning()) return false;
     const matches = (row: CWEntry) => row.type === type && row.id === id && row.resumeId === resumeId &&
       row.position === position && row.duration === duration && row.updatedAt === updatedAt &&
       row.nativeAccepted === nativeAccepted;
@@ -52,7 +58,7 @@ function resumeVisit(entry: CWEntry, viewer: NonNullable<Viewer>): ResumeVisit |
     // Shared legacy browser keys cannot establish that a signed-in viewer owns a previous session's plays.
     return !sessionOwner().session || hasNativeAccountProjection() || live.history().some(matches);
   };
-  if (current()) return { entry, current };
+  if (current()) return { entry, current, chooseSource: action === "sources" };
 }
 
 /** Index one accepted snapshot. Only an exact, typed title completion can
@@ -100,13 +106,16 @@ function watchIndex(source: ViewerHistory | null, progress: CWEntry[], recent: b
 /** The board owns one set of controls and one index. Paging only inspects the
  *  appended DOM nodes. A preference change can reuse every loaded poster. */
 export function bindHomeWatch(viewer: Viewer, current: () => boolean,
-  rails: (rows: CWEntry[], split: boolean, recent: MetaItem[]) => string, changed: () => void,
+  rails: (rows: CWEntry[], split: boolean, recent: MetaItem[], view?: ContinueView, expanded?: boolean) => string,
+  changed: () => void,
   resume?: (visit: ResumeVisit) => void) {
   const host = document.getElementById("home-viewing");
   const editor = document.getElementById("home-watch-options");
   const edit = document.getElementById("edit-catalogs");
   const status = document.getElementById("catalog-status");
   let saved = options(viewer);
+  let expanded = false;
+  let wake: number | undefined;
   let painted = new Map<string, CWEntry>();
   let watched = new Set<string>();
   const active = () => !!host?.isConnected && current() && (!viewer || !!viewer.current());
@@ -116,15 +125,22 @@ export function bindHomeWatch(viewer: Viewer, current: () => boolean,
   const filtering = () => saved.visibility !== "show" || saved.recent;
   const control = (name: string) => document.getElementById("home-" + name);
 
-  function paintRails(host: HTMLElement, progress: CWEntry[], titles: MetaItem[]) {
+  function paintRails(host: HTMLElement, progress: CWEntry[], titles: MetaItem[], view?: ContinueView) {
     const focus = document.activeElement;
     const wasInside = !!focus && host.contains(focus);
     const previous = wasInside && (focus.closest(".card-wrap")?.querySelector("a.poster") ?? focus).getAttribute("href");
-    painted = new Map(progress.map(row => [href(row), row]));
-    host.innerHTML = rails(progress, saved.split, titles);
+    painted = new Map((view ? [...view.rows, ...view.unknown] : progress).map(row => [href(row), row]));
+    host.innerHTML = rails(progress, saved.split, titles, view, expanded);
+    if (wake !== undefined) window.clearTimeout(wake);
+    wake = undefined;
+    if (view && Number.isFinite(view.wake) && !document.hidden) {
+      wake = window.setTimeout(() => refresh(), Math.min(2_147_000_000, Math.max(1, view.wake - Date.now())));
+    }
     badges?.paint(host);
     host.hidden = !host.children.length;
     if (wasInside) {
+      const option = focus.id?.startsWith("cw-") && document.getElementById(focus.id);
+      if (option && host.contains(option)) { option.focus(); return; }
       const links = Array.from(host.querySelectorAll<HTMLElement>("a.poster"));
       const same = links.find(link => link.getAttribute("href") === previous);
       const action = focus.classList.contains("card-remove") ? ".card-remove"
@@ -137,11 +153,27 @@ export function bindHomeWatch(viewer: Viewer, current: () => boolean,
   function refresh(paint = true) {
     if (!host || !active()) return false;
     const progress = continueWatching();
-    const source = filtering() ? viewer?.current()?.confirmedHistory() : null;
-    const index = watchIndex(source ?? null, progress, saved.recent);
+    const live = viewer?.current();
+    const source = filtering() || (paint && progress.some(row => row.nativeAccepted || row.type === "series"))
+      ? live?.confirmedHistory() ?? null : null;
+    const index = watchIndex(filtering() ? source : null, progress, saved.recent);
+    let view: ContinueView | undefined;
+    if (paint && live && progress.length) {
+      const uncertain = hasWatchClockWarning();
+      // Shared legacy keys cannot lend times or episode counts to a signed-in viewer.
+      const known = sessionOwner().session && !hasNativeAccountProjection()
+        ? new Map(live.history().map(row => [href(row), row])) : null;
+      view = continueRows(progress, saved.row, source, live.finishedEpisodes, Date.now(), row => {
+        if (uncertain) return false;
+        if (!known) return true;
+        const proof = known.get(href(row));
+        return !!proof && proof.resumeId === row.resumeId && proof.updatedAt === row.updatedAt &&
+          proof.duration === row.duration && proof.position === row.position;
+      });
+    }
     if (!active()) return false;
     watched = index.watched;
-    if (paint) paintRails(host, progress, index.titles);
+    if (paint) paintRails(host, progress, index.titles, view);
     if (!viewer || !editor) return true;
     editor.hidden = false;
     for (const mode of modes) control("watch-" + mode)?.setAttribute("aria-pressed", String(saved.visibility === mode));
@@ -152,14 +184,15 @@ export function bindHomeWatch(viewer: Viewer, current: () => boolean,
 
   function save(next: HomeWatchOptions) {
     if (!viewer || !active()) return false;
-    if (saved.visibility === next.visibility && saved.split === next.split && saved.recent === next.recent) return true;
+    if (saved.visibility === next.visibility && saved.split === next.split && saved.recent === next.recent && saved.row === next.row) return true;
     if (!viewer.save({ ...viewer.choices, watch: next === defaults ? undefined : next })) {
-      const message = edit?.getAttribute("aria-expanded") === "true" ? status : document.getElementById("home-status");
+      const message = next.row !== saved.row ? document.getElementById("cw-status") :
+        edit?.getAttribute("aria-expanded") === "true" ? status : document.getElementById("home-status");
       if (message) message.textContent = "Could not save. Reload Home and try again.";
       return false;
     }
     const repaint = next.visibility !== saved.visibility;
-    const rebuild = next.recent !== saved.recent || next.split !== saved.split;
+    const rebuild = next.recent !== saved.recent || next.split !== saved.split || next.row !== saved.row;
     saved = next;
     if (!refresh(rebuild)) return false;
     if (repaint) { badges?.refresh(); changed(); }
@@ -180,6 +213,21 @@ export function bindHomeWatch(viewer: Viewer, current: () => boolean,
     // A click may beat the storage event for a profile switch. Do not let an
     // outgoing rail remove progress from the newly selected viewer.
     if (!active()) { event.preventDefault(); event.stopPropagation(); return; }
+    const button = (event.target as HTMLElement).closest<HTMLElement>("[data-cw]");
+    if (viewer && button && host.contains(button)) {
+      event.preventDefault();
+      const field = button.dataset.cw!;
+      if (field === "options") {
+        expanded = !expanded;
+        button.setAttribute("aria-expanded", String(expanded));
+        const panel = document.getElementById("cw-preferences");
+        if (panel) panel.hidden = !expanded;
+      } else if (!button.closest("[hidden]")) {
+        const row = editContinueOptions(continueOptions(saved.row), field);
+        if (row) save({ ...saved, row });
+      }
+      return;
+    }
     const card = (event.target as HTMLElement).closest<HTMLAnchorElement>(".card-wrap a.poster");
     if (resume && card && viewer && !event.defaultPrevented && !event.altKey && !event.metaKey &&
         !event.shiftKey && !event.ctrlKey && !event.button && host.contains(card)) {
@@ -199,12 +247,19 @@ export function bindHomeWatch(viewer: Viewer, current: () => boolean,
   });
 
   const update = () => {
-    if ((saved.split || filtering()) && refresh() && saved.visibility !== "show") changed();
+    if (refresh() && saved.visibility !== "show") changed();
   };
   const storage = ({ key }: StorageEvent) => {
     if (key?.startsWith("vortx.history.v1.") || key?.startsWith("vortx.web.cw.")) update();
   };
-  const projection = () => { if (hasNativeAccountProjection() && filtering()) update(); };
+  const projection = () => { if (hasNativeAccountProjection()) update(); };
+  const visibility = () => {
+    if (document.hidden) {
+      if (wake !== undefined) window.clearTimeout(wake);
+      wake = undefined;
+    } else if (viewer) refresh();
+  };
+  document.addEventListener?.("visibilitychange", visibility);
   refresh();
   window.addEventListener("vortx:library-changed", projection);
   window.addEventListener("vortx:progress-removed", update);
@@ -232,6 +287,8 @@ export function bindHomeWatch(viewer: Viewer, current: () => boolean,
     reset: () => save(defaults),
     dispose() {
       badges?.dispose();
+      if (wake !== undefined) window.clearTimeout(wake);
+      document.removeEventListener?.("visibilitychange", visibility);
       window.removeEventListener("vortx:library-changed", projection);
       window.removeEventListener("vortx:progress-removed", update);
       window.removeEventListener("storage", storage);

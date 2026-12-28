@@ -67,6 +67,8 @@ enum MovieMetaFetcher {
 final class ReleaseCalendarModel: ObservableObject {
     /// Ambient observes the raw episode publisher and intentionally includes earlier releases today.
     @Published private(set) var upcoming: [UpcomingEpisode] = []
+    // Only matching saved titles survive the existing calendar publication. Nothing is persisted.
+    private(set) var continueWatchingInventories: [String: CWAirInventory] = [:]
 
     /// One soonest-not-yet-aired episode of one library series, ready for a `PosterCard`. Carries the
     /// series id (so the card's poster resolves through `PosterArtwork`, exactly like every other rail)
@@ -283,15 +285,18 @@ final class ReleaseCalendarModel: ObservableObject {
         if signature == lastSignature && (owner != nil || !upcoming.isEmpty) { return }
         loadTask?.cancel()
         lastSignature = signature
+        continueWatchingInventories = [:]
         upcoming.removeAll { !ids.contains($0.seriesId) || $0.airDate <= reference }
         guard !ids.isEmpty, !metaBases.isEmpty else { return }
+        let savedSeries = Set(owner?.library.compactMap { $0.first == "series" ? $0.last : nil } ?? [])
         loadTask = Task { [weak self] in
-            let built = await Self.build(seriesIDs: ids, seriesNames: seriesNames,
+            let built = await Self.build(seriesIDs: ids, seriesNames: seriesNames, savedSeries: savedSeries,
                                                metaBases: metaBases, reference: reference)
             guard !Task.isCancelled, let self, self.lastSignature == signature, self.owner == nil || self.isCurrent else { return }
             // Ambient has its own model and intentionally includes earlier releases from today.
             if self.owner == nil { self.upcoming = built.rows.sorted { $0.airDate < $1.airDate }; return }
             if let owner = self.owner {
+                self.continueWatchingInventories = built.inventories
                 EpisodeReminderCenter.shared.replaceCalendar(built.rows, checked: Set(ids).subtracting(built.unavailable), for: owner)
             }
             if !built.unavailable.isEmpty { self.lastSignature = nil }
@@ -309,6 +314,7 @@ final class ReleaseCalendarModel: ObservableObject {
         libraryFilter = ReleaseAgenda.LibraryFilter()
         loadTask?.cancel(); movieLoadTask?.cancel(); simklSeedTask?.cancel()
         simklSeedTask = nil
+        continueWatchingInventories = [:]
         upcoming = []; upcomingMovies = []
         lastSignature = nil; lastMovieSignature = nil
         simklSeedGeneration &+= 1
@@ -318,8 +324,10 @@ final class ReleaseCalendarModel: ObservableObject {
 
     /// Walk each series' meta off the main thread, take the soonest future episode, and return them
     /// sorted by air date. Pure transform + network, no main-actor state, runs entirely off the caller's actor.
-    private static func build(seriesIDs: [String], seriesNames: [String: String],
-                              metaBases: [String], reference: Date) async -> (rows: [UpcomingEpisode], unavailable: Set<String>) {
+    private static func build(seriesIDs: [String], seriesNames: [String: String], savedSeries: Set<String>,
+                              metaBases: [String], reference: Date) async ->
+        (rows: [UpcomingEpisode], unavailable: Set<String>, inventories: [String: CWAirInventory]) {
+        var inventories: [String: CWAirInventory] = [:]
         var unavailable = Set<String>()
         let horizon = ReleaseAgenda.horizon(from: reference, calendar: .current)
         var out: [UpcomingEpisode] = []
@@ -330,6 +338,9 @@ final class ReleaseCalendarModel: ObservableObject {
                 continue
             }
             guard meta.behaviorHints?.hasScheduledVideos != true else { continue }
+            if savedSeries.contains(id), !meta.indicatesLive {
+                inventories[id] = CWAirInventory(meta: meta)
+            }
             // Retain the original date precision for offline viewing and all-day exports.
             let next = (meta.videos ?? []).compactMap { video -> (CoreVideo, Date, ReleaseAgenda.Stamp)? in
                 guard let stamp = ReleaseAgenda.Stamp.parse(video.released) else { return nil }
@@ -343,7 +354,7 @@ final class ReleaseCalendarModel: ObservableObject {
                                        airDate: air, stamp: stamp, episodeLabel: Self.episodeLabel(for: video),
                                        airDateLabel: Self.dateLabel(for: air)))
         }
-        return (out, unavailable)
+        return (out, unavailable, inventories)
     }
 
     /// "S{season}E{episode}" when the season is known, else "E{episode}"; when the add-on omits the episode

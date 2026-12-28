@@ -82,6 +82,7 @@ struct LibraryView: View {
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @ObservedObject private var apiKeys = ApiKeys.shared
     @ObservedObject private var serverDownloads = ServerOriginalStore.shared
+    @ObservedObject private var offlineFeedback = RecommendationFeedback.shared
     @ObservedObject private var downloads = DownloadStore.shared   // offline downloads section (#30)
     @ObservedObject private var watchedIndex = WatchedIndex.shared   // series-completion badge (#143) refreshes reactively
     /// Active client-side type segment (Movies / TV / Anime); `.all` keeps the flat, mixed grid.
@@ -127,6 +128,12 @@ struct LibraryView: View {
                         Color.clear.frame(height: 0).scrollToTopAnchor()   // re-select Library tab -> scroll here
                         Text("Library").screenTitleStyle().padding(.horizontal, Theme.Space.screenEdge)
                         HStack(spacing: Theme.Space.sm) {
+                            if let viewer = OfflineViewer.current {
+                                NavigationLink { OfflineHome(viewer: viewer) } label: {
+                                    Label("Offline", systemImage: "play.rectangle.on.rectangle.fill")
+                                }
+                                .buttonStyle(ChipButtonStyle())
+                            }
                             Button(action: selectRandomLibraryItem) {
                                 Label("Random pick", systemImage: "shuffle")
                             }

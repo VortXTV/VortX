@@ -4,7 +4,12 @@ import com.vortx.android.downloads.DownloadedSeasonBoundary
 import java.util.UUID
 
 /** Non-replayable digests. A transfer always requires a new selection and an in-memory grant. */
-data class ServerOriginalReference(val owner: String, val edition: String)
+data class ServerOriginalReference @JvmOverloads constructor(
+    val owner: String, val edition: String,
+    /** Only for a direct file verified while playing. Never a server download grant. */
+    val playerDurationMs: Long? = null,
+    val playerFileWitness: String? = null,
+)
 
 /**
  * Offline downloads: the device-local data model. The Android port of Apple

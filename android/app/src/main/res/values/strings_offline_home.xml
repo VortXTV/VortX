@@ -1,0 +1,32 @@
+<resources>
+    <string name="offline_title">Offline</string>
+    <string name="offline_manage">Manage downloads</string>
+    <string name="offline_storage">Ready on this device · %1$d files · %2$s</string>
+    <string name="offline_available">%1$s free on this device</string>
+    <string name="offline_capacity_unknown">Free space unavailable</string>
+    <string name="offline_refresh">Refresh</string>
+    <string name="offline_empty">No files are ready yet. Save a supported file from More in the player or check your downloads.</string>
+    <string name="offline_filtered">No saved files fit this time limit.</string>
+    <string name="offline_unavailable">Could not open this local file. Refresh to check the copy and your access.</string>
+    <string name="offline_delete_failed">Could not remove this copy. Refresh to check your downloads.</string>
+    <string name="offline_fallback">Saved video</string>
+    <string name="offline_play">Play offline</string>
+    <string name="offline_delete">Delete</string>
+    <string name="offline_cancel">Cancel</string>
+    <string name="offline_delete_title">Delete the saved file?</string>
+    <string name="offline_delete_detail">Remove “%1$s” from this device? Your watch history will stay intact.</string>
+    <string name="offline_save">Save for offline</string>
+    <string name="offline_offer">Save this direct MP4 on this device</string>
+    <string name="offline_expected">Estimated download · %1$s</string>
+    <string name="offline_unknown">Size unknown until the download starts</string>
+    <string name="offline_confirm">%1$s\n%2$s\n\nThis downloads the current file again using your connection. Only supported, unprotected MP4 files and embedded tracks can be saved. Keep this video open and the app in the foreground until it finishes. You can cancel in More.</string>
+    <string name="offline_starting">Checking this file and available space…</string>
+    <string name="offline_stop">Cancel offline save</string>
+    <string name="offline_progress">%1$s of %2$s saved</string>
+    <string name="offline_done">Saved to Library · Downloads · Offline</string>
+    <string name="offline_cancelled">Offline save cancelled</string>
+    <string name="offline_space">Free up space in Downloads and try again.</string>
+    <string name="offline_busy">All download slots are busy. Try again later.</string>
+    <string name="offline_exists">Already saved. If the file is missing, delete its entry in Manage downloads and try again.</string>
+    <string name="offline_failed">Could not save this file. Check your connection and storage or try another unprotected MP4.</string>
+</resources>

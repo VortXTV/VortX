@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="episode_end_heading">Up next</string>
+    <string name="episode_end_settings_hint">For this profile on this device. Spoiler-safe mode hides episode details. Artwork appears only if already saved on this device. Hiding the countdown keeps autoplay and its controls available.</string>
+    <string name="episode_end_autoplay">Autoplay next episode</string>
+    <string name="episode_end_title">Show episode title</string>
+    <string name="episode_end_description">Show description</string>
+    <string name="episode_end_artwork">Show artwork</string>
+    <string name="episode_end_countdown">Show countdown</string>
+    <string name="episode_end_compact">Compact prompt</string>
+    <string name="episode_end_play">Play next</string>
+    <string name="episode_end_choose_source">Choose source</string>
+    <string name="episode_end_confirm_source">Choose a source for season %1$d, episode %2$d?</string>
+    <string name="episode_end_open_sources">Show sources</string>
+    <string name="episode_end_return">Back</string>
+    <string name="episode_end_watch_credits">Watch credits</string>
+    <string name="episode_end_skip_pending">Skip credits now · automatic skip pending</string>
+    <string name="episode_end_cancel">Cancel</string>
+    <string name="episode_end_pause_video">Pause video</string>
+    <string name="episode_end_pause">Pause autoplay</string>
+    <string name="episode_end_resume">Resume autoplay</string>
+    <string name="episode_end_autoplay_pending">Playing next automatically</string>
+    <string name="episode_end_after_credits">Autoplay after credits</string>
+    <string name="episode_end_autoplay_off">Autoplay off</string>
+    <string name="episode_end_paused">Autoplay paused</string>
+    <plurals name="episode_end_remaining">
+        <item quantity="one">Playing next in %1$d second</item>
+        <item quantity="other">Playing next in %1$d seconds</item>
+    </plurals>
+</resources>

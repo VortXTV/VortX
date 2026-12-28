@@ -121,7 +121,7 @@ internal fun SharedPreferences.captionLooks(viewer: CaptionViewer?): CaptionLook
 
 internal fun forgetCaptionLooks(file: SharedPreferences, profile: String, owner: String? = LastStreamStore.confirmedOwner()) {
     val key = CaptionViewer.key(owner, profile) ?: return
-    file.edit().remove(key).apply()
+    file.edit().remove(key).remove(episodeEndKey(key)).apply()
 }
 
 // Unpositioned text cues use bottom padding. Authored cue lines and bitmap coordinates stay intact.

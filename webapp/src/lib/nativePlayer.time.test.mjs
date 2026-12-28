@@ -729,3 +729,103 @@ test("the native shortcut surface leaves text, dialog and deliberately focused t
     await second.close();
   });
 });
+
+test("Up next desktop uses only bound playback samples and keeps Watch credits, explicit sources and autoplay distinct", async t => {
+  const previous = globalThis.window;
+  globalThis.window = new EventTarget();
+  t.after(() => { globalThis.window = previous; });
+  for (const mode of ["stay", "source", "off", "next", "retire"]) await withTimers(async ({ fire }) => {
+    const host = dom.document.createElement("div");
+    bridge.host = host;
+    dom.document.body.appendChild(host);
+    const events = [];
+    let active = true;
+    const upNext = { read: () => active ? { code: "S1E2", autoplay: mode !== "off", countdown: true } : null,
+      automatic: () => active && mode !== "off", choose: () => events.push("sources") };
+    try {
+      await playNative({ infoHash: "a".repeat(40), fileIdx: 1 }, "Synthetic", {
+        item: { id: "tt654", type: "series", name: "Synthetic", resumeId: "tt654:1:1" },
+        checkedFile: { permits: () => true }, canControl: () => active, upNext, onNextEpisode: () => events.push("play"),
+      });
+      const card = () => host.querySelector("#up-next");
+      const sample = (ms, bound) => bridge.progress({ positionMs: ms, durationMs: 1200_000 }, bound);
+      sample(1190_000, false);
+      assert.equal(card()?.hidden, true);
+      sample(1190_000, true);
+      assert.equal(card()?.hidden, false);
+      assert.equal(host.querySelector("#up-next-time").textContent, mode === "off" ? "" : "10s");
+      if (mode === "stay") host.querySelector("#up-next-stay").click();
+      if (mode === "source") host.querySelector("#up-next-source").click();
+      if (mode === "retire") { active = false; sample(1195_000, true); assert.notEqual(card()?.hidden, false); }
+      bridge.terminal = { state: "idle", reason: "eof", sessionId: "2" };
+      fire(2000);
+      await flush();
+      assert.deepEqual(events, mode === "next" ? ["play"] : mode === "source" ? ["sources"] : [], mode);
+    } finally {
+      delete bridge.terminal;
+      host.remove();
+    }
+  });
+});
+
+test("Up next desktop preserves both manual actions at EOF, including a pointer gesture straddling EOF", async t => {
+  const previous = globalThis.window;
+  globalThis.window = new EventTarget();
+  t.after(() => { globalThis.window = previous; });
+  const { dismissNativeBrowser, nativeGamepadTarget } = await import("./nativePlayer.ts");
+  for (const mode of ["manual", "source", "press", "cancel", "retire", "hidden"]) await withTimers(async ({ fire }) => {
+    const host = bridge.host = dom.document.body.appendChild(dom.document.createElement("div"));
+    const events = [];
+    let active = true;
+    const upNext = { read: () => active ? { code: "S1E2", title: "Daybreak", autoplay: mode === "press", countdown: true } : null,
+      automatic: () => active && mode === "press", choose: current => { if (current()) events.push("sources"); } };
+    try {
+      await playNative({ infoHash: "a".repeat(40), fileIdx: 1 }, "Synthetic", {
+        item: { id: "tt654", type: "series", name: "Synthetic", resumeId: "tt654:1:1" },
+        checkedFile: { permits: () => true }, canControl: () => active, upNext,
+        onNextEpisode: current => { if (current()) events.push("play"); },
+      });
+      bridge.progress({ positionMs: 1190_000, durationMs: 1200_000 }, true);
+      const card = host.querySelector("#up-next");
+      const source = host.querySelector("#up-next-source");
+      if (mode === "hidden") {
+        document.hidden = true;
+        document.dispatchEvent(new FakeEvent("visibilitychange"));
+        assert.equal(card.hidden, true);
+        assert.doesNotMatch(card.textContent, /Daybreak/);
+        document.hidden = false;
+        document.dispatchEvent(new FakeEvent("visibilitychange"));
+        assert.equal(card.hidden, false);
+        active = false;
+        window.dispatchEvent(new Event("vortx:profile-changed"));
+        assert.equal(card.hidden, true);
+        return;
+      }
+      if (mode === "press") source.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0 }));
+      bridge.terminal = { state: "idle", reason: "eof", sessionId: "2" };
+      fire(2000);
+      await flush();
+      assert.equal(bridge.progress, null);
+      assert.equal(host.querySelector(".native-transport"), null);
+      assert.equal(host.querySelector("#up-next"), card);
+      assert.equal(host.querySelector("#up-next-stay").textContent, "Dismiss");
+      assert.deepEqual(events, []);
+      if (mode === "manual") {
+        nativeGamepadTarget()({ action: "moveRight", repeat: false });
+        nativeGamepadTarget()({ action: "moveRight", repeat: false });
+        nativeGamepadTarget()({ action: "select", repeat: false });
+      } else if (mode === "cancel") assert.equal(dismissNativeBrowser(), true);
+      else {
+        if (mode === "retire") { active = false; window.dispatchEvent(new Event("vortx:profile-changed")); }
+        source.click();
+      }
+      source.click();
+      assert.equal(host.querySelector("#up-next"), null);
+      assert.deepEqual(events, mode === "manual" ? ["play"] : ["source", "press"].includes(mode) ? ["sources"] : [], mode);
+    } finally {
+      document.hidden = false;
+      delete bridge.terminal;
+      host.remove();
+    }
+  });
+});

@@ -541,6 +541,7 @@ class ProfileStore private constructor(context: Context) {
         com.vortx.android.player.retainReadingGlossaries(file, account.id, account.generation,
             next.filter { it.id in adults }, ::keychainAccount)
         com.vortx.android.player.retainSceneCare(file, account.id, adults)
+        com.vortx.android.downloads.retainOfflineOwners(file, account.id, account.generation, adults)
         retired.forEach { id ->
             com.vortx.android.player.subtitles.SeasonCaptionStore.removeViewer(appContext.noBackupFilesDir, account.id, id)
         }
@@ -999,6 +1000,7 @@ class ProfileStore private constructor(context: Context) {
             account.isNotBlank() && profiles.none { it.id == profile.id }
         }?.let {
             com.vortx.android.home.HomeRailPreferences.shared(appContext).homeLayout.forget(it, profile.id)
+            com.vortx.android.home.HomeRailPreferences.shared(appContext).continueShelf.forget(it, profile.id)
             com.vortx.android.ui.library.forgetSeriesMixes(appContext.noBackupFilesDir, it, profile.id)
             com.vortx.android.ui.episodes.forgetEpisodeBook(appContext.noBackupFilesDir, it, profile.id)
             com.vortx.android.downloads.DownloadCaptions.removeViewer(appContext.noBackupFilesDir,

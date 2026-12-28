@@ -620,3 +620,30 @@ test("private series shuffle keeps the exact chosen episode out of progress, his
   player.close();
   clean();
 });
+
+test("More offers Save for offline only for a clear, current, non-private same-site file after its first picture", async () => {
+  globalThis.isSecureContext = true;
+  globalThis.indexedDB = {open() { throw Error("unexpected save"); }};
+  try {
+    const url = location.origin + "/media/harbour.mp4";
+    await open(movie, [{url}]);
+    await activate(button("play-best"));
+    const live = video();
+    live.currentSrc = live.src;
+    assert.ok(host.querySelector("#pl-offline")?.hidden);
+    start(live);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    host.querySelector("#pl-settings-btn").click();
+    assert.equal(host.querySelector("#pl-offline").hidden, false);
+    assert.equal(host.querySelector("#pl-offline").textContent, "Save for offline");
+    player.close();
+    await toggle();
+    await activate(button("play-best"));
+    video().currentSrc = video().src;
+    start(); await settle();
+    assert.equal(host.querySelector("#pl-offline"), null);
+  } finally {
+    delete globalThis.isSecureContext;
+    delete globalThis.indexedDB;
+  }
+});

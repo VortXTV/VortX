@@ -228,7 +228,8 @@ struct HomeView: View {
                                 },
                                 isActive: engineOpen && scenePhase == .active && interestsPresentation == nil,
                                 displayProgress: renderedContinueWatching.selection.displayProgress,
-                                captions: renderedContinueWatching.selection.captions
+                                captions: renderedContinueWatching.selection.captions,
+                                calendar: releaseCalendar
                             )
                         }
                         if let status = renderedContinueWatching.selection.status {
@@ -1218,6 +1219,9 @@ struct CoreContinueWatchingRow: View {
     var isActive: Bool = true
     var displayProgress: [String: Double] = [:]
     var captions: [String: String] = [:]
+    let calendar: ReleaseCalendarModel
+    @ObservedObject private var watchingLayout = HomeCatalogueStore.shared
+    @State private var manualSource: CWManualSourceRequest?
     @EnvironmentObject private var theme: ThemeManager   // observe so the rail's cards repaint on a theme change
     @EnvironmentObject private var presenter: PlayerPresenter
     @EnvironmentObject private var profiles: ProfileStore
@@ -1234,9 +1238,14 @@ struct CoreContinueWatchingRow: View {
     var body: some View {
         // Both rails share one request, detail destination and cancellation lifetime.
         // A second press in another section must supersede an in-flight first press.
+        let display = CWDisplayProjection(source: intent?.source ?? .local, target: intent?.context.nativeTarget,
+                                          calendar: calendar, active: isActive)
+        let grouped = display.groups(items)
         VStack(alignment: .leading, spacing: Theme.Space.lg) {
-            ForEach(HomeContinueSection.sections(items: items, split: split)) { group in
-                rail(group)
+            CWDisplayBar(display: display, hasMatches: !grouped.items.isEmpty)
+            ForEach(HomeContinueSection.sections(items: grouped.items, split: split)
+                    + display.unknownSections(grouped.unknown)) { group in
+                rail(group, display: display)
             }
         }
         .modifier(AppleCWProgress(pending: resumeTask != nil && continueWatchingRequestID != nil) {
@@ -1250,6 +1259,7 @@ struct CoreContinueWatchingRow: View {
         .alert("Playback unavailable", isPresented: Binding(get: { unavailableContinueWatching != nil }, set: { if !$0 { unavailableContinueWatching = nil } })) {
             Button("OK", role: .cancel) { unavailableContinueWatching = nil }
         } message: { Text(unavailableContinueWatching ?? "") }
+        .navigationDestination(item: $manualSource) { CWManualSourcePage(request: $0) }
         .navigationDestination(item: detailTargetBinding) {
             if $0.intent?.permitsDetails(id: $0.id, type: $0.type, videoID: $0.videoID) != false,
                $0.traktSessionID == nil || TraktAuth.storedSessionID == $0.traktSessionID {
@@ -1275,7 +1285,7 @@ struct CoreContinueWatchingRow: View {
         }
     }
 
-    private func rail(_ group: HomeContinueSection<CoreCWItem>) -> some View {
+    private func rail(_ group: HomeContinueSection<CoreCWItem>, display: CWDisplayProjection) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             RailHeader(
                 eyebrow: intent?.source.isPrivate != true && traktSessionID == nil
@@ -1286,7 +1296,8 @@ struct CoreContinueWatchingRow: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     ForEach(group.items) { item in
-                        let play = directResume(item)
+                        let watching = display.decoration(item)
+                        let play = primaryAction(item, display: display)
                         VStack(alignment: .leading) {
                         PosterCard(title: item.name, poster: item.poster,
                                    type: item.type, id: item.id, progress: displayProgress[item.id] ?? item.progress,
@@ -1302,7 +1313,7 @@ struct CoreContinueWatchingRow: View {
                                            }
                                        } : nil,
                                    directPlay: play,
-                                   onDetails: { openDetails(item) })
+                                   onDetails: { openCardDetails(item) }, watching: watching)
                             .posterTrailerWhile { intent?.isCurrent(core: core, profiles: profiles) != false }
                             .accessibilityElement(children: .combine)
                             .accessibilityLabel(
@@ -1310,9 +1321,9 @@ struct CoreContinueWatchingRow: View {
                                     ? item.name
                                     : "\(item.name), From \(intent?.source.label ?? "Trakt")"
                             )
-                            .accessibilityHint(play == nil ? Text("Opens details") :
-                                (item.isUpNext ? Text("Plays the next episode") : Text("Resumes playback")))
-                            .accessibilityAction(named: Text("Details")) { openDetails(item) }
+                            .accessibilityValue(watching.value(displayProgress[item.id] ?? item.progress))
+                            .accessibilityHint(watching.hint(play: play != nil))
+                            .accessibilityAction(named: Text("Details")) { openCardDetails(item) }
                         if let caption = captions[item.id] {
                             Text(caption).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                         }
@@ -1324,6 +1335,50 @@ struct CoreContinueWatchingRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func permitsCard(_ item: CoreCWItem) -> Bool {
+        guard isActive, detailTarget == nil, manualSource == nil, presenter.request == nil,
+              !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              let intent, intent.isCurrent(core: core, profiles: profiles) else { return false }
+        let card = AppleCWCard(item)
+        if intent.source == .local { return card.isLocalHistoryCurrent(core: core, profiles: profiles) }
+        // A provider can withdraw a card without changing sessions. Only validate the
+        // original press against the current in-memory queue, never adopt its replacement.
+        let current = HomeContinueWatchingSelection.current(core: core, profiles: profiles)
+        return current.intent == intent && current.selection.items.contains { AppleCWCard($0) == card }
+    }
+
+    private func openCardDetails(_ item: CoreCWItem) {
+        guard permitsCard(item) else { return }
+        openDetails(item)
+    }
+
+    private func primaryAction(_ item: CoreCWItem, display: CWDisplayProjection) -> (() -> Void)? {
+        let action = display.options.action(local: intent?.source == .local,
+            knownType: item.type == "movie" || item.type == "series", permitted: true)
+        switch action {
+        case .play:
+            guard let resume = directResume(item) else { return nil }
+            return {
+                guard permitsCard(item), watchingLayout.watchingDisplay.activation == .play else { return }
+                resume()
+            }
+        case .details: return nil
+        case .sources:
+            return {
+                guard permitsCard(item), watchingLayout.watchingDisplay.activation == .sources,
+                      let owner = display.target, let intent, intent.source == .local, traktSessionID == nil else { return }
+                let request = CWManualSourceRequest(card: AppleCWCard(item), title: item.name, owner: owner, intent: intent)
+                guard request.isCurrent else { return }
+                continueWatchingRequestID = nil
+                resumeTask?.cancel()
+                resumeHoardTask?.cancel()
+                resumeHoardTask = nil
+                manualSource = request
+            }
+        case nil: return nil
+        }
     }
 
     private func openDetails(_ item: CoreCWItem) {

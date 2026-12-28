@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cw_options">Row options</string>
+    <string name="cw_options_title">Continue Watching</string>
+    <string name="cw_idle">Idle for 30+ days</string>
+    <string name="cw_sort">Latest air date first</string>
+    <string name="cw_matches">Matches · %1$d</string>
+    <string name="cw_unknown">Unknown · %1$d</string>
+    <string name="cw_unknown_reason">Missing time or last activity is shown separately.</string>
+    <string name="cw_no_matches">No titles match these filters.</string>
+    <string name="cw_on_tap">When you tap a card</string>
+    <string name="cw_on_ok">When you press OK</string>
+    <string name="cw_play">Play</string>
+    <string name="cw_choose_source">Choose source</string>
+    <string name="cw_artwork">Artwork</string>
+    <string name="cw_art_wide">Wide</string>
+    <string name="cw_art_poster">Poster</string>
+    <string name="cw_art_title">Title only</string>
+    <string name="cw_badge">Status badge</string>
+    <string name="cw_labels">Labels</string>
+    <string name="cw_this_device">These choices apply to this profile on this device.</string>
+    <string name="cw_done">Done</string>
+    <string name="cw_up_next">Up next</string>
+    <string name="cw_progress">%1$d%% watched</string>
+    <string name="cw_aired_left">%1$d aired left</string>
+    <string name="cw_aired_unknown">Aired count unknown</string>
+    <string name="cw_last_air">Last aired %1$s</string>
+    <string name="cw_last_unknown">Last air date unknown</string>
+    <string name="cw_next">S%1$d E%2$d airs %3$s · %4$s UTC</string>
+    <string name="cw_today">today</string>
+    <plurals name="cw_countdown">
+        <item quantity="one">in %1$d day</item>
+        <item quantity="other">in %1$d days</item>
+    </plurals>
+</resources>

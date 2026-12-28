@@ -383,6 +383,74 @@ object DownloadManager {
         DownloadStore.record(id) ?: record
     }
 
+    /** A player save consumes a slot only while this exact mount owns the one-shot transfer.
+     * Never enqueue a locator. An unfinished foreground save is discarded when the player stops. */
+    internal fun saveFromPlayer(
+        transfer: OfflineTransfer, owner: OfflineOwner, current: () -> Boolean, progress: (Long, Long) -> Unit,
+    ): OfflineSaveResult {
+        val id = UUID.randomUUID().toString()
+        val generation = newTransferGeneration()
+        val source = transfer.source
+        fun allowed() = !transfer.cancelled && current() && owner.current()
+        val candidate = source.plan(id, owner.key, source.expectedBytes ?: 0)
+        fun duplicate() = DownloadStore.records.value.any { it.remoteURL == OfflineSource.MARKER &&
+            it.serverOriginal?.owner == owner.key && it.type == candidate.type &&
+            it.contentId == candidate.contentId && it.videoId == candidate.videoId }
+        synchronized(lock) {
+            if (!restored || appContext == null || !allowed()) return OfflineSaveResult.FAILED
+            if (duplicate()) return OfflineSaveResult.EXISTS
+            if (!hasFreeSlot()) return OfflineSaveResult.BUSY
+            if (storageShortfall(candidate.copy(bytesDone = 0), requireFreeBytes = true)) return OfflineSaveResult.SPACE
+            activeGenerations[id] = generation
+        }
+        var failure = OfflineSaveResult.FAILED
+        return try {
+            val saved = transfer.receive(::allowed) { bytes, input ->
+                val row = source.plan(id, owner.key, bytes)
+                val stage = synchronized(lock) {
+                    if (!allowed() || activeGenerations[id] != generation || duplicate()) return@receive false
+                    if (storageShortfall(row.copy(bytesDone = 0), requireFreeBytes = true)) {
+                        failure = OfflineSaveResult.SPACE
+                        return@receive false
+                    }
+                    recoveryBytes[generation] = bytes
+                    DownloadStore.offlineStage(row, ::allowed) ?: return@receive false
+                }
+                var written = 0L
+                var nextUpdate = 0L
+                OfflineStaging.write(stage, bytes, ::allowed, { write ->
+                    source.copy(input, bytes, ::allowed) { data, offset, count ->
+                        write(data, offset, count)
+                        written += count
+                        if (written >= nextUpdate || written == bytes) {
+                            synchronized(lock) {
+                                if (activeGenerations[id] != generation || !allowed()) throw java.io.IOException()
+                                recoveryBytes[generation] = bytes - written
+                                if (storageShortfall(row.copy(bytesDone = written), requireFreeBytes = true)) {
+                                    failure = OfflineSaveResult.SPACE
+                                    throw java.io.IOException()
+                                }
+                            }
+                            progress(written, bytes)
+                            nextUpdate = written + 4L * 1024 * 1024
+                        }
+                    }
+                }) { owns ->
+                    val verified = source.saved(id, owner.key, bytes, stage) ?: return@write false
+                    synchronized(lock) {
+                        activeGenerations[id] == generation && !duplicate() && owns() &&
+                            DownloadStore.commitRecovery(verified, owns)
+                    }
+                }
+            }
+            if (saved) OfflineSaveResult.SAVED else if (!allowed()) OfflineSaveResult.CANCELLED else failure
+        } catch (failure: Exception) {
+            if (isOutOfSpace(failure)) OfflineSaveResult.SPACE else OfflineSaveResult.FAILED
+        } finally {
+            synchronized(lock) { if (releaseActive(id, generation)) afterSlotFreed() }
+        }
+    }
+
     /** One foreground recovery occupies a real transfer slot. No WorkManager replay or retry. */
     internal suspend fun recoverCopy(
         offer: RecoveryOffer, digest: String, original: () -> RecoveryFiles.Handle,

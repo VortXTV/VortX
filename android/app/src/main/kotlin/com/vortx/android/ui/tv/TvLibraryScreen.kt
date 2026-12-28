@@ -17,6 +17,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.LocalContinueShelf
+import com.vortx.android.ui.components.ContinueShelfDisplay
+import com.vortx.android.ui.components.ContinueShelfSurface
+import com.vortx.android.ui.components.activate
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -160,14 +164,21 @@ fun TvLibraryScreen(
                     if (pickerIsActive) viewModel.rememberTvCard(focus, item, open, mark) { restore = it }
                 },
                 landingState = landingState,
+                landingCurrent = { published -> pickerIsActive && landingViewModel.state.value === published },
                 onRetryLanding = landingViewModel::retry,
-                onLocalResume = { owner, item ->
-                    landingViewModel.localContinueWatchingResume(owner, item)?.let(onLocalResume)
+                onLocalResume = { owner, item, shelf ->
+                    landingViewModel.localContinueWatchingResume(owner, item)?.let {
+                        shelf.activate(it, true, onLocalResume, onItem)
+                    }
                 },
                 onContinueDetails = { owner, item ->
                     landingViewModel.localContinueWatchingResume(owner, item)?.let(onItem)
                 },
-                onRemoveContinueWatching = landingViewModel::removeFromContinueWatching,
+                onRemoveContinueWatching = { owner, item ->
+                    if (landingViewModel.localContinueWatchingResume(owner, item) != null) {
+                        landingViewModel.removeFromContinueWatching(item)
+                    }
+                },
                 onDownloads = onDownloads,
                 onWatchlist = onWatchlist,
                 onPreviouslyWatched = onPreviouslyWatched,
@@ -204,10 +215,11 @@ private fun TvLibraryContent(
     onRestore: (TvLibraryFocus) -> Unit,
     onRemember: (TvLibraryFocus, MetaItem, (() -> Unit)?, Boolean?) -> Unit,
     landingState: UiState<LibraryLandingResult>,
+    landingCurrent: (UiState<LibraryLandingResult>) -> Boolean,
     onRetryLanding: () -> Unit,
-    onLocalResume: (com.vortx.android.data.ContinueWatchingOwner, MetaItem) -> Unit,
+    onLocalResume: (com.vortx.android.data.ContinueWatchingOwner, MetaItem, ContinueShelfDisplay?) -> Unit,
     onContinueDetails: (com.vortx.android.data.ContinueWatchingOwner, MetaItem) -> Unit,
-    onRemoveContinueWatching: (MetaItem) -> Unit,
+    onRemoveContinueWatching: (com.vortx.android.data.ContinueWatchingOwner, MetaItem) -> Unit,
     onDownloads: () -> Unit,
     onWatchlist: () -> Unit,
     onPreviouslyWatched: () -> Unit,
@@ -287,12 +299,16 @@ private fun TvLibraryContent(
                 is UiState.Success -> if (landing.data.continueWatching.isNotEmpty()) {
                     item(key = "library-continue-watching", span = { GridItemSpan(maxLineSpan) }) {
                         CompositionLocalProvider(LocalCardTrailerAdmission provides { _, owner -> owner == landing.data.owner }) {
-                            TvContinueWatchingRail(
-                                landing.data.continueWatching,
-                                { item -> onLocalResume(landing.data.owner, item) },
-                                onRemoveContinueWatching,
-                                { item -> onContinueDetails(landing.data.owner, item) },
-                            )
+                            val row = com.vortx.android.model.Catalog("continue", "Continue Watching", landing.data.continueWatching)
+                            ContinueShelfSurface(landing.data.owner, listOf(row), current = { landingCurrent(landing) }) { rows ->
+                                val shelf = LocalContinueShelf.current
+                                TvContinueWatchingRail(
+                                    rows.single().items,
+                                    { item -> if (landingCurrent(landing)) onLocalResume(landing.data.owner, item, shelf) },
+                                    { item -> if (landingCurrent(landing)) onRemoveContinueWatching(landing.data.owner, item) },
+                                    { item -> if (landingCurrent(landing)) onContinueDetails(landing.data.owner, item) },
+                                )
+                            }
                         }
                     }
                 }

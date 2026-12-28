@@ -11,6 +11,9 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.ContinueShelfHeader
+import com.vortx.android.ui.components.LocalContinueShelf
+import com.vortx.android.ui.components.activate
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -47,17 +50,21 @@ fun HomeCatalogSnapshotBrowseScreen(
             is UiState.Loading -> ShimmerGrid()
             is UiState.Error -> ErrorState(current.message, onRetry = viewModel::load)
             is UiState.Success -> HomeWatchSurface(viewModel, current.data) { displayed ->
+                val shelf = LocalContinueShelf.current
                 val catalog = displayed.firstOrNull { it.id == target.id }
                 if (catalog == null) {
                     ErrorState("${target.title} is no longer available.")
                 } else {
+                    if (isHomeContinue(catalog.id) && !catalog.readOnly) ContinueShelfHeader(catalog.id, tv = false)
                     catalog.statusMessage?.let { Text(it, style = VortXTheme.type.label, modifier = Modifier.padding(VortXTheme.spacing.edge)) }
                     PosterGrid(catalog.items, { item ->
                         when {
                             !isHomeContinue(catalog.id) -> onItem(item)
                             !viewModel.isContinueWatchingTapCurrent(item) -> Unit
                             catalog.readOnly -> onItem(item)
-                            else -> viewModel.localContinueWatchingResume(item)?.let(onLocalResume)
+                            else -> viewModel.localContinueWatchingResume(item)?.let {
+                                shelf.activate(it, false, onLocalResume, onItem)
+                            }
                         }
                     }, emptyHint = catalog.statusMessage ?: "This catalog has no titles right now.", showMenu = !catalog.readOnly,
                         homeCatalog = catalog,

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Keep the press bound to the history row, independent of any locally remembered transport.
-struct AppleCWCard: Equatable {
+struct AppleCWCard: Hashable {
     let id: String
     let type: String
     let videoID: String?

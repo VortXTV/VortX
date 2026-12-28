@@ -229,6 +229,44 @@ test("the player's ask finds the next episode's sources once, opens no link and 
   closeDetail();
 });
 
+for (const side of [0, 1]) {
+  test("next play and source preparation require matching provider identity on row " + side, async () => {
+    const parent = "custom:555";
+    for (const change of [{ id: "custom:123:1:" + (side + 1) }, { id: parent + ":4:7" },
+      { id: parent + ":1:" + (side + 1) + ":extra" }, { behaviorHints: { parentId: "custom:123" } },
+      { behaviorHints: { season: 4, episode: 7 } }, { behavior_hints: { video_id: "another" } }]) {
+      const videos = [1, 2].map(episode => ({ id: parent + ":1:" + episode, season: 1, episode }));
+      Object.assign(videos[side], change);
+      const reads = [];
+      const f = fixture(id => {
+        reads.push(id);
+        return [addon("a", row(id, "A 1080p WEB-DL"))];
+      });
+      f.meta = async () => ({ ...series, id: parent, videos });
+      try {
+        await openDetail(newHost(), [], "series", parent);
+        await action("open-episode", { videoId: videos[0].id });
+        await flush();
+        await action("play-best");
+        await flush();
+        assert.equal(f.played.length, 1, "manual selection remains available");
+        firstFrame(f, 0, 1920, 1080);
+        const options = f.played[0].options;
+        assert.ok(!options.upNext?.automatic());
+        options.onPrepareNextEpisode?.();
+        await flush();
+        options.onNextEpisode?.();
+        await flush();
+        assert.ok(!reads.includes(videos[1].id));
+        assert.equal(f.played.length, 1);
+      } finally {
+        closePlayer();
+        closeDetail();
+      }
+    }
+  });
+}
+
 test("the last episode has no next one to prepare", async () => {
   const f = fixture((id) => [addon("a", row(id, "A 1080p WEB-DL"))]);
   await watchEpisode(newHost(), 3);
@@ -2019,4 +2057,200 @@ test("series shuffle retains raw provider exclusions in the player without reord
   onNextEpisode(); await flush();
   assert.equal(f.played[1].options.item.resumeId, "tt7:1:2");
   for (const id of ["foreign", "trailer", "part"]) assert.equal(f.calls(id), 0);
+});
+
+for (const mode of ["warm", "pending", "cold", "empty"]) {
+  test("Up next chooses sources without starting a verified match or repeating a " + mode + " listing", async () => {
+    const next = "tt7:1:2";
+    const f = fixture(id => mode === "empty" && id === next ? [] : [addon("a", row(id, "A 1080p WEB-DL"))]);
+    f.meta = async () => ({ ...series, videos: series.videos.map((v, i) => i === 1 ? {
+      ...v, title: "Unseen secret", overview: "The hidden arrival", thumbnail: "https://still.invalid/secret.jpg",
+    } : v) });
+    const host = newHost();
+    try {
+      await watchEpisode(host, 1);
+      firstFrame(f, 0, 1920, 1080);
+      const start = f.played[0].options;
+      const prompt = start.upNext;
+      assert.equal(prompt?.read()?.code, "S1E2");
+      assert.doesNotMatch(JSON.stringify(prompt.read()), /secret|arrival|still\.invalid/);
+      assert.equal(f.calls(next), 0, "drawing the prompt never looks for a source");
+      if (mode === "pending" || mode === "warm") start.onPrepareNextEpisode();
+      if (mode === "warm") await flush();
+      prompt.choose();
+      prompt.choose();
+      await flush();
+      assert.equal(f.played.length, 1);
+      assert.equal(f.calls(next), 1);
+      assert.equal(f.closed, 1);
+      assert.equal(dom.document.activeElement?.dataset.action, mode === "empty" ? "refresh-sources" : "play-stream");
+      assert.doesNotMatch(host.innerHTML, /Unseen secret|hidden arrival|still\.invalid|could not be verified/);
+      assert.match(host.innerHTML, /S1\s*·?\s*E2/);
+      if (mode !== "empty") {
+        await handleDetailClick(dom.document.activeElement);
+        assert.equal(f.played.length, 2);
+        assert.equal(f.played[1].options.item.resumeId, next);
+      }
+    } finally { closeDetail(); }
+  });
+}
+
+test("Up next does not disclose or open a stale destination, including an in-place identity change", async () => {
+  for (const mode of ["account", "episode", "number", "selection", "retired"]) {
+    const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+    try {
+      await watchEpisode(newHost(), 1);
+      const { upNext, browse } = f.played[0].options;
+      const next = browse.episodes()[1];
+      assert.equal(upNext?.read()?.code, "S1E2");
+      if (mode === "account") f.account++;
+      if (mode === "episode") next.id = "another";
+      if (mode === "number") next.episode = 4;
+      if (mode === "selection") closePlayer();
+      if (mode === "retired") closeDetail();
+      assert.equal(upNext.read(), null, mode);
+      assert.equal(upNext.automatic(), false, mode);
+      upNext.choose();
+      await flush();
+      assert.equal(f.calls("tt7:1:2") + f.calls("another"), 0, mode);
+      assert.equal(f.played.length, 1, mode);
+    } finally { closeDetail(); }
+  }
+});
+
+test("Up next rejects a destination changed while its manual source list is outstanding", async () => {
+  const pending = deferred();
+  const f = fixture(id => id === "tt7:1:2" ? pending.promise : [addon("a", row(id, "A 1080p WEB-DL"))]);
+  const host = newHost();
+  try {
+    await watchEpisode(host, 1);
+    const { upNext, browse } = f.played[0].options;
+    const next = browse.episodes()[1];
+    upNext.choose();
+    next.id = "changed";
+    pending.resolve([addon("a", row("old", "Old listing 1080p WEB-DL"))]);
+    await flush();
+    assert.equal(f.played.length, 1);
+    assert.doesNotMatch(host.innerHTML, /Old listing/);
+    assert.equal(f.calls("changed"), 0);
+  } finally { closeDetail(); }
+});
+
+test("Up next emits only enabled fields, rechecks spoiler-safe mode and respects autoplay withdrawal", async () => {
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  f.meta = async () => ({ ...series, videos: series.videos.map((v, i) => i === 1 ? {
+    ...v, title: "A quiet morning", overview: "A new dawn", thumbnail: "https://still.invalid/next.jpg",
+  } : v) });
+  const settings = globalThis.detailSettings;
+  const { activeProfile } = await import("./profiles.ts");
+  let key;
+  try {
+    globalThis.detailSettings = { spoilerSafe: false };
+    await watchEpisode(newHost(), 1);
+    const { upNext } = f.played[0].options;
+    const { upNextSettings } = await import("./upNext.ts");
+    const edit = () => upNextSettings(activeProfile().id);
+    key = (await import("./viewerLocal.ts")).viewerLocal("up-next").key;
+    assert.equal(upNext.automatic(), true);
+    const fields = ["title", "description", "artwork"];
+    for (const field of fields) {
+      assert.equal(edit().toggle(field), true);
+      const card = upNext.read();
+      assert.equal(card[field], undefined);
+      for (const other of fields.filter(k => k !== field)) assert.ok(card[other]);
+      assert.equal(edit().toggle(field), true);
+    }
+    globalThis.detailSettings = { spoilerSafe: true };
+    assert.doesNotMatch(JSON.stringify(upNext.read()), /morning|dawn|still\.invalid/);
+    assert.equal(edit().toggle("autoplay"), true);
+    assert.equal(upNext.automatic(), false);
+    assert.equal(upNext.read().autoplay, false);
+    localStorage.setItem(key, "damaged");
+    assert.equal(upNext.automatic(), false);
+    assert.doesNotMatch(JSON.stringify(upNext.read()), /morning|dawn|still\.invalid/);
+  } finally {
+    if (key) localStorage.removeItem(key);
+    globalThis.detailSettings = settings;
+    closeDetail();
+  }
+});
+
+test("Up next cannot warm, preload or play a destination whose ID changed after the player opened", async () => {
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  try {
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 1920, 1080);
+    const start = f.played[0].options;
+    start.browse.episodes()[1].id = "different";
+    start.onPrepareNextEpisode();
+    await start.onPreloadNextEpisode();
+    start.onNextEpisode();
+    await flush();
+    assert.equal(f.calls("different"), 0);
+    assert.equal(f.played.length, 1);
+  } finally { closeDetail(); }
+});
+
+test("Up next abandons a pending Play next if the destination identity changes", async () => {
+  const pending = deferred();
+  const f = fixture(id => id === "tt7:1:2" ? pending.promise : [addon("a", row(id, "A 1080p WEB-DL"))]);
+  try {
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 1920, 1080);
+    const start = f.played[0].options;
+    const next = start.browse.episodes()[1];
+    start.onNextEpisode();
+    next.id = "changed";
+    pending.resolve([addon("a", row("old", "A 1080p WEB-DL"))]);
+    await flush();
+    assert.equal(f.played.length, 1);
+    assert.equal(f.calls("changed"), 0);
+  } finally { closeDetail(); }
+});
+
+test("Up next never discloses concealed metadata on a pending, empty, or quality-held Play next", async () => {
+  for (const mode of ["pending", "empty", "held"]) {
+    const pending = deferred();
+    const f = fixture(id => id === "tt7:1:2" ?
+      mode === "pending" ? pending.promise : mode === "empty" ? [] : [addon("a", row(id, "A 720p WEB-DL"))]
+      : [addon("a", row(id, "A 1080p WEB-DL"))]);
+    f.meta = async () => ({ ...series, videos: series.videos.map((v, i) => i === 1 ? {
+      ...v, title: "Unseen secret", overview: "The hidden arrival", thumbnail: "https://still.invalid/secret.jpg",
+    } : v) });
+    const host = newHost();
+    try {
+      await watchEpisode(host, 1);
+      firstFrame(f, 0, 1920, 1080);
+      f.played[0].options.onNextEpisode();
+      await flush();
+      assert.equal(f.played.length, 1);
+      assert.doesNotMatch(host.innerHTML, /Unseen secret|hidden arrival|still\.invalid/, mode);
+    } finally { closeDetail(); pending.resolve([]); await flush(); }
+  }
+});
+
+test("Up next honours an autoplay withdrawal during a lookup without disabling an explicit Play next", async () => {
+  const { activeProfile } = await import("./profiles.ts");
+  const { upNextSettings } = await import("./upNext.ts");
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  for (const reason of ["eof", undefined]) {
+    const pending = deferred();
+    const f = fixture(id => id === "tt7:1:2" ? pending.promise : [addon("a", row(id, "A 1080p WEB-DL"))]);
+    let key;
+    try {
+      await watchEpisode(newHost(), 1);
+      firstFrame(f, 0, 1920, 1080);
+      const start = f.played[0].options;
+      key = viewerLocal("up-next").key;
+      start.onNextEpisode(reason);
+      assert.equal(upNextSettings(activeProfile().id).toggle("autoplay"), true);
+      pending.resolve([addon("a", row("next", "A 1080p WEB-DL"))]);
+      await flush();
+      assert.equal(f.played.length, reason === "eof" ? 1 : 2);
+      assert.equal(f.calls("tt7:1:2"), 1);
+    } finally {
+      if (key) localStorage.removeItem(key);
+      closeDetail();
+    }
+  }
 });

@@ -441,6 +441,7 @@ fun PlaybackSettingsScreen(
                 }
             }
 
+            com.vortx.android.player.EpisodeEndSettings(captions.viewer)
             com.vortx.android.player.PostPlaySetting()
 
             SettingsSection(

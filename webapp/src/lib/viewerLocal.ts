@@ -26,7 +26,7 @@ function observe(identity: string | null) {
 
 /** Device-only preferences share one positive profile selection, including the account projection's
  *  binding and storage slot. Keep the original caption digest intact, with a distinct domain for each preference. */
-export function viewerLocal(namespace: "live-recordings" | "cinema-intro" | "episode-choices" | "home.hidden" | "episode-alerts" | "caption-style" | "playback-rate" | "source-starts" | "source-marks" | "saved-moments" | "playback-sample" | "playback-choices" | "post-play" | "bad-source-auto-retry" | "auto-skip-kinds" | "theme-colours" | "source-badges" | "source-shortlist" | "player-actions" | "playback-shortcuts" | "settings-order" | "advisories" | "player-posters" | "season-subtitles" | "scene-care" | "caption-reading" | "service-health") {
+export function viewerLocal(namespace: "offline" | "live-recordings" | "cinema-intro" | "episode-choices" | "home.hidden" | "episode-alerts" | "caption-style" | "playback-rate" | "source-starts" | "source-marks" | "saved-moments" | "playback-sample" | "playback-choices" | "up-next" | "post-play" | "bad-source-auto-retry" | "auto-skip-kinds" | "theme-colours" | "source-badges" | "source-shortlist" | "player-actions" | "playback-shortcuts" | "settings-order" | "advisories" | "player-posters" | "season-subtitles" | "scene-care" | "caption-reading" | "service-health") {
   const { session, revision, mode } = sessionOwner();
   if (mode === "blocked") { observe(null); return null; }
   const accountId = session?.account.id;
@@ -51,7 +51,7 @@ export function viewerLocal(namespace: "live-recordings" | "cinema-intro" | "epi
   const generation = profileGeneration;
   if (namespace === "episode-choices" && session && !session.dataKey?.length) return null;
   const reading = namespace === "caption-reading";
-  const choice = namespace === "cinema-intro" || namespace === "playback-shortcuts" || reading || namespace === "source-shortlist" || namespace === "post-play" || namespace === "scene-care" || namespace === "playback-choices" || namespace === "advisories" || namespace === "player-posters";
+  const choice = namespace === "up-next" || namespace === "cinema-intro" || namespace === "playback-shortcuts" || reading || namespace === "source-shortlist" || namespace === "post-play" || namespace === "scene-care" || namespace === "playback-choices" || namespace === "advisories" || namespace === "player-posters";
   const scoped = choice || namespace === "service-health";
   const readSlot = namespace === "cinema-intro" ? movieCountSlot : localRecommendationSlot;
   const slot = scoped ? readSlot(profile.id) : undefined;
@@ -61,7 +61,7 @@ export function viewerLocal(namespace: "live-recordings" | "cinema-intro" | "epi
     id: profile.id, binding: profile.binding, slot,
     key: namespace === "service-health" ? hash + "." + slot : reading ? (profile.binding ? slot + ".reading" : localGlossaryKey(accountId, profile.id)) :
       namespace === "episode-choices" ? seriesLocalKey(namespace, session, profile.id, profile.binding) :
-      choice && profile.binding ? slot + (namespace === "cinema-intro" ? ".cinema-intro" : namespace === "playback-shortcuts" ? ".shortcuts" : namespace === "source-shortlist" ? ".shortlist" : namespace === "post-play" ? ".post-play" : namespace === "scene-care" ? ".scenes" : namespace === "advisories" ? ".advisories" : namespace === "player-posters" ? ".posters" : ".choices") : "vortx.web." + namespace + "." + hash,
+      choice && profile.binding ? slot + (namespace === "up-next" ? ".up-next" : namespace === "cinema-intro" ? ".cinema-intro" : namespace === "playback-shortcuts" ? ".shortcuts" : namespace === "source-shortlist" ? ".shortlist" : namespace === "post-play" ? ".post-play" : namespace === "scene-care" ? ".scenes" : namespace === "advisories" ? ".advisories" : namespace === "player-posters" ? ".posters" : ".choices") : "vortx.web." + namespace + "." + hash,
     current() {
       return generation === profileGeneration && !!selection() && (!scoped || readSlot(profile.id) === slot) &&
         generation === profileGeneration;

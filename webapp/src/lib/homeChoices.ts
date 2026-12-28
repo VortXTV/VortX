@@ -1,3 +1,4 @@
+import type { ContinueOptions } from "./continueView";
 import type { CatalogRef } from "./addon";
 import type { MetaItem } from "./types";
 import { canonicalJSONHashSync, newProfileEditEventID } from "./nativeProfileEvents";
@@ -8,6 +9,7 @@ export interface HomeWatchOptions {
   visibility: "show" | "dim" | "hide";
   split: boolean;
   recent: boolean;
+  row?: ContinueOptions;
 }
 
 export interface HomeChoices {

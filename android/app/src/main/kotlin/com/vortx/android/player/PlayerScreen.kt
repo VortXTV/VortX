@@ -288,6 +288,7 @@ fun PlayerScreen(
     /// A confirmed change into or out of a server file has its own playback context and progress clock.
     onServerSourceSwitched: (Playable, acceptedRevision: Long) -> Unit = { _, _ -> },
     episodeHandoffRequest: PlayerEpisodeHandoffRequest? = null,
+    episodeEnd: EpisodeEndSession? = null,
     onEpisodeHandoffQueued: (sequence: Long) -> Unit = {},
     onAudioIntentChanged: (PlaybackAudioIntent) -> Unit = {},
     onSourcePresented: (Playable, String) -> Unit = { _, _ -> },
@@ -1375,6 +1376,11 @@ fun PlayerScreen(
     LaunchedEffect(outerPlaybackSessionId, episodeHandoffRequest?.sequence) {
         val request = episodeHandoffRequest ?: return@LaunchedEffect
         if (playerExitRequested) return@LaunchedEffect
+        if (episodeEnd != null && !episodeEnd.accepts(request.episode)) {
+            currentOnEpisodeHandoffQueued(request.sequence)
+            if (episodeEnd.terminal?.invoke() == true) retirePlayer()
+            return@LaunchedEffect
+        }
         sourceSwitchCoordinator.beginEpisodeRequest(sourceSwitchState, request.episode, fromEnd = true)?.let { authority ->
             cancelAddonSubtitlePreparation()
             sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
@@ -3176,6 +3182,7 @@ fun PlayerScreen(
         val activeSegment = activeSkipSegment(skipSegments, positionMs)
         val tailSegment = activeSegment?.isReplayTail == true
         val suppressAutomaticSkip = partySession?.state?.value?.followingHost == true ||
+            (activeSegment?.kind == SkipSegment.Kind.CREDITS && episodeEnd?.holdsCredits == true) ||
             (replay?.looping == true && !tailSegment)
         if (skipWasFollowing != suppressAutomaticSkip) {
             invalidateAutoSkipPending(positionMs)
@@ -3333,6 +3340,21 @@ fun PlayerScreen(
         onDispose { trickplay.finishAndFlush() }
     }
 
+    fun requestEpisodeSwitch(episode: Episode, advance: Boolean = false) {
+        val resolver = currentOnSwitchEpisode
+        val currentRef = sourceSwitchState.playable.mediaRef
+        if (
+            resolver != null && !playerExitRequested && sourceSwitchState.sessionKey == playbackSessionKey &&
+            !(currentRef?.isSeries == true && currentRef.season == episode.season && currentRef.episode == episode.episode)
+        ) {
+            sourceSwitchCoordinator.beginEpisodeRequest(sourceSwitchState, episode)?.let { authority ->
+                cancelAddonSubtitlePreparation()
+                sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
+                sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, episode, authority, advance = advance)
+            }
+        }
+    }
+
     // When playback reaches its natural end, hand the ended signal to the host: the phone shell's Up
     // Next auto-advance for a series episode with a successor, or a plain return to the detail page
     // otherwise ([onEnded] defaults to [onBack]). GATED on ended-and-not-errored: a failed source must
@@ -3347,6 +3369,24 @@ fun PlayerScreen(
     @Composable
     @androidx.compose.runtime.NonRestartableComposable
     fun BindProgressEffects() {
+        BindEpisodeEnd(episodeEnd, playerState, engine, skipTimeline, waitingForMarkers, isTvPlayer,
+            remaining = visiblePrompt?.remainingSeconds,
+            keep = { visibleSkip?.let { cancelAutomaticSkip(it, skipOwner()) } },
+            skip = visibleSkip?.takeIf { it.kind == SkipSegment.Kind.CREDITS }?.let { marker ->
+                val owner = skipOwner()
+                val issue: () -> Unit = { manualSkip(marker, owner) }
+                issue
+            }, canInteract = {
+                (!isLocalSession || playerState.hasEnded && currentPlayable.downloadedPlaybackAdmission != null) &&
+                    !awaitingQuality && !effectiveError && !playerExitRequested &&
+                    !sourceSwitchState.isSwitching && sourceSwitchState.sessionKey == playbackSessionKey &&
+                    originalPlaybackOwner?.isActive == true && engineHolder.get() === engine &&
+                    !sleepAtEpisodeEnd && !controlsLocked && !pip.isInPip && !stillWatchingPrompt &&
+                    !castManager.state.value.isConnected && !castChooserOpen && !showSkipEditor &&
+                    controlSheet.value == ControlSheet.NONE && subtitleTimingUi.ear == null && replay?.looping != true &&
+                    canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
+                    currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded()
+            }, play = { requestEpisodeSwitch(it, advance = true) }, sources = currentOnEpisodeSources, pause = ::userTogglePlayback)
         val offerPostPlay = rememberPostPlay(playbackSessionKey, currentPlayable, browseHost, isTvPlayer, eligible = {
             val final = engine.state.value
             final.hasEnded && !final.hasError && final.durationMs > 0 && !final.seekPending &&
@@ -3368,6 +3408,10 @@ fun PlayerScreen(
             isLocalSession && sleepAtEpisodeEnd,
             isLocalSession && isDownloadedNaturalCompletion(currentPlayable, playerState),
         ) {
+            if (!playerState.hasEnded && episodeEnd?.terminal != null) {
+                sourceSwitchCoordinator.withdrawEpisodeHandoff(outerPlaybackSessionId)
+                episodeEnd.replay()
+            }
             if (isLocalSession && !playerState.hasEnded) downloadedCompletionAttempted = false
             val s = latestState
             if (
@@ -3446,7 +3490,18 @@ fun PlayerScreen(
                 engine.disarmNextEpisodePrefetch("postPlay")
                 return@LaunchedEffect
             }
+            if (episodeEnd?.watchingCredits == true) {
+                engine.disarmNextEpisodePrefetch("credits")
+                retirePlayer()
+                return@LaunchedEffect
+            }
             if (!sourceSwitchCoordinator.offerEpisodeHandoff(outerPlaybackSessionId)) return@LaunchedEffect
+            episodeEnd?.capture(s, engine, sourceSwitchCoordinator.captureSourceWitness(outerPlaybackSessionId)) {
+                !playerExitRequested && !sleepAtEpisodeEnd && engineHolder.get() === engine &&
+                    sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
+                    originalPlaybackOwner?.isActive == true && currentPlayable.providerIsCurrent() &&
+                    !currentPlayable.serverAccessEnded() && progressTimeline.admitsEnd(engine.state.value)
+            }
             BingeHandoffTrace.recorder.armAtEof()
             currentOnEnded()
         }
@@ -3476,7 +3531,7 @@ fun PlayerScreen(
                     // which for a download play can belong to an earlier streamed title (AND-DL-01).
                     val castOwned = castManager.state.value.let { it.isConnected && it.owner == castOwner }
                     if (!isLocalSession && !castOwned && !sourceSwitchState.isSwitching && !playerExitRequested &&
-                        !currentPlayable.serverAccessEnded()) {
+                        episodeEnd?.watchingCredits != true && !currentPlayable.serverAccessEnded()) {
                         val playingVideo = currentPlayable.takeIf {
                             !s.isBuffering && !s.hasError && !sleepAtEpisodeEnd && !partyFollower() &&
                                 !stillWatchingPrompt && !it.isTrailer && !it.isLive && !isJunkDuration(s.durationMs, it)
@@ -3548,21 +3603,6 @@ fun PlayerScreen(
         if (!sidebarFocused && !overlayOpen && (!isTvPlayer || !controlsVisible)) runCatching { rootFocus.requestFocus() }
     }
     val consumedKeyboardKeys = remember { mutableSetOf<Pair<Int, Int>>() }
-
-    fun requestEpisodeSwitch(episode: Episode, advance: Boolean = false) {
-        val resolver = currentOnSwitchEpisode
-        val currentRef = sourceSwitchState.playable.mediaRef
-        if (
-            resolver != null && !playerExitRequested && sourceSwitchState.sessionKey == playbackSessionKey &&
-            !(currentRef?.isSeries == true && currentRef.season == episode.season && currentRef.episode == episode.episode)
-        ) {
-            sourceSwitchCoordinator.beginEpisodeRequest(sourceSwitchState, episode)?.let { authority ->
-                cancelAddonSubtitlePreparation()
-                sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
-                sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, episode, authority, advance = advance)
-            }
-        }
-    }
 
     fun userEdgeSeek(forward: Boolean): Long? {
         val state = engine.state.value
@@ -4755,6 +4795,12 @@ fun PlayerScreen(
             },
             // The viewer's own files (design S6); the add row only when a document picker can answer.
             ownSubtitleFiles = ownSubtitleFiles,
+            offlineSave = rememberPlayerOfflineSave(switchHost, sourceSwitchCoordinator, engine, playerState,
+                episodeOptions, trackViewer, playerAuthority, controlSheet,
+                localPlayback && !awaitingQuality && !castState.isConnected && evidenceActive() &&
+                    canObserveLocalBuffering(partyUi?.phase, partyPanelOpen)) {
+                evidenceActive() && !pip.isInPip && !castManager.state.value.isConnected && withCurrentSubtitleOwnerState { true }
+            },
             downloadCaptions = if (!downloadedFileMounted || pip.isInPip || !evidenceActive()) null else
                 rememberDownloadCaptions(currentPlayable, engine, playerState.startupEvidence, trackViewer, subtitleTimingHost,
                     ownSubtitleFiles.singleOrNull { subtitleTimingUi.isActive(it.subtitleKey) && engine.hasUnlistedPrimarySubtitle },
@@ -4915,7 +4961,7 @@ fun PlayerScreen(
         // While locked, the skip affordance is withheld too: it is a tappable seek, exactly the class
         // of accidental input the lock exists to prevent. Withheld in PiP for the same reason the
         // chrome is: nothing in the small window is tappable by the app.
-        if (visibleSkip != null) {
+        if (visibleSkip != null && episodeEnd?.presentingCredits != true) {
             val skipActionOwner = skipOwner()
             key(playbackSessionKey, engine, skipSeekRevision, visibleSkip.kind) {
                 SkipButton(

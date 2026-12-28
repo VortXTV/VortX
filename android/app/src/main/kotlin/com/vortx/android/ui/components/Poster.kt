@@ -29,6 +29,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.Brush
@@ -128,7 +130,7 @@ fun BoxScope.PosterArt(
 
 /** Wide Cinema art with a readable poster inset when the provider supplied only portrait artwork. */
 @Composable
-fun BoxScope.CinemaLandscapeArt(item: MetaItem) {
+fun BoxScope.CinemaLandscapeArt(item: MetaItem, showStatus: Boolean = true) {
     val backdrop = cinemaLandscapeArtwork(item).takeIf { !item.background.isNullOrBlank() }
     val poster = item.poster?.trim()?.takeIf { it.isNotEmpty() && it != backdrop?.trim() }
     val scrim = if (item.resumeLabel != null) VortXGlass.episodeShade
@@ -155,7 +157,7 @@ fun BoxScope.CinemaLandscapeArt(item: MetaItem) {
         },
         preferredOverlay = { Box(Modifier.fillMaxSize().background(scrim)) },
     )
-    item.resumeLabel?.let { label ->
+    item.resumeLabel?.takeIf { showStatus }?.let { label ->
         Badge(label, modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp), style = BadgeStyle.Status)
     }
     // The wide art here is never baked, so the title's scores ride on it as the live badge.
@@ -216,7 +218,7 @@ fun PosterRail(
     val edits = LocalHomeRecommendations.current?.takeIf { catalog.isRecommendationRow() }
     val releaseDay = LocalHomeReleaseDay.current
     LaunchedEffect(catalog.items, releaseDay) {
-        if (releaseDay == null && !catalog.readOnly) {
+        if (releaseDay == null && !catalog.readOnly && !isHomeContinue(catalog.id)) {
             val ids = catalog.items.mapNotNull { if (it.serverTitleOnly) null else it.id }
             if (ids.isNotEmpty()) LocalizedMetadataStore.resolve(ids)
         }
@@ -231,6 +233,7 @@ fun PosterRail(
                 ) { androidx.compose.material3.Text("See all") }
             }
         }
+        if (isHomeContinue(catalog.id) && !catalog.readOnly) ContinueShelfHeader(catalog.id, tv = false)
         catalog.statusMessage?.let { message ->
             androidx.compose.material3.Text(message, style = VortXTheme.type.label,
                 modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
@@ -267,6 +270,7 @@ fun PosterRail(
                         }
                     }
                     val continueWatching = isHomeContinue(catalog.id)
+                    val card = if (continueWatching && !catalog.readOnly) continueCard(item, tv = false) else null
                     val movieFocus = rememberMovieFocus(item, inCatalog = releaseDay == null && !continueWatching && !catalog.readOnly)
                     RecommendationPoster(item, edits, Modifier.width(geometry.cardWidth.dp)) {
                         PosterCard(
@@ -292,6 +296,7 @@ fun PosterRail(
                             art = {
                                 if (releaseDay != null || catalog.id == HOME_RECENT_ID) HomeHistoryArt(item)
                                 else if (item.serverTitleOnly) DefaultPosterArt(item.name)
+                                else if (card != null) ContinueShelfArt(item, card) { CinemaLandscapeArt(item, showStatus = false) }
                                 else if (continueWatching) CinemaLandscapeArt(item)
                                 else PosterArt(item.poster, item.name, id = item.id, type = item.type.id,
                                     fallbackUrl = item.background, fallbackIMDb = item.imdbRating)
@@ -300,9 +305,12 @@ fun PosterRail(
                             cinema = true,
                             landscape = true.takeIf { continueWatching },
                             reserveLabelSpace = continueWatching,
+                            showLabels = card?.options?.labels,
+                            description = card?.notes,
                             // The policy width is the artwork/card width. Keep the inter-card rhythm in the
                             // LazyRow arrangement so the measured card never loses pixels to an end inset.
-                            modifier = Modifier.width(geometry.cardWidth.dp).then(movieFocus?.modifier ?: Modifier),
+                            modifier = Modifier.width(geometry.cardWidth.dp).then(movieFocus?.modifier ?: Modifier)
+                                .then(if (card != null) Modifier.semantics { contentDescription = card.accessibleName } else Modifier),
                         )
                     }
                 }

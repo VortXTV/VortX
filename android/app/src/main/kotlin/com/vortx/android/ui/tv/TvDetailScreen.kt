@@ -1208,7 +1208,13 @@ private fun TvDetailContent(
                 initialFocus.record(runCatching { sourcesFocus.requestFocus() }.getOrDefault(false))
             }
         }
-    } else LaunchedEffect(detail.id, watchEnabled) {
+    } else LaunchedEffect(detail.id, watchEnabled, selectedEpisodeId) {
+        if (viewModel.takeContinueSourceChoice(detail, selectedEpisodeId)) {
+            initialFocus.viewerActed()
+            val focused = runCatching { sourcesFocus.requestFocus() }.getOrDefault(false)
+            initialFocus.record(focused)
+            if (focused) return@LaunchedEffect
+        }
         delay(140)
         if (focusRestoreEpisodeId != null) return@LaunchedEffect
         val target = initialFocus.next(watchEnabled) ?: return@LaunchedEffect

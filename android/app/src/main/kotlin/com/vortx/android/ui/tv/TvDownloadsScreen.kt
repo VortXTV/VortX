@@ -32,6 +32,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import com.vortx.android.R
+import com.vortx.android.ui.library.OfflineButton
+import com.vortx.android.ui.library.OfflineDeleteAction
+import com.vortx.android.ui.library.OfflineHome
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.focusRequester
@@ -78,11 +83,8 @@ import kotlinx.coroutines.launch
 /// movie is a standalone row) with the same per-state action set (Play a finished item, Pause an in-flight one,
 /// Resume a paused or failed one, Delete anything).
 ///
-/// Device-local, not per-profile by design: a download is a physical file on ONE device plus a row in a local
-/// index that is NEVER account-synced and NEVER written into a `libraryItem` document (see
-/// [com.vortx.android.model.DownloadRecord]). There is no profile field to filter on, so this shows the whole
-/// device list exactly as the phone screen does -- honoring the per-profile invariant by the store's own design
-/// (nothing here can leak one profile's activity into another's account).
+/// The index stays on this device. A saved player file or server original also requires
+/// its viewer grant, even after a restart.
 ///
 /// [onPlay] hands a resolved local [Playable] up to the shell's player slot, the same slot a streamed source
 /// resolves into, so offline playback reuses the shared [com.vortx.android.player.PlayerScreen].
@@ -100,9 +102,12 @@ fun TvDownloadsScreen(
     val privatePlay = rememberPrivateDownloadPlayback(partyRoom, onPlay) { playGeneration++ }
     val library = com.vortx.android.downloads.visibleDownloads()
     val records = library.orEmpty()
-    val planner = rememberOfflinePlanner(records)
+    var offline by remember(library != null, com.vortx.android.player.PlaybackOwnerEpoch.capture()) {
+        mutableStateOf(records.none { it.state != DownloadState.COMPLETED })
+    }
+    val planner = rememberOfflinePlanner(records, offline)
     val groups = planner.plan.groups
-    val totalSize = remember(records) { DownloadStore.formattedTotalSize(records) }
+    val totalSize = remember(records, offline) { if (offline) "" else DownloadStore.formattedTotalSize(records) }
     val colors = VortXTheme.colors
     var showLinkSheet by remember { mutableStateOf(false) }
 
@@ -115,20 +120,24 @@ fun TvDownloadsScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
             ) {
-                Text("Downloads", style = VortXTheme.type.screenTitle)
+                Text(if (offline) stringResource(R.string.offline_title) else "Downloads", style = VortXTheme.type.screenTitle)
+                if (!offline && library != null) OfflineButton(stringResource(R.string.offline_title), true) { offline = true }
                 Spacer(Modifier.weight(1f))
                 // Ad-hoc "Play a link": the couch entry to play a direct/debrid stream URL pasted from a phone.
                 TvFilterChip(label = "Play a link", selected = false, onClick = {
                     playGeneration++
                     showLinkSheet = true
                 })
-                if (records.isNotEmpty()) {
+                if (!offline && records.isNotEmpty()) {
                     Text(totalSize, style = VortXTheme.type.label.copy(color = colors.textTertiary))
                 }
             }
 
             if (library == null) {
                 TvEmpty(com.vortx.android.downloads.DOWNLOADS_PROFILE_NOTICE)
+            } else if (offline) {
+                OfflineHome(planner, true, { !showLinkSheet && offline }, openPublic, privatePlay,
+                    manage = { offline = false }, modifier = Modifier.padding(horizontal = TvDimens.edge))
             } else if (records.isEmpty()) {
                 TvEmpty("Titles you download for offline viewing appear here.")
             } else {
@@ -409,8 +418,9 @@ private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playa
                     PrivatePlaybackAction(tv = true, enabled = true) { privatePlay(record) }
                 }
                 DownloadReplacementAction(record, tv = true)
-                // cancel() IS the delete action: it stops any transfer, removes the row, and frees the queue slot.
-                TvFilterChip(
+                if (record.remoteURL == com.vortx.android.downloads.OfflineSource.MARKER) {
+                    OfflineDeleteAction(record, record.displayTitle, tv = true)
+                } else TvFilterChip(
                     label = "Delete",
                     selected = false,
                     onClick = { DownloadManager.cancel(record.id) },

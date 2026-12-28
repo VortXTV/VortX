@@ -1,7 +1,10 @@
 import { desktopMovieCoverage } from "./movieCoverage";
 import type { StartAdvisory } from "./contentAdvisories";
+import { mountUpNext } from "./upNextView";
+import type { UpNext } from "./upNext";
 import type { PlayerBrowse } from "./playerBrowse";
-import { showPostPlay } from "./postPlayView";
+import { endPanel, showPostPlay } from "./postPlayView";
+import { onSessionAuthority } from "./vault";
 import { mountPlayerBrowser } from "./playerBrowseView";
 import { mountActionBar, playerPanelBack } from "./playerActions";
 import { mountShortcuts } from "./playbackShortcuts";
@@ -70,6 +73,7 @@ export interface NativePlayOptions {
   checkedFile?: CheckedTorrentFile;
   onSourceStart?: (outcome: "started" | "desktop") => void;
   onNextEpisode?: (isCurrent: () => boolean) => void;
+  upNext?: UpNext;
 }
 
 const SEEK_STEP_SECONDS = 10;
@@ -98,6 +102,7 @@ let shortcutLauncher: (() => HTMLElement | null) | undefined;
 let gamepadHandler: ((event: ControllerInputEvent) => boolean) | null = null;
 let browser: ReturnType<typeof mountPlayerBrowser> | undefined;
 let postPlay: ReturnType<typeof showPostPlay>;
+let upcoming: ReturnType<typeof mountUpNext> | undefined;
 
 // The bridge has already stopped. Retire the remaining controls on a route or player replacement.
 export function retireNativePostPlay() { postPlay?.dismiss(false); }
@@ -123,7 +128,7 @@ export function dismissNativeBrowser() {
   if (postPlay?.dismiss()) return true;
   if (problem?.back()) return true;
   if (info) { info.back(); return true; }
-  return controlsMenu?.dismiss() || browser?.back() || !!dismissAdvisory?.();
+  return controlsMenu?.dismiss() || browser?.back() || upcoming?.dismiss() || !!dismissAdvisory?.();
 }
 
 /** A different handler for every started file, even when the same overlay is reused. */
@@ -341,6 +346,8 @@ function teardown(keepProblem = false): void {
   dismissAdvisory?.();
   dismissAdvisory = undefined;
   retireNativePostPlay();
+  upcoming?.dispose();
+  upcoming = undefined;
   if (!keepProblem) retireNativeProblem();
   replay?.dispose();
   replay = undefined;
@@ -407,6 +414,7 @@ export async function closeNative(): Promise<void> {
 
 async function togglePause(host: HTMLElement, current: () => boolean): Promise<void> {
   paused = !paused;
+  upcoming?.refresh();
   problem?.sample();
   await setNativePaused(paused);
   if (!current()) return;
@@ -455,7 +463,7 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
     const button = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-native-action]");
     const action = button?.dataset.nativeAction;
     if (action === "close") {
-      if (!panelOpen() || !dismissNativeBrowser()) void closeNative();
+      if (panelOpen() ? !dismissNativeBrowser() : !upcoming?.dismiss()) void closeNative();
     } else if (!current()) return;
     else if (action === "info") showInfo(button ?? undefined);
     else if (action === "pause") void togglePause(host, current);
@@ -475,6 +483,7 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
     renderTime(host);
     renderClock(host);
     scheduleClock(host);
+    upcoming?.refresh();
   });
   // The native bridge takes relative deltas. Submit the entire hold in one call on release.
   const keyboardShortcutKey = playerShortcuts();
@@ -507,6 +516,11 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
     });
   document.addEventListener("keyup", release);
   document.addEventListener("focusin", cancel);
+  const refreshPrompt = () => { if (mounted()) upcoming?.refresh(); };
+  const offAuthority = onSessionAuthority(refreshPrompt);
+  document.addEventListener("visibilitychange", refreshPrompt);
+  globalThis.window?.addEventListener?.("vortx:profile-changed", refreshPrompt);
+  globalThis.window?.addEventListener?.("storage", refreshPrompt);
   document.addEventListener("visibilitychange", cancel);
   globalThis.addEventListener?.("blur", cancel);
   globalThis.addEventListener?.("pagehide", cancel);
@@ -515,6 +529,10 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
     cancel();
     document.removeEventListener("keyup", release);
     document.removeEventListener("focusin", cancel);
+    offAuthority();
+    document.removeEventListener("visibilitychange", refreshPrompt);
+    globalThis.window?.removeEventListener?.("vortx:profile-changed", refreshPrompt);
+    globalThis.window?.removeEventListener?.("storage", refreshPrompt);
     document.removeEventListener("visibilitychange", cancel);
     globalThis.removeEventListener?.("blur", cancel);
     globalThis.removeEventListener?.("pagehide", cancel);
@@ -533,6 +551,12 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
       event.preventDefault();
       event.stopImmediatePropagation();
       if (!event.repeat) dismissNativeBrowser();
+      return;
+    }
+    if (!panelOpen() && upcoming?.key(event, event.target instanceof HTMLElement &&
+        !!event.target.closest(".native-transport"))) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
       return;
     }
     if (problem?.key(event) || controlsMenu?.key(event) || info?.key(event) || (!info && browser?.key(event))) {
@@ -562,7 +586,7 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
     switch (shortcut) {
       case "Escape":
         event.stopImmediatePropagation();
-        if (!dismissAdvisory?.()) void closeNative();
+        if (!upcoming?.dismiss() && !dismissAdvisory?.()) void closeNative();
         break;
       case "Space":
       case "k":
@@ -633,6 +657,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const advanceTo = (start: (current: () => boolean) => void) => {
     if (!canAdvance()) return;
     requestedNext = true;
+    upcoming?.clear();
     seasonFiles?.dispose();
     replay?.dispose();
     scenes?.dispose();
@@ -648,6 +673,11 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   let seekRevision = 0;
   let seeksPending = 0;
   let previousSample: number | undefined;
+  let episodeClock: typeof position = null;
+  let stayHere = false;
+  let atEnd = false;
+  const ownsEnd = () => session === nextGeneration && el("player") === host && host.isConnected &&
+    admitted() && playbackCurrent?.("afterStop") === true && options.canControl?.() !== false;
   let observed = false;
   function reportStart(outcome: "started" | "desktop") {
     if (observed || options.live || !options.onSourceStart || !current() || options.canControl?.() === false) return;
@@ -663,6 +693,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     nearEnd = null;
     coverage?.interrupt();
     seekRevision++;
+    episodeClock = null;
+    upcoming?.clear();
     info?.update(nativeInfo());
     transferTime = undefined;
     previousSample = undefined;
@@ -762,6 +794,32 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const infoButton = host.querySelector<HTMLElement>('[data-native-action="info"]');
   if (infoButton) infoButton.hidden = false;
   controlsMenu.ready();
+  if (options.upNext && options.onNextEpisode && !options.live && item?.type === "series") {
+    const prompt = options.upNext;
+    upcoming = mountUpNext(host, prompt, {
+      desktop: true,
+      clock: () => {
+        if (!episodeClock || seeksPending || document.hidden) return null;
+        const { seconds, duration } = episodeClock;
+        if (atEnd) return ownsEnd() ? { position: duration, duration, paused: false, ended: true } : null;
+        return canControl() && (!stayHere || upcoming?.held()) ? { position: seconds, duration, paused } : null;
+      },
+      hold: keepWarm => {
+        stayHere = true;
+        if (atEnd && keepWarm === undefined) postPlay?.dismiss();
+      },
+      restore: () => {
+        if (!canControl()) return;
+        revealChrome(host);
+        host.querySelector<HTMLElement>('[data-native-action="pause"]')?.focus();
+      },
+      advance: choose => {
+        if (atEnd) postPlay?.dismiss(false);
+        if (choose) advanceTo(alive => prompt.choose(alive));
+        else advance();
+      },
+    });
+  }
   const tools = item && replayId && !options.live && (replayType === "movie" || replayType === "series")
     ? captureNativeReplay() : undefined;
   if (tools && item) replay = nativeReplay(host.querySelector<HTMLElement>(".pa-native")!, tools,
@@ -805,6 +863,10 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       controlsMenu.navigate(move, repeat);
       return true;
     }
+    if (upcoming?.visible() && !repeat && action === "moveUp" && host.querySelector(".native-transport")?.contains(document.activeElement)) {
+      host.querySelector<HTMLElement>("#up-next-stay")?.focus();
+      return true;
+    }
     if (!repeat && action === "info") { showInfo(); return true; }
     if (!repeat && action === "sources" && browser) return browser.open("sources", true);
     if (!repeat && action === "moveDown" && browser &&
@@ -812,12 +874,12 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     const seek = action === "seekBack" || action === "seekForward";
     if (repeat && !move && !seek) return false;
     if (move || action === "select") {
-      const buttons = Array.from(host.querySelectorAll<HTMLButtonElement>("button[data-native-action], .native-transport #pl-sources"))
+      const buttons = Array.from(host.querySelectorAll<HTMLButtonElement>("button[data-native-action], .native-transport #pl-sources, .up-next-actions button"))
         .filter(button => !button.disabled && !button.closest("[hidden], [inert]"));
       const pause = buttons.find(button => button.dataset.nativeAction === "pause");
       if (!pause) return false;
       const hidden = host.querySelector<HTMLElement>(".native-transport")?.style.opacity === "0";
-      const index = hidden ? -1 : buttons.findIndex(button => button === document.activeElement);
+      const index = hidden && !document.activeElement?.closest(".up-next-actions") ? -1 : buttons.findIndex(button => button === document.activeElement);
       revealChrome(host);
       if (index < 0) pause.focus();
       else if (move) buttons[index + move]?.focus();
@@ -852,6 +914,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     if (retired || mine !== session) return false;
     if (current() && (requestedNext || options.canControl?.() !== false)) return true;
     retired = true;
+    upcoming?.dispose();
+    upcoming = undefined;
     dismissAdvisory?.();
     seasonFiles?.dispose();
     replay?.dispose();
@@ -869,6 +933,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     position = { seconds: progress.positionMs / 1000, duration: progress.durationMs / 1000 };
     renderTime(host);
     if (!sessionBound || requestedNext) return;
+    episodeClock = position;
+    upcoming?.refresh();
     // A launch or saved position alone says nothing about actual progress.
     const advanced = previousSample !== undefined && position.seconds > previousSample;
     if (advanced) reportStart("started");
@@ -900,6 +966,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     nearEnd = null;
     coverage?.interrupt();
     if (++misses === 2) {
+      episodeClock = null;
+      upcoming?.clear();
       problem?.sample();
       setStatus(host, "Playback status unavailable. You can still use the controls or go back.");
       revealChrome(host);
@@ -958,28 +1026,20 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     }
     const offer = finished && !requestedNext && !options.live && !options.onNextEpisode && browse?.postPlay &&
       !document.hidden && !browser?.panel() && !controlsMenu?.active() && !info && !problem?.panel();
-    const stopped = closeNative();
-    // A manual Next may still be fetching. Only this session's natural end carries it over.
-    if (status.reason === "eof") nextGeneration = session;
-    if (finished && !requestedNext && options.onNextEpisode) void stopped.then(advance);
-    if (offer && browse) void stopped.then(() => {
-      // Wait for transport teardown without holding the host. A replacement play, bridge or viewer wins.
-      if (!current() || options.canControl?.() === false || !browse.current()) return;
-      const ownsEnd = () => session === nextGeneration && el("player") === host && host.isConnected &&
-        admitted() && playbackCurrent?.("afterStop") === true && options.canControl?.() !== false;
-      const hide = (restore: boolean) => {
-        postPlay = undefined;
-        gamepadHandler = null;
-        removeKeyHandler();
-        if (host.childNodes.length) return;
-        host.classList.add("hidden");
-        host.setAttribute("aria-hidden", "true");
-        if (restore && ownsEnd() && browse.current() && launcher instanceof HTMLElement && launcher.isConnected)
-          launcher.focus({ preventScroll: true });
-      };
-      host.classList.remove("hidden");
-      host.setAttribute("aria-hidden", "false");
-      postPlay = showPostPlay(host, browse, ownsEnd, hide);
+    const automatic = finished && !requestedNext && options.onNextEpisode && !stayHere && !paused &&
+      (options.upNext?.automatic() ?? true);
+    const hide = (restore: boolean) => {
+      postPlay = undefined;
+      gamepadHandler = null;
+      removeKeyHandler();
+      if (host.childNodes.length) return;
+      host.classList.add("hidden");
+      host.setAttribute("aria-hidden", "true");
+      if (restore && ownsEnd() && (!browse || browse.current()) && launcher instanceof HTMLElement && launcher.isConnected)
+        launcher.focus({ preventScroll: true });
+    };
+    const present = (panel: typeof postPlay) => {
+      postPlay = panel;
       if (!postPlay) return hide(false);
       gamepadHandler = postPlay.gamepad;
       keyHandler = event => {
@@ -988,6 +1048,35 @@ export async function playNative(stream: Stream, title: string, options: NativeP
         event.stopImmediatePropagation();
       };
       document.addEventListener("keydown", keyHandler, true);
+    };
+    // Release the file and its monitor immediately. Keep the same three buttons
+    // for manual playback or a pointer press spanning the final native sample.
+    if (finished && !automatic && !requestedNext && !paused && !document.hidden && !panelOpen() &&
+        upcoming?.visible() && upcoming.refresh()) {
+      const card = upcoming;
+      upcoming = undefined;
+      atEnd = true;
+      nextGeneration = ++session;
+      teardown();
+      void stopTorrent();
+      for (const node of Array.from(host.childNodes)) if (node !== card.root) node.remove();
+      if (!card.refresh()) { card.dispose(); card.root.remove(); return hide(false); }
+      card.root.setAttribute("role", "dialog");
+      card.root.setAttribute("aria-modal", "true");
+      return present(endPanel(host, card.root, card.buttons, restore => { card.dispose(); hide(restore); }));
+    }
+    const stopped = closeNative();
+    // A manual Next may still be fetching. Only this session's natural end carries it over.
+    if (status.reason === "eof") nextGeneration = session;
+    if (automatic) void stopped.then(() => {
+      if (options.upNext?.automatic() ?? true) advance();
+    });
+    if (offer && browse) void stopped.then(() => {
+      // Wait for transport teardown without holding the host. A replacement play, bridge or viewer wins.
+      if (!current() || options.canControl?.() === false || !browse.current()) return;
+      host.classList.remove("hidden");
+      host.setAttribute("aria-hidden", "false");
+      present(showPostPlay(host, browse, ownsEnd, hide));
     });
   };
   // The existing single-flight monitor owns all native samples, even when the panel is open.

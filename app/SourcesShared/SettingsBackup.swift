@@ -225,6 +225,7 @@ enum SettingsBackup {
         "vortx.audio.savedPreset.",
         "vortx.preferAddonSDH.",
         "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
+        "vortx.local.episodeEnd.v1.",
         // Per-profile Live TV favourites, recent channels and reminders (LiveTVPreferences), `<list>.<profile id>`.
         // Device-local until they have a synced per-profile record; the account boundary forgets them with the
         // rest of this device's playback memory.

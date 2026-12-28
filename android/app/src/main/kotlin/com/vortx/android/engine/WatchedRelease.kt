@@ -4,11 +4,27 @@ import com.vortx.android.debrid.DebridFileSelection
 import com.vortx.android.debrid.DebridResolver
 import com.vortx.android.debrid.ProviderRenewal
 import com.vortx.android.model.Episode
+import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.usenet.UsenetReleaseMemory
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+/** Keep opaque providers usable. Reject a contradictory or malformed structured ID
+ * before an unattended lookup, including a resume that never shows the Detail page. */
+internal fun MetaDetail.automaticEpisode(videoId: String?): Episode? {
+    val row = serverEpisode(videoId)
+    if (row != null) return row.takeUnless { it.shuffleBlocked ||
+        ':' in it.id && it.id != "$id:${it.season}:${it.episode}" }
+    // A single absolute episode number is also used for one-season catalogues.
+    if (type != com.vortx.android.model.MediaType.SERIES || hasEpisodeChoices ||
+        id.isBlank() || videoId == null || !videoId.startsWith("$id:")) return null
+    val absolute = videos.singleOrNull { it.id == videoId } ?: return null
+    return absolute.takeIf { !it.shuffleBlocked && it.hasExplicitSeason && it.hasExplicitEpisode &&
+        it.season == 1 && videos.none { peer -> peer.season > 1 } && it.episode > 0 && it.id == "$id:${it.episode}" &&
+        videos.count { peer -> peer.season == 1 && peer.episode == it.episode } == 1 }
+}
 
 /** A title's successor comes from episode coordinates, never the order of history writes. */
 internal fun automaticSuccessor(videos: List<Episode>, from: String, nowMs: Long = System.currentTimeMillis()): Episode? {

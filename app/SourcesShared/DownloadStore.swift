@@ -479,8 +479,18 @@ final class DownloadStore: ObservableObject {
     /// Remove a record AND its on-disk file. The caller (DownloadManager) is responsible for cancelling
     /// any live URLSession task first.
     func remove(id: UUID) {
+        remove(id: id, requiringFile: nil)
+    }
+
+    /// A confirmed deletion from Offline never drains the download queue. Keep the row on a
+    /// storage failure and refuse stale or ambiguous file selections.
+    func remove(id: UUID, requiringFile expected: URL?) {
         guard let idx = records.firstIndex(where: { $0.id == id }) else { return }
         let record = records[idx]
+        if let expected {
+            guard record.state == .completed, records.lastIndex(where: { $0.id == id }) == idx,
+                  validatedPlaybackURL(for: record) == expected else { return }
+        }
         if record.isHLSPackage {
             // An invalid index row can still be removed without unlinking an unowned asset.
             #if os(iOS)
@@ -507,6 +517,7 @@ final class DownloadStore: ObservableObject {
             try? fileManager.removeItem(at: url)
             #endif
         }
+        if let expected, fileManager.fileExists(atPath: expected.path) { return }
         #if os(iOS) || os(macOS)
         DownloadSubtitleFile.removeDownload(id, in: DownloadSubtitleFile.applicationSupport)
         #endif
@@ -546,7 +557,7 @@ final class DownloadStore: ObservableObject {
         }
     }
 
-    private func packageBytes(_ record: DownloadRecord) -> Int64? {
+    func packageBytes(_ record: DownloadRecord) -> Int64? {
         guard record.state == .completed, let item = packageSizes[record.id],
               item.addedAt == record.addedAt, item.path == record.hlsRelativePath else { return nil }
         return item.size.logicalBytes
@@ -667,6 +678,17 @@ struct AppleDownloadedPlayback {
     private let isKids: Bool
     private let owner: PlaybackMutationTarget
     private var offlineInitialMount: DownloadedContinueWatchingInitialMount?
+    private(set) var offlineViewer: OfflineViewer?
+    private var savedSource: ServerSavedOriginal?
+    private var offlineFileStamp: OfflineFileStamp?
+
+    @MainActor func forOfflineViewer(_ viewer: OfflineViewer, source: ServerSavedOriginal? = nil) -> Self {
+        var copy = self
+        copy.offlineViewer = viewer
+        copy.savedSource = source
+        if source == nil { copy.offlineFileStamp = OfflineFileStamp(url, record: record) }
+        return copy
+    }
 
     @MainActor init(record: DownloadRecord, url: URL) {
         self.record = record
@@ -677,9 +699,16 @@ struct AppleDownloadedPlayback {
     }
 
     @MainActor func ownsCurrentContext(core: CoreBridge) -> Bool {
-        DownloadStore.shared.permitsLibrary && profileID == ProfileStore.shared.activeID
+        offlineViewer?.currentlyAdmitted != false && DownloadStore.shared.permitsLibrary && profileID == ProfileStore.shared.activeID
             && isKids == (ProfileStore.shared.active?.isKids == true)
             && owner.stillOwnsCurrentContext(core: core)
+    }
+
+    @MainActor func offlineSuccessor(_ next: Self?) -> Self? {
+        guard let offlineViewer else { return next }
+        guard offlineViewer.currentlyAdmitted, savedSource == nil, let next,
+              offlineViewer.includes(next.record) else { return nil }
+        return next.forOfflineViewer(offlineViewer)
     }
 
     @MainActor func requiringConfirmedOfflineAtInitialMount() -> Self {
@@ -697,9 +726,20 @@ struct AppleDownloadedPlayback {
     }
 
     @MainActor func revalidated() -> Self? {
-        guard ownsCurrentContext(core: CoreBridge.shared),
-              var current = DownloadStore.shared.playableDownload(id: record.id, expected: record.playbackMeta)
+        guard ownsCurrentContext(core: CoreBridge.shared) else { return nil }
+        if let savedSource {
+            guard let offlineViewer, savedSource.offlineRecord == record,
+                  OfflineLibrary.shared.open(savedSource, viewer: offlineViewer) == url else { return nil }
+            return self
+        }
+        guard var current = DownloadStore.shared.playableDownload(id: record.id, expected: record.playbackMeta)
         else { return nil }
+        if let offlineViewer {
+            guard current.record == record, current.url == url,
+                  let offlineFileStamp, OfflineFileStamp(url, record: record) == offlineFileStamp else { return nil }
+            current.offlineViewer = offlineViewer
+            current.offlineFileStamp = offlineFileStamp
+        }
         if let seasonRollover {
             guard DownloadStore.shared.stillAdmitsSeasonRollover(seasonRollover, candidate: current.record) else { return nil }
             current.seasonRollover = seasonRollover
@@ -727,7 +767,8 @@ struct AppleDownloadedPlayback {
             resume = ProfileStore.shared.resumeOffset(for: meta)
         }
         guard !Task.isCancelled, let final = current.revalidated() else { return nil }
-        if refreshSeasonBoundary, let season = final.record.season, season > 0,
+        if let duration = final.savedSource?.offlineDuration, resume >= duration { return (final, 0) }
+        if refreshSeasonBoundary, final.offlineViewer == nil, let season = final.record.season, season > 0,
            let episode = final.record.episode, episode > 0 {
             // Warm the reachable season finale even when the viewer starts on an earlier episode.
             DownloadStore.shared.refreshSeasonBoundaries(libraryID: meta.libraryId, type: meta.type,

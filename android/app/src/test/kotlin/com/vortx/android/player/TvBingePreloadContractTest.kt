@@ -92,10 +92,16 @@ class TvBingePreloadContractTest {
 
     @Test
     fun `TV keeps a pending preload through natural end until the acknowledged switch can claim it`() {
-        val ended = source("ui/tv/TvApp.kt").substringAfter("onEnded = {").substringBefore("onSourceFailed =")
-        assertTrue(ended.windowed("nextEpisode()".length).count { it == "nextEpisode()" } == 1)
-        val accepted = ended.substringAfter("if (next != null) {").substringBefore("} else")
-        assertTrue(accepted.contains("++episodeHandoffSequence, next, automatic = true"))
+        val app = source("ui/tv/TvApp.kt")
+        val ended = app.substringAfter("onEnded = {").substringBefore("onSourceFailed =")
+        assertTrue(ended.contains("val next = episodeEnd.next()"))
+        assertTrue(ended.contains("if (next != null) upNext = next"))
+        assertFalse(ended.contains("PlayerEpisodeHandoffRequest(") || ended.contains("cancelPreload()"))
+        val accepted = app.substringAfter("upNext?.let { next ->").substringBefore("if (manualSourcePick &&")
+        assertTrue(accepted.contains("episodeEnd.accepts(next)"))
+        assertTrue(accepted.contains("++episodeHandoffSequence, next, automatic"))
+        assertTrue(accepted.contains("onAutoAdvance = { requestNext(automatic = true) }"))
+        assertTrue(accepted.contains("onPlayNow = { requestNext(automatic = false) }"))
         assertTrue(accepted.contains("episodeHandoffRequest = PlayerEpisodeHandoffRequest("))
         assertFalse(accepted.contains("cancelPreload()") || accepted.contains("preloadTaskOwner.cancel()"))
         assertTrue(ended.contains("exitPlayer()"))

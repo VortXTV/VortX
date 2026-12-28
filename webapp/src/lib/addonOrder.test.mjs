@@ -2506,6 +2506,26 @@ for (const preparing of [false, true]) {
   });
 }
 
+for (const preparation of ["cold", "pending", "matched", "warm"]) {
+  test("Choose source keeps all installations when the next episode is " + preparation, async () => {
+    const play = await watchFirstEpisode();
+    assert.equal(play.upNext.read().code, "S1E2");
+    wait("alpha", "bravo", "charlie");
+    try {
+      if (preparation !== "cold") { play.onPrepareNextEpisode(); await tick(); }
+      if (preparation === "warm") await finish("alpha", "bravo", "charlie");
+      if (preparation === "matched") await finish("alpha");
+      play.upNext.choose();
+      await tick();
+    } finally { await finish("alpha", "bravo", "charlie"); }
+    await tick();
+    assert.equal(episodePlays.length, 1);
+    assert.deepEqual(streamHosts().sort(), ["alpha", "bravo", "charlie"]);
+    assert.deepEqual(host.querySelectorAll(".stream").map(row =>
+      base.findIndex(el => el.transportUrl === row.dataset.base)), [0, 1, 2]);
+  });
+}
+
 async function watchFirstEpisode(providers = base) {
   globalThis.episodePlays = [];
   streamReply = id => Response.json({ streams: [direct(id, 1)] });

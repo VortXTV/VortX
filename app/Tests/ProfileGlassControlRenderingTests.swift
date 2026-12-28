@@ -121,14 +121,15 @@ enum ProfileGlassControlRenderingTests {
         }
     }
 
-    // The title can truncate. Both actions must fit at their natural width
+    // The title can truncate. All actions must fit at their natural width
     // and take a single click, even near the edges of the visible glass.
     private static func checkUpNext() {
-        final class Taps { var credits = 0, play = 0 }
+        final class Taps { var credits = 0, play = 0, source = 0 }
         for width in [272, 327, 480] {
             let taps = Taps()
             let card = PlayerUpNextCard(
-                nextEpisodeLabel: "S3 E12 · The long journey back to the station", creditSeconds: 12, upNextRemaining: nil,
+                details: AnyView(Text("S3 E12 · The long journey back to the station").lineLimit(1)),
+                compact: false, chooseSource: { taps.source += 1 },
                 watchCredits: { taps.credits += 1 }, goToNextEpisode: { taps.play += 1 })
                 .frame(width: CGFloat(width), height: 210, alignment: .bottom)
                 .environment(\.locale, Locale(identifier: "en_US"))
@@ -142,6 +143,9 @@ enum ProfileGlassControlRenderingTests {
             defer { panel.orderOut(nil) }
             panel.contentView?.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            click(panel, x: width < 480 ? width - 90 : width - 325, y: width < 480 ? 88 : 35)
+            check(taps.source == 1 && taps.credits == 0 && taps.play == 0,
+                  "Choose Source at \(width) should fire alone")
             for (index, offset) in [0, -30, 30].enumerated() {
                 click(panel, x: width - 184 + offset, y: 35)
                 check(taps.credits == index + 1 && taps.play == index,

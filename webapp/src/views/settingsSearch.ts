@@ -44,6 +44,7 @@ const aliases: Record<string, string> = {
   "set-time-label": "remaining duration ends at",
   "set-hold-speed": "playback speed",
   "toggle-bad-source-auto-retry": "automatic retry failed bad source fallback stall recovery",
+  "up-next": "up next episode prompt choose source watch credits",
   "toggle-post-play": "after credits next movie collection series finale similar titles recommendations",
   "toggle-still-watching": "idle binge",
   "toggle-cinema-intro": "preshow pre-show film movie cards certificate rating trivia facts trailer preview",
@@ -67,7 +68,7 @@ const localProfile = new Set([
   "toggle-alerts", "alert-cap", "alert-quiet", "alert-from", "alert-until",
   "playback-shortcuts", "playback-check", "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "badge-layout", "caption-style",
   "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio",
-  "toggle-post-play", "toggle-auto-intros", "toggle-auto-recaps", "set-intro-prompt", "toggle-focus-lookup",
+  "up-next", "toggle-post-play", "toggle-auto-intros", "toggle-auto-recaps", "set-intro-prompt", "toggle-focus-lookup",
   "hide-recaps", "hide-fillers", "reset-episode-choices",
 ]);
 const shared = new Set([

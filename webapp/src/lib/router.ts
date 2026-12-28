@@ -30,6 +30,7 @@ export type Route =
     }
   | { name: "addons" }
   | { name: "library" }
+  | { name: "offline" }
   | { name: "live" }
   | { name: "settings" }
   | { name: "login" }
@@ -73,6 +74,8 @@ function parseHash(rawHash: string): Route {
       return { name: "addons" };
     case "library":
       return { name: "library" };
+    case "offline":
+      return { name: "offline" };
     case "live":
       return { name: "live" };
     case "settings":
@@ -147,6 +150,8 @@ export function hashFor(route: Route): string {
       return "#/addons";
     case "library":
       return "#/library";
+    case "offline":
+      return "#/offline";
     case "live":
       return "#/live";
     case "settings":

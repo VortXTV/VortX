@@ -110,6 +110,7 @@ class ContinueWatchingAdmission internal constructor(
     internal val downloadedResumeOwner: PlaybackOwnerToken? = null,
     internal val renderedDownloadId: String? = null,
     internal val peerTarget: com.vortx.android.downloads.PeerReselection? = null,
+    internal val sourceChoice: MetaItem? = null,
     private val acceptsPosition: () -> Boolean = { true },
     private val acceptsCapture: () -> Boolean,
 ) {

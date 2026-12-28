@@ -187,6 +187,12 @@ class HomeRailPreferences private constructor(context: Context) {
         persist = { key, value -> layoutFile.edit().putString(key, value).apply() },
     )
 
+    internal val continueShelf = ContinueShelfStore(
+        current = homeLayout::owner,
+        readText = { try { layoutFile.getString(it, null) } catch (_: ClassCastException) { null } },
+        write = { key, value -> layoutFile.edit().putString(key, value).apply() },
+    )
+
     /** Only a fresh, still unreachable profile may be staged here. Existing Home edits use HomeLayoutStore. */
     internal fun createWithLayout(
         account: String, draft: UserProfile,

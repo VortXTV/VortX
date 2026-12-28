@@ -320,6 +320,7 @@ internal fun PlayerChrome(
     onSelectOwnSubtitleFile: (ViewerSubtitleFile.Result.Loaded) -> Unit = {},
     onAddSubtitleFile: (() -> Unit)? = null,
     downloadCaptions: DownloadCaptionActions? = null,
+    offlineSave: SheetOption? = null,
     seasonCaptions: SeasonCaptionActions? = null,
     /// Pool IO/timing belongs to the player host's source/account/profile lifetime, not a sheet.
     pooledSubtitles: List<SubtitlePoolClient.PooledSubtitle> = emptyList(),
@@ -1481,6 +1482,7 @@ internal fun PlayerChrome(
                 val conversion = jellyfinVideo?.current()
                 val moreOptions = buildList {
                     if (problem != null) add(problemOption(problem))
+                    if (offlineSave != null) add(offlineSave)
                     if (jellyfinVideo != null && conversion != null) {
                         add(SheetOption(context.getString(R.string.jf_video_restore), false,
                             detail = context.getString(R.string.jf_video_stop),

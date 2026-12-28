@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.ContinueShelfHeader
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
@@ -56,6 +57,7 @@ internal fun TvHomeCatalogBrowse(
         } else {
             val menu = posterMenuFor(catalog)
             val continueWatching = tvIsContinueWatchingCatalog(catalog)
+            if (continueWatching && !catalog.readOnly) ContinueShelfHeader(catalog.id, tv = true)
             TvBrowseGrid(
                 items = tvHomeItems(catalog.items),
                 emptyHint = catalog.statusMessage ?: "No titles in this catalog yet.",

@@ -25,7 +25,7 @@ struct HomeWatchKey: Hashable, Sendable {
 /// Only the already admitted resume queue is partitioned. Retain the exact card, including
 /// episode, progress and producer-specific fields, and never strand an unfamiliar media type.
 struct HomeContinueSection<Card: HomeWatchCard>: Identifiable {
-    enum Kind: Hashable { case combined, movies, series, other }
+    enum Kind: Hashable { case combined, movies, series, other, unknownTime, unknownActivity, unknownAir }
     let id: Kind
     let items: [Card]
     var title: String {
@@ -34,6 +34,9 @@ struct HomeContinueSection<Card: HomeWatchCard>: Identifiable {
         case .movies: String(localized: "Continue Watching · Movies")
         case .series: String(localized: "Continue Watching · Series")
         case .other: String(localized: "Continue Watching · Other")
+        case .unknownTime: String(localized: "Continue Watching · Time unknown")
+        case .unknownActivity: String(localized: "Continue Watching · Activity unknown")
+        case .unknownAir: String(localized: "Continue Watching · Air date unknown")
         }
     }
 

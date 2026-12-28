@@ -29,6 +29,9 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.LocalContinueShelf
+import com.vortx.android.ui.components.activate
+import com.vortx.android.ui.components.continueActionLabel
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -209,6 +212,7 @@ private fun HomeContent(
     modifier: Modifier,
     liveRow: (@Composable () -> Unit)?,
 ) {
+    val shelf = LocalContinueShelf.current
     val catalogs = genres.catalogs
     val visibleCatalogs = remember(catalogs) { normalizeHomeCatalogs(catalogs) }
     // The hub is not a catalog, so the hero candidate pool is unaffected by it.
@@ -221,7 +225,8 @@ private fun HomeContent(
         ?.let { target -> downloadRecords.singleOrNull(target::matches)?.id }
     // The leading local card can resolve a fresh source even when progress came from another device.
     val heroCanDirectResume = heroCatalog != null && isHomeContinue(heroCatalog.id) && !heroCatalog.readOnly &&
-        initialHero != null && initialHero.continueWatchingUnavailableMessage == null &&
+        initialHero != null && heroCatalog.items.firstOrNull() === initialHero &&
+        initialHero.continueWatchingUnavailableMessage == null &&
         (initialHero.resumeSeconds != null || initialHero.preferredEpisode?.upNext == true || renderedHeroDownload != null)
     val hubShown = collections.isVisible && !hubHidden
     val forYouUi by viewModel.forYouUi.collectAsStateWithLifecycle()
@@ -354,7 +359,9 @@ private fun HomeContent(
                     },
                     // Direct resume remains an affordance only for the leading Continue Watching title.
                     onDirectResume = if (heroCanDirectResume) { item ->
-                        viewModel.localContinueWatchingResume(item, renderedHeroDownload)?.let(onDirectResume)
+                        viewModel.localContinueWatchingResume(item, renderedHeroDownload)?.let {
+                            shelf.activate(it, false, onDirectResume, onItem)
+                        }
                     } else null,
                     directResumeIdentity = initialHero.let(PhoneHeroPolicy::identity).takeIf { heroCanDirectResume },
                 )
@@ -399,7 +406,9 @@ private fun HomeContent(
                                 !genres.accepts(catalog, item) -> Unit
                                 isHomeContinue(catalog.id) && !viewModel.isContinueWatchingTapCurrent(item) -> Unit
                                 isHomeContinue(catalog.id) && catalog.readOnly -> onItem(item)
-                                isHomeContinue(catalog.id) -> viewModel.localContinueWatchingResume(item)?.let(onDirectResume)
+                                isHomeContinue(catalog.id) -> viewModel.localContinueWatchingResume(item)?.let {
+                                    shelf.activate(it, false, onDirectResume, onItem)
+                                }
                                 catalog.id == HOME_RECENT_ID -> onItem(item)
                                 onCatalogItem != null -> onCatalogItem(item)
                                 else -> onItem(item)
@@ -448,6 +457,9 @@ private fun PhoneHeroHeader(
     directResumeIdentity: String?,
 ) {
     val reducedMotion = rememberReducedMotion()
+    val primary = LocalContinueShelf.current?.options?.touch
+    val primaryLabel = if (primary == null || primary == com.vortx.android.home.ContinueAction.PLAY)
+        stringResource(R.string.continue_watching_resume) else continueActionLabel(primary)
     val candidateIds = remember(candidates) { candidates.map(PhoneHeroPolicy::identity) }
     var selectedIdentity by remember { mutableStateOf(candidateIds.firstOrNull()) }
     var selectedIndex by remember { mutableLongStateOf(0L) }
@@ -536,7 +548,7 @@ private fun PhoneHeroHeader(
             )
             .combinedClickable(
                 onClick = { (resumeAction ?: onItem)(item) },
-                onClickLabel = if (resumeAction != null) stringResource(R.string.continue_watching_resume) else null,
+                onClickLabel = if (resumeAction != null) primaryLabel else null,
                 onLongClickLabel = when {
                     resumeAction != null && !canPlayTrailer -> stringResource(R.string.continue_watching_details)
                     canPlayTrailer && resumeAction == null -> stringResource(R.string.card_play_trailer)
@@ -635,7 +647,7 @@ private fun PhoneHeroHeader(
                     onClick = { resume(item) },
                     modifier = Modifier.padding(top = VortXTheme.spacing.sm),
                 ) {
-                    Text(stringResource(R.string.continue_watching_resume))
+                    Text(primaryLabel)
                 }
             }
             if (candidates.size > 1) {

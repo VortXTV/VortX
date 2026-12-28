@@ -25,6 +25,9 @@ import androidx.compose.material3.Text
 import com.vortx.android.ui.components.TraktHomeBadges
 import com.vortx.android.ui.components.showEmptyCatalogContinuation
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.LocalContinueShelf
+import com.vortx.android.ui.components.ContinueShelfHeader
+import com.vortx.android.ui.components.activate
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -172,6 +175,7 @@ fun TvHomeScreen(
                 TraktHomeBadges(viewModel, s.data) {
                     com.vortx.android.ui.components.MovieFocusHome(viewModel, s.data, modifier) { homeModifier ->
                         val recommendations = com.vortx.android.ui.components.LocalHomeRecommendations.current
+                        val shelf = LocalContinueShelf.current
                         TvHomeContent(
                             liveRow = liveRow,
                             genres = genres,
@@ -188,7 +192,9 @@ fun TvHomeScreen(
                             onItem = { item ->
                                 if (item.continueWatchingPermit == null || viewModel.isContinueWatchingTapCurrent(item)) onItem(item)
                             },
-                            onLocalResume = { item -> viewModel.localContinueWatchingResume(item)?.let(onLocalResume) },
+                            onLocalResume = { item ->
+                                viewModel.localContinueWatchingResume(item)?.let { shelf.activate(it, true, onLocalResume, onItem) }
+                            },
                             onRemoveFromContinueWatching = viewModel::removeFromContinueWatching,
                             captureContinueWatchingAdmission = viewModel::captureContinueWatchingAdmission,
                             onLoadRowPage = { genres.page(it, viewModel::loadNextPage) },
@@ -316,6 +322,13 @@ private fun TvHomeContent(
         mutableStateOf<TvHomeFocusRecoveryLease?>(null)
     }
     var hasReceivedFocus by remember(contentOwnerGeneration, catalogLayout) { mutableStateOf(false) }
+    var choosingShelf by remember(contentOwnerGeneration, catalogLayout) { mutableStateOf(false) }
+    fun acceptShelfFocus() {
+        hasReceivedFocus = true
+        choosingShelf = true
+        focusRecovery = null
+        focusGeneration++
+    }
     // Remote CW is already privately enriched behind its immutable source receipt; never send it into
     // the generic identity-only hero cache (including same-title source/account replacements).
     val heroRows = remember(allCatalogs) {
@@ -391,6 +404,7 @@ private fun TvHomeContent(
 
     val heroHeight = (LocalConfiguration.current.screenHeightDp * 0.5f).dp.coerceIn(280.dp, 460.dp)
     fun acceptFocus(rowId: String, item: MetaItem) {
+        choosingShelf = false
         hasReceivedFocus = true
         focusGeneration += 1L
         focusRecovery = null
@@ -460,6 +474,7 @@ private fun TvHomeContent(
                                 onClickItem = if (tvUsesLocalContinueWatchingResume(catalog)) onLocalResume
                                     else { item -> if (genres.accepts(catalog, item)) onItem(item) },
                                 onFocused = { acceptFocus(catalog.id, it) },
+                                onShelfFocus = ::acceptShelfFocus,
                                 onRemoveFromContinueWatching = onRemoveFromContinueWatching,
                                 captureContinueWatchingAdmission = captureContinueWatchingAdmission,
                                 onEndReached = if (catalog.hasNextPage) {
@@ -506,7 +521,7 @@ private fun TvHomeContent(
         focusState = reconciled.state
         focusGeneration += 1L
         val generation = focusGeneration
-        focusRecovery = if (catalogLayout == HomeCatalogLayout.RAILS && returning == null) {
+        focusRecovery = if (!choosingShelf && catalogLayout == HomeCatalogLayout.RAILS && returning == null) {
             reconciled.recovery?.let { TvHomeFocusRecoveryLease(it, generation) }
         } else {
             null
@@ -548,6 +563,7 @@ private fun TvCatalogRow(
     firstCardFocus: FocusRequester?,
     recovery: TvHomeFocusRecovery?,
     recoveryFocus: FocusRequester?,
+    onShelfFocus: () -> Unit = {},
     onRowState: (String, LazyListState) -> Unit = { _, _ -> },
     onRowDisposed: (String, LazyListState) -> Unit = { _, _ -> },
     onBrowseCatalog: (Catalog, FocusRequester) -> Unit,
@@ -562,27 +578,31 @@ private fun TvCatalogRow(
         onDispose { onRowDisposed(catalog.id, rowState) }
     }
 
-    // WARM-THE-PICK-ON-FOCUS for the Continue Watching row: after ~500 ms of dwell on a focused CW card,
-    // resolve + rank its winning source and warm the direct connection so pressing play starts faster.
-    // The 500 ms delay is the dwell (arrowing quickly past cards never warms), and re-assigning the focused
-    // item cancels the prior dwell (only the settled card warms). Movie-only + direct/HTTP-only + never
-    // debrid is enforced inside [SourceWarmer]. Fail-soft: a missed warm just falls back to the tap search.
+    // Only actual D-pad focus can start dwell. A filter change must never restart it for a removed card.
     val warmContext = LocalContext.current
     val isContinueWatchingRow = remember(catalog) { posterMenuFor(catalog) == PosterCardMenu.CONTINUE_WATCHING }
     val usesContinueWatchingCard = remember(catalog) { tvIsContinueWatchingCatalog(catalog) }
-    var focusedCwItem by remember { mutableStateOf<MetaItem?>(null) }
-    LaunchedEffect(focusedCwItem, catalog.readOnly, catalog.items) {
+    val focus = remember(catalog.id, catalog.readOnly) { com.vortx.android.home.ContinueShelfFocus() }
+    val currentItems by androidx.compose.runtime.rememberUpdatedState(visibleItems)
+    val focusedCwItem by focus.focused.collectAsStateWithLifecycle()
+    LaunchedEffect(focus, focusedCwItem) {
         val item = focusedCwItem ?: return@LaunchedEffect
-        if (!isContinueWatchingRow) return@LaunchedEffect
+        if (!SourceWarmer.canReadMediaBeforePlay || !isContinueWatchingRow || !focus.retained(item, currentItems)) return@LaunchedEffect
         val admission = captureContinueWatchingAdmission(item) ?: return@LaunchedEffect
-        if (!com.vortx.android.home.continueWatchingFocusDwell(admission) { delay(500) }) return@LaunchedEffect
+        if (!com.vortx.android.home.continueWatchingFocusDwell(admission) { delay(500) } ||
+            !focus.retained(item, currentItems)) return@LaunchedEffect
         val repo = (warmContext.applicationContext as? VortXApplication)?.catalogRepository ?: return@LaunchedEffect
-        SourceWarmer.warmForContinueWatching(warmContext, repo, item.type, item.id, admission::isCurrent)
+        SourceWarmer.warmForContinueWatching(warmContext, repo, item.type, item.id) {
+            admission.isCurrent() && focus.retained(item, currentItems)
+        }
     }
 
     Column(modifier = Modifier.focusGroup()) {
         TvCatalogHeader(catalog, onSeeAll = if (releaseDay == null) ({ onBrowseCatalog(catalog, seeAllFocus) }) else null,
             seeAllFocus = seeAllFocus)
+        if (isContinueWatchingRow) ContinueShelfHeader(catalog.id, tv = true,
+            modifier = Modifier.onFocusChanged { if (it.hasFocus) onShelfFocus() }.focusGroup(),
+            initialFocus = firstCardFocus.takeIf { visibleItems.isEmpty() })
         catalog.statusMessage?.let { Text(it, style = VortXTheme.type.label, modifier = Modifier.padding(horizontal = TvDimens.edge)) }
         if (onEndReached != null && showEmptyCatalogContinuation(catalog)) {
             GlassButton(onClick = onEndReached, modifier = Modifier.padding(horizontal = TvDimens.edge)) {
@@ -616,7 +636,8 @@ private fun TvCatalogRow(
                             item = item,
                             onClick = { onClickItem(item) },
                             onDetails = { onItem(item) },
-                            onFocused = { onFocused(item); if (isContinueWatchingRow) focusedCwItem = item },
+                            onFocused = { onFocused(item); if (isContinueWatchingRow) focus.focus(item) },
+                            onBlurred = { focus.blur(item) },
                             focusRequester = cardFocus,
                             width = TvPosterLayoutPolicy.continueWatchingWidth(viewportWidth),
                             viewportWidth = viewportWidth,
@@ -630,10 +651,7 @@ private fun TvCatalogRow(
                             modifier = movieFocus?.modifier ?: Modifier,
                             showTraktHistory = !tvIsContinueWatchingCatalog(catalog),
                             onClick = { movieFocus?.open(); onClickItem(item) },
-                            onFocused = {
-                                onFocused(item)
-                                if (menu == PosterCardMenu.CONTINUE_WATCHING) focusedCwItem = item
-                            },
+                            onFocused = { onFocused(item) },
                             focusRequester = cardFocus,
                             menu = menu,
                             onDetails = if (menu == PosterCardMenu.CONTINUE_WATCHING) ({ onItem(item) }) else null,
@@ -682,7 +700,8 @@ private fun TvCatalogWall(
     val firstAction = remember(rows) {
         if (rows.firstOrNull() is HomeRowItem.FolderRow) null else rows.firstNotNullOfOrNull { row ->
             val catalog = (row as? HomeRowItem.CatalogRow)?.catalog ?: return@firstNotNullOfOrNull null
-            tvHomeItems(catalog.items).firstOrNull()?.let { catalog.id to tvHomeItemKey(it) }
+            if (tvUsesLocalContinueWatchingResume(catalog) && catalog.items.isEmpty()) catalog.id to null
+            else tvHomeItems(catalog.items).firstOrNull()?.let { catalog.id to tvHomeItemKey(it) }
         }
     }
     LazyVerticalGrid(

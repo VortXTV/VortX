@@ -315,6 +315,24 @@ enum SourceIndexIdentity {
         return fields.count < 3 || !fields.suffix(2).allSatisfy { $0.allSatisfy(\.isNumber) }
     }
 
+    /// An opaque video key may be reused. Validate known provider IDs and coordinates
+    /// on both sides before using a catalogue row for an unattended episode change.
+    static func permitsHandoff(series: String,
+                                from: (id: String, season: Int?, episode: Int?),
+                                to: (id: String, season: Int?, episode: Int?)) -> Bool {
+        func resolve(_ row: (id: String, season: Int?, episode: Int?)) -> MediaServerTarget.Lookup? {
+            let roles = Roles(catalogID: series, defaultVideoID: nil, currentVideoID: row.id, kind: .series)
+            let page = publicationTarget(roles, season: row.season, episode: row.episode)
+            return mediaServerTarget(preferring: page, metaID: series, videoID: row.id,
+                                     season: row.season, episode: row.episode)?
+                .lookup(imdb: page.target?.titleID, season: row.season, episode: row.episode)
+        }
+        guard from.id != to.id, from.season != to.season || from.episode != to.episode,
+              let origin = resolve(from), let target = resolve(to) else { return false }
+        if let a = origin.providerID, let b = target.providerID { return a == b }
+        return true
+    }
+
     /// A media-server merge capability bound to one sealed published token.
     struct MediaServerMergeAuthorization: Equatable, Sendable {
         private let storedTarget: MediaServerTarget

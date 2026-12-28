@@ -777,6 +777,12 @@ fun DetailScreen(
         (if (currentDetail != null && (currentDetail.cast.isNotEmpty() || castMembers.isNotEmpty() || currentDetail.directors.isNotEmpty() || currentDetail.writers.isNotEmpty())) 1 else 0) +
         (if (titleLanguageChips.isNotEmpty()) 1 else 0) +
         (if (castMatches != null) 1 else 0)
+    LaunchedEffect(viewModel, currentDetail?.id, selectedEpisodeId) {
+        if (currentDetail != null && viewModel.takeContinueSourceChoice(currentDetail, selectedEpisodeId)) {
+            sourcesOpen = true
+            detailListState.requestScrollToItem(2 + detailFacts)
+        }
+    }
     LaunchedEffect(viewModel, currentDetail?.id) {
         if (currentDetail != null && viewModel.choosingDownloadSource && sourcesOpen && viewModel.isRouteAdmissionCurrent())
             detailListState.requestScrollToItem(2 + detailFacts)

@@ -4,7 +4,7 @@ import com.vortx.android.debrid.DebridFileSelection
 import com.vortx.android.debrid.DebridResolver
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.automaticSuccessor
-import com.vortx.android.engine.serverEpisode
+import com.vortx.android.engine.automaticEpisode
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
@@ -37,10 +37,10 @@ internal fun continueWatchingStart(
             null
         }
         MediaType.SERIES -> {
-            val episode = detail.serverEpisode(selected) ?: return null
+            val episode = detail.automaticEpisode(selected) ?: return null
             if (!episode.mayAutoAdvance(nowMs) || episode.id in detail.watchedVideoIds) return null
             // Equal offsets cannot identify an episode that the rendered card did not name.
-            val origin = detail.serverEpisode(hint?.videoIdentity) ?: return null
+            val origin = detail.automaticEpisode(hint?.videoIdentity) ?: return null
             if (hint == null || hint.season != origin.season || hint.episode != origin.episode) return null
             if (lib?.videoId != null && lib.videoId != origin.id) return null
             if (hint.upNext) {
@@ -49,7 +49,7 @@ internal fun continueWatchingStart(
                 var next = origin
                 do {
                     next = automaticSuccessor(detail.videos, next.id, nowMs) ?: return null
-                    if (detail.serverEpisode(next.id) == null) return null
+                    if (detail.automaticEpisode(next.id) == null) return null
                 } while (next.id in detail.watchedVideoIds)
                 return if (next == episode) ContinueWatchingStart(episode, 0L) else null
             }
@@ -64,6 +64,14 @@ internal fun continueWatchingStart(
     if (lib != null && lib.durationMs > 0L && start >= lib.durationMs) return null
     if (start == 0L && (item.continueWatchingActivityAtMillis == null || (item.progress ?: 0f) > 0f)) return null
     return ContinueWatchingStart(target, start)
+}
+
+/** Bring the existing manual source list into view only for the captured title and verified episode. */
+internal fun continueSourceTarget(
+    admission: com.vortx.android.home.ContinueWatchingAdmission?, detail: MetaDetail, selected: String?,
+): Boolean {
+    val card = admission?.sourceChoice ?: return false
+    return admission.canStart() && continueWatchingStart(card, detail, selected) != null
 }
 
 /** The file/edition resolver owns its position. A title clock alone cannot authorize a different cut. */

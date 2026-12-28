@@ -8,6 +8,8 @@ import SwiftUI
         let id: UUID
         let target: PlaybackMutationTarget
         let key: String
+        static let watchingSuffix = ".continue.v1"
+        var watchingKey: String { key + Self.watchingSuffix }
     }
     static let shared = HomeCatalogueStore()
     @Published private(set) var revision = UUID()
@@ -72,6 +74,7 @@ import SwiftUI
     func purge(account: String, profileID: UUID) {
         let key = HomeCatalogueLayout.storageKey(account: account, profile: profileID)
         UserDefaults.standard.removeObject(forKey: key)
+        UserDefaults.standard.removeObject(forKey: key + Owner.watchingSuffix)
         if position?.owner.key == key { position = nil }
         if cached?.key == key {
             cached = nil

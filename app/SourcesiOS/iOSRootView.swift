@@ -395,7 +395,9 @@ struct iOSRootView: View {
             #if !os(tvOS)
             // Never route to a hidden tab (#117 x #120): with Library hidden the offline launch
             // falls through to Settings, which is unhideable.
-            if !hideLibraryTab, downloads.permitsLibrary, downloads.records.contains(where: { $0.state == .completed }) {
+            if !hideLibraryTab, downloads.permitsLibrary,
+               downloads.records.contains(where: { $0.state == .completed }) ||
+                OfflineViewer.current.map({ !OfflineLibrary.shared.copies(for: $0).isEmpty }) == true {
                 // The Downloads screen lives INSIDE the Library tab's NavigationStack (the pill's
                 // value route), which the shell cannot reach directly: stage the push for the stack
                 // to consume when it mounts, then switch to Library.
@@ -1324,6 +1326,25 @@ private struct iOSCWRenderSnapshot {
     let status: String?
 }
 
+private struct iOSCWDisplayedRows {
+    let display: CWDisplayProjection
+    let provenance: iOSCWProducerProvenance
+    let items: [RailItem]
+    let unknownSections: [HomeContinueSection<RailItem>]
+    let status: String?
+    let hasQueue: Bool
+}
+
+private extension iOSCWRenderSnapshot {
+    @MainActor func displaying(_ calendar: ReleaseCalendarModel, active: Bool) -> iOSCWDisplayedRows {
+        let display = CWDisplayProjection(source: provenance.source, target: provenance.intent.context.nativeTarget,
+                                          calendar: calendar, active: active && !items.isEmpty)
+        let grouped = display.groups(items)
+        return .init(display: display, provenance: provenance, items: grouped.items,
+                     unknownSections: display.unknownSections(grouped.unknown), status: status, hasQueue: !items.isEmpty)
+    }
+}
+
 private struct iOSCWPresentationSnapshot {
     let selection: HomeContinueWatchingSelection.Snapshot
     let render: iOSCWRenderSnapshot
@@ -1537,7 +1558,7 @@ struct iOSHomeView: View {
                 return RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster,
                                 progress: selection.displayProgress[$0.id] ?? $0.progress,
                                 cwVideoId: $0.state.videoId, cwUpNext: $0.isUpNext, caption: selection.captions[$0.id],
-                                resumeSeconds: $0.resumeSeconds, permitsFocusLookup: false)
+                                resumeSeconds: $0.resumeSeconds, permitsFocusLookup: false, cwState: $0.state)
             }
             return cinemaHistoryRailItem($0, catalog: residentCatalog, residentMeta: core.metaDetails?.meta)
         }
@@ -1592,7 +1613,9 @@ struct iOSHomeView: View {
         var rails: [(String, [String])] = []
         // Continue Watching is pinned first (not part of HomeRailPreferences), matching the render order.
         let watchHistory = homeWatchSnapshot?.presentation(for: continueWatchingSnapshot) ?? .init()
-        for group in HomeContinueSection.sections(items: continueWatchingItems, split: homeLayout.layout.watching.split) {
+        let rendered = continueWatchingRenderSnapshot.displaying(releaseCalendar, active: isActive && path.isEmpty)
+        for group in HomeContinueSection.sections(items: rendered.items, split: homeLayout.layout.watching.split)
+            + rendered.unknownSections {
             rails.append((group.title, group.items.map(\.id)))
         }
         if let ids = macStationIDs[LiveStationKeyboard.pinned], !ids.isEmpty {
@@ -1802,7 +1825,8 @@ struct iOSHomeView: View {
 
     @ViewBuilder
     private var homeNavigation: some View {
-        let renderedContinueWatching = continueWatchingRenderSnapshot
+        let renderedContinueWatching = continueWatchingRenderSnapshot.displaying(releaseCalendar,
+            active: isActive && scenePhase == .active && path.isEmpty && player == nil)
         let renderedNextEpisodes = continueWatchingSnapshot.nextEpisodes.filter(TraktNextEpisodeHomeRow.permitsOpening)
         let watchHistory = homeWatchSnapshot?.presentation(for: continueWatchingSnapshot) ?? .init()
         NavigationStack(path: pathBinding) {
@@ -1855,8 +1879,12 @@ struct iOSHomeView: View {
                         HomeCatalogueEditorLink()
                     }
                     .padding(.horizontal, Theme.Space.md)
+                    if renderedContinueWatching.hasQueue {
+                        CWDisplayBar(display: renderedContinueWatching.display, hasMatches: !renderedContinueWatching.items.isEmpty)
+                    }
                     ForEach(HomeContinueSection.sections(items: renderedContinueWatching.items,
-                                                          split: homeLayout.layout.watching.split)) { group in
+                                                          split: homeLayout.layout.watching.split)
+                            + renderedContinueWatching.unknownSections) { group in
                         // Continue Watching is PINNED first (not part of HomeRailPreferences): it is a resume
                         // queue stepped through in recency order, not a browse surface. A CW card tap resumes
                         // the exact last-played stream or finds a fresh source for the same target.
@@ -1889,6 +1917,7 @@ struct iOSHomeView: View {
                                                 renderedContinueWatching.provenance.source.isPrivate
                                                 ? "From \(renderedContinueWatching.provenance.source.label)"
                                                 : nil))
+                            .environment(\.cwDisplay, renderedContinueWatching.display)
                             .posterTrailerWhile { renderedContinueWatching.provenance.intent.isCurrent() }
                     }
                     if let status = renderedContinueWatching.status {
@@ -1912,7 +1941,7 @@ struct iOSHomeView: View {
                     }
                     // Use the profile-aware CW source so an overlay profile WITH history never reads as
                     // empty, and one with none still shows the empty state honestly.
-                    if core.boardRows.isEmpty && renderedContinueWatching.items.isEmpty && renderedNextEpisodes.isEmpty && watchHistory.recent.isEmpty && core.homeCatalogueDemand == nil {
+                    if core.boardRows.isEmpty && !renderedContinueWatching.hasQueue && renderedNextEpisodes.isEmpty && watchHistory.recent.isEmpty && core.homeCatalogueDemand == nil {
                         emptyState
                     }
                 }
@@ -1989,6 +2018,9 @@ struct iOSHomeView: View {
             .onValueChange(of: macRailSeedKey) { _ in seedMacFocusIfNeeded() }
             .onValueChange(of: homeWatchSnapshot?.request) { _ in if isActive { restoreWatchingFocus() } }
             .onValueChange(of: homeLayout.layout.watching.split) { _ in if isActive { restoreWatchingFocus() } }
+            .onValueChange(of: renderedContinueWatching.display.options.mode) { _ in
+                if isActive && path.isEmpty { restoreWatchingFocus() }
+            }
             .onValueChange(of: feedback.revision) { _ in if isActive && path.isEmpty { restoreWatchingFocus() } }
             #endif
             .background(homeAmbientCanvas.ignoresSafeArea())
@@ -2063,6 +2095,7 @@ struct iOSHomeView: View {
                 iOSDetailView(id: item.id, type: item.type, title: item.name,
                               seedBackdrop: item.backdrop, seedLogo: item.logo)
             }
+            .navigationDestination(for: CWManualSourceRequest.self) { CWManualSourcePage(request: $0) }
             .navigationDestination(for: iOSCWDetailTarget.self) { target in
                 if target.intent.permitsDetails(id: target.item.id, type: target.item.type, videoID: target.videoID), target.traktSessionID == nil
                     || TraktAuth.storedSessionID == target.traktSessionID {
@@ -2941,18 +2974,42 @@ struct iOSHomeView: View {
     }
 
     /// Keep the rendered producer and position throughout the press, including a cold source lookup.
+    private func permitsDisplayedCard(_ item: RailItem, provenance: iOSCWProducerProvenance) -> Bool {
+        guard !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              let rendered = cachedContinueWatching?.render, rendered.provenance.intent == provenance.intent,
+              rendered.items.contains(where: { $0.resumeCard == item.resumeCard }) else { return false }
+        return provenance.source != .local || item.resumeCard.isLocalHistoryCurrent(core: core, profiles: profiles)
+    }
+
     private func handleContinueWatchingTap(
         _ item: RailItem,
         provenance: iOSCWProducerProvenance
     ) {
         hero.noteInteraction()
         guard provenance.isCurrent(traktSessionID: TraktAuth.storedSessionID) else { return }
-        guard isActive, path.isEmpty, player == nil, !playbackGate.playerActive, !profiles.needsPicker else { return }
+        guard isActive, path.isEmpty, player == nil, !playbackGate.playerActive, !profiles.needsPicker,
+              profiles.pickerPresentation().pinChallenge == nil, !showSignIn, !showCustomizeHome,
+              homeSurpriseRoute == nil, interestsPresentation == nil else { return }
         resumeTask?.cancel()
         continueWatchingRequestID = nil
         if let reason = provenance.intent.unavailableReason(id: item.id, type: item.type, videoID: item.cwVideoId) {
             unavailableContinueWatching = reason
             return
+        }
+        guard let action = homeLayout.watchingDisplay.action(local: provenance.source == .local,
+            knownType: item.type == "movie" || item.type == "series",
+            permitted: permitsDisplayedCard(item, provenance: provenance))
+        else { return }
+        switch action {
+        case .details:
+            if let target = cwDetailTarget(for: item, provenance: provenance) { path.append(target) }
+            return
+        case .sources:
+            guard let owner = provenance.intent.context.nativeTarget else { return }
+            let request = CWManualSourceRequest(card: item.resumeCard, title: item.name, owner: owner, intent: provenance.intent)
+            if request.isCurrent { path.append(request) }
+            return
+        case .play: break
         }
         if provenance.source == .simkl {
             if let target = cwDetailTarget(for: item, provenance: provenance) { path.append(target) }
@@ -3018,7 +3075,8 @@ struct iOSHomeView: View {
         for item: RailItem,
         provenance: iOSCWProducerProvenance
     ) -> iOSCWDetailTarget? {
-        guard provenance.isCurrent(traktSessionID: TraktAuth.storedSessionID) else { return nil }
+        guard provenance.isCurrent(traktSessionID: TraktAuth.storedSessionID),
+              permitsDisplayedCard(item, provenance: provenance) else { return nil }
         if let reason = provenance.intent.unavailableReason(id: item.id, type: item.type, videoID: item.cwVideoId) {
             unavailableContinueWatching = reason
             return nil
@@ -3210,6 +3268,7 @@ private enum LibrarySmartFilter: String, CaseIterable, Identifiable {
 /// hero. Refreshes as the library changes; reloads while empty since it syncs asynchronously after
 /// sign-in.
 struct iOSLibraryView: View {
+    @ObservedObject private var watchingLayout = HomeCatalogueStore.shared
     /// True only when this is the visible tab; gates the macOS window-titlebar wordmark (#46).
     var isActive: Bool = true
     @VisibleCore private var core   // not observed while the player covers it (EngineObservation.swift)
@@ -3254,6 +3313,7 @@ struct iOSLibraryView: View {
     @State private var overlayHeroCandidates: [FeaturedHeroItem] = []
     #if !os(tvOS)
     @ObservedObject private var downloads = DownloadStore.shared   // offline downloads section (#30)
+    @ObservedObject private var offlineFeedback = RecommendationFeedback.shared
     @ObservedObject private var serverDownloads = ServerOriginalStore.shared
     private var savedCount: Int {
         downloads.permitsLibrary ? downloads.records.count + serverDownloads.copies.count : 0
@@ -3270,6 +3330,7 @@ struct iOSLibraryView: View {
     enum LibraryRoute: Hashable {
         case downloads
         case readyDownloads(ReadyDownloadsViewer)
+        case offline(OfflineViewer)
         case peerSource(DownloadManager.PeerReturn)
         case queue        // the download-queue manager (reorder / pause / concurrency), pushed from Downloads
         case watchlist
@@ -3363,6 +3424,14 @@ struct iOSLibraryView: View {
                 // Cinema Library leads with durable destinations before the saved-title grid. They retain
                 // the existing value route / local filters: nothing here creates a second data source.
                 VStack(spacing: Theme.Space.sm) {
+                    if let viewer = OfflineViewer.current {
+                        NavigationLink(value: LibraryRoute.offline(viewer)) {
+                            iOSLibraryHubCard(title: String(localized: "Offline"),
+                                              subtitle: String(localized: "Watch saved videos and check storage on this device"),
+                                              systemImage: "play.rectangle.on.rectangle.fill")
+                        }
+                        .buttonStyle(.plain)
+                    }
                     NavigationLink(value: LibraryRoute.downloads) {
                         iOSLibraryHubCard(
                             title: "Downloads",
@@ -3411,13 +3480,21 @@ struct iOSLibraryView: View {
                 .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent))
                 #endif
                 if let shelf = libraryContinueWatching, !shelf.items.isEmpty {
-                    PosterRail(title: "Continue Watching", eyebrow: "Pick up where you left off",
-                               items: shelf.items, onTap: { resumeLibraryContinueWatching($0, producer: shelf.owner) },
-                               menu: .continueWatching, onDetails: { item in
-                        guard shelf.owner.stillOwnsCurrentContext(core: core) else { return }
-                        path.append(iOSLibraryCWDetailTarget(item, owner: shelf.owner))
-                    })
-                    .posterTrailerWhile { shelf.owner.stillOwnsCurrentContext(core: core) }
+                    let display = CWDisplayProjection(source: .local, target: shelf.owner, active: isActive && path.isEmpty)
+                    let grouped = display.groups(shelf.items)
+                    CWDisplayBar(display: display, hasMatches: !grouped.items.isEmpty)
+                    ForEach(HomeContinueSection.sections(items: grouped.items, split: false)
+                            + display.unknownSections(grouped.unknown)) { group in
+                        PosterRail(title: group.title, eyebrow: String(localized: "Pick up where you left off"),
+                                   items: group.items, onTap: { resumeLibraryContinueWatching($0, producer: shelf.owner) },
+                                   menu: .continueWatching, onDetails: { item in
+                            guard shelf.owner.stillOwnsCurrentContext(core: core),
+                                  item.resumeCard.isLocalHistoryCurrent(core: core, profiles: profiles) else { return }
+                            path.append(iOSLibraryCWDetailTarget(item, owner: shelf.owner))
+                        })
+                        .environment(\.cwDisplay, display)
+                        .posterTrailerWhile { shelf.owner.stillOwnsCurrentContext(core: core) }
+                    }
                 }
                 // The owner profile's Library is the account library (engine), with its type/sort filter
                 // chips; an overlay profile's Library is its own private watch overlay, with no engine
@@ -3508,6 +3585,7 @@ struct iOSLibraryView: View {
                 iOSDetailView(id: item.id, type: item.type, title: item.name,
                               seedBackdrop: item.backdrop, seedLogo: item.logo)
             }
+            .navigationDestination(for: CWManualSourceRequest.self) { CWManualSourcePage(request: $0) }
             .navigationDestination(for: iOSLibraryCWDetailTarget.self) { target in
                 if target.owner.stillOwnsCurrentContext(core: core) {
                     iOSDetailView(id: target.item.id, type: target.item.type, title: target.item.name,
@@ -3528,6 +3606,7 @@ struct iOSLibraryView: View {
                 case .downloads: iOSDownloadsScreen()
                 case .queue: DownloadQueueView()
                 case .readyDownloads(let viewer): iOSDownloadsScreen(readyViewer: viewer)
+                case .offline(let viewer): OfflineHome(viewer: viewer)
                 case .peerSource(let selection): PeerDownloadDestination(selection: selection)
                 case .watchlist: CinemaWatchlist(onOpen: handleTap, onWatch: watchFromQuickView)
                 case .smartCollections: iOSSmartCollectionsView(onOpen: handleTap)
@@ -3620,7 +3699,11 @@ struct iOSLibraryView: View {
             // can never fire twice.
             if active, Self.pendingDownloadsPush {
                 Self.pendingDownloadsPush = false
-                path.append(LibraryRoute.downloads)
+                if let viewer = OfflineViewer.current, !OfflineLibrary.shared.copies(for: viewer).isEmpty {
+                    path.append(LibraryRoute.offline(viewer))
+                } else {
+                    path.append(LibraryRoute.downloads)
+                }
             }
             #endif
             if active { hero.seed(heroCandidates, reduceMotion: reduceMotion) } else { hero.stop() }
@@ -3632,7 +3715,11 @@ struct iOSLibraryView: View {
             // screen when the shell staged it (the app opened offline and a completed download exists).
             if Self.pendingDownloadsPush {
                 Self.pendingDownloadsPush = false
-                path.append(LibraryRoute.downloads)
+                if let viewer = OfflineViewer.current, !OfflineLibrary.shared.copies(for: viewer).isEmpty {
+                    path.append(LibraryRoute.offline(viewer))
+                } else {
+                    path.append(LibraryRoute.downloads)
+                }
             }
             #endif
             let refreshed = refreshOverlayHeroCandidates()
@@ -3802,8 +3889,26 @@ struct iOSLibraryView: View {
 
     private func resumeLibraryContinueWatching(_ item: RailItem, producer: PlaybackMutationTarget) {
         let owner = PlaybackMutationTarget.capture(core: core)
-        guard isActive, owner == producer, owner.stillOwnsCurrentContext(core: core) else { return }
+        guard isActive, owner == producer, owner.stillOwnsCurrentContext(core: core),
+              path.isEmpty, downloadPlayer == nil, !FullscreenPlaybackGate.shared.playerActive,
+              !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              !showAccountRecovery, randomLibraryPreview == nil, randomLibraryRoute == nil,
+              let action = watchingLayout.watchingDisplay.action(local: true,
+                knownType: item.type == "movie" || item.type == "series",
+                permitted: item.resumeCard.isLocalHistoryCurrent(core: core, profiles: profiles)) else { return }
         hero.noteInteraction()
+        resumeTask?.cancel()
+        continueWatchingRequestID = nil
+        switch action {
+        case .details:
+            path.append(iOSLibraryCWDetailTarget(item, owner: owner))
+            return
+        case .sources:
+            let request = CWManualSourceRequest(card: item.resumeCard, title: item.name, owner: owner, intent: nil)
+            if request.isCurrent { path.append(request) }
+            return
+        case .play: break
+        }
         #if !os(tvOS)
         let requestID = UUID()
         let profileID = profiles.activeID
@@ -5764,6 +5869,7 @@ struct RailItem: Identifiable {
 
     var dimHomeArtwork = false
     var recentFocusID: String? = nil
+    var cwState: CoreLibState? = nil
 
     var resumeCard: AppleCWCard {
         AppleCWCard(id: id, type: type, videoID: cwVideoId, seconds: resumeSeconds, upNext: cwUpNext)
@@ -5806,7 +5912,8 @@ private func cinemaHistoryRailItem(_ item: CoreCWItem, catalog: [CoreMeta], resi
                     cwVideoId: includesResume ? item.state.videoId : nil,
                     cwUpNext: includesResume && item.isUpNext,
                     caption: includesResume ? coordinate : nil,
-                    resumeSeconds: includesResume ? item.resumeSeconds : nil)
+                    resumeSeconds: includesResume ? item.resumeSeconds : nil,
+                    cwState: includesResume ? item.state : nil)
 }
 
 // MARK: - Poster context menu (#14, ported from tvOS PosterCard.menuItems)
@@ -7052,6 +7159,7 @@ private struct MacPosterSourceLookup: ViewModifier {
 #endif
 
 private struct PosterRailBody: View {
+    @Environment(\.cwDisplay) private var cwDisplay
     @Environment(\.movieWatchCounts) private var movieCounts
     let title: String
     /// An optional dim uppercase kicker above the shelf title (the redesign mockup's "Pick up where you left
@@ -7171,6 +7279,7 @@ private struct PosterRailBody: View {
     /// into view, all additive modifiers so touch / VoiceOver / the existing tap + long-press are unchanged.
     @ViewBuilder private func railCard(_ item: RailItem, proxy: ScrollViewProxy) -> some View {
         let titleOnly = serverRow && item.poster == nil
+        let watching = cwDisplay?.decoration(item)
         let moviePlays = movieCounts.count(type: item.type, id: item.id,
             privateArtwork: accessibilityProvenance != nil || serverRow || fixtureCardPresentation != nil)
         let base = Button {
@@ -7206,7 +7315,8 @@ private struct PosterRailBody: View {
                                   releaseInfo: item.releaseInfo, progress: item.progress, resumeSeconds: item.resumeSeconds,
                                   isWatched: showWatchedBadges && watchedIDs.contains(item.id),
                                   dimHomeArtwork: item.dimHomeArtwork, moviePlays: moviePlays,
-                                  privateArtwork: accessibilityProvenance != nil || titleOnly, serverTitleOnly: titleOnly)
+                                  privateArtwork: accessibilityProvenance != nil || titleOnly, serverTitleOnly: titleOnly,
+                                  watching: watching)
                 }
             }
         }
@@ -7219,9 +7329,11 @@ private struct PosterRailBody: View {
         .accessibilityLabel(Text(MovieWatchBadge.title(
             accessibilityProvenance.map { "\(item.name), \($0)" } ?? item.name, count: moviePlays
         )))
-        .accessibilityHint(menu == .continueWatching
-            ? (item.cwUpNext ? Text("Plays the next episode") : Text("Resumes playback")) : Text("Opens details"))
-        .accessibilityValue(item.progress > 0 ? "\(Int(item.progress * 100)) percent watched" : "")
+        .accessibilityHint(watching?.hint(play: menu == .continueWatching)
+            ?? (menu == .continueWatching
+                ? (item.cwUpNext ? Text("Plays the next episode") : Text("Resumes playback")) : Text("Opens details")))
+        .accessibilityValue(watching?.value(item.progress)
+            ?? (item.progress > 0 ? "\(Int(item.progress * 100)) percent watched" : ""))
         .modifier(PosterContextMenu(item: item, menu: menu,
                                     restricted: accessibilityProvenance != nil || serverRow || fixtureCardPresentation != nil,
                                     onDetails: onDetails.map { od in { od(item) } },
@@ -7666,6 +7778,7 @@ private struct CinemaPosterCardBody: View {
     /// fetch, or persist artwork based on private playback history.
     var privateArtwork = false
     var serverTitleOnly = false
+    var watching: CWDisplayDecoration? = nil
     let presentation: CinemaPosterCardPresentation
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
     @Environment(\.horizontalSizeClass) private var hSize
@@ -7726,7 +7839,7 @@ private struct CinemaPosterCardBody: View {
                 // retries, the blank-poster cause). Landscape uses a clean TMDB backdrop (LandscapeArtiOS);
                 // portrait crops the poster to the card so non-2:3 add-on posters fill cleanly (F37).
                 Group {
-                    if serverTitleOnly {
+                    if serverTitleOnly || watching?.options.art == .title {
                         ServerTitleArt(title: displayName, type: type, accent: Theme.Palette.accent,
                                        showTitle: presentation.hidesLabels)
                     } else if presentation.usesInertArtwork {
@@ -7778,10 +7891,13 @@ private struct CinemaPosterCardBody: View {
                             .padding(5)
                         }
                     }
+                    .overlay(alignment: .topLeading) {
+                        CWStatusBadge(decoration: watching).padding(.top, landscape && !privateArtwork ? 28 : 0)
+                    }
                     .overlay(alignment: .bottomTrailing) {
                         // Continue Watching: the resume timecode ("1:03") sits just above the progress
                         // stripe so the card says where playback picks up, not only how far it got.
-                        if let resumeSeconds, let timecode = resumeTimecode(resumeSeconds) {
+                        if watching?.showsTimecode != false, let resumeSeconds, let timecode = resumeTimecode(resumeSeconds) {
                             Text(timecode)
                                 .font(.system(size: 10, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(.white)
@@ -7839,6 +7955,11 @@ private struct CinemaPosterCardBody: View {
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(1).frame(width: cardW, alignment: .leading)
             }
+            if let episode = watching?.episodeLabel {
+                Text(episode).font(Theme.Typography.eyebrow)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true).frame(width: cardW, alignment: .leading)
+            }
             if !cinemaFacts.isEmpty {
                 Text(cinemaFacts.joined(separator: "  ·  "))
                     .font(Theme.Typography.eyebrow)
@@ -7883,6 +8004,7 @@ struct PosterCardiOS: View {
     var onNotInterested: (() -> Void)? = nil
     var privateArtwork = false
     var serverTitleOnly = false
+    var watching: CWDisplayDecoration? = nil
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @ObservedObject private var l10n = LocalizedMetadataStore.shared
     @EnvironmentObject private var theme: ThemeManager
@@ -7893,10 +8015,11 @@ struct PosterCardiOS: View {
             imdbRating: imdbRating, releaseInfo: releaseInfo, progress: progress, resumeSeconds: resumeSeconds,
             isWatched: isWatched, dimHomeArtwork: dimHomeArtwork, moviePlays: moviePlays,
             onNotInterested: onNotInterested, privateArtwork: privateArtwork,
-            serverTitleOnly: serverTitleOnly,
+            serverTitleOnly: serverTitleOnly, watching: watching,
             presentation: .init(
-                landscape: catalogPrefs.landscapeCards, width: catalogPrefs.posterWidth,
-                radius: catalogPrefs.posterRadius, hidesLabels: catalogPrefs.hidePosterLabels,
+                landscape: watching?.options.art != .poster && catalogPrefs.landscapeCards, width: catalogPrefs.posterWidth,
+                radius: catalogPrefs.posterRadius,
+                hidesLabels: watching?.hidesLabels(catalogPrefs.hidePosterLabels) ?? catalogPrefs.hidePosterLabels,
                 displayName: privateArtwork ? name : (l10n.title(for: id) ?? name),
                 displayPoster: privateArtwork ? poster : (l10n.poster(for: id) ?? poster)
             )

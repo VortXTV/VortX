@@ -1,5 +1,6 @@
 import "./styles/app.css";
 import "./styles/catalogDashboard.css";
+import "./styles/offline.css";
 import "./styles/playerBrowse.css";
 import "./styles/contentAdvisories.css";
 import "./styles/traktReader.css";
@@ -30,6 +31,7 @@ import {
 import { bindSearchForm, disposeSearch, loadMoreSearch, loadSearch, renderSearchShell } from "./views/search";
 import { renderAddons, wireAddons } from "./views/addons";
 import { disposeLibrary, renderLibrary } from "./views/library";
+import { renderOffline } from "./views/offline";
 import type { ResumeVisit } from "./views/homeWatch";
 import type { MixVisit } from "./views/seriesMixes";
 import { liveChannelLookup, loadLive, observeLiveStorage, renderLive } from "./views/live";
@@ -58,6 +60,7 @@ let focusLookup: ReturnType<typeof bindFocusLookup>;
 let addonReloadGeneration = 0;
 // The first current manifest load owns the initial route, even if it came from a sync reload.
 let startRouting: (() => void) | undefined;
+let disposeOffline: (() => void) | undefined;
 
 let pendingMix: MixVisit | undefined;
 let mixReturn: MixVisit["returning"] | undefined;
@@ -104,7 +107,7 @@ function markActiveNav(route: Route): void {
         ? "search"
         : route.name === "addons"
           ? "addons"
-          : route.name === "library"
+          : route.name === "library" || route.name === "offline"
             ? "library"
             : route.name === "live"
               ? "live"
@@ -139,6 +142,8 @@ function pageTitle(route: Route): string {
       return route.query ? `${route.query} · Search · VortX` : "Search · VortX";
     case "library":
       return "Library · VortX";
+    case "offline":
+      return "Offline · VortX";
     case "addons":
       return "Add-ons · VortX";
     default:
@@ -176,6 +181,8 @@ async function renderRoute(route: Route, resume?: ResumeVisit): Promise<void> {
   disposeSearch();
   disposeDiscover();
   disposeLibrary();
+  disposeOffline?.();
+  disposeOffline = undefined;
 
   switch (route.name) {
     case "home": {
@@ -208,6 +215,10 @@ async function renderRoute(route: Route, resume?: ResumeVisit): Promise<void> {
       const host = mainHost();
       renderAddons(host, addons, checked => void reloadAddonsAndRender(false, checked));
       wireAddons(host);
+      return;
+    }
+    case "offline": {
+      disposeOffline = renderOffline(mainHost());
       return;
     }
     case "library": {
@@ -251,7 +262,7 @@ async function reloadAddonsAndRender(preservePlayback = false, checked?: Addon):
   if (generation !== addonReloadGeneration) return;
   addons = loaded;
   if (startRouting) return startRouting();
-  if (preservePlayback && isPlayerOpen()) return;
+  if (preservePlayback && (isPlayerOpen() || disposeOffline)) return;
   const route = parseRoute();
   // An account pull can finish while Login owns a pending adoption/recovery surface.
   if (preservePlayback && (route.name === "login" || route.name === "approve")) return;
@@ -429,6 +440,26 @@ async function start(): Promise<void> {
   startEpisodeAlerts(el("episode-reminder")!);
   initControllerInput(); // game controllers; reads nothing until Settings > Game controller is turned on
 
+  window.addEventListener("pageshow", event => {
+    if (event.persisted && disposeOffline) void renderRoute(parseRoute());
+  });
+  // A bookmark can open this device's shelf without starting any online work.
+  // Only leaving it resumes normal account, desktop and add-on discovery.
+  if (location.hash && parseRoute().name === "offline") {
+    const leave = () => {
+      if (parseRoute().name === "offline") return;
+      window.removeEventListener("hashchange", leave);
+      disposeOffline?.();
+      disposeOffline = undefined;
+      void startConnected();
+    };
+    window.addEventListener("hashchange", leave);
+    return renderRoute({ name: "offline" });
+  }
+  return startConnected();
+}
+
+async function startConnected(): Promise<void> {
   // Install receiving listeners before the first async load so a fast account GET cannot be missed.
   observeLiveStorage(() => void reloadAddonsAndRender(true));
   window.addEventListener("vortx:addons-changed", () => void reloadAddonsAndRender(true));

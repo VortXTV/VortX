@@ -75,6 +75,12 @@ internal class PlayerSourceSwitchCoordinator {
         true
     }
 
+    /** Replaying the same live file may lead to a fresh completion. Never disturb a different request. */
+    fun withdrawEpisodeHandoff(outerSessionId: Long) = synchronized(lock) {
+        val live = liveAuthority.get()
+        if (live?.outerSessionId == outerSessionId && live === offeredEnd) offeredEnd = null
+    }
+
     fun beginEpisodeRequest(
         state: PlayerSourceSwitchState, episode: Episode, fromEnd: Boolean = false,
     ): PlayerSourceSwitchAuthority? = synchronized(lock) {

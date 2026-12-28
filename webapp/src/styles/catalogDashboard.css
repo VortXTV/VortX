@@ -256,3 +256,55 @@
   font-size: 0.85rem;
   font-weight: 600;
 }
+
+.cw-choices {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+}
+.cw-tools .board-unhide {
+  min-height: 44px;
+  padding-inline: 0.85rem;
+}
+.cw-choices > span {
+  font-weight: 600;
+  padding-inline-end: var(--space-xs);
+}
+#cw-preferences {
+  margin-block-start: var(--space-sm);
+  padding: var(--space-sm);
+  border-radius: var(--radius-card);
+  background: var(--surface-2);
+}
+#cw-preferences .cw-choices + .cw-choices,
+#cw-preferences p,
+#cw-status:not(:empty) {
+  display: flex;
+  margin-block-start: var(--space-sm);
+}
+#cw-preferences p, #cw-status {
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+.cw-badge {
+  display: inline-block;
+  margin-block-start: 0.35rem;
+  border-radius: 0.5rem;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.83rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  padding: 0.25rem 0.45rem;
+  overflow-wrap: anywhere;
+}
+.tv .cw-badge { font-size: 1rem; }
+/* The card height varies with the optional labels. Anchor Details to the artwork. */
+[data-cw-card] .card-details {
+  bottom: auto;
+  top: calc(clamp(120px, 14vw, 170px) * 1.5 - 2.8rem);
+}
+@media (max-width: 32rem) {
+  .cw-choices > span { flex-basis: 100%; }
+}

@@ -57,6 +57,18 @@ struct WholeEpisodeIndex {
     private(set) var hidden: Set<String> = []
     private(set) var omitted: Set<String> = []
 
+    static func ordinary(series: String, after index: Int, current: Episode, rows: [Episode]) -> WholeEpisodeRoute {
+        let normal = WholeEpisodeRoute(after: index, rows: rows)
+        guard let next = normal.next else { return normal }
+        let from = rows[index], to = rows[next]
+        guard current.id == from.id, current.season == nil || from.season == current.season,
+              current.episode == nil || from.episode == current.episode,
+              SourceIndexIdentity.permitsHandoff(series: series,
+                  from: (from.id, from.season, from.episode), to: (to.id, to.season, to.episode))
+        else { return .stop }
+        return normal
+    }
+
     private static func valid(_ id: String) -> Bool {
         !id.isEmpty && id.utf8.count <= 1024 && id.trimmingCharacters(in: .whitespacesAndNewlines) == id
             && id.rangeOfCharacter(from: .controlCharacters) == nil
@@ -116,7 +128,7 @@ struct WholeEpisodeIndex {
     /// the full inventory above, so each edge takes constant work regardless of the series length.
     func route(after index: Int, current: Episode, rows: [Episode], aired: (String) -> Bool) -> WholeEpisodeRoute {
         guard rows == inventory else { return .stop }
-        let normal = WholeEpisodeRoute(after: index, rows: rows)
+        let normal = Self.ordinary(series: titleID, after: index, current: current, rows: rows)
         guard let next = normal.next, omitted.contains(rows[next].id) else { return normal }
         guard current == rows[index], let origin = identity(current), aired(current.id) else { return .stop }
         var parent = origin.providerID

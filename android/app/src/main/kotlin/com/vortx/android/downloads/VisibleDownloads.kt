@@ -6,7 +6,11 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.VortXApplication
 import com.vortx.android.mediaserver.MediaServerRepository
+import com.vortx.android.player.captionFile
+import com.vortx.android.player.rememberPlayerAuthority
+import com.vortx.android.sources.TrackViewer
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.profile.ProfileStore
@@ -48,6 +52,21 @@ private fun currentDownloadRows(allTitles: Boolean): List<DownloadRecord>? {
         DownloadedPolicyWitness { PlaybackOwnerEpoch.isCurrent(token) && profiles.preparedPlaybackAccess === selection }
     }
     val rows by DownloadStore.records.collectAsStateWithLifecycle()
+    // A restarted process has no player grant. Recover the exact adult binding through
+    // the same local account read used by the mounted player, never through a saved ID.
+    if (rows.any { it.remoteURL == OfflineSource.MARKER }) {
+        val app = context.applicationContext as? VortXApplication
+        val adult = TrackViewer.current(app)
+        val proof = if (app != null && adult != null) rememberPlayerAuthority(app, adult) else null
+        if (proof != null && adult != null) {
+            key(proof, adult) {
+                val local by produceState<OfflineOwner?>(null) {
+                    value = OfflineOwner.capture(captionFile(context), proof, adult.profileId, create = false)
+                }
+                if (local?.current?.invoke() == false) return null
+            }
+        }
+    }
     val boundary by MediaServerRepository.configurationBoundary.collectAsStateWithLifecycle()
     val viewer = if (roster != null && roster === profiles.pickerRoster.value &&
         boundary == MediaServerRepository.configurationBoundary.value && rows.any(ServerDownloads::scoped))

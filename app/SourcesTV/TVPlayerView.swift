@@ -1033,7 +1033,7 @@ struct TVPlayerView: View {
     private var skipSegments: [SkipSegment] { skipTimeline.segments }
     @State private var chapterFractions: [Double] = []    // chapter boundary positions (0...1) for scrubber ticks
     @State private var upNextSuppressed = false           // user chose Watch Credits: hide band + don't auto-advance this episode
-    @State private var upNextWantsCredits = false         // which band button is focused (false = Play Now, true = Watch Credits)
+    @State private var upNextAction = EpisodeEndAction.play
     // Sleep timer (parity with iOS/Mac): pause playback after a set time, or stop at the end of the current
     // episode. Transport input never cancels it; only picking "Off" (or a genuine dismiss) does.
     @State private var sleepMinutes: Int? = nil           // nil = off (unless sleepAtEpisodeEnd)
@@ -1046,6 +1046,8 @@ struct TVPlayerView: View {
     @AppStorage(PlayerTimeLabelCore.Keys.showClock) private var showPlayerClock = PlayerTimeLabelCore.defaultShowClock
     @State private var autoSkipDelaySeconds = AutoSkipSettings.delaySeconds()
     @State private var autoSkipKinds = AutoSkipKinds()
+    @State private var episodeEndPreferences = EpisodeEndPreferences.read(profile: nil)
+    @State private var episodeSourceUnavailable = false
     private var seekStepSeconds: Double { Double(seekStep) ?? 10 }
     @State private var apiSkipCandidates: [SegmentCandidate] = []   // crowd-sourced spans for the current title
     @State private var skipFetchOwner: SkipLookupRequestOwner<PlayerLoadToken>?
@@ -1427,8 +1429,12 @@ struct TVPlayerView: View {
             if !showWatchParty && !showPlaybackProblem, !playerEditorPresented,
                playerBrowser?.recommendationMenuTarget == nil, playerBrowser?.recommendationNotice == nil,
                playerBrowser?.shuffleRequest == nil {
+            let displayedEnd = visibleEpisodeEnd
             RemoteCatcher(
-                onPress: { handleRemotePress($0) },
+                onPress: { press in
+                    guard press != .select || displayedEnd == visibleEpisodeEnd else { return }
+                    handleRemotePress(press)
+                },
                 onRecommendationSelect: handleRecommendationSelect,
                 onKeyboardAction: handlePlayerKeyboardAction,
                 shortcutLoad: shortcutLoad, remoteShortcutsAvailable: remoteShortcutsAvailable,
@@ -1438,7 +1444,10 @@ struct TVPlayerView: View {
                 accessibilityFocusedID: remoteAccessibilityFocusedID,
                 accessibilityAnnouncement: remoteAccessibilityAnnouncement,
                 onAccessibilityFocus: remoteAccessibilityFocus,
-                onAccessibilityActivate: remoteAccessibilityActivate,
+                onAccessibilityActivate: { identity in
+                    guard !identity.hasPrefix("up-next.") || displayedEnd == visibleEpisodeEnd else { return }
+                    remoteAccessibilityActivate(identity)
+                },
                 onAccessibilityAdjust: remoteAccessibilityAdjust,
                 onAccessibilityEscape: { handlePress(.menu) },
                 episodeSearch: episodeSearchEntry,
@@ -1492,7 +1501,7 @@ struct TVPlayerView: View {
             if refinding { refindingOverlay }
             if let seg = skipPillSegment { skipPill(seg) }
             if controlsHidden, let d = hiddenSeekDelta { hiddenSeekPill(d) }
-            if controlsHidden, upNextRemaining != nil || isCreditsUpNext { upNextBand }
+            if let displayed = visibleEpisodeEnd { upNextBand(displayed) }
             if playbackInfoVisible { statsOverlay }
             if let notice = activeAdvisory {
                 ContentAdvisoryBanner(notice: notice) { advisories.dismiss(notice.id) }
@@ -1535,6 +1544,9 @@ struct TVPlayerView: View {
         }
         // Every control in the player carries the chosen accent, however it was presented.
         .tint(Theme.Palette.accent)
+        .modifier(OfflinePlayerUpdates(viewer: downloadedPlayback?.offlineViewer, session: playbackSessionID,
+                                       source: sourceSwitchGeneration, episode: episodeSwitchGeneration,
+                                       notify: showEngineNote, leave: leavePlayback))
         .onAppear {
             if privatePlayback == nil, !isTrailer, playbackQueueToken == nil, downloadedPlayback == nil,
                offerPostPlay != nil, postPlayAccess == nil {
@@ -4029,18 +4041,22 @@ struct TVPlayerView: View {
                 showControls()
                 return
             }
-            // Up Next band visible: it owns Left/Right/Select/Down (pick + activate + dismiss) so they
-            // never fall through to the seek-while-hidden nudge below. Menu (exit), Play/Pause, and Up
-            // still behave normally, so the band never traps the remote.
-            if upNextRemaining != nil || isCreditsUpNext {
+            // The focused action follows the visible row. Back or Down keeps watching,
+            // and the transport key remains available to pause the real timeline.
+            if let displayed = visibleEpisodeEnd {
                 switch type {
-                case .leftArrow:  upNextWantsCredits = false; return   // focus Play Now
-                case .rightArrow: upNextWantsCredits = true;  return   // focus Watch Credits
-                case .select:
-                    if upNextWantsCredits { watchCredits() } else { playDisplayedNextEpisode() }
+                case .leftArrow, .rightArrow:
+                    upNextAction = upNextAction.moved(right: type == .rightArrow, hasSource: canChooseNextSource(displayed))
                     return
-                case .downArrow:  watchCredits(); return      // dismiss, keep watching
-                default: break                                        // menu / playPause / up fall through
+                case .select:
+                    switch upNextAction {
+                    case .play: playDisplayedNextEpisode()
+                    case .source: chooseNextEpisodeSource(displayed)
+                    case .credits: watchCredits()
+                    }
+                    return
+                case .downArrow, .menu: watchCredits(); return
+                default: break
                 }
             }
             // The visible X is a second action on the skip pill. The UIKit catcher owns physical focus, so
@@ -5966,6 +5982,14 @@ struct TVPlayerView: View {
         rows.append(OptionRow(accessibilityID: "playback.info",
                               label: showStats ? String(localized: "Hide playback info") : String(localized: "Playback info"),
                               isSelected: showStats) { togglePlaybackInfo() })
+        if let choice = offlineSaveChoice {
+            rows.append(OptionRow(accessibilityID: "player.offline", label: choice.title, detail: choice.detail) {
+                guard showOptions, panelKind == .playerSettings, acceptsPlayerCommand(withPanel: true) else { return }
+                let notice = choice.perform(ifCurrent: offlineSaveChoice)
+                closePanel()
+                if let notice { showEngineNote(notice) }
+            })
+        }
         if let shown = replayInput {
             rows.append(OptionRow(accessibilityID: "player.replay", label: String(localized: "Replay tools"), detail: "›") {
                 guard showOptions, panelKind == .playerSettings, shown.matches(replayInput) else { return }
@@ -6163,6 +6187,14 @@ struct TVPlayerView: View {
             isTrailer || !isSeekable || switchingEpisode || refinding || stillWatching || showWatchParty ||
             partyLobby.connected || showPlaybackProblem || showStreamQR || (showOptions && panelKind == .skipEditor) ||
             watchPartyScenePhase != .active || pendingAdvance != nil || !PlaybackProblemViewer.inPlayer(coordinator.player)
+    }
+
+    private var offlineSaveChoice: OfflineSaveChoice? {
+        guard watchPartyScenePhase == .active, privatePlayback == nil, downloadedPlayback == nil, activeNativeLease == nil,
+              curDebridRef == nil, curHeaders?.isEmpty != false, audioSidecarURL == nil,
+              !curIsTorrent, !isTrailer, !isCurrentLiveStream else { return nil }
+        return OfflineSaveChoice(stream: curSourceStream, mounted: curURL, meta: curMeta, playback: replayInput,
+                                 target: playbackMutationTarget, session: playbackSessionID)
     }
 
     private var sceneCareInput: PlayerSceneCare.Input? {
@@ -13386,6 +13418,14 @@ struct TVPlayerView: View {
     private func refreshAutoSkipSettings() {
         let stored = AutoSkipSettings.delaySeconds()
         let profile = PlayerAutomaticCaptionChoice.preferenceProfile(playbackMutationTarget, core: core)
+        let preferences = EpisodeEndPreferences.read(profile: profile)
+        if preferences != episodeEndPreferences {
+            episodeEndPreferences = preferences
+            if !preferences.autoplay, let owner = committedLoadToken {
+                (coordinator.player as? MPVMetalViewController)?.disarmBingePrefetch(owner: owner, reason: "autoplay off")
+                nextVideo.invalidate()
+            }
+        }
         let kinds = AutoSkipKinds.read(profile: profile)
         guard stored != autoSkipDelaySeconds || kinds != autoSkipKinds else { return }
         // A leading button can be visible before any countdown owns the position.
@@ -13428,6 +13468,10 @@ struct TVPlayerView: View {
             AutoSkipCountdownPolicy.cancel(state: &autoSkipCountdown, segment: segment)
         }
         upNextSuppressed = true
+        if let owner = committedLoadToken {
+            (coordinator.player as? MPVMetalViewController)?.disarmBingePrefetch(owner: owner, reason: "watch credits")
+        }
+        invalidateNextEpisodePreparation(reason: "watch credits", keepPersistedPick: true)
     }
 
     /// Move only the manual action. During a delay the real countdown still exposes Cancel.
@@ -13748,41 +13792,33 @@ struct TVPlayerView: View {
         .transition(.opacity)
     }
 
-    /// End-of-episode Up Next card (controls hidden): next episode + countdown + Play Now / Watch Credits.
-    /// The remote drives it directly via handlePress (Left/Right pick, Select activates), so there is no
-    /// SwiftUI @FocusState here - `upNextWantsCredits` is the highlighted button.
-    private var upNextBand: some View {
-        VStack {
-            Spacer()
-            HStack {
-                Spacer()
-                HStack(spacing: 28) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("UP NEXT").font(.caption.weight(.bold)).tracking(2)
-                            .foregroundStyle(.white)
-                        if let label = nextEpisodeLabel {
-                            Text(label).font(.title3.weight(.semibold))
-                                .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
-                        }
-                        if let segment = currentSkip, segment.kind == .credits,
-                           let remaining = autoSkipRemaining(for: segment) {
-                            Text("Skipping credits in \(max(1, Int(remaining.rounded(.up))))s")
-                                .font(.callout).foregroundStyle(.white.opacity(0.94))
-                        } else if let r = upNextRemaining {
-                            Text("Playing in \(String(r))s").font(.callout).foregroundStyle(.white.opacity(0.94))
-                        }
-                    }
-                    upNextButton("Play Now", systemImage: "play.fill", highlighted: !upNextWantsCredits)
-                    upNextButton("Watch Credits", systemImage: nil, highlighted: upNextWantsCredits)
+    private func upNextBand(_ displayed: EndTicket) -> some View {
+        let preview = episodeEndPreview(displayed)
+        let hasSource = canChooseNextSource(displayed)
+        return VStack(alignment: .leading, spacing: preview.compact ? 12 : 24) {
+            EpisodeEndDetails(preview: preview)
+            HStack(spacing: 24) {
+                upNextButton("Play Now", systemImage: "play.fill", highlighted: upNextAction == .play)
+                if hasSource {
+                    upNextButton("Choose Source", systemImage: "rectangle.stack", highlighted: upNextAction == .source)
                 }
-                .padding(.horizontal, 32).padding(.vertical, 22)
-                .frame(maxWidth: 820, alignment: .leading)
-                .vortxUpNextPanel(radius: 20)
-                .padding(Theme.Space.screenEdge * 1.5)
+                upNextButton("Watch Credits", systemImage: nil, highlighted: upNextAction == .credits)
             }
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
+        .padding(.horizontal, 32).padding(.vertical, preview.compact ? 14 : 24)
+        .frame(maxWidth: preview.compact ? 1040 : 1140, alignment: .leading)
+        .vortxUpNextPanel(radius: 20)
+        .padding(Theme.Space.screenEdge * 1.5)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
         .transition(accessibilityReduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
-        .animation(accessibilityReduceMotion ? nil : .easeOut(duration: 0.15), value: upNextWantsCredits)
+        .animation(accessibilityReduceMotion ? nil : .easeOut(duration: 0.15), value: upNextAction)
+        .onValueChange(of: displayed) { _ in self.upNextAction = .play }
+        .onValueChange(of: hasSource) { available in
+            if !available, self.upNextAction == .source { self.upNextAction = .credits }
+        }
+        .onDisappear { self.upNextAction = .play }
+        .accessibilityHidden(true) // RemoteCatcher owns the accessible controls.
     }
 
     private func upNextButton(_ title: LocalizedStringKey, systemImage: String?, highlighted: Bool) -> some View {
@@ -14177,16 +14213,88 @@ struct TVPlayerView: View {
         guard allowsWholeEpisodeChoices, let current = curMeta, current.type == "series",
               meta?.libraryId == current.libraryId,
               authoritativeSeriesEpisodes.map({ $0.id == current.libraryId && $0.type == "series" }) ?? true
-        else { return WholeEpisodeRoute(after: index, rows: snapshot.navigation) }
+        else {
+            guard let active = curMeta, active.type == "series" else { return .stop }
+            return WholeEpisodeIndex.ordinary(series: active.libraryId, after: index,
+                current: .init(id: active.videoId, season: active.season, episode: active.episode),
+                rows: snapshot.navigation)
+        }
         return wholeEpisodePlayback.route(after: index, current: current, snapshot: snapshot,
             launch: episodes, refreshed: authoritativeSeriesEpisodes?.rows, released: \.released,
-            permitsLabel: { $0.labelScope.allows($1) },
             viewer: playbackMutationTarget, core: core)
     }
 
+    private var ownsEpisodeEnd: Bool {
+        !ProfileStore.shared.needsPicker && ProfileStore.shared.pickerPresentation().pinChallenge == nil
+            && playbackMutationTarget.stillOwnsCurrentContext(core: core)
+    }
+
+    private var episodeEndAutoplay: Bool {
+        episodeEndPreferences.autoplay && !episodeSourceUnavailable && ownsEpisodeEnd
+    }
+
+    private var activeEndCredits: SkipSegment? {
+        guard let segment = currentSkip, segment.kind == .credits, segment.contains(currentTime) else { return nil }
+        return segment
+    }
+
+    private typealias EndTicket = EpisodeEndTicket<PlayerLoadToken>
+
+    private var episodeEndTicket: EndTicket? {
+        guard !upNextSuppressed, !leftPlayback, allowsWholeEpisodeChoices, acceptsPlayerCommand(),
+              !showPlaybackProblem, subtitleTiming.earTool == nil, watchPartyScenePhase == .active,
+              !skipTimingPending, currentSkip?.manualOnly != true, !skipTimeline.holdsAdvance(at: currentTime),
+              duration.isFinite, duration > 60, currentTime > 0, currentTime < duration,
+              (activeEndCredits != nil || duration - currentTime <= 20),
+              let current = curMeta, current.type == "series", meta?.libraryId == current.libraryId,
+              let owner = coordinator.player?.activeLoadToken, callbackBelongsToCommittedMedia(owner),
+              ownsEpisodeEnd,
+              let index = automaticEpisodeRoute.next, allEpisodes.indices.contains(index) else { return nil }
+        let row = allEpisodes[index]
+        guard row.id != current.videoId, episodeHasAired(row.id) else { return nil }
+        return EndTicket(series: current.libraryId, current: current.videoId,
+            video: .init(id: row.id, season: row.season, episode: row.episode),
+            episode: episodeSwitchGeneration, source: sourceSwitchGeneration,
+            epoch: autoSkipCountdown.epoch, load: owner)
+    }
+
+    private func canChooseNextSource(_ ticket: EndTicket) -> Bool {
+        chooseEpisodeSources != nil && ticket.canChooseSource(viewer: playbackMutationTarget, core: core)
+    }
+
+    private func chooseNextEpisodeSource(_ displayed: EndTicket) {
+        guard displayed == visibleEpisodeEnd, displayed.epoch == autoSkipCountdown.epoch,
+              canChooseNextSource(displayed) else { return }
+        // A failed handoff must leave a usable player, never a pending automatic transition.
+        episodeSourceUnavailable = true
+        nextSourceJoin?.withdraw()
+        if let segment = currentSkip, segment.kind == .credits {
+            AutoSkipCountdownPolicy.cancel(state: &autoSkipCountdown, segment: segment)
+        }
+        (coordinator.player as? MPVMetalViewController)?.disarmBingePrefetch(owner: displayed.load, reason: "choose source")
+        guard let request = displayed.sourceRequest(rows: allEpisodes, index: automaticEpisodeRoute.next,
+                refreshed: authoritativeSeriesEpisodes, account: account, viewer: playbackMutationTarget),
+              request.admits(episode: episodeSwitchGeneration, source: sourceSwitchGeneration),
+              chooseEpisodeSources?(request) == true else { return }
+        upNextSuppressed = true
+        leavePlayback()
+    }
+
+    private func episodeEndPreview(_ ticket: EndTicket) -> EpisodeEndPreview {
+        var choices = episodeEndPreferences
+        choices.autoplay = episodeEndAutoplay && !sleepAtEpisodeEnd
+        let skipping = activeEndCredits.flatMap { autoSkipRemaining(for: $0) }
+        return ticket.preview(rows: allEpisodes, index: automaticEpisodeRoute.next, refreshed: authoritativeSeriesEpisodes,
+            viewer: playbackMutationTarget, choices: choices, remaining: upNextRemaining, skipping: skipping,
+            paused: isPaused || buffering, confirm: BingePrefetchArmGate.stillWatchingDue(
+                promptEnabled: stillWatchingPromptEnabled, consecutiveAutoAdvances: consecutiveAutoAdvances,
+                after: stillWatchingAfterEpisodes), sourceUnavailable: episodeSourceUnavailable)
+    }
+
     private func playDisplayedNextEpisode() {
+        guard let ticket = episodeEndTicket, ticket.epoch == autoSkipCountdown.epoch else { return }
         let route = automaticEpisodeRoute
-        guard let id = route.target, episodeHasAired(id) else { return }
+        guard let id = route.target, id == ticket.video.id, episodeHasAired(id) else { return }
         if route.skipsEpisodes { playNext() }
         else { requestManualEpisodeNavigation(.next) }
     }
@@ -14337,32 +14445,21 @@ struct TVPlayerView: View {
         if let i = episodeIndex, i > 0 { play(episode: allEpisodes[i - 1]) }
     }
 
-    /// Seconds left until auto-advance, when the Up Next band should be on screen: a next episode queued,
-    /// a real runtime, the play head in the final stretch, and the user hasn't chosen to watch the credits.
+    private var visibleEpisodeEnd: EndTicket? {
+        guard controlsHidden, currentSkip?.kind == .credits || (duration > 60 && duration - currentTime <= 20)
+        else { return nil }
+        return episodeEndTicket
+    }
+
     private var upNextRemaining: Int? {
-        guard hasStartedPlaying, !loadFailed, !upNextSuppressed,
-              !skipTimingPending, !skipTimeline.holdsAdvance(at: currentTime), currentSkip?.manualOnly != true,
-              duration > 60, currentTime > 0 else { return nil }
+        guard duration > 60, currentTime > 0 else { return nil }
         let remaining = duration - currentTime
-        guard remaining > 0, remaining <= 20 else { return nil }
-        guard hasAiredNextEpisode else { return nil }
+        guard remaining > 0, remaining <= 20, episodeEndTicket != nil else { return nil }
         return Int(remaining.rounded(.up))
     }
-    /// Show the Up Next band IN PLACE of the credits Skip pill: the moment the play head enters a
-    /// credits segment (the same detection that drove the old Skip-Credits pill) and a next episode
-    /// exists, the band owns the bottom-right corner so the two never fight for it (the band used to
-    /// only appear in the last 20s, surfacing "after the credits were gone"). The last episode (no
-    /// next) keeps its plain Skip pill. Its countdown line still appears only inside the last-20s window.
+
     private var isCreditsUpNext: Bool {
-        hasStartedPlaying && !loadFailed && currentSkip?.kind == .credits && currentSkip?.manualOnly != true
-            && !skipTimingPending && !skipTimeline.holdsAdvance(at: currentTime)
-            && !upNextSuppressed && duration > 60 && hasAiredNextEpisode
-    }
-    /// Label of the episode that plays next, for the Up Next band.
-    private var nextEpisodeLabel: String? {
-        guard let next = automaticEpisodeRoute.next else { return nil }
-        let e = allEpisodes[next]
-        return "E\(e.episodeNumber) · \(e.episodeTitle)"
+        currentSkip?.kind == .credits && episodeEndTicket != nil
     }
 
     /// Auto-advance when an episode ends: next episode if there is one, otherwise leave the player.
@@ -14405,6 +14502,10 @@ struct TVPlayerView: View {
             } else if PlaybackTitleQueue.shared.completed(playbackQueueToken, meta: meta) {
                 leavePlayback()
             }
+            return false
+        }
+        if isEpisodePlaybackContext, !episodeEndAutoplay {
+            if nextSourceJoin?.isWaiting != true { leavePlayback() }
             return false
         }
         if downloadedPlayback != nil, isEpisodePlaybackContext {
@@ -14670,7 +14771,9 @@ struct TVPlayerView: View {
         addedPooledIDs = []; embeddedUploadDone = false
         markedWatched = false
         autoAddedThisPlayback = false
-        upNextSuppressed = false; upNextWantsCredits = false
+        upNextSuppressed = false
+        upNextAction = .play
+        episodeSourceUnavailable = false
         sourceHops = 0; exhaustedURLs = []
         recoveryDeadline?.cancel(); recoveryDeadline = nil
         midPlayRecoveryCount = 0; midPlayFailureOwner = nil
@@ -15376,6 +15479,7 @@ struct TVPlayerView: View {
     /// Kick off one owned preload attempt. The pure policy turns the four-Hz player clock into at most three
     /// ordinary attempts plus one last credits attempt, so failure never becomes a fetch storm.
     private func preloadNextIfNeeded() {
+        guard !upNextSuppressed, !episodeSourceUnavailable else { return }
         guard nextSourceJoin?.isWaiting != true else { return }
         guard downloadedPlayback == nil else { return }
         guard privatePlayback == nil, !switchingEpisode, !leftPlayback,
@@ -16125,7 +16229,7 @@ struct TVPlayerView: View {
                          expectedSize: held.stream.behaviorHints?.videoSize, authorized: {
             !loadFailed && !leftPlayback && !isCurrentLiveStream && !switchingEpisode && pendingAdvance == nil
                 && nextSourceJoin?.isWaiting != true
-                && !sleepAtEpisodeEnd && !upNextSuppressed && downloadedPlayback == nil
+                && !sleepAtEpisodeEnd && !upNextSuppressed && episodeEndAutoplay && downloadedPlayback == nil
                 && (coordinator.player is MPVMetalViewController
                     || (isAetherEngineActive && held.preparedRemux == nil)
                     || (coordinator.player as? AVPlayerEngineController)?.canMountBufferedVideo == true)
@@ -16157,6 +16261,7 @@ struct TVPlayerView: View {
     /// tick whose end would hand off to playNext, once the near-credits refresh can no longer move its URL.
     /// Baked off on Apple TV; the remote switch turns it on.
     private func armBingePrefetchIfEligible(position: Double) {
+        guard episodeEndAutoplay else { return }
         guard let mpv = coordinator.player as? MPVMetalViewController, mpv.bingePrefetchCanArm,
               BingePrefetchConfig.isEnabled(platform: .current, feature: { RemoteConfig.snapshot.isFeatureOn($0, default: $1) }),
               PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: position, duration: duration),
@@ -16392,6 +16497,7 @@ struct TVPlayerView: View {
     /// exit (Back-to-exit, the close button, the terminal auto-advance) routes through here, so no
     /// engine is leaked.
     private func leavePlayback() {
+        OfflineLibrary.shared.stop(session: playbackSessionID)
         ApplePlaybackLifecycle.shared.unmount(progressUploadHoldToken)
         privatePlayback?.end()
         if downloadedPlayback != nil, leftPlayback { onClose(); return }
@@ -17587,7 +17693,9 @@ struct TVPlayerView: View {
         if let confirmed, confirmed.isSeasonRollover {
             next = confirmed.revalidated()
         } else {
-            next = DownloadStore.shared.nextPlayableDownload(after: downloadedPlayback.record)
+            next = downloadedPlayback.offlineSuccessor(
+                DownloadStore.shared.nextPlayableDownload(after: downloadedPlayback.record)
+            )
         }
         guard var successor = next, onDownloadedAdvance != nil else {
             leavePlayback()
@@ -17830,13 +17938,20 @@ struct TVPlayerView: View {
             return items + advisoryItems
         }
 
-        if controlsHidden, upNextRemaining != nil || isCreditsUpNext {
-            return [
-                .init(id: "up-next.play", label: String(localized: "Play next episode now"),
-                      traits: upNextWantsCredits ? .button : [.button, .selected]),
-                .init(id: "up-next.credits", label: String(localized: "Watch Credits"),
-                      traits: upNextWantsCredits ? [.button, .selected] : .button)
-            ]
+        if controlsHidden, upNextRemaining != nil || isCreditsUpNext, let displayed = visibleEpisodeEnd {
+            let preview = episodeEndPreview(displayed)
+            var items = [RemoteCatcher.AccessibilityItem(id: "up-next.play",
+                label: String(localized: "Play next episode now"), value: preview.spoken,
+                traits: upNextAction == .play ? [.button, .selected] : .button)]
+            if canChooseNextSource(displayed) {
+                items.append(.init(id: "up-next.source", label: String(localized: "Choose Source"),
+                    hint: String(localized: "Stops playback and opens sources for the next episode."),
+                    traits: upNextAction == .source ? [.button, .selected] : .button))
+            }
+            items.append(.init(id: "up-next.credits", label: String(localized: "Watch Credits"),
+                hint: String(localized: "Cancels autoplay and keeps the credits playing."),
+                traits: upNextAction == .credits ? [.button, .selected] : .button))
+            return items
         }
 
         if showInfo {
@@ -17913,8 +18028,12 @@ struct TVPlayerView: View {
             if skipActionDelayed || skipPillFocusedCancel, autoSkipRemaining(for: segment) != nil { return "skip.cancel" }
             return "skip.primary"
         }
-        if controlsHidden, upNextRemaining != nil || isCreditsUpNext {
-            return upNextWantsCredits ? "up-next.credits" : "up-next.play"
+        if let displayed = visibleEpisodeEnd {
+            switch upNextAction {
+            case .play: return "up-next.play"
+            case .source: return canChooseNextSource(displayed) ? "up-next.source" : "up-next.credits"
+            case .credits: return "up-next.credits"
+            }
         }
         if showInfo { return "control.\(controlAccessibilityID(selected))" }
         return nil
@@ -18041,8 +18160,9 @@ struct TVPlayerView: View {
         }
         if identity == "still-watching.continue" { stillWatchingWantsStop = false }
         if identity == "still-watching.stop" { stillWatchingWantsStop = true }
-        if identity == "up-next.play" { upNextWantsCredits = false }
-        if identity == "up-next.credits" { upNextWantsCredits = true }
+        if identity == "up-next.play" { upNextAction = .play }
+        if identity == "up-next.source" { upNextAction = .source }
+        if identity == "up-next.credits" { upNextAction = .credits }
     }
 
     private func remoteAccessibilityActivate(_ identity: String) {
@@ -18107,6 +18227,9 @@ struct TVPlayerView: View {
         case "up-next.play":
             guard controlsHidden, upNextRemaining != nil || isCreditsUpNext else { return }
             playDisplayedNextEpisode()
+        case "up-next.source":
+            guard let displayed = visibleEpisodeEnd else { return }
+            chooseNextEpisodeSource(displayed)
         case "up-next.credits":
             guard controlsHidden, upNextRemaining != nil || isCreditsUpNext else { return }
             watchCredits()

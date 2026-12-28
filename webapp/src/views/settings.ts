@@ -1,5 +1,5 @@
 import { actionOf, escapeHtml } from "../lib/dom";
-import { currentOfflineHost, offlineStatus, refreshOfflineStatus } from "../lib/offlineStorage";
+import { currentOfflineHost, offlineStatus, offlineSupported, refreshOfflineStatus } from "../lib/offlineStorage";
 import { STYLE, TINTS, chooseBadgeStyle, readTints, type BadgeSettings } from "../lib/sourceBadgeSettings";
 import { badgePackEditor, packSettings } from "../lib/sourceBadges";
 import { badgeEditorButton, badgeEditorPanel, wireBadgeEditor } from "./sourceBadgeEditor";
@@ -63,6 +63,7 @@ import {
 } from "../lib/settings";
 import { TIMING_COPY } from "../lib/subtitleTimingContract";
 import { AUTO_SKIP_CHOICES, parseAutoSkipDelay, type AutoSkipKinds } from "../lib/autoSkip";
+import { upNextSettings, upNextLabels, type UpNextField } from "../lib/upNext";
 import { postPlaySetting } from "../lib/postPlay";
 import { autoSkipKindSetting, INTRO_PROMPT_LIMIT } from "../lib/autoSkipKinds";
 import { episodeChoices, type EpisodeChoices } from "../lib/episodeChoices";
@@ -166,6 +167,7 @@ let logoutNotice = "";
 let releasesNotice = "";
 let captions: ReturnType<typeof captionEditor>;
 let previews: ReturnType<typeof previewEditor>;
+let nextEditor: ReturnType<typeof upNextSettings> = null;
 let endEditor: ReturnType<typeof postPlaySetting> = null;
 let retryEditor: ReturnType<typeof badSourceAutoRetrySetting> = null;
 let cinemaEditor: ReturnType<typeof cinemaPreferences>;
@@ -277,6 +279,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   if (sourceEditor?.id !== active.id) sourceEditor = null;
   const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
   previews = unavailable || active.kids ? undefined : previewEditor(active.id, active.nativeBinding);
+  nextEditor = unavailable || active.kids ? null : upNextSettings(active.id, active.nativeBinding);
   endEditor = unavailable || active.kids ? null : postPlaySetting(active.id, active.nativeBinding);
   retryEditor = unavailable || active.kids ? null : badSourceAutoRetrySetting(active.id, active.nativeBinding);
   cinemaEditor = unavailable || active.kids ? undefined : cinemaPreferences();
@@ -317,7 +320,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
       ${group("integrations", "Integrations", row("Trakt", "",
         "On Apple devices and Android phones, open Settings → Integrations. On Android TV, open Settings → Trakt & SIMKL. Android offers optional read-only watched badges on the owner’s Home screen. Playback here does not scrobble to Trakt."))}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
-      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled, skipEditor?.values, skipEditor?.introPromptSeconds, endEditor?.enabled)}
+      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled, skipEditor?.values, skipEditor?.introPromptSeconds, endEditor?.enabled, upNextRows())}
       ${cinemaSection()}
       ${unavailable || active.kids || !hiddenRecommendations() ? "" : group("live-guide", "Live TV",
         row("TV guide and listings", '<a class="chip" href="#/live?edit=guide">Edit TV guide</a>',
@@ -332,7 +335,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
       ${subtitleStyleSection(style.subtitleScale, style.subtitleFont, style.subtitleColor, style.subtitleEdge, style.subBrightness,
         sample(style), captionRows(captions, row))}
       ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
-      ${offlineSection()}
+      ${offlineSection(!unavailable && !active.kids)}
       ${unavailable || active.kids ? "" : group("service-health", "Service health", serviceHealthControls)}
       ${unavailable || active.kids ? "" : group("hidden-titles", "Not interested", hiddenPicksPanel(),
         "Hidden titles stay out of Top Picks and More Like This for this profile on this device. Restore any of your last 100 choices here.")}
@@ -581,6 +584,21 @@ function advisorySection(): string {
     "Guides stay on this device. Coverage varies and may be incomplete. Age ratings are separate.");
 }
 
+function upNextRows(): string {
+  if (!nextEditor) return "";
+  const { values } = nextEditor;
+  const hints: Partial<Record<UpNextField, string>> = {
+    autoplay: "Continue at the end when a matching source is available. You can always play next, choose a source or watch the credits.",
+    title: "Spoiler-safe mode keeps unwatched titles, descriptions and artwork hidden.",
+    countdown: "Hide the seconds and keep the autoplay notice and Watch credits button.",
+    compact: "Use less space for the preview and keep every action.",
+  };
+  return (Object.keys(upNextLabels) as UpNextField[]).map(field => {
+    const name = upNextLabels[field];
+    return row(name, toggle("up-next", values[field], false, name, field), hints[field]);
+  }).join("") + '<p role="status" class="settings-footer" data-up-next-error></p>';
+}
+
 function playbackSection(
   directLinksOnly: boolean,
   skipStep: number,
@@ -591,6 +609,7 @@ function playbackSection(
   skipKinds?: AutoSkipKinds,
   introPromptSeconds?: number,
   postPlay?: boolean,
+  nextRows = "",
 ): string {
   const quality = segmented(
     [
@@ -621,6 +640,7 @@ function playbackSection(
         "After a movie or series finale, show collection and similar titles. Uses available watch history and never starts playback.") +
     row("Spoiler-safe mode", toggle("toggle-spoiler-safe", protect || player.spoilerSafe, protect, "Spoiler-safe mode"),
       "Hide unwatched episode images, titles and summaries. Hover, move focus or tap once to reveal an episode.") +
+    nextRows +
     previewRow() +
     row("Online skip suggestions", toggle("toggle-online-skip", player.onlineSkipSuggestions, false, "Online skip suggestions"),
       "Send the IMDb ID and episode numbers to VortX for optional skip times when playback starts. Built-in chapters work without this.") +
@@ -1045,13 +1065,15 @@ function controllerSection(on: boolean, family: GlyphFamily | null): string {
   return group("controller", "Game controller", row(label, toggle("toggle-controller", on, false, label), controllerSettingDescription(family)));
 }
 
-function offlineSection(): string {
+function offlineSection(adult: boolean): string {
+  const supported = adult && offlineSupported();
   return group("offline", "Offline downloads", `
     <div class="settings-row">
       <div class="settings-row-label" data-setting-label="Video storage">
-        <span>Streaming only</span>
-        <span class="settings-row-sub" data-offline-status role="status">${escapeHtml(offlineStatus(currentOfflineHost()))}</span>
+        <span>${supported ? "Video storage" : "Streaming only"}</span>
+        <span class="settings-row-sub" data-offline-status role="status">${adult ? escapeHtml(offlineStatus(currentOfflineHost())) : "Offline videos require an unlocked adult profile."}</span>
       </div>
+      ${supported ? '<a class="chip" href="#/offline">Manage offline videos</a>' : ""}
     </div>`,
     "Videos don’t download in the background. Local backups include settings and library data, without video files.");
 }
@@ -1245,6 +1267,15 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ preferredQuality: Number(d.q) || 0 });
     case "set-skip":
       return commit({ skipStep: Number(d.skip) || 10 });
+    case "up-next": {
+      if (nextEditor && host?.contains(hit.node)) {
+        const saved = nextEditor.toggle(d.category);
+        rerender();
+        const status = host.querySelector("[data-up-next-error]");
+        if (!saved && status) status.textContent = "Could not save Up next. Check your profile and browser storage.";
+      }
+      return true;
+    }
     case "toggle-post-play":
     case "toggle-bad-source-auto-retry": {
       const editor = hit.action === "toggle-post-play" ? endEditor : retryEditor;

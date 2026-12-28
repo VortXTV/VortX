@@ -40,7 +40,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -126,6 +125,10 @@ import com.vortx.android.player.atSourceSwitchPosition
 import com.vortx.android.player.AutoAddLibrarySetting
 import com.vortx.android.player.BadSourceAutoRetrySetting
 import com.vortx.android.player.BingePrefetchConfig
+import com.vortx.android.player.downloadedEndEpisode
+import com.vortx.android.player.UpNextOverlay
+import com.vortx.android.player.canObserveLocalBuffering
+import com.vortx.android.player.rememberEpisodeEnd
 import com.vortx.android.player.NextEpisodePreloadPolicy
 import com.vortx.android.player.NextEpisodePreloadTaskOwner
 import com.vortx.android.player.MpvEngineFactory
@@ -249,7 +252,6 @@ import com.vortx.android.ui.theme.glassFill
 import com.vortx.android.ui.theme.vortxGlass
 import com.vortx.android.ui.network.HomeWithPinnedFolders
 import com.vortx.android.ui.theme.vortxGlassPanel
-import com.vortx.android.ui.theme.vortxGlassProminent
 import com.vortx.android.ui.theme.vortxGlassStrip
 import com.vortx.android.ui.viewmodel.AccountViewModel
 import com.vortx.android.ui.viewmodel.AddonPairingViewModel
@@ -267,7 +269,6 @@ import com.vortx.android.ui.viewmodel.SearchViewModel
 import com.vortx.android.ui.viewmodel.StremioXViewModelFactory
 import com.vortx.android.ui.viewmodel.VortXAccountViewModel
 import com.vortx.android.ui.viewmodel.rememberReplacingViewModelStoreOwner
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -1286,7 +1287,7 @@ fun VortXApp(
             }
             // The next episode being offered, set by onEnded. Keyed per playable so advancing into the
             // next episode (a NEW playable) clears the offer automatically.
-            var upNext by remember(playable) { mutableStateOf<Episode?>(null) }
+            var upNext by remember(historyIdentity) { mutableStateOf<Episode?>(null) }
             var downloadedUpNext by remember(playable) {
                 mutableStateOf<Pair<Playable, CompletableDeferred<Boolean?>>?>(null)
             }
@@ -1338,6 +1339,26 @@ fun VortXApp(
                 com.vortx.android.ui.episodes.BindEpisodeAdvance(advanceVm, partyRoom,
                     queueMount != null || !visibleQueueState?.entries.isNullOrEmpty(), historyIdentity.playable.watchPartyVideoId)
                 DisposableEffect(queueMount) { onDispose { queueMount?.retireMount() } }
+                fun chooseEpisodeSource(episodeId: String) {
+                    if (ownsReplacement() && !retryingSource && !manualSourcePick) {
+                        preloadTaskOwner.cancel()
+                        preloadPolicy.invalidate()
+                        pendingDirectResumeTarget = null
+                        pendingRandomTitlePlayRequest = null
+                        pendingQueueToken = null
+                        pendingQueueAccepted = false
+                        pendingQueueAutomatic = false
+                        quickWatchIdentity = null
+                        autoAdvanceStreak[0] = 0
+                        advanceVm?.showEpisodeSources(episodeId)
+                        playing = null
+                    }
+                }
+                val episodeEnd = rememberEpisodeEnd(advanceVm, historyIdentity) {
+                    ownsReplacement() && !retryingSource && !manualSourcePick && !showPlaybackQueue &&
+                        queueMount == null && visibleQueueState?.entries.isNullOrEmpty() &&
+                        !fileRecoveryPausedNow() && canObserveLocalBuffering(partyRoom?.session?.state?.value?.phase, false)
+                }
                 PlayerScreen(
                     playable = playable,
                     watchPartyRoom = partyRoom,
@@ -1429,21 +1450,7 @@ fun VortXApp(
                             advanceVm?.admittedAutomaticSwitches().orEmpty()
                         } else emptyList()
                     },
-                    onEpisodeSources = { episodeId ->
-                        if (ownsReplacement() && !retryingSource && !manualSourcePick) {
-                            preloadTaskOwner.cancel()
-                            preloadPolicy.invalidate()
-                            pendingDirectResumeTarget = null
-                            pendingRandomTitlePlayRequest = null
-                            pendingQueueToken = null
-                            pendingQueueAccepted = false
-                            pendingQueueAutomatic = false
-                            quickWatchIdentity = null
-                            autoAdvanceStreak[0] = 0
-                            advanceVm?.showEpisodeSources(episodeId)
-                            playing = null
-                        }
-                    },
+                    onEpisodeSources = ::chooseEpisodeSource,
                     onSwitchSource = advanceVm?.takeIf { it === mountedVm && !retryingSource && !manualSourcePick }?.let { vm ->
                         { source, playAdmission, automatic ->
                             upNext = null
@@ -1472,6 +1479,7 @@ fun VortXApp(
                         }
                     },
                     episodeHandoffRequest = episodeHandoffRequest,
+                    episodeEnd = episodeEnd,
                     onEpisodeHandoffQueued = { sequence ->
                         if (episodeHandoffRequest?.sequence == sequence) episodeHandoffRequest = null
                     },
@@ -1559,7 +1567,7 @@ fun VortXApp(
                     // Natural end of the stream: offer the next episode when the open series has one,
                     // otherwise keep the old exit back to the detail page.
                     onEnded = {
-                        val next = if (ownsReplacement() && !retryingSource && !manualSourcePick) mountedVm?.nextEpisode() else null
+                        val next = if (ownsReplacement() && !retryingSource && !manualSourcePick) episodeEnd.next() else null
                         if (next != null) upNext = next else if (playing === playable) {
                             mountedVm?.abandonPlaybackRoute()
                             playing = null
@@ -1645,15 +1653,10 @@ fun VortXApp(
                 )
                 // The player owns this download's terminal job. The overlay only answers its one offer.
                 downloadedUpNext?.let { (next, choice) ->
-                    val nextContext = requireNotNull(next.playbackContext)
                     UpNextOverlay(
-                        episode = Episode(
-                            id = nextContext.videoId,
-                            title = next.episodeTitle ?: nextContext.title,
-                            season = requireNotNull(nextContext.season),
-                            episode = requireNotNull(nextContext.episode),
-                        ),
-                        resolving = false,
+                        episode = next.downloadedEndEpisode(), tv = false, offer = choice, interactive = episodeEnd.interactive,
+                        current = { choice.isActive && downloadHandoffCurrent() &&
+                            isDownloadedPlaybackAdmissionCurrent(next) && !fileRecoveryPausedNow() },
                         onPlayNow = { choice.complete(false) },
                         onAutoAdvance = { choice.complete(true) },
                         onCancel = { choice.complete(null) },
@@ -1664,7 +1667,7 @@ fun VortXApp(
                     fun requestNext(automatic: Boolean) {
                         if (!ownsReplacement() || retryingSource || manualSourcePick || upNext !== nextEp) return
                         upNext = null
-                        if (advanceVm.nextEpisode() != nextEp) {
+                        if (!episodeEnd.accepts(nextEp)) {
                             advanceVm.abandonPlaybackRoute()
                             playing = null
                             return
@@ -1673,7 +1676,21 @@ fun VortXApp(
                     }
                     UpNextOverlay(
                         episode = nextEp,
-                        resolving = false,
+                        tv = false, interactive = episodeEnd.interactive,
+                        interaction = episodeEnd.interaction, offer = episodeEnd.terminal,
+                        current = { upNext === nextEp && episodeEnd.accepts(nextEp) },
+                        onChooseSource = {
+                            if (upNext === nextEp && episodeEnd.accepts(nextEp)) chooseEpisodeSource(nextEp.id)
+                        },
+                        onRetire = {
+                            if (upNext === nextEp && playing === playable) {
+                                upNext = null
+                                if (episodeEnd.terminal?.invoke() == true) {
+                                    advanceVm.abandonPlaybackRoute()
+                                    playing = null
+                                }
+                            }
+                        },
                         // A countdown-expiry advance is an AUTO-advance: grow the streak so the binge
                         // boundary can fire on the next episode. A manual "Play now" tap or Cancel is
                         // presence, so it resets the streak (Apple's `noteInteraction`). Both paths play.
@@ -2944,96 +2961,6 @@ private fun CinemaCompactNavigation(
     }
 }
 
-/// The Up Next card shown over the ended player: episode label, a Play-now action, a Cancel back to
-/// the detail page, and a countdown that auto-plays when it runs out. [resolving] (the next episode's
-/// source resolve in flight) freezes the card on "Starting…"; a resolve failure never strands it (the
-/// shell's collector exits to the detail page on [Playback.Failed]).
-@Composable
-private fun UpNextOverlay(
-    episode: Episode,
-    resolving: Boolean,
-    onPlayNow: () -> Unit,
-    onCancel: () -> Unit,
-    /// Fired instead of [onPlayNow] when the COUNTDOWN expires (an automatic advance), so the host can
-    /// distinguish an unattended binge from a deliberate "Play now" tap. Both ultimately play the episode.
-    onAutoAdvance: () -> Unit = onPlayNow,
-) {
-    var secondsLeft by remember(episode.id) { mutableStateOf(UP_NEXT_COUNTDOWN_S) }
-    // Latched once the advance has been kicked (countdown expiry OR the Play-now tap), so neither path
-    // can double-fire the other.
-    var fired by remember(episode.id) { mutableStateOf(false) }
-    val currentOnPlayNow by rememberUpdatedState(onPlayNow)
-    val currentOnAutoAdvance by rememberUpdatedState(onAutoAdvance)
-    LaunchedEffect(episode.id) {
-        while (secondsLeft > 0) {
-            delay(1_000)
-            secondsLeft--
-        }
-        if (!fired) {
-            fired = true
-            currentOnAutoAdvance()
-        }
-    }
-    Box(Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(24.dp)
-                .vortxGlass(RoundedCornerShape(14.dp), fillAlpha = VortXGlass.playerControlFillAlpha,
-                    highlight = 0.36f, shadow = VortXGlass.Shadow.panel)
-                .padding(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = "Up Next",
-                style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
-                color = Color.White,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            Text(
-                text = buildString {
-                    append("S${episode.season} E${episode.episode}")
-                    if (episode.title.isNotBlank()) append(" · ${episode.title}")
-                },
-                style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
-                color = Color.White,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = if (resolving || fired) "Starting…" else "Play now · ${secondsLeft}s",
-                    color = VortXTheme.colors.glassAction().ink,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                    modifier = Modifier
-                        .vortxGlassProminent(shape = RoundedCornerShape(8.dp), tint = VortXTheme.colors.accent)
-                        .clickable(enabled = !resolving && !fired) {
-                            fired = true
-                            currentOnPlayNow()
-                        }
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                )
-                val secondary = VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha)
-                Text(
-                    text = "Cancel",
-                    color = secondary.ink,
-                    fontSize = 14.sp,
-                    modifier = Modifier
-                        .vortxGlass(RoundedCornerShape(8.dp), fill = secondary.fill,
-                            highlight = .36f, shadow = VortXGlass.Shadow.disc)
-                        .clickable(onClick = onCancel)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                )
-            }
-        }
-    }
-}
-
 /// The bad-source ladder's in-flight affordance: a dimmed frame + spinner while the next ranked source
 /// resolves, so a junk/dead source reads as "finding you a working file", never as a finished episode
 /// or a dead player. Closed automatically when the retried source's playable swaps in (the overlay
@@ -3226,7 +3153,3 @@ private fun manualSourceControlFocus(requester: FocusRequester? = null): Modifie
         .onFocusChanged { focused = it.isFocused }
         .border(2.dp, if (focused) VortXTheme.colors.accent else Color.Transparent, RoundedCornerShape(10.dp))
 }
-
-/// Seconds the Up Next overlay counts down before auto-playing the next episode. Long enough to cancel,
-/// short enough that a binge never waits.
-private const val UP_NEXT_COUNTDOWN_S = 6
