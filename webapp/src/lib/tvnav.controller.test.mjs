@@ -308,3 +308,24 @@ test("Back dismisses the playback review before leaving Settings", () => {
   assert.ok(browser.controllerNavigate("back"));
   assert.equal(state.route, "home");
 });
+
+test("controller Back clears episode search, closes label editing and cancels a pending settings reset", () => {
+  reset({ route: "detail" });
+  const detail = dom.document.getElementById("detail-host");
+  detail.classList.add("active");
+  detail.innerHTML = '<button data-action="episode-options" aria-expanded="true">Done labelling</button>' +
+    '<button class="episode-clear">Clear</button>';
+  const clicks = [];
+  detail.addEventListener("click", event => { clicks.push(event.target.textContent); event.target.remove(); });
+  browser.controllerNavigate("back");
+  browser.controllerNavigate("back");
+  assert.deepEqual(clicks, ["Clear", "Done labelling"]);
+  assert.deepEqual(state.calls, []);
+  reset({ route: "settings" });
+  const main = dom.document.getElementById("main");
+  main.innerHTML = '<div data-episode-reset><button data-action="cancel-episode-reset">Cancel</button></div>';
+  main.addEventListener("click", event => clicks.push(event.target.textContent));
+  browser.controllerNavigate("back");
+  assert.equal(clicks.at(-1), "Cancel");
+  assert.deepEqual(state.calls, []);
+});

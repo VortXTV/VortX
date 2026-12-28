@@ -23,6 +23,7 @@ const entries = [
   [actual + '/scripts/native-migration-supervisor.cjs', '8564725ba74e292810a1512ca7723966578e126f2ac4f6aa66312de1ef9657fe'],
   [actual + '/app/Sources/Player/SkipSegments.swift', null],
   [actual + '/app/SourcesShared/ReleaseAgenda.swift', null],
+  [actual + '/app/SourcesShared/WholeEpisodeChoices.swift', null],
 ];
 const captured = entries.map(([file, expected]) => {
   const bytes = fs.readFileSync(file);
@@ -71,6 +72,7 @@ if (mode === 'current') {
     member(agenda, '    static func automaticEpisodeDate('),
     '}',
     member(nav, 'final class AppleEpisodeNavigationOrder<'),
+    member(captured[7].bytes.toString(), 'struct WholeEpisodeRoute {'),
     'struct CoreVideo: Equatable {',
     '    var released: String? = nil',
     '    static func == (a: Self, b: Self) -> Bool {',
@@ -98,6 +100,11 @@ if (mode === 'current') {
     '    private let episodeOrder = AppleEpisodeNavigationOrder<CoreVideo>()',
     '    var authoritativeSeriesEpisodes: (id: String, type: String, rows: [CoreVideo])?',
     member(tv, '    private func automaticReleaseDate(_ id: String, fallback:'),
+    // The historical cost ledger has no active profile or labels. Use the production ordinary route
+    // with that snapshot. The annotated path is exercised separately in WholeEpisodeChoicesTests.
+    '    private func projectedEpisodeRoute(after index: Int, snapshot: AppleEpisodeNavigationOrder<CoreVideo>.Snapshot) -> WholeEpisodeRoute {',
+    '        WholeEpisodeRoute(after: index, rows: snapshot.navigation)',
+    '    }',
     member(tv, '    private var hasAiredNextEpisode:'),
     member(tv, '    private var episodeSnapshot:')
   ].join('\n'));

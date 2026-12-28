@@ -63,6 +63,10 @@ import { icon } from "../lib/icons";
 import { previewTarget } from "../lib/hostedPreview";
 import { EPISODES_PER_PAGE, episodePage, guardEpisodeScroll, mountEpisodeTools, type EpisodeNavigation } from "../lib/episodeNavigation";
 import { seriesAlerts } from "../lib/episodeAlerts";
+import { flagEpisodeConflicts, prefixInventory } from "../lib/episodePrefix";
+import { bindEpisodeWatch, episodeWatchButton } from "./episodeWatch";
+import { episodeChoices, episodeSequence, type EpisodeKind, type SeriesChoices } from "../lib/episodeChoices";
+import { episodeFailure, episodeNames, episodeOptions, episodeToggle, labelButtons } from "./episodeOptions";
 import { bindEpisodeCovers } from "./episodeCovers";
 import { ambiguousEpisodeIds, chartable, SeasonChart, seasonLabel } from "./seasonChart";
 import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen, type SourceOutcome } from "../lib/player";
@@ -179,7 +183,12 @@ interface DetailState {
   selectedSeason: number | null;
   episodeNavigation?: EpisodeNavigation & { chartPick?: Video };
   episodeChart?: SeasonChart;
+  labels?: SeriesChoices;
+  editingLabels?: boolean;
+  revealAll?: boolean;
   ambiguousEpisodes?: Set<string>;
+  prefix?: ReturnType<typeof prefixInventory>;
+  refreshEpisodeMarks?: () => void;
   chartCurrent?: () => boolean;
   openEpisode: Video | null;
   liveEpisodes: WeakSet<Video>;
@@ -383,6 +392,7 @@ export async function openDetail(
       state.episodeChoice = { remaining, current: metadataCurrent, grant, pending: null, link };
     }
   }
+  if (series && link && !station && !mix) state.labels = seriesLabels(state);
   if (link) landLink(state, state.meta, link, series);
   if (mix) {
     const video = state.openEpisode;
@@ -415,6 +425,10 @@ export async function openDetail(
 function listedEpisodes(owner: DetailState, meta: MetaItem, source: "original" | "alternate"): Video[] {
   const videos = seriesEpisodes(owner.id, meta.videos, source, owner.liveEpisodes);
   owner.ambiguousEpisodes = ambiguousEpisodeIds(owner.id, videos);
+  if (Array.isArray(meta.videos)) flagEpisodeConflicts(owner.id, meta.videos, videos, owner.ambiguousEpisodes);
+  if (owner.chartCurrent && owner.meta && videos.length) {
+    owner.prefix = prefixInventory(owner.meta, meta, videos, owner.liveEpisodes, owner.ambiguousEpisodes);
+  }
   if (Array.isArray(meta.videos) && videos.length < meta.videos.length) owner.incompleteEpisodes = true;
   return videos;
 }
@@ -440,6 +454,7 @@ async function findEpisodes(button: HTMLElement): Promise<boolean> {
     return true;
   }
   owner.meta = { ...owner.meta, videos };
+  owner.labels = seriesLabels(owner);
   choice.remaining = [];
   if (choice.link) landLink(owner, owner.meta, choice.link, true);
   if (owner.openEpisode) {
@@ -1044,6 +1059,8 @@ function sourcesCurrent(owner: DetailState): boolean {
   if (owner.chartCurrent && !owner.chartCurrent()) {
     owner.chartCurrent = undefined;
     owner.episodeChart = undefined;
+    owner.prefix = undefined;
+    hostEl?.querySelectorAll(".episode-watch").forEach(node => node.remove());
     hostEl?.querySelector(".episode-chart")?.remove();
     hostEl?.querySelector('[data-action="season-chart"]')?.remove();
   }
@@ -1087,6 +1104,7 @@ if (typeof window !== "undefined") {
   const checkSources = () => { if (state?.sourcesCurrent) sourcesCurrent(state); };
   window.addEventListener?.("vortx:progress-removed", refreshChart);
   window.addEventListener?.("pagehide", () => {
+    hostEl?.querySelector<HTMLButtonElement>("[data-cancel-prefix]")?.click();
     if (state?.privatePlayback) setPrivatePlayback(state, false);
   });
   window.addEventListener?.("vortx:addons-changed", checkSources);
@@ -1096,7 +1114,16 @@ if (typeof window !== "undefined") {
       checkSources();
       if (state?.liveChannel && !state.liveChannel.alternatives?.().length) hostEl?.querySelector("[data-live-alternatives]")?.remove();
     }
-    if (!key || key.startsWith("vortx.web.cw.removed.")) refreshChart();
+    if (!key || key.startsWith("vortx.history.")) {
+      hostEl?.querySelector<HTMLButtonElement>("[data-cancel-prefix]")?.click();
+      if (!key || key.endsWith(".marked")) state?.refreshEpisodeMarks?.();
+    }
+    if (!key || key.startsWith("vortx.web.cw.removed.") || key.startsWith("vortx.history.")) refreshChart();
+    if (state?.labels && !state.labels.current()) {
+      state.preparing?.request.cancel();
+      state.preparing = state.prepared = null;
+      if (!state.openEpisode && !hostEl?.querySelector(".trailer-overlay")) render();
+    }
   });
 }
 
@@ -1189,6 +1216,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   if (hit.action === "play-best" && !hostEl?.contains(hit.node)) return true;
   if (hit.action === "chart-status") return true;
   if (hit.action === "source-compatible" && !hostEl?.contains(hit.node)) return true;
+  if (handleEpisodeOptions(state, hit.action, hit.node)) return true;
   if ((hit.action === "open-episode" || hit.action === "select-season") &&
       hit.node.matches?.(".episode, .btn-primary, .chip") && !hostEl?.contains(hit.node)) return true;
   if (hit.action === "confirm-torrent-file" || hit.action === "choose-movie-file") {
@@ -1281,7 +1309,8 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
     case "close-trailer": {
       const refresh = hostEl?.querySelector(".trailer-overlay[data-provider-refresh]");
       closeTrailer();
-      refreshChart();
+      if (state.labels && !state.labels.current()) render();
+      else refreshChart();
       if (refresh && state.listingCurrent?.() && (!state.episodeChoice || state.episodeChoice.current())) renderProviderUpdate();
       return true;
     }
@@ -1434,6 +1463,8 @@ function render(focus?: DetailState["renderedFocus"]): void {
   const editing = state.renderedSources ? hostEl.querySelector<HTMLInputElement>(".source-query") : null;
   const caret = editing && editing === document.activeElement ? [editing.selectionStart, editing.selectionEnd] : null;
   const keepFocus = !focus && (tvFocusOn() || document.activeElement?.closest?.("[data-similar]") || focusWishes[0]?.action === "season-chart" ||
+    (state.labels && (focusWishes.some(wish => wish.action === "episode-options") ||
+      document.activeElement?.closest?.(".episode-options, .episode-label-row"))) ||
     (state.episodeChart && document.activeElement?.closest(".episode-chart")) ||
     (state.episodeNavigation?.chartPick && document.activeElement?.matches(".episode[aria-current]")) || (state.episodeChoice &&
     document.activeElement === hostEl.querySelector('[data-action="find-episodes"]')));
@@ -1452,12 +1483,27 @@ function render(focus?: DetailState["renderedFocus"]): void {
   renderedReleases = releases();
   state.explanations = new WeakMap();
   document.title = `${state.meta.name} · VortX`;
+  state.refreshEpisodeMarks = undefined;
   if (isSeries(state.type)) renderSeries(hostEl, state.meta);
   else renderMovie(hostEl, state.meta);
   state.paintSimilar?.();
   hostEl.querySelector<HTMLElement>("[data-similar]")?.addEventListener("keydown", blockHeldActivation);
   const surface = hostEl.querySelector<HTMLElement>(".detail");
   if (surface && state.postersCurrent) bindPosterOwner(surface, state.postersCurrent);
+  if (surface && state.prefix && !state.episodeChart) {
+    const owner = state, host = hostEl, open = owner.openEpisode, inventory = state.prefix;
+    bindEpisodeWatch(surface, owner.id, inventory, state.meta.videos ?? [], () =>
+      state === owner && owner.prefix === inventory && owner.openEpisode === open && !!owner.chartCurrent?.() &&
+      !owner.privatePlayback && !isPlayerOpen() && !desktop.nativePlaybackOwned() && !host.querySelector(".trailer-overlay") &&
+      !activeProfile().kids && !activeProfile().restricted, id => {
+        render();
+        const target = Array.from(host.querySelectorAll<HTMLElement>('[data-action="mark-through"]'))
+          .find(node => node.dataset.videoId === id);
+        (target ?? host.querySelector<HTMLElement>(".episode-query"))?.focus();
+        return target?.closest(".episode-watch")?.querySelector<HTMLElement>(".episode-watch-note") ??
+          host.querySelector<HTMLElement>(".episode-status") ?? undefined;
+      });
+  }
   const poster = filmLink ? Array.from(hostEl.querySelectorAll<HTMLElement>(".film-order .poster"))
     .find(link => link.getAttribute("href") === filmLink) : undefined;
   const here = poster ?? hostEl.querySelector<HTMLElement>(".film-order .poster[aria-current]");
@@ -1559,6 +1605,63 @@ function renderMovie(host: HTMLElement, meta: MetaItem): void {
   host.querySelector<HTMLElement>("[data-live-alternatives]")?.addEventListener("keydown", blockHeldActivation);
 }
 
+function seriesLabels(owner: DetailState): SeriesChoices | undefined {
+  const videos = owner.meta?.videos;
+  if (!owner.chartCurrent?.() || !videos?.length || !owner.ambiguousEpisodes || owner.liveChannel || owner.mix ||
+      owner.id !== owner.meta?.id || owner.type !== "series" || isSchedule(owner.meta)) return;
+  const editor = episodeChoices(activeProfile());
+  if (!editor || editor.invalid) return;
+  const labels = editor.series(owner.id, videos, owner.liveEpisodes, owner.ambiguousEpisodes);
+  return videos.some(labels.canMark) ? labels : undefined;
+}
+
+function handleEpisodeOptions(owner: DetailState, action: string, node: HTMLElement): boolean {
+  const edit = episodeToggle(action);
+  if (!edit && action !== "episode-options" && action !== "show-all-episodes" && action !== "mark-episode") return false;
+  const labels = owner.labels;
+  if (!labels || !hostEl?.contains(node) || !node.closest(".episodes-section") || owner.openEpisode ||
+      !owner.chartCurrent?.() || owner.episodeChart || isPlayerOpen() || hostEl.querySelector(".trailer-overlay")) return true;
+  if (!labels.current()) {
+    render();
+    announceOnPage("Episode choices changed. Check the list and try again.");
+    return true;
+  }
+  let saved = true;
+  if (action === "episode-options") {
+    owner.editingLabels = !owner.editingLabels;
+    owner.revealAll = false;
+  } else if (action === "show-all-episodes" && !owner.editingLabels) {
+    owner.revealAll = !owner.revealAll;
+  } else if (owner.editingLabels && edit) {
+    saved = labels.toggle(edit.kind, edit.flag);
+  } else if (owner.editingLabels && action === "mark-episode") {
+    const { kind, videoId } = node.dataset;
+    const video = owner.meta?.videos?.find(v => v.id === videoId);
+    if (!video || (kind !== "filler" && kind !== "recap")) return true;
+    saved = labels.mark(video, kind);
+  } else return true;
+  if (owner.episodeNavigation) delete owner.episodeNavigation.chartPick;
+  renderFocusing({ ...node.dataset, action } as ControlData, { action: "episode-options" });
+  if (!saved) {
+    const panel = hostEl?.querySelector(".episode-options");
+    if (!panel) announceOnPage(episodeFailure);
+    else {
+      const notice = document.createElement("p");
+      notice.setAttribute("role", "alert");
+      notice.textContent = episodeFailure;
+      panel.appendChild(notice);
+    }
+  }
+  return true;
+}
+
+function openWatchButton(owner: NonNullable<typeof state>, video: Video): string {
+  if (!owner.prefix || owner.privatePlayback) return "";
+  const manual = new Set<string>();
+  completedEpisodeIds(owner.id, [video.id], owner.prefix.accepts, manual);
+  return episodeWatchButton(owner.prefix, video, manual.has(video.id));
+}
+
 function renderSeries(host: HTMLElement, meta: MetaItem): void {
   if (!state) return;
   const videos = meta.videos ?? [];
@@ -1578,13 +1681,30 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
       `<button class="back" data-action="close-episode">${icon("back")}<span>Episodes</span></button>`,
       `${titleBlock(meta, logo, open)}
        ${heroActions(groups, state.mix ? '<a class="chip" href="#/library" data-mix-return>Series Mixes</a>' : "")}
+       <div data-episode-watch>${state.privatePlayback ? "" : openWatchButton(state, open)}</div>
        ${streamStatusNote(groups)}${providerIssues()}${preview}
        ${overview ? `<p class="desc t-body">${escapeHtml(overview)}</p>` : ""}
        ${streamPanel(groups)}`,
     );
+    const viewer = state;
+    if (viewer.prefix) viewer.refreshEpisodeMarks = () => {
+      if (state !== viewer || viewer.openEpisode !== open || !sourcesCurrent(viewer) || !viewer.chartCurrent?.()) return;
+      const slot = host.querySelector<HTMLElement>("[data-episode-watch]");
+      if (!slot) return;
+      const focused = slot.contains(document.activeElement);
+      slot.innerHTML = openWatchButton(viewer, open);
+      if (focused && !isPlayerOpen() && !host.querySelector(".trailer-overlay")) {
+        slot.querySelector<HTMLElement>('[data-action="mark-through"]')?.focus();
+      }
+    };
     return;
   }
   const bg = httpUrl(meta.background) || httpUrl(meta.poster);
+  const labels = state.labels = seriesLabels(state);
+  const filtered = labels && (labels.flags.recap.hide || labels.flags.filler.hide) ?
+    videos.filter(v => !labels.applies(v, "hide")) : videos;
+  const visible = state.editingLabels || state.revealAll ? videos : filtered;
+  const options = labels ? episodeOptions(labels, !!state.editingLabels, !!state.revealAll, videos.length - filtered.length) : "";
   const alerts = state.alerts?.current() ? state.alerts : null;
   const reminder = alerts ? `<button class="chip${alerts.selected ? " selected" : ""}" data-action="series-alerts"
       aria-pressed="${alerts.selected}" aria-label="Episode alerts for this series">Episode alerts · ${alerts.selected ? "On" : "Off"}</button>` : "";
@@ -1612,7 +1732,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
        ? '<section class="episode-chart" aria-label="Ratings and progress"></section>'
        : seasonSelector(seasons, !!owner.chartCurrent && videos.some(v =>
            !owner.ambiguousEpisodes?.has(v.id) && chartable(v, owner.liveEpisodes))) +
-         '<div class="episode-nav"></div><div class="episodes"></div>'}</div>` : ""}
+         options + '<div class="episode-nav"></div><div class="episodes"></div>'}</div>` : ""}
      ${moreLikeThis()}`,
   );
   if (owner.episodeChart) {
@@ -1630,7 +1750,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
         (trailer ?? root.querySelector<HTMLButtonElement>('[data-action="season-chart"]'))?.click();
       }
     });
-  } else if (videos.length) mountEpisodes(host, owner, videos, state.selectedSeason, before);
+  } else if (videos.length) mountEpisodes(host, owner, visible, state.selectedSeason, before);
 }
 
 function canShowOrder(meta: MetaItem): boolean {
@@ -1797,8 +1917,10 @@ function privateSource(row: Stream): boolean {
 // Leave the focused button and the exact source listing mounted, including on a TV.
 function setPrivatePlayback(owner: DetailState, enabled: boolean, blocked = false): void {
   if (owner !== state || !hostEl) return;
+  const slot = owner.prefix && hostEl.querySelector<HTMLElement>("[data-episode-watch]");
   const held = owner.privatePlayback?.position;
   owner.privatePlayback = enabled ? owner.privatePlayback ?? {} : undefined;
+  if (slot && owner.openEpisode) slot.innerHTML = enabled ? "" : openWatchButton(owner, owner.openEpisode);
   if (enabled) paintObservedStarts(owner, undefined, true);
   if (held !== undefined && !enabled) refreshPrimaryWords();
   if (!enabled) clearPageStatus();
@@ -2603,7 +2725,10 @@ function mountEpisodes(host: HTMLElement, owner: DetailState, videos: Video[], s
   const positions = new Map<string, number>();
   cwProgressForEpisodes(ids).forEach((value, i) => { if (value > 0) positions.set(ids[i], value); });
   const protectedView = () => getSettings().spoilerSafe !== false || !!activeProfile().kids;
-  const seen = protectedView() ? completedEpisodeIds(owner.meta!.id, ids) : null;
+  const manual = new Set<string>();
+  const readWatched = () => completedEpisodeIds(owner.meta!.id, ids, owner.prefix?.accepts, manual);
+  const watched = readWatched();
+  const seen = protectedView() ? watched : null;
   const readable = (v: Video) => !seen || seen.has(v.id);
   const current = () => {
     if (state !== owner || nav !== owner.episodeNavigation || owner.selectedSeason !== season ||
@@ -2614,7 +2739,7 @@ function mountEpisodes(host: HTMLElement, owner: DetailState, videos: Video[], s
   const initial = episodePage(episodes, season, nav, readable);
   if (!initial.canRate && nav.order === "rating") nav.order = "episode";
   const sort = episodes.filter(v => (v.season ?? 0) === season).length < 2 ? false : initial.canRate ? "rating" : "episode";
-  const tools = videos.length > 1 ? mountEpisodeTools(root, nav, sort, current,
+  const tools = (owner.meta?.videos?.length ?? 0) > 1 ? mountEpisodeTools(root, nav, sort, current,
     () => {
       delete owner.episodeNavigation?.chartPick;
       draw(episodePage(episodes, season, nav, readable));
@@ -2624,22 +2749,42 @@ function mountEpisodes(host: HTMLElement, owner: DetailState, videos: Video[], s
     const covers = new Map<string, () => string>();
     list.innerHTML = page.items.map(v => {
       const conceal = !readable(v), position = positions.get(v.id) ?? 0;
-      if (conceal) covers.set(v.id, () => episodeContent(v, position, false));
+      const kind = owner.labels?.kind(v);
+      if (conceal) covers.set(v.id, () => episodeContent(v, position, false, kind));
       const picked = v === owner.episodeNavigation?.chartPick ? ' aria-current="true"' : "";
-      return `<button class="episode" data-action="open-episode" data-video-id="${escapeHtml(v.id)}"${picked}>
-        ${episodeContent(v, position, conceal)}
+      const card = `<button class="episode" data-action="open-episode" data-video-id="${escapeHtml(v.id)}"${picked}>
+        ${episodeContent(v, position, conceal, kind, watched.has(v.id))}
       </button>`;
+      if (owner.editingLabels && owner.labels?.canMark(v)) {
+        return '<div class="episode-label-row">' + card + labelButtons(v, kind) + "</div>";
+      }
+      const watch = episodeWatchButton(owner.prefix, v, manual.has(v.id));
+      return watch ? `<div class="episode-choice">${card}${watch}</div>` : card;
     }).join("");
     bindEpisodeCovers(host, covers, current);
   };
-  if (!tools) root.innerHTML = '<span class="episodes-eyebrow">1 episode</span>';
+  // Revoke marks behind an overlay without replacing the player, trailer or search field.
+  if (owner.prefix) owner.refreshEpisodeMarks = () => {
+    if (!current()) return;
+    const focused = focusedControl(list);
+    watched.clear();
+    for (const id of readWatched()) watched.add(id);
+    const page = episodePage(episodes, season, nav, readable);
+    if (!page.canRate && nav.order === "rating") nav.order = "episode";
+    draw(page);
+    if (focused && !isPlayerOpen() && !host.querySelector(".trailer-overlay")) restoreControlFocus(list, focused);
+  };
+  if (!tools) root.innerHTML = '<span class="episodes-eyebrow">' + (initial.total ? "1 episode" : "No visible episodes") + "</span>";
   list.closest<HTMLElement>(".episodes-section")?.addEventListener("keydown", event => {
     if (event.target !== tools?.field) blockHeldActivation(event);
-    if (event.key !== "Escape" || (!nav.query && !event.repeat) || event.altKey || event.ctrlKey || event.metaKey ||
-        event.isComposing || event.keyCode === 229) return;
+    if (event.key !== "Escape" || (!nav.query && !owner.editingLabels && !event.repeat) ||
+        event.altKey || event.ctrlKey || event.metaKey || event.isComposing || event.keyCode === 229) return;
     event.preventDefault();
     event.stopPropagation();
-    if (!event.repeat) tools?.clear.click();
+    if (event.repeat || !current() || isPlayerOpen()) return;
+    const trailer = host.querySelector<HTMLButtonElement>('.trailer-overlay [data-action="close-trailer"]');
+    const done = host.querySelector<HTMLButtonElement>('[data-action="episode-options"][aria-expanded="true"]');
+    (trailer ?? (nav.query ? tools?.clear : done))?.click();
   });
   guardEpisodeScroll(list);
   draw(initial);
@@ -2655,7 +2800,7 @@ function mountEpisodes(host: HTMLElement, owner: DetailState, videos: Video[], s
   }
 }
 
-function episodeContent(v: Video, prog: number, conceal: boolean): string {
+function episodeContent(v: Video, prog: number, conceal: boolean, kind?: EpisodeKind, watched = false): string {
   const epNum = v.episode ?? 0;
   const season = v.season ?? 0;
   const code = `S${season}E${epNum}`;
@@ -2666,7 +2811,7 @@ function episodeContent(v: Video, prog: number, conceal: boolean): string {
     : `<span class="episode-thumb episode-thumb-empty" aria-hidden="true">${icon("play")}</span>`;
   const date = v.released && v.released.length >= 10 ? v.released.slice(0, 10) : "";
   const score = !conceal && rating(v.rating);
-  const meta = [code, date, score && "★ " + score].filter(Boolean).join(" · ");
+  const meta = [code, watched && "✓ Watched", date, score && "★ " + score].filter(Boolean).join(" · ");
   const overview = !conceal && (v.overview || v.description);
   const overviewHtml = overview ? `<span class="episode-overview">${escapeHtml(overview)}</span>` : "";
   // A watched-progress track for an episode that has been started (keyed by the episode video id).
@@ -2676,7 +2821,7 @@ function episodeContent(v: Video, prog: number, conceal: boolean): string {
       : "";
   return `${art}
       <span class="episode-text">
-        <span class="episode-meta">${escapeHtml(meta)}</span>
+        <span class="episode-meta">${escapeHtml(meta)}${kind ? ' · <strong class="episode-kind">' + episodeNames[kind] + "</strong>" : ""}</span>
         <span class="episode-title">${escapeHtml(title)}</span>
         ${overviewHtml}${bar}
       </span>`;
@@ -3018,7 +3163,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
     return {
       item, episode, current, episodes, spoilerSafe: getSettings().spoilerSafe !== false,
       releaseOrder: owner.releaseOrder, watchedMovies: completedMovieIds,
-      watched: videos => completedEpisodeIds(item.id, videos.map(v => v.id).filter(id => !owner.ambiguousEpisodes?.has(id))),
+      watched: videos => completedEpisodeIds(item.id, videos.map(v => v.id).filter(id => !owner.ambiguousEpisodes?.has(id)),
+        privatePlayback ? undefined : owner.prefix?.accepts),
       metadataKey: () => getSettings().tmdbKey ?? "",
       recommendations: owner.recommendations,
       related: async () => {
@@ -3078,15 +3224,16 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
       },
     };
   }
+  const scheduledSource = isSchedule(stream as Parameters<typeof isSchedule>[0]);
   if (file) {
     // The shell reports time but no decoded dimensions, so Next opens the target's source choices.
     if (isPlayerOpen()) closePlayer();
-    const native = episode && !kids ? nextEpisode(episode) : null;
     const nativeMeta = owner?.meta;
+    const live = scheduledSource || (!!nativeMeta && isSchedule(nativeMeta)) || (!!episode && !!owner?.liveEpisodes.has(episode));
+    const native = episode && !kids && !privatePlayback && !live ? nextEpisode(episode) : null;
     const token = currentPlayToken();
     await playNative(file, title, {
-      live: (!!nativeMeta && isSchedule(nativeMeta)) || (!!episode && !!owner?.liveEpisodes.has(episode)) ||
-        isSchedule(stream as Parameters<typeof isSchedule>[0]),
+      live,
       privatePlayback,
       browse: browser(() => token, null, () => stream),
       onSourceStart: owner && !kids && checkedFile && checkedFile.index === stream.fileIdx ? outcome => {
@@ -3207,7 +3354,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
     ...anchor,
     sameMedia: (candidate: Stream) => anchor.sameMedia(candidate) || (!!candidate.url && byUrl.has(candidate.url)),
   };
-  const next = episode && !kids && !privatePlayback ? nextEpisode(episode) : null;
+  const next = episode && !kids && !privatePlayback && !liveProgramme && !scheduledSource ? nextEpisode(episode) : null;
   const meta = state?.meta;
   const sourceFacts = owner ? sourceFactsOf(fallbacks, byUrl) : undefined;
   // Re-read just this installation, and only on a real failure of an admitted play.
@@ -3448,7 +3595,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
       // listing (even one with the same URL), profile, episode, audio or picture invalidates it.
       const { height, floor } = watched;
       const retained = () => state === owner && token === currentPlayToken() && !audioChanged &&
-        owner.sourcesCurrent !== undefined && watched?.height === height && watched.floor === floor && allowAutomaticPlayback();
+        owner.sourcesCurrent !== undefined && (!owner.labels || owner.labels.current()) &&
+        watched?.height === height && watched.floor === floor && allowAutomaticPlayback();
       const listed = () => {
         if (owner.openEpisode === next) return owner.groups;
         if (owner.openEpisode !== episode) return undefined;
@@ -3527,25 +3675,15 @@ function declaresProtection(row: Stream): boolean {
 /** The episode that follows `current` in play order (next episode this season, else first of the next
  *  season), or null when it's the last one. Drives the player's Next Episode button + binge auto-advance. */
 function nextEpisode(current: Video): Video | "choose" | null {
-  if (state?.incompleteEpisodes) return "choose";
-  const videos = state?.meta?.videos ?? [];
-  const eps = videos.filter((v) => v.episode !== undefined || v.season !== undefined);
-  // Drop season-0 specials from the binge chain so it never routes a special ahead of the real premiere
-  // (season 0 would otherwise sort first), matching the "skip specials" order used elsewhere. Keep them
-  // only when the currently-open item is itself a special, so Next still works from within the specials run.
-  if (eps.some(v => !Number.isSafeInteger(v.season) || !Number.isSafeInteger(v.episode) ||
-    v.season! < 0 || v.episode! <= 0 || !v.id?.trim())) return "choose";
-  const isSpecial = current.season === 0;
-  const ordered = sortedVideos(isSpecial ? eps : eps.filter((v) => (v.season ?? 0) > 0));
-  const i = ordered.findIndex((v) => v.id === current.id);
-  if (i < 0) return "choose";
-  const next = ordered[i + 1];
-  if (!next) return null;
-  const unique = (entry: Video) => ordered.filter(v =>
-    v.id === entry.id || (v.season === entry.season && v.episode === entry.episode)).length === 1;
-  const adjacent = current.season === next.season ? next.episode === current.episode! + 1 :
-    next.season === current.season! + 1 && next.episode === 1;
-  return adjacent && unique(current) && unique(next) && episodeHasAired(next) ? next : "choose";
+  const owner = state;
+  if (!owner?.meta?.videos || owner.incompleteEpisodes || owner.meta.type !== "series" || owner.meta.id !== owner.id ||
+      isSchedule(owner.meta) || owner.liveChannel || owner.liveEpisodes.has(current) ||
+      owner.ambiguousEpisodes?.has(current.id) || !episodeHasAired(current)) return "choose";
+  const labels = owner.mix || owner.privatePlayback || !current.season ? undefined : owner.labels;
+  if (labels && (!labels.current() || !owner.chartCurrent?.())) return "choose";
+  const next = episodeSequence(owner.meta.videos, current, labels && (v => labels.applies(v, "skip")));
+  if (next && next !== "choose" && (owner.liveEpisodes.has(next) || owner.ambiguousEpisodes?.has(next.id))) return "choose";
+  return next;
 }
 
 /** Each source of a play's chain, as the player's stall hop judges it: its label and whether it is P2P. */
@@ -3569,13 +3707,14 @@ function prepareNextEpisode(owner: DetailState, next: Video, current: () => bool
   const from = owner.openEpisode;
   let lookup: Promise<StreamGroup[] | null> | undefined;
   const active = (): boolean => state === owner && (!lookup || owner.preparing?.promise === lookup) && current() &&
-    !!owner.sourcesCurrent?.() && (owner.openEpisode === from || owner.openEpisode === next);
+    !!owner.sourcesCurrent?.() && (!owner.labels || owner.labels.current()) &&
+    (owner.openEpisode === from || owner.openEpisode === next);
   owner.preparing?.request.cancel();
   const request = findStreams(owner, owner.type, next.id, next, active, watched);
   const settle = (groups: StreamGroup[] | null): StreamGroup[] | null => {
     if (state !== owner || owner.preparing?.promise !== lookup) return null;
     owner.preparing = null;
-    if (!current() || !request.current()) return null;
+    if (!current() || !request.current() || nextEpisode(from) !== next) return null;
     // A joined lookup is the incoming episode's ordinary read, even if empty. Only
     // background preparation discards an empty reply so a later ask can try again.
     if (groups && (owner.openEpisode === next || groups.some(group => group.streams.length > 0))) {
@@ -3660,7 +3799,8 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
 function nextStream(groups: StreamGroup[], watched: WatchedSource | null, episode: Video | null): Stream | undefined {
   if (!watched || !allowAutomaticPlayback()) return undefined;
   const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
-  const installed = groups.filter(group => watched.installedAt(group.transportUrl));
+  const installed = groups.filter(group => watched.installedAt(group.transportUrl))
+    .map(group => ({ ...group, streams: group.streams.filter(row => !isSchedule(row as Parameters<typeof isSchedule>[0])) }));
   return bingePick(continuityGroups(installed), watched, preferredQuality, sourceOrder, releases(), preferKeywords, episode);
 }
 
@@ -3801,19 +3941,26 @@ function removePageStatus(): void {
  *  openEpisode's state setup; prepared sources start it in the same turn, keeping the press's gesture. */
 async function playEpisodeById(episode: Video | "choose", owner: DetailState, token: number, admitted: () => boolean,
   watched: (() => WatchedSource | null) | null, fromDrawer = false): Promise<void> {
-  const current = () => state === owner && token === currentPlayToken() && admitted();
-  if (!owner.meta || !current()) return;
+  const selected = () => state === owner && token === currentPlayToken() && admitted();
+  if (!owner.meta || !selected()) return;
   if (fromDrawer && (episode === "choose" || !owner.meta.videos?.includes(episode) ||
       owner.liveEpisodes.has(episode) || !episodeHasAired(episode))) return;
-  if (episode === "choose" || !owner.openEpisode || (!fromDrawer && nextEpisode(owner.openEpisode) !== episode)) {
+  const choose = async () => {
     closePlayer();
     await closeEpisode();
     if (state === owner && hostEl) {
       restoreControlFocus(hostEl, null, [{ action: "open-episode" }]);
       announceOnPage("Choose the next episode from the list.");
     }
-    return;
-  }
+  };
+  const previous = owner.openEpisode;
+  if (episode === "choose" || !previous || (!fromDrawer && nextEpisode(previous) !== episode)) return choose();
+  // Retire a pending lookup and its backup wave on a policy change. The drawer
+  // is a deliberate selection and always retains the unfiltered episode list.
+  const labels = fromDrawer || owner.mix || !previous.season ? undefined : owner.labels;
+  const current = () => selected() && (!labels || (labels.current() && !!owner.chartCurrent?.()));
+  const withdrawn = () => owner.openEpisode === episode && selected() && !current();
+  const anchor = watched && (() => fromDrawer || nextEpisode(previous) === episode ? watched() : null);
   owner.openEpisode = episode;
   owner.sourceListMode = null;
   owner.sourceFilter = null;
@@ -3823,9 +3970,12 @@ async function playEpisodeById(episode: Video | "choose", owner: DetailState, to
   resetListSession(owner);
   // The loader clears the old episode's choices and draws the pending state synchronously.
   if (!usePreparedStreams(owner, episode.id)) {
-    if (!await loadEpisodeStreams(owner, episode.id, current, watched ?? (() => null))) return;
+    const loaded = await loadEpisodeStreams(owner, episode.id, current, anchor ?? (() => null));
+    if (withdrawn()) return choose();
+    if (!loaded) return;
   }
   // Closing or replacing the player cancels autoplay even when the episode page stayed open.
+  if (withdrawn()) return choose();
   if (owner.openEpisode !== episode || !sourcesCurrent(owner)) return;
   if (!current() || !owner.listingCurrent?.()) {
     if (!owner.streamsLoading) render();
@@ -3834,9 +3984,10 @@ async function playEpisodeById(episode: Video | "choose", owner: DetailState, to
   // Dispatch the watched row before ranking the full manual list, in the same gesture on a warm hit.
   // A refresh or a held choice has already drawn the appropriate page and focus.
   const groups = owner.groups;
-  const starting = playNextPick(owner, watched, current);
+  const starting = playNextPick(owner, anchor, current);
   if (state === owner && owner.openEpisode === episode && owner.groups === groups && !owner.bingeHeld) render();
   await starting;
+  if (withdrawn()) return choose();
 }
 
 async function playBest(): Promise<boolean> {
@@ -3907,9 +4058,9 @@ function chartAction(action: string, node: HTMLElement): boolean {
       isPlayerOpen() || hostEl.querySelector(".trailer-overlay")) return true;
   const chart = state.episodeChart;
   if (action === "season-chart") {
-    const { id, ambiguousEpisodes } = state;
+    const { id, ambiguousEpisodes, prefix } = state;
     state.episodeChart = chart ? undefined : new SeasonChart(state.meta.videos.filter(v => !ambiguousEpisodes?.has(v.id)),
-      state.liveEpisodes, state.selectedSeason ?? 0, ids => completedEpisodeIds(id, ids));
+      state.liveEpisodes, state.selectedSeason ?? 0, ids => completedEpisodeIds(id, ids, prefix?.accepts));
     renderFocusing({ action: "season-chart" });
     return true;
   }
@@ -3936,6 +4087,7 @@ function selectSeason(node: HTMLElement, target?: Video): boolean {
   const index = target ? episodesForSeason(state.meta?.videos ?? [], season).indexOf(target) : -1;
   if (target && index < 0) return true;
   state.episodeChart = undefined;
+  if (target) state.revealAll = true; // Chart pages use the full admitted list, including hidden entries.
   state.episodeNavigation = target
     ? { query: "", page: Math.floor(index / EPISODES_PER_PAGE), order: "episode", chartPick: target } : undefined;
   state.selectedSeason = season;
@@ -3959,6 +4111,8 @@ async function openEpisode(node: HTMLElement): Promise<boolean> {
   state.episodeNavigation = undefined;
   state.selectedSeason = episode.season ?? 0;
   state.openEpisode = episode;
+  state.editingLabels = false;
+  state.revealAll = false;
   state.sourceListMode = null;
   state.sourceFilter = null;
   state.pickerOpen = false;

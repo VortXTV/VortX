@@ -176,6 +176,7 @@ import com.vortx.android.ui.components.EpisodeNavigationControls
 import com.vortx.android.ui.components.EpisodeOrder
 import com.vortx.android.ui.components.admits
 import com.vortx.android.ui.components.beginEpisodeBrowse
+import com.vortx.android.ui.components.rememberEpisodePrefixAction
 import com.vortx.android.ui.components.rememberEpisodeVisit
 import com.vortx.android.ui.components.episodeRailTargetIndex
 import com.vortx.android.ui.components.episodeRailPageIndex
@@ -807,7 +808,16 @@ fun DetailScreen(
     }
     var order by remember(episodeVisit) { mutableStateOf(EpisodeOrder.ASCENDING) }
     val visibleOrder = if (order == EpisodeOrder.RATING && !navigation.canRate) EpisodeOrder.ASCENDING else order
-    val episodes = remember(navigation, visibleOrder) { navigation.ordered(visibleOrder) }
+    val episodeChoices = com.vortx.android.ui.episodes.rememberEpisodeChoices(viewModel, seriesForScores, privateRoom)
+    val episodes = remember(navigation, visibleOrder, episodeChoices, episodeChoices?.reveal) {
+        val rows = navigation.ordered(visibleOrder)
+        episodeChoices?.visible(rows) ?: rows
+    }
+    // An ambiguous catalogue must reach review safely, even when a provider repeated a video ID.
+    val distinctEpisodeIds = remember(episodes) {
+        val seen = hashSetOf<String>()
+        episodes.all { seen.add(it.id) }
+    }
     val seasonDownload = remember(navigation.natural, downloads) {
         navigation.natural.firstNotNullOfOrNull { downloadedEpisode(downloads, it) }
     }
@@ -816,6 +826,9 @@ fun DetailScreen(
         val season = viewModel.selectedSeason.value ?: shown.videos.firstOrNull()?.season ?: return false
         return shown === seriesForScores && episodeVisit.admits(viewModel, shown.id, season) && viewModel.isRouteAdmissionCurrent()
     }
+    val markThrough = if (seriesForScores != null && !autoWatch && downloadLaunch?.isActive != true) {
+        rememberEpisodePrefixAction(viewModel, seriesForScores, episodeVisit, episodeViewer, tv = false, ::episodeVisitCurrent)
+    } else null
     // A jump only positions the cards. The existing, separate card press still owns source selection.
     var jump by remember(viewModel, episodeViewer, seriesForScores?.id) { mutableStateOf<Episode?>(null) }
     var jumpRevision by remember(viewModel, episodeViewer, seriesForScores?.id) { mutableStateOf(0) }
@@ -1122,15 +1135,21 @@ fun DetailScreen(
                             onMarkSeasonWatched = viewModel::setSeasonWatched,
                             onMarkSeriesWatched = viewModel::setWatched,
                         )
+                        com.vortx.android.ui.episodes.EpisodeChoiceControls(
+                            episodeChoices, tv = false, manual = beginDetailInteraction,
+                            modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
+                        )
                         EpisodeNavigationControls(
                             navigation, episodeVisit, visibleOrder, tv = false,
                             isCurrent = ::episodeVisitCurrent,
                             onOrder = { choice ->
                                 order = choice
-                                restoreEpisodeFocusId = navigation.ordered(choice).firstOrNull()?.id
+                                val rows = navigation.ordered(choice)
+                                restoreEpisodeFocusId = (episodeChoices?.visible(rows) ?: rows).firstOrNull()?.id
                             },
                             onJump = { target ->
                                 if (episodeVisitCurrent() && viewModel.beginEpisodeBrowse(beginDetailInteraction)) {
+                                    episodeChoices?.revealFor(target)
                                     if (target.season != navigation.season) viewModel.selectSeason(target.season)
                                     restoreEpisodeFocusId = target.id
                                     jump = target
@@ -1186,6 +1205,7 @@ fun DetailScreen(
                                 }
                             },
                             onToggleWatched = { viewModel.setVideoWatched(episode, episode.id !in m.data.watchedVideoIds) },
+                            onMarkThrough = markThrough?.forEpisode(episode),
                             onPlayDownloaded = downloadedEpisode(downloads, episode)?.takeIf { onPlayDownloaded != null }
                                 ?.let { record -> { playDownloaded(record) } },
                             runtime = m.data.runtime,
@@ -1193,6 +1213,11 @@ fun DetailScreen(
                                 (streamsState as? UiState.Success<List<StreamGroup>>)?.data
                                     ?.let(StreamRanking::tiers)?.filter { it != "Others" }?.joinToString(" / ")
                             } else null,
+                            episodeAction = {
+                                com.vortx.android.ui.episodes.EpisodeLabelAction(
+                                    episode, episodeChoices, tv = false, manual = beginDetailInteraction,
+                                )
+                            },
                             focusRequester = episodeFocus,
                             scores = navigation.score(episode)?.ratings,
                             thumb = { EpisodeThumb(episode, veiled = veiled, fallbackUrls = listOf(m.data.background, m.data.poster)) },
@@ -1207,7 +1232,9 @@ fun DetailScreen(
                     }
                     if (wideDetail) {
                         // Tablet: the whole season as rows of cards, read top to bottom with the page.
-                        items(episodes.chunked(episodeColumns), key = { row -> "episode-row-" + row.first().id }) { row ->
+                        itemsIndexed(episodes.chunked(episodeColumns), key = { index, row ->
+                            if (distinctEpisodeIds) "episode-row-" + row.first().id else "duplicate-episode-row-$index"
+                        }) { _, row ->
                             Row(
                                 modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
                                 horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
@@ -1248,7 +1275,9 @@ fun DetailScreen(
                             contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
                             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
                         ) {
-                            items(episodes, key = { it.id }) { episode ->
+                            itemsIndexed(episodes, key = { index, episode ->
+                                if (distinctEpisodeIds) episode.id else index
+                            }) { _, episode ->
                                 episodeCard(episode, Modifier.width(304.dp))
                             }
                         }

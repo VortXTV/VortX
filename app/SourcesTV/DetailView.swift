@@ -2291,6 +2291,7 @@ struct CoreSeasonedEpisodes: View {
     @EnvironmentObject private var profiles: ProfileStore   // per-profile progress + live updates
     @EnvironmentObject private var account: StremioAccount
     @StateObject private var manualWatchedAction = ProfileMutationPresentation()
+    @State private var episodeWatchReview: EpisodeWatchReview?
     @State private var initialPosition = TVEpisodeInitialPositionPolicy()
 
     @EnvironmentObject private var presenter: PlayerPresenter   // observe the player closing (#7 return-to-episode)
@@ -2312,6 +2313,18 @@ struct CoreSeasonedEpisodes: View {
     @State private var seasons: [Int] = []
     @State private var episodes: [CoreVideo] = []
     @State private var selectedEpisodes: [CoreVideo] = []
+    @ObservedObject private var wholeEpisodeStore = WholeEpisodeStore.shared
+    @State private var wholeEpisodeCache = WholeEpisodeDetailCache()
+    @State private var revealAllEpisodes = false
+    @State private var episodeLabelFailed = false
+    @Environment(\.watchPartyPage) private var watchPartyPage
+
+    private var wholeEpisodePage: WholeEpisodeDetail? {
+        guard playbackQueueToken == nil, initialTraktNextEpisodeOffer == nil,
+              !WatchPartyLobby.shared.isPartyPage(watchPartyPage), presenter.request == nil, meta.type == "series" else { return nil }
+        return wholeEpisodeCache.page(series: meta.id, videos: videos, core: core, store: wholeEpisodeStore)
+    }
+
     @State private var episodeNavigation = EpisodeNavigator()
     @State private var episodeNavigationLifetime = UUID()
     @State private var finderFocusRequest = 0
@@ -2371,6 +2384,10 @@ struct CoreSeasonedEpisodes: View {
         let target: PlaybackMutationTarget
     }
 
+    private var hiddenEpisodeIDs: Set<String> {
+        revealAllEpisodes ? [] : wholeEpisodePage?.index.hidden ?? []
+    }
+
     private var initialPositionRequest: InitialPositionRequest {
         let current = resumeVideoId
         let inProgress: Bool = {
@@ -2378,7 +2395,9 @@ struct CoreSeasonedEpisodes: View {
             guard let saved = core.detailEpisodePosition(id: meta.id, type: meta.type), saved.videoId == current else { return false }
             return saved.timeOffsetMs > 0
         }()
-        return .init(scope: episodeScope, season: season, ids: episodeIDs, eligibleIDs: eligibleEpisodeIDs,
+        let hidden = hiddenEpisodeIDs
+        let visibleIDs = hidden.isEmpty ? episodeIDs : episodeIDs.filter { !hidden.contains($0) }
+        return .init(scope: episodeScope, season: season, ids: visibleIDs, eligibleIDs: eligibleEpisodeIDs,
                      watched: localWatched, currentID: current, currentInProgress: inProgress,
                      ready: episodeHistoryReady, target: .capture(core: core))
     }
@@ -2470,7 +2489,8 @@ struct CoreSeasonedEpisodes: View {
         let page = EpisodeDetailPage(navigation: episodeNavigation, selected: selectedEpisodes, available: videos,
             season: season, spoilerSafe: spoilerSafe, watched: watched, ratings: episodeRatings.byEpisode,
             ratingSeason: episodeRatings.season, ratingTitle: episodeRatings.title, title: meta.id)
-        episodes = page.episodes
+        let hidden = hiddenEpisodeIDs
+        episodes = hidden.isEmpty ? page.episodes : page.episodes.filter { !hidden.contains($0.id) }
         episodeSections = page.sections
         canRankEpisodes = page.canRank
         if !page.canRank, episodeNavigation.order == .rating { episodeNavigation.order = .ascending }
@@ -2493,6 +2513,10 @@ struct CoreSeasonedEpisodes: View {
             return
         }
         noteEpisodeInteraction()
+        if wholeEpisodePage?.index.hidden.contains(target.videoID) == true {
+            revealAllEpisodes = true
+            refreshEpisodePage()
+        }
         if episodeNavigation.filtered {
             episodeNavigation.search("")
             refreshEpisodePage()
@@ -2543,6 +2567,17 @@ struct CoreSeasonedEpisodes: View {
             // A single season poster is at the opposite edge from the order chip.
             .padding(.trailing, Theme.Space.screenEdge)
             .focusSection()
+
+            if let page = wholeEpisodePage {
+                WholeEpisodeControls(page: page, core: core, reveal: $revealAllEpisodes, begin: noteEpisodeInteraction)
+                    .padding(.horizontal, Theme.Space.screenEdge)
+                    .focusSection()
+            }
+            if episodeLabelFailed {
+                Text("Couldn’t save the label. Check the episode or clear old labels in Settings.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                    .padding(.horizontal, Theme.Space.screenEdge)
+            }
 
             // Always render the season chips, even for a single season: they are the
             // only home of the bulk watched menu (long press), so hiding them left
@@ -2625,7 +2660,11 @@ struct CoreSeasonedEpisodes: View {
                 Text(error).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
 
-            if episodes.isEmpty && episodeNavigation.filtered {
+            if episodes.isEmpty && !selectedEpisodes.isEmpty && !episodeNavigation.filtered && !hiddenEpisodeIDs.isEmpty {
+                Text("All episodes in this season are hidden. Choose Reveal all episodes to see them.")
+                    .foregroundStyle(Theme.Palette.textSecondary)
+                    .padding(.horizontal, Theme.Space.screenEdge)
+            } else if episodes.isEmpty && episodeNavigation.filtered {
                 Text("No matching episodes").foregroundStyle(Theme.Palette.textSecondary)
                     .padding(.horizontal, Theme.Space.screenEdge)
             }
@@ -2689,6 +2728,9 @@ struct CoreSeasonedEpisodes: View {
                 }
             }
         }
+        .modifier(EpisodeWatchPrefixConfirmation(core: core, title: meta.id,
+            available: presenter.request == nil && initialTraktNextEpisodeOffer == nil,
+            review: $episodeWatchReview, action: manualWatchedAction))
         .onAppear { applyPreferredSeason() }
         .task(id: meta.id) {
             seasonPosters = [:]
@@ -2726,6 +2768,22 @@ struct CoreSeasonedEpisodes: View {
             lastFocusedEpisode = id
             if id != pendingFocusEpisode?.videoID { noteEpisodeInteraction() }
         }
+        .onChange(of: wholeEpisodeStore.revision) { episodeLabelFailed = false }
+        .onChange(of: hiddenEpisodeIDs) {
+            let previous = pendingFocusEpisode?.videoID ?? focusedEpisode ?? lastFocusedEpisode
+            let oldIndex = episodes.firstIndex { $0.id == previous } ?? 0
+            refreshEpisodePage()
+            guard presenter.request == nil, let previous, hiddenEpisodeIDs.contains(previous),
+                  !episodes.contains(where: { $0.id == previous }) else { return }
+            pendingFocusEpisode = nil
+            if episodes.isEmpty {
+                focusedEpisode = nil
+                lastFocusedEpisode = nil
+                seasonFocusRequest &+= 1
+            } else {
+                requestEpisodeFocus(episodes[min(oldIndex, episodes.count - 1)].id)
+            }
+        }
         .onChange(of: episodeRatings) { refreshEpisodePage() }
         .onChange(of: watched) { refreshEpisodePage() }
         .onChange(of: spoilerSafe) { refreshEpisodePage() }
@@ -2742,6 +2800,8 @@ struct CoreSeasonedEpisodes: View {
             initialPosition.userInteracted(scope: episodeScope, season: season)
         }
         .onChange(of: episodeScope) {
+            revealAllEpisodes = false
+            episodeLabelFailed = false
             focusInteractionGeneration &+= 1
             chartScores = .init()
             chartJump = nil
@@ -2760,6 +2820,7 @@ struct CoreSeasonedEpisodes: View {
         // then focus that row (tvOS auto-scrolls focus into view) so Back returns to the CURRENT episode, not
         // the one originally launched. Async so the row exists after a season switch and the shell is frontmost.
         .onChange(of: presenter.request == nil) {
+            if presenter.request == nil { refreshEpisodePage() }
             guard presenter.request?.privatePlayback == nil, !presenter.closedPrivatePlayback else { return }
             reanchorGridToEngineEpisode(preferPlaybackCloseReceipt: true)
         }
@@ -2807,6 +2868,10 @@ struct CoreSeasonedEpisodes: View {
         guard presenter.request == nil,
               let id = resolvedResumeVideoID(committed: committed, attempted: attempted),
               videos.contains(where: { $0.id == id }) else { return }
+        if wholeEpisodePage?.index.hidden.contains(id) == true {
+            revealAllEpisodes = true
+            refreshEpisodePage()
+        }
         if let s = videos.first(where: { $0.id == id })?.season,
            s != season, seasons.contains(s) { season = s }
         // Route through the pending-focus request rather than assigning `focusedEpisode` directly: the list
@@ -2914,8 +2979,9 @@ struct CoreSeasonedEpisodes: View {
             let hidden = spoilerVeiled(v, isWatched: isWatched)
             let number = v.episode ?? 0
             let rated = !hidden && episodeRatings.title == meta.id && episodeRatings.season == (v.season ?? season)
+            let title = hidden ? "S\(v.season ?? season) · E\(number)" : episodeTitle(v)
             GlassEpisodeCard(
-                model: .init(number: number, title: hidden ? "S\(v.season ?? season) · E\(number)" : episodeTitle(v),
+                model: .init(number: number, title: wholeEpisodePage?.labeledTitle(title, id: v.id) ?? title,
                              overview: hidden ? nil : v.overview,
                              spoilerHint: hidden ? String(localized: "Focus to reveal") : nil,
                              runtime: meta.runtime, aired: EpisodeAirDate.short(v.released),
@@ -2935,10 +3001,26 @@ struct CoreSeasonedEpisodes: View {
             $0.target.videoID != v.id || v.season != $0.target.season || v.episode != $0.target.episode
         } ?? false)
         .contextMenu {
+            if let page = wholeEpisodePage {
+                WholeEpisodeActions(page: page, video: v, core: core, active: {
+                    guard lifetime == episodeNavigationLifetime, presenter.request == nil,
+                          wholeEpisodePage?.series == page.series else { return false }
+                    noteEpisodeInteraction()
+                    return true
+                }, failed: { episodeLabelFailed = true })
+            }
             Button(isWatched ? "Mark as Unwatched" : "Mark as Watched") {
                 markEpisodeWatched(v, isWatched: isWatched)
             }
             .disabled(manualWatchedAction.isRunning)
+            if initialTraktNextEpisodeOffer == nil, meta.type == "series", presenter.request == nil {
+                EpisodeWatchPrefixButton(core: core, title: meta.id, video: v,
+                                         review: $episodeWatchReview, action: manualWatchedAction) {
+                    guard lifetime == episodeNavigationLifetime, presenter.request == nil else { return false }
+                    noteEpisodeInteraction()
+                    return true
+                }
+            }
             if !episodeSections.isEmpty {
                 Button("Find an episode") {
                     guard lifetime == episodeNavigationLifetime, presenter.request == nil else { return }

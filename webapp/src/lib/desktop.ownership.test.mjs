@@ -93,6 +93,7 @@ function httpSourcePlayer(played) {
     detailActionToken: 0,
     captureProgressAdmission: () => () => true,
     activeProfile: () => ({ id: "fixture" }),
+    isSchedule: () => false,
     sourceAnchor: () => null,
     admittedGroups: () => [],
     desktop,

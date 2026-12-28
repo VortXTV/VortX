@@ -3,6 +3,15 @@ import SwiftUI
 import UIKit
 #endif
 
+extension TVSettingsCategory: SettingsSectionItem {
+    var mayHide: Bool {
+        switch self {
+        case .account, .backupAbout: return false
+        default: return true
+        }
+    }
+}
+
 /// Settings: who you're signed in as, the embedded streaming-server status, subtitles, and app info.
 /// Mirrors the official tvOS app's Settings sections, on the StremioX design system.
 struct SettingsView: View {
@@ -21,6 +30,8 @@ struct SettingsView: View {
     @State private var serverStatusOwner = StreamingServerConnectionPolicy.StatusOwner()
     /// Empty shows the category landing page. A query searches every section, across all categories.
     @State private var settingsQuery = ""
+    @State private var showAllSettings = false
+    @AppStorage(SettingsSectionLayout<TVSettingsCategory>.key) private var sectionLayout = SettingsSectionLayout<TVSettingsCategory>()
     @AppStorage("stremiox.hdrToneMapMode") private var hdrToneMapMode = "auto"   // auto / on / off
     // Match Frame Rate: HDRDisplayMode owns both the key and the display-mode behavior it drives, so the key
     // string lives there rather than being duplicated as a literal across the Settings screens.
@@ -254,6 +265,8 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Settings").screenTitleStyle()
                 searchSection
+                SettingsSectionControls(layout: $sectionLayout, showAll: $showAllSettings, searching: isSearching)
+                    .focusSection()
                 if isSearching {
                     let destinations = settingsSearch?.matches(settingsQuery) ?? []
                     if destinations.isEmpty && matchingSettingsSections.isEmpty { noSettingsMatchSection }
@@ -282,7 +295,7 @@ struct SettingsView: View {
     /// Native links keep remote Back and focus restoration on the existing navigation stack.
     private var settingsCategories: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
-            ForEach(TVSettingsCategory.allCases) { category in
+            ForEach(sectionLayout.sections(showingAll: showAllSettings)) { category in
                 NavigationLink(value: category) {
                     HStack(spacing: Theme.Space.md) {
                         Image(systemName: category.systemImage)
@@ -299,7 +312,12 @@ struct SettingsView: View {
                                 .foregroundStyle(Theme.Palette.textSecondary)
                         }
                         Spacer(minLength: 0)
-                        Image(systemName: "chevron.right")
+                        if sectionLayout.pinned.contains(category) {
+                            Image(systemName: "pin.fill")
+                                .foregroundStyle(Theme.Palette.textPrimary)
+                                .accessibilityHidden(true)
+                        }
+                        Image(systemName: "chevron.forward")
                             .foregroundStyle(Theme.Palette.textTertiary)
                             .accessibilityHidden(true)
                     }
@@ -308,6 +326,7 @@ struct SettingsView: View {
                 }
                 .buttonStyle(RowFocusStyle())
                 .accessibilityLabel(category.title)
+                .accessibilityValue(sectionLayout.pinned.contains(category) ? String(localized: "Pinned") : "")
                 .accessibilityHint(category.summary)
             }
         }
@@ -806,6 +825,7 @@ struct SettingsView: View {
                       selection: Binding(get: { badSourceAutoRetry ? "1" : "0" }, set: { badSourceAutoRetry = ($0 == "1") }))
             Text("Retry a failed load and try another eligible source if needed. Turn off to retry or choose a source yourself.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            WholeEpisodeSettingsLink(core: core)
             choiceRow(String(localized: "Still watching prompt"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { stillWatchingPromptEnabled ? "1" : "0" }, set: { stillWatchingPromptEnabled = ($0 == "1") }))
             Text("Pauses and asks if you are still watching after a long idle stretch or many auto-played episodes. Turn off to keep playing.")

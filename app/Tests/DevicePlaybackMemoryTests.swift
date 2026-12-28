@@ -111,7 +111,7 @@ private enum Fixture {
     }
 
     static let captionPrefix = "vortx.preferAddonSDH."
-    static let skipPrefixes = ["vortx.autoSkipIntro.", "vortx.autoSkipRecap."]
+    static let skipPrefixes = ["vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes."]
     static func captionKey(_ profile: UUID) -> String { captionPrefix + profile.uuidString }
 
     static func soundKey(_ profile: UUID) -> String { DeviceAudioPresetSlot.audioPresetPrefix + profile.uuidString }

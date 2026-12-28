@@ -159,7 +159,7 @@ export function setNativeProfiles(scope: string, roster: (SyncedProfile & { look
   if (roster && nativeRoster && scope.startsWith("account.")) {
     if (changed) {
       forgetAccountHistory(scope.slice(8), roster);
-      forgetAccountMixes(scope.slice(8), roster);
+      forgetAccountSeriesData(scope.slice(8), roster);
     }
     if (changed || failedRetirements.size) retireNativeRecommendations(scope, nativeRoster);
   }
@@ -526,28 +526,36 @@ export function updateProfileMeta(id: string, patch: { name?: string; avatar?: s
   );
 }
 
-const mixPrefix = (account?: string) => "vortx.web.series-mixes.v1." +
-  canonicalJSONHashSync(account?.toLowerCase() ?? null, "series-mix-account-v1") + ".";
+const seriesDomains = { "series-mixes": "series-mix", "episode-choices": "episode-choices" };
+type SeriesCollection = keyof typeof seriesDomains;
+const seriesPrefix = (collection: SeriesCollection, account?: string) => "vortx.web." + collection + ".v1." +
+  canonicalJSONHashSync(account?.toLowerCase() ?? null, seriesDomains[collection] + "-account-v1") + ".";
 
-export function seriesMixKey(session: Session | null, id: string, binding?: string): string {
+export function seriesLocalKey(collection: SeriesCollection, session: Session | null, id: string, binding?: string): string {
   // A reset may reuse the account and profile IDs. A token refresh keeps the same data generation.
   const generation = session ? Array.from(session.dataKey) : null;
-  return mixPrefix(session?.account.id) + (binding ? "native." : "local.") +
-    canonicalJSONHashSync([id, binding ?? null, generation], "series-mix-profile-v1");
+  return seriesPrefix(collection, session?.account.id) + (binding ? "native." : "local.") +
+    canonicalJSONHashSync([id, binding ?? null, generation], seriesDomains[collection] + "-profile-v1");
 }
 
-/** A new native binding must never inherit a former viewer's named mixes. */
-export function forgetAccountMixes(account: string, roster?: { id: string; binding: string }[]): void {
-  const prefix = mixPrefix(account) + (roster ? "native." : "");
+export function seriesMixKey(session: Session | null, id: string, binding?: string): string {
+  return seriesLocalKey("series-mixes", session, id, binding);
+}
+
+/** A new native binding must never inherit a former viewer's named mixes or episode labels. */
+export function forgetAccountSeriesData(account: string, roster?: { id: string; binding: string }[]): void {
   const session = roster ? sessionOwner().session : null;
   if (roster && session?.account.id.toLowerCase() !== account.toLowerCase()) return;
-  const keep = new Set(roster?.map(row => seriesMixKey(session, row.id, row.binding)));
-  try {
-    for (let i = localStorage.length - 1; i >= 0; i--) {
-      const key = localStorage.key(i);
-      if (key?.startsWith(prefix) && !keep.has(key)) localStorage.removeItem(key);
-    }
-  } catch { /* A stale binding cannot be selected even when storage refuses deletion. */ }
+  for (const collection of Object.keys(seriesDomains) as SeriesCollection[]) {
+    const prefix = seriesPrefix(collection, account) + (roster ? "native." : "");
+    const keep = new Set(roster?.map(row => seriesLocalKey(collection, session, row.id, row.binding)));
+    try {
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const key = localStorage.key(i);
+        if (key?.startsWith(prefix) && !keep.has(key)) localStorage.removeItem(key);
+      }
+    } catch { /* A stale binding cannot be selected even when storage refuses deletion. */ }
+  }
 }
 
 /** A deleted secondary may be reimported with the same id. Derive its playback keys
@@ -558,6 +566,8 @@ function forgetLocalPlayback(id: string): void {
     const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(revision);
     if (!owns()) return;
     try { localStorage.removeItem(seriesMixKey(session, id)); } catch { /* Continue with other settings. */ }
+    if (!owns()) return;
+    try { localStorage.removeItem(seriesLocalKey("episode-choices", session, id)); } catch { /* Continue with other settings. */ }
     const home = canonicalJSONHashSync([session?.account.id ?? null, id, null], "home-viewer-v1");
     if (!owns()) return;
     // A local secondary has an empty native scope, no binding and is never the owner.
@@ -592,6 +602,9 @@ function forgetLocalPlayback(id: string): void {
     const skipKey = "vortx.web.auto-skip-kinds." + canonicalJSONHashSync(slot, "auto-skip-kinds-v1");
     if (!owns()) return;
     try { localStorage.removeItem(skipKey); } catch { /* Continue with the saved moments. */ }
+    const layout = "vortx.web.settings-order." + canonicalJSONHashSync(slot, "settings-order-v1");
+    if (!owns()) return;
+    try { localStorage.removeItem(layout); } catch { /* Continue with the remaining preferences. */ }
     const badges = "vortx.web.source-badges." + canonicalJSONHashSync(slot, "source-badges-v1");
     if (!owns()) return;
     try { localStorage.removeItem(badges); } catch { /* Continue with the saved moments. */ }

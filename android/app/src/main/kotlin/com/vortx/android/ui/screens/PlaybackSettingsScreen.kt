@@ -683,6 +683,8 @@ fun PlaybackSettingsScreen(
                 IntroPromptSetting(trackStore, autoSkipDelaySeconds > 0 && autoSkipKinds.intro, tv)
             }
 
+            com.vortx.android.ui.episodes.EpisodeChoiceSettings(tv)
+
             SettingsSection(
                 title = "Library",
                 footer = "Adds a title to your Library once about a minute of it has played, so the things " +

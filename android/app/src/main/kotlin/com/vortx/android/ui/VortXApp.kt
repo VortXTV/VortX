@@ -1336,6 +1336,8 @@ fun VortXApp(
             }
             Box {
                 val queueMount = remember(playable) { pendingQueueToken?.takeIf { pendingQueueAccepted && it.ownsMount(playable) } }
+                com.vortx.android.ui.episodes.BindEpisodeAdvance(advanceVm, partyRoom,
+                    queueMount != null || !visibleQueueState?.entries.isNullOrEmpty(), historyIdentity.playable.watchPartyVideoId)
                 DisposableEffect(queueMount) { onDispose { queueMount?.retireMount() } }
                 PlayerScreen(
                     playable = playable,
@@ -1659,6 +1661,11 @@ fun VortXApp(
                     fun requestNext(automatic: Boolean) {
                         if (!ownsReplacement() || retryingSource || manualSourcePick || upNext !== nextEp) return
                         upNext = null
+                        if (advanceVm.nextEpisode() != nextEp) {
+                            advanceVm.abandonPlaybackRoute()
+                            playing = null
+                            return
+                        }
                         episodeHandoffRequest = PlayerEpisodeHandoffRequest(++episodeHandoffSequence, nextEp, automatic)
                     }
                     UpNextOverlay(

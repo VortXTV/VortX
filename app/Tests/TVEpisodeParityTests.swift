@@ -143,6 +143,13 @@ struct FixtureMetaDetails { var meta: FixtureMeta? }
         expect(grid.episodeIDs == season.map(\.id) && !grid.eligibleEpisodeIDs.contains("ep13"),
                "reversed rows keep chronological initial placement and release eligibility")
         expect(grid.upNextEpisodeID == "ep5", "resumed episode remains Up Next despite reverse display")
+        grid.hiddenEpisodeIDs = Set(grid.episodeIDs)
+        grid.refreshEpisodePage()
+        expect(grid.episodes.isEmpty && grid.playbackEpisodes.count == season.count + 2,
+               "hiding a whole season leaves all manual and playback targets intact")
+        grid.hiddenEpisodeIDs.removeAll()
+        grid.refreshEpisodePage()
+        expect(grid.episodes.count == season.count, "revealing restores the full selected season")
         grid.watched.insert("ep5")
         expect(grid.upNextEpisodeID == "ep6", "completed E5 advances to E6")
         grid.orderedEpisodes = []

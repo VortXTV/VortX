@@ -1,3 +1,5 @@
+import { wireSettingsOrder, type SectionViewer } from "./settingsOrder";
+
 // Actions are stable across wording changes. Only public labels and these terms enter the index.
 const aliases: Record<string, string> = {
   "Audio & Subtitles": "subtitle captions closed captions cc subs subtítulos sous-titres Untertitel उपशीर्षक",
@@ -28,6 +30,9 @@ const aliases: Record<string, string> = {
   "source-marks": "custom badges symbols star heart diamond preview rules",
   "set-skip": "seek jump seconds",
   "set-intro-prompt": "opening earlier later lead delay offset seconds",
+  "hide-recaps": "hide skip recap episodes automatic next autoplay",
+  "hide-fillers": "hide skip filler episodes automatic next autoplay",
+  "reset-episode-choices": "clear reset labels filters recaps filler",
   "preview-permission": "scrub thumbnails storyboard trickplay seek webvtt",
   "toggle-spoiler-safe": "hide unwatched episode thumbnails titles spoilers",
   "player-controls": "player buttons toolbar order reorder layout customize customise hide show more audio subtitles speed sleep timer",
@@ -55,6 +60,7 @@ const localProfile = new Set([
   "playback-check", "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "badge-layout", "caption-style",
   "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio",
   "toggle-auto-intros", "toggle-auto-recaps", "set-intro-prompt", "toggle-focus-lookup",
+  "hide-recaps", "hide-fillers", "reset-episode-choices",
 ]);
 const shared = new Set([
   "mdblist", "tmdb", "source-move", "toggle-addon-order", "set-safety", "hide", "require", "toggle-keyword-patterns",
@@ -82,6 +88,7 @@ const owners = new WeakMap<HTMLInputElement, string>();
 /** Filter whole sections in place. A jump focuses the matching row, never a switch or a destructive action. */
 export function wireSettingsSearch(
   host: HTMLElement, previous: HTMLInputElement | null, owner: string, signedIn: boolean, accountProfiles: boolean,
+  viewer: SectionViewer | null, stopSample: () => void,
 ): void {
   const page = host.querySelector<HTMLElement>(".settings-page");
   const input = page?.querySelector<HTMLInputElement>("#settings-search");
@@ -129,9 +136,11 @@ export function wireSettingsSearch(
   });
 
   let first: HTMLElement | undefined;
+  const arrange = wireSettingsOrder(page, sections, viewer, filter, stopSample);
   function filter(): void {
     const terms = normalize(input!.value).split(" ").filter(Boolean);
     const matches = (words: string) => terms.every(term => words.includes(term));
+    const hidden = arrange(terms.length > 0);
     let count = 0;
     first?.removeAttribute("role");
     first?.removeAttribute("aria-label");
@@ -141,7 +150,9 @@ export function wireSettingsSearch(
     const titleMatch = terms.length ? sections.find(item => matches(normalize(item.title))) : undefined;
     for (const { section, title, heading, rows } of sections) {
       const row = rows.find(item => matches(item.words)) ?? rows.find(item => matches(heading + " " + item.words));
-      section.hidden = !row && !matches(heading);
+      const hide = terms.length ? !row && !matches(heading) : hidden.has(section.dataset.section!);
+      if (hide && !section.hidden && section.dataset.section === "playback") stopSample();
+      section.hidden = hide;
       if (section.hidden) continue;
       count++;
       if (!first && terms.length && (!titleMatch || titleMatch.section === section)) {

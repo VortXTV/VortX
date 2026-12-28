@@ -20,7 +20,12 @@ const encoder = new TextEncoder();
 const format = "vortx.watch-history";
 function invalid(): never { throw new Error("Choose a valid VortX watch history file."); }
 const scheme = /^(?:magnet|file|https?|data|stremiox|vortx)$/i;
-function id(value: unknown): value is string {
+export function episodeAddress(series: string, id: string): boolean {
+  return historyId(series) && historyId(id) && id.startsWith(series + ":") &&
+    /^(?:[1-9]\d{0,3}:)?[1-9]\d{0,4}$/.test(id.slice(series.length + 1));
+}
+
+export function historyId(value: unknown): value is string {
   if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(value)) return false;
   const parts = value.split(":");
   return !scheme.test(parts[0]) && parts.every(part => !!part && part !== "prototype" &&
@@ -51,7 +56,7 @@ export function historyEntry(value: unknown, now = Date.now()): HistoryEntry {
   if (!value || typeof value !== "object" || Array.isArray(value)) invalid();
   const row = value as Record<string, unknown>;
   const { type, metaId, videoId, title, watched } = row;
-  if ((type !== "movie" && type !== "series") || !id(metaId) || !id(videoId) || typeof watched !== "boolean" ||
+  if ((type !== "movie" && type !== "series") || !historyId(metaId) || !historyId(videoId) || typeof watched !== "boolean" ||
       typeof title !== "string" || !displayTitle(title) || /[\0\uD800-\uDFFF]/u.test(title) || encoder.encode(title).length > 1024) invalid();
   if (videoId !== metaId && (type !== "series" || !videoId.startsWith(metaId + ":") ||
       !/^\d+(?::\d+)?$/.test(videoId.slice(metaId.length + 1)))) invalid();

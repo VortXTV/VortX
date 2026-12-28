@@ -1,6 +1,7 @@
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { localRecommendationSlot } from "./profiles";
 import { captionStyleProfile } from "./store";
+import { seriesLocalKey } from "./profiles";
 import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
 
 // A visible A → B → A change must retire A's old controls even before a storage event arrives.
@@ -25,7 +26,7 @@ function observe(identity: string | null) {
 
 /** Device-only preferences share one positive profile selection, including the account projection's
  *  binding and storage slot. Keep the original caption digest intact, with a distinct domain for each preference. */
-export function viewerLocal(namespace: "home.hidden" | "episode-alerts" | "caption-style" | "playback-rate" | "source-starts" | "source-marks" | "saved-moments" | "playback-sample" | "playback-choices" | "bad-source-auto-retry" | "auto-skip-kinds" | "theme-colours" | "source-badges" | "player-actions") {
+export function viewerLocal(namespace: "episode-choices" | "home.hidden" | "episode-alerts" | "caption-style" | "playback-rate" | "source-starts" | "source-marks" | "saved-moments" | "playback-sample" | "playback-choices" | "bad-source-auto-retry" | "auto-skip-kinds" | "theme-colours" | "source-badges" | "player-actions" | "settings-order") {
   const { session, revision, mode } = sessionOwner();
   if (mode === "blocked") { observe(null); return null; }
   const accountId = session?.account.id;
@@ -48,13 +49,15 @@ export function viewerLocal(namespace: "home.hidden" | "episode-alerts" | "capti
   const profile = selection();
   if (!profile) return null;
   const generation = profileGeneration;
+  if (namespace === "episode-choices" && session && !session.dataKey?.length) return null;
   const choice = namespace === "playback-choices";
   const slot = choice ? localRecommendationSlot(profile.id) : undefined;
   if (slot === null) return null;
   const hash = canonicalJSONHashSync([accountId ?? null, profile.id, profile.binding ?? null, profile.slot], namespace + "-v1");
   return {
     id: profile.id, binding: profile.binding,
-    key: choice && profile.binding ? slot + ".choices" : "vortx.web." + namespace + "." + hash,
+    key: namespace === "episode-choices" ? seriesLocalKey(namespace, session, profile.id, profile.binding) :
+      choice && profile.binding ? slot + ".choices" : "vortx.web." + namespace + "." + hash,
     current() {
       return generation === profileGeneration && !!selection() && (!choice || localRecommendationSlot(profile.id) === slot) &&
         generation === profileGeneration;

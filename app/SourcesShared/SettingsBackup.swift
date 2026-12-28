@@ -129,6 +129,7 @@ enum SettingsBackup {
         "vortx.player.showClock",
         "vortx.player.holdSpeed",
         "vortx.player.actionLayout", // Toolbar space and the available actions vary by device.
+        "vortx.settings.sectionOrder", // Settings routes and their order belong to this device.
         // DELIBERATELY NOT HERE: "vortx.downloads.autoDeleteWatched". It looks like it belongs with the two
         // above, and it does not. It is a real cross-device POLICY preference ("I do not want to keep watched
         // downloads"), which is true of the user rather than of the hardware, so it must keep syncing. The test
@@ -215,7 +216,7 @@ enum SettingsBackup {
         // Explicitly saved sound preset for a profile on this device only.
         "vortx.audio.savedPreset.",
         "vortx.preferAddonSDH.",
-        "vortx.autoSkipIntro.", "vortx.autoSkipRecap.",
+        "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
         // Per-profile Live TV favourites, recent channels and reminders (LiveTVPreferences), `<list>.<profile id>`.
         // Device-local until they have a synced per-profile record; the account boundary forgets them with the
         // rest of this device's playback memory.

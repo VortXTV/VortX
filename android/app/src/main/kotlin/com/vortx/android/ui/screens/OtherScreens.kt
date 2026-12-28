@@ -41,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -111,6 +112,10 @@ import com.vortx.android.ui.search.searchResultItemKey
 import com.vortx.android.ui.search.searchResultSectionHeaderKey
 import com.vortx.android.ui.search.searchResultSections
 import com.vortx.android.ui.search.titleResourceId
+import com.vortx.android.ui.settings.SettingsMenu
+import com.vortx.android.ui.settings.SettingsOrderControls
+import com.vortx.android.ui.settings.SettingsSlot
+import com.vortx.android.ui.settings.rememberSettingsOrder
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXShapes
@@ -754,8 +759,70 @@ fun SettingsScreen(
     }
     // The active profile name (with a Kids marker), read live rather than remembered so returning from the
     // profile switcher shows the profile just picked. Falls back to "Default" before ProfileStore is up.
-    val activeProfile = ProfileStore.sharedOrNull()?.active
+    val activeProfile = ProfileStore.sharedOrNull()?.activeProfile?.collectAsStateWithLifecycle()?.value
     val profilesValue = activeProfile?.let { if (it.isKids) "${it.name}  ·  Kids" else it.name } ?: "Default"
+    val arrangement = rememberSettingsOrder(tv = false)
+    val menu = SettingsMenu<@Composable (String) -> Unit>()
+    fun row(
+        slot: SettingsSlot,
+        icon: ImageVector,
+        title: String,
+        value: String,
+        onClick: () -> Unit,
+        modifier: Modifier = Modifier,
+    ) {
+        menu.section(slot, title) { label -> SettingRow(icon, label, value, onClick, modifier) }
+    }
+    row(SettingsSlot.PROFILES, VortXIcons.profiles, stringResource(R.string.settings_order_profiles), profilesValue, onProfilesClick)
+    onOpenProfilePickerTools?.let {
+        row(SettingsSlot.PICKER_TOOLS, VortXIcons.profiles, stringResource(R.string.settings_order_tools), "Check a retained backup restore", it)
+    }
+    row(SettingsSlot.APPEARANCE, VortXIcons.settings, stringResource(R.string.settings_order_appearance), "Theme, text size", onAppearanceScreenClick)
+    row(SettingsSlot.POSTERS, VortXIcons.settings, stringResource(R.string.settings_order_posters), "Card size, corners, layout", onPosterStyleClick)
+    row(SettingsSlot.HOME, VortXIcons.home, stringResource(R.string.settings_order_home), "Rows, collections, spoilers", onHomeDiscoverClick)
+    if (activeProfile?.isKids != true) {
+        menu.section(SettingsSlot.ALERTS, stringResource(R.string.reminders_master)) { NewEpisodeAlertsRow() }
+    }
+    row(SettingsSlot.TABS, VortXIcons.listBullet, stringResource(R.string.settings_order_tab_bar), "Choose visible tabs", onTabBarScreenClick)
+    if (vortxAccountValue != null) {
+        row(SettingsSlot.ACCOUNT, VortXIcons.account, stringResource(R.string.settings_order_vortx), vortxAccountValue, onVortxAccountClick)
+    }
+    row(SettingsSlot.STREMIO, VortXIcons.account, "Stremio", accountValue, onAccountClick)
+    row(SettingsSlot.ADDONS, VortXIcons.addon, stringResource(R.string.addons_title), "Manage", onAddonsClick)
+    row(SettingsSlot.METADATA, VortXIcons.lock, stringResource(R.string.settings_order_metadata), "TMDB, MDBList, fanart", onMetadataKeysClick)
+    row(SettingsSlot.INTEGRATIONS, VortXIcons.link, stringResource(R.string.settings_order_integrations), "Trakt, SIMKL", onIntegrationsClick)
+    row(SettingsSlot.SERVERS, VortXIcons.mediaServer, stringResource(R.string.settings_order_servers), "Plex, Jellyfin, Emby", onMediaServersClick)
+    row(SettingsSlot.LIVE, VortXIcons.playRectangle, stringResource(R.string.settings_order_live), "IPTV", onLiveTvClick)
+    row(SettingsSlot.PLAYBACK, VortXIcons.audioOutput, stringResource(R.string.settings_order_playback), playbackValue, onPlaybackClick)
+    row(SettingsSlot.SOURCES, VortXIcons.sources, stringResource(R.string.settings_order_sources), sourcesValue, onSourcesClick)
+    onUsenetServersClick?.let {
+        row(SettingsSlot.USENET, VortXIcons.mediaServer, stringResource(R.string.settings_order_usenet_servers), "Priority and fallback", it)
+    }
+    onNzbIndexersClick?.let {
+        row(SettingsSlot.INDEXERS, VortXIcons.search, stringResource(R.string.settings_order_indexers), "NZBGeek and Newznab", it)
+    }
+    row(
+        SettingsSlot.DEBRID, VortXIcons.lock, stringResource(R.string.tv_debrid_services_title), "API keys",
+        onClick = onDebridKeysScreenClick, modifier = Modifier.focusRequester(debridServicesFocusRequester),
+    )
+    if (DownloadManager.CREATE_PATH_WIRED) {
+        row(SettingsSlot.DOWNLOADS, VortXIcons.download, stringResource(R.string.downloads_channel_name), downloadsValue, onDownloadsClick)
+    }
+    row(SettingsSlot.LIBRARY, VortXIcons.library, stringResource(R.string.settings_order_library), "Watch history, export and import", onLibraryClick)
+    onImportedCollectionsClick?.let {
+        row(SettingsSlot.COLLECTIONS, VortXIcons.library, stringResource(R.string.xperience_title),
+            stringResource(R.string.xperience_settings_detail), it)
+    }
+    row(SettingsSlot.BACKUP, VortXIcons.download, stringResource(R.string.settings_order_backup), "Settings to a file", onBackupClick)
+    row(SettingsSlot.STATS, VortXIcons.checkmarkCircle, stringResource(R.string.settings_order_stats), "Your year in review", onWatchStatsClick)
+    onDiagnosticsClick?.let {
+        row(SettingsSlot.DIAGNOSTICS, VortXIcons.download, stringResource(R.string.settings_order_diagnostics),
+            if (DiagnosticsLog.probeEnabled) "Logging on" else "Logging off", it)
+    }
+    row(SettingsSlot.ABOUT, VortXIcons.checkmarkCircle, stringResource(R.string.settings_order_news), "Version ${BuildConfig.VERSION_NAME}", onWhatsNewClick)
+    if (BuildConfig.DEBUG && onOpenGallery != null) {
+        row(SettingsSlot.GALLERY, VortXIcons.checkmarkCircle, stringResource(R.string.settings_order_gallery), "Debug", onOpenGallery)
+    }
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -766,103 +833,11 @@ fun SettingsScreen(
         // The passive "update available" banner (sideloaded Android has no store channel). Renders nothing
         // when up to date or when the user dismissed this build; tapping it opens the install channel.
         UpdateAvailableBanner()
-        // Profiles first: it answers "who is watching" and is the entry to the "Who's watching?" switcher that
-        // makes the whole multi-profile subsystem reachable.
-        SettingRow(VortXIcons.profiles, "Profiles", profilesValue, onClick = onProfilesClick)
-        onOpenProfilePickerTools?.let {
-            SettingRow(VortXIcons.profiles, "Profile picker tools", "Check a retained backup restore", onClick = it)
+        SettingsOrderControls(arrangement, menu) { label, detail, focus, open ->
+            SettingRow(VortXIcons.listBullet, label, detail, open, Modifier.focusRequester(focus))
         }
-        SettingRow(
-            VortXIcons.settings,
-            "Appearance",
-            "Theme, text size",
-            onClick = onAppearanceScreenClick,
-        )
-        // Poster Style (poster-artwork lane): card width / corner-radius presets + landscape + hide-labels,
-        // on Apple's exact `stremiox.catalog.*` keys, with a live preview.
-        SettingRow(
-            VortXIcons.settings,
-            "Poster Style",
-            "Card size, corners, layout",
-            onClick = onPosterStyleClick,
-        )
-        // Home & Discover content settings (SET-3): editorial rows, collections hub, spoiler-safe, etc.
-        SettingRow(
-            VortXIcons.home,
-            "Home & Discover",
-            "Rows, collections, spoilers",
-            onClick = onHomeDiscoverClick,
-        )
-        // New-episode alerts (F5, Apple's `stremiox.notifyNewEpisodes`). An inline toggle rather than a
-        // sub-screen: it is a single on/off with nothing to configure. Owns the POST_NOTIFICATIONS request.
-        NewEpisodeAlertsRow()
-        SettingRow(
-            VortXIcons.listBullet,
-            "Tab bar",
-            "Choose visible tabs",
-            onClick = onTabBarScreenClick,
-        )
-        // VortX Account above the Stremio row: the VortX account is the primary login (sign in /
-        // create / recover + cross-device sync); Stremio below is the optional engine import.
-        if (vortxAccountValue != null) {
-            SettingRow(VortXIcons.account, "VortX Account", vortxAccountValue, onClick = onVortxAccountClick)
-        }
-        SettingRow(VortXIcons.account, "Stremio", accountValue, onClick = onAccountClick)
-        SettingRow(VortXIcons.addon, "Add-ons", "Manage", onClick = onAddonsClick)
-        // Metadata keys (SET-2): between Add-ons and Debrid, per the Apple placement.
-        SettingRow(VortXIcons.lock, "Metadata keys", "TMDB, MDBList, fanart", onClick = onMetadataKeysClick)
-        SettingRow(VortXIcons.link, "Integrations", "Trakt, SIMKL", onClick = onIntegrationsClick)
-        SettingRow(VortXIcons.mediaServer, "Media servers", "Plex, Jellyfin, Emby", onClick = onMediaServersClick)
-        // Live TV (IPTV): add an M3U playlist or Xtream login; the converter output installs as a normal
-        // add-on so channels flow through the existing catalog pipeline (com.vortx.android.iptv).
-        SettingRow(VortXIcons.playRectangle, "Live TV", "IPTV", onClick = onLiveTvClick)
-        SettingRow(VortXIcons.audioOutput, "Playback", playbackValue, onClick = onPlaybackClick)
-        SettingRow(VortXIcons.sources, "Sources", sourcesValue, onClick = onSourcesClick)
-        onUsenetServersClick?.let { SettingRow(VortXIcons.mediaServer, "Usenet servers", "Priority and fallback", onClick = it) }
-        onNzbIndexersClick?.let { SettingRow(VortXIcons.search, "NZB indexers", "NZBGeek and Newznab", onClick = it) }
-        SettingRow(
-            VortXIcons.lock,
-            "Debrid services",
-            "API keys",
-            onClick = onDebridKeysScreenClick,
-            modifier = Modifier.focusRequester(debridServicesFocusRequester),
-        )
-        // The Downloads summary reads the live index, so the row can never disagree with the screen it opens
-        // (the same rule the Playback row above follows). "None" rather than a byte count when empty: "0 B" reads
-        // like a broken measurement, not like an empty list.
-        // Shown now that DownloadManager.CREATE_PATH_WIRED is true: the detail-screen source-row "Download for
-        // offline" action calls DownloadManager.download(), so a tester can actually fill this screen. The gate
-        // is kept as a guard so the row and its create-path flip together in one place if it is ever revisited.
-        if (DownloadManager.CREATE_PATH_WIRED) {
-            SettingRow(VortXIcons.download, "Downloads", downloadsValue, onClick = onDownloadsClick)
-        }
-        // A fixed descriptor of what the screen holds, NOT a live summary like the three rows above it. A
-        // title count would have to come from an engine library read on every recomposition of Settings, and
-        // the two things a viewer might do here (export, import) are the honest summary anyway. Same rule as
-        // the Add-ons and Media servers rows.
-        SettingRow(VortXIcons.library, "Library", "Watch history, export and import", onClick = onLibraryClick)
-        onImportedCollectionsClick?.let {
-            SettingRow(VortXIcons.library, stringResource(R.string.xperience_title),
-                stringResource(R.string.xperience_settings_detail), onClick = it)
-        }
-        // Backup: a device-wide settings backup to a file (profiles included), distinct from the Library
-        // export above (which carries saved titles only). Neither routes through account sync.
-        SettingRow(VortXIcons.download, "Backup", "Settings to a file", onClick = onBackupClick)
-        // Watch Stats: a read-only "year in review" over the ACTIVE profile's existing watch history
-        // (com.vortx.android.stats). It reads the engine buckets (owner) or the private overlay (shared
-        // profile) per the history boundary and never writes any watched state.
-        SettingRow(VortXIcons.checkmarkCircle, "Watch Stats", "Your year in review", onClick = onWatchStatsClick)
-        onDiagnosticsClick?.let {
-            SettingRow(VortXIcons.download, "Diagnostics", if (DiagnosticsLog.probeEnabled) "Logging on" else "Logging off", onClick = it)
-        }
-        SettingRow(
-            VortXIcons.checkmarkCircle,
-            "What's New",
-            "Version ${BuildConfig.VERSION_NAME}",
-            onClick = onWhatsNewClick,
-        )
-        if (BuildConfig.DEBUG && onOpenGallery != null) {
-            SettingRow(VortXIcons.checkmarkCircle, "Design gallery", "Debug", onClick = onOpenGallery)
+        menu.visible(arrangement.layout, arrangement.showAll).forEach { section ->
+            key(section.slot) { section.body(section.title) }
         }
     }
 }

@@ -415,14 +415,16 @@ enum AppleCWSeasonRolloverContractTests {
                && coreBridge.contains("hasSelection: details?.selected != nil")
                && coreBridge.contains("hasMetaProviders: !(details?.metaItems.isEmpty ?? true)")
                && coreBridge.contains("hasStreamRequests: !(details?.allStreamGroups.isEmpty ?? true)")
-               && coreBridge.contains("self.refindGeneration == refindGenerationAtSchedule")
-               && coreBridge.contains("Self.decoder.decode(CoreMetaDetails?.self, from: data)")
-               && coreBridge.contains("metadata receipt decode failed; retaining last valid snapshot")
+               && coreBridge.contains("refindGeneration == intent.refind")
+               && coreBridge.contains("JSONDecoder().decode(CoreMetaDetails?.self, from: data)")
+               && coreBridge.contains("owned metadata decode failed; retaining last valid snapshot")
                && coreBridge.contains("cancelAppleCWMetaRefresh(generation:")
                && coreBridge.contains("AppleCWMetaRefreshGenerationFence.owns")
-               && coreBridge.contains("refreshGenerationAtSchedule")
-               && coreBridge.contains("guard self.appleCWMetaRefreshRequest?.generation == refreshGenerationAtSchedule")
-               && coreBridge.contains("metaDetailsWork?.cancel()")
+               && coreBridge.contains("appleCWMetaRefreshRequest?.generation == intent.refresh")
+               && coreBridge.contains("guard nativeMetadataIntentIsCurrent(operation.intent), activeDecode == operation.decode")
+               && coreBridge.contains("operation.intent.owner.facade.metadataSelectionIsCurrent(operation.selection)")
+               && coreBridge.contains("guard settled, nativeMetadataOperationIsCurrent(operation)")
+               && coreBridge.contains("oldLegacyMetadata?.cancel()")
                && coreBridge.contains("cancelAppleCWMetaRefresh"),
                "CoreBridge owns the two-phase request invalidation and exact-load settlement seam")
         expect(coreModels.contains("streamID requestedStreamID")
@@ -484,7 +486,9 @@ enum AppleCWSeasonRolloverContractTests {
                && coreBridge.contains("ProfileStore.shared.finishedWatching(metaId: libraryId, profileID: profileID)")
                && coreBridge.contains("RewindLibraryItem"),
                "engine/account owns the separate removal primitive and overlay finish remains local")
-        expect(home.contains("core.changedFields.contains(\"continue_watching_preview\")")
+        expect(home.contains("TopShelfSnapshotWriter.publicationSnapshot(")
+               && home.contains("renderedHome: renderedContinueWatching")
+               && home.contains(".onChange(of: TopShelfSnapshotWriter.publicationKey(for: shelfContinueWatching))")
                && home.contains("TopShelfSnapshotWriter.publishCurrent()"),
                "Home re-seeds Top Shelf when corrected engine Continue Watching truth changes")
         expect(!iosDetail.contains("seriesInventoryAuthority: .authoritativeFullSeries")
@@ -511,7 +515,7 @@ enum AppleCWSeasonRolloverContractTests {
                && rootSource.contains("in: [video]")
                && rootSource.contains("loadEpisodeWithMetadata: loadEpisodeWithMetadata"),
                "direct resume keeps a typed exact-video resolver even with an empty launch inventory")
-        expect(iosDetail.contains("loadEpisodeWithMetadata: { await loadEpisodeStream($0.id, refreshedVideo: $0) }")
+        expect(iosDetail.contains("loadEpisodeWithMetadata: launch.downloadedPlayback == nil\n                        ? { await loadEpisodeStream($0.id, refreshedVideo: $0) } : nil")
                && iosDetail.contains("refreshedVideo: CoreVideo? = nil")
                && iosDetail.contains("guard refreshedVideo.id == videoId"),
                "detail resolver consumes the admitted refreshed CoreVideo without global fallback")

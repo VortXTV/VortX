@@ -178,7 +178,7 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
   get("clear").addEventListener("click", () => {
     if (!current()) return;
     reset();
-    ask("Delete this profile’s local history, including imports, and stop remembering completions? Account history and Continue Watching stay unchanged.",
+    ask("Delete this profile’s local history, including imports and watched marks, and stop remembering completions? Account history and Continue Watching stay unchanged.",
       "Delete local copy", archive.clear);
   });
   async function apply(action: () => Promise<void>) {

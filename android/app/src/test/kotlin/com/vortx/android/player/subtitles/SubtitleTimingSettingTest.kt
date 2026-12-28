@@ -38,7 +38,7 @@ class SubtitleTimingSettingTest {
     @Test fun bothSettingsScreensShowTheSettingAfterPreferAddOnSubtitles() {
         val screens = mapOf(
             "ui/screens/PlaybackSettingsScreen.kt" to ("title = \"Audio & subtitle languages\"" to "SettingsSection("),
-            "ui/tv/TvSettingsScreen.kt" to ("TvSettingsSection(\"External subtitles\")" to "TvSettingsSection("),
+            "ui/tv/TvSettingsScreen.kt" to ("section(SettingsSlot.EXTERNAL_SUBTITLES," to "section(SettingsSlot."),
         )
         for ((path, bounds) in screens) {
             val text = source(path)
@@ -57,8 +57,8 @@ class SubtitleTimingSettingTest {
         }
         // The TV list filter finds the row by its own name.
         val tv = source("ui/tv/TvSettingsScreen.kt")
-        val filter = tv.substring(tv.lastIndexOf("if (show(", tv.indexOf("TvSettingsSection(\"External subtitles\")")))
-            .substringBefore(")) item")
+        val filter = tv.substringAfter("section(SettingsSlot.EXTERNAL_SUBTITLES,", "")
+            .substringBefore(") { title ->").substringAfter("show(", "")
         assertTrue(filter, filter.contains("\"automatic subtitle timing\""))
     }
 

@@ -61,9 +61,14 @@ struct iOSSettingsView: View {
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @State private var serverOnline: Bool?
     @State private var serverStatusOwner = StreamingServerConnectionPolicy.StatusOwner()
-    /// Settings search query. Empty shows the full settings tree; a non-empty query filters the sections
-    /// below to those whose title or any of their row keywords contain it (case-insensitive substring).
+    /// Blank shows the local arrangement. Search always starts from the complete section inventory.
     @State private var settingsQuery = ""
+    @State private var showAllSettings = false
+    #if os(macOS)
+    @AppStorage(SettingsSectionLayout<MacSettingsCategory>.key) private var sectionLayout = SettingsSectionLayout<MacSettingsCategory>()
+    #else
+    @AppStorage(SettingsSectionLayout<SettingsSearchSection>.key) private var sectionLayout = SettingsSectionLayout<SettingsSearchSection>()
+    #endif
     @State private var editingProfile: UserProfile?
     @State private var pendingDelete: UserProfile?   // context-menu delete confirmation target
     // Diagnostic-log export over the LAN: the sheet flag + the started (url, qr) payload. Identical to the
@@ -266,16 +271,18 @@ struct iOSSettingsView: View {
             macSettingsShell
             #else
             Form {
-                // Search field pinned at the top: typing filters the sections below (additive, the whole
-                // tree stays intact and returns the moment the field is cleared).
+                // Keep both search and layout recovery outside the arranged sections.
                 styledSettingsSection(searchSection)
+                styledSettingsSection(Section {
+                    SettingsSectionControls(layout: $sectionLayout, showAll: $showAllSettings, searching: isSearching)
+                })
                 // When a search matches nothing, say so instead of leaving a blank form.
                 if isSearching && !hasAnySettingsMatch {
                     styledSettingsSection(noSettingsMatchRow)
                 }
                 // Build one section at a time. A single Form tuple of every branch can
                 // exhaust the main thread stack as SwiftUI resolves its type on iPhone.
-                ForEach(SettingsSearchSection.allCases.filter(sectionMatches), id: \.self) { section in
+                ForEach(touchVisibleSettingsSections, id: \.self) { section in
                     settingsSection(section)
                 }
             }
@@ -501,9 +508,16 @@ struct iOSSettingsView: View {
     private func sectionMatches(_ id: SettingsSearchSection) -> Bool {
         let q = trimmedSettingsQuery
         guard !q.isEmpty else { return true }
-        if id.title.lowercased().contains(q) { return true }
+        if id.title.lowercased().contains(q) || id.searchTitle.lowercased().contains(q) { return true }
         return id.keywords.contains { $0.contains(q) }
     }
+
+    #if os(iOS)
+    private var touchVisibleSettingsSections: [SettingsSearchSection] {
+        if isSearching { return SettingsSearchSection.allCases.filter(sectionMatches) }
+        return sectionLayout.sections(showingAll: showAllSettings)
+    }
+    #endif
 
     /// True when at least one section matches the current query (drives the empty-state row).
     private var hasAnySettingsMatch: Bool {
@@ -511,7 +525,7 @@ struct iOSSettingsView: View {
     }
 
     /// The search field pinned at the top of Settings. Typing filters the sections below; the clear button
-    /// (and clearing the text) restores the full tree. Styled on the same glass list row as every section.
+    /// (and clearing the text) restores the local layout. Styled like every other section.
     @ViewBuilder private var searchSection: some View {
         Section {
             HStack(spacing: Theme.Space.sm) {
@@ -553,6 +567,9 @@ struct iOSSettingsView: View {
     private var macSettingsShell: some View {
         HStack(spacing: 0) {
             macSettingsCategoryRail
+                .onValueChange(of: macVisibleCategories) { _ in
+                    macSettingsCategory = sectionLayout.selection(macSettingsCategory, showingAll: showAllSettings)
+                }
             Rectangle()
                 .fill(Theme.Palette.hairline)
                 .frame(width: 1)
@@ -561,7 +578,7 @@ struct iOSSettingsView: View {
                 if isSearching && !hasAnySettingsMatch {
                     styledSettingsSection(noSettingsMatchRow)
                 } else {
-                    ForEach(macVisibleSettingsSections, id: \.title) { section in
+                    ForEach(macVisibleSettingsSections, id: \.self) { section in
                         settingsSection(section)
                     }
                 }
@@ -616,7 +633,21 @@ struct iOSSettingsView: View {
         .padding(.vertical, Theme.Space.sm)
     }
 
+    private var macVisibleCategories: [MacSettingsCategory] {
+        sectionLayout.sections(showingAll: showAllSettings)
+    }
+
     private var macSettingsCategoryRail: some View {
+        ScrollView {
+            macSettingsCategoryList
+        }
+        .frame(minWidth: 200, idealWidth: 224, maxWidth: 248, maxHeight: .infinity, alignment: .leading)
+        .vortxGlassStrip(edge: .trailing)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Settings categories")
+    }
+
+    private var macSettingsCategoryList: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("SETTINGS")
@@ -630,8 +661,10 @@ struct iOSSettingsView: View {
             .padding(.horizontal, Theme.Space.md)
             .padding(.top, Theme.Space.md)
 
+            SettingsSectionControls(layout: $sectionLayout, showAll: $showAllSettings, searching: isSearching)
+                .padding(.horizontal, Theme.Space.sm)
             VStack(spacing: 4) {
-                ForEach(MacSettingsCategory.allCases) { category in
+                ForEach(macVisibleCategories) { category in
                     Button {
                         macSettingsSearchFocused = false
                         macSettingsCategory = category
@@ -643,6 +676,9 @@ struct iOSSettingsView: View {
                             Text(category.title)
                                 .font(.system(size: 14, weight: macSettingsCategory == category ? .semibold : .medium))
                             Spacer(minLength: 0)
+                            if sectionLayout.pinned.contains(category) {
+                                Image(systemName: "pin.fill").accessibilityHidden(true)
+                            }
                         }
                         .foregroundStyle(macSettingsCategory == category ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
                         .padding(.horizontal, Theme.Space.sm)
@@ -655,6 +691,7 @@ struct iOSSettingsView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(category.title)
+                    .accessibilityValue(sectionLayout.pinned.contains(category) ? String(localized: "Pinned") : "")
                     .accessibilityAddTraits(macSettingsCategory == category ? [.isSelected] : [])
                 }
             }
@@ -667,17 +704,13 @@ struct iOSSettingsView: View {
                 .padding(.horizontal, Theme.Space.md)
                 .padding(.bottom, Theme.Space.md)
         }
-        .frame(minWidth: 200, idealWidth: 224, maxWidth: 248, maxHeight: .infinity, alignment: .leading)
-        .vortxGlassStrip(edge: .trailing)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Settings categories")
     }
 
     private var macVisibleSettingsSections: [SettingsSearchSection] {
         if isSearching {
             return SettingsSearchSection.allCases.filter(sectionMatches)
         }
-        return macSettingsCategory.sections
+        return sectionLayout.selection(macSettingsCategory, showingAll: showAllSettings).sections
     }
 
     #endif
@@ -1037,6 +1070,7 @@ struct iOSSettingsView: View {
                 .tint(Theme.Palette.accent)
             Text("Retry a failed load and try another eligible source if needed. Turn off to retry or choose a source yourself.")
                 .font(.caption).foregroundStyle(.secondary)
+            WholeEpisodeSettingsLink(core: core)
             Toggle("Still watching prompt", isOn: $stillWatchingPromptEnabled)
                 .tint(Theme.Palette.accent)
             Text("Pauses and asks if you are still watching after a long idle stretch or many auto-played episodes. Turn off to keep playing.")
@@ -2490,11 +2524,20 @@ struct iOSSettingsView: View {
 /// case-insensitive substring of any title or row label. Keywords are stored lowercased so matching
 /// is a plain `contains` with no per-keystroke re-casing. Kept in sync with the sections `iOSSettingsView`
 /// actually renders (the tvOS `SettingsView` keeps its own equivalent list).
-private enum SettingsSearchSection: CaseIterable, Hashable {
+private enum SettingsSearchSection: String, SettingsSectionItem {
     case profiles, language, account, stremioMirror, playback, downloads, notifications, streams,
          community, server, tabBar, appearance, audioSubtitle, subtitle, advanced, backup, about, engine
 
-    var title: String {
+    var mayHide: Bool {
+        switch self {
+        case .profiles, .account, .backup: return false
+        default: return true
+        }
+    }
+
+    var title: String { NSLocalizedString(searchTitle, comment: "Settings section") }
+
+    var searchTitle: String {
         switch self {
         case .profiles: return "Profiles"
         case .language: return "Language"
@@ -2528,6 +2571,9 @@ private enum SettingsSearchSection: CaseIterable, Hashable {
                                "xperience", "nuvio", "collections.json", "import collections"]
         case .stremioMirror: return ["mirror", "two-way sync", "add-ons", "library", "continue watching"]
         case .playback: return ["direct links only", "audio output", "video upscaling", "streaming cache",
+                                "filler", "recap", "filler and recap episodes",
+                                "hide filler on series pages", "skip filler during autoplay",
+                                "hide recaps on series pages", "skip recaps during autoplay",
                                 "device playback check", "recommendations", "format test", "undo", "hardware decoder",
                                 "customize player controls", "customise player controls", "player controls", "toolbar",
                                 "more controls", "reorder controls", "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
@@ -2579,20 +2625,27 @@ private enum SettingsSearchSection: CaseIterable, Hashable {
 #if os(macOS)
 /// Desktop-only grouping for the existing Settings sections. The grouping changes the route a user takes
 /// through the UI, never the section identities or the flat keys they bind.
-private enum MacSettingsCategory: String, CaseIterable, Identifiable {
+private enum MacSettingsCategory: String, Identifiable, SettingsSectionItem {
     case profile, account, playback, sources, appearance, subtitles, maintenance
 
     var id: String { rawValue }
 
+    var mayHide: Bool {
+        switch self {
+        case .profile, .account, .maintenance: return false
+        default: return true
+        }
+    }
+
     var title: String {
         switch self {
-        case .profile: return "Profile"
-        case .account: return "Account & Sync"
-        case .playback: return "Playback"
-        case .sources: return "Sources & Server"
-        case .appearance: return "Appearance"
-        case .subtitles: return "Audio & Subtitles"
-        case .maintenance: return "Advanced"
+        case .profile: return String(localized: "Profile")
+        case .account: return String(localized: "Account & Sync")
+        case .playback: return String(localized: "Playback")
+        case .sources: return String(localized: "Sources & Server")
+        case .appearance: return String(localized: "Appearance")
+        case .subtitles: return String(localized: "Audio & Subtitles")
+        case .maintenance: return String(localized: "Advanced")
         }
     }
 

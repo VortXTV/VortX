@@ -395,6 +395,70 @@ final class CoreBridge: ObservableObject {
             expectedAccountGeneration: epoch)
         guard nativePlaybackBinding(target)?.0 === facade else { throw VortxNativeError.superseded }
     }
+    /// A review carries the original accepted episode list, history revision and viewer
+    /// across the alert. The caller never supplies a replacement ID list on confirmation.
+    @MainActor
+    func reviewEpisodeWatchPrefix(_ anchor: CoreVideo, title: String,
+                                  viewer: EpisodeWatchViewer) async throws -> EpisodeWatchReview {
+        guard viewer.isCurrent(core: self), !playerActive,
+              let details = metaDetails, details.watchedVideoIds != nil,
+              let meta = details.meta, meta.id == title, meta.type == "series",
+              meta.behaviorHints?.hasScheduledVideos != true,
+              let reader = captureNativePlaybackReadCapability(viewer.target),
+              let revision = historyFileSnapshot(for: reader),
+              let intent = ownedMetadataIntent, let selection = ownedMetadataSelection,
+              nativeMetadataSelectionLifecycleIsCurrent(intent, selection: selection),
+              let original = reader.facade.captureHostChange(fields: ["meta_details"]),
+              reader.facade.metadataSelection(for: original, expected: intent.owner.navigation) == selection,
+              details.selected?.liveProvider == nil, let provider = details.selectedEpisodeProvider,
+              let items = original.values["meta_details"]?["metaItems"]?.array,
+              let inventory = EpisodeWatchPrefix.inventory(items, title: title, provider: provider) else {
+            throw VortxNativeError.superseded
+        }
+        let videos = details.appleCWLaunchEpisodes(for: title)
+        let worker = Task.detached(priority: .userInitiated) {
+            try EpisodeWatchPrefix.review(title: title, through: anchor, videos: videos,
+                inventory: inventory, playback: revision.playback, library: revision.library, now: Date())
+        }
+        let plan = try await withTaskCancellationHandler(operation: { try await worker.value },
+                                                         onCancel: { worker.cancel() })
+        try Task.checkCancellation()
+        let valid: @Sendable () -> Bool = {
+            reader.isCurrent() && reader.facade.metadataSelectionIsCurrent(selection)
+                && reader.facade.acceptsChange(original, field: "meta_details", settlingResource: true)
+        }
+        guard let plan, viewer.isCurrent(core: self), valid(), metaDetails?.selectedEpisodeProvider == provider else {
+            throw VortxNativeError.superseded
+        }
+        let player = playerActiveSnapshotState
+        let authority = ServerWatchAuthority {
+            guard !player.withLock({ $0 }), !ProfileStore.activeIsKids(),
+                  LegacyWatchOwnership.applicationEpochIsCurrent(viewer.epoch),
+                  let selected = ProfileSelectionRead.snapshot(), selected.activeID == reader.binding.profileID,
+                  selected.activeProfile?.id == reader.binding.profileID else { return false }
+            return reader.originalInstallationIsCurrent() && reader.originalEpochIsCurrent()
+                && CredentialScopeRegistry.shared.isCurrent(reader.binding.credential)
+        }
+        let reviewed = VortxNativeCoreFacade.WatchedReview(source: authority) {
+            // Run after earlier queued actions, outside the facade lock. Even a hidden
+            // reset or a new playhead that has not repainted the rail retires the count.
+            valid() && reader.facade.historyFileSnapshot(expected: reader.facadeBinding) == revision
+        }
+        return EpisodeWatchReview(plan: plan, viewer: viewer, title: title) { [weak self] in
+            try Task.checkCancellation()
+            guard let self, !plan.ids.isEmpty, viewer.isCurrent(core: self), valid(),
+                  self.nativeMetadataSelectionLifecycleIsCurrent(intent, selection: selection),
+                  self.metaDetails?.selectedEpisodeProvider == provider,
+                  self.metaDetails?.appleCWLaunchEpisodes(for: title) == videos,
+                  let (facade, profile) = self.nativePlaybackBinding(viewer.target),
+                  facade === reader.facade else { throw VortxNativeError.superseded }
+            try await facade.setWatchedVideosAcknowledged(metaID: title, videoIDs: plan.ids, name: meta.name,
+                type: meta.type, poster: meta.poster, watched: true, profileID: profile.uuidString,
+                expectedAccountGeneration: reader.publishedAccount, reviewed: reviewed)
+            guard viewer.isCurrent(core: self) else { throw VortxNativeError.superseded }
+        }
+    }
+
     struct NativeProfileActionAdmission {
         let credential: CredentialScopeRegistry.Capture
         let profileID: UUID?

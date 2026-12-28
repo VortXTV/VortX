@@ -2496,3 +2496,27 @@ for (const response of ["legacy", "missing", "wrong", "matched"]) {
     await native.closeNative();
   });
 }
+
+test("desktop whole episode Next honours the exact label without opening a torrent or recording the omitted episode", async t => {
+  const f = await setup("#/watch/series/tt9");
+  const { activeProfile } = await import("./profiles.ts");
+  f.profile = activeProfile();
+  t.after(() => {
+    for (const key of localStorage.values.keys()) if (key.startsWith("vortx.web.episode-choices.")) localStorage.removeItem(key);
+  });
+  await open("#/watch/series/tt9");
+  await press('[data-action="episode-options"]');
+  await press('[data-action="mark-episode"][data-video-id="tt9:1:2"][data-kind="filler"]');
+  await press('[data-action="skip-fillers"]');
+  await press('[data-action="episode-options"]');
+  assert.deepEqual(f.requests, []);
+  await open();
+  await press();
+  assert.equal(f.creates.length, 1);
+  await finish(); await complete();
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:3"]);
+  assert.equal(f.recorded.includes("tt9:1:2"), false);
+  assert.equal(f.creates.length, 1);
+  assert.deepEqual(f.starts, [75]);
+  assert.ok(f.detail.querySelector('[data-action="play-stream"]'));
+});

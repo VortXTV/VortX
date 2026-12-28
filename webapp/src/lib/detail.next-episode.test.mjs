@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { createFakeDom } from "./fixtures/fakeDom.mjs";
+import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 
 // The web next episode: its sources are found ahead of time when the player asks (never opening a link), used at
 // once when the viewer moves on, and its automatic pick follows the source being watched. Real detail rendering,
@@ -1585,4 +1585,276 @@ test("TV movie playback can recover a direct Usenet file without opting in to a 
   assert.equal(options.continuity.reviewLower, undefined);
   assert.equal(await retryNews(options), file("film-mirror").url);
   assert.deepEqual(f.refreshes, []);
+});
+
+const choice = (host, name, suffix = "") => host.querySelector('[data-action="' + name + '"]' + suffix);
+async function pressChoice(host, name, suffix) {
+  const button = choice(host, name, suffix);
+  assert.ok(button, name + (suffix ?? ""));
+  button.focus();
+  await handleDetailClick(button);
+  return button;
+}
+const kindOf = (number, kind) => '[data-video-id="tt7:1:' + number + '"][data-kind="' + kind + '"]';
+const cardsOf = host => host.querySelectorAll(".episode").map(card => card.dataset.videoId);
+const clearEpisodeChoices = () => {
+  closeDetail();
+  for (const key of localStorage.values.keys()) if (key.startsWith("vortx.web.episode-choices.")) localStorage.removeItem(key);
+  dom.document.documentElement.classList.remove("tv");
+};
+
+test("whole episodes are labelled only by explicit choice, reversible, searchable and manually reachable on TV", async t => {
+  t.after(clearEpisodeChoices);
+  dom.document.documentElement.classList.add("tv");
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  f.meta = async () => ({ ...series, videos: series.videos.map(v => ({ ...v, title: "Recap filler", filler: true })) });
+  const host = newHost();
+  await openDetail(host, [], "series", series.id); await flush();
+  assert.deepEqual(cardsOf(host), series.videos.map(v => v.id));
+  assert.equal(host.querySelector(".episode-kind"), null);
+  await pressChoice(host, "episode-options");
+  const second = kindOf(2, "recap"), third = kindOf(3, "filler");
+  await pressChoice(host, "mark-episode", second);
+  assert.equal(document.activeElement, choice(host, "mark-episode", second));
+  assert.equal(document.activeElement.getAttribute("aria-pressed"), "true");
+  await pressChoice(host, "mark-episode", third);
+  await pressChoice(host, "hide-recaps");
+  await pressChoice(host, "skip-fillers");
+  assert.equal(choice(host, "skip-recaps").getAttribute("aria-pressed"), "false");
+  assert.equal(choice(host, "hide-fillers").getAttribute("aria-pressed"), "false");
+  await pressChoice(host, "episode-options");
+  assert.deepEqual(cardsOf(host), ["tt7:1:1", "tt7:1:3"]);
+  assert.equal(host.querySelector(".episode-kind").textContent, "Filler");
+  await pressChoice(host, "show-all-episodes");
+  assert.deepEqual(cardsOf(host), series.videos.map(v => v.id));
+  assert.equal(f.played.length, 0);
+  assert.equal(f.calls("tt7:1:2"), 0);
+  await pressChoice(host, "episode-options");
+  await pressChoice(host, "mark-episode", second);
+  assert.equal(choice(host, "mark-episode", second).getAttribute("aria-pressed"), "false");
+  await pressChoice(host, "episode-options");
+  assert.deepEqual(cardsOf(host), series.videos.map(v => v.id));
+  await action("open-episode", { videoId: "tt7:1:3" }); await flush();
+  await action("play-best");
+  assert.equal(f.played[0].options.item.resumeId, "tt7:1:3");
+});
+
+async function markedSeries(t, episodes = [2]) {
+  t.after(clearEpisodeChoices);
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  const host = newHost();
+  await openDetail(host, [], "series", series.id); await flush();
+  await pressChoice(host, "episode-options");
+  for (const n of episodes) await pressChoice(host, "mark-episode", kindOf(n, "recap"));
+  await pressChoice(host, "skip-recaps");
+  await pressChoice(host, "episode-options");
+  return { host, f };
+}
+
+test("whole episode Next prepares, preloads and plays only the first retained episode, leaving the drawer intact", async t => {
+  const { host, f } = await markedSeries(t);
+  await watchEpisode(host, 1); firstFrame(f, 0, 1920, 1080);
+  const start = f.played[0].options;
+  assert.deepEqual(start.browse.episodes().map(v => v.id), series.videos.map(v => v.id));
+  start.onPrepareNextEpisode(); await flush();
+  const offered = await start.onPreloadNextEpisode();
+  assert.equal(offered?.episodeId, "tt7:1:3");
+  assert.ok(offered.current());
+  start.onNextEpisode(); await flush();
+  assert.equal(f.calls("tt7:1:2"), 0);
+  assert.equal(f.calls("tt7:1:3"), 1);
+  assert.deepEqual(f.played.map(p => p.options.item.resumeId), ["tt7:1:1", "tt7:1:3"]);
+  assert.equal(f.played[1].options.onNextEpisode, undefined);
+});
+
+test("a retained label cannot skip over conflicting episode or release data", async t => {
+  const { host, f } = await markedSeries(t);
+  const [one, two, three] = series.videos;
+  for (const fields of [{ seriesId: "tt8" }, { videoId: "tt7:2:2" }, { type: "movie" }, { isScheduled: true },
+    { behaviorHints: { scheduled: true } }, { isSpecial: true }, { isReleased: false }]) {
+    f.meta = async () => ({ ...series, videos: [one, { ...two, ...fields }, three] });
+    const at = f.played.length;
+    const before = f.calls(three.id);
+    await watchEpisode(host, 1);
+    firstFrame(f, at, 1920, 1080);
+    const start = f.played[at].options;
+    start.onPrepareNextEpisode?.(); await flush();
+    start.onNextEpisode?.(); await flush();
+    assert.equal(f.calls(three.id), before);
+    assert.notEqual(f.played[at + 1]?.options.item.resumeId, three.id);
+    closePlayer();
+    closeDetail();
+  }
+});
+
+test("whole episode Next stops at a skipped finale without preparing or wrapping", async t => {
+  const { host, f } = await markedSeries(t, [2, 3]);
+  await watchEpisode(host, 1);
+  const start = f.played[0].options;
+  for (const name of ["onPrepareNextEpisode", "onPreloadNextEpisode", "onNextEpisode"]) assert.equal(start[name], undefined);
+  assert.equal(f.calls("tt7:1:2") + f.calls("tt7:1:3"), 0);
+  start.browse.play(start.browse.episodes()[1]); await flush();
+  assert.equal(f.calls("tt7:1:2"), 1, "manual selection can still reach an omitted episode");
+});
+
+test("whole episode choices expire before a prepared advance after a storage change", async t => {
+  const { host, f } = await markedSeries(t);
+  await watchEpisode(host, 1); firstFrame(f, 0, 1920, 1080);
+  const start = f.played[0].options;
+  const offered = await start.onPreloadNextEpisode();
+  assert.equal(offered?.episodeId, "tt7:1:3");
+  const [key, raw] = [...localStorage.values].find(([key]) => key.startsWith("vortx.web.episode-choices."));
+  assert.doesNotMatch(key + raw, /tt7|Harbour|Episode 2|https:/);
+  localStorage.removeItem(key);
+  assert.equal(offered.current(), false);
+  assert.equal(offered.retained(), false);
+  start.onNextEpisode(); await flush();
+  assert.equal(f.played.length, 1);
+  assert.equal(f.calls("tt7:1:2"), 0);
+});
+
+test("whole episode choices never cross a changed ID, future date, live entry, gap or incomplete sequence", async t => {
+  const { host, f } = await markedSeries(t);
+  const [one, two, three] = series.videos;
+  for (const [videos, expected] of [
+    [[one, { ...two, id: "other-cut" }, three], "other-cut"],
+    [[one, { ...two, released: "9999-01-01" }, three], null],
+    [[one, { ...two, isLive: true }, three], null],
+    [[one, two, { ...three, id: "tt7:1:4", episode: 4 }], null],
+    [[one, two, three, { ...three, id: "duplicate" }], null],
+  ]) {
+    f.meta = async () => ({ ...series, videos });
+    await watchEpisode(host, 1); const at = f.played.length - 1; firstFrame(f, at, 1920, 1080);
+    const start = f.played[at].options;
+    start.onPrepareNextEpisode?.(); await flush();
+    start.onNextEpisode?.(); await flush();
+    assert.equal(f.played.length, at + (expected ? 2 : 1), JSON.stringify(videos));
+    if (expected) assert.equal(f.played.at(-1).options.item.resumeId, expected);
+    assert.equal(f.calls(three.id), 0);
+    closePlayer(); closeDetail();
+  }
+});
+
+test("whole episode editing excludes specials, ambiguous IDs, live, unaired, spoofed rows and retired owners", async t => {
+  t.after(clearEpisodeChoices);
+  const f = fixture(() => []);
+  const host = newHost();
+  const videos = [series.videos[0], { ...series.videos[1], released: "2024-02-31" }, { ...series.videos[2], live: true },
+    { id: "tt7:0:1", season: 0, episode: 1 }, { id: "tt7:9", season: 1, episode: 4 }];
+  f.meta = async () => ({ ...series, videos });
+  await openDetail(host, [], "series", series.id); await flush();
+  await pressChoice(host, "episode-options");
+  assert.equal(host.querySelectorAll('[data-action="mark-episode"]').length, 2);
+  const stale = choice(host, "mark-episode", kindOf(1, "recap"));
+  await action("mark-episode", { videoId: "tt7:1:1", kind: "recap" });
+  assert.equal(stale.getAttribute("aria-pressed"), "false");
+  f.account++;
+  await handleDetailClick(stale);
+  assert.ok(![...localStorage.values.keys()].some(key => key.startsWith("vortx.web.episode-choices.")));
+});
+
+test("whole episode omission cannot start at an ambiguous, live or unaired origin", async t => {
+  const { host, f } = await markedSeries(t);
+  for (const patch of [{ id: "tt7:9" }, { id: "tt8:1" }, { released: "9999-01-01" }, { live: true }]) {
+    const origin = { ...series.videos[0], ...patch };
+    f.meta = async () => ({ ...series, videos: [origin, ...series.videos.slice(1)] });
+    await openDetail(host, [], "series", series.id);
+    await action("open-episode", { videoId: origin.id }); await flush();
+    await action("play-best");
+    const at = f.played.length - 1;
+    firstFrame(f, at, 1920, 1080);
+    const options = f.played[at].options;
+    options.onPrepareNextEpisode?.(); await flush();
+    options.onNextEpisode?.(); await flush();
+    assert.equal(f.calls("tt7:1:2") + f.calls("tt7:1:3"), 0, JSON.stringify(patch));
+    assert.equal(f.played.length, at + 1);
+    closePlayer(); closeDetail();
+  }
+});
+
+test("whole episode policy withdrawal cancels a pending advance without starting a second lookup", async t => {
+  const { host, f } = await markedSeries(t);
+  const pending = deferred();
+  let attempts = 0;
+  const read = f.fetchStreams;
+  f.fetchStreams = (id, ...args) => {
+    if (id !== "tt7:1:3") return read(id, ...args);
+    attempts++;
+    return pending.promise;
+  };
+  await watchEpisode(host, 1); firstFrame(f, 0, 1920, 1080);
+  const options = f.played[0].options;
+  options.onPrepareNextEpisode();
+  options.onNextEpisode();
+  const key = [...localStorage.values.keys()].find(key => key.startsWith("vortx.web.episode-choices."));
+  localStorage.removeItem(key);
+  pending.resolve([addon("a", row("third", "A 1080p WEB-DL"))]); await flush();
+  assert.equal(attempts, 1);
+  assert.equal(f.played.length, 1);
+  assert.equal(f.calls("tt7:1:2"), 0);
+  assert.equal(host.querySelector('[data-action="play-best"]'), null);
+});
+
+test("whole episode list filtering keeps search, chart jump and hidden season recovery aligned", async t => {
+  const { host, f } = await markedSeries(t, [1,2,3]);
+  await pressChoice(host, "episode-options");
+  await pressChoice(host, "hide-recaps");
+  await pressChoice(host, "episode-options");
+  assert.deepEqual(cardsOf(host), []);
+  assert.match(host.textContent, /3 hidden/);
+  await pressChoice(host, "show-all-episodes");
+  assert.equal(cardsOf(host).length, 3);
+  await pressChoice(host, "show-all-episodes");
+  await pressChoice(host, "season-chart");
+  await pressChoice(host, "chart-jump", '[data-season="1"][data-episode="2"]');
+  assert.equal(document.activeElement?.dataset.videoId, "tt7:1:2");
+  assert.equal(f.played.length, 0);
+  assert.ok(host.querySelector(".episode-query"));
+});
+
+test("whole episode filters retain a clearable query and Escape closes editing first when search is empty", async t => {
+  const { host } = await markedSeries(t, [2, 3]);
+  host.addEventListener("click", event => handleDetailClick(event.target));
+  await pressChoice(host, "episode-options");
+  await pressChoice(host, "hide-recaps");
+  const field = host.querySelector(".episode-query");
+  field.value = "#2";
+  field.dispatchEvent(new FakeEvent("input"));
+  await pressChoice(host, "episode-options");
+  assert.equal(host.querySelector(".episode-query")?.value, "#2");
+  assert.deepEqual(cardsOf(host), []);
+  host.querySelector(".episode-clear").click();
+  assert.deepEqual(cardsOf(host), ["tt7:1:1"]);
+  await pressChoice(host, "episode-options");
+  const key = keydown("Escape");
+  choice(host, "mark-episode", kindOf(2, "recap")).dispatchEvent(key);
+  assert.equal(key.defaultPrevented, true);
+  assert.equal(choice(host, "episode-options").getAttribute("aria-expanded"), "false");
+  assert.equal(document.activeElement, choice(host, "episode-options"));
+});
+
+test("whole episode write failure keeps the original choice and exposes a visible, spoken notice", async t => {
+  t.after(clearEpisodeChoices);
+  const host = newHost();
+  fixture(() => []);
+  await openDetail(host, [], "series", series.id); await flush();
+  await pressChoice(host, "episode-options");
+  try {
+    localStorage.fault = (op, key) => {
+      if (op === "before-set" && key.startsWith("vortx.web.episode-choices.")) throw Error("unavailable");
+    };
+    await pressChoice(host, "mark-episode", kindOf(2, "recap"));
+    assert.equal(choice(host, "mark-episode", kindOf(2, "recap")).getAttribute("aria-pressed"), "false");
+    assert.match(host.querySelector('.episodes-section [role="alert"]')?.textContent ?? "", /could not save/i);
+  } finally { localStorage.fault = undefined; }
+});
+
+test("whole episode Next cannot prepare from a source marked as a scheduled programme", async t => {
+  const { host, f } = await markedSeries(t);
+  f.fetchStreams = async id => [addon("a", row(id, "A 1080p WEB-DL", { isLive: true }))];
+  await watchEpisode(host, 1);
+  const { options } = f.played[0];
+  assert.equal(options.onNextEpisode, undefined);
+  assert.equal(options.onPrepareNextEpisode, undefined);
+  assert.equal(options.onPreloadNextEpisode, undefined);
 });

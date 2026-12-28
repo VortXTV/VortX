@@ -4,7 +4,7 @@ import { STYLE, TINTS, chooseBadgeStyle, readTints, type BadgeSettings } from ".
 import { badgePackEditor, packSettings } from "../lib/sourceBadges";
 import { badgeEditorButton, badgeEditorPanel, wireBadgeEditor } from "./sourceBadgeEditor";
 import { sourceMarks, onMarkChange } from "../lib/sourceMarks";
-import { badgeStyleControls, badgeColours, markControls, wireMarkControls } from "./sourceBadgeControls";
+import { badgeStyleControls, badgeColours, blockHeldActivation, markControls, wireMarkControls } from "./sourceBadgeControls";
 import { themeControls, wireThemeControls } from "./themeControls";
 import { hiddenPicksPanel, wireHiddenPicks } from "./hiddenPicks";
 import { historyPanel, wireHistoryPanel } from "./historyPanel";
@@ -63,6 +63,8 @@ import {
 import { TIMING_COPY } from "../lib/subtitleTimingContract";
 import { AUTO_SKIP_CHOICES, parseAutoSkipDelay, type AutoSkipKinds } from "../lib/autoSkip";
 import { autoSkipKindSetting, INTRO_PROMPT_LIMIT } from "../lib/autoSkipKinds";
+import { episodeChoices, type EpisodeChoices } from "../lib/episodeChoices";
+import { episodeButtons, episodeFailure, episodeHint, episodeKinds, episodeNames, episodeToggle } from "./episodeOptions";
 import { ALERT_CAPS, episodeAlertSettings } from "../lib/episodeAlerts";
 import { viewerLocal } from "../lib/viewerLocal";
 import { STILL_WATCHING_EPISODE_CHOICES, parseStillWatchingEpisodes } from "../lib/stillWatching";
@@ -75,6 +77,7 @@ import { wireSettingsSearch } from "./settingsSearch";
 import { copyButton, copyPanel, wireProfileCopy } from "./profileCopy";
 import type { Addon } from "../lib/types";
 import { wirePlaybackCheck } from "../lib/playbackCheck";
+import { sectionEditor } from "./settingsOrder";
 import { playbackSample } from "../lib/playbackSample";
 import { captionEditor, captionRows, sample } from "../lib/captionStyle";
 import {
@@ -160,6 +163,7 @@ let previews: ReturnType<typeof previewEditor>;
 let retryEditor: ReturnType<typeof badSourceAutoRetrySetting> = null;
 let alertEditor: ReturnType<typeof episodeAlertSettings> = null;
 let skipEditor: ReturnType<typeof autoSkipKindSetting> = null;
+let episodeEditor: EpisodeChoices | null = null;
 let sourceEditor: ReturnType<typeof sourcePreferenceEditor> = null;
 let markEditor: ReturnType<typeof sourceMarks> = null;
 let badgePanel: ReturnType<typeof wireBadgeEditor>;
@@ -237,6 +241,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   const skipViewer = unavailable || active.kids ? null : viewerLocal("auto-skip-kinds");
   skipEditor = skipViewer && skipViewer.id === active.id && skipViewer.binding === active.nativeBinding
     ? autoSkipKindSetting(skipViewer) : null;
+  episodeEditor = unavailable ? null : episodeChoices(active);
   markEditor = unavailable || active.kids ? null : sourceMarks(active);
   const badgeEditor = unavailable || active.kids ? null : badgePackEditor(active);
   const s = getSettings("permissions");
@@ -258,12 +263,14 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
         <span class="settings-footer" role="status" data-settings-status></span>
         <button type="button" class="chip" data-settings-return hidden>Back to search</button>
       </div>
+      ${sectionEditor}
       ${profilesSection(!unavailable && !active.kids && !!currentSession())}
       ${accountSection()}
-      ${group("Integrations", row("Trakt", "",
+      ${group("integrations", "Integrations", row("Trakt", "",
         "On Apple devices and Android phones, open Settings → Integrations. On Android TV, open Settings → Trakt & SIMKL. Android offers optional read-only watched badges on the owner’s Home screen. Playback here does not scrobble to Trakt."))}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
       ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled, skipEditor?.values, skipEditor?.introPromptSeconds)}
+      ${episodeEditor ? episodeSection(episodeEditor) : ""}
       ${unavailable || active.kids ? "" : notificationsSection()}
       ${streamsSection(s)}
       ${usenetReleasesSection()}
@@ -273,9 +280,9 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
         sample(style), captionRows(captions, row))}
       ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
       ${offlineSection()}
-      ${unavailable || active.kids ? "" : group("Not interested", hiddenPicksPanel(),
+      ${unavailable || active.kids ? "" : group("hidden-titles", "Not interested", hiddenPicksPanel(),
         "Hidden titles stay out of Top Picks and More Like This for this profile on this device. Restore any of your last 100 choices here.")}
-      ${unavailable || active.kids ? "" : group("Watch history", historyPanel(),
+      ${unavailable || active.kids ? "" : group("history", "Watch history", historyPanel(),
         "Export available titles, episodes and progress as CSV or JSON. Imports and optional completions stay in this profile on this device. Signing out clears this account’s local copy. Imports leave Continue Watching and your account unchanged.")}
       ${backupSection()}
       ${aboutSection()}
@@ -294,8 +301,10 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   checkTheme = wireThemeControls(target, active);
   closeHiddenPicks = wireHiddenPicks(target, active.id, active.nativeBinding);
   closeHistory = wireHistoryPanel(target, active.id, active.nativeBinding);
-  const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable]);
-  wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles());
+  const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable, !!active.kids]);
+  const layout = unavailable || active.kids ? null : viewerLocal("settings-order");
+  wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles(),
+    layout?.id === active.id && layout.binding === active.nativeBinding ? layout : null, () => diagnostic?.dispose());
   badgePanel = wireBadgeEditor(target, badgeEditor, s, preview, rerender);
   playbackCheck = wirePlaybackCheck(target, active, isDesktop(), () => diagnostic?.dispose());
   diagnostic = playbackSample(target, active, playbackCheck?.report);
@@ -309,10 +318,13 @@ if (typeof window !== "undefined") window.addEventListener("vortx:addons-changed
   if (host?.querySelector(".caption-sample") && !captions.current()) renderSettings(host, installed);
 });
 
-function group(eyebrow: string, body: string, footer?: string): string {
+function group(id: string, eyebrow: string, body: string, footer?: string): string {
   return `
-    <section class="settings-section">
-      <span class="settings-eyebrow t-eyebrow">${escapeHtml(eyebrow)}</span>
+    <section class="settings-section" data-section="${escapeHtml(id)}">
+      <div class="settings-heading">
+        <span class="settings-eyebrow t-eyebrow">${escapeHtml(eyebrow)}</span>
+        <span class="settings-scope" data-section-pin hidden>Pinned</span>
+      </div>
       <div class="surface-card settings-card">${body}</div>
       ${footer ? `<p class="settings-footer">${escapeHtml(footer)}</p>` : ""}
     </section>`;
@@ -328,6 +340,18 @@ function row(label: string, control: string, sub?: string, note?: string, public
       </div>
       <div class="settings-row-control">${control}</div>
     </div>`;
+}
+
+function episodeSection(editor: EpisodeChoices): string {
+  const choices = editor.invalid ? "" : episodeKinds.map(kind =>
+    row(episodeNames[kind] + " episodes", episodeButtons(editor, kind))).join("");
+  const reset = editor.hasEdits ? row("Clear episode choices",
+    '<button type="button" class="chip" data-action="reset-episode-choices" aria-expanded="false">Reset</button>' +
+    '<span data-episode-reset hidden><button type="button" class="chip" data-action="cancel-episode-reset">Cancel</button>' +
+    '<button type="button" class="chip" data-action="confirm-episode-reset">Clear all labels and filters</button></span>',
+    "Removes this profile’s labels and filters for all series on this device. Watch history stays unchanged.") : "";
+  const error = editor.invalid ? "Saved episode choices could not be read. Reset to start again." : "";
+  return group("episode-choices", "Episode choices", choices + reset + '<div role="status" data-episode-notice>' + error + "</div>", episodeHint);
 }
 
 function profilesSection(canManageAccount: boolean): string {
@@ -371,7 +395,7 @@ function profilesSection(canManageAccount: boolean): string {
     '<a class="chip" href="https://vortx.tv/dashboard#profiles-list" target="_blank" rel="noopener noreferrer" aria-label="Open dashboard to manage account profiles in a new tab">Open dashboard</a>',
     "If prompted, sign in to the same account and scroll to Profiles on the dashboard.") : "";
   return group(
-    "Profiles",
+    "profiles", "Profiles",
     `<div class="profile-row" role="group" aria-label="Switch profile">${chips}${add}</div>${copy}${hasNativeProfiles() ? "" : editor}${manage}`,
     hasNativeProfiles() ? "Open Profiles in the VortX app to add, rename or remove a profile. PIN-protected, Kids and pending profiles cannot be opened here."
       : "Profiles you add here stay on this browser. Each has its own look, languages, Library and Continue Watching. To manage account profiles, open Profiles in the VortX app.",
@@ -388,11 +412,11 @@ function accountSection(): string {
       <button class="chip" data-action="account-signout">Sign out</button>
     </div>`, sub, undefined, "Sync now and sign out") +
       `<p class="settings-footer" data-account-sync-status aria-live="polite">${accountSyncMessage()}</p>`;
-    return group("Account", body, "Your account data is end to end encrypted.");
+    return group("account", "Account", body, "Your account data is end to end encrypted.");
   }
   const body = `<a class="btn-primary settings-signin" href="#/login">Sign in to VortX</a><p data-logout-status role="status">${escapeHtml(logoutNotice)}</p>`;
   return group(
-    "Account",
+    "account", "Account",
     body,
     "Sign in to sync your library, add-ons, and settings across every VortX device (end to end encrypted). You can keep using the web app signed out, stored only on this device.",
   );
@@ -428,7 +452,7 @@ function metadataSection(mdblistKey: string, tmdbKey: string): string {
     row("MDBList key", secretField("mdblist-key", "mdblist", mdblistKey, "MDBList API key")) +
     row("TMDB key", secretField("tmdb-key", "tmdb", tmdbKey, "TMDB v4 read access token"));
   return group(
-    "Metadata",
+    "metadata", "Metadata",
     body,
     "Add a free MDBList key (mdblist.com) for IMDb, Rotten Tomatoes, and TMDB ratings on detail pages. A TMDB key enriches posters and descriptions.",
   );
@@ -542,7 +566,7 @@ function playbackSection(
       "Play a silent four-second H.264 clip on this device. Nothing goes into watch history.",
       protect ? undefined : "During playback, choose Record a problem in the player controls or More. Mark a fault, then stop to review the timing on this device.") +
     '<div id="playback-sample-screen"></div><p class="settings-footer" id="playback-sample-status" role="status"></p>';
-  return group("Playback", body);
+  return group("playback", "Playback", body);
 }
 
 /** The player controls rows: the time label beside the progress bar, the clock and the hold speed. These stay on
@@ -638,7 +662,7 @@ function trailerLanguageRow(code: string | undefined): string {
 
 function notificationsSection(): string {
   const master = "New episode alerts";
-  if (!alertEditor) return group("Notifications", row(master, toggle("toggle-alerts", false, true, master),
+  if (!alertEditor) return group("notifications", "Notifications", row(master, toggle("toggle-alerts", false, true, master),
     "Reminders need an active profile and access to local storage."));
   const { value, browser } = alertEditor;
   const cap = "Daily alert limit";
@@ -656,7 +680,7 @@ function notificationsSection(): string {
   })), "alert-cap", "cap", cap), "Resets at local midnight.") +
     row(quiet, toggle("alert-quiet", value.quiet, false, quiet), "Skip alerts during these hours in local time.") +
     (value.quiet ? step("alert-from", "Quiet from", value.from) + step("alert-until", "Quiet until", value.until) : "") : "";
-  return group("Notifications",
+  return group("notifications", "Notifications",
     row(master, toggle("toggle-alerts", value.enabled, false, master),
       "Choose Episode alerts on a series page. Reopen the series to refresh its schedule.",
       value.enabled ? "Turning this off clears your series reminders." : undefined) +
@@ -763,7 +787,7 @@ function streamsSection(s: Settings): string {
     row("Compact source rows", toggle("toggle-compact-rows", s.compactLabels),
       "Show each source's quality pills and size without the full release name.");
   return group(
-    "Streams",
+    "streams", "Streams",
     body,
     "Use add-on ranking order to keep each provider’s sequence in the underlying list. Your default sort controls how Sources opens. Best always shows VortX’s ranking. Filters apply to every source list. When signed in, source priority and torrent / Usenet filters are shared across profiles. Torrents are shown here but cannot play in the browser. Prefer words, minimum and stated quality, audio language, sort and compact rows stay on this browser. Match words as patterns follows your account while you are signed in.",
   );
@@ -779,7 +803,7 @@ function usenetReleasesSection(): string {
     row("Remembered releases", forget, remembered === 1 ? "1 link" : `${remembered} links`) +
     `<p class="settings-footer" role="status">${escapeHtml(releasesNotice)}</p>`;
   return group(
-    "Usenet",
+    "usenet", "Usenet",
     body,
     "For this profile, this browser remembers add-on usenet links that could not be loaded twice for 30 days, and links that played for 14 days. Missing ones are listed last and marked Unavailable, and played ones are marked Played fine.",
   );
@@ -816,7 +840,7 @@ function appearanceSection(accentID: string, background: string, textScale: numb
     row("Background", bg) +
     row("App text size", stepper("text-size", Math.round(textScale * 100), textScale <= TEXT_MIN + 0.001, textScale >= TEXT_MAX - 0.001, "text")) +
     row("Performance", perf, "Reduced trims animations for low-power devices");
-  return group("Appearance", body, "Accent, background, text size, and performance apply across the whole app instantly.");
+  return group("appearance", "Appearance", body, "Accent, background, text size, and performance apply across the whole app instantly.");
 }
 
 function audioSubtitlesSection(
@@ -847,7 +871,7 @@ function audioSubtitlesSection(
     // Stored on this device only. The web player cannot check timing itself yet, so the extra line says
     // where the hand timing is instead (design S1 and S5).
     row(TIMING_COPY.S_NAME, toggle("toggle-sub-timing", autoTiming), TIMING_COPY.S_DESCRIPTION, TIMING_COPY.S_WEB_EXTRA);
-  return group("Audio & Subtitles", body, "Choose a first language to use its backup on this device. Original keeps the source’s audio choice.");
+  return group("audio", "Audio & Subtitles", body, "Choose a first language to use its backup on this device. Original keeps the source’s audio choice.");
 }
 
 function subtitleStyleSection(
@@ -902,18 +926,18 @@ function subtitleStyleSection(
     row("Color", `<div class="swatches">${colorSwatches}</div>`) +
     row("Brightness", brightnessSeg, "Dims the subtitle colour, which is easier on the eyes over a bright HDR picture.") +
     row("Background", edgeSeg, "Choosing a preset resets outline and background opacity to Auto.") + controls;
-  return group("Subtitle Style", body, "Saved styles and extra controls apply to this profile on this device. Reset restores your usual settings and keeps both saved styles. Position works with horizontal web text tracks. Native players, casting and embedded images may look different.");
+  return group("subtitle-style", "Subtitle Style", body, "Saved styles and extra controls apply to this profile on this device. Reset restores your usual settings and keeps both saved styles. Position works with horizontal web text tracks. Native players, casting and embedded images may look different.");
 }
 
 /** Game controller: one device-local switch, off until turned on. The description names the buttons printed on
  *  the pad used last (the generic A and B before any pad has been used). */
 function controllerSection(on: boolean, family: GlyphFamily | null): string {
   const label = "Use a game controller";
-  return group("Game controller", row(label, toggle("toggle-controller", on, false, label), controllerSettingDescription(family)));
+  return group("controller", "Game controller", row(label, toggle("toggle-controller", on, false, label), controllerSettingDescription(family)));
 }
 
 function offlineSection(): string {
-  return group("Offline downloads", `
+  return group("offline", "Offline downloads", `
     <div class="settings-row">
       <div class="settings-row-label" data-setting-label="Video storage">
         <span>Streaming only</span>
@@ -933,7 +957,7 @@ function backupSection(): string {
     </div>
     <p class="settings-footer" data-backup-status role="status"></p>`;
   return group(
-    "Backup & Restore",
+    "backup", "Backup & Restore",
     body,
     "Local backups cover this browser. Keep the file private because its add-on URLs can contain service keys.",
   );
@@ -944,7 +968,7 @@ function aboutSection(): string {
     row("Version", `<span class="settings-row-sub">VortX for Web · 0.1</span>`) +
     row("Player", `<span class="settings-row-sub">hls.js · native &lt;video&gt;</span>`) +
     row("Website", `<a class="inline-link" href="https://vortx.tv" target="_blank" rel="noopener">vortx.tv</a>`);
-  return group("About", body);
+  return group("about", "About", body);
 }
 
 // ---- Controls -----------------------------------------------------------------------------------
@@ -1027,6 +1051,32 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
   if (!hit) return false;
   const d = hit.node.dataset;
   switch (hit.action) {
+    case "hide-recaps":
+    case "hide-fillers":
+    case "skip-recaps":
+    case "skip-fillers":
+    case "reset-episode-choices":
+    case "cancel-episode-reset":
+    case "confirm-episode-reset": {
+      const edit = episodeToggle(hit.action);
+      if (!episodeEditor || !host?.contains(hit.node) || hit.node.closest("[hidden]") || activeProfile().kids || activeProfile().restricted) return true;
+      const controls = host.querySelector<HTMLElement>("[data-episode-reset]");
+      const reset = host.querySelector<HTMLElement>('[data-action="reset-episode-choices"]');
+      if (!edit && (!controls || !reset)) return true;
+      if (controls && reset && (hit.action === "reset-episode-choices" || hit.action === "cancel-episode-reset")) {
+        controls.hidden = hit.action === "cancel-episode-reset";
+        reset.setAttribute("aria-expanded", String(!controls.hidden));
+        (controls.hidden ? reset : controls.querySelector("button"))?.focus();
+        return true;
+      }
+      if (!edit && (controls?.hidden || !controls?.contains(hit.node))) return true;
+      const saved = edit ? episodeEditor.toggle(edit.kind, edit.flag) : episodeEditor.reset();
+      rerender();
+      if (!edit) host.querySelector<HTMLElement>('[data-action="hide-recaps"],[data-action="reset-episode-choices"]')?.focus();
+      const notice = host.querySelector<HTMLElement>("[data-episode-notice]");
+      if (notice && (!saved || !edit)) notice.textContent = saved ? "Episode choices cleared." : episodeFailure;
+      return true;
+    }
     case "playback-sample":
     case "restart-sample":
       diagnostic?.click(hit.node);
@@ -1363,6 +1413,16 @@ function downloadBackup(): void {
 
 /** Attach change listeners for the native <select> controls (languages) + the text inputs (keys/filters). */
 function wireSettings(target: HTMLElement): void {
+  const choices = target.querySelector<HTMLElement>("[data-episode-notice]")?.closest<HTMLElement>(".settings-section");
+  choices?.addEventListener("keydown", event => {
+    blockHeldActivation(event);
+    if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+    const cancel = choices.querySelector<HTMLButtonElement>('[data-episode-reset]:not([hidden]) [data-action="cancel-episode-reset"]');
+    if (!cancel) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) cancel.click();
+  });
   target.querySelectorAll<HTMLElement>('button[role="switch"]').forEach(button => {
     button.addEventListener("keydown", event => {
       if (event.key === "Enter" && event.repeat) event.preventDefault();

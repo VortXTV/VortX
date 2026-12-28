@@ -1216,10 +1216,60 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
   box-shadow: var(--glass-rim), var(--glass-lift);
   transition: background var(--duration-fast) var(--ease);
 }
+.episode-choice { display: flex; flex-direction: column; gap: .35rem; min-width: 0; }
+.episode-choice .episode { flex: 1; }
+.episode-watch, .episode-watch-note { display: flex; flex-wrap: wrap; gap: .5rem; min-width: 0; }
+.episode-watch { margin-block: .35rem; align-items: center; }
+.episode-watch .chip { min-height: 44px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+[data-episode-watch]:empty, .episode-watch-note:empty { display: none; }
+.episode-watch-note {
+  flex-basis: 100%;
+  max-width: 42rem;
+  color: var(--text);
+  background: var(--bg);
+  padding: .75rem;
+  border-radius: var(--radius-card);
+  box-shadow: var(--glass-rim);
+  line-height: 1.45;
+}
+.episode-watch-note p { margin: 0; width: 100%; }
 .episode:hover {
   box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
 }
 .episode[aria-current="true"] { box-shadow: var(--glass-active), var(--glass-lift); }
+.episode-options, .episode-label-row {
+  display: grid;
+  gap: .55rem;
+  min-width: 0;
+  color: var(--text);
+}
+.episode-options { margin-bottom: .9rem; }
+.episode-options p { max-width: 68ch; line-height: 1.5; margin: 0; }
+.episode-label-row { grid-template-rows: 1fr auto; padding-bottom: .5rem; }
+.episode-flags, .episode-choice-row, [data-episode-reset]:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.episode-choice-row > strong { min-width: 9rem; }
+.episode-flags .chip, [data-episode-reset] .chip, [data-action="reset-episode-choices"].chip {
+  min-height: 44px;
+  min-width: 44px;
+  justify-content: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.episode-flags .chip:not(.selected):not([aria-pressed="true"]):not([aria-expanded="true"]) {
+  background: var(--glass-source);
+}
+[data-episode-notice]:not(:empty) { padding: .75rem 1rem; }
+[data-episode-reset]:not([hidden]) { margin: .4rem; }
+@media (prefers-reduced-motion: reduce) {
+  .episode-flags .chip { transition: none; }
+  .episode-flags .chip:active { transform: none; }
+}
 /* Season chart uses the viewer's text and surface colours. The check and
    spoken count carry the same information as the accent track. */
 .episode-chart, .chart-season { display: grid; min-width: 0; gap: .75rem; }
@@ -2018,6 +2068,19 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
   display: grid;
   gap: var(--space-sm);
 }
+.settings-arrange {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-sm);
+}
+.settings-arrange .chip {
+  min-height: 44px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.settings-arrange [data-section-status] { color: var(--text); }
+.settings-heading,
 .settings-search-tools {
   display: flex;
   flex-wrap: wrap;

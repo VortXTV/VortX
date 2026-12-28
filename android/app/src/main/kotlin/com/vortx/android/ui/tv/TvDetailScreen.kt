@@ -78,6 +78,7 @@ import com.vortx.android.ratings.RatingsFormat
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.components.admits
 import com.vortx.android.ui.components.beginEpisodeBrowse
+import com.vortx.android.ui.components.rememberEpisodePrefixAction
 import com.vortx.android.ui.components.rememberEpisodeVisit
 import com.vortx.android.ui.components.FilmOrderRail
 import com.vortx.android.ratings.VortXRatingsClient
@@ -353,6 +354,7 @@ fun TvDetailScreen(
                 streamsState = streamsState,
                 playback = playback,
                 playbackPending = autoWatch || playback is Playback.Ready,
+                openingDownload = downloadLaunch?.isActive == true,
                 watchlisted = watchlisted,
                 launchPlayerChoices = launchPlayerChoices,
                 launchEnginePreference = launchEnginePreference,
@@ -392,6 +394,7 @@ private fun TvDetailContent(
     streamsState: UiState<List<com.vortx.android.model.StreamGroup>>,
     playback: Playback,
     playbackPending: Boolean,
+    openingDownload: Boolean,
     watchlisted: Boolean,
     launchPlayerChoices: List<PlayerLaunchChoice>,
     launchEnginePreference: PlayerEngineRouter.Override,
@@ -1016,12 +1019,19 @@ private fun TvDetailContent(
                     viewModel, detail, tv = true, manual = onQueueInteraction,
                     modifier = Modifier.padding(horizontal = TvDimens.edge),
                 )
+                val markThrough = if (!playbackPending && !openingDownload) {
+                    rememberEpisodePrefixAction(viewModel, detail, visit, episodeViewer, tv = true, ::visitCurrent)
+                } else null
+                val episodeChoices = com.vortx.android.ui.episodes.rememberEpisodeChoices(viewModel, detail, partyRoom)
                 TvSeasonEpisodeSection(
+                    episodeChoices = episodeChoices,
+                    onEditEpisodes = onQueueInteraction,
                     detail = detail,
                     visit = visit,
                     visitCurrent = ::visitCurrent,
                     onJumpEpisode = { target ->
                         if (visitCurrent() && viewModel.beginEpisodeBrowse(onQueueInteraction)) {
+                            episodeChoices?.revealFor(target)
                             if (target.season != selectedSeason) viewModel.selectSeason(target.season)
                             focusRestoreEpisodeId = target.id
                             focusRestoreRevision++
@@ -1056,6 +1066,7 @@ private fun TvDetailContent(
                         }
                     },
                     onToggleWatched = viewModel::setVideoWatched,
+                    onMarkThrough = markThrough,
                     onMarkSeasonWatched = viewModel::setSeasonWatched,
                     downloads = downloads,
                     playDownloaded = playDownloaded,

@@ -138,8 +138,9 @@ private enum BingeHandoffWiringTests {
         expect(precedes(audio, "let ao = self.getString(\"current-ao\")", "if ao != nil { BingeHandoff.recorder.mark(.audio, owner: loadToken) }"),
                "the first open audio output marks the handoff's audio")
 
-        let eof = region(player, from: "} else if canNextEpisode, let i = episodeIndex, !skipEditActive {", to: "} else if hasNext, !skipEditActive {")
-        expect(precedes(eof, "} else {\n                    BingeHandoff.recorder.armAtEOF()", "goToEpisode(allEpisodeRefs[i + 1].id, autoAdvance: true)"),
+        let eof = region(player, from: "} else if canNextEpisode, !skipEditActive {", to: "} else if hasNext, !skipEditActive {")
+        expect(precedes(eof, "let nextID = automaticEpisodeRoute.target", "BingeHandoff.recorder.armAtEOF()")
+               && precedes(eof, "} else {\n                    BingeHandoff.recorder.armAtEOF()", "goToEpisode(nextID, autoAdvance: true)"),
                "an end-of-episode auto-advance arms the handoff summary")
         let bind = region(player, from: "if let issuedToken, pendingAdvance != nil {", to: "return issuedToken")
         expect(bind.contains("BingeHandoff.recorder.bind(owner: issuedToken, transport: opensFinalTransport ? .final : .addon)"),

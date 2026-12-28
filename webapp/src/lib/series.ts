@@ -12,10 +12,12 @@ export function isSeries(type: string): boolean {
 }
 
 /** A programme schedule is not another inventory of this series. */
-export function isSchedule(item: { type?: unknown; isLive?: unknown; live?: unknown;
-  behaviorHints?: { hasScheduledVideos?: unknown; isLive?: unknown } }): boolean {
-  return (typeof item.type === "string" && isLiveType(item.type)) || !!item.isLive || !!item.live ||
-    !!item.behaviorHints?.hasScheduledVideos || !!item.behaviorHints?.isLive;
+type ScheduleFlags = {
+  isLive?: unknown; live?: unknown; scheduled?: unknown; isScheduled?: unknown; hasScheduledVideos?: unknown;
+};
+export function isSchedule(item: ScheduleFlags & { type?: unknown; behaviorHints?: ScheduleFlags }): boolean {
+  const flagged = (row?: ScheduleFlags) => !!(row?.isLive || row?.live || row?.scheduled || row?.isScheduled || row?.hasScheduledVideos);
+  return (typeof item.type === "string" && isLiveType(item.type)) || flagged(item) || flagged(item.behaviorHints);
 }
 
 /** A movie's add-on request may use an IMDb video ID while the catalog and progress keep their own ID. */

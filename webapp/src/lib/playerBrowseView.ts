@@ -641,6 +641,11 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
   const checkOwner = () => { if (pane && !permitted()) retire(); };
   const offOwner = onSessionAuthority(checkOwner);
   const storage = (event: StorageEvent) => {
+    // The episode drawer caches the spoiler decision for every mounted card.
+    if (pane && (!event.key || event.key.startsWith("vortx.history.") || event.key.startsWith("vortx.web.cw.removed."))) {
+      retire();
+      return;
+    }
     if (event.key === "vortx.session.v1" || viewerStorageChanged(event)) checkOwner();
   };
   window.addEventListener("storage", storage);

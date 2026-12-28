@@ -1,7 +1,8 @@
+import { canonicalPlaybackIdentity } from "./continue-watching-dedupe";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import type { HistoryPlayback, ViewerHistory } from "./nativeSyncProjection";
 import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
-import { historyEntry, historyFile, historyIdentityGuard, newerHistory, readHistoryFile, type HistoryEntry } from "./watchHistoryFile";
+import { episodeAddress, historyEntry, historyFile, historyIdentityGuard, newerHistory, readHistoryFile, type HistoryEntry } from "./watchHistoryFile";
 
 // Neither a browser backup nor an account document carries this optional local collection.
 const prefix = (account?: string) =>
@@ -9,6 +10,12 @@ const prefix = (account?: string) =>
 const slot = (id: string, binding?: string) =>
   (binding ? "native." : "local.") + canonicalJSONHashSync([id, binding ?? null], "history-viewer-v1");
 const recording = ".record";
+const marked = ".marked";
+// A manual decision has no playback clock, duration or play count. Keep it outside
+// the portable file, under the same viewer, lock, consent and deletion lifecycle.
+const markLimit = 50_000, markSize = 2_000_000;
+type EpisodeMark = [series: string, video: string];
+const decisionKey = (value: string) => canonicalPlaybackIdentity(value, "series") ?? value;
 let generation = 0;
 // An import is not a play. Retain only ends the recording viewer confirmed in this session.
 let recent: { key: string; epoch: number; revision: number; ends: Map<string, HistoryPlayback> } | undefined;
@@ -39,7 +46,7 @@ export function forgetAccountHistory(account: string, roster?: { id: string; bin
   try {
     for (let index = localStorage.length - 1; index >= 0; index--) {
       const key = localStorage.key(index);
-      if (key?.startsWith(base) && !keep.has(key.replace(/\.record$/, ""))) localStorage.removeItem(key);
+      if (key?.startsWith(base) && !keep.has(key.replace(/\.(?:record|marked)$/, ""))) localStorage.removeItem(key);
     }
   } catch { /* A missing or mismatched binding never authorises an old record. */ }
 }
@@ -49,7 +56,7 @@ export function forgetLocalHistory(id: string): void {
   const { session, revision } = sessionOwner();
   if (!canDisplaySavedPosters(revision)) return;
   const key = prefix(session?.account.id) + slot(id);
-  try { localStorage.removeItem(key); localStorage.removeItem(key + recording); }
+  try { localStorage.removeItem(key); localStorage.removeItem(key + recording); localStorage.removeItem(key + marked); }
   catch { /* A deleted profile cannot be selected. */ }
 }
 
@@ -150,7 +157,18 @@ export function historyArchive(
       if (unit) accepted.set(unit, row);
     }
     guard();
-    return { previous, all, local, skipped, accepted, unitOf };
+    return { previous, all, local, skipped, accepted, unitOf, source };
+  }
+  function manualMarks() {
+    guard();
+    const text = localStorage.getItem(key + marked);
+    guard();
+    if (text === null) return { text, rows: [] as EpisodeMark[] };
+    if (text.length > markSize) unavailable();
+    const rows: EpisodeMark[] = JSON.parse(text);
+    if (!Array.isArray(rows) || rows.length > markLimit || !rows.every(row =>
+      Array.isArray(row) && row.length === 2 && episodeAddress(row[0], row[1]))) unavailable();
+    return { text, rows };
   }
   function save(next: ReturnType<typeof plan>) {
     const kept = next.local.filter(row => !next.accepted.has(next.unitOf(row)));
@@ -173,6 +191,81 @@ export function historyArchive(
   return {
     current, enabled, confirmed,
     watchedMovies: () => confirmedMovieIds(confirmed()),
+    markedEpisodes(series: string) {
+      const result = new Set<string>();
+      const { rows } = manualMarks();
+      if (!rows.length) return result;
+      const source = snapshot(true) ?? unavailable();
+      const canonical = source.canonical ?? ((value: string) => value);
+      const retired = new Set([...source.retired.keys()].map(decisionKey));
+      if (!retired.has(decisionKey(canonical(series)))) {
+        for (const [title, video] of rows) {
+          if (title === series && !retired.has(decisionKey(canonical(video, title)))) result.add(video);
+        }
+      }
+      guard();
+      return result;
+    },
+    previewUnmark(series: string, video: string, eligible: () => boolean) {
+      const { text, rows } = manualMarks();
+      const kept = rows.filter(([parent, id]) => parent !== series || id !== video);
+      const currentMark = () => eligible() && this.markedEpisodes(series).has(video);
+      if (!episodeAddress(series, video) || kept.length !== rows.length - 1 || !currentMark()) unavailable();
+      let pending = true;
+      return { count: 1, async confirm() {
+        if (!pending) unavailable();
+        pending = false;
+        await write(() => {
+          if (!currentMark() || localStorage.getItem(key + marked) !== text || !owns()) unavailable();
+          guard();
+          const value = kept.length ? JSON.stringify(kept) : null;
+          if (value === null) localStorage.removeItem(key + marked);
+          else localStorage.setItem(key + marked, value);
+          if (localStorage.getItem(key + marked) !== value) unavailable();
+        });
+      } };
+    },
+    previewMarks(series: string, candidates: () => readonly string[]) {
+      function prepare() {
+        if (!enabled()) unavailable();
+        const { rows, text } = manualMarks();
+        const { previous, all, source } = plan();
+        const canonical = source.canonical ?? ((value: string) => value);
+        const parent = decisionKey(canonical(series));
+        const existing = new Set([...all.keys(), ...source.retired.keys()].map(decisionKey));
+        // Even if a received record cannot be exported (e.g. its display title),
+        // its known identity still protects that viewer decision.
+        for (const row of source.entries) existing.add(decisionKey(canonical(row.videoId, row.metaId)));
+        for (const [title, video] of rows) existing.add(decisionKey(canonical(video, title)));
+        const ids = candidates();
+        if (ids.length > markLimit) unavailable();
+        const start = rows.length;
+        for (const video of ids) {
+          if (!episodeAddress(series, video)) unavailable();
+          const unit = decisionKey(canonical(video, series));
+          if (existing.has(parent) || existing.has(unit)) continue;
+          existing.add(unit);
+          rows.push([series, video]);
+        }
+        const next = JSON.stringify(rows);
+        if (rows.length > markLimit || next.length > markSize || !enabled()) unavailable();
+        return { text, previous, next, count: rows.length - start };
+      }
+      const preview = prepare();
+      let pending = true;
+      return { count: preview.count, async confirm() {
+        if (!pending || !preview.count) unavailable();
+        pending = false;
+        await write(() => {
+          const latest = prepare();
+          if (latest.text !== preview.text || latest.previous !== preview.previous || latest.next !== preview.next ||
+              raw() !== latest.previous || localStorage.getItem(key + marked) !== latest.text || !enabled() || !owns()) unavailable();
+          guard();
+          localStorage.setItem(key + marked, latest.next);
+          if (localStorage.getItem(key + marked) !== latest.next) unavailable();
+        });
+      } };
+    },
     read() {
       const { all, skipped } = plan();
       const entries = [...all.values()].sort((a, b) => b.watchedAt.localeCompare(a.watchedAt) || a.videoId.localeCompare(b.videoId));
@@ -225,13 +318,14 @@ export function historyArchive(
       });
     },
     async clear() {
-      const before = raw();
+      const before = raw(), priorMarks = localStorage.getItem(key + marked);
       await write(() => {
-        if (before !== raw()) unavailable();
+        if (before !== raw() || priorMarks !== localStorage.getItem(key + marked)) unavailable();
+        localStorage.removeItem(key + marked);
         localStorage.removeItem(key + recording);
         localStorage.removeItem(key);
         if (recent?.key === key) recent = undefined;
-        if (enabled() || raw() !== null) unavailable();
+        if (enabled() || raw() !== null || localStorage.getItem(key + marked) !== null) unavailable();
       });
     },
   };

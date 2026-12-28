@@ -507,6 +507,41 @@ test("TV OK previews exactly once and both packaged Back keys cancel and restore
   }
 });
 
+test("opening the section editor stops the sample before Playback can move or hide", () => {
+  const video = start();
+  const arrange = get("[data-section-editor-toggle]");
+  assert.ok(arrange);
+  arrange.click();
+  released(video);
+  assert.deepEqual(writes, []);
+});
+
+test("arranging sections stops a restarted diagnostic on hide, an external edit and clearing search", async t => {
+  const key = (await import("./viewerLocal.ts")).viewerLocal("settings-order").key;
+  t.after(() => values.delete(key));
+  const arrange = () => get("[data-section-editor-toggle]").click();
+  const hide = () => get('[data-section-op="hide"][data-section-id="playback"]').click();
+  arrange();
+  const first = start();
+  hide();
+  assert.equal(button().closest("section").hidden, true);
+  released(first);
+  const box = get("#settings-search");
+  box.value = "diagnostic";
+  emit(box, "input");
+  const second = start();
+  get("[data-settings-clear]").click();
+  assert.equal(button().closest("section").hidden, true);
+  released(second);
+  arrange();
+  get('[data-section-op="reset"]').click();
+  const third = start();
+  values.set(key, JSON.stringify({ pinned: [], order: [], hidden: ["playback"] }));
+  hide();
+  assert.equal(button().closest("section").hidden, true);
+  released(third);
+});
+
 test("a retired account immediately loses its test and the old control", () => {
   inspect();
   const v = start();

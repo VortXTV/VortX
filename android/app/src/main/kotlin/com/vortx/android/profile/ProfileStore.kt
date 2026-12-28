@@ -962,12 +962,14 @@ class ProfileStore private constructor(context: Context) {
         }?.let {
             com.vortx.android.home.HomeRailPreferences.shared(appContext).homeLayout.forget(it, profile.id)
             com.vortx.android.ui.library.forgetSeriesMixes(appContext.noBackupFilesDir, it, profile.id)
+            com.vortx.android.ui.episodes.forgetEpisodeBook(appContext.noBackupFilesDir, it, profile.id)
             com.vortx.android.downloads.DownloadCaptions.removeViewer(appContext.noBackupFilesDir,
                 com.vortx.android.downloads.ServerDownloads.owner(it, profile.id))
         }
         com.vortx.android.player.forgetSavedSoundPreset(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
         com.vortx.android.player.forgetPlayerControls(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
         com.vortx.android.player.forgetPlaybackAdvice(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
+        com.vortx.android.ui.settings.forgetSettingsOrder(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
         // The removed profile's saved source, per-series subtitle choices and remembered source list chips must not
         // outlive it. The settings file refuses edits while an account Restore holds it; they then stay unreadable
         // to every other owner.
@@ -1516,6 +1518,11 @@ class ProfileStore private constructor(context: Context) {
             if (beforeAccount != null && beforeAccount == acknowledgedNativeAccount && beforeAccount.id.isNotBlank()) {
                 (beforeProfiles - pruned.toSet()).forEach { deleted ->
                     com.vortx.android.ui.library.forgetSeriesMixes(appContext.noBackupFilesDir, beforeAccount.id, deleted.id)
+                    com.vortx.android.ui.episodes.forgetEpisodeBook(appContext.noBackupFilesDir, beforeAccount.id, deleted.id)
+                    val local = com.vortx.android.player.captionFile(appContext)
+                    com.vortx.android.ui.settings.forgetSettingsOrder(local, deleted.id, beforeAccount.id)
+                    com.vortx.android.player.forgetPlaybackAdvice(local, deleted.id, beforeAccount.id)
+                    com.vortx.android.player.forgetPlayerControls(local, deleted.id, beforeAccount.id)
                 }
             }
             val transition = playlistScopeTransition(

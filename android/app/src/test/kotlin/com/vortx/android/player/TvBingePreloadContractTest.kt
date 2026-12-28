@@ -93,7 +93,9 @@ class TvBingePreloadContractTest {
     @Test
     fun `TV keeps a pending preload through natural end until the acknowledged switch can claim it`() {
         val ended = source("ui/tv/TvApp.kt").substringAfter("onEnded = {").substringBefore("onSourceFailed =")
-        val accepted = ended.substringAfter("vm.nextEpisode() != null) {").substringBefore("} else")
+        assertTrue(ended.windowed("nextEpisode()".length).count { it == "nextEpisode()" } == 1)
+        val accepted = ended.substringAfter("if (next != null) {").substringBefore("} else")
+        assertTrue(accepted.contains("++episodeHandoffSequence, next, automatic = true"))
         assertTrue(accepted.contains("episodeHandoffRequest = PlayerEpisodeHandoffRequest("))
         assertFalse(accepted.contains("cancelPreload()") || accepted.contains("preloadTaskOwner.cancel()"))
         assertTrue(ended.contains("exitPlayer()"))

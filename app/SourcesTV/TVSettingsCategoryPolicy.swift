@@ -110,6 +110,9 @@ enum SettingsSearchSection: CaseIterable, Hashable {
                                "xperience", "nuvio", "collections.json", "import collections"]
         case .stremioMirror: return ["mirror", "two-way sync", "add-ons", "library", "continue watching"]
         case .playback: return ["direct links only", "audio output", "video upscaling", "streaming cache",
+                                "filler", "recap", "filler and recap episodes",
+                                "hide filler on series pages", "skip filler during autoplay",
+                                "hide recaps on series pages", "skip recaps during autoplay",
                                 "device playback check", "recommendations", "format test", "undo", "hardware decoder",
                                 "customize player controls", "customise player controls", "player controls", "toolbar",
                                 "more controls", "reorder controls", "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",

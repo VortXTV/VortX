@@ -40,7 +40,7 @@ import {
   bindBadgeAccount,
   profiles as localProfiles,
   selectedStorageProfile,
-  forgetAccountMixes,
+  forgetAccountSeriesData,
   temporaryGuestProfile,
   activeProfileId,
   isOwnerProfile,
@@ -93,7 +93,7 @@ function setSession(next: Session | null): void {
     purgeAllLiveMemory();
     if (previousAccount) {
       forgetAccountHistory(previousAccount);
-      forgetAccountMixes(previousAccount);
+      forgetAccountSeriesData(previousAccount);
     }
   }
   cached = next;

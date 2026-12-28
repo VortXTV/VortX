@@ -1895,15 +1895,35 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             }
         }, onCancel: { operationAuthority.cancel() })
     }
+    /// Recheck a confirmed batch after earlier queued history work and retain cancellation
+    /// through the same checkpoint as the existing per-episode mutation.
+    struct WatchedReview: Sendable {
+        private let operation: ImportCommitAuthority
+        var source: any VortxMutationAuthority { operation }
+        let matches: @Sendable () -> Bool
+
+        init(source: any VortxMutationAuthority, matches: @escaping @Sendable () -> Bool) {
+            operation = ImportCommitAuthority(source: source)
+            self.matches = matches
+        }
+
+        func cancel() { operation.cancel() }
+    }
+
     /// Apply a complete, already-resolved episode inventory in one kernel transaction.  Series
     /// actions deliberately contain only opaque IDs supplied by the current metadata response:
     /// a title-level mark would incorrectly claim future or unavailable episodes are watched.
     func setWatchedVideos(metaID: String, videoIDs: [String], name: String, type: String, poster: String?, watched: Bool,
                           profileID: String, expectedAccountGeneration: UUID,
-                          completion: (@Sendable (Result<VortxJSON, Error>) -> Void)? = nil) -> Bool {
+                          reviewed: WatchedReview? = nil, completion: (@Sendable (Result<VortxJSON, Error>) -> Void)? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard accountEpoch == expectedAccountGeneration else { return fail("stale_watched_account") }
-        let uniqueIDs = Array(Set(videoIDs.filter { !$0.isEmpty })).sorted()
+        let members = Set(videoIDs.filter { !$0.isEmpty })
+        // Preserve the reviewed episode order. Lexical order puts episode 10 before 2.
+        guard reviewed == nil || (watched && members.count == videoIDs.count) else {
+            return fail("invalid_watched_inventory")
+        }
+        let uniqueIDs = reviewed == nil ? members.sorted() : videoIDs
         guard !closed, pendingProfileTransitions == 0,
               values["native_state"]?["activeProfileId"] == .string(profileID), !uniqueIDs.isEmpty,
               let inventory = acceptedMetadataInventory(metaID: metaID, type: type),
@@ -1922,7 +1942,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             }
             return enqueueMutation(type: watched ? "mark_watched" : "reset_watched", raw: "", actions: actions,
                                    admission: { [weak self] in
-                guard let self else { return false }
+                guard let self, reviewed?.matches() != false else { return false }
+                try reviewed?.source.withActive {}
                 return self.lock.withLock {
                     guard !self.closed, self.accountEpoch == expectedAccountGeneration, self.pendingProfileTransitions == 0,
                           self.resourceRegistryValid, self.registryGeneration == generation,
@@ -1930,21 +1951,25 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                           let current = self.acceptedMetadataInventory(metaID: metaID, type: type) else { return false }
                     return Set(uniqueIDs).isSubset(of: Set(current))
                 }
-            }, completion: completion)
+            }, sourceAuthority: reviewed?.source, completion: completion)
         } catch { return fail("invalid_watched_inventory") }
     }
     /// Shares the exact metadata/registry fences with bulk watched intents, but reports durable
     /// rejection to a manual episode caller instead of treating FIFO admission as success.
     func setWatchedVideosAcknowledged(metaID: String, videoIDs: [String], name: String, type: String, poster: String?, watched: Bool,
-                                      profileID: String, expectedAccountGeneration: UUID) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let admitted = setWatchedVideos(metaID: metaID, videoIDs: videoIDs, name: name, type: type, poster: poster,
-                watched: watched, profileID: profileID, expectedAccountGeneration: expectedAccountGeneration,
-                completion: { continuation.resume(with: $0.map { _ in () }) })
-            if !admitted {
-                continuation.resume(throwing: requiresCheckpointReopen ? VortxNativeError.checkpointUncertain : VortxNativeError.superseded)
+                                      profileID: String, expectedAccountGeneration: UUID, reviewed: WatchedReview? = nil) async throws {
+        try await withTaskCancellationHandler(operation: {
+            try Task.checkCancellation()
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let admitted = setWatchedVideos(metaID: metaID, videoIDs: videoIDs, name: name, type: type, poster: poster,
+                    watched: watched, profileID: profileID, expectedAccountGeneration: expectedAccountGeneration,
+                    reviewed: reviewed,
+                    completion: { continuation.resume(with: $0.map { _ in () }) })
+                if !admitted {
+                    continuation.resume(throwing: requiresCheckpointReopen ? VortxNativeError.checkpointUncertain : VortxNativeError.superseded)
+                }
             }
-        }
+        }, onCancel: { reviewed?.cancel() })
     }
     /// Card actions may not have a resident detail page. Resolve their exact metadata through the
     /// native resource host without publishing into the navigation slot, then recheck the captured

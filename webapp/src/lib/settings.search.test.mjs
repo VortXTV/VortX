@@ -277,6 +277,86 @@ test("unreadable timing defaults to zero and an explicit reset can repair a dama
   } finally { profiles.setNativeProfiles("", null); values.delete(key); }
 });
 
+test("whole episode settings are separate from timed skip and private to this browser profile", () => {
+  const owner = profiles.activeProfileId();
+  const before = JSON.stringify(getSettings());
+  const second = profiles.addProfile("Other viewer", "moon").id;
+  try {
+    renderSettings(host);
+    const key = "skip-recaps", button = () => action(key);
+    assert.equal(button()?.getAttribute("aria-pressed"), "false");
+    assert.equal(scope('[data-action="hide-fillers"]'), "This profile on this browser");
+    apply("skip filler");
+    assert.deepEqual(visible(), ["Episode choices"]);
+    action("hide-fillers").click();
+    button().focus(); button().click();
+    assert.equal(document.activeElement, button());
+    assert.equal(button().getAttribute("aria-pressed"), "true");
+    assert.equal(action("skip-fillers").getAttribute("aria-pressed"), "false");
+    assert.equal(action("hide-recaps").getAttribute("aria-pressed"), "false");
+    assert.equal(JSON.stringify(getSettings()), before);
+    const keyInStore = [...values.keys()].find(key => key.startsWith("vortx.web.episode-choices."));
+    const raw = values.get(keyInStore);
+    assert.ok(raw);
+    const stale = button();
+    profiles.setActiveProfile(owner); renderSettings(host);
+    assert.equal(button().getAttribute("aria-pressed"), "false");
+    profiles.setActiveProfile(second);
+    handleSettingsClick(stale); renderSettings(host);
+    assert.equal(button().getAttribute("aria-pressed"), "true");
+    const held = keydown("Enter", { repeat: true });
+    button().dispatchEvent(held);
+    assert.equal(held.defaultPrevented, true);
+    action("reset-episode-choices").click();
+    assert.equal(values.get(keyInStore), raw);
+    action("cancel-episode-reset").dispatchEvent(keydown("Escape"));
+    assert.equal(document.activeElement, action("reset-episode-choices"));
+    action("reset-episode-choices").click();
+    action("confirm-episode-reset").click();
+    assert.equal(values.has(keyInStore), false);
+    assert.equal(button().getAttribute("aria-pressed"), "false");
+    action("hide-recaps").click();
+    profiles.setActiveProfile(owner);
+    profiles.deleteProfile(second);
+    assert.equal(values.has(keyInStore), false);
+  } finally {
+    profiles.setActiveProfile(owner);
+    if (profiles.profiles().some(p => p.id === second)) profiles.deleteProfile(second);
+  }
+});
+
+test("whole episode controls reject stale storage, denied writes, locked and kids profiles", () => {
+  const { setItem } = localStorage;
+  const owner = profiles.activeProfile();
+  try {
+    localStorage.setItem = (key, value) => {
+      if (key.startsWith("vortx.web.episode-choices.")) throw Error("quota");
+      setItem(key, value);
+    };
+    action("hide-recaps").click();
+    assert.match(get("[data-episode-notice]").textContent, /could not save/i);
+    assert.equal(action("hide-recaps").getAttribute("aria-pressed"), "false");
+    localStorage.setItem = setItem;
+    const stale = action("hide-recaps");
+    profiles.addProfile("temporary", "moon");
+    const extra = profiles.activeProfileId();
+    profiles.setActiveProfile(owner.id);
+    handleSettingsClick(stale);
+    profiles.deleteProfile(extra);
+    assert.ok(![...values.keys()].some(key => key.startsWith("vortx.web.episode-choices.")));
+    for (const flag of ["kids", "restricted"]) {
+      profiles.activeProfile()[flag] = true;
+      renderSettings(host);
+      assert.equal(action("hide-recaps"), null);
+      delete profiles.activeProfile()[flag];
+    }
+  } finally {
+    localStorage.setItem = setItem;
+    delete profiles.activeProfile().kids;
+    delete profiles.activeProfile().restricted;
+  }
+});
+
 test("manual intros and recaps are independent local profile choices and respect Off", async () => {
   const { viewerLocal } = await import("./viewerLocal.ts");
   const intro = () => action("toggle-auto-intros");
@@ -463,6 +543,164 @@ test("uncertain or stale profile selection cannot reveal or edit the owner’s s
     renderSettings(host);
     guard().click();
   }
+});
+
+const arrange = () => get("[data-section-editor-toggle]");
+const editor = () => get("#settings-order-editor");
+const sectionOp = (op, id) => get('[data-section-op="' + op + '"]' + (id ? '[data-section-id="' + id + '"]' : ""));
+const sectionKey = async () => (await import("./viewerLocal.ts")).viewerLocal("settings-order").key;
+
+test("arranging Settings moves the original sections, keeps drafts and search order, and resets only this layout", async t => {
+  const key = await sectionKey();
+  t.after(() => values.delete(key));
+  const initial = visible(), prefs = JSON.stringify(getSettings());
+  const draft = get("#prefer-words"), secret = get("#tmdb-key");
+  draft.value = "unsaved words";
+  secret.value = "private token";
+  assert.ok(arrange(), "a section editor is reachable above all sections");
+  assert.equal(arrange().closest(".settings-section"), null);
+  arrange().click();
+  assert.equal(arrange().getAttribute("aria-expanded"), "true");
+  assert.equal(document.activeElement, sectionOp("done"));
+  assert.match(editor().textContent, /this profile.*this device/i);
+  for (const id of ["profiles", "account", "backup"]) assert.equal(sectionOp("hide", id), null);
+  sectionOp("pin", "subtitle-style").click();
+  assert.equal(document.activeElement, sectionOp("unpin", "subtitle-style"));
+  sectionOp("pin", "playback").click();
+  sectionOp("up", "playback").click();
+  assert.deepEqual(visible().slice(0, 3), ["Playback", "Subtitle Style", "Profiles"]);
+  assert.ok(sectionOp("up", "playback").disabled);
+  assert.ok(!document.activeElement.disabled && document.activeElement.dataset.sectionId === "playback");
+  sectionOp("down", "playback").click();
+  sectionOp("unpin", "playback").click();
+  sectionOp("up", "playback").click();
+  assert.ok(visible().indexOf("Playback") < visible().indexOf("Metadata"));
+  sectionOp("hide", "audio").click();
+  assert.equal(document.activeElement, sectionOp("show", "audio"));
+  assert.ok(!visible().includes("Audio & Subtitles"));
+  assert.equal(get("#prefer-words"), draft);
+  assert.equal(get("#tmdb-key"), secret);
+  assert.deepEqual([draft.value, secret.value], ["unsaved words", "private token"]);
+  assert.doesNotMatch(values.get(key), /PrivateViewer|unsaved words|private token/);
+  document.activeElement.dispatchEvent(keydown("Escape"));
+  assert.ok(editor().hidden);
+  assert.equal(document.activeElement, arrange());
+  const customized = visible();
+  apply("subtitles");
+  assert.ok(visible().indexOf("Audio & Subtitles") >= 0);
+  assert.ok(visible().indexOf("Audio & Subtitles") < visible().indexOf("Subtitle Style"));
+  get("[data-settings-go]").click();
+  assert.equal(document.activeElement.closest(".settings-section").dataset.section, "audio");
+  arrange().click();
+  sectionOp("done").dispatchEvent(keydown("Escape"));
+  assert.equal(search().value, "subtitles", "closing the editor preserves the active search");
+  get("[data-settings-clear]").click();
+  assert.deepEqual(visible(), customized);
+  renderSettings(host);
+  assert.deepEqual(visible(), customized, "reopen restores the custom layout");
+  arrange().click();
+  sectionOp("show", "audio").click();
+  assert.ok(visible().includes("Audio & Subtitles"));
+  sectionOp("hide", "audio").click();
+  sectionOp("show-all").click();
+  assert.deepEqual(visible().slice(0, 2), ["Subtitle Style", "Profiles"]);
+  assert.ok(visible().includes("Audio & Subtitles"));
+  sectionOp("reset").click();
+  assert.deepEqual(visible(), initial);
+  assert.equal(values.has(key), false);
+  assert.equal(JSON.stringify(getSettings()), prefs);
+  assert.equal(host.querySelectorAll(".settings-section").length, initial.length);
+});
+
+test("arranging Settings rejects invalid data and never hides recovery or enables locked controls", async t => {
+  const key = await sectionKey();
+  t.after(() => values.delete(key));
+  const initial = visible();
+  for (const raw of ["{", "null", " ".repeat(6000), '{"pinned":7,"order":"streams","hidden":"backup"}']) {
+    values.set(key, raw);
+    renderSettings(host);
+    assert.deepEqual(visible(), initial);
+    assert.equal(values.get(key), raw);
+  }
+  globalThis.session = account;
+  values.set(key, JSON.stringify({ order: ["streams", "streams", "unsupported", null],
+    pinned: ["playback", "playback", "<img>", "__proto__", 5],
+    hidden: ["profiles", "account", "backup", "about", "about", "playback"] }));
+  renderSettings(host);
+  assert.deepEqual(visible().slice(0, 2), ["Playback", "Streams"]);
+  assert.deepEqual(new Set(visible()), new Set(initial.filter(name => name !== "About")));
+  assert.equal(visible().length, initial.length - 1);
+  assert.ok(action("toggle-keyword-patterns").disabled);
+  arrange().click();
+  assert.equal(editor().querySelector("img"), null);
+  assert.equal(sectionOp("show", "account"), null);
+  assert.equal(sectionOp("show", "unsupported"), null);
+  sectionOp("show", "about").click();
+  assert.ok(action("toggle-keyword-patterns").disabled);
+  assert.ok(visible().includes("About"));
+  assert.doesNotMatch(values.get(key), /unsupported|__proto__|<img>|HiddenAccount/);
+});
+
+test("arranging Settings is isolated across profiles, retires stale controls and never exposes gated sections", async t => {
+  const first = profiles.activeProfileId(), key = await sectionKey();
+  t.after(() => { profiles.setNativeProfiles("", null); values.delete(key); });
+  arrange().click();
+  sectionOp("hide", "streams").click();
+  const stale = sectionOp("show", "streams"), before = values.get(key);
+  const second = profiles.addProfile("Second viewer", "moon").id;
+  profiles.setActiveProfile(first);
+  stale.click();
+  assert.equal(values.get(key), before);
+  profiles.setActiveProfile(second);
+  renderSettings(host);
+  const secondKey = await sectionKey();
+  assert.notEqual(secondKey, key);
+  assert.ok(visible().includes("Streams"));
+  arrange().click();
+  sectionOp("pin", "about").click();
+  assert.equal(visible()[0], "About");
+  assert.ok(values.get(secondKey));
+  profiles.setActiveProfile(first);
+  profiles.deleteProfile(second);
+  assert.equal(values.has(secondKey), false);
+  renderSettings(host);
+  assert.ok(!visible().includes("Streams"));
+  arrange().click();
+  const reset = sectionOp("reset");
+  for (const flags of [{ kids: true }, { restricted: true }]) {
+    profiles.setNativeProfiles("fixture", [{ id: "limited", name: "Viewer", look: {}, binding: "two", ...flags }]);
+    reset.click();
+    renderSettings(host);
+    assert.equal(values.get(key), before);
+    assert.ok(arrange().disabled);
+    arrange().click();
+    assert.ok(editor().hidden);
+    assert.ok(visible().includes("Streams"));
+    for (const name of ["Notifications", "Watch history"]) {
+      apply(name);
+      assert.deepEqual(visible(), []);
+    }
+    apply("");
+  }
+});
+
+test("arranging Settings rejects failed saves and conflicting edits from another tab", async t => {
+  const key = await sectionKey(), initial = visible();
+  t.after(() => values.delete(key));
+  arrange().click();
+  const set = localStorage.setItem;
+  try {
+    localStorage.setItem = () => { throw Error("full"); };
+    sectionOp("pin", "about").click();
+    assert.match(get("[data-section-status]").textContent, /could not save/i);
+    assert.deepEqual(visible(), initial);
+  } finally { localStorage.setItem = set; }
+  const remote = JSON.stringify({ order: [], hidden: ["streams"], pinned: [] });
+  values.set(key, remote);
+  sectionOp("pin", "about").click();
+  assert.equal(values.get(key), remote);
+  assert.match(get("[data-section-status]").textContent, /changed/i);
+  assert.ok(!visible().includes("Streams"));
 });
 
 test("scope labels follow real profile and shared settings across a switch and local deletion", async () => {
@@ -1068,6 +1306,48 @@ test("held Enter in a browser cannot toggle focus permission twice", () => {
   assert.equal(event.defaultPrevented, true);
 });
 
+test("arranging Settings works in the desktop shell and Back closes only this editor on webOS and Tizen", async t => {
+  const key = await sectionKey();
+  const previous = globalThis.location;
+  t.after(() => { values.delete(key); delete globalThis.__TAURI__; globalThis.location = previous; });
+  globalThis.location = { origin: "https://web.vortx.tv", hash: "#/settings", search: "" };
+  globalThis.__TAURI__ = { core: { invoke: () => assert.fail("no desktop calls") } };
+  renderSettings(host);
+  assert.equal(action("native-player-controls").hidden, false);
+  arrange().click();
+  sectionOp("pin", "playback").click();
+  sectionOp("done").click();
+  assert.equal(visible()[0], "Playback");
+  delete globalThis.__TAURI__;
+  globalThis.location.search = "?tv=1";
+  globalThis.MutationObserver = class { observe() {} };
+  globalThis.requestAnimationFrame = () => 0;
+  const { initTvPlatform } = await import("./tvnav.ts");
+  host.id = "main";
+  initTvPlatform();
+  for (const keyCode of [461, 10009]) {
+    renderSettings(host);
+    arrange().focus();
+    document.activeElement.dispatchEvent(keydown("Enter"));
+    assert.ok(!editor().hidden);
+    sectionOp("pin", "about").focus();
+    document.activeElement.dispatchEvent(keydown("Enter"));
+    document.activeElement.dispatchEvent(keydown("Enter", { repeat: true }));
+    assert.equal(document.activeElement, sectionOp("unpin", "about"));
+    action("player-controls").click();
+    assert.equal(get("[data-player-editor]").hidden, false);
+    document.activeElement.dispatchEvent(keydown("Unidentified", { keyCode }));
+    assert.equal(get("[data-player-editor]").hidden, true, "Back closes the focused player editor first");
+    assert.equal(editor().hidden, false);
+    document.activeElement.dispatchEvent(keydown("Unidentified", { keyCode }));
+    assert.ok(editor().hidden);
+    assert.equal(document.activeElement, arrange());
+    document.activeElement.dispatchEvent(keydown("Unidentified", { keyCode, repeat: true }));
+    assert.equal(location.hash, "#/settings");
+    values.delete(key);
+  }
+});
+
 test("held OK cannot restore a withdrawn focus permission on TV", async () => {
   globalThis.location = { search: "?tv=1" };
   globalThis.MutationObserver = class { observe() {} };
@@ -1100,4 +1380,64 @@ test("held Back dismisses only the Settings controls editor on TV", async () => 
   assert.equal(location.hash, "#/settings");
   document.activeElement.dispatchEvent(keydown("GoBack", { repeat: true }));
   assert.equal(location.hash, "#/settings");
+});
+
+test("Back skips both editors in hidden Settings sections and leaves pending badge text intact", async t => {
+  const key = await sectionKey(), previous = globalThis.location;
+  t.after(() => { values.delete(key); globalThis.location = previous; });
+  globalThis.location = { hash: "#/settings", search: "?tv=1" };
+  const { controllerNavigate } = await import("./tvnav.ts");
+  host.id = "main";
+  action("player-controls").click();
+  action("badge-layout").click();
+  const draft = get("[data-badge-json]");
+  draft.value = "pending badge edit";
+  for (const selector of ["[data-player-editor]", "[data-badge-editor]"]) assert.equal(get(selector).hidden, false);
+  arrange().click();
+  sectionOp("hide", "playback").click();
+  sectionOp("hide", "appearance").click();
+  sectionOp("done").click();
+  assert.ok(controllerNavigate("back"));
+  assert.equal(location.hash, "#/");
+  assert.equal(document.activeElement.closest("[hidden]"), null);
+  assert.equal(draft.value, "pending badge edit");
+});
+
+test("arranging Settings separates accounts that reuse a local viewer and recovers when storage is denied", async t => {
+  const vault = await import("./vault.ts");
+  vault.startSessionAuthority();
+  const session = "vortx.session.v1", previous = values.get(session), { getItem } = localStorage;
+  const notify = () => window.dispatchEvent(Object.assign(new Event("storage"), { key: session }));
+  const select = id => {
+    values.set(session, JSON.stringify({ account: { id }, token: "fixture", dataKey: btoa("z".repeat(32)) }));
+    notify();
+    renderSettings(host);
+  };
+  t.after(() => {
+    localStorage.getItem = getItem;
+    if (previous) values.set(session, previous); else values.delete(session);
+    notify();
+  });
+  select("arrange-account-one");
+  const first = await sectionKey();
+  t.after(() => values.delete(first));
+  arrange().click();
+  sectionOp("hide", "playback").click();
+  const old = sectionOp("reset"), saved = values.get(first);
+  assert.doesNotMatch(first + saved, /arrange-account-one|fixture|PrivateViewer/);
+  assert.doesNotMatch((await import("./store.ts")).exportBackup(), /settings-order/);
+  select("arrange-account-two");
+  const second = await sectionKey();
+  assert.notEqual(second, first);
+  assert.ok(visible().includes("Playback"));
+  old.click();
+  assert.equal(values.has(second), false);
+  select("arrange-account-one");
+  assert.ok(!visible().includes("Playback"));
+  localStorage.getItem = key => { if (key === first) throw Error("unavailable"); return getItem(key); };
+  renderSettings(host);
+  assert.ok(visible().includes("Playback"));
+  assert.ok(arrange().disabled);
+  assert.match(get("#settings-order-note").textContent, /could not load/i);
+  assert.equal(values.get(first), saved);
 });

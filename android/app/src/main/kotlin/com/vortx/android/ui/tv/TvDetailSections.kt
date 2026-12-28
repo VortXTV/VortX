@@ -74,6 +74,8 @@ import com.vortx.android.ui.viewmodel.PersonViewModel
 import com.vortx.android.ui.components.EpisodeNavigation
 import com.vortx.android.ui.components.EpisodeNavigationControls
 import com.vortx.android.ui.components.EpisodeOrder
+import com.vortx.android.ui.components.EpisodePrefixAction
+import com.vortx.android.ui.components.EpisodePrefixButton
 import com.vortx.android.ui.components.EpisodeVisit
 import com.vortx.android.ui.components.episodeRailTargetIndex
 import com.vortx.android.ui.components.episodeGridPageStart
@@ -106,6 +108,8 @@ internal fun tvSeasonPosterTarget(seasons: List<Int>, selected: Int, visibleKeys
 @Composable
 internal fun TvSeasonEpisodeSection(
     detail: MetaDetail,
+    episodeChoices: com.vortx.android.ui.episodes.EpisodeChoices?,
+    onEditEpisodes: () -> Boolean,
     visit: EpisodeVisit,
     visitCurrent: () -> Boolean,
     onJumpEpisode: (Episode) -> Unit,
@@ -120,6 +124,7 @@ internal fun TvSeasonEpisodeSection(
     onSelectEpisode: (String) -> Unit,
     onToggleWatched: (Episode, Boolean) -> Unit,
     onMarkSeasonWatched: (Int, Boolean) -> Unit,
+    onMarkThrough: EpisodePrefixAction? = null,
     downloads: List<DownloadRecord> = emptyList(),
     playDownloaded: (DownloadRecord) -> Unit = {},
 ) {
@@ -137,7 +142,10 @@ internal fun TvSeasonEpisodeSection(
     }
     var order by remember(visit) { mutableStateOf(EpisodeOrder.ASCENDING) }
     val visibleOrder = if (order == EpisodeOrder.RATING && !navigation.canRate) EpisodeOrder.ASCENDING else order
-    val episodes = remember(navigation, visibleOrder) { navigation.ordered(visibleOrder) }
+    val episodes = remember(navigation, visibleOrder, episodeChoices, episodeChoices?.reveal) {
+        val rows = navigation.ordered(visibleOrder)
+        episodeChoices?.visible(rows) ?: rows
+    }
     val posterFocus = remember(visit) { FocusRequester() }
     val seasonActionFocus = remember(visit) { FocusRequester() }
     val posterRow = rememberLazyListState()
@@ -175,7 +183,7 @@ internal fun TvSeasonEpisodeSection(
     }
     val start = pageStart.coerceAtMost(episodeGridPageStart(episodes.lastIndex, TV_EPISODE_PAGE))
     val page = episodes.subList(start, minOf(start + TV_EPISODE_PAGE, episodes.size))
-    val seasonAllWatched = episodes.isNotEmpty() && episodes.all { it.id in detail.watchedVideoIds }
+    val seasonAllWatched = navigation.natural.isNotEmpty() && navigation.natural.all { it.id in detail.watchedVideoIds }
 
     Column(
         modifier = Modifier
@@ -211,7 +219,7 @@ internal fun TvSeasonEpisodeSection(
         }
 
         // Bulk mark-the-season control (mirrors the phone SeasonSelector's season-level toggle).
-        if (episodes.isNotEmpty()) {
+        if (navigation.natural.isNotEmpty()) {
             Row(
                 modifier = Modifier.padding(horizontal = TvDimens.edge),
                 horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
@@ -228,11 +236,15 @@ internal fun TvSeasonEpisodeSection(
             }
         }
 
+        com.vortx.android.ui.episodes.EpisodeChoiceControls(
+            episodeChoices, tv = true, manual = onEditEpisodes, modifier = Modifier.padding(horizontal = TvDimens.edge),
+        )
         EpisodeNavigationControls(
             navigation, visit, visibleOrder, tv = true, isCurrent = visitCurrent,
             onOrder = { choice ->
                 order = choice
-                orderTarget = navigation.ordered(choice).firstOrNull()?.id
+                val rows = navigation.ordered(choice)
+                orderTarget = (episodeChoices?.visible(rows) ?: rows).firstOrNull()?.id
             },
             onJump = onJumpEpisode,
             modifier = Modifier.padding(horizontal = TvDimens.edge),
@@ -273,7 +285,13 @@ internal fun TvSeasonEpisodeSection(
                             isCurrent = episode.id == selectedEpisodeId,
                             onSelect = { preview.select(onRevealEpisode, onSelectEpisode) },
                             onToggleWatched = { onToggleWatched(episode, !watched) },
+                            onMarkThrough = onMarkThrough?.forEpisode(episode),
                             onPlayDownloaded = downloadedEpisode(downloads, episode)?.let { record -> { playDownloaded(record) } },
+                            episodeAction = {
+                                com.vortx.android.ui.episodes.EpisodeLabelAction(
+                                    episode, episodeChoices, tv = true, manual = onEditEpisodes,
+                                )
+                            },
                             focusRequester = episodeFocusRequesters[index],
                             // The grid's first row hands Up to the season posters, as on Apple TV; deeper rows
                             // keep native grid navigation.
@@ -406,7 +424,9 @@ private fun TvEpisodeCard(
     onToggleWatched: () -> Unit,
     focusRequester: FocusRequester,
     upFocusRequester: FocusRequester,
+    episodeAction: @Composable () -> Unit,
     onPlayDownloaded: (() -> Unit)? = null,
+    onMarkThrough: ((FocusRequester) -> Unit)? = null,
     modifier: Modifier = Modifier.width(288.dp),
     scores: MdbListRatings? = null,
 ) {
@@ -525,6 +545,8 @@ private fun TvEpisodeCard(
             selected = watched,
             onClick = onToggleWatched,
         )
+        onMarkThrough?.let { EpisodePrefixButton(episodeCode(episode), tv = true, it) }
+        episodeAction()
         onPlayDownloaded?.let { TvFilterChip("Play Downloaded", false, onClick = it) }
     }
 }

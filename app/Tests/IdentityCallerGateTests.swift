@@ -419,6 +419,7 @@ private let rules: [Rule] = [
         name: "R10 every Apple caller uses one typed auxiliary pipeline",
         files: [
             "app/SourcesTV/DetailView.swift",
+            "app/SourcesShared/EpisodeSourceCollection.swift",
             "app/SourcesTV/TVPlayerView.swift",
             "app/SourcesiOS/iOSDetailView.swift",
             "app/SourcesiOS/iOSBatchDownloadCoordinator.swift",
@@ -427,7 +428,7 @@ private let rules: [Rule] = [
             var found: [String] = []
             for path in [
                 "app/SourcesTV/DetailView.swift",
-                "app/SourcesTV/TVPlayerView.swift",
+                "app/SourcesShared/EpisodeSourceCollection.swift",
                 "app/SourcesiOS/iOSDetailView.swift",
                 "app/SourcesiOS/iOSBatchDownloadCoordinator.swift",
             ] {
@@ -435,6 +436,10 @@ private let rules: [Rule] = [
                     found += requiring(file, "AuxiliarySourcePipeline.refresh(",
                                        why: "the caller must refresh both auxiliary owners through one typed call")
                 }
+            }
+            if let tv = files["app/SourcesTV/TVPlayerView.swift"] {
+                found += requiring(tv, "EpisodeSourceCollection.collect(seriesID:",
+                                   why: "TV playback must use the episode collector that owns the typed refresh")
             }
             for file in files.values {
                 for forbidden in [

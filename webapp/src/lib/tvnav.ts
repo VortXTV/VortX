@@ -231,6 +231,8 @@ function back(canExit = true): boolean {
   if (previewBack) { previewBack.click(); return true; }
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) {
+    const cancelMarks = detail.querySelector<HTMLButtonElement>("[data-cancel-prefix]");
+    if (cancelMarks) { cancelMarks.click(); return true; }
     const chart = detail.querySelector<HTMLButtonElement>('[data-action="season-chart"][aria-expanded="true"]');
     if (chart) {
       const trailer = detail.querySelector<HTMLButtonElement>('.trailer-overlay [data-action="close-trailer"]');
@@ -238,23 +240,39 @@ function back(canExit = true): boolean {
       return true;
     }
     const clear = detail.querySelector<HTMLButtonElement>(".episode-clear:not([hidden])");
-    if (clear) { clear.click(); return true; }
+    const labels = detail.querySelector<HTMLButtonElement>('[data-action="episode-options"][aria-expanded="true"]');
+    if (clear || labels) {
+      const trailer = detail.querySelector<HTMLButtonElement>('.trailer-overlay [data-action="close-trailer"]');
+      (trailer ?? clear ?? labels)?.click();
+      return true;
+    }
     navigate({ name: detail.querySelector("[data-mix-return]") ? "library" : "home" });
     return true;
   }
+  const arrange = el("settings-order-editor");
+  if (arrange && !arrange.closest("[hidden]") && arrange.contains(document.activeElement)) {
+    arrange.querySelector<HTMLButtonElement>('[data-section-op="done"]')?.click();
+    return true;
+  }
   const review = el("main")?.querySelector<HTMLElement>("#playback-check:not([hidden]) [data-check-close]");
-  if (review) { review.click(); return true; }
+  if (review && !review.closest("[hidden]")) { review.click(); return true; }
   const copy = el("profile-copy");
   const cancelCopy = copy?.querySelector<HTMLButtonElement>("[data-copy-cancel]");
   if (cancelCopy && !copy?.closest("[hidden]")) { cancelCopy.click(); return true; }
   const mixCancel = el("series-mixes")?.querySelector<HTMLElement>('[data-mix="cancel"]');
   if (mixCancel) { mixCancel.click(); return true; }
+  const cancelReset = el("main")?.querySelector<HTMLElement>('[data-episode-reset]:not([hidden]) [data-action="cancel-episode-reset"]');
+  if (cancelReset && !cancelReset.closest("[hidden]")) { cancelReset.click(); return true; }
   const controls = el("main")?.querySelector<HTMLElement>('[data-player-editor]:not([hidden]) [data-organize="done"]');
-  if (controls) { controls.click(); return true; }
+  if (controls && !controls.closest("[hidden]")) { controls.click(); return true; }
   const badges = el("main")?.querySelector<HTMLElement>('[data-badge-editor]:not([hidden])');
   const dismiss = badges?.querySelector<HTMLElement>('[data-badge-op="cancel"]:not([hidden])') ??
     badges?.querySelector<HTMLElement>('[data-badge-op="done"]');
-  if (dismiss) { dismiss.click(); return true; }
+  if (dismiss && !dismiss.closest("[hidden]")) { dismiss.click(); return true; }
+  if (arrange && !arrange.closest("[hidden]")) {
+    arrange.querySelector<HTMLButtonElement>('[data-section-op="done"]')?.click();
+    return true;
+  }
   if (parseRoute().name === "live") {
     const close = el("live-programme")?.querySelector<HTMLElement>('[data-action="live-close"]') ?? el("live-clear");
     if (close && !close.hidden) { close.click(); return true; }

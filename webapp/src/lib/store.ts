@@ -681,19 +681,21 @@ function cwIdentity(entry: CWEntry): ContinueWatchingIdentity {
   };
 }
 
-function readCWTombstones(key: string): CWTombstone[] {
+function readCWTombstones(key: string, strict = false): CWTombstone[] {
   try {
-    const raw = localStorage.getItem(key);
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    if (!Array.isArray(parsed)) return [];
-    return (parsed as CWTombstone[]).filter(
+    const parsed: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
+    if (!Array.isArray(parsed)) throw Error("Invalid finish records");
+    const markers = (parsed as CWTombstone[]).filter(
       (entry) =>
         entry &&
         Array.isArray(entry.keys) &&
         entry.keys.every((value) => typeof value === "string") &&
         Number.isFinite(entry.removedAt),
     );
-  } catch {
+    if (strict && markers.length !== parsed.length) throw Error("Incomplete finish records");
+    return markers;
+  } catch (error) {
+    if (strict) throw error;
     return [];
   }
 }
@@ -922,12 +924,47 @@ export function cwProgressForEpisodes(resumeIds: readonly string[]): number[] {
   });
 }
 
-/** Finishing removes progress. Only this viewer's exact episode completions can lift the spoiler cover. */
-export function completedEpisodeIds(seriesId: string, resumeIds: readonly string[]): Set<string> {
-  const result = new Set<string>();
+/** A bulk edit never overrides a resume, including a zero-duration one or an
+ *  older browser position which lacks the proof required for a history export. */
+export function unplayedEpisodes(seriesId: string, ids: readonly string[]): string[] {
+  const target = mediaTarget(profileStore.selectedStorageProfile());
+  if (!target || target.kids || (target.profile && watchOrderUnresolved(target.profile))) return [];
+  // Browsing may recover from a failed read by showing an empty rail. An edit
+  // cannot take that as evidence that there is no existing viewer decision.
+  const local: CWEntry[] = JSON.parse(localStorage.getItem(target.key(CW_KEY)) ?? "[]");
+  if (!Array.isArray(local) || local.some(row => typeof row?.resumeId !== "string" || typeof row.type !== "string")) {
+    throw Error("Unreadable progress");
+  }
+  const rows = target.profile ? [...local, ...rawCW(target)] : local;
+  const decisions = new Set(rows.map(row => canonicalPlaybackIdentity(row.resumeId, row.type)));
+  if (decisions.has(canonicalPlaybackIdentity(seriesId, "series"))) return [];
+  const finished = playedEpisodeIds(target, seriesId, ids, true);
+  return ids.filter(id => !finished.has(id) && !decisions.has(canonicalPlaybackIdentity(id, "series")));
+}
+
+/** Only this viewer's exact finishes and explicit local decisions lift the spoiler cover. */
+export function completedEpisodeIds(seriesId: string, resumeIds: readonly string[],
+  acceptMark?: (id: string) => boolean, manual?: Set<string>): Set<string> {
+  manual?.clear();
   const target = mediaTarget();
-  if (!target || target.kids || !seriesId) return result;
-  const markers = readCWTombstones(target.key(CW_TOMBSTONE_KEY));
+  if (!target || target.kids || !seriesId) return new Set();
+  const result = playedEpisodeIds(target, seriesId, resumeIds);
+  // A mark is for display. Preserve the actual playback evidence used by Series Mixes.
+  if (!acceptMark) return result;
+  try {
+    const marks = openWatchHistory(target.id, target.binding)?.markedEpisodes(seriesId);
+    if (marks?.size) for (const id of resumeIds) if (marks.has(id) && acceptMark(id)) {
+      result.add(id);
+      manual?.add(id);
+    }
+  } catch { /* An unavailable optional archive cannot establish a manual mark. */ }
+  return result;
+}
+
+function playedEpisodeIds(target: NonNullable<ReturnType<typeof mediaTarget>>, seriesId: string,
+  resumeIds: readonly string[], strict = false) {
+  const result = new Set<string>();
+  const markers = readCWTombstones(target.key(CW_TOMBSTONE_KEY), strict);
   if (target.profile) {
     const scope = target.profile.main ? "" : target.profile.id;
     markers.push(...(nativePending().progress[scope]?.tombstones ?? []));

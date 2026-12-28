@@ -44,7 +44,7 @@ enum DevicePlaybackMemory {
         LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
         SeriesSubtitleMemory.keyPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
         "vortx.streams.sourceLimits.patternSync.", "vortx.preferAddonSDH.",
-        "vortx.autoSkipIntro.", "vortx.autoSkipRecap.",
+        "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
         "vortx.local.hiddenRecommendations.v1.",
     ] + LiveTVPreferences.profileKeyPrefixes
     /// Device-wide values of the same class: the pending external player handoffs, the usenet releases this

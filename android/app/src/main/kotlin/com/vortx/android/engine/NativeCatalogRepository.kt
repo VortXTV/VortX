@@ -3058,24 +3058,41 @@ internal class NativeCatalogRepository(
         }
     }
 
-    internal suspend fun inspectTvSeries(detail: MetaDetail, mount: Any, profile: String, current: () -> Boolean) = attempt {
+    internal suspend fun inspectTvSeries(detail: MetaDetail, mount: Any, profile: String,
+                                         through: Episode? = null, current: () -> Boolean) = attempt {
         val session = session()
         check(session === mount && current())
+        val update = session.updates.value
         val read = session.read()
         check(read.owner.profileID == profile)
         requireWatchIdentity(read, detail.type, detail.id)
-        TvSeriesPlan.preview(read.owner, detail, playback(read), java.time.Instant.now())
+        val now = java.time.Instant.now()
+        val library = if (through == null) null else {
+            check(!parental(read))
+            library(read)
+        }
+        val plan = TvSeriesPlan.preview(read.owner, detail, playback(read, session), now, library)
+        if (through == null) plan else {
+            check(session.updates.value == update && current())
+            checkNotNull(plan.throughEpisode(through, now))
+        }
     }
 
     internal suspend fun applyTvSeries(plan: TvSeriesPlan, current: () -> Boolean) = attempt {
         val session = session()
+        // The metadata load suspends. A history update can change the library without replacing the owner.
+        val update = session.updates.value
         val read = session.read()
         check(current() && plan.owner == read.owner && plan.ids.isNotEmpty())
+        if (plan.prefix != null) check(!parental(read))
         requireWatchIdentity(read, MediaType.SERIES, plan.title)
         val job = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
         var inverse: TvSeriesPlan? = null
         val fresh = mutateWatchInventory(session, read, MediaType.SERIES, plan.title, plan.mark,
-            tvPlan = plan, guard = { check(job?.isActive == true && current()) },
+            tvPlan = plan, guard = {
+                check(job?.isActive == true && current())
+                if (plan.prefix != null) check(session.updates.value == update && sessionProvider() === session)
+            },
             onVerified = { inverse = it }) { plan.ids }
         fresh to checkNotNull(inverse)
     }
@@ -3094,6 +3111,7 @@ internal class NativeCatalogRepository(
         }
         require(raw.getString("id") == id && raw.getString("type") == type.id) { "Watch metadata identity mismatch" }
         if (type == MediaType.SERIES) {
+            if (tvPlan?.prefix != null) tvPlan.requireRawPrefix(raw)
             val videos = raw.getJSONArray("videos").objects()
             require(videos.isNotEmpty() && videos.size <= 10_000 && videos.map { it.getString("id") }.distinct().size == videos.size) { "Complete unambiguous returned inventory required" }
             videos.forEach { video ->
@@ -3110,7 +3128,8 @@ internal class NativeCatalogRepository(
         val videos = select(detail)
         return session.publish(slot, read.owner, listOf(page)) {
             guard()
-            tvPlan?.requireCurrent(read.owner, detail, playback(read))
+            tvPlan?.requireCurrent(read.owner, detail, playback(read, session),
+                if (tvPlan.prefix == null) null else library(read))
             dispatchWatched(session, read, detail, videos, watched, tvPlan, guard, onVerified)
             decorate(detail, session.read())
         }

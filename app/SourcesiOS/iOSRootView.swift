@@ -6164,7 +6164,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                     label: "S\($0.season ?? 1)E\($0.episodeNumber) · \($0.episodeTitle)",
                     season: $0.season,
                     episode: $0.episode, released: $0.released,
-                    thumbnail: $0.thumbnail, overview: $0.overview
+                    thumbnail: $0.thumbnail, overview: $0.overview, labelScope: $0.labelScope
                 )
             }
             loadEpisode = { vid in

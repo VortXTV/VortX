@@ -1,0 +1,18 @@
+<resources>
+    <string name="episode_prefix_action">Отметить просмотренными до этой серии включительно</string>
+    <string name="episode_prefix_short">До этой серии</string>
+    <string name="episode_prefix_endpoint">Отметить просмотренными по серию %2$d сезона %1$d включительно?</string>
+    <string name="episode_prefix_checking">Проверяем серии и сохранённые позиции…</string>
+    <string name="episode_prefix_saving">Сохраняем отметки о просмотре…</string>
+    <string name="episode_prefix_error">Не удалось проверить список серий или историю просмотров. Откройте сериал заново и проверьте, нет ли изменений или повторяющихся серий.</string>
+    <string name="episode_prefix_empty">Нет подходящих серий для отметки.</string>
+    <plurals name="episode_prefix_count">
+        <item quantity="one">Будет отмечена просмотренной %1$d серия.</item>
+        <item quantity="few">Будут отмечены просмотренными %1$d серии.</item>
+        <item quantity="many">Будут отмечены просмотренными %1$d серий.</item>
+        <item quantity="other">Будут отмечены просмотренными %1$d серии.</item>
+    </plurals>
+    <string name="episode_prefix_scope">Учитываются вышедшие серии из списка этого и предыдущих сезонов. Спецвыпуски, сохранённые позиции и прежние отметки не изменятся. Удалённые и сброшенные записи будут пропущены.</string>
+    <string name="episode_prefix_gaps">Некоторые номера серий или даты выхода отсутствуют или не подтверждены. Эти серии будут пропущены.</string>
+    <string name="episode_prefix_confirm">Отметить просмотренными</string>
+</resources>

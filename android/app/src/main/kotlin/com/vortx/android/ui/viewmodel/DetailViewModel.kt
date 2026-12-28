@@ -49,6 +49,7 @@ import com.vortx.android.engine.serverEpisode
 import com.vortx.android.engine.TvSeriesPlan
 import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.engine.automaticSuccessor
+import com.vortx.android.ui.episodes.EpisodeAdvance
 import com.vortx.android.engine.SourceDecisions
 import com.vortx.android.engine.SourceListModel
 import com.vortx.android.engine.VortxRankingShadow
@@ -1433,7 +1434,9 @@ class DetailViewModel(
         val access: AutomaticAccess,
         val target: String,
         val exactRetry: Boolean,
+        private val deliberate: Boolean,
     ) {
+        private val advancePlan = episodeAdvance
         private val sameEpisode = target == proof.target
         private val measuredClass = mount.decodedClass
         val inheritedAudioIntent = playbackAudioPreference.inherited(proof.language)
@@ -1447,7 +1450,9 @@ class DetailViewModel(
             if (sameEpisode) return selected == target
             if (selected != proof.target && selected != target) return false
             val videos = (_meta.value as? UiState.Success)?.data?.videos ?: return false
-            return automaticSuccessor(videos, proof.target)?.id == target
+            if (advancePlan != null) return episodeAdvance === advancePlan &&
+                advancePlan.accepts(videos, proof.target, target, deliberate)
+            return episodeAdvance == null && automaticSuccessor(videos, proof.target)?.id == target
         }
 
         fun eligible(groups: List<StreamGroup>): List<StreamGroup> {
@@ -1475,7 +1480,7 @@ class DetailViewModel(
         }
     }
 
-    private fun automaticChoice(target: String, exactRetry: Boolean = false): AutomaticChoice? {
+    private fun automaticChoice(target: String, exactRetry: Boolean = false, deliberate: Boolean = false): AutomaticChoice? {
         if ((_meta.value as? UiState.Success)?.data?.hasEpisodeChoices == true) return null
         val mount = acceptedMount ?: return null
         val access = automaticAccess() ?: return null
@@ -1484,11 +1489,11 @@ class DetailViewModel(
             mount.access.metered != access.metered) return null
         val proof = WatchedRelease.capture(mount.source, mount.playable, mount.height, access.language,
             DebridKeys.credentialRevision.value, mount.decodedClass, mount.file) ?: return null
-        return AutomaticChoice(mount, proof, access, target, exactRetry).takeIf { it.current() }
+        return AutomaticChoice(mount, proof, access, target, exactRetry, deliberate).takeIf { it.current() }
     }
 
-    private fun automaticChoiceForAdvance(target: String?): AutomaticChoice? =
-        target?.let { automaticChoice(it) }?.takeIf { it.proof.target != target }
+    private fun automaticChoiceForAdvance(target: String?, deliberate: Boolean = false): AutomaticChoice? =
+        target?.let { automaticChoice(it, deliberate = deliberate) }?.takeIf { it.proof.target != target }
 
     private fun visiblePlayerGroups(): List<StreamGroup> = sourcePublicationBridge.visibleGroups(
         sourceRequestFence.currentToken(), (_streams.value as? UiState.Success)?.data.orEmpty())
@@ -3402,6 +3407,8 @@ class DetailViewModel(
             ?: return Result.failure(IllegalStateException())
         // Play now and keyboard Next are deliberate gestures, but neither chooses a different release.
         val selection = if (automatic || advance) automaticChoiceForAdvance(target.id)
+            ?: (if (!automatic && episodeAdvance != null && switchIsCurrent != null)
+                automaticChoiceForAdvance(target.id, deliberate = true) else null)
             ?: return Result.failure(IllegalStateException("Choose a source to continue this episode.")) else null
         val budget = episodeBudget()
         if (settleWarm != null) {
@@ -3411,8 +3418,9 @@ class DetailViewModel(
             } else null
             fun current() = isRouteAdmissionCurrent() && sourceSwitchCommitGate.isValid() &&
                 _playback.value !is Playback.Resolving && _selectedEpisodeId.value == outgoing &&
-                (_meta.value as? UiState.Success)?.data === detail && selection?.current() != false &&
-                (pending == null || preparedEpisodeSlot.accepts(pending))
+                (_meta.value as? UiState.Success)?.data.let { live ->
+                    live === detail || selection != null && detail.sameEpisodeProgress(live, outgoing)
+                } && selection?.current() != false && (pending == null || preparedEpisodeSlot.accepts(pending))
             if (pending != null && current()) pending.requestAdvance()
             val accepted = settleWarm(budget.sourceRemainingMs(), pending?.publication, ::current)
             currentCoroutineContext().ensureActive()
@@ -4573,6 +4581,20 @@ class DetailViewModel(
 
     // ---- Up Next auto-advance ----
 
+    @Volatile internal var episodeAdvance: EpisodeAdvance? = null
+        set(value) {
+            if (field === value) return
+            field?.retire()
+            field = value
+            invalidateWarmNextSource()
+        }
+
+    internal fun canUseEpisodeChoices(shown: MetaDetail): Boolean =
+        type == MediaType.SERIES && shown.type == type && shown.id == metaId && metaId == id &&
+            !shown.hasEpisodeChoices && !choosingDownloadSource && seriesMix == null && liveStation == null &&
+            seriesViewer != null && seriesAccess() === seriesViewer && isRouteAdmissionCurrent() &&
+            (_meta.value as? UiState.Success)?.data === shown && viewModelScope.coroutineContext[Job]?.isActive == true
+
     /// The episode that FOLLOWS the current play target in cross-season order
     /// ([orderedBySeasonEpisode]: a season's last episode rolls into the next season's first), or null
     /// for a movie, before an episode is selected, or at the very last episode. The shell reads this
@@ -4581,7 +4603,8 @@ class DetailViewModel(
         if (type != MediaType.SERIES) return null
         val detail = (_meta.value as? UiState.Success)?.data ?: return null
         val currentId = _selectedEpisodeId.value ?: return null
-        return automaticSuccessor(detail.videos, currentId)
+        val plan = episodeAdvance
+        return if (plan == null) automaticSuccessor(detail.videos, currentId) else plan.next(detail.videos, currentId)
     }
 
     /** Invalidate every outstanding next-episode warm publication and its cached source. */
@@ -4697,6 +4720,7 @@ class DetailViewModel(
         if (!SourceWarmer.canReadMediaBeforePlay) return false
         if (type != MediaType.SERIES) return false
         currentCoroutineContext().ensureActive()
+        if (nextEpisode()?.id != episodeId) return false
         return preparedEpisodeSlot.rewarm(episodeId)
     }
 
@@ -4785,6 +4809,9 @@ class DetailViewModel(
         val value = preparedEpisodeSlot.peek(target.id) ?: return
         val sticky = ticket.capture.access.sticky
         val origin = _selectedEpisodeId.value?.takeIf { it != target.id } ?: return
+        // Omission belongs to this streaming visit. It must not change a future Home resume target.
+        val videos = (_meta.value as? UiState.Success)?.data?.videos ?: return
+        if (automaticSuccessor(videos, origin)?.id != target.id) return
         runCatching {
             PreparedEpisodePickStore(app).record(PreparedEpisodePick(seriesId = id, originVideoId = origin,
                 videoId = target.id, season = target.season, episode = target.episode, source = value.source,
@@ -5006,25 +5033,42 @@ class DetailViewModel(
             (_meta.value as? UiState.Success)?.data === shown &&
             playback.value !is Playback.Resolving && playback.value !is Playback.Ready
 
-    internal suspend fun inspectTvSeries(shown: MetaDetail): TvSeriesPlan? {
+    internal fun canMarkThrough(shown: MetaDetail, viewer: Any?): Boolean {
+        val profiles = ProfileStore.sharedOrNull() ?: return false
+        return viewer != null && profiles.preparedPlaybackAccess === viewer && profiles.active?.isKids == false &&
+            liveStation == null && !choosingDownloadSource && repo is NativeCatalogRepository && type == MediaType.SERIES &&
+            shown.type == type && shown.id == metaId && !shown.hasEpisodeChoices && shown.videos.size in 1..10_000 &&
+            seriesViewer != null && seriesAccess() === seriesViewer && isRouteAdmissionCurrent() &&
+            (_meta.value as? UiState.Success)?.data === shown &&
+            playback.value !is Playback.Resolving && playback.value !is Playback.Ready
+    }
+
+    internal suspend fun inspectTvSeries(shown: MetaDetail, through: Episode? = null): TvSeriesPlan? {
         val native = repo as? NativeCatalogRepository ?: return null
         val roster = ProfileStore.sharedOrNull()?.pickerRoster?.value ?: return null
         if (seriesViewer == null || seriesAccess() !== seriesViewer || !isRouteAdmissionCurrent() ||
             (_meta.value as? UiState.Success)?.data !== shown) return null
-        return native.inspectTvSeries(shown, roster.mount, roster.activeID) {
+        return native.inspectTvSeries(shown, roster.mount, roster.activeID, through) {
             seriesAccess() === seriesViewer
         }.getOrNull()?.takeIf { seriesAccess() === seriesViewer && isRouteAdmissionCurrent() }
     }
 
-    internal suspend fun applyTvSeries(shown: MetaDetail, plan: TvSeriesPlan): TvSeriesPlan? {
+    internal suspend fun applyTvSeries(
+        shown: MetaDetail,
+        plan: TvSeriesPlan,
+        prefixCurrent: (() -> Boolean)? = null,
+    ): TvSeriesPlan? {
+        // A scoped confirmation can never be exchanged for an ordinary whole-series action.
+        fun authorized() = if (plan.prefix != null) prefixCurrent?.invoke() == true else prefixCurrent == null
+        if (!authorized()) return null
         val native = repo as? NativeCatalogRepository ?: return null
         if (seriesViewer == null || plan.title != shown.id || plan.owner.profileID != sourceSticky.currentProfileId()) return null
         val lease = detailMutationFence.begin(shown, plan.owner.profileID)
         return detailMutationMutex.withLock {
-            if (!isCurrentMutationLease(lease) || !isRouteAdmissionCurrent() || seriesAccess() !== seriesViewer ||
+            if (!authorized() || !isCurrentMutationLease(lease) || !isRouteAdmissionCurrent() || seriesAccess() !== seriesViewer ||
                 (_meta.value as? UiState.Success)?.data !== shown) return@withLock null
             val (fresh, inverse) = native.applyTvSeries(plan) {
-                seriesAccess() === seriesViewer && (_meta.value as? UiState.Success)?.data === shown
+                authorized() && seriesAccess() === seriesViewer && (_meta.value as? UiState.Success)?.data === shown
             }.getOrNull() ?: return@withLock null
             if (seriesAccess() !== seriesViewer || !isCurrentMutationLease(lease) || !isRouteAdmissionCurrent()) return@withLock null
             applyMutation(Result.success(fresh))

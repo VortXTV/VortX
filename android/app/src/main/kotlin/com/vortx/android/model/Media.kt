@@ -372,10 +372,23 @@ data class MetaDetail(
     internal fun withEpisodeChoices(current: () -> List<Episode>): MetaDetail =
         copy().also { it.episodeChoices = current }
 
+    /** A pending automatic handoff may see a progress-only refresh while waiting on the preload. */
+    internal fun sameEpisodeProgress(live: MetaDetail?, outgoing: String?): Boolean {
+        if (live == null || outgoing == null || live.libraryItem?.videoId != outgoing ||
+            hasEpisodeChoices || live.hasEpisodeChoices || videos !== live.videos) return false
+        return copy(libraryItem = live.libraryItem) == live
+    }
+
     // A library tick can see a newer stream page. Keep the displayed description and its
     // manual-only status until this screen makes a new metadata request.
     internal fun refreshingLibrary(fresh: MetaDetail): MetaDetail {
-        val choices = episodeChoices ?: return fresh
+        val choices = episodeChoices ?: run {
+            // A library projection can decode a new list of the same rows on each progress tick.
+            // Preserve the displayed inventory's identity only for an exact, ordinary refresh.
+            if (fresh.id == id && fresh.type == type && !fresh.hasEpisodeChoices &&
+                videos !== fresh.videos && videos == fresh.videos) return fresh.copy(videos = videos)
+            return fresh
+        }
         if (fresh.id != id || fresh.type != type) return this
         return copy(libraryItem = fresh.libraryItem, watchedVideoIds = fresh.watchedVideoIds)
             .also { it.episodeChoices = choices }

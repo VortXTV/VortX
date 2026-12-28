@@ -183,16 +183,16 @@ private enum BingePrefetchHandoffWiringTests {
                "the premature-end guard runs once and returns, after the disarm is in place, so a premature end disarms")
         for effect in ["terminalAction(for: loadToken, kind: .eof)", "core.markPlaybackWatched(",
                        "ScrobbleCoordinator.shared.playbackStopped(", "BingeHandoff.recorder.armAtEOF()",
-                       "keepsBingePrefetch = goToEpisode(allEpisodeRefs[i + 1].id, autoAdvance: true)",
+                       "keepsBingePrefetch = goToEpisode(nextID, autoAdvance: true)",
                        "onNext()"] {
             expect(precedes(eof, premature, effect),
                    "the premature-end guard runs before \(effect) on every end, the kept-open one included")
         }
         expect(eof.contains("var keepsBingePrefetch = false\n"), "an end of file disarms unless it advances")
-        expect(count(eof, "keepsBingePrefetch = goToEpisode(allEpisodeRefs[i + 1].id, autoAdvance: true)") == 1
+        expect(count(eof, "keepsBingePrefetch = goToEpisode(nextID, autoAdvance: true)") == 1
                    && !eof.contains("keepsBingePrefetch = true"),
                "a refused auto-advance must disarm the outgoing prefetch")
-        expect(tv.contains("return playNext()") && tv.contains("return play(episode: allEpisodes[i + 1], origin: .automatic)")
+        expect(tv.contains("return playNext()") && tv.contains("return play(episode: allEpisodes[next], origin: .automatic)")
                    && !tv.contains("playNext()\n                return true"),
                "Apple TV also propagates a refused advance to the EOF disarm")
         expect(player.contains("BingePrefetchArmRecord.advanceTransport(\n                bingePrefetchArm,"

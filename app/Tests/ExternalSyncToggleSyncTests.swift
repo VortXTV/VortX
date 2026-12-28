@@ -484,6 +484,7 @@ func testDeviceLocalKeysMirrorMatchesRealSource() {
         return
     }
     expectEqual(real, [
+        "stremiox.notifyNewEpisodes",
         "vortx.watchParty.enabled", "vortx.addons.tmdbMetaInstalled",
         "stremiox.diskCacheBytes", "stremiox.serverURL",
         "stremiox.videoUpscaling", "stremiox.dvRemux",
@@ -504,6 +505,7 @@ func testDeviceLocalKeysMirrorMatchesRealSource() {
         "vortx.ambient.genericArt", "vortx.mdblist.shownLists",
         "vortx.player.timeLabelMode", "vortx.player.showClock",
         "vortx.player.holdSpeed", "vortx.player.actionLayout",
+        "vortx.settings.sectionOrder",
     ], "deviceLocalKeys mirror matches the real source")
     // The actual invariant: none of the synced toggles is device-local.
     for t in ExternalSyncToggleSync.toggles {

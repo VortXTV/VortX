@@ -4784,10 +4784,23 @@ struct iOSDetailView: View {
     @State private var chartJump: EpisodeChartJump?
     @FocusState private var chartFocus: String?
     @AccessibilityFocusState private var chartAccessibilityFocus: String?
+    @ObservedObject private var wholeEpisodeStore = WholeEpisodeStore.shared
+    @State private var wholeEpisodeCache = WholeEpisodeDetailCache()
+    @State private var revealAllEpisodes = false
+    @State private var episodeLabelFailed = false
+
+    private var wholeEpisodePage: WholeEpisodeDetail? {
+        guard playbackQueueToken == nil, initialTraktNextEpisodeOffer == nil,
+              !WatchPartyLobby.shared.isPartyPage(watchPartyPage), !selectingEpisodes, !episodeSectionSuspended,
+              effectiveType == "series", let videos = meta?.videos else { return nil }
+        return wholeEpisodeCache.page(series: metaRequestID, videos: videos, core: core, store: wholeEpisodeStore)
+    }
+
     @State private var episodeNavigation = EpisodeNavigator()
     @State private var episodeNavigationLifetime = UUID()
     @State private var episodeRailInitialPosition = EpisodeRailInitialPositionPolicy()
     @StateObject private var manualWatchedAction = ProfileMutationPresentation()
+    @State private var episodeWatchReview: EpisodeWatchReview?
 
     private var episodeRailScope: String {
         "\(String(describing: profiles.activeID)):\(account.credentialBoundaryGeneration):\(effectiveType):\(metaRequestID)"
@@ -4825,6 +4838,7 @@ struct iOSDetailView: View {
         didApplySeason = true
         episodeRailInitialPosition.userInteracted(scope: episodeRailScope, season: target.season)
         if episodeNavigation.filtered { episodeNavigation.search("") }
+        if wholeEpisodePage?.index.hidden.contains(target.videoID) == true { revealAllEpisodes = true }
         season = target.season
         chartJump = jump
     }
@@ -4931,7 +4945,8 @@ struct iOSDetailView: View {
                 season: season, spoilerSafe: spoilerSafe, watched: watched, revealed: revealedEpisodeIds,
                 ratings: episodeRatings.byEpisode, ratingSeason: episodeRatings.season,
                 ratingTitle: episodeRatings.title, title: metaRequestID)
-            let visibleEpisodes = page.episodes
+            let choices = wholeEpisodePage
+            let visibleEpisodes = choices?.index.present(page.episodes, reveal: revealAllEpisodes, id: \.id) ?? page.episodes
             let focusRequest = EpisodeRailFocusRequest(scope: episodeRailScope, season: season,
                 ids: visibleEpisodes.map(\.id), watched: localWatchedSet, ready: episodeRailHistoryReady,
                 preferred: episodeListTarget(videos)?.id)
@@ -4944,6 +4959,16 @@ struct iOSDetailView: View {
                                                             inset: Theme.Space.md, spacing: Theme.Space.md)
             VStack(alignment: .leading, spacing: Theme.Space.md) {
                 episodeHeader(videos, count: visibleEpisodes.count)
+                if let choices {
+                    WholeEpisodeControls(page: choices, core: core, reveal: $revealAllEpisodes) {
+                        cancelPendingQuickWatch()
+                        episodeRailInitialPosition.userInteracted(scope: episodeRailScope, season: season)
+                    }
+                }
+                if episodeLabelFailed {
+                    Text("Couldn’t save the label. Check the episode or clear old labels in Settings.")
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                }
                 if let meta, meta.type == "series" {
                     SeriesSubtitleDetailControl(series: meta.id, title: meta.name)
                         .id("series-subtitles-" + meta.id)
@@ -5008,7 +5033,10 @@ struct iOSDetailView: View {
                 }
 
                 // Mac / iPad: the whole season as a grid of the same cards, read top to bottom with the page.
-                if visibleEpisodes.isEmpty && episodeNavigation.filtered {
+                if visibleEpisodes.isEmpty && !selected.isEmpty && !episodeNavigation.filtered {
+                    Text("All episodes in this season are hidden. Choose Reveal all episodes to see them.")
+                        .foregroundStyle(Theme.Palette.textSecondary)
+                } else if visibleEpisodes.isEmpty && episodeNavigation.filtered {
                     Text("No matching episodes").foregroundStyle(Theme.Palette.textSecondary)
                 } else if wideDetailLayout {
                     AnyView(episodeGrid(visibleEpisodes, watched: watched, viewportWidth: viewportWidth, facts: cardFacts))
@@ -5140,6 +5168,9 @@ struct iOSDetailView: View {
                 episodeRatings = EpisodeRatings(title: id, season: shown, byEpisode: scores,
                                                 top: TMDBClient.topRatedEpisodes(scores.compactMapValues(\.headline)))
             }
+            .modifier(EpisodeWatchPrefixConfirmation(core: core, title: detailTarget.id,
+                available: !episodeSectionSuspended && !selectingEpisodes && initialTraktNextEpisodeOffer == nil,
+                review: $episodeWatchReview, action: manualWatchedAction))
             // Initial season = the season you were LAST watching (Continue Watching), else first-unwatched,
             // else the first non-special, else 1, matching the tvOS rule. Re-applies when a large series'
             // episode metadata changes after the list first appears, including same-count season/release
@@ -5161,7 +5192,14 @@ struct iOSDetailView: View {
                 retireEpisodeNavigation()
             }
             .onDisappear { manualWatchedAction.cancel(); retireEpisodeNavigation() }
+            .onValueChange(of: wholeEpisodeStore.revision) { _ in
+                episodeRailFirstVisible = 0
+                episodeLabelFailed = false
+            }
+            .onValueChange(of: revealAllEpisodes) { _ in episodeRailFirstVisible = 0 }
             .onValueChange(of: episodeRailScope) { _ in
+                revealAllEpisodes = false
+                episodeLabelFailed = false
                 manualWatchedAction.cancel()
                 chartScores = .init()
                 chartJump = nil
@@ -5433,6 +5471,14 @@ struct iOSDetailView: View {
     }
 
     @ViewBuilder private func episodeActions(_ v: CoreVideo, isWatched: Bool) -> some View {
+                if let page = wholeEpisodePage {
+                    let lifetime = episodeNavigationLifetime
+                    WholeEpisodeActions(page: page, video: v, core: core, active: {
+                        guard lifetime == episodeNavigationLifetime, wholeEpisodePage?.series == page.series else { return false }
+                        cancelPendingQuickWatch()
+                        return true
+                    }, failed: { episodeLabelFailed = true })
+                }
                 if let meta, let candidate = PlaybackTitleQueuePolicy.Candidate(
                     contentID: meta.id, type: effectiveType, title: meta.name, videoIDHint: v.id,
                     episodeLabel: "S\(v.season ?? 1)E\(v.episodeNumber) · \(v.episodeTitle)"
@@ -5467,6 +5513,17 @@ struct iOSDetailView: View {
                     })
                 }
                 .disabled(manualWatchedAction.isRunning)
+                if initialTraktNextEpisodeOffer == nil, let meta, meta.type == "series",
+                   !selectingEpisodes, !episodeSectionSuspended {
+                    let lifetime = episodeNavigationLifetime
+                    EpisodeWatchPrefixButton(core: core, title: meta.id, video: v,
+                                             review: $episodeWatchReview, action: manualWatchedAction) {
+                        guard lifetime == episodeNavigationLifetime, !selectingEpisodes,
+                              !episodeSectionSuspended else { return false }
+                        episodeRailInitialPosition.userInteracted(scope: episodeRailScope, season: season)
+                        return true
+                    }
+                }
                 #if !os(tvOS)
                 // #119: one-episode auto-pick download from the list (best source via the same
                 // ranked pipeline), without opening the episode's source page.
@@ -5482,9 +5539,10 @@ struct iOSDetailView: View {
                                  cardWidth: CGFloat, facts: EpisodeCardRenderFacts<CoreVideo>) -> some View {
         let hidden = spoilerVeiled(v, isWatched: isWatched)
         let rated = !hidden && episodeRatings.title == metaRequestID && episodeRatings.season == (v.season ?? season)
+        let title = hidden ? episodeCoordinate(v) : v.episodeTitle
         let model = GlassEpisodeCard.Model(
             number: v.episodeNumber,
-            title: hidden ? episodeCoordinate(v) : v.episodeTitle,
+            title: wholeEpisodePage?.labeledTitle(title, id: v.id) ?? title,
             overview: hidden ? nil : v.overview,
             spoilerHint: hidden ? String(localized: "Tap to reveal") : nil,
             runtime: [episodeRuntimeLabel(v), episodeQualityLabel(v)].compactMap { $0 }.joined(separator: " · "),
@@ -6596,7 +6654,7 @@ struct iOSEpisodeStreams: View {
                                          label: "S\($0.season ?? 1)E\($0.episodeNumber) · \($0.episodeTitle)",
                                          season: $0.season,
                                          episode: $0.episode, released: $0.released,
-                                         thumbnail: $0.thumbnail, overview: $0.overview)
+                                         thumbnail: $0.thumbnail, overview: $0.overview, labelScope: $0.labelScope)
                     } : [],
                     // Detail metadata is a launch/current-season view, not proof of a settled full-title
                     // CoreMetaDetails aggregation. Terminal refresh may upgrade this only from its exact

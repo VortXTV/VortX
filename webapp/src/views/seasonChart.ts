@@ -159,7 +159,7 @@ export class SeasonChart {
       ${ranges(this.rows.length, ROWS, this.page, i => this.rows[i].season)}
     </div>
     <p class="chart-key">✓ Watched · Scores out of 10${protect ? " · Unwatched scores hidden" : ""}<br>
-      Counts use saved completions for listed episodes, excluding unaired episodes and invalid dates. Select an episode to find it in the list.</p>
+      Counts include saved completions and local marks for listed episodes. Unaired episodes and invalid dates are excluded. Select an episode to find it in the list.</p>
     ${rows.map(row => rowHtml(row, protect, finished)).join("")}`;
   }
 }

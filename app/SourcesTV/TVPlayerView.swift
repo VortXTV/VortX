@@ -314,6 +314,7 @@ struct TVPlayerView: View {
     @State private var observedAudioLanguage: String?
     @State private var metadataRetry = PlayerMetadataRetry<PlayerLoadToken>()
     @State private var episodeOrder = AppleEpisodeNavigationOrder<CoreVideo>()
+    @State private var wholeEpisodePlayback = WholeEpisodePlayback<CoreVideo>()
     @State private var pendingAutomaticAudioLanguage: String?
     @State private var incomingEpisodeChoice: SeriesSourceSticky.Snapshot?
     @State private var incomingAudioInventory = BingeAudioInventoryAdmission<PlayerLoadToken>()
@@ -1831,7 +1832,9 @@ struct TVPlayerView: View {
             refreshSourceOptionCounts()
             refreshOpenSourcePanel()
         }
+        .onChange(of: allowsWholeEpisodeChoices) { retireChangedAutomaticTarget() }
         .onChange(of: authoritativeSeriesEpisodes?.rows) { _, _ in
+            retireChangedAutomaticTarget()
             if playerBrowser != nil && !openPlayerBrowser(refreshing: true) { closePlayerBrowser() }
         }
         .onChange(of: episodeSnapshot.ids) {
@@ -3891,7 +3894,7 @@ struct TVPlayerView: View {
                 case .leftArrow:  upNextWantsCredits = false; return   // focus Play Now
                 case .rightArrow: upNextWantsCredits = true;  return   // focus Watch Credits
                 case .select:
-                    if upNextWantsCredits { watchCredits() } else { requestManualEpisodeNavigation(.next) }
+                    if upNextWantsCredits { watchCredits() } else { playDisplayedNextEpisode() }
                     return
                 case .downArrow:  watchCredits(); return      // dismiss, keep watching
                 default: break                                        // menu / playPause / up fall through
@@ -13537,6 +13540,45 @@ struct TVPlayerView: View {
     }
     private var hasNextEpisode: Bool { episodeIndex.map { $0 + 1 < allEpisodes.count } ?? false }
 
+    private func retireChangedAutomaticTarget() {
+        guard !leftPlayback, let held = preloadPolicy.target?.episodeID ?? preloaded?.episodeID,
+              pendingAdvance == nil, automaticEpisodeRoute.target != held else { return }
+        invalidateNextEpisodePreparation(reason: "automatic episode target changed")
+        if let owner = committedLoadToken {
+            (coordinator.player as? MPVMetalViewController)?.disarmBingePrefetch(owner: owner, reason: "episode target changed")
+        }
+    }
+
+    private var allowsWholeEpisodeChoices: Bool {
+        privatePlayback == nil && downloadedPlayback == nil && playbackQueueToken == nil
+            && !isTrailer && !isCurrentLiveStream
+            && !showWatchParty && !partyLobby.connected && !watchPartySleepHold
+            && watchPartyModel?.connected != true
+    }
+
+    private var automaticEpisodeRoute: WholeEpisodeRoute {
+        guard let index = episodeIndex else { return .stop }
+        return projectedEpisodeRoute(after: index, snapshot: episodeSnapshot)
+    }
+
+    private func projectedEpisodeRoute(after index: Int, snapshot: AppleEpisodeNavigationOrder<CoreVideo>.Snapshot) -> WholeEpisodeRoute {
+        guard allowsWholeEpisodeChoices, let current = curMeta, current.type == "series",
+              meta?.libraryId == current.libraryId,
+              authoritativeSeriesEpisodes.map({ $0.id == current.libraryId && $0.type == "series" }) ?? true
+        else { return WholeEpisodeRoute(after: index, rows: snapshot.navigation) }
+        return wholeEpisodePlayback.route(after: index, current: current, snapshot: snapshot,
+            launch: episodes, refreshed: authoritativeSeriesEpisodes?.rows, released: \.released,
+            permitsLabel: { $0.labelScope.allows($1) },
+            viewer: playbackMutationTarget, core: core)
+    }
+
+    private func playDisplayedNextEpisode() {
+        let route = automaticEpisodeRoute
+        guard let id = route.target, episodeHasAired(id) else { return }
+        if route.skipsEpisodes { playNext() }
+        else { requestManualEpisodeNavigation(.next) }
+    }
+
     private func automaticReleaseDate(_ id: String) -> Date? {
         automaticReleaseDate(id, fallback: allEpisodes.first { $0.id == id }?.released)
     }
@@ -13554,10 +13596,10 @@ struct TVPlayerView: View {
     /// The timed overlay has already checked the playback window. Resolve the current
     /// index once and reuse the ordered snapshot for both adjacency and release time.
     private var hasAiredNextEpisode: Bool {
-        guard let i = episodeIndex else { return false }
+        guard let index = episodeIndex else { return false }
         let snapshot = episodeSnapshot
-        guard i + 1 < snapshot.ordered.count else { return false }
-        let date = automaticReleaseDate(snapshot.ids[i + 1], fallback: snapshot.ordered[i + 1].released)
+        guard let next = projectedEpisodeRoute(after: index, snapshot: snapshot).next else { return false }
+        let date = automaticReleaseDate(snapshot.ids[next], fallback: snapshot.ordered[next].released)
         return date.map { $0 <= Date() } ?? true
     }
 
@@ -13675,8 +13717,8 @@ struct TVPlayerView: View {
     /// create the manual inventory intent, because a late inventory refresh after EOF cannot start playback.
     @discardableResult
     private func playNext() -> Bool {
-        guard let i = episodeIndex, i + 1 < allEpisodes.count else { return false }
-        return play(episode: allEpisodes[i + 1], origin: .automatic)
+        guard let next = automaticEpisodeRoute.next, episodeHasAired(allEpisodes[next].id) else { return false }
+        return play(episode: allEpisodes[next], origin: .automatic)
     }
 
     private func playPrevious() {
@@ -13706,8 +13748,8 @@ struct TVPlayerView: View {
     }
     /// Label of the episode that plays next, for the Up Next band.
     private var nextEpisodeLabel: String? {
-        guard let i = episodeIndex, i + 1 < allEpisodes.count else { return nil }
-        let e = allEpisodes[i + 1]
+        guard let next = automaticEpisodeRoute.next else { return nil }
+        let e = allEpisodes[next]
         return "E\(e.episodeNumber) · \(e.episodeTitle)"
     }
 
@@ -13762,7 +13804,7 @@ struct TVPlayerView: View {
             return false
         }
         if hasNextEpisode {
-            guard let i = episodeIndex, episodeHasAired(allEpisodes[i + 1].id) else { leavePlayback(); return false }
+            guard hasAiredNextEpisode else { leavePlayback(); return false }
             // "Still watching?" binge guard: after N back-to-back auto-advances with zero remote input,
             // pause at this boundary and ask instead of rolling straight on (Continue resumes the roll).
             consecutiveAutoAdvances += 1
@@ -14094,7 +14136,7 @@ struct TVPlayerView: View {
         failedEpisodeResolutionTarget = v
         let ownsRelease = ownsWatchedRelease
         guard ownsRelease, origin != .automatic || WatchedRelease.isSuccessor(
-            v.id, after: m.videoId, in: allEpisodes.map { ($0.id, $0.season, $0.episode) },
+            v.id, after: m.videoId, route: automaticEpisodeRoute,
             releaseDate: automaticReleaseDate(v.id)
         ) else {
             DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release"))
@@ -14722,9 +14764,9 @@ struct TVPlayerView: View {
     private func preloadNextIfNeeded() {
         guard nextSourceJoin?.isWaiting != true else { return }
         guard downloadedPlayback == nil else { return }
-        guard !switchingEpisode, !leftPlayback,
-              let i = episodeIndex, i + 1 < allEpisodes.count else { return }
-        let next = allEpisodes[i + 1]
+        guard privatePlayback == nil, !switchingEpisode, !leftPlayback,
+              let position = automaticEpisodeRoute.next else { return }
+        let next = allEpisodes[position]
         var preloadTarget = NextEpisodePreloadPolicy.Target(
             episodeID: next.id, generation: preloadGeneration
         )
@@ -14756,7 +14798,7 @@ struct TVPlayerView: View {
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         guard sourceOwner.isCurrent else { return }
         guard ownsWatchedRelease, WatchedRelease.isSuccessor(
-            next.id, after: curMeta?.videoId, in: allEpisodes.map { ($0.id, $0.season, $0.episode) },
+            next.id, after: curMeta?.videoId, route: automaticEpisodeRoute,
             releaseDate: automaticReleaseDate(next.id)
         ) else { return }
         preloadPolicy = evaluated
@@ -14798,7 +14840,7 @@ struct TVPlayerView: View {
                       sourceOwner.isCurrent, SeriesSourceSticky.admits(choice), continuityChoice == choice,
                       ownsWatchedRelease else { return false }
                 return WatchedRelease.isSuccessor(
-                    nextID, after: curMeta?.videoId, in: allEpisodes.map { ($0.id, $0.season, $0.episode) },
+                    nextID, after: curMeta?.videoId, route: automaticEpisodeRoute,
                     releaseDate: automaticReleaseDate(nextID)
                 )
             }
@@ -14809,7 +14851,8 @@ struct TVPlayerView: View {
             defer { sourceJoin?.finish() }
             @MainActor func admitsPreload() -> Bool {
                 guard sourceOwner.isCurrent, SeriesSourceSticky.admits(choice),
-                      preloadPolicy.accepts(attempt), episodeHasAired(nextID) else { return false }
+                      preloadPolicy.accepts(attempt), automaticEpisodeRoute.target == nextID,
+                      episodeHasAired(nextID) else { return false }
                 let now = ProcessInfo.processInfo.systemUptime
                 guard now < attempt.deadline else {
                     _ = preloadPolicy.complete(attempt, success: false, now: now)
@@ -14995,6 +15038,7 @@ struct TVPlayerView: View {
     /// remux outlives the player, so a kept pick costs no memory on Apple TV.
     private func persistPreparedPick(_ ready: PreloadedEpisode, meta: PlaybackMeta?, originVideoID: String?,
                                      title: String?, kidsAtRank: Bool) {
+        guard !automaticEpisodeRoute.skipsEpisodes else { return } // Home still follows the actual resume position.
         guard !leftPlayback, playbackMutationTarget.stillOwnsCurrentContext(core: core),
               let meta, let originVideoID, originVideoID != meta.videoId,
               let choice = ready.choice, choice.seriesKey == meta.libraryId,
@@ -15174,6 +15218,7 @@ struct TVPlayerView: View {
             duration: duration
         ) else { return }
         guard var held = preloaded, held.selection.speculativeURL == held.url else { return }
+        guard automaticEpisodeRoute.target == held.episodeID else { return }
         if warmedID == held.episodeID {
             // A refused warm left one retry behind it; run it once its backoff has passed.
             let now = ProcessInfo.processInfo.systemUptime
@@ -15389,7 +15434,7 @@ struct TVPlayerView: View {
     /// tail. The head must still meet the measured rate. A failed optional tail never discards the pick.
     private func keepPreparedTorrentWarmIfDue() {
         guard let pre = preloaded, pre.selection.speculativeURL == pre.url,
-              PreparedTorrentAdmissionPolicy.keepsWarmNow(
+              automaticEpisodeRoute.target == pre.episodeID, PreparedTorrentAdmissionPolicy.keepsWarmNow(
                 warmedRawTorrent: pre.torrentWarmed,
                 alreadyKeptWarm: pre.torrentKeptWarm,
                 position: currentTime,
@@ -15483,7 +15528,7 @@ struct TVPlayerView: View {
                   playbackMutationTarget.stillOwnsCurrentContext(core: core), ownsWatchedRelease,
                   choice == continuityChoice, hasNextEpisode,
                   WatchedRelease.isSuccessor(key.episode, after: meta.videoId,
-                                             in: allEpisodes.map { ($0.id, $0.season, $0.episode) },
+                                             route: automaticEpisodeRoute,
                                              releaseDate: automaticReleaseDate(key.episode)),
                   owner.watchedRelease(choice)?.admitsPrepared(held.stream, url: key.source, base: held.addonBase) == true,
                   !PlaybackTitleQueue.shared.ownsActive(playbackQueueToken, meta: meta),
@@ -15501,7 +15546,8 @@ struct TVPlayerView: View {
         guard let mpv = coordinator.player as? MPVMetalViewController, mpv.bingePrefetchCanArm,
               BingePrefetchConfig.isEnabled(platform: .current, feature: { RemoteConfig.snapshot.isFeatureOn($0, default: $1) }),
               PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: position, duration: duration),
-              hasNextEpisode, let pre = preloaded, warmedID == pre.episodeID, episodeHasAired(pre.episodeID),
+              hasNextEpisode, let pre = preloaded, automaticEpisodeRoute.target == pre.episodeID,
+              warmedID == pre.episodeID, episodeHasAired(pre.episodeID),
               pre.selection.speculativeURL == pre.url,
               preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice else { return }
         let target = NextEpisodePreloadPolicy.Target(episodeID: pre.episodeID, generation: preloadGeneration)
@@ -15552,6 +15598,7 @@ struct TVPlayerView: View {
     /// local links and raw torrents, and when the last warm or capture is under two minutes old.
     private func refreshPreparedTransportIfDue() {
         guard let pre = preloaded, !pre.transportRefreshed, warmedID == pre.episodeID,
+              automaticEpisodeRoute.target == pre.episodeID,
               pre.selection.speculativeURL == pre.url,
               PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: currentTime, duration: duration),
               RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
@@ -17415,7 +17462,7 @@ struct TVPlayerView: View {
         case "still-watching.stop": stopStillWatching()
         case "up-next.play":
             guard controlsHidden, upNextRemaining != nil || isCreditsUpNext else { return }
-            requestManualEpisodeNavigation(.next)
+            playDisplayedNextEpisode()
         case "up-next.credits":
             guard controlsHidden, upNextRemaining != nil || isCreditsUpNext else { return }
             watchCredits()

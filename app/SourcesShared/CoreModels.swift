@@ -825,6 +825,8 @@ struct CoreMetaDetails: Decodable, Sendable {
         return best ?? first
     }
 
+    var selectedEpisodeProvider: String? { preferredMetadata?.entry.request.base }
+
     var selectedMetaID: String? { selected?.metaPath.id }
 
     /// A direct resume can time out while the shared slot still displays a different request.
@@ -1333,6 +1335,68 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
     let thumbnail: String?
     let season: Int?
     let episode: Int?
+
+    /// Retain the provider's veto without keeping raw metadata or suppressing manual playback.
+    enum LabelScope: Equatable, Sendable {
+        case ordinary, series(String), refused
+
+        func allows(_ seriesID: String) -> Bool {
+            self == .ordinary || self == .series(seriesID)
+        }
+    }
+    let labelScope: LabelScope
+
+    init(id: String, title: String?, released: String?, overview: String?, thumbnail: String?, season: Int?, episode: Int?) {
+        self.id = id
+        self.title = title
+        self.released = released
+        self.overview = overview
+        self.thumbnail = thumbnail
+        self.season = season
+        self.episode = episode
+        self.labelScope = .ordinary
+    }
+
+    private enum Field: String, CodingKey {
+        case id, title, released, overview, thumbnail, season, episode, type, behaviorHints
+        case metaId, seriesId, parentId, videoId, isReleased, isSpecial, special, isTrailer, partId, partNumber
+        case live, isLive, scheduled, isScheduled, hasScheduledVideos
+    }
+
+    init(from decoder: Decoder) throws {
+        let row = try decoder.container(keyedBy: Field.self)
+        id = try row.decode(String.self, forKey: .id)
+        title = try row.decodeIfPresent(String.self, forKey: .title)
+        released = try row.decodeIfPresent(String.self, forKey: .released)
+        overview = try row.decodeIfPresent(String.self, forKey: .overview)
+        thumbnail = try row.decodeIfPresent(String.self, forKey: .thumbnail)
+        season = try row.decodeIfPresent(Int.self, forKey: .season)
+        episode = try row.decodeIfPresent(Int.self, forKey: .episode)
+        labelScope = (try? Self.scope(row, id: id)) ?? .refused
+    }
+
+    private static func scope(_ row: KeyedDecodingContainer<Field>, id: String) throws -> LabelScope {
+        var parent: String?
+        if let type = try row.decodeIfPresent(String.self, forKey: .type), type.lowercased() != "episode" { return .refused }
+        var sources = [row]
+        if row.contains(.behaviorHints), try !row.decodeNil(forKey: .behaviorHints) {
+            sources.append(try row.nestedContainer(keyedBy: Field.self, forKey: .behaviorHints))
+        }
+        for source in sources {
+            for field: Field in [.live, .isLive, .scheduled, .isScheduled, .hasScheduledVideos,
+                                 .isSpecial, .special, .isTrailer, .partId, .partNumber] {
+                if try source.decodeIfPresent(Bool.self, forKey: field) == true { return .refused }
+            }
+            if try source.decodeIfPresent(Bool.self, forKey: .isReleased) == false { return .refused }
+            if let video = try source.decodeIfPresent(String.self, forKey: .videoId), video != id { return .refused }
+            for field: Field in [.seriesId, .parentId, .metaId] {
+                guard let value = try source.decodeIfPresent(String.self, forKey: field) else { continue }
+                if let parent, parent != value { return .refused }
+                parent = value
+            }
+        }
+        return parent.map(LabelScope.series) ?? .ordinary
+    }
 
     /// Display helpers used by the player's episode list and Prev/Next buttons.
     ///

@@ -1,0 +1,22 @@
+<resources>
+    <string name="whole_episode_title">Recaps and filler</string>
+    <string name="whole_episode_guide">Label whole episodes on a series page. Hide labelled episodes from lists or omit them from automatic Up Next. You can always reveal and play them. Skipping never marks an episode as watched. These choices apply to this profile on this device.</string>
+    <string name="whole_episode_reveal">Show all episodes</string>
+    <string name="whole_episode_hide_again">Hide labelled episodes again</string>
+    <string name="whole_episode_label">Label episode</string>
+    <string name="whole_episode_recap">Recap</string>
+    <string name="whole_episode_filler">Filler</string>
+    <string name="whole_episode_unlabelled">No label</string>
+    <string name="whole_episode_number">Season %1$d · Episode %2$d</string>
+    <string name="whole_episode_exact">Only label a full recap or filler episode. Leave an episode with story scenes unlabelled, even if it opens with a recap.</string>
+    <string name="whole_episode_hide">%1$s · Hide from lists</string>
+    <string name="whole_episode_omit">%1$s · Omit from automatic Up Next</string>
+    <string name="whole_episode_clear">Clear labels for this series</string>
+    <string name="whole_episode_reset">Reset choices and all labels</string>
+    <string name="whole_episode_clear_confirm">Remove all labels for this series on this profile and device? Other series and viewing history will stay the same.</string>
+    <string name="whole_episode_reset_confirm">Remove all episode labels for this profile on this device and restore the default of showing and playing all episodes? Viewing history will stay the same.</string>
+    <string name="whole_episode_error">Couldn’t save these choices. Close and try again.</string>
+    <string name="whole_episode_remove">Remove</string>
+    <string name="whole_episode_save">Save</string>
+    <string name="whole_episode_read_error">Couldn’t read the local episode choices. All episodes are shown.</string>
+</resources>

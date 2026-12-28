@@ -74,6 +74,7 @@ writeFileSync(`${process.argv[2]}/ProductionTVEpisodeFocus.swift`, `import Found
     var videos: [CoreVideo] = []
     var orderedEpisodes: [CoreVideo] = []
     var episodeIDs: [String] = []
+    var hiddenEpisodeIDs: Set<String> = []
     var eligibleEpisodeIDs: Set<String> = []
     var selectedEpisodes: [CoreVideo] = []
     var episodeNavigation = EpisodeNavigator()

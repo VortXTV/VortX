@@ -842,6 +842,8 @@ fun TvApp(
                 }
             }
             val queueMount = remember(playable) { pendingQueuePlay?.takeIf { pendingQueueAccepted && it.ownsMount(playable) } }
+            com.vortx.android.ui.episodes.BindEpisodeAdvance(playerVm, partyRoom,
+                queueMount != null || !visibleQueueState?.entries.isNullOrEmpty(), historyIdentity.playable.watchPartyVideoId)
             DisposableEffect(queueMount) { onDispose { queueMount?.retireMount() } }
             PlayerScreen(
                 watchPartyRoom = partyRoom,
@@ -1038,12 +1040,13 @@ fun TvApp(
                     val vm = playerVm
                     if (launchedPlayerPrincipal != currentPlayerPrincipal || launchedPlayerViewModel !== playerVm) {
                         exitPlayer()
-                    } else if (!advancingEpisode && vm != null && vm.nextEpisode() != null) {
-                        // The accepted episode switch claims or retires the matching preparation.
-                        retryingSource = false
-                        episodeHandoffRequest = PlayerEpisodeHandoffRequest(++episodeHandoffSequence, requireNotNull(vm.nextEpisode()), automatic = true)
                     } else if (!advancingEpisode && episodeHandoffRequest == null) {
-                        exitPlayer()
+                        val next = vm?.nextEpisode()
+                        if (next != null) {
+                            // The accepted episode switch claims or retires the matching preparation.
+                            retryingSource = false
+                            episodeHandoffRequest = PlayerEpisodeHandoffRequest(++episodeHandoffSequence, next, automatic = true)
+                        } else exitPlayer()
                     }
                 },
                 onSourceFailed = if (playerVm != null && playerVm === launchedPlayerViewModel && !advancingEpisode && BadSourceAutoRetrySetting.isEnabled(appContext)) {
