@@ -179,7 +179,7 @@ internal fun mapMedia3Tracks(tracks: Tracks, serverFile: Boolean): MappedTracks 
 /// negotiates Atmos/E-AC3-JOC/TrueHD passthrough against the device's AudioCapabilities. That is exactly
 /// why the router sends DV/Atmos here.
 @UnstableApi
-class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer, CaptionReadingSource, SceneOutput, PlaybackMeterSource {
+class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer, CaptionReadingSource, SceneOutput, PlaybackMeterSource, PictureRenderer {
 
     private val appContext = context.applicationContext
 
@@ -910,6 +910,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
                      conversion: JellyfinVideoRoute? = null) {
         if (subtitleReleased || originalPlaybackOwner?.isActive != true) return
         if (conversion != null && (playable.playbackLease as? MediaServerPlayback)?.ownsConversion(conversion) != true) return
+        pictureShade.clear()
         sceneSound.release()
         sceneMask = null
         replayCaption.end()
@@ -1204,6 +1205,15 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
 
     private fun canControlPlayback() = originalPlaybackOwner?.isActive == true &&
         !serverInterrupted && lastPlayable?.serverAccessEnded() != true
+
+    private val pictureShade = PictureShade()
+    override val nativePictureColour = false
+    override fun setPictureValues(load: Long, first: Int, second: Int, third: Int): Boolean {
+        if (subtitleReleased || Looper.myLooper() !== player.applicationLooper || load != state.value.seekLoad) return false
+        val values = PictureValues(first, second, third)
+        if (values != PictureValues() && !canReplay(load)) return false
+        return pictureShade.show(playerView?.videoSurfaceView, values)
+    }
 
     override fun canReplay(load: Long): Boolean = !subtitleReleased && Looper.myLooper() === player.applicationLooper &&
         canControlPlayback() && load == state.value.seekLoad && embeddedReferenceLoad != null &&
@@ -2075,28 +2085,29 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         return VideoFrameProfile(v.frameRate.toDouble(), v.width.coerceAtLeast(0), v.height.coerceAtLeast(0))
     }
 
-    /// Community-trickplay frame grab: a DOCUMENTED no-op on this engine, overridden explicitly rather
-    /// than inherited so the gap is visible at the call site instead of hidden behind a default. Same
-    /// shape as this engine's other honest no-ops ([setAudioDelay], [setAudioOutputMode]).
-    ///
-    /// WHY it cannot be implemented here. This engine renders through a Media3 [PlayerView] in
-    /// SURFACE_TYPE_SURFACE_VIEW mode (see [VideoSurface]). A `SurfaceView`'s buffers belong to the system
-    /// compositor and are never mapped into the app's address space, so there is no supported way to read
-    /// the rendered frame back; Media3 exposes no pixel-readback API either
-    /// (`setVideoFrameMetadataListener` delivers timing metadata, not pixels). The ONLY in-process
-    /// readback route is hosting the video on a `TextureView` and calling `getBitmap()`, and that is
-    /// exactly what [VideoSurface] rules out: SurfaceView is required for the HDR/Dolby Vision
-    /// passthrough this engine exists to provide. Trading the DV mandate for the trickplay mandate is not
-    /// a trade this seam is allowed to make, so this returns null and the title stays a fetch-only
-    /// consumer of the community pool.
-    ///
-    /// CONSEQUENCE, stated plainly: on Android, community trickplay CONTRIBUTES only from the libmpv
-    /// engine. Since [PlayerEngineRouter] sends Dolby Vision + Atmos streams here, those titles fetch and
-    /// serve community previews but never contribute their own. Closing this needs an out-of-band grab
-    /// (a second, capture-only decode of the source via `MediaMetadataRetriever`) that never touches the
-    /// DV render path; that is a separate piece of work with its own bandwidth cost to weigh, not
-    /// something to smuggle in behind this seam.
-    override suspend fun captureFrameJpeg(maxWidth: Int): ByteArray? = null
+    /** Read only an identified, unprotected SDR frame from the current video surface. */
+    override suspend fun captureFrameJpeg(maxWidth: Int): ByteArray? {
+        val load = state.value.seekLoad
+        val revision = state.value.seekRevision
+        if (!canReplay(load) || !player.isPlaying) return null
+        val playable = lastPlayable ?: return null
+        if (playable.privateSession != null || playable.isLive || playable.isTrailer) return null
+        val video = player.videoFormat ?: return null
+        val item = player.currentMediaItem?.localConfiguration ?: return null
+        val size = surfacePreviewSize(video.width, video.height, maxWidth,
+            clear = video.cryptoType == C.CRYPTO_TYPE_NONE && video.drmInitData == null && item.drmConfiguration == null,
+            sdr = videoInputRange(video) == PlaybackDynamicRange.SDR &&
+                video.colorInfo?.colorSpace != C.COLOR_SPACE_BT2020 && video.colorInfo?.hdrStaticInfo == null,
+            dolbyVision = playable.isDolbyVision || dolbyVisionCodec(video.codecs) != null ||
+                state.value.metadata.dolbyVision != null,
+        ) ?: return null
+        val surface = playerView?.videoSurfaceView as? SurfaceView ?: return null
+        return surface.copyVideoPreview(size, mainHandler) {
+            canReplay(load) && lastPlayable === playable && state.value.seekRevision == revision &&
+                playerView?.videoSurfaceView === surface && player.isPlaying && player.videoFormat == video &&
+                player.currentMediaItem?.localConfiguration?.tag === item.tag && state.value.metadata.dolbyVision == null
+        }
+    }
 
     override fun onEnterBackground() {
         gain.invalidate()
@@ -2107,6 +2118,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     override fun onEnterForeground() { /* resume is the chrome's choice; keep paused-on-return conservative */ }
 
     override fun release() {
+        pictureShade.clear()
         sceneSound.release()
         sceneMask = null
         compatibleVideo?.close()
@@ -2185,7 +2197,10 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
                 val native = (0 until host.childCount).map { host.getChildAt(it) }.filterIsInstance<PlayerView>().singleOrNull()
                 native?.subtitleView?.removeOnLayoutChangeListener(captionLayout)
                 native?.player = null
-                if (playerView === native) playerView = null
+                if (playerView === native) {
+                    pictureShade.clear()
+                    playerView = null
+                }
                 val captions = (0 until host.childCount).map { host.getChildAt(it) }.filterIsInstance<SubtitleView>().singleOrNull()
                 captions?.removeOnLayoutChangeListener(captionLayout)
                 if (ownedSubtitleView === captions) {

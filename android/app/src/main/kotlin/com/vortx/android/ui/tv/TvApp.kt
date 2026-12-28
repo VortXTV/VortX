@@ -1558,7 +1558,7 @@ internal class TvPlaybackHistorySession(
     private val ownerToken: ContinueWatchingOwner?,
 ) {
     private val handle = if (historyIdentity.playable.isTrailer) null else playbackSessions.newHandle()
-        .takeIf { historyIdentity.playable.privateSession == null }
+        .takeIf { historyIdentity.playable.privateSession == null && !historyIdentity.playable.isLive }
 
     /// The immutable playback identity captured at construction (the TV port of Apple binding the
     /// launch `PlaybackMeta` once). Begin hands exactly this context to the repository, so later

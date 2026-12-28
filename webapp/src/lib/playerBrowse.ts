@@ -25,6 +25,7 @@ export interface PlayerBrowse {
   episode?: Video;
   shuffle?: EpisodeShuffle;
   seasonFiles?: SeasonSubtitles;
+  timingAllowed?: () => boolean;
   current: () => boolean;
   compatibleOnly?: boolean;
   sources: (address?: string, compatibleOnly?: boolean) => BrowseSource[];

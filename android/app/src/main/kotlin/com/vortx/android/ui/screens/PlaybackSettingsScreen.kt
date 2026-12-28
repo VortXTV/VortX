@@ -86,7 +86,7 @@ import com.vortx.android.trailer.PreviewFocal
 import com.vortx.android.trailer.PreviewFraming
 import com.vortx.android.trailer.TrailerAutoplay
 import com.vortx.android.trailer.TrailerAutoplayOrder
-import com.vortx.android.trickplay.CommunityTrickplay
+import com.vortx.android.player.PreviewDensity
 import com.vortx.android.trickplay.PreviewSharing
 import com.vortx.android.ui.tv.TvActivity
 import com.vortx.android.ui.components.Chip
@@ -192,10 +192,10 @@ fun PlaybackSettingsScreen(
     var showClock by remember { mutableStateOf(PlayerTimeLabelSettings.showClock(appContext)) }
     var holdSpeed by remember { mutableStateOf(PlayerTimeLabelSettings.holdSpeed(appContext)) }
     var stillWatchingAfter by remember { mutableStateOf(StillWatchingSettings.afterEpisodes(appContext)) }
-    var communityScrub by remember { mutableStateOf(CommunityTrickplay.isEnabled(appContext)) }
     val previewSharing = remember(viewer, roster) {
         TrackViewer.current(appContext as? VortXApplication)?.let { PreviewSharing(appContext, it) }
     }
+    var seekPreviews by remember(previewSharing) { mutableStateOf(previewSharing?.previews()) }
     var sharePreviews by remember(previewSharing) { mutableStateOf(previewSharing?.enabled() == true) }
     var communityPool by remember { mutableStateOf(MoatConsent.contributeAndConsume(appContext)) }
 
@@ -523,18 +523,19 @@ fun PlaybackSettingsScreen(
                         communityPool = MoatConsent.contributeAndConsume(appContext)
                     },
                 )
-                ToggleRow(
-                    label = "Community scrub previews",
-                    detail = stringResource(R.string.community_scrub_preview_sharing),
-                    checked = communityScrub,
-                    onCheckedChange = {
-                        communityScrub = it
-                        CommunityTrickplay.setEnabled(appContext, it)
-                    },
-                )
                 if (previewSharing != null) {
                     ToggleRow(
-                        label = "Contribute scrub previews",
+                        label = stringResource(R.string.picture_preview_density),
+                        detail = stringResource(R.string.community_scrub_preview_sharing),
+                        checked = seekPreviews?.density?.let { it != PreviewDensity.OFF } == true,
+                        onCheckedChange = { show ->
+                            val density = if (show) PreviewDensity.STANDARD else PreviewDensity.OFF
+                            previewSharing.setPreviews(previewSharing.previews().copy(density = density))
+                            seekPreviews = previewSharing.previews()
+                        },
+                    )
+                    ToggleRow(
+                        label = stringResource(R.string.picture_preview_contribute),
                         detail = stringResource(R.string.community_scrub_preview_contribution),
                         checked = sharePreviews,
                         onCheckedChange = {

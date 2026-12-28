@@ -92,6 +92,7 @@ internal class LiveHudView(
     val recents: List<LiveBackupChoice>, val saved: LiveStationTuning, private val installed: AddonManagementSnapshot,
 ) {
     fun current() = route.current(playable) && installed.publishIfCurrent {} && route.current(playable)
+    fun retained() = route.retained() && installed.publishIfCurrent {} && route.retained()
     fun programme(now: Long) = playable.liveProgramme?.hudPreview(station, playable, now)
     fun save(choice: LiveStationTuning) = current() && route.save(this, choice)
 }
@@ -105,11 +106,16 @@ internal class LiveHudRoute(
     private val open: (LiveChannelVisit) -> Unit,
 ) {
     private val selected = visit.station.channel
-    private val owner = visit.owner
+    val owner = visit.owner
     private val visible = board.byKey[selected.key]?.channel
 
     val historyEnabled get() = original.historyEnabled
     val canRemember get() = historyEnabled && entryRevision == original.historyRevision
+
+    // On exit the player may already be gone. The viewer, locks and installation must still
+    // authorize the completed intervals before the last local checkpoint can be retained.
+    fun retained() = canRemember && access() && visit.current() && live.historyCurrent(original) &&
+        live.layoutCurrent(original, owner) && live.liveLocks?.read(owner.accountSlot)?.rules === board.locks
 
     fun setHistory(view: LiveHudView, enabled: Boolean) =
         view.route === this && view.current() && live.setChannelHistory(original, owner, enabled) { current(view.playable) }

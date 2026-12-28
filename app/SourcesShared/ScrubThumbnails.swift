@@ -139,6 +139,92 @@ final class ScrubThumbnailsStore: ObservableObject {
     @Published private(set) var previewState: PreviewState = .hidden
 
     private var localCacheKey: String?
+    private var viewer: SeekPreviewViewer?
+    private var options = SeekPreviewOptions(density: .off)
+    private var visit: SeekPreviewVisit?
+    private var captureBudget = SeekPreviewBudget()
+    private var captureCurrent: (() -> Bool)?
+    private var hostedAttempts = 0
+
+    var enabled: Bool { viewer != nil && options.density != .off }
+    var captureInterval: Double {
+        options.density.interval(defaultSeconds: RemoteConfig.snapshot.captureIntervalSecs) ?? 60
+    }
+
+    /// Account, restriction and opt-out transitions abandon pending work without
+    /// turning retirement into a new upload. The per-visit budget never resets here.
+    @discardableResult
+    func bind(_ next: SeekPreviewViewer?) -> Bool {
+        let preferences = next?.options ?? .init(density: .off)
+        guard viewer != next || options != preferences else { return false }
+        clear()
+        retireHostedPreview()
+        captureCurrent = nil
+        if next != viewer || preferences.density == .off {
+            viewer = nil
+            uploadTask?.cancel()
+            for snapshot in deferredUploadSnapshots.values { snapshot.durable?.cancel() }
+            deferredUploadSnapshots.removeAll()
+            configure(localCacheKey: nil)
+        }
+        viewer = next
+        options = preferences
+        return true
+    }
+
+    /// Exact identified files can reuse this viewer's previous session on the
+    /// same measured timeline. Unidentified files get a fresh, load-only key.
+    private func accept(_ next: SeekPreviewVisit, time: Double) -> Bool {
+        guard enabled, let localCacheKey, viewer == next.owner.viewer, options == next.options,
+              next.window.permits(time),
+              captureDurations.duration(for: next.owner.source) == next.window.duration else { return false }
+        if visit?.owner != next.owner || visit?.edition != next.edition || visit?.window.duration != next.window.duration {
+            clear()
+            retireHostedPreview()
+            cancelDurableCaptureSet()
+            captureCurrent = nil
+            sessionFrames = []
+            hostedAttempts = 0
+            let file = next.edition?.localFingerprint ?? UUID().uuidString
+            let identity = [next.owner.viewer.viewer.stamp, localCacheKey, file, String(next.window.duration.bitPattern)]
+                .map { String($0.utf8.count) + ":" + $0 }.joined()
+            scopedFrameKey = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        visit = next
+        return true
+    }
+
+    func beginCapture(at time: Double, visit: SeekPreviewVisit, current: @escaping () -> Bool) -> Bool {
+        guard accept(visit, time: time), visit.window.permitsCapture(at: time),
+              captureBudget.begin(now: ProcessInfo.processInfo.systemUptime, interval: captureInterval) else { return false }
+        captureCurrent = current
+        return true
+    }
+
+    func cancelCapture() { captureCurrent = nil }
+
+    func requestPreview(at time: Double, visit: SeekPreviewVisit?,
+                        current: @escaping @MainActor () -> SeekPreviewVisit?, show: @escaping @MainActor () -> Void) {
+        guard let visit, accept(visit, time: time) else { clear(); return }
+        schedulePreview(time: time, in: visit.window, delay: options.delayMilliseconds,
+                        current: { current() == visit }) { [weak self] in
+            guard let self else { return }
+            self.stopPendingPreview = { [weak self] in self?.stopRequests() }
+            show()
+        }
+    }
+
+    /// A completed sheet is reusable for a new position. In-flight work belongs
+    /// only to the request which started it and never migrates with the thumb.
+    private func stopRequests() {
+        if hostedTask != nil {
+            hostedTask?.cancel()
+            hostedTask = nil
+            hostedClaim = nil
+            hostedObserver = nil
+        }
+    }
+
     private var hostedClaim: HostedScrubClaim?
     private var hostedTask: Task<Void, Never>?
     private var hostedSheet: HostedScrubPreview.Sheet?
@@ -160,25 +246,14 @@ final class ScrubThumbnailsStore: ObservableObject {
     private var durableProgressiveSelectionAttempted = false
     private var durableFinalSelectionAttempted = false
 
-    // MARK: Community trickplay (shared across users; 100% fail-soft -> local capture)
+    // MARK: Consented community contributions
 
-    /// The downloaded community sheet, when this title had one. While present, `show(time:)` serves a crop
-    /// from it instead of the local cache, so a title brand-new to this device shows previews immediately.
-    private var communitySheet: CommunityTrickplay.Sheet?
-    /// True when the L1 community fetch returned a set (used to serve it while scrubbing).
-    private var communityAlreadyExists = false
-    /// Frame count of the community set the L1 fetch returned (0 = none). We only UPLOAD when our own capture
-    /// is strictly fuller than this, so a thin community set gets improved (keep-fuller) while a full one is
-    /// not needlessly re-POSTed. The worker also keep-fuller-merges as a race safety net.
-    private var communityExistingFrameCount = 0
-    /// The fixed, redacted reason for the latest settled community miss. It is diagnostic state only: local
-    /// capture and nearest-frame fallback selection must remain exactly independent of its category.
-    @Published private(set) var communityUnavailableReason: CommunityTrickplay.FetchUnavailableReason?
-    private enum CommunityRemotePhase { case idle, loading, settled }
-    private var communityRemotePhase = CommunityRemotePhase.idle
-    private var communityFetchTask: Task<Void, Never>?; private var communityFetchEpoch: UInt64 = 0
-    private var communityFetchPolicy = TrickplayCommunityFetchPolicy()
-    private var communityFetchKey: String?; private var activeScrubTime: Double?; private var pendingLocalReadToken: Int?
+    // The shared key has a title and a duration bucket, but no edition or
+    // exact timeline. It may route contributions, never authorize a preview.
+    // Keep-fuller admission uses the count acknowledged on this device.
+    private var communityExistingFrameCount: Int { uploadPolicy.progressiveStoredFrameCount ?? 0 }
+    private var activeScrubTime: Double?
+    private var pendingLocalReadToken: Int?
     private var pendingLocalReadLease: TrickplayLocalReadLease?
     /// The shareable identity for the current title, set by `configureCommunity`. nil for ad-hoc plays.
     private var communityKey: String?
@@ -217,22 +292,17 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// Low-rate playback telemetry reads this to correlate frame drops with a community-sheet build/upload.
     /// It exposes only activity, never task ownership or mutable policy state.
     var isCommunityUploadInFlight: Bool { uploadTask != nil }
-    /// Capture cadence the local pipeline records at (~every 10s); also the sheet/vtt tile interval. Sourced
-    /// from the RemoteConfig `trickplay.captureIntervalSecs` dial (clamped 2..60), so the owner can tune
-    /// coverage density with no app update. Baked default 10 == the shipping value; a null/out-of-range remote
-    /// value keeps 10. Read once at use; the value is stable for a playback session.
-    private static var captureInterval: Double { Double(RemoteConfig.snapshot.captureIntervalSecs) }
     /// Ordinary spacing represented by the currently retained timeline. Whole-session retention may make this
     /// coarser than the capture dial; coverage admission and uploaded metadata must describe that coarser cadence.
     private var sessionNominalInterval: Double {
         TrickplayTimeline.nominalCadence(
             captureTimes: sessionFrames.map(\.time),
-            fallbackInterval: Self.captureInterval
+            fallbackInterval: captureInterval
         )
     }
 
-    /// A provisional metadata duration is enough to look up a community sheet
-    /// and retain local capture frames, but never enough to publish one. The
+    /// A provisional metadata duration is enough to retain local capture
+    /// frames, but never enough to publish one. The
     /// server key includes a duration bucket, so admitting a POST before the
     /// engine reports the real duration can permanently poison a neighbouring
     /// title's bucket.
@@ -240,6 +310,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         // The shared pool is give-to-get. Keep the master consent explicit at
         // admission as well as at CommunityTrickplay's final POST boundary.
         guard MoatConsent.contributeAndConsume else { return false }
+        guard enabled, viewer == SeekPreviewViewer.current() else { return false }
         return TrickplayCommunityUploadEligibilityPolicy.permitsUpload(
             communityEnabled: CommunityTrickplay.isEnabled,
             hasRealDuration: hasRealDuration
@@ -248,7 +319,6 @@ final class ScrubThumbnailsStore: ObservableObject {
 
     deinit {
         pendingLocalReadLease?.cancel()
-        communityFetchTask?.cancel()
         hostedTask?.cancel()
         durableCaptureSet?.lease.cancel()
         durableSelectionLease?.cancel()
@@ -260,60 +330,38 @@ final class ScrubThumbnailsStore: ObservableObject {
         pendingLocalReadLease = nil
     }
 
-    private func cancelCommunityFetch() {
-        communityFetchEpoch &+= 1; communityFetchTask?.cancel(); communityFetchTask = nil; communityFetchKey = nil
-        communityFetchPolicy.reset()
-    }
-
     func configure(localCacheKey: String?) {
         guard TrickplayCaptureSessionPolicy.transition(
             from: self.localCacheKey,
             to: localCacheKey
         ) == .reset else { return }
+        clear()
+        captureCurrent = nil
+        visit = nil
+        scopedFrameKey = nil
         retireHostedPreview()
         cancelPendingLocalRead()
         retireCommunityUploadIfNeeded()
         cancelDurableCaptureSet()
-        _ = communityIdentityGeneration.advance()
-        cancelCommunityFetch()
         showToken &+= 1
         self.localCacheKey = localCacheKey
         image = nil
         previewState = .hidden; activeScrubTime = nil; pendingLocalReadToken = nil
-        // A new stable media or episode timeline: drop the prior community sheet and session frames.
-        communitySheet = nil
-        communityAlreadyExists = false
-        communityExistingFrameCount = 0
-        communityUnavailableReason = nil
-        communityRemotePhase = .idle
         communityKey = nil
-        communityResolveTriedFor = nil
         hasRealDuration = false
         sessionFrames = []
     }
 
-    /// Plumb the shareable identity + kick off the L1 community fetch. Call EARLY with a provisional duration
-    /// derived from `meta.runtime` (so capture can begin at the first positive `timePos`, since a debrid MKV
-    /// may never deliver mpv's `duration` event), then AGAIN with `isRealDuration: true` once the real mpv
-    /// duration arrives. The provisional call keys + fetches but never uploads; the real call re-keys if the
-    /// duration bucket changed and flips `hasRealDuration` so uploads can begin. Fully fail-soft.
+    /// A provisional title can hold contribution frames until real timing arrives.
+    /// Use only mappings already on this device. Scrubbing never looks up a title.
     func configureCommunity(imdbId rawImdbId: String?, season: Int?, episode: Int?, duration: Double,
                             isRealDuration: Bool = true, enabled: Bool = CommunityTrickplay.isEnabled) {
-        // TMDB-keyed play (our hub/TMDB catalogs key with `tmdb:…`, not `tt…`): resolve to the IMDb identity
-        // so these plays contribute + fetch like any Cinemeta play. THE root cause of an account that never
-        // fed the pool from any device: every hub-launched play carried a tmdb id and was dropped below. A
-        // cached mapping proceeds inline; a miss kicks ONE async resolve and re-enters with the tt id (the
-        // chrome re-calls this every tick anyway, so the cache also catches the next call).
+        guard self.enabled else { return }
         var imdbId = rawImdbId
         if enabled, CommunityTrickplay.isEnabled,
            let raw = rawImdbId, raw.lowercased().hasPrefix("tmdb") {
-            if let tt = CommunityTrickplay.cachedIMDbID(for: raw) {
-                imdbId = tt
-            } else {
-                resolveCommunityIdentity(rawId: raw, season: season, episode: episode,
-                                         duration: duration, isRealDuration: isRealDuration)
-                return
-            }
+            guard let tt = CommunityTrickplay.cachedIMDbID(for: raw) else { return }
+            imdbId = tt
         }
         guard enabled, CommunityTrickplay.isEnabled, let imdbId, duration > 0,
               let key = CommunityTrickplay.contentKey(imdbId: imdbId, season: season, episode: episode, duration: duration)
@@ -338,130 +386,24 @@ final class ScrubThumbnailsStore: ObservableObject {
             // Repeated 2–4 Hz clock configuration is not new evidence. Checking on every tick caused
             // thousands of identical skip logs and work even when no additional frame was captured.
             if durationBecameReal { maybeUploadProgressively() }
-            startCommunityFetchIfNeeded(key: key)
             return
         }
         if communityKey != nil, !isRealDuration { return }   // keep the provisional key until the real one lands
         let rekeying = communityKey != nil
-        if rekeying { cancelCommunityFetch() }
         VXProbe.log("tp", "community \(rekeying ? "re-keyed" : "keyed"): \(VXProbeRedaction.identityToken(key)) (imdb=\(VXProbeRedaction.identityToken(imdbId)) real=\(isRealDuration ? "yes" : "no"))")
         communityKey = key
         communityImdb = imdbId
         communitySeason = season
         communityEpisode = episode
         communityDurationBucket = CommunityTrickplay.durationBucket(duration)
-        // A community duration-bucket re-key is separate from the stable local media identity above. It
-        // invalidates only the fetched sheet; captured session frames remain valid because they are time-indexed.
-        if rekeying {
-            communitySheet = nil
-            communityAlreadyExists = false
-            communityExistingFrameCount = 0
-            communityUnavailableReason = nil
-        }
         uploadPolicy.reset(for: key)
-        startCommunityFetchIfNeeded(key: key)
-        if rekeying, hostedFrameToken != showToken { refreshActivePreview() }
         // A bucket-changing real-duration re-key preserves session frames. They
         // are now attributable to this exact bucket and may be admitted once.
         if hasRealDuration { maybeUploadProgressively() }
     }
 
-    private func startCommunityFetchIfNeeded(key: String) {
-        guard CommunityTrickplay.isEnabled, communityKey == key,
-              communityFetchPolicy.begin(now: ProcessInfo.processInfo.systemUptime) else { return }
-        communityFetchEpoch &+= 1
-        let fetchEpoch = communityFetchEpoch
-        communityRemotePhase = .loading
-        if image == nil { previewState = activeScrubTime == nil ? .hidden : .loading }
-        communityFetchKey = key
-        communityFetchTask = Task { [weak self] in
-            let result = await CommunityTrickplay.fetch(key: key)
-            await MainActor.run {
-                self?.completeCommunityFetch(result, epoch: fetchEpoch, key: key)
-            }
-        }
-    }
-
-    private func completeCommunityFetch(_ result: CommunityTrickplay.FetchResult, epoch: UInt64, key: String) {
-        guard TrickplayFetchClaim.accepts(
-            requestEpoch: epoch, requestKey: key,
-            currentEpoch: communityFetchEpoch, currentKey: communityFetchKey
-        ), communityKey == key else { return }
-        communityFetchTask = nil
-        communityFetchKey = nil
-        let succeeded: Bool
-        if case .hit = result { succeeded = true } else { succeeded = false }
-        communityFetchPolicy.finish(now: ProcessInfo.processInfo.systemUptime, succeeded: succeeded)
-        let receipt: String
-        let diagnosticDetail: String
-        let hit: Bool
-        switch result {
-        case .hit(let sheet):
-            receipt = "hit"
-            diagnosticDetail = "none"
-            hit = true
-            communitySheet = sheet
-            communityAlreadyExists = true
-            communityExistingFrameCount = sheet.frameCount
-            communityUnavailableReason = nil
-        case .unavailable(let reason):
-            receipt = "unavailable"
-            diagnosticDetail = reason.diagnosticCode
-            hit = false
-            communitySheet = nil
-            communityAlreadyExists = false
-            communityExistingFrameCount = 0
-            communityUnavailableReason = reason
-        case .cancelled:
-            receipt = "cancelled"
-            diagnosticDetail = "none"
-            hit = false
-            communityUnavailableReason = nil
-        }
-        VXProbe.log("tp", "community-fetch outcome=\(receipt) detail=\(diagnosticDetail)")
-        if case .cancelled = result {
-            communityRemotePhase = .idle
-            if hostedFrameToken != showToken, image == nil { previewState = .hidden }
-            return
-        }
-        communityRemotePhase = .settled
-        guard hostedFrameToken != showToken else { return }
-        if activeScrubTime == nil { previewState = .hidden }
-        else if pendingLocalReadToken == nil || hit { refreshActivePreview() }
-    }
-
-    /// The raw `tmdb:…` id currently being (or already) resolved, so a burst of per-tick `configureCommunity`
-    /// calls (timePos handler + wall-clock timer) mints exactly ONE network resolve. Deliberately NOT cleared
-    /// on failure: it then marks the id one-shot-failed so the per-tick callers stop re-firing the lookup
-    /// (the session stays local-only, exactly the old behavior). Reset per title in `configure`.
-    private var communityResolveTriedFor: String?
-    /// Captured by async TMDB to IMDb resolution. A first-frame episode re-key advances this
-    /// generation, so an outgoing episode's slow completion cannot configure the incoming episode.
-    private var communityIdentityGeneration = TrickplayIdentityGeneration()
-
-    /// One-shot tmdb->imdb resolve, then re-enter `configureCommunity` with the tt identity. Fail-soft.
-    private func resolveCommunityIdentity(rawId: String, season: Int?, episode: Int?,
-                                          duration: Double, isRealDuration: Bool) {
-        guard communityResolveTriedFor != rawId else { return }
-        communityResolveTriedFor = rawId
-        let identityGeneration = communityIdentityGeneration.value
-        Task { [weak self] in
-            let tt = await CommunityTrickplay.resolveIMDbID(rawId: rawId, seriesHint: season != nil)
-            await MainActor.run {
-                guard let self,
-                      self.communityIdentityGeneration.accepts(identityGeneration) else { return }
-                guard let tt else {
-                    VXProbe.log("tp", "tmdb->imdb resolve FAILED for \(VXProbeRedaction.identityToken(rawId)) (session stays local-only)")
-                    return
-                }
-                self.configureCommunity(imdbId: tt, season: season, episode: episode,
-                                        duration: duration, isRealDuration: isRealDuration)
-            }
-        }
-    }
-
     /// Monotonic token so a slow disk read+decode that resolves after the user has scrubbed on (or after a
-    /// community-sheet / in-memory hit already set a newer frame) is discarded instead of clobbering the
+    /// hosted or in-memory hit already set a newer frame) is discarded instead of clobbering the
     /// current preview with a stale one.
     private var showToken = 0
 
@@ -479,7 +421,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// becomes a retry loop. Remote pixels stay in this store and never enter capture or upload.
     func showPreview(time: Double, current: @escaping @MainActor @Sendable () -> HostedScrubClaim?) {
         guard time.isFinite, time >= 0 else { clear(); return }
-        guard let claim = current(), claim.localKey == localCacheKey,
+        guard previewWindow?.allowsUnseen == true, let claim = current(), claim.localKey == localCacheKey,
               captureDurations.duration(for: claim.source) == claim.preview.duration else {
             retireHostedPreview()
             show(time: time)
@@ -488,6 +430,8 @@ final class ScrubThumbnailsStore: ObservableObject {
         guard time < claim.preview.duration else { show(time: time); return }
         if hostedClaim != claim {
             retireHostedPreview()
+            guard hostedAttempts < 3 else { show(time: time); return }
+            hostedAttempts += 1
             hostedClaim = claim
             hostedObserver = HostedPreviewConsent.shared.$grant.dropFirst().sink { [weak self] _ in
                 self?.retireHostedPreview()
@@ -495,15 +439,16 @@ final class ScrubThumbnailsStore: ObservableObject {
             hostedTask = Task { @MainActor [weak self] in
                 let admitted: @MainActor @Sendable () -> Bool = { [weak self] in
                     guard let self else { return false }
-                    return self.hostedClaim == claim && self.localCacheKey == claim.localKey
+                    return self.previewCurrent?() == true && self.hostedClaim == claim && self.localCacheKey == claim.localKey
                         && self.captureDurations.duration(for: claim.source) == claim.preview.duration
                         && current() == claim
                 }
-                guard let sheet = await claim.preview.fetch(current: admitted), admitted(),
-                      !Task.isCancelled, let self else { return }
+                let sheet = await claim.preview.fetch(current: admitted)
+                guard !Task.isCancelled, let self, admitted(), self.activeScrubTime == time else { return }
+                self.hostedTask = nil
                 self.hostedSheet = sheet
-                if let time = self.activeScrubTime, time < claim.preview.duration {
-                    _ = self.showHostedCrop(at: time)
+                if !self.showHostedCrop(at: time), self.image == nil, self.pendingLocalReadToken == nil {
+                    self.previewState = .unavailable
                 }
             }
         }
@@ -514,31 +459,27 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// Fills only a still-missing preview for an actual scrub. Keep this frame in the
     /// view, outside the durable frame store and the community capture/upload path.
     func showAetherFallback(at time: Double, player: AetherEngineController, current: @escaping () -> Bool) {
-        guard image == nil, activeScrubTime == time else { return }
+        guard image == nil, activeScrubTime == time, permitsApproximation else { return }
         let token = showToken
-        aetherFallbackToken = token
-        aetherPlaceholder = nil
         let needed = { [weak self] in
             guard let self else { return false }
             return showToken == token && activeScrubTime == time
-                && (image == nil || image === aetherPlaceholder) && current()
+                && image == nil && previewCurrent?() != false && current()
         }
         player.requestScrubImage(at: time, current: needed) { [weak self] frame in
             guard let self, needed() else { return }
             cancelPendingLocalRead()
             pendingLocalReadToken = nil
-            aetherPlaceholder = nil
             image = frame
             previewState = .ready
         }
     }
 
-    private var aetherFallbackToken: Int?
-    private weak var aetherPlaceholder: ScrubImage?
     #endif
 
     private func showHostedCrop(at time: Double) -> Bool {
-        guard let crop = hostedSheet?.crop(at: time) else { return false }
+        guard let window = previewWindow, previewCurrent?() == true,
+              let crop = hostedSheet?.crop(at: time, permitting: { window.permits($0, through: $1) }) else { return false }
         cancelPendingLocalRead()
         pendingLocalReadToken = nil
         showToken &+= 1
@@ -553,35 +494,28 @@ final class ScrubThumbnailsStore: ObservableObject {
         return true
     }
 
-    /// Shows the stored frame nearest to `time`. Call while the user is scrubbing. Community sheet first
-    /// (shared), then the per-device local cache.
-    ///
-    /// The synchronous fast paths (community crop + in-memory NSCache hit) assign `image` inline so a warm
-    /// scrub stays instant. A cache MISS used to do a blocking `ioQueue.sync` disk read + JPEG decode ON THE
-    /// MAIN THREAD during scrubbing; that read+decode is now hopped off the main actor and the resolved frame
-    /// is assigned back on the MainActor, gated by `showToken` so a stale late result can't overwrite a newer one.
+    /// A missing hosted cue falls back to this viewer's local captures.
+    /// Disk reads run off the main actor and may publish only to the original request.
     func show(time: Double) {
         guard time.isFinite, time >= 0 else { clear(); return }
-        // Retire queued I/O even when the newest preview resolves from community or memory.
+        // Retire queued I/O even when the newest preview resolves from memory.
         cancelPendingLocalRead()
+        guard previewCurrent?() != false, previewWindow?.permits(time) != false else { clear(); return }
         activeScrubTime = time; showToken &+= 1; pendingLocalReadToken = nil; image = nil
-        if CommunityTrickplay.isEnabled,
-           let sheet = communitySheet, let crop = sheet.crop(at: time) {
-            image = crop; previewState = .ready; return
-        }
-        guard let key = localCacheKey else {
-            if let fallback = nearestCommunityFallback() { image = fallback; previewState = .ready; return }
+        guard let key = scopedFrameKey else {
             previewState = previewStateForRemoteState(); return
         }
         // Only an exact resident bucket can rule out a better frame from an earlier watch on disk.
-        if let cached = Self.localFrameCache.exactMemoryImage(for: key, time: time) {
+        let allowed = previewWindow.map { $0.localBuckets(at: time, seconds: LocalTrickplayFramePolicy.bucketSeconds) }
+        if let bucket = LocalTrickplayFramePolicy.bucketFor(time), allowed?.contains(bucket) != false,
+           let cached = Self.localFrameCache.exactMemoryImage(for: key, time: time) {
             image = cached; previewState = .ready; return
         }
         // Show a warm approximate frame immediately, but continue the off-main lookup. A pair of new
         // captures must not conceal the prior session's fuller disk cache across the whole seek bar.
-        if let placeholder = Self.localFrameCache.memoryImage(for: key, time: time)
+        if let placeholder = Self.localFrameCache.memoryImage(for: key, time: time, allowed: allowed)
             ?? Self.localFrameCache.nearestResidentImage(
-            for: key, time: time, maxRadius: Self.localFrameCache.syncNearestRadius
+            for: key, time: time, maxRadius: Self.localFrameCache.syncNearestRadius, allowed: allowed
         ) {
             image = placeholder; previewState = .ready
         } else {
@@ -592,20 +526,19 @@ final class ScrubThumbnailsStore: ObservableObject {
         let lease = TrickplayLocalReadLease()
         pendingLocalReadLease = lease
         pendingLocalReadToken = token
-        Self.localFrameCache.imageAsync(for: key, time: time, lease: lease) { [weak self] resolved in
+        Self.localFrameCache.imageAsync(for: key, time: time, lease: lease, allowed: allowed) { [weak self] resolved in
             guard let self,
                   self.pendingLocalReadLease === lease,
                   TrickplayPreviewReadGate.accepts(
                       requestToken: token,
                       requestMediaKey: key,
                       currentToken: self.showToken,
-                      currentMediaKey: self.localCacheKey
+                      currentMediaKey: self.scopedFrameKey
                   ), self.pendingLocalReadToken == token else { return }
+            guard self.previewCurrent?() != false else { self.clear(); return }
             self.pendingLocalReadToken = nil
             self.pendingLocalReadLease = nil
-            if resolved == nil, let fallback = self.nearestCommunityFallback() {
-                self.image = fallback; self.previewState = .ready
-            } else if let resolved {
+            if let resolved {
                 self.image = resolved; self.previewState = .ready
             } else if self.image == nil {
                 self.previewState = self.previewStateForRemoteState()
@@ -613,52 +546,54 @@ final class ScrubThumbnailsStore: ObservableObject {
         }
     }
 
-    /// A late sheet or a duration change is not a new seek. Keep the player's frame or
-    /// in-flight request unless this sheet actually covers the requested position.
-    private func refreshActivePreview() {
-        #if VORTX_AETHER_ENGINE
-        if let time = activeScrubTime, aetherFallbackToken == showToken {
-            if CommunityTrickplay.isEnabled, let crop = communitySheet?.crop(at: time) {
-                cancelPendingLocalRead()
-                pendingLocalReadToken = nil
-                showToken &+= 1
-                image = crop
-                previewState = .ready
-            } else if pendingLocalReadToken == nil, image == nil || image === aetherPlaceholder {
-                image = nearestCommunityFallback()
-                previewState = image == nil ? previewStateForRemoteState() : .ready
-            }
-            return
+    private var scopedFrameKey: String?
+    private var previewWindow: SeekPreviewWindow?
+    private var previewCurrent: (@MainActor () -> Bool)?
+    private var stopPendingPreview: (() -> Void)?
+    private let delayGate = SeekPreviewDebounce()
+
+    /// Approximate frames and renderer stills have no provable cue boundaries.
+    private var permitsApproximation: Bool {
+        previewWindow?.allowsUnseen != false && previewWindow?.protected.isEmpty != false
+    }
+
+    func schedulePreview(time: Double, in window: SeekPreviewWindow, delay: Int,
+                         current: @escaping @MainActor () -> Bool, show: @escaping @MainActor () -> Void) {
+        clear()
+        guard window.permits(time), current() else { return }
+        previewWindow = window
+        previewCurrent = current
+        delayGate.schedule(milliseconds: delay) { [weak self] in
+            guard self != nil, current() else { self?.clear(); return }
+            show()
         }
-        #endif
-        if let activeTime = activeScrubTime { show(time: activeTime) }
+    }
+
+    func visibleImage(at time: Double) -> ScrubImage? {
+        guard let image, activeScrubTime == time, previewWindow?.permits(time) == true,
+              previewCurrent?() == true else { return nil }
+        return image
     }
 
     func clear() {
+        delayGate.cancel()
+        previewCurrent = nil
+        previewWindow = nil
+        let stop = stopPendingPreview
+        stopPendingPreview = nil
+        stop?()
         cancelPendingLocalRead()
         showToken &+= 1; activeScrubTime = nil; pendingLocalReadToken = nil; image = nil; previewState = .hidden
     }
 
-    /// Last-resort preview when neither an exact community tile nor a local captured frame covers the scrub
-    /// position: serve the NEAREST community tile so scrubbing shows an approximate frame instead of
-    /// "Previews unavailable". nil only when this title has no downloaded community sheet.
-    private func nearestCommunityFallback() -> ScrubImage? {
-        guard CommunityTrickplay.isEnabled,
-              let sheet = communitySheet, let time = activeScrubTime else { return nil }
-        let nearest = sheet.nearestCrop(at: time)
-        #if VORTX_AETHER_ENGINE
-        if aetherFallbackToken == showToken { aetherPlaceholder = nearest }
-        #endif
-        return nearest
-    }
-
     private func previewStateForRemoteState() -> PreviewState {
-        switch communityRemotePhase { case .idle: return .unavailable; case .loading: return .loading; case .settled: return .unavailable }
+        hostedTask == nil ? .unavailable : .loading
     }
 
     /// The capture queue can decode and sample small tiles before updating the store on the main actor.
     nonisolated static func decodeCapturedFrame(_ data: Data, at time: Double) -> ScrubImage? {
-        guard TrickplayTimeline.milliseconds(time) != nil else { return nil }
+        guard TrickplayTimeline.milliseconds(time) != nil,
+              (1...SeekPreviewBudget.frameBytes).contains(data.count) else { return nil }
         guard let decoded = ScrubImage(data: data) else {
             VXProbe.log("tp", "dropping frame at \(Int(time))s: JPEG decode failed")
             return nil
@@ -688,7 +623,11 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// `decodeCapturedFrame` so only this small tail touches @MainActor state.
     func recordDecodedFrame(_ decoded: ScrubImage, data: Data, at time: Double,
                             captureSource: TrickplayCaptureSource? = nil) {
-        guard let key = localCacheKey, !key.isEmpty, LocalTrickplayFramePolicy.bucketFor(time) != nil else { return }
+        let current = captureCurrent
+        captureCurrent = nil
+        guard current?() == true, let key = scopedFrameKey, captureSource == visit?.owner.source,
+              LocalTrickplayFramePolicy.bucketFor(time) != nil,
+              captureBudget.admit(bytes: data.count, now: ProcessInfo.processInfo.systemUptime) else { return }
         let capture = durableCaptureWrite(source: captureSource)
         Self.localFrameCache.store(image: decoded, data: data, for: key, time: time, capture: capture)
         // Keep a bounded sample spanning the whole observed timeline. Once the current validated fleet maximum
@@ -714,7 +653,9 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// Keep this raw source observation over a media-key commit: a parked incoming episode can report
     /// duration before its first-frame commit. Content association is created only by its accepted capture.
     func observeNativeCaptureDuration(_ seconds: Double, source: TrickplayCaptureSource) {
-        if let claim = hostedClaim, claim.source != source || claim.preview.duration != seconds {
+        if let visit, visit.owner.source != source || visit.window.duration != seconds {
+            clear()
+            captureCurrent = nil
             retireHostedPreview()
         }
         let previous = captureDurations.duration(for: source)
@@ -743,7 +684,7 @@ final class ScrubThumbnailsStore: ObservableObject {
             cancelDurableCaptureSet()
             return nil
         }
-        let interval = Self.captureInterval
+        let interval = captureInterval
         let context = TrickplayCaptureContext(
             setID: durableCaptureSet?.context.setID ?? UUID(), communityKey: key,
             imdb: imdb, season: communitySeason, episode: communityEpisode,
@@ -798,7 +739,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// An invalid/partial/legacy cache falls back to the existing session-only path and stays on disk.
     @discardableResult
     private func startDurableUploadSelection(kind: TrickplayUploadPolicy.Kind) -> Bool {
-        guard permitsCommunityUpload, let mediaKey = localCacheKey, let set = durableCaptureSet,
+        guard permitsCommunityUpload, let mediaKey = scopedFrameKey, let set = durableCaptureSet,
               !set.lease.isCancelled, communityKey == set.context.communityKey,
               !uploadPolicy.isTerminal else { return false }
         if durableSelectionTask != nil {
@@ -833,7 +774,7 @@ final class ScrubThumbnailsStore: ObservableObject {
             durableSelectionTask = nil; durableSelectionID = nil; durableSelectionLease = nil
             durableSelectionNeedsFinal = false
             guard !Task.isCancelled, !lease.isCancelled, permitsCommunityUpload,
-                  localCacheKey == mediaKey, durableCaptureSet?.source == set.source,
+                  scopedFrameKey == mediaKey, durableCaptureSet?.source == set.source,
                   durableCaptureSet?.context == set.context else {
                 if let selected { Self.localFrameCache.releaseExport(selected.snapshot.id) }
                 return
@@ -1313,7 +1254,7 @@ private final class LocalTrickplayFrameCache {
     private enum Operation {
         case store(image: ScrubImage, data: Data, key: String, bucket: Int, time: Double,
                    capture: LocalTrickplayCaptureWrite?)
-        case read(key: String, target: Int, lease: TrickplayLocalReadLease,
+        case read(key: String, target: Int, lease: TrickplayLocalReadLease, allowed: Range<Int>?,
                   completion: @MainActor (ScrubImage?) -> Void)
         case export(key: String, context: TrickplayCaptureContext, lease: TrickplayLocalReadLease,
                     completion: @MainActor @Sendable (LocalTrickplayDurableExport?) -> Void)
@@ -1353,27 +1294,29 @@ private final class LocalTrickplayFrameCache {
     }
 
     /// Approximate in-memory placeholder. The disk lookup still checks for a closer at-or-before frame.
-    func memoryImage(for key: String, time: Double) -> ScrubImage? {
+    func memoryImage(for key: String, time: Double, allowed: Range<Int>? = nil) -> ScrubImage? {
         guard let target = LocalTrickplayFramePolicy.bucketFor(time) else { return nil }
         let minBucket = max(0, target - LocalTrickplayFramePolicy.maxLookbackBuckets)
         for bucket in stride(from: target, through: minBucket, by: -1) {
-            if let cached = memory.object(forKey: memKey(key, bucket)) { return cached.image }
+            if allowed?.contains(bucket) != false, let cached = memory.object(forKey: memKey(key, bucket)) { return cached.image }
         }
         return nil
     }
 
     /// Synchronous bounded warm path. Higher-bucket wins a bidirectional distance tie, as before.
-    func nearestResidentImage(for key: String, time: Double, maxRadius: Int,
+    func nearestResidentImage(for key: String, time: Double, maxRadius: Int, allowed: Range<Int>? = nil,
                               cancellation: TrickplayLocalReadLease? = nil) -> ScrubImage? {
         if cancellation?.isCancelled == true { return nil }
         guard let target = LocalTrickplayFramePolicy.bucketFor(time) else { return nil }
-        if let hit = memory.object(forKey: memKey(key, target)) { return hit.image }
+        if allowed?.contains(target) != false, let hit = memory.object(forKey: memKey(key, target)) { return hit.image }
         var radius = 1
         while radius <= maxRadius {
             if cancellation?.isCancelled == true { return nil }
-            if let hit = memory.object(forKey: memKey(key, target + radius)) { return hit.image }
+            if allowed?.contains(target + radius) != false,
+               let hit = memory.object(forKey: memKey(key, target + radius)) { return hit.image }
             let low = target - radius
-            if low >= 0, let hit = memory.object(forKey: memKey(key, low)) { return hit.image }
+            if low >= 0, allowed?.contains(low) != false,
+               let hit = memory.object(forKey: memKey(key, low)) { return hit.image }
             radius += 1
         }
         return nil
@@ -1417,20 +1360,22 @@ private final class LocalTrickplayFrameCache {
         let key: String
         let lease: TrickplayLocalReadLease
         let snapshot: ResidentSnapshot
+        let allowed: Range<Int>?
         let completion: @MainActor (ScrubImage?) -> Void
 
         init(cache: LocalTrickplayFrameCache, key: String, lease: TrickplayLocalReadLease,
-             snapshot: ResidentSnapshot, completion: @escaping @MainActor (ScrubImage?) -> Void) {
+             snapshot: ResidentSnapshot, allowed: Range<Int>?, completion: @escaping @MainActor (ScrubImage?) -> Void) {
             self.cache = cache; self.key = key; self.lease = lease
-            self.snapshot = snapshot; self.completion = completion
+            self.snapshot = snapshot; self.allowed = allowed; self.completion = completion
         }
 
         func complete(_ result: LocalTrickplayReadResult) {
             guard !lease.isCancelled else { return }
             switch result {
             case .resident(let bucket):
-                completion(snapshot.images[bucket])
+                completion(allowed?.contains(bucket) == false ? nil : snapshot.images[bucket])
             case .decoded(let bucket, let frame):
+                guard allowed?.contains(bucket) != false else { completion(nil); return }
                 let image = frame.makeImage()
                 guard !lease.isCancelled else { return }
                 cache.insert(image, for: key, bucket: bucket)
@@ -1445,10 +1390,10 @@ private final class LocalTrickplayFrameCache {
 
     /// Disk and JPEG work stays off-main; only bounded residency and the one original UI completion are
     /// actor-owned. The final hop occurs exactly once, not once for each primary or nearest-search bucket.
-    func imageAsync(for key: String, time: Double, lease: TrickplayLocalReadLease,
+    func imageAsync(for key: String, time: Double, lease: TrickplayLocalReadLease, allowed: Range<Int>? = nil,
                     completion: @escaping @MainActor (ScrubImage?) -> Void) {
         guard let target = LocalTrickplayFramePolicy.bucketFor(time) else { completion(nil); return }
-        operations.append(.read(key: key, target: target, lease: lease, completion: completion))
+        operations.append(.read(key: key, target: target, lease: lease, allowed: allowed, completion: completion))
         startNextOperation()
     }
 
@@ -1490,12 +1435,12 @@ private final class LocalTrickplayFrameCache {
                     Task { @MainActor in self.finishOperation() }
                 }
                 return
-            case .read(let key, let target, let lease, let completion):
+            case .read(let key, let target, let lease, let allowed, let completion):
                 guard !lease.isCancelled else { continue }
                 operationInFlight = true
                 let snapshot = residentSnapshot(for: key, target: target)
                 let receiver = ReadReceiver(cache: self, key: key, lease: lease,
-                                            snapshot: snapshot, completion: completion)
+                                            snapshot: snapshot, allowed: allowed, completion: completion)
                 diskWorker.read(for: key, target: target, resident: snapshot.plan, lease: lease) { result in
                     Task { @MainActor in
                         receiver.complete(result)

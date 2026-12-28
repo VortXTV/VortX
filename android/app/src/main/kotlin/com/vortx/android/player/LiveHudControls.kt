@@ -49,8 +49,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import com.vortx.android.R
+import com.vortx.android.home.HomeLayout
 import com.vortx.android.iptv.LiveHudRoute
 import com.vortx.android.iptv.LiveHudView
+import com.vortx.android.iptv.hudIdentity
 import com.vortx.android.model.Playable
 import com.vortx.android.ui.components.ChannelHistoryAction
 import com.vortx.android.ui.components.RecordAction
@@ -150,6 +152,12 @@ internal fun rememberLiveHud(
         }
     }
     val hud = controls ?: return null
+    val viewing = hud.view
+    if (route.canRemember && !viewing.station.guideIdentityDisputed && HomeLayout.validLabel(viewing.station.name)) {
+        LiveViewingEffect(route.owner, engine, playable, viewing, current = {
+            enabled && hud.view === viewing && viewing.playable === playable && hud.current()
+        }) { LiveViewingPermit(viewing.station.hudIdentity(), viewing::retained) }
+    }
     val scope = rememberCoroutineScope()
     DisposableEffect(hud) {
         var pending: Job? = null

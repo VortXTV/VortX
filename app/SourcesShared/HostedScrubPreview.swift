@@ -14,6 +14,7 @@ struct HostedScrubPreview: Equatable, Sendable {
     /// A selected file, never a name, a URL or an unqualified season-pack hash. This stays local.
     struct Edition: Equatable, Sendable {
         fileprivate let key: String
+        var localFingerprint: String { HostedScrubPreview.sha256(Data(key.utf8)) }
 
         init?(torrent: Bool, videoHash: String? = nil, videoSize: Int64? = nil,
               infoHash: String? = nil, fileIdx: Int? = nil) {
@@ -129,7 +130,8 @@ struct HostedScrubPreview: Equatable, Sendable {
         let count = blocks.count - 2
         guard columns <= count, let cues = TrickplayTimeline.parseVTT(
             text, frameCount: count, cols: columns, tileW: tileWidth, tileH: tileHeight
-        ), cues.first?.start == 0, let last = cues.last, abs(last.end - duration) <= 1,
+        ), cues.first?.start == 0, let last = cues.last,
+           let measured = TrickplayTimeline.milliseconds(duration), TrickplayTimeline.milliseconds(last.end) == measured,
            zip(cues, cues.dropFirst()).allSatisfy({ pair in pair.0.end == pair.1.start }) else { return nil }
         let index = Index(cues: cues, columns: columns, tileWidth: tileWidth, tileHeight: tileHeight,
                           jpegSHA256: jpegSHA256)
@@ -142,10 +144,11 @@ struct HostedScrubPreview: Equatable, Sendable {
         let image: CGImage
         let index: Index
 
-        func crop(at time: Double) -> CGImage? {
+        func crop(at time: Double, permitting: (Double, Double) -> Bool = { _, _ in true }) -> CGImage? {
             guard let cue = TrickplayTimeline.cue(at: time, parsedCues: index.cues, frameCount: index.cues.count,
                                                   legacyInterval: 0, cols: index.columns,
-                                                  tileW: index.tileWidth, tileH: index.tileHeight) else { return nil }
+                                                  tileW: index.tileWidth, tileH: index.tileHeight),
+                  permitting(cue.start, cue.end) else { return nil }
             return image.cropping(to: CGRect(x: cue.x, y: cue.y, width: cue.width, height: cue.height))
         }
     }

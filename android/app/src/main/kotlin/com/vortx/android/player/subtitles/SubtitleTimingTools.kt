@@ -67,11 +67,21 @@ data class SubtitleLineTool(val anchorMs: Long?, val pausedByTool: Boolean) {
          * measure no table ratio, measure the one in effect, or the hand value would be past the bound.
          */
         fun ratioFix(previous: SubtitleTimingMath.Anchor, here: SubtitleTimingMath.Anchor, current: SubtitleFrameRatio?): RatioFix? {
+            val marks = listOf(previous, here)
+            if (marks.any { it.videoMs !in 0..SubtitleTimingContract.CUE_TIMELINE_MAX_MS ||
+                    it.cueMs !in 0 until SubtitleTimingContract.CUE_TIMELINE_MAX_MS }) return null
             val ratio = SubtitleTimingMath.ratio(previous, here)?.takeIf { it != current } ?: return null
-            val retimed = SubtitleTimingMath.retimed(listOf(TimedCue(here.cueMs, here.cueMs + 1, "")), ratio)
-                ?.singleOrNull() ?: return null
-            val tenths = SubtitleTimingMath.toTenths(here.videoMs - retimed.startMs)
-            return if (abs(tenths) > HAND_MAX_ABS_S * 10) null else RatioFix(ratio, tenths)
+            val retimed = SubtitleTimingMath.retimed(marks.map { TimedCue(it.cueMs, it.cueMs + 1, "") }, ratio)
+                ?: return null
+            val tenths = SubtitleTimingMath.toTenths(here.videoMs - retimed.last().startMs)
+            if (abs(tenths) > HAND_MAX_ABS_S * 10) return null
+            // Test the quantised delay and actual file timestamps, not just the nominal rate.
+            for (index in marks.indices) {
+                val corrected = retimed[index].startMs + tenths * 100
+                if (abs(marks[index].videoMs - corrected) > SubtitleTimingContract.ALIGN_MAX_MEDIAN_RESIDUAL_MS)
+                    return null
+            }
+            return RatioFix(ratio, tenths)
         }
     }
 }

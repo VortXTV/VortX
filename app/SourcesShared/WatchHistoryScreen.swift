@@ -26,6 +26,9 @@ struct WatchHistoryScreen: View {
     @ObservedObject private var profiles = ProfileStore.shared
     @ObservedObject private var sync = VortXSyncManager.shared
     @StateObject private var session: WatchStatsSession
+    @State private var showLive = false
+    @ObservedObject private var storage = LiveWatchDeviceStorage.shared
+    @AppStorage(TabBarPrefs.hideLive) private var hideLive = false
 
     init(visit: WatchStatsModel.Visit) {
         _session = StateObject(wrappedValue: WatchStatsSession(visit: visit))
@@ -39,7 +42,16 @@ struct WatchHistoryScreen: View {
                     Text("Watch Stats").font(Theme.Typography.screenTitle).accessibilityAddTraits(.isHeader)
                     #endif
                     if phase == .active && session.visit.isCurrent {
-                        if let history = session.current {
+                        let liveAvailable = !hideLive || LiveWatchTimeStore(session.visit)?.hasData == true
+                        if liveAvailable {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: Theme.Space.sm) { sources }.fixedSize(horizontal: true, vertical: false)
+                                VStack(alignment: .leading, spacing: Theme.Space.sm) { sources }
+                            }
+                        }
+                        if showLive && liveAvailable {
+                            LiveWatchStatsPanel(visit: session.visit)
+                        } else if let history = session.current {
                             if let latest = history.rows.first {
                                 WatchHistoryPanel(history: history, latest: latest.day, proxy: proxy)
                                     .id(session.revision)
@@ -91,6 +103,15 @@ struct WatchHistoryScreen: View {
         .task(id: session.revision) {
             if phase == .active { await session.load() }
         }
+    }
+
+    @ViewBuilder private var sources: some View {
+        Button { showLive = false } label: { Label("On demand", systemImage: "play.rectangle") }
+            .buttonStyle(ChipButtonStyle(selected: !showLive))
+            .accessibilityAddTraits(showLive ? [] : .isSelected)
+        Button { showLive = true } label: { Label("Live TV", systemImage: "antenna.radiowaves.left.and.right") }
+            .buttonStyle(ChipButtonStyle(selected: showLive))
+            .accessibilityAddTraits(showLive ? .isSelected : [])
     }
 }
 
@@ -384,7 +405,7 @@ private struct WatchHistoryPanel: View {
         .disabled(!available).opacity(available ? 1 : 0.4)
     }
 
-    private func record(_ index: Int, showDate: Bool, count: Int? = nil) -> some View {
+    private func record(_ index: Int, showDate: Bool, count: Int? = nil, rank: Int? = nil) -> some View {
         let entry = history.rows[index]
         let openDay = mode == .titles && selectedTitle != nil
         return Button {
@@ -401,11 +422,16 @@ private struct WatchHistoryPanel: View {
             }
         } label: {
             HStack(spacing: Theme.Space.sm) {
+                if let rank {
+                    Text(rank.formatted()).font(Theme.Typography.cardTitle.monospacedDigit())
+                        .accessibilityLabel(Text("Rank \(rank)"))
+                }
                 Image(systemName: entry.title.type == "series" ? "tv" : "film").accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(verbatim: entry.name).font(Theme.Typography.cardTitle)
                     Group {
                         if let count {
+                            if entry.title.type == "movie" { Text("Movie") } else { Text("Series") }
                             Text("Records · \(count)")
                         } else {
                             if let season = entry.season, let episode = entry.episode {
@@ -456,17 +482,24 @@ private struct WatchHistoryPanel: View {
                     metric("Saved progress", stats.progress)
                 }
                 .padding(Theme.Space.md).vortxSettingsCard()
+                Text("Numbered episodes include saved progress. A record for episode 10 counts as one episode.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 if !stats.genres.isEmpty {
                     Text("Genres by title").font(Theme.Typography.sectionTitle).accessibilityAddTraits(.isHeader)
                     Text("Titles with saved genres · \(stats.genreCoverage)").font(Theme.Typography.label)
+                    Text("Each saved genre counts a title once. Time by genre is unavailable.")
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                     ForEach(stats.genres, id: \.name) { tag in
                         HStack { Text(verbatim: tag.name); Spacer(); Text(tag.count.formatted()) }
                             .accessibilityElement(children: .combine)
                     }
+                } else {
+                    Text("Genre data is unavailable for these titles.")
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 }
                 Text("Titles with the most records").font(Theme.Typography.sectionTitle).accessibilityAddTraits(.isHeader)
-                ForEach(stats.mostRecorded, id: \.row) { item in
-                    record(item.row, showDate: false, count: item.count)
+                ForEach(Array(stats.mostRecorded.enumerated()), id: \.element.row) { index, item in
+                    record(item.row, showDate: false, count: item.count, rank: index + 1)
                 }
             } else {
                 Text("No records in this year.")

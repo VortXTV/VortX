@@ -6,6 +6,10 @@ type HistorySnapshot = {
   canonical?: (id: string) => string;
 };
 
+export function episodeCoordinates(address: string) {
+  return address.replace(/(^|:)0+(?=\d)/g, "$1");
+}
+
 /** The archive already selected one valid record per canonical unit. Index
  * references to those rows only. A mark, a playhead and a runtime cannot tell
  * us how many sessions took place or how long someone actually watched. */
@@ -27,7 +31,17 @@ export function historyStats({ entries, skipped, canonical }: HistorySnapshot) {
     add(days, day, row);
     add(groups, key(row), row);
     if (row.watched) { marks++; dayMarks.set(day, (dayMarks.get(day) ?? 0) + 1); }
-    if (row.type === "series" && row.videoId !== row.metaId) episodes++;
+  }
+  // Portable records keep their exact IDs. Zero padding and aliases do not
+  // create another episode or imply any of the preceding episodes were seen.
+  for (const rows of groups.values()) {
+    if (rows[0].type !== "series") continue;
+    const addresses = new Set<string>();
+    for (const row of rows) {
+      if (row.videoId === row.metaId) continue;
+      addresses.add(episodeCoordinates(row.videoId.slice(row.metaId.length + 1)));
+    }
+    episodes += addresses.size;
   }
   for (const [day, rows] of days) {
     for (const period of [day.slice(0, 4), day.slice(0, 7)]) {

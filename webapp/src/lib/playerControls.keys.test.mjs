@@ -845,7 +845,7 @@ test("unsupported display controls stay hidden and programmatic clicks cannot in
   ui.dispose();
 });
 
-function withScrubFrames(run, { live = false, media = {}, admitted = true } = {}) {
+function withScrubFrames(run, { live = false, media = {}, admitted = true, context = {} } = {}) {
   const create = dom.document.createElement.bind(dom.document);
   const draws = [], atlases = [], writes = [];
   let current = true, position = 600;
@@ -867,7 +867,7 @@ function withScrubFrames(run, { live = false, media = {}, admitted = true } = {}
   const ui = mount({
     media: { src, currentSrc: src, isConnected: true, videoWidth: 1920, videoHeight: 1080, readyState: 4, ...media },
     context: { live, momentSource: admitted ? { url: src, identity: ["item"], current: () => current } : undefined,
-      canPreviewFrame: () => admitted && current },
+      canPreviewFrame: () => admitted && current, ...context },
   });
   const frame = ui.host.querySelector("#pl-frame");
   if (frame) fakeCanvas(frame);
@@ -2230,4 +2230,271 @@ test("direct playback labels decoded byte deltas separately and shows an empty b
     wall += 1000; tick();
     assert.doesNotMatch(panel.textContent,/Video decoded|Audio decoded/);
   } finally { globalThis.performance = original; ui.dispose(); }
+});
+
+test("preview density controls the bounded atlas, delay follows the latest pointer, and Off keeps the time", async () => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("playback-choices").key;
+  const tune = (density, delay) => store.set(key, JSON.stringify({ revision: 1, applied: [], previews: { density, delay } }));
+  try {
+    for (const [density, limit] of [["off", 0], ["light", 32], ["standard", 64], ["dense", 128]]) {
+      tune(density, 500);
+      withScrubFrames(({ ui, sample, scrub, draws, atlases, frame, writes }) => {
+        for (let t = 0; t < 3000; t += 2) sample(t);
+        assert.equal(draws.length, limit, density);
+        assert.ok(atlases.every(a => a.width * a.height <= 1024 ** 2));
+        scrub("pointermove", 5);
+        assert.equal(frame.hidden, true);
+        assert.match(ui.host.querySelector("#pl-tip-label").textContent, /0:05/);
+        if (!limit) {
+          assert.equal(pending(500).length, 0);
+          return;
+        }
+        const first = pending(500)[0][1];
+        scrub("pointermove", 13);
+        first.fn();
+        assert.equal(frame.hidden, true, "a superseded seek timer cannot paint");
+        fire(500);
+        assert.equal(frame.hidden, false);
+        scrub("pointermove", 15);
+        assert.equal(frame.hidden, true);
+        scrub("pointerleave", 15);
+        assert.equal(pending(500).length, 0);
+        scrub("pointerdown", 11);
+        scrub("pointerup", 11);
+        assert.deepEqual(writes, [11]);
+        assert.equal(pending(500).length, 0);
+      });
+    }
+    for (const cantShow of ["private", "protected", "credits", "preview"]) {
+      tune("standard", 0);
+      withScrubFrames(({ sample, scrub, draws, frame }) => {
+        sample(600);
+        scrub("pointermove", 603);
+        assert.equal(frame.hidden, true, cantShow);
+        assert.deepEqual(draws, [], cantShow);
+      }, { context: { privatePlayback: cantShow === "private",
+        canPreviewRange: () => cantShow !== "protected",
+        skipSegments: ["credits", "preview"].includes(cantShow) ? [{ kind: cantShow, start: 590, end: 625 }] : [] } });
+    }
+  } finally { store.delete(key); }
+});
+
+test("seeking, permission changes and profile changes cancel delayed previews and erase old pixels", async () => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("playback-choices").key;
+  try {
+    for (const cause of ["profile", "mode", "seeking", "withdraw", "scene"]) {
+      let protectedScene = false;
+      store.set(key, JSON.stringify({ revision: 1, applied: [], previews: { density: "standard", delay: 250 } }));
+      withScrubFrames(({ ui, frame, atlases, sample, scrub, revoke }) => {
+        sample(600);
+        scrub("pointermove", 604);
+        const delayed = pending(250)[0][1];
+        assert.equal(frame.hidden, true);
+        if (cause === "profile") window.dispatchEvent(new Event("vortx:profile-changed"));
+        if (cause === "mode") {
+          store.set(key, JSON.stringify({ revision: 2, applied: [], previews: { density: "off", delay: 250 } }));
+          window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+        }
+        if (cause === "seeking") ui.video.dispatchEvent(new Event("seeking"));
+        if (cause === "withdraw") revoke();
+        if (cause === "scene") protectedScene = true;
+        delayed.fn();
+        assert.equal(frame.hidden, true, cause);
+        if (["profile", "withdraw", "mode"].includes(cause)) assert.equal(atlases[0].width, 0);
+      }, { context: { canPreviewRange: () => !protectedScene } });
+    }
+  } finally { store.delete(key); }
+});
+
+function withPicture(run, { media = {}, context = {}, supported = true } = {}) {
+  const src = "https://media.invalid/film.mp4";
+  const oldCss = globalThis.CSS;
+  globalThis.CSS = { supports: property => property === "filter" && supported };
+  const ui = mount({ media: { src, currentSrc: src, videoWidth: 1920, videoHeight: 1080,
+    readyState: 4, isConnected: true, style: { filter: "" }, ...media },
+    context: { canAdjustPicture: () => true, ...context } });
+  const get = selector => ui.host.querySelector(selector);
+  const preset = value => get(`[data-action="player-picture"][data-value="${value}"]`);
+  const slider = name => get(`input[data-picture="${name}"]`);
+  try {
+    get("#pl-settings-btn").click();
+    run({ ui, preset, slider, get });
+  } finally {
+    ui.dispose();
+    globalThis.CSS = oldCss;
+  }
+  return ui.video;
+}
+
+test("picture presets and sliders affect only the mounted video and reset without saving", () => {
+  const before = [...store.entries()];
+  const video = withPicture(({ ui, preset, slider, get }) => {
+    assert.equal(preset("original")?.getAttribute("aria-checked"), "true");
+    for (const name of ["cinema", "vivid", "night"]) {
+      preset(name).focus();
+      preset(name).click();
+      assert.equal(document.activeElement, preset(name));
+      assert.equal(preset(name).getAttribute("aria-checked"), "true");
+      assert.match(ui.video.style.filter, /^brightness\(\d+%\) contrast\(\d+%\) saturate\(\d+%\)$/);
+      assert.ok(!ui.stage.style.filter);
+      assert.ok(!get("#pl-menu-settings").style.filter);
+    }
+    const brightness = slider("brightness");
+    assert.equal(brightness.getAttribute("aria-label"), "Brightness");
+    brightness.value = "114";
+    brightness.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+    assert.match(ui.video.style.filter, /^brightness\(114%\)/);
+    assert.equal(brightness.getAttribute("aria-valuetext"), "114%");
+    assert.equal(preset("night").getAttribute("aria-checked"), "false");
+    assert.equal(get('[data-picture-value="brightness"]').textContent, "114%");
+    for (const value of ["-100", "400", "url(unsafe)", "NaN"]) {
+      brightness.value = value;
+      brightness.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+      assert.match(ui.video.style.filter, /^brightness\(114%\)/);
+    }
+    preset("original").click();
+    assert.equal(ui.video.style.filter, "");
+    assert.equal(String(slider("brightness").value), "100");
+    preset("vivid").click();
+  });
+  assert.equal(video.style.filter, "", "closing restores the video");
+  assert.deepEqual([...store.entries()], before);
+});
+
+test("picture slider arrows adjust without seeking and traverse controls on TV and gamepad", () => {
+  document.documentElement.classList.add("tv");
+  try {
+    withPicture(({ ui, slider }) => {
+      const brightness = slider("brightness");
+      assert.ok(brightness);
+      brightness.focus();
+      const right = keydown("ArrowRight");
+      brightness.dispatchEvent(right);
+      assert.ok(right.defaultPrevented);
+      assert.equal(String(brightness.value), "101");
+      brightness.dispatchEvent(keydown("ArrowDown"));
+      assert.equal(document.activeElement, slider("contrast"));
+      const pad = action => ui.controller.gamepad({ action, repeat: false, multiplier: 1 });
+      assert.ok(pad("moveLeft"));
+      assert.equal(String(slider("contrast").value), "99");
+      assert.ok(pad("moveDown"));
+      assert.equal(document.activeElement, slider("saturation"));
+      assert.equal(ui.video.currentTime, 600);
+      assert.equal(ui.video.volume, 0.5);
+      slider("saturation").dispatchEvent(keydown("Escape"));
+      assert.equal(document.activeElement, ui.host.querySelector("#pl-settings-btn"));
+    });
+  } finally { document.documentElement.classList.remove("tv"); }
+});
+
+test("picture adjustments retire on source, viewer, protected video and output changes", () => {
+  for (const cause of ["profile", "encrypted", "output", "source", "owner", "retired", "pagehide"]) {
+    let allowed = true;
+    const remote = Object.assign(new EventTarget(), { state: "disconnected" });
+    withPicture(({ ui, preset }) => {
+      assert.ok(preset("night"));
+      preset("night").click();
+      assert.ok(ui.video.style.filter);
+      const stale = preset("vivid");
+      if (cause === "profile") window.dispatchEvent(new Event("vortx:profile-changed"));
+      if (cause === "encrypted") ui.video.dispatchEvent(new Event("encrypted"));
+      if (cause === "output") { remote.state = "connected"; remote.dispatchEvent(new Event("connect")); }
+      if (cause === "source") { ui.video.src = "another"; ui.video.dispatchEvent(new Event("loadstart")); }
+      if (cause === "owner") { allowed = false; ui.video.dispatchEvent(new Event("timeupdate")); }
+      if (cause === "retired") ui.controller.retirePicture();
+      if (cause === "pagehide") window.dispatchEvent(new Event("pagehide"));
+      assert.equal(ui.video.style.filter, "", cause);
+      stale.click();
+      assert.equal(ui.video.style.filter, "", cause);
+    }, { media: { remote }, context: { canAdjustPicture: () => allowed } });
+  }
+  for (const opts of [{ supported: false }, { media: { mediaKeys: {} } },
+      { context: { canAdjustPicture: () => false } }, { context: { sourcePresentation: () => ({ pills: ["HDR10"], facts: [] }) } }]) {
+    withPicture(({ preset }) => assert.equal(preset("original"), null), opts);
+  }
+});
+
+test("nearby capture buckets cannot spend two draws across one split second", () => {
+  withScrubFrames(({ sample, draws }) => {
+    sample(46.8);
+    sample(46.9);
+    assert.equal(draws.length, 1);
+    sample(57);
+    assert.equal(draws.length, 2);
+    sample(140.7);
+    sample(140.5);
+    assert.equal(draws.length, 3, "the same minimum applies after a backward seek");
+  });
+});
+
+test("spoiler-safe server previews require played time and a changed disclosure cancels the read", async () => {
+  const { previewEditor, previewTarget } = await import("./hostedPreview.ts");
+  const src = "https://media.invalid/film.mp4";
+  const target = previewTarget({ id: "tt1234567", type: "movie" }, undefined,
+    { url: src, behaviorHints: { videoHash: "0123456789abcdef", videoSize: 42 } });
+  const before = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = (_url, options) => {
+    calls.push(options);
+    return new Promise((_resolve, reject) =>
+      options.signal.addEventListener("abort", () => reject(Error("cancelled")), { once: true }));
+  };
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  updateSettings({ spoilerSafe: true });
+  assert.ok(previewEditor("viewer").allow("https://tiles.invalid"));
+  const played = { length: 1, start: () => 0, end: () => 300 };
+  const ui = mount({ media: { src, currentSrc: src, isConnected: true, videoWidth: 1920, videoHeight: 1080, readyState: 4, played },
+    context: { momentSource: { url: src, preview: target, identity: ["film"], current: () => true }, canPreviewFrame: () => true } });
+  try {
+    const seek = ui.host.querySelector("#pl-seek");
+    seek.getBoundingClientRect = () => ({ left: 0, width: 3000 });
+    ui.pointer("pointermove", { target: seek, clientX: 600 });
+    for (let i = 0; i < 8; i++) await turn();
+    assert.equal(calls.length, 0, "unseen time is never requested");
+    ui.pointer("pointermove", { target: seek, clientX: 150 });
+    const deadline = performance.now() + 1000;
+    while (!calls.length && performance.now() < deadline) await turn();
+    assert.equal(calls.length, 1);
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: "vortx.web.settings.v1" }));
+    assert.ok(calls[0].signal.aborted);
+  } finally { ui.dispose(); previewEditor("viewer")?.stop(); globalThis.fetch = before; }
+});
+
+test("editing personal scenes erases old pictures and guards the entire preview interval", () => {
+  const captions = { active: () => false, available: () => false, automatic: () => false, cancel() {} };
+  withScrubFrames(({ ui, sample, scrub, draws, frame, atlases }) => {
+    const get = action => ui.host.querySelector('[data-scene="' + action + '"]');
+    ui.video.dispatchEvent(new Event("playing"));
+    sample(600);
+    scrub("pointermove", 604);
+    assert.equal(frame.hidden, false);
+    ui.host.querySelector("#pl-settings-btn").click();
+    get("tools").click();
+    get("start").value = "602";
+    get("end").value = "606";
+    get("warn").click();
+    assert.ok(get("remove-0"));
+    ui.host.querySelector("#pl-settings-btn").click();
+    assert.equal(atlases[0].width, 0);
+    assert.equal(frame.hidden, true);
+    const before = draws.length;
+    sample(604);
+    assert.equal(draws.length, before, "no capture inside a warning");
+    sample(600);
+    scrub("pointermove", 604);
+    assert.equal(frame.hidden, true);
+    scrub("pointermove", 608);
+    assert.equal(frame.hidden, true, "a nearby sample cannot cross the protected interval");
+    scrub("pointermove", 601);
+    assert.equal(frame.hidden, false);
+    ui.host.querySelector("#pl-settings-btn").click();
+    get("remove-0").click();
+    ui.host.querySelector("#pl-settings-btn").click();
+    sample(604);
+    scrub("pointermove", 605);
+    assert.equal(frame.hidden, false);
+  }, { context: { replay: { current: () => true, captions },
+    scene: { identity: ["movie", "scene-check"], maySkip: () => true } } });
 });

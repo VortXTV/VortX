@@ -203,24 +203,37 @@ enum LiveRecordingStorage {
         let groupB = layoutB + ".groups"
         let alternatives = layoutB + ".alternatives.station." + digest
         let unrelated = layoutB + ".other"
+        let introB = "vortx.autoSkipIntro." + b.uuidString
+        let titleSuffix = ".titleChoices.v1." + digest + "." + digest
+        let removeB = ["vortx.local.seekPreviews.v1." + b.uuidString, introB + titleSuffix]
+        let retainA = ["vortx.local.seekPreviews.v1." + a.uuidString,
+                       "vortx.autoSkipIntro." + a.uuidString + titleSuffix, introB, introB + ".unrelated"]
+        for key in removeB + retainA { defaults.set("stored", forKey: key) }
         let tripA = "vortx.local.downloadTrips.v1." + a.uuidString + "." + store.viewer!.stamp
         let tripB = "vortx.local.downloadTrips.v1." + b.uuidString + ".retired"
         defaults.set("one", forKey: tripA)
         defaults.set("two", forKey: tripB)
         let guideA = "vortx.live.layout." + a.uuidString + "." + store.viewer!.stamp + ".guide"
         let guideB = "vortx.live.layout." + b.uuidString + ".second.guide"
-        for key in [layout, group, guideA, guideB, layoutB, groupB, alternatives, unrelated] {
+        let viewingA = "vortx.live.layout." + a.uuidString + "." + store.viewer!.stamp + ".viewing"
+        let viewingB = "vortx.live.layout." + b.uuidString + ".second.viewing"
+        for key in [layout, group, guideA, guideB, viewingA, viewingB, layoutB, groupB, alternatives, unrelated] {
             defaults.set("keep", forKey: key)
         }
         store.removeDeleted([b.uuidString])
+        precondition(removeB.allSatisfy { defaults.string(forKey: $0) == nil })
+        precondition(retainA.allSatisfy { defaults.string(forKey: $0) == "stored" })
+        for key in removeB { defaults.set("stored", forKey: key) }
         guard defaults.string(forKey: tripB) == nil && defaults.string(forKey: tripA) == "one"
         else { print("FAIL deleted viewer retained trip consent"); exit(1) }
+        guard defaults.string(forKey: viewingB) == nil, defaults.string(forKey: viewingA) == "keep"
+        else { print("FAIL live viewing consent survived a profile deletion"); exit(1) }
         guard defaults.string(forKey: guideB) == nil && defaults.string(forKey: guideA) == "keep" &&
                 defaults.string(forKey: layout) == "keep" else { print("FAIL explicit deletion of secondary guide"); exit(1) }
         guard [layoutB, groupB].allSatisfy({ defaults.string(forKey: $0) == nil }) &&
                 [layout, group, alternatives, unrelated].allSatisfy({ defaults.string(forKey: $0) == "keep" })
         else { print("FAIL station tombstone retained deleted layout or affected other settings"); exit(1) }
-        for key in [guideB, layoutB, groupB] { defaults.set("keep", forKey: key) }
+        for key in [guideB, viewingB, layoutB, groupB] { defaults.set("keep", forKey: key) }
         defaults.set("keep", forKey: "unrelated")
         let liveA = "vortx.live.layout." + a.uuidString + ".stationPlayback." + store.viewer!.stamp
         let liveB = "vortx.live.layout." + b.uuidString + ".stationPlayback." + store.viewer!.stamp
@@ -238,6 +251,8 @@ enum LiveRecordingStorage {
         store.reconcile(retaining: [a, b])
         precondition(defaults.string(forKey: "vortx.local.postPlay.v1." + b.uuidString) == nil)
         precondition(store.postPlayEnabled(for: store.viewer!))
+        precondition(removeB.allSatisfy { defaults.string(forKey: $0) == nil })
+        precondition(retainA.allSatisfy { defaults.string(forKey: $0) == "stored" })
         precondition(defaults.data(forKey: secondary) == nil && store.visible(source) == [series, different])
         precondition(defaults.string(forKey: "unrelated") == "keep")
         guard defaults.data(forKey: soundB) == nil, defaults.data(forKey: presetB) == nil,
@@ -253,8 +268,8 @@ enum LiveRecordingStorage {
             print("FAIL deleted profile retained station choices or another profile lost its own")
             exit(1)
         }
-        precondition([guideB, layoutB, groupB].allSatisfy { defaults.string(forKey: $0) == nil })
-        precondition([guideA, layout, group, alternatives, unrelated].allSatisfy { defaults.string(forKey: $0) == "keep" })
+        precondition([guideB, viewingB, layoutB, groupB].allSatisfy { defaults.string(forKey: $0) == nil })
+        precondition([guideA, viewingA, layout, group, alternatives, unrelated].allSatisfy { defaults.string(forKey: $0) == "keep" })
         install(a, account)
         precondition(defaults.string(forKey: guideA) == "keep")
         let previous = store.viewer!
@@ -262,7 +277,8 @@ enum LiveRecordingStorage {
         precondition(store.viewer == nil && store.entries(for: previous).isEmpty)
         install(a, account, "replacement")
         precondition(defaults.data(forKey: liveA) == nil)
-        print("PASS station history slots retire on roster deletion and acknowledged account replacement")
+        guard defaults.string(forKey: viewingA) == nil else { print("FAIL retained replaced viewer time"); exit(1) }
+        print("PASS live viewing consent and data revoked on roster deletion and binding replacement")
         precondition(!store.postPlayEnabled(for: store.viewer!))
         precondition(store.visible(source) == source && store.entries(for: store.viewer!).isEmpty)
         install(a, account)

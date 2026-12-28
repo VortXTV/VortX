@@ -199,6 +199,8 @@ test("Playback shows the auto-skip choices with the saved one selected, and a pr
     viewPart("const SKIP_STEPS", "const MAX_QUALITY_OPTS"),
     viewPart("function group(", "function row("),
     viewPart("function row(", "function profilesSection("),
+    "const previewSettings = null;",
+    viewPart("function previewTuning(", "function previewRow("),
     viewPart("function playbackSection(", "function notificationsSection("),
     viewPart("function segmented(", "function toggle("),
     viewPart("function toggle(", "/** A -/+ stepper"),
@@ -220,4 +222,14 @@ test("Playback shows the auto-skip choices with the saved one selected, and a pr
   assert.deepEqual(click({ dataset: { action: "set-auto-skip", delay: "30" } }), { autoSkipDelaySeconds: 30 });
   assert.deepEqual(click({ dataset: { action: "set-auto-skip", delay: "0" } }), { autoSkipDelaySeconds: 0 });
   assert.deepEqual(click({ dataset: { action: "set-auto-skip", delay: "junk" } }), { autoSkipDelaySeconds: 5 });
+});
+
+test("cancelling a cue also covers the equivalent replacement cut, without suppressing a different chapter", () => {
+  const cancelled = auto.cancelAutoSkip(run(auto.autoSkipState(), steps(30, 31)).state, intro);
+  const aligned = { kind: "intro", start: 31, end: 92 };
+  const disjoint = { kind: "intro", start: 120, end: 160 };
+  assert.equal(auto.isAutoSkipSuppressed(cancelled, aligned), true);
+  assert.equal(run(cancelled, steps(35, 42), { segment: aligned }).decision.kind, "idle");
+  assert.equal(run(cancelled, steps(120, 125), { segment: disjoint }).decision.kind, "skip");
+  assert.equal(run(cancelled, steps(31, 36), { segment: aligned, media: "ep2" }).decision.kind, "skip");
 });

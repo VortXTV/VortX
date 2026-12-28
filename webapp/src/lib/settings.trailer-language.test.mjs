@@ -116,6 +116,8 @@ test("Playback shows a labelled Trailer language choice with Automatic first and
     viewPart("const SKIP_STEPS", "const MAX_QUALITY_OPTS"),
     viewPart("function group(", "function row("),
     viewPart("function row(", "function profilesSection("),
+    "const previewSettings = null;",
+    viewPart("function previewTuning(", "function previewRow("),
     viewPart("function playbackSection(", "function notificationsSection("),
     viewPart("function segmented(", "function toggle("),
     viewPart("function toggle(", "/** A -/+ stepper"),

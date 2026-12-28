@@ -80,8 +80,11 @@ import Foundation
             preconditionFailure("Missing playback must not look like successful empty history")
         } catch {}
         try linkedEpisodes()
+        try linkedParentRetirements()
         try retainedPositions()
         try coordinates()
+        try normalizedGenres()
+        try uniqueRanking()
         try await scale()
         print("PASS calendar • UTC, latest records, marks, progress, activity, aliases, resets, exact positions, search and cancellation")
     }
@@ -100,6 +103,51 @@ import Foundation
                 exit(1)
             }
         }
+    }
+
+    static func linkedParentRetirements() throws {
+        let rows = [row("kitsu:1", "kitsu:1:2", leapDay, name: "Alternative"),
+                    row("tt123", "tt123:1:1", leapDay, name: "Original"),
+                    row("kitsu:1", "kitsu:1:3", leapDay, name: "A sibling"),
+                    row("tt123", "tt123:1:2", leapDay, name: "B sibling")]
+        let aliases: VortxJSON = .object(["aliases": .object(["kitsu:1:2": .string("tt123:1:1")])])
+        for field in ["removed_at", "reset_at"] {
+            for (parent, sibling) in [("kitsu:1", "B sibling"), ("tt123", "A sibling")] {
+                let file: VortxJSON = .object(["resumeVault": aliases,
+                    "watchLog": .object([parent: .object([field: .unsigned(newYear)])])])
+                for data in [rows, Array(rows.reversed())] {
+                    let index = try WatchHistoryCalendar(playback: source(data), library: file, now: newYear)
+                    guard index.rows.map(\.name) == [sibling], index.overall.episodes == 1 else {
+                        print("FAIL linked parent retirement revived an episode", parent, field, index.rows.map(\.name))
+                        exit(1)
+                    }
+                    let newer = row("tt123", "tt123:1:1", newYear + 1, name: "New viewing")
+                    let after = try WatchHistoryCalendar(playback: source([newer] + data), library: file, now: newYear + 1)
+                    guard after.rows.map(\.name) == ["New viewing", sibling] else {
+                        print("FAIL linked parent retirement hid later viewing or unrelated episodes")
+                        exit(1)
+                    }
+                }
+            }
+        }
+        let clock: VortxJSON = .object(["removed_at": .unsigned(newYear)])
+        let context: VortxJSON = .object(["metaId": .string("kitsu:1"), "type": .string("series"),
+                                           "videoId": .string("kitsu:1:2")])
+        let file: VortxJSON = .object(["resumeVault": aliases, "watchLog": .object(["kitsu:1": clock]),
+                                     "watchContexts": .object(["kitsu:1:2": context])])
+        let viaContext = try WatchHistoryCalendar(playback: source([rows[1]]), library: file, now: newYear)
+        let plain: VortxJSON = .object(["resumeVault": aliases, "watchLog": .object(["kitsu:1": clock])])
+        let rail = row("kitsu:1", "kitsu:1:2", leapDay, marked: false)
+        let viaRail = try WatchHistoryCalendar(playback: source([rows[1]], [rail]), library: plain, now: newYear)
+        let noOwner = try WatchHistoryCalendar(playback: source([rows[1]]), library: plain, now: newYear)
+        let numeric: VortxJSON = .object(["resumeVault": aliases, "watchLog": .object(["tt123:1": clock])])
+        let absolute = try WatchHistoryCalendar(playback: source(rows), library: numeric, now: newYear)
+        guard viaContext.rows.isEmpty, viaRail.rows.isEmpty, noOwner.rows.count == 1,
+              absolute.overall.episodes == 3 else {
+            print("FAIL only explicitly bound series parents can retire linked episodes")
+            exit(1)
+        }
+        print("PASS either linked parent retired, unrelated siblings and new viewing preserved in either order")
     }
 
     static func retainedPositions() throws {
@@ -143,6 +191,65 @@ import Foundation
             exit(1)
         }
         print("PASS absolute episode labels, parent aliases in both directions and exact S1E1 matching")
+    }
+
+    static func normalizedGenres() throws {
+        func item(_ id: String, _ genres: [String]) -> VortxJSON {
+            .object(["kind": .string("standard"), "type": .string("series"), "id": .string(id),
+                     "genres": .array(genres.map(VortxJSON.string))])
+        }
+        let rows = [row("show", "show:1:1", newYear), row("show", "show:1:2", newYear),
+                    row("other", "other:1:1", newYear), row("blank", "blank:1:1", newYear)]
+        let variants = [" Drama ", "DRAMA", "drama", "  ", "Sci-Fi"]
+        for reverse in [false, true] {
+            let items = [item("show", reverse ? variants.reversed() : variants),
+                         item("other", ["dRaMa\n"]), item("blank", ["\n "])]
+            let data = source(reverse ? rows.reversed() : rows)
+            let saved: VortxJSON = .object(["items": .array(reverse ? items.reversed() : items)])
+            let index = try WatchHistoryCalendar(playback: data, library: saved, now: newYear)
+            for summary in [index.overall, index.annual[2025]!] {
+                guard summary.genreCoverage == 2, summary.genres.map(\.name) == ["Drama", "Sci-Fi"],
+                      summary.genres.map(\.count) == [2, 1] else {
+                    print("FAIL case and whitespace variants must count once per title", summary.genres)
+                    exit(1)
+                }
+            }
+        }
+        print("PASS genre case and whitespace variants count once per title in either order")
+    }
+
+    static func uniqueRanking() throws {
+        let rows = [row("show", "show:01:0099", leapDay), row("show", "show:1:99", newYear),
+                    row("show", "show:2:70", newYear), row("show", "show:1:204", newYear),
+                    row("show", nil, newYear, type: "movie"), row("star", "star:1:10", leapDay, name: "星"),
+                    row("lost", "lost:1:5", leapDay), row("other", "other:02", leapDay),
+                    row("other", "other:2", newYear), row("other", "other:1:2", newYear)]
+        let saved: VortxJSON = .object(["watchLog": .object([
+            "lost:01:05": .object(["removed_at": .unsigned(newYear)])])])
+        let a = try WatchHistoryCalendar(playback: source(rows), library: saved, now: newYear)
+        let b = try WatchHistoryCalendar(playback: source(rows.reversed()), library: saved, now: newYear)
+        let ranking = a.overall.mostRecorded
+        guard a.rows == b.rows, a.rows.count == 7, a.overall.episodes == 6, a.overall.titles == 4,
+              a.overall.movies == 1, a.overall.genres.isEmpty, a.annual[2024]?.episodes == 1,
+              ranking.map(\.count) == [3, 2, 1, 1],
+              Set(ranking.map { a.rows[$0.row].title }).count == 4 else {
+            print("FAIL duplicate episode spellings, padded removal, Unicode names or one row per typed title",
+                  a.rows.count, a.overall.episodes, ranking.map(\.count))
+            exit(1)
+        }
+        let paired = [row("other", "other:01:04", leapDay), row("show", "show:1:7", newYear)]
+        for mapping in [["other:1:4": "show:1:7"], ["other:01:04": "show:01:07"]] {
+            let file: VortxJSON = .object(["resumeVault": .object([
+                "aliases": .object(mapping.mapValues(VortxJSON.string))])])
+            let joined = try WatchHistoryCalendar(playback: source(paired), library: file, now: newYear)
+            guard joined.overall.episodes == 1, joined.overall.titles == 1, joined.rows.first?.title.id == "show"
+            else { print("FAIL episode alias with padded source or destination counted twice"); exit(1) }
+            let removed: VortxJSON = .object(["resumeVault": file["resumeVault"]!,
+                "watchLog": .object(["show:1:7": .object(["removed_at": .unsigned(newYear)])])])
+            let after = try WatchHistoryCalendar(playback: source(paired), library: removed, now: newYear)
+            guard after.rows.isEmpty else { print("FAIL padded episode alias revived a deletion"); exit(1) }
+        }
+        print("PASS typed title ranking, padded episodes and deletion clocks, Unicode names and imported counters")
     }
 
     static func scale() async throws {

@@ -25,7 +25,7 @@ const mocks = {
   "hls.js": hlsMock,
   "./dom": "export const el = () => globalThis.__playerSourceFence.host;",
   "./store": "export const cwPosition = () => 0; export const recordProgress = (...args) => globalThis.__playerSourceFence.recorded?.push(args); export const captureProgressAdmission = () => () => true;",
-  "./settings": "export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'always', subtitleLang: globalThis.__playerSourceFence.preferredSubtitleLanguage ?? '', ...globalThis.__playerSourceFence.languageOverrides });",
+  "./settings": "export const onBrowserPermissionsChange = () => () => {}; export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'always', subtitleLang: globalThis.__playerSourceFence.preferredSubtitleLanguage ?? '', ...globalThis.__playerSourceFence.languageOverrides });",
   "./desktop": "export const nativePlaybackOwned = () => false;",
   "./nativePlayer": "export const releaseNative = () => {};",
   "./subtitleTimingStore": "export const timingKey = () => null; export const loadTiming = () => null; export const saveTiming = () => {};",
@@ -39,7 +39,7 @@ const mocks = {
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(videoReplay|replayMenu|sceneCare|sceneMenu|postPlayView|upNextView|playbackShortcuts|offlinePlayer|offlineViewer|offlineStorage|offlineInventory)\.ts$/.test(context.parentURL ?? "")) {
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(titleSkip|titleSkipMenu|videoReplay|replayMenu|sceneCare|sceneMenu|postPlayView|upNextView|playbackShortcuts|offlinePlayer|offlineViewer|offlineStorage|offlineInventory)\.ts$/.test(context.parentURL ?? "")) {
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
   // Pure helper modules the player imports unmocked (e.g. ./subtitleCues, ./subtitleFile, ./subtitleTiming, and the timing
@@ -1382,4 +1382,51 @@ test("a TV without selectable audio or a browser refusing a switch explains its 
     video.dispatchEvent(new Event("loadedmetadata"));
     assert.match(ctx.audioMenu().reason, /preferred/i);
   } finally { player.close(); delete state.languageOverrides; document.documentElement = root; }
+});
+
+test("thumbnail ranges cannot overlap pending, provider or mounted protected scenes, even after cue edits", async () => {
+  await player.play("https://media.test/film.mp4", "Fixture", {
+    item: { id: "tt1234567", type: "movie" }, skipTimingPending: true,
+  });
+  const { video, ctx } = state.controls.at(-1);
+  try {
+    assert.equal(ctx.canPreviewRange(3, 4), false);
+    player.setSkipSegments(player.currentPlayToken(), { candidates: [], stories: [{ start: 93, end: 98 }] });
+    assert.equal(ctx.canPreviewRange(3, 4), true);
+    assert.equal(ctx.canPreviewRange(91, 94), false);
+    const cue = { text: "Mid-credits scene", startTime: 80, endTime: 82 };
+    video.textTracks.push({ kind: "chapters", mode: "hidden", cues: [cue] });
+    assert.equal(ctx.canPreviewRange(79, 81), false);
+    cue.startTime = 75;
+    assert.equal(ctx.canPreviewRange(74, 77), false);
+    cue.endTime = 72;
+    assert.equal(ctx.canPreviewRange(76, 79), false);
+    assert.equal(ctx.scene.maySkip(76, 79), false);
+    cue.endTime = 82;
+    assert.equal(ctx.canPreviewRange(3, 4), true);
+    assert.equal(ctx.scene.maySkip(3, 4), true);
+    player.setSkipSegments(player.currentPlayToken(), { candidates: [], stories: [], incompleteStory: true });
+    assert.equal(ctx.canPreviewRange(3, 4), false);
+  } finally { player.close(); }
+  assert.equal(ctx.canPreviewRange(3, 4), false);
+});
+
+test("picture controls follow the admitted direct video, retire on a switch and exclude live channels", async () => {
+  const url = "https://media.test/clear.mp4";
+  const item = { id: "tt1234568", type: "movie" };
+  let admitted = true;
+  try {
+    await player.play(url, "Fixture", { item, momentSource: () => ({ identity: "check", current: () => admitted }) });
+    const { ctx, video } = state.controls.at(-1);
+    assert.ok(ctx.canAdjustPicture?.());
+    admitted = false;
+    assert.equal(ctx.canAdjustPicture(), false);
+    admitted = true;
+    video.src = "https://media.test/other.mp4";
+    assert.equal(ctx.canAdjustPicture(), false);
+    video.src = url;
+    await player.play(url, "Broadcast", { item, live: true });
+    assert.equal(ctx.canAdjustPicture(), false);
+    assert.equal(state.controls.at(-1).ctx.canAdjustPicture, undefined);
+  } finally { player.close(); }
 });

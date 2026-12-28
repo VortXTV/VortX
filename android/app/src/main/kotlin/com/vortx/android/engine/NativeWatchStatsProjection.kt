@@ -3,6 +3,7 @@ package com.vortx.android.engine
 import com.vortx.android.home.HomeLayout
 import com.vortx.android.stats.WatchRecord
 import com.vortx.android.stats.WatchStats
+import com.vortx.android.stats.normalizedEpisodeId
 import java.time.Instant
 import org.json.JSONObject
 
@@ -53,13 +54,67 @@ internal object NativeWatchStatsProjection {
                 }
             }
         }
+        // Sparse title marks can precede the episode that identifies an unsaved series.
+        val sources = listOf("history", "continueWatching")
+        fun scanSeries(visit: (String, String) -> Unit) {
+            fun infer(row: JSONObject, unit: String? = null) {
+                val id = row.text("metaId") ?: return
+                val video = row.text("videoId") ?: id
+                if (unit != null && unit != video) return
+                val type = row.text("type")
+                if (type != "series" && (video == id || type != null)) return
+                visit(id, video)
+            }
+            if (contexts != null) for ((i, unit) in contexts.keys().withIndex()) {
+                if (i % 512 == 0) checkActive()
+                contexts.optJSONObject(unit)?.let { infer(it, unit) }
+            }
+            for (source in sources) {
+                val rows = playback.getJSONArray(source)
+                repeat(rows.length()) {
+                    if (it % 512 == 0) checkActive()
+                    rows.optJSONObject(it)?.let { row -> infer(row) }
+                }
+            }
+        }
+        val series = mutableSetOf<String>()
+        scanSeries { id, _ -> series += index.key(id) }
+
+        // A reset or alias can outlive its context. Fold padding only below a known series
+        // boundary. Prefer the longest exact parent so a numeric namespace stays intact.
+        fun spelling(unit: String): String {
+            if (":0" !in unit || unit in series || unit in saved) return unit
+            val episode = unit.lastIndexOf(':')
+            if (episode <= 0) return unit
+            val short = unit.substring(0, episode)
+            fun accepted(id: String) = index.key(id).let { it in series || saved[it]?.containsKey("series") == true }
+            if (accepted(short)) return normalizedEpisodeId(short, unit)
+            val divider = short.lastIndexOf(':')
+            if (divider <= 0) return unit
+            val parent = short.substring(0, divider)
+            return if (accepted(parent)) normalizedEpisodeId(parent, unit) else unit
+        }
         val aliases = library.optJSONObject("resumeVault")?.optJSONObject("aliases")
-        val linkedUnits = aliases?.keys()?.asSequence()?.mapNotNull { aliases.text(it) }?.toHashSet().orEmpty()
-        // Series with absolute numbering have just one coordinate after the complete title ID.
-        // Keep this extension local to the calendar. An export retains the original spelling.
-        fun unitKey(unit: String): String {
+        val linkedUnits = hashSetOf<String>()
+        val foldedLinks = hashMapOf<String, String?>()
+        if (aliases != null) for ((i, raw) in aliases.keys().withIndex()) {
+            if (i % 512 == 0) checkActive()
+            val destination = spelling(aliases.text(raw) ?: continue)
+            linkedUnits += destination
+            val key = spelling(raw)
+            if (raw != key) {
+                // A conflicting padded spelling cannot invent a third, implicit link.
+                foldedLinks[key] = if (key !in foldedLinks || foldedLinks[key] == destination) destination else null
+            }
+        }
+        fun unitKey(raw: String, acceptedParent: String? = null): String {
+            val unit = if (acceptedParent == null) spelling(raw) else normalizedEpisodeId(acceptedParent, raw)
+            val explicit = aliases?.text(raw) ?: aliases?.text(unit)
+            if (explicit != null) return spelling(explicit)
+            foldedLinks[unit]?.let { return it }
             val canonical = index.key(unit)
             if (canonical != unit || aliases == null) return canonical
+            // Absolute numbering has just one coordinate after the complete title ID.
             val split = unit.lastIndexOf(':')
             if (split <= 0) return unit
             val parent = aliases.text(unit.substring(0, split)) ?: return unit
@@ -77,35 +132,14 @@ internal object NativeWatchStatsProjection {
             erasedAt[key] = maxOf(erasedAt[key] ?: 0L, at)
         }
         val linkedRemovals = hashMapOf<String, Long>()
-        // Sparse title marks can precede the episode that identifies an unsaved series.
-        val sources = listOf("history", "continueWatching")
-        val series = mutableSetOf<String>()
-        fun inferSeries(row: JSONObject, unit: String? = null) {
-            val id = row.text("metaId") ?: return
-            val video = row.text("videoId") ?: id
-            if (unit != null && unit != video) return
-            val type = row.text("type")
-            if (type != "series" && (video == id || type != null)) return
+        if (linkedUnits.isNotEmpty() && erasedAt.isNotEmpty()) scanSeries { id, video ->
+            // A title removal covers its explicit episode aliases, never their siblings.
             val title = index.key(id)
-            series += title
-            // A title-wide removal covers both spellings of an explicitly linked episode.
-            // Only that unit inherits the cutoff. Do not equate its parent titles or siblings.
-            val removed = erasedAt[title] ?: return
-            if (id == video || !validId(id) || !validId(video)) return
-            val episode = unitKey(video)
+            val removed = erasedAt[title] ?: return@scanSeries
+            if (id == video || !validId(id) || !validId(video)) return@scanSeries
+            val episode = unitKey(video, id)
             if (episode != title && episode in linkedUnits) {
                 linkedRemovals[episode] = maxOf(removed, linkedRemovals[episode] ?: 0L)
-            }
-        }
-        if (contexts != null) for ((i, unit) in contexts.keys().withIndex()) {
-            if (i % 512 == 0) checkActive()
-            contexts.optJSONObject(unit)?.let { inferSeries(it, unit) }
-        }
-        for (source in sources) {
-            val rows = playback.getJSONArray(source)
-            repeat(rows.length()) {
-                if (it % 512 == 0) checkActive()
-                rows.optJSONObject(it)?.let { row -> inferSeries(row) }
             }
         }
         val records = linkedMapOf<Triple<String, String, String>, Candidate>()
@@ -128,7 +162,7 @@ internal object NativeWatchStatsProjection {
             if (!WatchStats.isVODType(kind)) return
             val savedItem = matches?.get(kind)
             val metadata = context?.takeIf { it.text("type") == null || it.text("type") == kind }
-            val video = if (kind == "series" && unit != id) unitKey(unit) else title
+            val video = if (kind == "series" && unit != id) unitKey(unit, id) else title
             if (!validId(video)) return
             val at = timestamp?.takeIf { it in 1..now }
             val erased = maxOf(erasedAt[title] ?: 0L, erasedAt[video] ?: 0L,
@@ -140,7 +174,7 @@ internal object NativeWatchStatsProjection {
             val previous = records[key]
             val name = row.safeName(id) ?: metadata?.safeName(id) ?: savedItem?.safeName(id).orEmpty()
             val next = Candidate(WatchRecord(title, kind, name, null, 0.0, 0, at?.let(Instant::ofEpochSecond),
-                if (linked && title == id) unit else video, source == Source.HISTORY), source, video == unit)
+                if (linked && title == id) normalizedEpisodeId(id, unit) else video, source == Source.HISTORY), source, video == unit)
             if (previous == null || latest.compare(next, previous) > 0) records[key] = next
         }
 

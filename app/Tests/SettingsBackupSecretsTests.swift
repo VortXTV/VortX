@@ -104,6 +104,7 @@ struct SettingsBackupSecretsTests {
         "vortx.streams.shortlist.v1.00000000-0000-0000-0000-000000000001.viewer.",
         "vortx.local.hiddenRecommendations.v1.00000000-0000-0000-0000-000000000001",
         "vortx.local.postPlay.v1.00000000-0000-0000-0000-000000000001",
+        "vortx.local.seekPreviews.v1.00000000-0000-0000-0000-000000000001",
         "vortx.local.downloadTrips.v1.00000000-0000-0000-0000-000000000001.binding",
     ]
     static var derivedCacheKeys: [String] {

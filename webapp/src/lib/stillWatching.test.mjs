@@ -211,6 +211,8 @@ test("Playback shows the prompt switch, and the episode count only while the pro
     viewPart("const SKIP_STEPS", "const MAX_QUALITY_OPTS"),
     viewPart("function group(", "function row("),
     viewPart("function row(", "function profilesSection("),
+    "const previewSettings = null;",
+    viewPart("function previewTuning(", "function previewRow("),
     viewPart("function playbackSection(", "function notificationsSection("),
     viewPart("function segmented(", "function toggle("),
     viewPart("function toggle(", "/** A -/+ stepper"),

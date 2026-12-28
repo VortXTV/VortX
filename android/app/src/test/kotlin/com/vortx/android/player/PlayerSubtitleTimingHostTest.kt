@@ -38,6 +38,7 @@ class PlayerSubtitleTimingHostTest {
         var original: List<TimedCue>? = null
         var lastPrepared: ByteArray? = null
         var cueReads = 0
+        var whilePreparing: (suspend () -> Unit)? = null
         /** What the player answers for a prepared file: FULL when its subtitle budget is spent. */
         var preparedResult = PlayerSubtitleMountResult.MOUNTED
 
@@ -46,6 +47,7 @@ class PlayerSubtitleTimingHostTest {
         override suspend fun mountPrepared(key: String, base: SubtitleMountBase, srt: ByteArray?): PlayerSubtitleMountResult {
             calls += "prepared $key ${base.id} ${srt?.size}"
             lastPrepared = srt
+            whilePreparing?.invoke()
             return preparedResult
         }
         override suspend fun originalCues(key: String): List<TimedCue>? = original.also { cueReads += 1 }
@@ -568,7 +570,7 @@ class PlayerSubtitleTimingHostTest {
 
         // The viewer paused: the pick does not resume playback.
         assertFalse(host.pickLine(1))
-        assertEquals(listOf("delay -1.2", "save addon:a"), port.calls)
+        assertEquals(listOf("delay -1.2"), port.calls)
         assertEquals(SubtitleTimingNotice.N_HAND, host.ui.value.notice?.entry)
         assertNull("the picker closes", host.ui.value.line)
 
@@ -583,7 +585,7 @@ class PlayerSubtitleTimingHostTest {
         assertTrue(host.requestLinePause())
         host.playback(paused = true, positionMs = 606_000)
         assertTrue(host.pickLine(2))
-        assertEquals(listOf("delay 0.8", "save addon:a"), port.calls)
+        assertEquals(listOf("delay 0.8"), port.calls)
         assertEquals(8L, (session.timingState as SubtitleTimingState.Hand).tenths)
     }
 
@@ -602,14 +604,82 @@ class PlayerSubtitleTimingHostTest {
         assertTrue(port.calls.isEmpty())
     }
 
+    @Test fun onlyShowDriftFromTheActiveAndMeasuredCorrection() = runBlocking {
+        val (host, _) = host(FakePort())
+        for ((verdict, expected) in listOf(
+            corrected(900, -1_000) to -3_600L,
+            corrected(900, 40_000) to 144_000L,
+            SubtitleTimingVerdict.Corrected(SubtitleCorrectionSummary.unmeasured(900), srt, facts) to null,
+        )) {
+            val request = PlayerSubtitleSelection(Any(), Any(), null)
+            host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = null, request = request) { }
+            assertNull(host.ui.value.driftPerHourMs)
+            host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(request, verdict))
+            assertEquals(expected, host.ui.value.driftPerHourMs)
+            host.pick(SubtitleTimingRow.R_USE_ORIGINAL)
+            assertNull(host.ui.value.driftPerHourMs)
+        }
+    }
+
+    @Test fun retiredSelectionDoesNotApplyTheRatioOrItsFallbackEvenWhenThePlayerRemainsCurrent() = runBlocking {
+        val port = FakePort().apply { original = lines(60_000, 1_200_000) }
+        val (host, _) = mounted(port)
+        host.playback(paused = true, positionMs = 60_000L * 1001 / 960 + 250)
+        host.openLine()
+        host.pickLine(0)
+        host.playback(paused = false, positionMs = 70_000)
+        host.playback(paused = true, positionMs = 1_200_000L * 1001 / 960 + 250)
+        host.openLine()
+        port.calls.clear()
+        port.preparedResult = PlayerSubtitleMountResult.SUPERSEDED
+        host.pickLine(1)
+        assertTrue(port.calls.toString(), port.calls.singleOrNull()?.startsWith("prepared ") == true)
+        assertNull(host.ui.value.ratio)
+        assertFalse(host.ui.value.lineMarked)
+        assertTrue(port.saved.isEmpty())
+    }
+
+    @Test fun replacingTheFileDuringRatioApplicationDropsTheOldDelayAndSave() = runBlocking {
+        val port = FakePort().apply { original = lines(60_000, 1_200_000) }
+        val (host, _) = mounted(port)
+        port.whilePreparing = {
+            host.mount("addon:b", SubtitleKind.ADDON, eligible = false, record = null, request = null) { }
+            port.calls.clear()
+        }
+        host.chooseRatio(SubtitleFrameRatio.R25_23976)
+        assertEquals("addon:b", host.ui.value.activeKey)
+        assertNull(host.ui.value.ratio)
+        assertTrue(port.calls.toString(), port.calls.isEmpty())
+    }
+
+    @Test fun aRemountEvenWithTheSameLabelCannotReuseTheEarlierCutOrItsAnchor() = runBlocking {
+        val port = FakePort().apply { original = lines(60_000, 1_200_000) }
+        val (host, session) = mounted(port)
+        host.playback(paused = true, positionMs = 60_000L * 1001 / 960 + 400 + 250)
+        host.openLine()
+        host.pickLine(0)
+        host.playback(paused = false, positionMs = 70_000)
+        port.original = lines(65_000, 1_251_000)
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = false, record = null, request = null) { }
+        port.calls.clear()
+        host.playback(paused = true, positionMs = 1_251_900)
+        host.openLine()
+        host.pickLine(1)
+        assertEquals(2, port.cueReads)
+        val hand = session.timingState as SubtitleTimingState.Hand
+        assertNull(hand.ratio)
+        assertEquals(7L, hand.tenths)
+        assertFalse(port.calls.any { it.startsWith("prepared ") })
+    }
+
     @Test fun twoMatchedLinesFarApartApplyTheFrameRateFixTheyMeasure() = runBlocking {
         val ratio = SubtitleFrameRatio.R25_23976
         val port = FakePort().apply { original = lines(60_000, 1_200_000) }
         val (host, session) = mounted(port)
-        host.playback(paused = true, positionMs = 60_000L * 1001 / 960 + 250)
+        host.playback(paused = true, positionMs = 60_000L * 1001 / 960 + 400 + 250)
         host.openLine()
         host.pickLine(0)
-        assertEquals(26L, (session.timingState as SubtitleTimingState.Hand).tenths)
+        assertEquals(30L, (session.timingState as SubtitleTimingState.Hand).tenths)
         port.calls.clear()
         host.playback(paused = false, positionMs = 70_000)
         host.playback(paused = true, positionMs = 1_200_000L * 1001 / 960 + 400 + 250)
@@ -622,6 +692,15 @@ class PlayerSubtitleTimingHostTest {
         assertEquals("delay 0.4", port.calls.filter { it.startsWith("delay") }.last())
         assertEquals(SubtitleTimingNotice.N_RATIO, host.ui.value.notice?.entry)
         assertEquals(ratio, host.ui.value.notice?.ratio)
+        host.step(0.1)
+        host.chooseRatio(null)
+        host.step(-0.1)
+        assertTrue("A measured shift and its adjustments belong only to this cut", port.saved.isEmpty())
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = false, record = port.saved["addon:a"], request = null) { }
+        assertNull(host.ui.value.ratio)
+        assertEquals(0.0, host.ui.value.handSeconds, 0.0)
+        host.step(0.5)
+        assertTrue("A fresh manual timing keeps normal saving", port.saved.containsKey("addon:a"))
     }
 
     @Test fun theEarToolSetsTheHandValueFromTwoPressesAndAPauseBetweenThemCancels() = runBlocking {

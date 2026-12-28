@@ -9,7 +9,8 @@ import { acceptNewLocalViewer, activeProfileId, onProfilesChange } from "../lib/
 import { onSessionAuthority, sessionOwner } from "../lib/vault";
 import { beginLiveMembership, forgetLiveMembership, liveLocks, LIVE_LOCKS_KEY, type LiveLocks } from "../lib/liveLocks";
 import { LiveLockEditor, type LockPlaylist } from "./liveLockEditor";
-import { liveLockOwner, sourcePreferenceProfile } from "../lib/store";
+import { liveLockOwner, openWatchHistory, sourcePreferenceProfile } from "../lib/store";
+import { provideLiveChannels } from "../lib/liveWatchTime";
 import { hiddenRecommendations } from "../lib/hiddenRecommendations";
 import { LiveGroupChoices, LiveLineup, type LiveGroup } from "../lib/liveLineup";
 import { GroupPicker } from "./liveGroups";
@@ -112,6 +113,7 @@ interface LivePage {
   locks: LiveLocks;
   installations: { addon: Addon; current(): boolean }[];
   lockPlaylists: LockPlaylist[];
+  listed(): boolean;
   current(): boolean;
   groups: LiveGroup[];
   group: string;
@@ -481,14 +483,14 @@ export async function loadLive(addons: Addon[]): Promise<void> {
       }),
     };
   });
-  const current = () => visit === issued && root.isConnected && locks.available && locks.current() &&
-    order.current() && sources.every(source => source.current());
+  const listed = () => visit === issued && locks.available && locks.current() && order.current() && sources.every(source => source.current());
+  const current = () => root.isConnected && listed();
   const pages = await Promise.all(sources.map(source => source.cursor.read(current)));
   if (!current()) return;
   teardown?.();
   const all = channelsFrom(sources.map((source, i) => ({ ...source, items: pages[i] ?? [] })));
   memory().bind(activeProfileId());
-  guideCurrent = { bound: order.bound, current, locks, installations, lockPlaylists: [], sources, reading: false, all, playlists: [], visibleKeys: new Set(), filtering: false,
+  guideCurrent = { bound: order.bound, listed, current, locks, installations, lockPlaylists: [], sources, reading: false, all, playlists: [], visibleKeys: new Set(), filtering: false,
     groups: [], group: "", visible: [], shortcuts: new Map() };
   projectLineup(guideCurrent, { home: home?.current() ? home.group : undefined });
   favouritesOnly = !!guideCurrent.corrections?.settings.favourites;
@@ -514,6 +516,41 @@ export async function loadLive(addons: Addon[]): Promise<void> {
     }
   }
 }
+
+// Leaving the guide removes its DOM. Stats may still resolve opaque IDs against
+// this visit's catalogue, after reapplying the current viewer's hide rules.
+function measurable(page: LivePage, station: LiveGuideChannel, list: LivePage["playlists"][number]) {
+  return list.lineup.editable && !station.ambiguousStation && !station.recordingDenied && linearStation(station.type) &&
+    stationAllowed(station) && list.channels[0]?.addonBase === station.addonBase && list.supports(station) &&
+    page.sources.every(source => source.addonBase !== station.addonBase ||
+      source.permitsPanel(station) && source.permitsRecording(station));
+}
+
+provideLiveChannels(wanted => {
+  const page = guideCurrent;
+  const account = sessionOwner().session?.account.id;
+  const profile = page?.bound && page.listed() && sourcePreferenceProfile(account);
+  if (!profile || profile.id !== memory().profileId) return;
+  const labels = new Map<string, string>();
+  for (const [index, list] of page.playlists.entries()) {
+    const base = list.channels[0]?.addonBase;
+    const source = base && page.sources.find(row => row.addonBase === base);
+    if (!source || !list.lineup.editable) continue;
+    const lineup = new LiveLineup(localStorage, { ...profile, account }, base, page.listed, source.manifestId);
+    if (!lineup.editable || lineup.sourceDigest !== list.lineup.sourceDigest) continue;
+    const draft = lineup.draft(list.channels);
+    for (const row of draft.visible()) {
+      const id = row.stationKey + "." + lineup.sourceDigest;
+      if (!wanted.has(id) || !measurable(page, row, list)) continue;
+      const name = eventLabel(draft.displayName(row), "") || "Live channel";
+      const number = numbers.byKey.get(row.stationKey);
+      labels.set(id, name + (number ? " · Channel " + number : "") +
+        (page.playlists.length > 1 ? " · Source " + (index + 1) : ""));
+    }
+    if (!lineup.current()) return;
+  }
+  return guideCurrent === page && page.listed() ? labels : undefined;
+});
 
 /** The current Live page stays underneath its Detail overlay. Only that page may offer neighbours. */
 export function liveChannelLookup(type: string, id: string): LiveChannelLookup | undefined {
@@ -614,6 +651,18 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
         admitted.recentTarget = target;
         openChannel(target);
       });
+    };
+    if (selectedKey === station.stationKey) lookup.watchTime = source => {
+      try {
+        if (source !== station.addonBase || !current() || admitted.closeWall) return;
+        const list = admitted.playlists.find(row => row.channels[0]?.addonBase === source);
+        const profile = sourcePreferenceProfile(sessionOwner().session?.account.id);
+        if (!list || !profile || profile.id !== viewer || !measurable(admitted, station, list)) return;
+        const stats = openWatchHistory(viewer, profile.binding)?.openStats();
+        const save = stats?.liveTime()?.sink(station.stationKey + "." + list.lineup.sourceDigest);
+        return save && ((at, elapsed) => current() && !admitted.closeWall && measurable(admitted, station, list) &&
+          !recordingVetoes.get(station)?.(at - elapsed, at) && save(at, elapsed));
+      } catch { return; }
     };
     lookup.confirmPlayback = () => {
       if (current() && viewer === live.profileId && viewer === activeProfileId() && channels.includes(station) && admitted.history?.enabled())

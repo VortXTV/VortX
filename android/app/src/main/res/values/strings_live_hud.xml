@@ -15,7 +15,7 @@
     <string name="live_hud_checking">Checking channel availability…</string>
     <string name="live_history_on">Channel history on</string>
     <string name="live_history_off">Channel history off</string>
-    <string name="live_history_explain">Clearing or turning off channel history removes this profile’s recent channels and saved channel settings on this device. Favourites and reminders stay.</string>
+    <string name="live_history_explain">Clearing or turning off channel history erases this profile’s recent channels, channel settings and Live TV time on this device. You can turn time tracking back on in Watch Stats. Favourites and reminders stay.</string>
     <string name="live_history_paused">Recent channels and channel settings are not saved. Turn history on to start with the next channel you watch.</string>
     <string name="live_history_enable">Turn on channel history</string>
     <string name="live_history_disable">Clear and turn off</string>

@@ -2,6 +2,9 @@ package com.vortx.android.skip
 
 import kotlin.math.roundToLong
 
+internal fun comparableSkipEdge(first: Long, second: Long) =
+    first >= 0 && second >= 0 && first - second in -2_000L..2_000L
+
 /** Stable identity for one skip span. Start alone is not enough: credits and another segment kind can
  * share a boundary, and their cancel/completion memory must stay independent. */
 data class AutoSkipSegmentKey(
@@ -14,6 +17,11 @@ data class AutoSkipSegmentKey(
         startMilliseconds = (segment.start * 1000.0).roundToLong(),
         endMilliseconds = (segment.end * 1000.0).roundToLong(),
     )
+
+    // Only dismissal and completion tolerate small corrections. A queued seek still needs exact ownership.
+    internal fun equivalent(other: AutoSkipSegmentKey) = kind == other.kind &&
+        comparableSkipEdge(startMilliseconds, other.startMilliseconds) &&
+        comparableSkipEdge(endMilliseconds, other.endMilliseconds)
 }
 
 /** Mutable pure state for a position-driven automatic-skip countdown. No wall-clock or coroutine belongs
@@ -26,6 +34,7 @@ data class AutoSkipCountdownState(
     var accruedPlaybackMs: Long = 0,
     val cancelledSegments: MutableSet<AutoSkipSegmentKey> = mutableSetOf(),
     val completedSegments: MutableSet<AutoSkipSegmentKey> = mutableSetOf(),
+    var activeDelaySeconds: Double? = null,
 ) {
     /**
      * Returns a detached mutable copy for a pure-policy transition.
@@ -40,10 +49,13 @@ data class AutoSkipCountdownState(
         completedSegments = completedSegments.toMutableSet(),
     )
 
-    fun isSuppressed(segment: SkipSegment): Boolean {
-        val key = AutoSkipSegmentKey(segment)
-        return key in cancelledSegments || key in completedSegments
-    }
+    // Dismissing a countdown hides the pill. An explicit menu action can still skip this segment once.
+    internal fun canSkipFromMenu(segment: SkipSegment) = completedSegments.none(AutoSkipSegmentKey(segment)::equivalent)
+
+    fun isSuppressed(segment: SkipSegment) = isSuppressed(AutoSkipSegmentKey(segment))
+
+    internal fun isSuppressed(key: AutoSkipSegmentKey) =
+        cancelledSegments.any(key::equivalent) || completedSegments.any(key::equivalent)
 }
 
 sealed class AutoSkipCountdownDecision {
@@ -90,6 +102,13 @@ object AutoSkipCountdownPolicy {
         }
 
         val safeDelaySeconds = if (delaySeconds.isFinite()) delaySeconds.coerceAtLeast(0.0) else 0.0
+        // A marker can keep both edges while a preference or late evidence revokes automation.
+        if (state.activeDelaySeconds != null && state.activeDelaySeconds != safeDelaySeconds) {
+            state.accruedPlaybackMs = 0
+            state.lastPositionMs = null
+            state.epoch += 1
+        }
+        state.activeDelaySeconds = safeDelaySeconds
         val previous = state.lastPositionMs
         state.lastPositionMs = positionMs
         if (previous != null) {
@@ -104,7 +123,7 @@ object AutoSkipCountdownPolicy {
             }
         }
 
-        if (safeDelaySeconds <= 0.0 || key in state.cancelledSegments || key in state.completedSegments) {
+        if (safeDelaySeconds <= 0.0 || state.isSuppressed(key)) {
             return AutoSkipCountdownDecision.Idle
         }
         val delayMs = (safeDelaySeconds * 1000.0).roundToLong().coerceAtLeast(1L)

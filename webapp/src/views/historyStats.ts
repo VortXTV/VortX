@@ -1,3 +1,5 @@
+import { showLiveTime } from "./liveWatchTime";
+import { onLiveMemoryPurged } from "../lib/liveGuide";
 import { escapeHtml } from "../lib/dom";
 import { LIVE_LOCKS_KEY, liveLocks } from "../lib/liveLocks";
 import { episodeFilter, episodeLabel, historyStats, searchText } from "../lib/historyStats";
@@ -67,12 +69,15 @@ export function mountHistoryStats(host: HTMLElement, archive: ReturnType<typeof 
     beforeOpen?.();
     opened = new AbortController();
     const options = { signal: opened.signal };
+    const forget = onLiveMemoryPurged(clear);
+    options.signal.addEventListener("abort", forget, { once: true });
     for (const event of ["pagehide", "vortx:history-changed", "vortx:progress-removed", "vortx:library-changed", "vortx:addons-changed"]) {
       window.addEventListener(event, clear, options);
     }
     window.addEventListener("storage", ({ key }) => {
       if (!key || key === "vortx.session.v1" || key === "vortx.web.profiles.v1" || key.startsWith("vortx.web.activeProfile.v1")) retire();
-      else if (key === LIVE_LOCKS_KEY || key.startsWith("vortx.history.") || key.startsWith("vortx.web.cw.")) clear();
+      else if (key === LIVE_LOCKS_KEY || key.startsWith("vortx.history.") || key.startsWith("vortx.web.cw.") || key.startsWith("vortx.live.") ||
+          key.startsWith("vortx.web.addons.") || key.startsWith("vortx.web.addon-order.")) clear();
     }, options);
     body.hidden = false;
     toggle.setAttribute("aria-expanded", "true");
@@ -86,13 +91,16 @@ export function mountHistoryStats(host: HTMLElement, archive: ReturnType<typeof 
       if (!current() || body.hidden) return;
       // All handlers referencing a snapshot belong to the disposable subtree.
       const content = body.appendChild(document.createElement("div"));
-      showStats(content, data, () => current() && body.contains(content), close);
+      const mounted = () => current() && body.contains(content);
+      showStats(content, data, mounted, close);
+      showLiveTime(content, access.liveTime, mounted, options.signal);
     } catch {
       if (!current() || body.hidden) return;
       body.innerHTML = `<p role="status">Could not read history. Check browser storage and reopen Stats.</p>
-        <button class="chip" type="button" data-stats-back>Close stats</button>`;
+        <button class="chip" type="button" data-stats-back>Close stats</button><section data-live-time></section>`;
       const back = body.querySelector<HTMLButtonElement>("[data-stats-back]")!;
       back.addEventListener("click", close);
+      showLiveTime(body, access.liveTime, () => current() && body.contains(back), options.signal);
       back.focus();
     }
   });
@@ -107,14 +115,19 @@ function showStats(root: HTMLElement, index: Index, current: () => boolean, clos
   ] as const;
   root.innerHTML = `
     <div class="stats-tools">
-      <h2>Watch history</h2>
+      <h2>On-demand history</h2>
       <button type="button" class="chip" data-stats-back>Close stats</button>
     </div>
     <dl class="stats-totals">${totals.map(([key, label, count]) =>
       `<div><dt>${label}</dt><dd data-stats-count="${key}">${number.format(count)}</dd></div>`).join("")}</dl>
-    <p>Latest dated record per movie, series or episode, in UTC. Includes imports and watched marks, which may be manual. Watch time and individual sessions are unavailable.</p>
+    <p>Latest dated record per movie, series or episode, in UTC. Includes imports and watched marks, which may be manual.
+      Episodes count distinct episode numbers within each series and season, including progress.
+      On-demand watch time, individual sessions and genre totals are unavailable.</p>
     ${index.skipped ? `<p>${amount(index.skipped)} left out because the date is in the future or the record is unsupported.</p>` : ""}
+    ${index.records ? '' : '<p role="status">No dated records for this profile. You can manage watch history in Settings.</p>'}
+    <section data-live-time aria-label="Live TV viewing"></section>
     ${index.records ? `<div class="stats-tools" role="group" aria-label="History view">
+      <h3>On-demand records</h3>
       <button type="button" class="chip" data-stats-act="calendar">Calendar</button>
       <button type="button" class="chip" data-stats-act="titles">By title</button>
     </div>
@@ -125,7 +138,7 @@ function showStats(root: HTMLElement, index: Index, current: () => boolean, clos
         <input type="search" class="field" data-stats-search maxlength="120" autocomplete="off" spellcheck="false" hidden>
         <div data-stats-list><p data-stats-status role="status"></p><div data-stats-rows></div></div>
       </div>
-    </div>` : '<p role="status">No dated records for this profile. You can manage watch history in Settings.</p>'}`;
+    </div>` : ''}`;
   const find = <T extends HTMLElement = HTMLElement>(name: string) => root.querySelector<T>(`[data-stats-${name}]`)!;
   const back = find("back");
   back.focus();

@@ -15,10 +15,12 @@ internal data class AutoSkipKinds(val intro: Boolean = true, val recap: Boolean 
 
 /// A skippable span the player offers to jump past. Mirrors Apple `SkipSegment`.
 data class SkipSegment(val kind: Kind, val start: Double, val end: Double, val serverPrompt: Boolean = false,
-                       val manualOnly: Boolean = false) {
+                       val manualOnly: Boolean = false, val promptVisible: Boolean = true,
+                       val automatic: Boolean? = null) {
     // Checking the selected server for cues never consents to an automatic seek.
     internal fun automaticDelaySeconds(configured: Int, kinds: AutoSkipKinds = AutoSkipKinds()): Double = when {
-        serverPrompt || manualOnly -> 0.0
+        serverPrompt || manualOnly || automatic == false -> 0.0
+        automatic == true -> (configured.takeIf { it > 0 } ?: AutoSkipCountdownPolicy.DEFAULT_DELAY_SECONDS).toDouble()
         kind == Kind.INTRO && !kinds.intro -> 0.0
         kind == Kind.RECAP && !kinds.recap -> 0.0
         else -> configured.toDouble()
@@ -51,6 +53,8 @@ data class SegmentCandidate(
     val source: Source,
     val confidence: Double,
     val releaseMatched: Boolean = false,
+    val identityMatched: Boolean = false,
+    val boundedTiming: Boolean = true,
 ) {
     enum class Source(val priority: Int) {
         CHAPTER(0), CROWD_API(1), SERVER(2), MANUAL(3), INCOMPLETE_CACHE(-1),
@@ -117,7 +121,18 @@ data class SkipTimeline(
     val protectedUntil: Double,
     private val storyEnds: List<Double>? = listOf(protectedUntil),
     val creditScenes: CreditScenes? = null,
+    // Resolved skip spans exclude protected stories. Keep their real intervals for scrub previews.
+    private val stories: List<SegmentCandidate> = emptyList(),
 ) {
+    internal fun permitsPreview(firstMs: Long, lastMs: Long): Boolean {
+        if (storyEnds == null || (protectedUntil > 0.0 && stories.isEmpty())) return false
+        val first = firstMs / 1000.0
+        val last = lastMs / 1000.0
+        return stories.none { first < it.end && last >= it.start } &&
+            segments.none { (it.kind == SkipSegment.Kind.CREDITS || it.kind == SkipSegment.Kind.PREVIEW) &&
+                first < it.end && last >= it.start }
+    }
+
     internal fun introPrompts(
         seconds: Int,
         waitingForMarkers: Boolean = false,
@@ -194,7 +209,7 @@ object SegmentResolver {
         } ?: 0.0
         // EOF needs the final story end. A leading prompt also needs earlier story boundaries.
         return SkipTimeline(result.sortedBy { it.start }, boundary, if (incomplete) null else stories.map { it.end },
-            SkipSegments.creditScenes(stories, chapters, duration))
+            SkipSegments.creditScenes(stories, chapters, duration), stories)
     }
 
     private fun clamp(c: SegmentCandidate, duration: Double, stories: List<SegmentCandidate>): SegmentCandidate? {

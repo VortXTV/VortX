@@ -260,3 +260,139 @@ test("other-tab removal, clear and malformed browser settings fail closed and no
     assert.equal(localStorage.writes.length, writes);
   }
 });
+
+test("only two bounded, edition-matched timings for the requested episode can agree with its chapter", async () => {
+  const { skipReply } = await import("./skip.ts");
+  const key = skipKey("tt1234567", 1, 2);
+  const chapter = { text: "Intro", startTime: 10, endTime: 50 };
+  const video = { duration: 200, textTracks: [{ kind: "chapters", mode: "hidden", cues: [chapter, chapter] }] };
+  const plan = (span, envelope = {}) => mountedSkipTimeline(skipReply({
+    imdb_id: "tt1234567", season: 1, episode: 2, duration_ms: 200000, segments: { intro: span }, ...envelope,
+  }, key), video).segments[0];
+  const equal = { start_ms: 8000, end_ms: 52000, match: "exact" };
+  assert.equal(plan(equal).agreement, "agreed");
+  for (const patch of [{ match: "shifted" }, { match: "out-of-range" }, { match: "agnostic" },
+    { match: null }, { confidence: "high" }, { confidence: 0 }, { start_ms: -1 }, { end_ms: 210000 },
+    { end_ms: null }, { start_ms: 100.5 }, { episode: 4 }]) {
+    assert.notEqual(plan({ ...equal, ...patch }).agreement, "agreed");
+  }
+  for (const envelope of [{ imdb_id: "tt1234568" }, { season: 2 }, { episode: 3 }, { episode: null },
+    { key: "imdb:tt1234567:1:3" }, { duration_ms: 213000 }]) {
+    assert.notEqual(plan(equal, envelope).agreement, "agreed");
+  }
+  for (const span of [{ ...equal, start_ms: 7999 }, { ...equal, end_ms: 52001 }, { start_ms: 65000, end_ms: 85000 }]) {
+    assert.equal(plan(span).agreement, "conflict");
+    assert.equal(plan(span).manualOnly, true);
+  }
+  const other = skipReply({ episode: 4, season: 1, segments: { intro: equal } }, key);
+  assert.deepEqual(other.candidates, []);
+  assert.equal(mountedSkipTimeline(other, video).segments[0].agreement, undefined);
+  assert.equal(mountedSkipTimeline(skipReply({ segments: { intro: equal } }, key), { ...video, duration: NaN })
+    .segments.some(c => c.agreement === "agreed"), false);
+});
+
+test("overlapping claims cannot vote away a conflicting kind, a malformed story or a later protected scene", async () => {
+  const { skipReply } = await import("./skip.ts");
+  const key = skipKey("tt1234567");
+  const video = { duration: 120, textTracks: [{ kind: "chapters", mode: "hidden", cues: [
+    { text: "Intro", startTime: 10, endTime: 50 }, { text: "Credits", startTime: 80, endTime: 120 },
+    { text: "Stinger", startTime: 110, endTime: 115 },
+  ] }] };
+  const good = { type: "intro", start_ms: 10000, end_ms: 50000, match: "exact" };
+  const credits = { type: "credits", start_ms: 80000, end_ms: 120000, match: "exact" };
+  for (const other of [{ ...good, type: "recap" }, { ...good, start_ms: 14000 }]) {
+    const plan = mountedSkipTimeline(skipReply({ segments: [good, credits, other] }, key), video);
+    assert.equal(plan.segments[0].manualOnly, true);
+    assert.equal(plan.segments[0].agreement, "conflict");
+    assert.equal(plan.segments[1].end, 110);
+    assert.equal(plan.protectedUntil, 115);
+  }
+  video.textTracks[0].cues.push({ text: "Post credits", startTime: 98, endTime: 90 });
+  const plan = mountedSkipTimeline(skipReply({ segments: [credits] }, key), video);
+  assert.equal(plan.segments[1].manualOnly, true);
+  assert.equal(plan.protectedUntil, Infinity);
+});
+
+test("different chapter tracks with contradictory opening ranges remain manual without a network provider", () => {
+  const tracks = [10, 70].map(startTime => ({ kind: "chapters", mode: "hidden",
+    cues: [{ text: "Intro", startTime, endTime: startTime + 30 }] }));
+  const { segments } = mountedSkipTimeline({ candidates: [], stories: [] }, { duration: 400, textTracks: tracks });
+  assert.equal(segments.length, 2);
+  assert.ok(segments.every(segment => segment.manualOnly && segment.agreement === "conflict"));
+});
+
+test("a credible estimate can veto without voting while zero confidence, length-only and other edits cannot", async () => {
+  const { skipReply } = await import("./skip.ts");
+  const video = { duration: 400, textTracks: [{ kind: "chapters", mode: "hidden", cues: [
+    { text: "Intro", startTime: 15, endTime: 70 },
+  ] }] };
+  const plan = span => mountedSkipTimeline(skipReply({ segments: { intro: span } }, "imdb:tt1234567"), video).segments[0];
+  const rival = { start_ms: 15000, end_ms: 78000 };
+  assert.equal(plan(rival).agreement, "conflict");
+  assert.equal(plan({ ...rival, confidence: 0.1 }).agreement, "conflict");
+  for (const other of [{ ...rival, confidence: 0 }, { ...rival, match: "out-of-range" },
+    { ...rival, duration_ms: 415000 }, { length_ms: 63000 }, { ...rival, match: "other-release" }]) {
+    assert.equal(plan(other).manualOnly, false);
+    assert.equal(plan(other).agreement, undefined);
+  }
+});
+
+test("an open credits estimate is still manual and cannot veto a chapter's observed end", async () => {
+  const { skipReply } = await import("./skip.ts");
+  const video = { duration: 100, textTracks: [{ kind: "chapters", mode: "hidden", cues: [
+    { text: "Credits", startTime: 80, endTime: 100 },
+  ] }] };
+  const timing = skipReply({ segments: { outro: { start_ms: 80000, end_ms: null } } }, "imdb:tt1234567");
+  assert.deepEqual(mountedSkipTimeline(timing, video).segments, [{ kind: "credits", start: 80, end: 100, manualOnly: false }]);
+});
+
+test("strict confirmation rejects a spread beyond two seconds even when every report is close to the chapter", async () => {
+  const { skipReply } = await import("./skip.ts");
+  const video = { duration: 600, textTracks: [{ kind: "chapters", mode: "hidden", cues: [
+    { text: "Intro", startTime: 15, endTime: 70 },
+  ] }] };
+  const report = (start_ms, end_ms) => ({ type: "intro", start_ms, end_ms, match: "exact" });
+  const plan = segments => mountedSkipTimeline(skipReply({ key: "imdb:tt1234567", duration_ms: 600000, segments },
+    "imdb:tt1234567"), video).segments[0];
+  for (const [a, b] of [[report(13000, 68000), report(17000, 72000)], [report(14000, 68000), report(16000, 70001)],
+    [report(14000, 69000), { ...report(16001, 71000), match: "shifted" }]]) {
+    for (const rows of [[a, b], [b, a]]) {
+      assert.equal(plan(rows).agreement, "conflict");
+      assert.equal(plan(rows).manualOnly, true);
+    }
+  }
+  assert.equal(plan([report(14000, 69000), report(16000, 71000)]).agreement, "agreed");
+});
+
+test("fractional story boundaries never move a skip or auto-advance inside the scene", () => {
+  const video = { duration: 600, textTracks: [{ kind: "chapters", mode: "hidden", cues: [
+    { text: "Credits", startTime: 510, endTime: 600 },
+    { text: "Stinger", startTime: 565.0006, endTime: 590.0004 },
+  ] }] };
+  const plan = mountedSkipTimeline({ candidates: [], stories: [] }, video);
+  assert.ok(plan.segments[0].end <= 565.0006);
+  assert.ok(plan.protectedUntil >= 590.0004);
+});
+
+test("agreement needs a confirmed title, exact episode and matching runtime in the reply itself", async () => {
+  const { skipReply } = await import("./skip.ts");
+  const key = "imdb:tt1234567:1:2", duration_ms = 600000;
+  const video = { duration: 600, textTracks: [{ kind: "chapters", mode: "hidden", cues: [
+    { text: "Intro", startTime: 15, endTime: 70 },
+  ] }] };
+  const span = { start_ms: 15000, end_ms: 70000, match: "exact" };
+  const plan = (envelope, row = {}, address = key) => mountedSkipTimeline(skipReply({
+    ...envelope, segments: { intro: { ...span, ...row } },
+  }, address), video).segments[0];
+  for (const partial of [{}, { duration_ms }, { key }, { key, duration_ms: 602001 },
+    { imdb_id: "tt1234567", duration_ms }, { season: 1, episode: 2, duration_ms },
+    { key, imdb_id: "tt1234568", duration_ms }, { key, episode: 2, duration_ms }]) {
+    assert.notEqual(plan(partial).agreement, "agreed");
+  }
+  assert.equal(plan({ key, duration_ms }).agreement, "agreed");
+  assert.equal(plan({ imdb_id: "tt1234567", season: 1, episode: 2, duration_ms: 598000 }).agreement, "agreed");
+  assert.equal(plan({}, { key, duration_ms }).agreement, "agreed");
+  assert.equal(plan({ key, duration_ms }, { episode: 3, season: 1 }).agreement, undefined);
+  assert.equal(plan({ imdb_id: "tt1234567", duration_ms }, {}, "imdb:tt1234567").agreement, "agreed");
+  assert.equal(plan({}, { start_ms: 20000 }).agreement, "conflict", "unidentified conflicting times still veto");
+});

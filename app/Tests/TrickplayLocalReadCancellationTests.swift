@@ -55,31 +55,24 @@ private enum TrickplayLocalReadCancellationTests {
         let controller = AetherEngineController()
         fallback.show(time: 12)
         fallback.showAetherFallback(at: 12, player: controller, current: { true })
-        fallback.settle()
         controller.request?(recent)
         expect(fallback.image === recent && fallback.previewState == .ready,
-               "a late sheet miss must not cancel a pending player frame")
-        fallback.settle()
-        fallback.durationChanged()
-        fallback.communitySheet = .init(nearby: old)
-        fallback.settle()
-        fallback.settle(.cancelled)
-        expect(fallback.image === recent && fallback.previewState == .ready,
-               "miss, re-key, non-covering sheet and cancellation must not hide the displayed frame")
-        fallback.communitySheet = .init(frame: old)
-        fallback.settle()
-        controller.request?(recent)
-        expect(fallback.image === old, "exact community tile supersedes the player request")
-        fallback.communitySheet = nil
-        fallback.show(time: 14)
+               "the active renderer can fill a missing local preview")
+        // The old shared key cannot identify a cut. Seed a plausible tile under it and
+        // require an unrelated physical load to remain empty until its own image arrives.
+        cache.store(image: old, data: oldData, for: "title-600", time: 14)
+        fallback.localCacheKey = "viewer-episode-cut-b-600"
+        let restricted = SeekPreviewWindow(duration: 100, pending: false, protected: [], allowsUnseen: false)
+        controller.request = nil
+        fallback.schedulePreview(time: 14, in: restricted, delay: 0, current: { true }) {
+            fallback.show(time: 14)
+        }
         fallback.showAetherFallback(at: 14, player: controller, current: { true })
-        fallback.durationChanged()
-        fallback.communitySheet = .init(nearby: old)
-        fallback.settle()
-        expect(fallback.image === old, "nearby tile can stand in during extraction")
-        controller.request?(recent)
-        expect(fallback.image === recent, "a nearby tile cannot invalidate the pending exact frame")
-        fallback.communitySheet = nil
+        expect(controller.request == nil, "spoiler-safe mode cannot request unplayed renderer images")
+        _ = await read(cache, key: "viewer-episode-cut-b-600", time: 14)
+        expect(fallback.image == nil, "a same-time tile from another cut must not be used")
+        fallback.localCacheKey = nil
+        fallback.clear()
         fallback.show(time: 16)
         fallback.showAetherFallback(at: 16, player: controller, current: { true })
         fallback.show(time: 17)
@@ -106,6 +99,27 @@ private enum TrickplayLocalReadCancellationTests {
         expect(value(preview.image) == 210, "warm fallback must remain immediate while disk is read")
         await settles(preview, to: 40)
         expect(value(preview.image) == 40, "exact prior-watch disk frame must replace future memory placeholder")
+
+        let window = SeekPreviewWindow(duration: 900, pending: false, protected: [21..<40])
+        let bounded = PreviewHarness(cache: cache, key: "episode-a")
+        var fired = 0
+        bounded.schedulePreview(time: 20, in: window, delay: 0, current: { true }) {
+            fired += 1
+            bounded.show(time: 20)
+        }
+        _ = await read(cache, key: "episode-a", time: 20)
+        expect(fired == 1 && bounded.image == nil, "a two-second bucket crossing the protected edge and distant placeholders are hidden")
+        bounded.schedulePreview(time: 25, in: window, delay: 0, current: { true }) { fired += 1 }
+        expect(fired == 1 && bounded.image == nil && bounded.previewState == .hidden,
+               "no capture, fetch or placeholder inside a protected scene")
+        bounded.schedulePreview(time: 600, in: window, delay: 1, current: { false }) { fired += 1 }
+        bounded.schedulePreview(time: 610, in: window, delay: 5, current: { true }) { fired += 1 }
+        bounded.clear()
+        try? await Task.sleep(for: .milliseconds(20))
+        expect(fired == 1 && bounded.image == nil, "a stale viewer and a cancelled delay cannot request any picture")
+        bounded.schedulePreview(time: 610, in: window, delay: 0, current: { true }) { bounded.show(time: 610) }
+        expect(value(bounded.image) == 210, "the exact current frame survives a protected scene elsewhere")
+        bounded.clear()
 
         try disk.write(oldData, mediaKey: "episode-b", bucket: 300)
         cache.store(image: recent, data: recentData, for: "episode-b", time: 590)

@@ -117,7 +117,7 @@ class PlayedAudioEvidenceTest {
         assertFalse(storage.saved!!.contains(base))
         val restored = VerifiedTrackFactsStore(storage, owner = { active }).snapshot()
         assertEquals("Played audio · Japanese (2 ch)", restored.playedAudioLabel(row))
-        val viewer = TrackViewer(owner, Any(), "viewer", original)
+        val viewer = TrackViewer(owner, Any(), "viewer", original, "synthetic")
         var now = viewer
         val shown = PlayedTracks(viewer, restored) { viewer.retainedBy(now) }
         assertEquals("Played audio · Japanese (2 ch)", shown.label(row))

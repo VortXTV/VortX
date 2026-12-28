@@ -258,8 +258,11 @@ def verify_player_entries(sources):
             raise RuntimeError("host chapter, restart and skip need an immediate encrypted update")
     for source, model, dismiss in ((player, b'watchPartyPanelModel', b'invalidateWatchPartyOwner'),
                                    (tv, b'watchPartyModel', b'invalidateWatchParty')):
-        unique(source, b'segment: ' + model + b'?.isFollowing == true ? nil : skip')
-        unique(source, b'guard ' + model + b'?.isFollowing != true, autoSkipDelaySeconds > 0')
+        unique(source, b'segment: !allowed || ' + model + b'?.isFollowing == true ? nil : skip')
+        unique(source, b'guard ' + model + b'?.isFollowing != true, delay > 0, ownsSkipCountdown,')
+        owner = source[unique(source, b'private var ownsSkipCountdown: Bool {'):].split(b'\n    }', 1)[0]
+        unique(owner, b'if partyLobby.connected || ' + model + b'?.connected == true {\n'
+                      b'            return ' + model + b'?.isHost == true && ' + model + b'?.canUseRoom == true')
         apply = source[unique(source, b'private func applyWatchPartyControl('):].split(b'\n    }', 1)[0]
         if not (unique(apply, b'WatchPartyPlaybackAdjustment(control, currentTime: currentTime, duration: duration)') <
                 unique(apply, b'watchedDwell.reset()') < unique(apply, b'issueSeek(to: target,')):

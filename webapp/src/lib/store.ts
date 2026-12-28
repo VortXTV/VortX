@@ -851,7 +851,7 @@ export function openWatchHistory(id: string, binding?: string, mounted: () => bo
         durationMs: Math.round(row.duration * 1000), timesWatched: 0 });
     }
     return { entries, skipped: native?.skipped ?? 0, retired: native?.retired ?? new Map<string, number>(),
-      canonical: native?.canonical };
+      canonical: native?.canonical, retiredEpisodeParents: native?.retiredEpisodeParents };
   }, mounted, () => profileStore.movieCountSlot(id));
 }
 

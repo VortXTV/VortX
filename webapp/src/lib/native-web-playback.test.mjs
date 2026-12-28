@@ -2853,3 +2853,16 @@ test("desktop meters reuse foreground status, show measured cache flow and resta
     assert.equal(requests.at(-1)?.meters, undefined);
   } finally { globalThis.performance = original; }
 });
+
+test("a finite live window cannot consume a saved resume or write desktop progress and completion", async () => {
+  const f = await setup("#/watch/movie/tt5");
+  await native.playNative(torrent, "Scheduled", { live: true,
+    item: { id: "tt5", type: "movie", name: "Scheduled", resumeId: "tt5" } });
+  await flush();
+  for (const seconds of [10, 99]) f.progress({ payload: { sessionId: "1", positionMs: seconds * 1000, durationMs: 100000 } });
+  f.readStatus = () => eof();
+  await pollStatus();
+  assert.deepEqual(f.recorded, []);
+  assert.equal(f.movieEnds, 0);
+  assert.deepEqual(f.starts, [null]);
+});

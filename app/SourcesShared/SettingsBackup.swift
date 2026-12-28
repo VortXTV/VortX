@@ -185,6 +185,7 @@ enum SettingsBackup {
         "vortx.local.readingGlossary.v1.",
         "vortx.local.sceneCare.v1.",
         "vortx.local.postPlay.v1.",
+        "vortx.local.seekPreviews.v1.",
         "vortx.local.downloadTrips.v1.", // An offline budget or deletion consent belongs to this device alone.
         "stremiox.searchHistory.",
         // Never move an install identity, legacy unclaimed collection or private

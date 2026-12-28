@@ -11,6 +11,7 @@ for platform in touch tv; do
   {
     printf '%s\n' 'import Foundation' 'extension SkipTransitionPlayer {'
     sed -n '/^    private func updateCurrentSkip(at /,/^    }/p; /^    private func skipImmediately(/,/^    }/p;
+            /^    private var manualTitleSkip:/,/^    }/p;
             /^    private func updateSkipPrompt(/,/^    }/p; /^    private func skipTo(/,/^    }/p;
             /^    private func autoSkipRemaining(/,/^    }/p; /^    private func cancelAutomaticSkip(/,/^    }/p;
             /^    private var skipPillSegment:/,/^    }/p; /^    private func skipPillSegmentKey(/,/^    }/p' \
@@ -29,4 +30,9 @@ for platform in touch tv; do
     "$work/Actions.swift" -o "$work/check"
   "$work/check" || result=1
 done
+swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
+  app/SourcesShared/SkipLookupRequestOwner.swift app/SourcesShared/TheIntroDBV4.swift \
+  app/Sources/Player/SkipSegments.swift app/Sources/Player/TitleSkipChoices.swift \
+  app/Tests/TitleSkipChoiceTests.swift -o "$work/title-choices"
+"$work/title-choices" || result=1
 exit "$result"

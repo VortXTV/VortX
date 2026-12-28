@@ -1335,6 +1335,15 @@ test("Up next cannot reuse a stale spoiler opt-out after another tab withdraws i
   } finally { updateSettings({ spoilerSafe: true }); }
 });
 
+test("search finds seek density and delay as local choices on the current viewer", () => {
+  for (const [query, key] of [["scrub density", "preview-density"], ["seek preview delay", "preview-delay"]]) {
+    apply(query);
+    get("[data-settings-go]").click();
+    assert.ok(document.activeElement === row(`[data-action="${key}"]`));
+    assert.equal(scope(`[data-action="${key}"]`), "This profile on this browser");
+  }
+});
+
 test("a preview server is local to this tab and viewer, with no request or saved permission", async t => {
   t.mock.method(globalThis, "fetch", async () => { assert.fail("Settings must not test the server"); });
   const field = () => get("#preview-server");

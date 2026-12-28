@@ -3696,6 +3696,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       seasonFiles: !privatePlayback && episode ? seasonFilesFor(owner, episode.season, () =>
         ownsSelection() && ownsProfile() && owner.groups === groupsAtPlay && !owner.streamsLoading &&
         !!owner.listingCurrent?.() && !owner.liveEpisodes.has(episode)) : undefined,
+      timingAllowed: () => !scheduledSource && !owner.liveChannel && !isSchedule(item) &&
+        (!episode || !owner.ambiguousEpisodes?.has(episode.id) && !owner.liveEpisodes.has(episode)),
       item, episode, current, episodes, spoilerSafe: getSettings().spoilerSafe !== false,
       postPlay: end?.enabled ? () => {
         if (!current() || owner.mix || !end.permitted() || !owner.similarCurrent?.() ||
@@ -4004,11 +4006,14 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     owner.privatePlayToken = currentPlayToken() + 1;
   }
   const currentLivePlayer = () => subtitleTarget?.token === currentPlayToken() && !!currentStation();
-  const recording = provider && station && choice === "viewer" && !privatePlayback && !isUsenetDirect(stream) &&
+  const exactStation = provider && station && !privatePlayback && !isUsenetDirect(stream) &&
     !hasArchive(stream) && groupsAtPlay?.filter(group => group.transportUrl === provider).length === 1 &&
-    groupsAtPlay.flatMap(group => group.streams).filter(row => row.url === stream.url).length === 1
-    ? station.recording?.(provider) : undefined;
-  const deniedProgramme = recording && recordingVeto(meta?.videos);
+    groupsAtPlay.flatMap(group => group.streams).filter(row => row.url === stream.url).length === 1;
+  const recording = exactStation && choice === "viewer" ? station.recording?.(provider) : undefined;
+  const liveTime = exactStation && stationAllowed(meta) && stationAllowed(stream) &&
+    !recordingDenied(meta) && !recordingDenied(stream) && !providers?.[0].recordingBlocked
+    ? station.watchTime?.(provider) : undefined;
+  const deniedProgramme = (recording || liveTime) && recordingVeto(meta?.videos);
   const watchedAddress = stream.url;
   let stationPanel: LiveStationPanel | undefined;
   const panelCurrent = () => currentLivePlayer() && !activeProfile().restricted && !activeProfile().kids &&
@@ -4036,6 +4041,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     browse: !privatePlayback && !liveProgramme ? browser(() => token, () => automatic() ? watched : null, url => byUrl.get(url)) : undefined,
     preloadedRow: how === "binge" && minimum && !liveProgramme && resumeAt === undefined ? stream : undefined,
     skipTimingPending: readTiming,
+    liveWatchTime: liveTime && ((at, elapsed) => panelCurrent() && !deniedProgramme?.(at - elapsed, at) &&
+      !recordingDenied(meta) && !recordingDenied(stream) && !providers?.[0].recordingBlocked && liveTime(at, elapsed)),
     liveRecording: recording && { ...recording,
       permits: (start, end) => (recording.permits?.(start, end) ?? true) && !deniedProgramme?.(start, end),
       current: () => currentLivePlayer() && recording.current() &&
@@ -4046,7 +4053,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     liveProgramme: provider && station?.programme
       ? (url, now) => url === stream.url && currentStation() ? station.programme?.(provider, now) : undefined
       : undefined,
-    live: liveProgramme,
+    live: liveProgramme || scheduledSource,
     replayEligible: url => {
       const row = byUrl.get(url);
       return !!owner && !!meta && owner.meta === meta && owner.id === meta.id && owner.type === meta.type &&

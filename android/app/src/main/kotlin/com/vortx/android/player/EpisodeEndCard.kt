@@ -197,6 +197,11 @@ internal fun EpisodeEndPrompt(
                                 confirming = true
                             } else invalidate()
                         }
+                        if (credits && onSkipCredits == null && skipSeconds != null) {
+                            val label = if (options.countdown) stringResource(R.string.intro_prompt_cancel_timer, skipSeconds)
+                                else stringResource(R.string.player_skip_credits_cancel)
+                            EndAction(R.string.player_skip_credits_cancel, text = label, click = ::dismiss)
+                        }
                         if (credits && onSkipCredits != null) {
                             val skip = when {
                                 skipSeconds == null -> stringResource(R.string.player_skip_credits)

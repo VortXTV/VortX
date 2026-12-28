@@ -112,7 +112,7 @@ function parseIndex(bytes: Uint8Array, name: string, edition: string, duration: 
   const note = /^NOTE VORTX-EDITION-V1 ([\da-f]{64}) ([\da-f]{64})$/.exec(blocks[1]);
   if (!note || note[1] !== edition) return;
   const prefix = name + ".jpg#xywh=";
-  const cues: { end: number; x: number; y: number }[] = [];
+  const cues: { start: number; end: number; x: number; y: number }[] = [];
   let width = 0, height = 0, cols = 0, last = 0;
   for (const block of blocks.slice(2)) {
     const [range, tile, extra] = block.split("\n");
@@ -126,11 +126,11 @@ function parseIndex(bytes: Uint8Array, name: string, edition: string, duration: 
     width = w;
     height = h;
     cols = Math.max(cols, Math.floor(x / w) + 1);
-    cues.push({ end, x, y });
+    cues.push({ start, end, x, y });
     last = end;
   }
   const pixelsWide = cols * width, pixelsHigh = Math.ceil(cues.length / cols) * height;
-  if (Math.abs(last - duration * 1000) > 1000 || pixelsWide > 8192 || pixelsHigh > 8192 ||
+  if (last !== Math.round(duration * 1000) || pixelsWide > 8192 || pixelsHigh > 8192 ||
       pixelsWide * pixelsHigh > 400 * 320 * 180 ||
       cues.some(({ x, y }, i) => x !== (i % cols) * width || y !== Math.floor(i / cols) * height)) return;
   return { cues, width, height, pixelsWide, pixelsHigh, sha: note[2] };
@@ -214,7 +214,7 @@ function online() {
 /** Created on hover or scrub, at most once per mounted file. A miss stays local.
  *  Network, decoder or policy failures never affect playback or local captures. */
 export function hostedFrames(target: PreviewTarget, duration: number, current: () => boolean,
-  repaint: () => void, hide: () => void) {
+  repaint: () => void, hide: () => void, position: number, allowedTile: (start: number, end: number) => boolean) {
   const allowed = permission();
   if (!allowed || !online() || !target.current() || !Number.isFinite(duration) || duration < 1 ||
       duration > 86400 || !globalThis.crypto?.subtle) return;
@@ -239,18 +239,23 @@ export function hostedFrames(target: PreviewTarget, duration: number, current: (
   link?.addEventListener?.("change", changed);
   const timer = setTimeout(dispose, 6000);
   const base = allowed.origin + target.path;
+  function cueAt(time: number) {
+    if (!index || !Number.isFinite(time) || time < 0 || time >= duration) return;
+    const cue = index.cues.find(tile => time * 1000 >= tile.start && time * 1000 < tile.end);
+    if (cue && allowedTile(cue.start / 1000, cue.end / 1000)) return cue;
+  }
   async function load() {
     const edition = await digest(new TextEncoder().encode(target.edition));
     if (!valid()) return;
     const text = await read(base + ".vtt", "text/vtt", 256 * 1024, signal);
     if (!text || !valid()) return;
     index = parseIndex(text, target.path.split("/").pop()!, edition, duration);
-    if (!index || !valid()) return;
+    if (!index || !valid() || !cueAt(position)) return;
     const bytes = await read(base + ".jpg", "image/jpeg", 3 * 1024 * 1024, signal);
     if (!bytes || !valid() || !jpegMatches(bytes, index.pixelsWide, index.pixelsHigh) ||
         await digest(bytes) !== index.sha || !valid()) return;
     const bitmap = await decode(bytes, signal);
-    if (!valid() || bitmap.width !== index.pixelsWide || bitmap.height !== index.pixelsHigh) {
+    if (!valid() || !cueAt(position) || bitmap.width !== index.pixelsWide || bitmap.height !== index.pixelsHigh) {
       bitmap.close();
       return;
     }
@@ -259,10 +264,11 @@ export function hostedFrames(target: PreviewTarget, duration: number, current: (
   }
   void load().catch(() => undefined).finally(() => { clearTimeout(timer); if (!image) dispose(); });
   return {
+    ready: () => !!image,
     tile(time: number) {
       if (!valid()) { dispose(); return; }
       if (!index || !image || time < 0 || time >= duration) return;
-      const cue = index.cues.find(tile => time * 1000 < tile.end);
+      const cue = cueAt(time);
       if (cue) return { image: image.image, x: cue.x, y: cue.y, width: index.width, height: index.height };
     },
     dispose,

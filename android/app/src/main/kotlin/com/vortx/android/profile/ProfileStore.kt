@@ -541,6 +541,7 @@ class ProfileStore private constructor(context: Context) {
         com.vortx.android.player.retainSoundPreferences(file, account.id, liveSlots)
         com.vortx.android.iptv.LiveTVPreferences.retainStationHistory(appContext, account.id, liveSlots.keys)
         val adults = com.vortx.android.player.sceneAdultIds(next, deletedProfileIDs + retired)
+        TrackPreferencesStore.retainMediaChoices(appContext, account.id, liveSlots.filterKeys { it in adults })
         com.vortx.android.player.retainReadingGlossaries(file, account.id, account.generation,
             next.filter { it.id in adults }, ::keychainAccount)
         com.vortx.android.player.retainSceneCare(file, account.id, adults)

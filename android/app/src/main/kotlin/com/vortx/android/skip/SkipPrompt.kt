@@ -10,11 +10,11 @@ internal data class SkipPrompt(val segment: SkipSegment, val manual: Boolean, va
 internal fun IntroPromptTiming.presentedAt(
     segments: List<SkipSegment>, positionMs: Long, decision: AutoSkipCountdownDecision,
 ): SkipPrompt? {
-    val manual = at(segments, positionMs)
+    val manual = at(segments, positionMs)?.takeIf { it.promptVisible }
     if (manual == null && decision !is AutoSkipCountdownDecision.Prompt) return null
     val segment = manual ?: SkipSegments.activeAt(segments, positionMs) ?: return null
     val remaining = (decision as? AutoSkipCountdownDecision.Prompt)
-        ?.takeIf { !segment.serverPrompt && !segment.manualOnly && !leads(segment, positionMs) &&
+        ?.takeIf { !segment.serverPrompt && !segment.manualOnly && segment.automatic != false && !leads(segment, positionMs) &&
             it.segment == AutoSkipSegmentKey(segment) }
         ?.let { ceil(it.remainingSeconds).toInt().coerceAtLeast(1) }
     if (manual == null && remaining == null) return null

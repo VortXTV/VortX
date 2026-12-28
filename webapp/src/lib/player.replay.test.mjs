@@ -968,3 +968,79 @@ test("SDH preference refines a browser default in its own language without a pri
   ]);
   assert.deepEqual(video.textTracks.map(row => row.mode), ["disabled", "disabled", "showing"]);
 });
+
+test("only the selected live channel with a live media clock can send time to Stats", async t => {
+  const ui = await fixture(t);
+  let playlist, at = Date.now(), elapsed = 0, watched = 0;
+  t.mock.method(Date, "now", () => at);
+  t.mock.method(performance, "now", () => elapsed);
+  globalThis.ReplayTestPlaylist = class {
+    static isSupported() { return true; }
+    static Events = { AUDIO_TRACKS_UPDATED: "audio", MEDIA_ATTACHED: "attached", ERROR: "error", FRAG_LOADED: "fragment" };
+    latestLevelDetails = { live: true };
+    audioTracks = [];
+    on(name, fn) { if (name === "fragment") this.onFragment = fn; }
+    loadSource(url) { this.url = url; }
+    attachMedia(media) { this.media = media; playlist = this; media.src = "blob:playlist"; }
+    destroy() {}
+  };
+  t.after(() => { delete globalThis.ReplayTestPlaylist; });
+  const options = { live: true, item: { type: "tv", id: "news", resumeId: "news", name: "News" },
+    liveChannel: () => undefined, liveWatchTime: (_at, duration) => { watched += duration; return true; } };
+  const launch = async overrides => {
+    const video = await ui.play({ ...options, ...overrides }, [], "https://news.invalid/channel.m3u8");
+    video.paused = false;
+    ui.event("playing");
+    return video;
+  };
+  const tick = video => {
+    elapsed += 2000;
+    at += 2000;
+    video.currentTime += 2;
+    video.dispatchEvent(new FakeEvent("timeupdate"));
+  };
+  const first = await launch();
+  tick(first);
+  assert.equal(watched, 2000);
+  playlist.latestLevelDetails.live = false;
+  tick(first);
+  assert.equal(watched, 2000);
+  playlist.latestLevelDetails.live = true;
+  playlist.onFragment?.("fragment", { networkDetails: { getResponseHeader: name => name === "X-Private" ? "true" : null } });
+  tick(first);
+  tick(first);
+  assert.equal(watched, 2000, "a private response vetoes later samples even on a clear live station");
+  for (const veto of ["X-Visible", "X-Available", "replace"]) {
+    const next = await launch();
+    if (veto === "replace") {
+      next.currentSrc = next.src = "blob:another-station";
+      ui.event("emptied");
+      ui.event("playing");
+    } else {
+      playlist.onFragment("fragment", { networkDetails: { getResponseHeader: key => key === veto ? "false" : null } });
+    }
+    tick(next);
+    tick(next);
+    assert.equal(watched, 2000, veto);
+  }
+  for (const change of [{ live: false }, { liveChannel: undefined }, { startSeconds: 5 }, { item: ui.item }]) {
+    tick(await launch(change));
+    assert.equal(watched, 2000);
+  }
+  tick(first);
+  ui.player.close();
+  tick(first);
+  assert.equal(watched, 2000);
+  assert.ok(![...localStorage.values].some(([key]) => key.startsWith("vortx.web.cw.") || key.startsWith("vortx.history.")));
+});
+
+test("a finite live link keeps its explicit start without using a saved VOD position", async t => {
+  const ui = await fixture(t);
+  await ui.player.play("https://news.invalid/window.mp4", "News", { live: true, item: ui.item, startSeconds: 75 });
+  ui.event("loadedmetadata");
+  assert.equal(ui.find("video").currentTime, 75);
+  ui.event("timeupdate");
+  ui.event("ended");
+  ui.player.close();
+  assert.ok(![...localStorage.values].some(([key]) => key.startsWith("vortx.web.cw.") || key.startsWith("vortx.history.")));
+});

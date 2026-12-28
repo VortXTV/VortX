@@ -654,47 +654,47 @@ private enum TrickplayEndToEndCorrectionTests {
         let tv = source("app/SourcesTV/TVPlayerView.swift")
         guard let showStart = store.range(of: "func show(time: Double)"), let clearStart = store.range(of: "func clear()", range: showStart.upperBound..<store.endIndex),
               let clearEnd = store.range(of: "private func previewStateForRemoteState", range: clearStart.upperBound..<store.endIndex),
-              let completionStart = store.range(of: "private func completeCommunityFetch("),
-              let completionEnd = store.range(of: "/// The raw `tmdb:", range: completionStart.upperBound..<store.endIndex),
               let deinitStart = store.range(of: "    deinit {"),
               let deinitEnd = store.range(of: "\n    }", range: deinitStart.upperBound..<store.endIndex),
               let uiStart = tv.range(of: "private var trickplayControls"), let bubbleStart = tv.range(of: "private func trickplayBubble", range: uiStart.upperBound..<tv.endIndex) else {
             fatalError("cannot inspect trickplay completion boundaries")
         }
         let show = store[showStart.lowerBound..<clearStart.lowerBound]; let clear = store[clearStart.lowerBound..<clearEnd.lowerBound]
-        let completion = store[completionStart.lowerBound..<completionEnd.lowerBound]; let ui = tv[uiStart.lowerBound..<bubbleStart.lowerBound]
+        let ui = tv[uiStart.lowerBound..<bubbleStart.lowerBound]
         let teardown = store[deinitStart.upperBound..<deinitEnd.lowerBound]
         guard let leaseCancellation = teardown.range(of: "pendingLocalReadLease?.cancel()"),
-              let fetchCancellation = teardown.range(of: "communityFetchTask?.cancel()") else {
-            fatalError("store deinit must directly cancel its pending local-read lease and community fetch task")
+              let fetchCancellation = teardown.range(of: "hostedTask?.cancel()") else {
+            fatalError("store deinit must directly cancel its pending local-read lease and hosted fetch")
         }
-        expect(["private var communityFetchTask: Task<Void, Never>?", "private var communityFetchEpoch", "private var communityFetchKey: String?", "private enum CommunityRemotePhase", "enum PreviewState", "private var activeScrubTime: Double?", "private var pendingLocalReadToken: Int?", "private var pendingLocalReadLease: TrickplayLocalReadLease?"].allSatisfy { store.contains($0) } && store.contains("private func cancelCommunityFetch()") && store.contains("private func completeCommunityFetch("), "the store must own one keyed task, cancellation, epoch, phase, state, and pending read")
-        expect(leaseCancellation.lowerBound < fetchCancellation.lowerBound
-                && !teardown.contains("cancelCommunityFetch(") && !teardown.contains("Task {"),
-               "deinit must synchronously retire the local-read lease before cancelling the fetch without scheduling actor cleanup")
-        let communityAt = show.range(of: "communitySheet")!.lowerBound
-        let memoryAt = show.range(of: "memoryImage")!.lowerBound
-        expect(show.range(of: "cancelPendingLocalRead()")!.lowerBound < communityAt
+        expect(["private var hostedTask: Task<Void, Never>?", "private var hostedClaim", "enum PreviewState",
+                "private var activeScrubTime: Double?", "private var pendingLocalReadToken: Int?",
+                "private var pendingLocalReadLease: TrickplayLocalReadLease?"].allSatisfy { store.contains($0) },
+               "the store must own the hosted request, authorization, state and pending read")
+        expect(leaseCancellation.lowerBound < fetchCancellation.lowerBound && !teardown.contains("Task {"),
+               "deinit must synchronously retire the lease before cancelling the fetch")
+        let memoryAt = show.range(of: "exactMemoryImage")!.lowerBound
+        expect(show.range(of: "cancelPendingLocalRead()")!.lowerBound < memoryAt
                 && show.contains("self.pendingLocalReadLease === lease")
-                && clear.contains("cancelPendingLocalRead()"),
-               "a newer warm preview or hidden scrub must retire the old lease, and only that original lease may publish")
-        expect(!show.contains("CommunityTrickplay.fetch") && show.contains("activeScrubTime = time") && show.contains("image = nil") && communityAt < memoryAt && memoryAt < show.range(of: "imageAsync")!.lowerBound,
-               "show(time:) must never fetch and must retain community, memory, then disk fallback order")
-        expect(store.contains("TrickplayFetchClaim.accepts(") && store.contains("if let activeTime = activeScrubTime") && store.contains("show(time: activeTime)")
-            && store.contains("pendingLocalReadToken") && store.contains("communityFetchTask = nil") && store.contains("communityFetchKey = nil"),
-               "accepted completion must check key plus epoch and re-resolve the active scrub time")
-        let claim = completion.range(of: "TrickplayFetchClaim.accepts")!.lowerBound
-        expect(claim < completion.range(of: "communityFetchTask = nil")!.lowerBound && claim < completion.range(of: "communityFetchKey = nil")!.lowerBound
-            && claim < completion.range(of: "switch result")!.lowerBound,
-               "stale completion must be rejected before it can clear a newer task")
-        guard let stateStart = store.range(of: "private func previewStateForRemoteState"), let stateEnd = store.range(of: "nonisolated static func decodeCapturedFrame", range: stateStart.upperBound..<store.endIndex) else { fatalError("cannot inspect preview-state aggregation") }
-        let state = store[stateStart.lowerBound..<stateEnd.lowerBound]
-        expect(clear.contains("showToken &+= 1") && clear.contains("activeScrubTime = nil") && clear.contains("pendingLocalReadToken = nil") && clear.contains("previewState = .hidden") && show.contains("else if self.image == nil") && show.contains("self.previewState = self.previewStateForRemoteState()") && state.contains("case .idle: return .unavailable") && state.contains("case .loading: return .loading") && state.contains("case .settled: return .unavailable") && store.contains("communityRemotePhase = .loading"), "clear must hide, while a completed local miss aggregates idle/settled as unavailable and loading as loading")
+                && clear.contains("cancelPendingLocalRead()") && clear.contains("delayGate.cancel()"),
+               "a newer warm preview or hidden scrub must retire the old lease and delay")
+        expect(!store.contains("CommunityTrickplay.fetch(") && !store.contains("communitySheet")
+                && !store.contains(".nearestCrop(") && !store.contains("CommunityTrickplay.resolveIMDbID(")
+                && show.contains("activeScrubTime = time") && show.contains("image = nil")
+                && memoryAt < show.range(of: "imageAsync")!.lowerBound,
+               "the shared title bucket has no proof of cut or timeline, even for a covering cue")
+        expect(store.contains("self.hostedClaim == claim") && store.contains("self.activeScrubTime == time")
+                && store.contains("self.previewCurrent?() == true")
+                && store.contains("guard !Task.isCancelled, let self, admitted()")
+                && store.contains("window.permits($0, through: $1)"),
+               "hosted completion must recheck the claim, position, viewer and protected cue boundaries")
+        expect(clear.contains("showToken &+= 1") && clear.contains("activeScrubTime = nil")
+                && clear.contains("previewState = .hidden") && show.contains("else if self.image == nil")
+                && show.contains("self.previewState = self.previewStateForRemoteState()")
+                && store.contains("hostedTask == nil ? .unavailable : .loading"),
+               "clear must hide, while a local miss remains loading only for an active hosted fetch")
         expect(ui.contains("Loading previews…") && ui.contains("Previews unavailable") && ui.contains("previewState")
             && ui.contains("scrubThumbnails.previewState != .hidden") && ui.contains("value: scrubThumbnails.previewState") && !ui.contains("image != nil || scrubThumbnails.previewStatus"),
                "the TV scrubber must use PreviewState for text-only states and height")
-        expect(completion.components(separatedBy: "VXProbe.log(\"tp\"").count == 2 && completion.contains("case .unavailable(let reason)") && completion.contains("communityUnavailableReason = reason") && completion.contains("detail=\\(diagnosticDetail)") && completion.contains("outcome=") && !completion.contains("key=") && !completion.contains("url=") && !completion.contains("error="),
-               "fetch completion diagnostics must preserve a fixed unavailable category and remain redacted")
     }
 
     private static func testProtectedUHDHDRCaptureContract() {
@@ -747,9 +747,10 @@ private enum TrickplayEndToEndCorrectionTests {
         )
         expect(
             store.contains("guard MoatConsent.contributeAndConsume else { return false }")
-                && store.contains("if CommunityTrickplay.isEnabled,\n           let sheet = communitySheet")
-                && store.contains("guard CommunityTrickplay.isEnabled,\n              let sheet = communitySheet"),
-            "master consent must block upload admission and stop serving retained community previews after opt-out"
+                && store.contains("guard enabled, viewer == SeekPreviewViewer.current()")
+                && store.contains("communityEnabled: CommunityTrickplay.isEnabled,")
+                && !store.contains("communitySheet"),
+            "contributions need consent and a current viewer, with no unverified preview consumption"
         )
         expect(
             localConfigure.contains("showToken &+= 1")

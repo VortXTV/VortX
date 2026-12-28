@@ -172,10 +172,20 @@ class SubtitleTimingToolsTest {
         assertEquals(SubtitleTimingMath.LineWindow(5, 5 + LINE_LIST_MAX_CUES, 5 + 5_750), window(afterEarlyLines, 1_006_000))
     }
 
+    @Test fun aNominalFrameRateThatMissesEitherMatchedLineIsRejected() {
+        val first = SubtitleTimingMath.Anchor(0, 0)
+        val second = SubtitleTimingMath.Anchor(937_090, 900_000)
+        assertEquals(SubtitleFrameRatio.R25_24, SubtitleTimingMath.ratio(first, second))
+        assertNull(SubtitleLineTool.ratioFix(first, second, null))
+        assertNull(SubtitleLineTool.ratioFix(second, first, null))
+        val within = SubtitleTimingMath.Anchor(937_612, 900_000)
+        assertEquals(1L, SubtitleLineTool.ratioFix(first, within, null)?.tenths)
+    }
+
     @Test fun aSecondAnchorFarEnoughAwayMeasuresATableRatioAndTheHandThatLinesItUp() {
         // Lines authored for 25 fps played back at 23.976 fps: every video moment is cue time x 1001/960.
         val ratio = SubtitleFrameRatio.R25_23976
-        val first = SubtitleTimingMath.Anchor(videoMs = 60_000 * 1001 / 960, cueMs = 60_000)
+        val first = SubtitleTimingMath.Anchor(videoMs = 60_000 * 1001 / 960 + 400, cueMs = 60_000)
         val second = SubtitleTimingMath.Anchor(videoMs = 1_200_000L * 1001 / 960 + 400, cueMs = 1_200_000)
         val fix = SubtitleLineTool.ratioFix(first, second, current = null) ?: error("expected a frame rate fix")
         assertEquals(ratio, fix.ratio)

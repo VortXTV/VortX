@@ -78,6 +78,7 @@ type Controls = {
   current(): boolean;
   automatic(): boolean;
   maySkip(start: number, end: number): boolean;
+  changed?(): void;
 };
 
 export function mountSceneCare(video: HTMLVideoElement, menu: HTMLElement, identity: SceneIdentity, controls: Controls) {
@@ -117,6 +118,7 @@ export function mountSceneCare(video: HTMLVideoElement, menu: HTMLElement, ident
     captions: true, current: local,
     now: () => video.seeking ? undefined : Math.floor(video.currentTime * 1000),
     changed(next, ms) {
+      controls.changed?.();
       const same = ms && ms === duration && next.enabled && entered && next.ranges.find(row =>
         row.kind === entered?.kind && row.startMs === entered.startMs && row.endMs === entered.endMs);
       if (same) entered = same;
@@ -220,6 +222,10 @@ export function mountSceneCare(video: HTMLVideoElement, menu: HTMLElement, ident
   document.addEventListener("visibilitychange", listen);
   return {
     refresh: () => sync("menu"),
+    mayPreview(start: number, end: number) {
+      return duration > 0 && duration === Math.floor(video.duration * 1000) && editor.current() &&
+        !plan?.ranges.some(row => start * 1000 < row.endMs && end * 1000 > row.startMs);
+    },
     manualMute() {
       // Two quick taps may queue both volume changes before either event is delivered.
       if (temporaryMute.delete(video)) announce("");

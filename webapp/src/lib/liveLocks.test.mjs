@@ -601,7 +601,7 @@ test("history stats omit locked aliases without editing saved history and retire
     watchedAt: "2026-10-10T17:00:00Z", durationMs: 1800000, offsetMs: 0, timesWatched: 1 };
   const entries = [row, { ...row, metaId: "secret-id", title: "Secret Station" },
     { ...row, type: "series", videoId: "secret-id", title: "Secret episode" }];
-  const archive = { openStats: () => ({ current: () => true, read: () => ({ entries, skipped: 0 }) }) };
+  const archive = { openStats: () => ({ current: () => true, read: () => ({ entries, skipped: 0 }), liveTime: () => null }) };
   location.hash = "#/settings";
   host.innerHTML = statsMount;
   const lifetime = new AbortController();

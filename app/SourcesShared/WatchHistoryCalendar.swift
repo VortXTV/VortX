@@ -18,13 +18,26 @@ struct WatchHistoryCalendar: Sendable {
         /// Only the exact parent's numeric suffix identifies episode coordinates.
         /// Preserve specials. Never reinterpret an opaque ID or a title-wide mark.
         fileprivate var numbers: (season: Int?, episode: Int)? {
-            guard title.type == "series", video.hasPrefix(title.id + ":") else { return nil }
-            let parts = video.dropFirst(title.id.utf8.count + 1).split(separator: ":", omittingEmptySubsequences: false)
-            guard (1...2).contains(parts.count), let last = parts.last,
+            guard title.type == "series" else { return nil }
+            return Self.coordinates(video, parent: title.id)
+        }
+
+        fileprivate static func coordinates(_ video: String, parent: String) -> (season: Int?, episode: Int)? {
+            guard video.hasPrefix(parent + ":") else { return nil }
+            let parts = video.dropFirst(parent.utf8.count + 1).split(separator: ":", omittingEmptySubsequences: false)
+            guard (1...2).contains(parts.count), parts.allSatisfy({ $0.first != "-" }), let last = parts.last,
                   let episode = Int(last), episode > 0 else { return nil }
             if parts.count == 1 { return (nil, episode) }
             guard let season = Int(parts[0]), season >= 0 else { return nil }
             return (season, episode)
+        }
+
+        /// An absolute episode and a season episode are different coordinates.
+        /// Strip padding only after an exact parent match, never from the parent ID.
+        fileprivate static func normalized(_ video: String, parent: String) -> String {
+            guard let pair = coordinates(video, parent: parent) else { return video }
+            let season = pair.season.map { String($0) + ":" } ?? ""
+            return parent + ":" + season + String(pair.episode)
         }
 
         var season: Int? { numbers?.season }
@@ -172,6 +185,44 @@ struct WatchHistoryCalendar: Sendable {
             }
         }
 
+        // One or two numeric suffixes may identify an episode. Match either
+        // spelling only under the exact parent supplied by an accepted row.
+        struct Coordinate: Hashable {
+            let parent, video: String
+        }
+        func coordinates(_ unit: String) -> [Coordinate] {
+            var prefix = unit[...], results: [Coordinate] = []
+            for _ in 0..<2 {
+                guard let split = prefix.lastIndex(of: ":") else { break }
+                prefix = prefix[..<split]
+                let parent = String(prefix)
+                guard Entry.coordinates(unit, parent: parent) != nil else { break }
+                results.append(Coordinate(parent: parent, video: Entry.normalized(unit, parent: parent)))
+            }
+            return results
+        }
+        var links: [Coordinate: String] = [:]
+        for (source, destination) in keys.aliases {
+            try Task.checkCancellation()
+            let target = unitKey(destination)
+            for coordinate in coordinates(source) + coordinates(target) {
+                // Never guess between inconsistent explicit alias destinations.
+                links[coordinate] = (links[coordinate] ?? target) == target ? target : ""
+            }
+        }
+        var episodeRetirements: [Coordinate: UInt64] = [:], linkedRetirements: [String: UInt64] = [:]
+        for (unit, stamp) in retired {
+            try Task.checkCancellation()
+            for coordinate in coordinates(unit) {
+                if coordinate.video != unit {
+                    episodeRetirements[coordinate] = max(stamp, episodeRetirements[coordinate] ?? 0)
+                }
+                if let link = links[coordinate], !link.isEmpty {
+                    linkedRetirements[link] = max(stamp, linkedRetirements[link] ?? 0)
+                }
+            }
+        }
+
         var saved: [Title: VortxJSON] = [:]
         for item in library["items"]?.array ?? [] where item["kind"] == .string("standard") {
             try Task.checkCancellation()
@@ -189,7 +240,7 @@ struct WatchHistoryCalendar: Sendable {
         }
         var newest: [Unit: Entry] = [:]
         newest.reserveCapacity(history.count)
-        func accept(_ row: VortxJSON, marked: Bool, point: String? = nil) {
+        func accept(_ row: VortxJSON, marked: Bool?, point: String? = nil) {
             let raw = point ?? row["videoId"]?.stringValue ?? row["metaId"]?.stringValue
             guard let raw, PortableWatchHistory.validID(raw) else { return }
             let context = contexts[raw]
@@ -213,11 +264,22 @@ struct WatchHistoryCalendar: Sendable {
                       saved[Title(type: other, id: canonical)] == nil else { return }
             }
             let title = Title(type: type, id: canonical)
-            let video = raw == id ? title.id : unitKey(raw)
+            let unit = raw == id ? title.id : unitKey(raw)
+            let video = type == "series" && unit != title.id ? Entry.normalized(unit, parent: title.id) : unit
             guard WatchStats.isVODType(type), !video.isEmpty,
                   row["type"] == nil || row["type"] == .string(type),
                   context?["type"] == nil || context?["type"] == .string(type),
                   title.type == "series" || video == title.id else { return }
+            // Only an explicit series owner can transfer its clock to a linked
+            // episode. The other spelling might have been processed first.
+            let coordinate = Coordinate(parent: title.id, video: video)
+            let link = linked.contains(unit) ? unit : links[coordinate]
+            if type == "series", video != title.id, let clock = retired[title.id], let link, !link.isEmpty {
+                linkedRetirements[link] = max(clock, linkedRetirements[link] ?? 0)
+                let key = Unit.linkedEpisode(link)
+                if let earlier = newest[key], earlier.stamp <= clock { newest.removeValue(forKey: key) }
+            }
+            guard let marked else { return } // Context alone establishes ownership, never a viewing.
             var stamp = row["updatedAt"]?.projectedUInt64 ?? 0
             if !marked {
                 guard points[raw] != .null, type != "series" || video != title.id,
@@ -235,9 +297,16 @@ struct WatchHistoryCalendar: Sendable {
                           stamp != resumeAt || signal?["resume_ms"] == nil || matches else { return }
                 }
             }
-            guard stamp > max(retired[title.id] ?? 0, retired[video] ?? 0), stamp <= now else { return }
-            let key: Unit = type == "series" && video != title.id && linked.contains(video)
-                ? .linkedEpisode(video) : .local(title, video)
+            let key: Unit
+            if type == "series" && video != title.id {
+                guard stamp > (episodeRetirements[coordinate] ?? 0) else { return }
+                if let link, !link.isEmpty {
+                    guard stamp > max(linkedRetirements[link] ?? 0, retired[link] ?? 0) else { return }
+                    key = .linkedEpisode(link)
+                } else { key = .local(title, video) }
+            } else { key = .local(title, video) }
+            guard stamp > max(retired[title.id] ?? 0, retired[video] ?? 0, retired[unit] ?? 0),
+                  stamp <= now else { return }
             let direct = raw == video
             if let previous = newest[key] {
                 if previous.stamp > stamp { return }
@@ -255,6 +324,12 @@ struct WatchHistoryCalendar: Sendable {
             let displayVideo = raw.hasPrefix(id + ":") && !video.hasPrefix(title.id + ":")
                 ? title.id + raw.dropFirst(id.utf8.count) : video
             newest[key] = Entry(title: title, video: displayVideo, name: name, stamp: stamp, marked: marked, direct: direct)
+        }
+        if !linked.isEmpty && !retired.isEmpty {
+            for (key, context) in contexts {
+                try Task.checkCancellation()
+                accept(context, marked: nil, point: key)
+            }
         }
         for row in history {
             try Task.checkCancellation()
@@ -281,7 +356,8 @@ struct WatchHistoryCalendar: Sendable {
         var start = 0, yearStart = 0, year: Int?
         func summarize(_ range: Range<Int>, list: Bool) throws -> Summary {
             var result = Summary()
-            var counts: [Title: (row: Int, count: Int)] = [:], genres: [String: Int] = [:]
+            var counts: [Title: (row: Int, count: Int)] = [:]
+            var genres: [String: (name: String, count: Int)] = [:]
             for index in range {
                 try Task.checkCancellation()
                 let entry = rows[index]
@@ -291,9 +367,19 @@ struct WatchHistoryCalendar: Sendable {
                     if list { titles.append(index) }
                     if entry.title.type == "movie" { result.movies += 1 } else { result.series += 1 }
                     if let values = saved[entry.title]?["genres"]?.array {
-                        let tags = Set(values.prefix(32).compactMap(\.stringValue).filter(PortableWatchHistory.validTitle))
+                        var tags = Set<String>()
+                        for value in values.prefix(32) {
+                            guard let raw = value.stringValue, PortableWatchHistory.validTitle(raw) else { continue }
+                            let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let key = tag.folding(options: .caseInsensitive, locale: nil)
+                            var genre = genres[key] ?? (name: tag, count: 0)
+                            // Prefer an existing title-case label without rewriting acronyms.
+                            if tag != genre.name, (tag == tag.capitalized ? 0 : 1, tag)
+                                < (genre.name == genre.name.capitalized ? 0 : 1, genre.name) { genre.name = tag }
+                            if tags.insert(key).inserted { genre.count += 1 }
+                            genres[key] = genre
+                        }
                         if !tags.isEmpty { result.genreCoverage += 1 }
-                        for tag in tags { genres[tag, default: 0] += 1 }
                     }
                 }
                 counts[entry.title, default: (index, 0)].count += 1
@@ -301,9 +387,9 @@ struct WatchHistoryCalendar: Sendable {
             result.mostRecorded = Array(counts.values.sorted {
                 $0.count != $1.count ? $0.count > $1.count : $0.row < $1.row
             }.prefix(WatchStats.topTitlesLimit))
-            result.genres = genres.sorted {
-                $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key
-            }.prefix(WatchStats.topGenresLimit).map { ($0.key, $0.value) }
+            result.genres = Array(genres.values.sorted {
+                $0.count != $1.count ? $0.count > $1.count : $0.name < $1.name
+            }.prefix(WatchStats.topGenresLimit))
             return result
         }
         while start < rows.count {

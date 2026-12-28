@@ -50,6 +50,9 @@ import com.vortx.android.player.PlayerChapter
 import com.vortx.android.player.PlayerEngine
 import com.vortx.android.player.CaptionReadingSource
 import com.vortx.android.player.acceptsReadingLanguage
+import com.vortx.android.player.NativePicture
+import com.vortx.android.player.PictureRenderer
+import com.vortx.android.player.PictureValues
 import com.vortx.android.player.SceneOutput
 import com.vortx.android.player.SceneSound
 import com.vortx.android.player.SceneWords
@@ -165,7 +168,7 @@ class MpvPlayer private constructor(
     private val mpv: MPVLib,
     private val appContext: Context,
     caBundlePath: String,
-) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer, CaptionReadingSource, SceneOutput, PlaybackMeterSource {
+) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer, CaptionReadingSource, SceneOutput, PlaybackMeterSource, PictureRenderer {
 
     private val soundRules = currentSoundRules(appContext)
     @Volatile private var volumeRejected = false
@@ -914,6 +917,7 @@ class MpvPlayer private constructor(
         var retireAlignment: (() -> Unit)? = null
         val (loadGeneration, initialSubtitleSelection) = synchronized(subtitleGenerationGate) {
             if (released.get() || originalPlaybackOwner?.isActive != true) return
+            picture.apply(PictureValues())
             sceneSound.release()
             downloadedCaptions.sceneMask.value = null
             replay.end()
@@ -1190,6 +1194,18 @@ class MpvPlayer private constructor(
         runCatching { mpv.setPropertyString(OPT_DEMUXER_MAX_BYTES, value) }
         runCatching { mpv.setPropertyString(OPT_DEMUXER_MAX_BYTES_CACHE, value) }
     }
+
+    private val picture = NativePicture(mpv::getPropertyInt) { name, value ->
+        mpv.setPropertyString(name, value.toString())
+    }
+    override val nativePictureColour = true
+    override fun setPictureValues(load: Long, first: Int, second: Int, third: Int): Boolean =
+        synchronized(subtitleGenerationGate) {
+            if (released.get() || load != _state.value.seekLoad) return@synchronized false
+            val values = PictureValues(first, second, third)
+            if (values != PictureValues() && !canReplay(load)) return@synchronized false
+            picture.apply(values)
+        }
 
     override fun canReplay(load: Long): Boolean = synchronized(subtitleGenerationGate) {
         !released.get() && originalPlaybackOwner?.isActive == true && load == _state.value.seekLoad &&
@@ -2314,7 +2330,8 @@ class MpvPlayer private constructor(
             // not observable here: the file's own existence + size IS the success signal. A VO that never
             // serviced the grab (or a surface-direct frame mpv could not read) leaves no file, or an empty
             // one -> null, and the caller simply skips this capture tick.
-            if (!file.exists() || file.length() <= 0L) return@withContext null
+            if (!file.exists() || file.length() !in 1L..16L * 1024 * 1024) return@withContext null
+            currentCoroutineContext().ensureActive()
 
             // Decode DOWNSCALED. inSampleSize keeps a 4K grab from ever being fully realised in memory:
             // this runs on a jetsam-bound device alongside mpv's own decode buffers, so a full-size ARGB
@@ -2323,17 +2340,20 @@ class MpvPlayer private constructor(
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(file.absolutePath, bounds)
             val srcWidth = bounds.outWidth
-            if (srcWidth <= 0 || bounds.outHeight <= 0) return@withContext null
+            if (srcWidth !in 1..16_384 || bounds.outHeight !in 1..16_384 ||
+                srcWidth.toLong() * bounds.outHeight > 64L * 1024 * 1024) return@withContext null
+            val edge = maxOf(srcWidth, bounds.outHeight)
             val opts = BitmapFactory.Options().apply {
-                inSampleSize = sampleSizeFor(srcWidth, maxWidth)
+                inSampleSize = sampleSizeFor(edge, maxWidth)
             }
             val decoded = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return@withContext null
 
             // inSampleSize only halves, so the subsampled bitmap is >= maxWidth; scale the remainder
             // exactly. Never upscale a frame that is already narrower than maxWidth.
-            val scaled = if (decoded.width > maxWidth) {
-                val height = (decoded.height.toDouble() * maxWidth / decoded.width).toInt().coerceAtLeast(1)
-                Bitmap.createScaledBitmap(decoded, maxWidth, height, true)
+            val decodedEdge = maxOf(decoded.width, decoded.height)
+            val scaled = if (decodedEdge > maxWidth) {
+                fun shrink(dimension: Int) = (dimension.toDouble() * maxWidth / decodedEdge).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(decoded, shrink(decoded.width), shrink(decoded.height), true)
                     .also { if (it !== decoded) decoded.recycle() }
             } else {
                 decoded

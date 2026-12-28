@@ -333,8 +333,7 @@ internal fun PlayerChrome(
     onSelectPooledSubtitle: (SubtitlePoolClient.PooledSubtitle) -> Unit = {},
     /// Suspendable scrub preview; the session owns bitmap work and any bounded local-cache read on a
     /// worker dispatcher. Changing the destination cancels the old request before it can reach the UI.
-    scrubPreview: suspend (Double) -> Bitmap? = { null },
-    scrubPreviewRevision: Long = 0L,
+    playbackPicture: PlaybackPicture? = null,
     /// Shared with the host so keyboard shortcuts can open these same sheets and yield to an open sheet.
     controlSheet: PlayerSheetState,
     sourceOptions: PlayerSourceMenu = PlayerSourceMenu.Empty,
@@ -405,6 +404,7 @@ internal fun PlayerChrome(
     /// live), gated by the host with [com.vortx.android.player.extras.SkipEditPolicy]; null hides the row.
     onSubmitSkipTime: (() -> Unit)? = null,
     serverSkipAction: ServerSkipAction? = null,
+    titleSkipMenu: TitleSkipMenu? = null,
     /// TV-ONLY additions (the phone host leaves both at their defaults, so its chrome is byte-for-byte
     /// unchanged). [shareLink] is the raw usable link this stream can be shared as -- a direct/debrid URL, or a
     /// magnet URI rebuilt from a torrent's info-hash -- and, when non-null, adds a "QR for your phone" row to
@@ -770,8 +770,7 @@ internal fun PlayerChrome(
             backStepMs = backStepMs,
             seekStepSeconds = seekStepSeconds,
             onInteraction = onInteraction,
-            scrubPreview = scrubPreview,
-            scrubPreviewRevision = scrubPreviewRevision,
+            scrubSource = playbackPicture?.source,
             seekBarStyle = seekBarStyle,
             chapters = chapters,
             skipBands = skipBands,
@@ -1677,6 +1676,17 @@ internal fun PlayerChrome(
                 onInteraction()
                 openSheet = ControlSheet.NONE
             }
+            ControlSheet.PICTURE_PREVIEWS -> {
+                val original = remember { playbackPicture?.visit }
+                if (playbackPicture == null || playbackPicture.visit !== original) {
+                    LaunchedEffect(Unit) {
+                        if (openSheet == ControlSheet.PICTURE_PREVIEWS) openSheet = ControlSheet.NONE
+                    }
+                } else PictureAndPreviewsSheet(playbackPicture, isTvPlayer) {
+                    onInteraction()
+                    stepBack()
+                }
+            }
             ControlSheet.PLAYER_SETTINGS -> ControlSelectionSheet(
                 title = stringResource(R.string.player_controls_settings),
                 options = buildList {
@@ -1765,6 +1775,10 @@ internal fun PlayerChrome(
                             dismissOnPick = false,
                         ),
                     )
+                    titleSkipMenu?.let { menu ->
+                        add(SheetOption(context.getString(menu.heading(ControlSheet.TITLE_SKIPS)), false,
+                            showChevron = true, dismissOnPick = false, opens = ControlSheet.TITLE_SKIPS))
+                    }
                     serverSkipAction?.let { action ->
                         add(SheetOption(context.getString(action.label), selected = false,
                             dismissOnPick = false, onPick = action.onPick))
@@ -1783,6 +1797,10 @@ internal fun PlayerChrome(
                             ),
                         )
                     }
+                    if (playbackPicture != null) add(SheetOption(
+                        stringResource(R.string.picture_preview_title), selected = false,
+                        showChevron = true, opens = ControlSheet.PICTURE_PREVIEWS, dismissOnPick = false,
+                    ))
                     add(
                         SheetOption(
                             label = "Seek Bar Style",
@@ -1833,6 +1851,16 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
+            ControlSheet.TITLE_SKIPS, ControlSheet.TITLE_INTRO, ControlSheet.TITLE_RECAP, ControlSheet.TITLE_CREDITS -> {
+                if (titleSkipMenu == null) {
+                    LaunchedEffect(page) { if (controlSheet.page === page) openSheet = ControlSheet.NONE }
+                } else ControlSelectionSheet(
+                    title = context.getString(titleSkipMenu.heading(openSheet)),
+                    options = titleSkipMenu.options(openSheet) { id, args -> context.getString(id, *args) },
+                    emberAccent = emberAccent,
+                    onDismiss = { openSheet = ControlSheet.NONE },
+                )
+            }
             ControlSheet.SLEEP -> ControlSelectionSheet(
                 title = stringResource(R.string.player_sleep_timer),
                 options = buildList {
@@ -2536,6 +2564,7 @@ private fun subtitleSettingsOptions(
     timing.statusRows.forEach { status ->
         add(SheetOption(strings.text(status), false, enabled = false, isStatus = true))
     }
+    strings.drift(timing)?.let { add(SheetOption(it, false, enabled = false, isStatus = true)) }
     timing.rows.forEach { row ->
         val detail = if (row.isStep) formatDelay(timing.handSeconds) else strings.detail(row).orEmpty()
         val opens = when (row) {
@@ -3622,8 +3651,7 @@ internal fun TransportBar(
     /// Reported on every scrub drag frame so the host's auto-hide timer cannot expire mid-gesture and
     /// yank the slider out from under the finger. No-op by default.
     onInteraction: () -> Unit = {},
-    scrubPreview: suspend (Double) -> Bitmap? = { null },
-    scrubPreviewRevision: Long = 0L,
+    scrubSource: ScrubSource? = null,
     seekBarStyle: SeekBarStyle = SeekBarStyle.CLASSIC,
     chapters: List<PlayerChapter> = emptyList(),
     skipBands: List<SkipBand> = emptyList(),
@@ -3659,16 +3687,8 @@ internal fun TransportBar(
         else -> 0f
     }
 
-    // Crop/decode runs in the session's worker context. A new destination, source callback, or newly
-    // available sheet/frame cancels the old effect; an old result cannot replace a newer scrub bubble.
-    val scrubSeconds = if (duration > 0L) (scrubValue * duration / 1000.0) else 0.0
-    var previewBitmap by remember(scrubbing, duration, scrubSeconds.toLong(), scrubPreview, scrubPreviewRevision) {
-        mutableStateOf<Bitmap?>(null)
-    }
-    LaunchedEffect(scrubbing, duration, scrubSeconds.toLong(), scrubPreview, scrubPreviewRevision) {
-        previewBitmap = null
-        if (scrubbing && duration > 0L) previewBitmap = scrubPreview(scrubSeconds)
-    }
+    val inspection = previewInspection(scrubSource, isTvPlayer, position, duration, backStepMs, seekStepMs,
+        onSeek, onInteraction, replayScrub)
 
     Column(
         modifier = modifier
@@ -3686,18 +3706,8 @@ internal fun TransportBar(
                 }
             },
     ) {
-        // Scrub preview, drawn ABOVE the transport row so it never covers the slider the finger is on.
-        // Present only while dragging a title that actually has a community sheet; otherwise the row is
-        // simply absent and the transport looks exactly as it does today.
-        previewBitmap?.let { bmp ->
-            Image(
-                bitmap = bmp.asImageBitmap(),
-                contentDescription = null,
-                modifier = Modifier
-                    .padding(start = 64.dp, bottom = 8.dp)
-                    .size(width = 160.dp, height = 90.dp)
-                    .clip(RoundedCornerShape(8.dp)),
-            )
+        if (scrubbing && duration > 0L) {
+            ScrubPicture(scrubSource, (scrubValue * duration).toLong(), Modifier.padding(start = 64.dp, bottom = 8.dp))
         }
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -3848,6 +3858,7 @@ internal fun TransportBar(
                     .height(30.dp)
                     .then(tvTransportControlModifier(isTvPlayer, tvHeaderFocus))
                     .onFocusChanged { timeTrackFocused = it.hasFocus }
+                    .then(inspection)
                     .then(tvTimeLabelEntryModifier(isTvPlayer && tvHeaderFocus != null && duration > 0L, tvTimeLabelFocus)),
             )
             // Total, Time left or Ends at; pressing it (Select on a remote) switches and remembers the choice.

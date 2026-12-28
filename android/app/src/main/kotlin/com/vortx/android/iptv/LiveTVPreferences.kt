@@ -661,6 +661,70 @@ class LiveTVPreferences(
         current() && layoutCurrent(expected, publisher) && storage.read(OWNER_KEY) == expected.ownerTag &&
             current() && layoutCurrent(expected, publisher)
 
+    // Statistics have their own consent. Absence means off, while malformed data never enables
+    // collection and can still be erased. Parse the bounded ledger outside the preferences lock.
+    internal fun readViewing(
+        expected: State, publisher: ContinueWatchingOwner, current: () -> Boolean,
+    ): LiveViewing? {
+        if (!publisher.usesEngineHistory) return null
+        fun permitted() = historyCurrent(expected) && admitsLayout(expected, publisher, current)
+        val slot = viewerLayoutPrefix(expected, publisher) + "viewing"
+        val raw = synchronized(this) {
+            if (!permitted()) return null
+            storage.read(slot)
+        }
+        return LiveViewing.decode(raw)?.takeIf {
+            synchronized(this) { permitted() && storage.read(slot) == raw }
+        }
+    }
+
+    internal fun resetViewing(
+        expected: State, publisher: ContinueWatchingOwner, previous: LiveViewing?, enabled: Boolean,
+        current: () -> Boolean,
+    ): Boolean {
+        if (!publisher.usesEngineHistory || previous == null && enabled) return false
+        fun permitted() = (!enabled || expected.historyEnabled) && historyCurrent(expected) && admitsLayout(expected, publisher, current)
+        val slot = viewerLayoutPrefix(expected, publisher) + "viewing"
+        val raw = synchronized(this) {
+            if (!permitted()) return false
+            storage.read(slot)
+        }
+        val stored = LiveViewing.decode(raw)
+        if ((stored == null) != (previous == null) || stored?.token != previous?.token) return false
+        val replacement = if (enabled) LiveViewing.fresh().encode() else null
+        return synchronized(this) {
+            if (!permitted() || storage.read(slot) != raw) return false
+            val changes = mutableMapOf(slot to replacement)
+            if (!enabled || previous?.token != null) {
+                val prefix = layoutPrefix(expected.profileId)
+                for (key in storage.keys(prefix)) {
+                    if (key != slot && key.startsWith(prefix) && key.endsWith(".viewing")) changes[key] = null
+                }
+            }
+            permitted() && storage.writeStationChanges(changes) &&
+                permitted()
+        }
+    }
+
+    internal fun appendViewing(
+        expected: State, publisher: ContinueWatchingOwner, token: String, station: String, elapsed: Map<Long, Long>,
+        current: () -> Boolean,
+    ): Boolean {
+        if (!publisher.usesEngineHistory) return false
+        fun permitted() = expected.historyEnabled && historyCurrent(expected) && admitsLayout(expected, publisher, current)
+        val slot = viewerLayoutPrefix(expected, publisher) + "viewing"
+        val raw = synchronized(this) {
+            if (!permitted()) return false
+            storage.read(slot) ?: return false
+        }
+        val stored = LiveViewing.decode(raw)?.takeIf { it.token == token } ?: return false
+        val encoded = stored.adding(station, elapsed)?.encode() ?: return false
+        return synchronized(this) {
+            permitted() && storage.read(slot) == raw &&
+                storage.writeStationChanges(mapOf(slot to encoded)) && permitted()
+        }
+    }
+
     /** The file is excluded from transfer and backup, and profile retirement clears every publisher's slot.
      * Parse the bounded local listings outside the preference lock. Compare the saved value again at commit. */
     internal fun guideEdits(
@@ -703,7 +767,7 @@ class LiveTVPreferences(
         fun permitted() = historyCurrent(expected) && admitsLayout(expected, publisher, current)
         if (!permitted()) return false
         val prefix = layoutPrefix(expected.profileId)
-        val slots = storage.keys(prefix).filter { it.startsWith(prefix) && it.endsWith(".hud") }
+        val slots = storage.keys(prefix).filter { it.startsWith(prefix) && (it.endsWith(".hud") || it.endsWith(".viewing")) }
         if (!permitted()) return false
         storage.write(prefix + "history-off", if (enabled) null else "1")
         storage.write(key(RECENTS_KEY, expected.profileId), null)
@@ -1185,7 +1249,9 @@ class LiveTVPreferences(
             if (account.isBlank() || storage.read(OWNER_KEY) != ownerTag(account)) return
             val layouts = roster.mapTo(hashSetOf(), ::guideDigest)
             val prefix = "vortx.live.layout."
-            storage.keys(prefix).filter { it.endsWith(".hud") && it.removePrefix(prefix).substringBefore('.') !in layouts }
+            storage.keys(prefix).filter {
+                (it.endsWith(".hud") || it.endsWith(".viewing")) && it.removePrefix(prefix).substringBefore('.') !in layouts
+            }
                 .forEach { storage.write(it, null) }
             val recents = "$RECENTS_KEY."
             storage.keys(recents).filter { it.removePrefix(recents) !in roster }.forEach { storage.write(it, null) }
@@ -1210,7 +1276,7 @@ class LiveTVPreferences(
         private fun retireFixtures(storage: LiveTVStorage, account: String, profileId: String): Boolean {
             if (account.isBlank() || profileId.isBlank() || storage.read(OWNER_KEY) != ownerTag(account)) return false
             storage.write(key(RECENTS_KEY, profileId), null)
-            storage.keys(layoutPrefix(profileId)).filter { it.endsWith(".fixtures") || it.endsWith(".guide") || it.endsWith(".hud") }
+            storage.keys(layoutPrefix(profileId)).filter { it.endsWith(".fixtures") || it.endsWith(".guide") || it.endsWith(".hud") || it.endsWith(".viewing") }
                 .forEach { storage.write(it, null) }
             return true
         }

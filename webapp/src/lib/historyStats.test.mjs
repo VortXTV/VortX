@@ -519,3 +519,47 @@ test("ordinary received owner rows cannot transfer through a reentrant overlay n
  assert.equal(f.viewers.activeProfile().name,"main-b");
  assert.equal(f.stats().read().entries.length,0,"main B cannot inherit A's progress from the outer receive");
 });
+
+test("Stats applies resets and removals across episode padding and known aliases without editing portable history", async () => {
+  const native = JSON.parse(readFileSync(new URL("./fixtures/native-sync-carrier.json", import.meta.url))).cases[0].document;
+  const id = native.nativeSync.ownerProfileId;
+  (native.nativeSync.profiles[id].profile ?? native.nativeSync.profiles[id]).parental = { kids: false };
+  const log = {}, contexts = {};
+  function row(parent, suffix, state) {
+    const key = parent + ":" + suffix;
+    contexts[key] = { type: "series", metaId: parent, name: key, durationMs: 200000, updatedAt: 100 };
+    log[key] = state;
+  }
+  const watched = { watched_at: 1700000000 }, reset = { reset_at: 1710000000 };
+  row("tt123", "01:002", watched);
+  row("tt123", "1:2", reset);
+  row("tt123", "1:3", watched);
+  row("tt123", "01:003", reset);
+  row("tmdb:456", "00:004", watched);
+  row("tt123", "0:4", { removed_at: watched.watched_at });
+  row("tt123", "5", watched);
+  row("tmdb:456", "0005", reset);
+  row("tt123", "1:6", { resume_at: 1700000000, resume_ms: 10000 });
+  row("tmdb:456", "01:06", reset);
+  row("tt123", "01:007", { watched_at: 1720000000 });
+  row("tt123", "1:7", reset);
+  row("tt123", "2:2", watched);
+  row("tt999", "1:2", watched);
+  row("opaque:1", "2", watched);
+  row("opaque", "01:02", reset);
+  row("tt123", "1:8", reset);
+  native.nativeSync.watches[id] = { identityLinks: [["tt123", "tmdb:456"]], log, contexts };
+  const f = await page({ native });
+  await f.load([{ ...episode("01:008", "2024-01-01"), metaId: "tmdb:456", videoId: "tmdb:456:01:008" }]);
+  const archive = f.archive();
+  const before = archive.read();
+  assert.equal(before.entries.length, 10, "portable records retain their exact episode coordinates");
+  const expected = ["opaque:1:2", "tt123:01:007", "tt123:2:2", "tt999:1:2"];
+  assert.deepEqual(archive.openStats().read().entries.map(row => row.videoId).sort(), expected);
+  f.render();
+  f.open();
+  assert.equal(f.find('[data-stats-count="records"]').textContent, "4");
+  assert.equal(f.find('[data-stats-count="episodes"]').textContent, "4");
+  assert.deepEqual(archive.read(), before);
+  f.dispose();
+});

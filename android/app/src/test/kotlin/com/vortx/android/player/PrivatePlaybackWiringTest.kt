@@ -68,12 +68,32 @@ class PrivatePlaybackWiringTest {
             .substringBefore("sourceFailureDispatched = true"))
     }
 
+    @Test fun onlyAConfirmedCaptureBindsTheSessionAndOnlyTheVideoSurfaceMayBeCopied() {
+        val host = source("player/PlaybackPicture")
+        val admitted = host.indexOf("!before.matches(after)")
+        val bind = host.indexOf("session.configure(")
+        assertTrue(admitted >= 0 && bind > admitted && bind < host.indexOf("session.recordFrame("))
+        val media = source("player/ExoPlayerEngine").substringAfter("override suspend fun captureFrameJpeg")
+            .substringBefore("override fun onEnterBackground(")
+        assertTrue("playable.privateSession != null" in media && "item.drmConfiguration == null" in media)
+        assertTrue("videoInputRange(video) == PlaybackDynamicRange.SDR" in media)
+        assertTrue("state.value.seekRevision == revision" in media)
+        assertTrue("playerView?.videoSurfaceView === surface" in media)
+        val capture = source("player/SurfacePreview")
+        assertTrue("val original = holder.surface" in capture && "PixelCopy.request(original, bitmap" in capture)
+        assertFalse("MediaMetadataRetriever" in capture)
+    }
+
     @Test fun privacyCoversDirectCallbacksAndBackgroundPublication() {
         val screen = source("player/PlayerScreen")
         assertTrue("playable.privateSession?.owner" in screen)
         assertTrue("currentPlayable.privateSession == null && castManager.isEnabled" in screen)
-        assertTrue("currentPlayable.privateSession != null" in screen.substringAfter("val trickplayCapture")
-            .substringBefore("engine.captureFrameJpeg"))
+        assertTrue("privateSession = currentPlayable.privateSession != null" in
+            screen.substringAfter("rememberPlaybackPicture(").substringBefore("create = { TrickplaySession"))
+        val capture = source("player/PlaybackPicture").substringBefore("engine.captureFrameJpeg")
+        assertTrue("if (privateSession || viewer == null" in capture.substringBefore("create().also"))
+        assertTrue("density == PreviewDensity.OFF" in capture)
+        assertTrue("if (!active() || engine.state.value.isPaused)" in capture)
         assertTrue("playable.privateSession != null" in source("player/PlayerMediaSession"))
         assertTrue("playable.privateSession != null" in source("profile/LastStreamStore")
             .substringAfter("fun saveReady(").substringBefore("latestPosition = null"))

@@ -43,6 +43,22 @@ data class WatchRecord(
     val isMovie: Boolean get() = type == "movie"
 }
 
+/** Fold numeric padding only after an exact, accepted series parent. Absolute episodes remain
+ * distinct from seasonal ones. Opaque IDs, signs, overflow and extra components retain their spelling. */
+internal fun normalizedEpisodeId(parent: String, unit: String): String {
+    if (!unit.startsWith("$parent:") || ":0" !in unit) return unit
+    val start = parent.length + 1
+    val divider = unit.indexOf(':', start)
+    fun number(from: Int, end: Int): Int? {
+        if (from >= end || !(from until end).all { unit[it] in '0'..'9' }) return null
+        return unit.substring(from, end).toIntOrNull()
+    }
+    val episode = number(if (divider < 0) start else divider + 1, unit.length)?.takeIf { it > 0 } ?: return unit
+    if (divider < 0) return "$parent:$episode"
+    val season = number(start, divider) ?: return unit
+    return "$parent:$season:$episode"
+}
+
 /** One genre's share of watch time within the current scope. */
 data class GenreStat(val name: String, val seconds: Double, val titles: Int = 0)
 
@@ -150,17 +166,33 @@ data class WatchStats(
             // Keep one accumulator per title. Avoid materializing every episode group and
             // sorting a second full-size list just to show the first few titles.
             val byTitle = HashMap<Pair<String, String>, WatchRecord>()
+            val units = HashMap<Triple<String, String, String>, WatchRecord>()
             var episodes = 0
             var marks = 0
-            for ((i, row) in records.withIndex()) {
+            var counted = 0
+            for ((i, source) in records.withIndex()) {
                 if (i % 512 == 0) checkActive()
-                if (row.marked == true) marks++
-                if (row.isSeries) {
-                    episodes = boundedPlayTotal(episodes, when (row.marked) {
-                        null -> row.plays
-                        true -> if (row.unitId == row.id) 0 else 1
-                        false -> 0
-                    })
+                if (!isVODType(source.type) || source.id.isBlank() || isInternalID(source.id) ||
+                    source.unitId.isBlank() || isInternalID(source.unitId)) continue
+                // Import fields such as runtime, playhead and times watched cannot become elapsed time.
+                // Resolve repeated units before counting marks, independently of input order.
+                val row = if (source.marked == null) {
+                    if (source.isSeries) episodes = boundedPlayTotal(episodes, source.plays)
+                    counted++
+                    source
+                } else {
+                    val id = if (source.isSeries) normalizedEpisodeId(source.id, source.unitId) else source.id
+                    val unit = Triple(source.type, source.id, id)
+                    val old = units[unit]
+                    if (old != null) {
+                        val order = compareValues(old.lastWatched, source.lastWatched)
+                        if (order > 0 || order == 0 && old.marked == true) continue
+                    } else counted++
+                    val change = (if (source.marked) 1 else 0) - (if (old?.marked == true) 1 else 0)
+                    marks += change
+                    if (source.isSeries && source.unitId != source.id) episodes += change
+                    units[unit] = source
+                    if (source.plays == 0 && source.watchSeconds == 0.0) source else source.copy(plays = 0, watchSeconds = 0.0)
                 }
                 val key = row.type to row.id
                 val previous = byTitle[key]
@@ -175,8 +207,8 @@ data class WatchStats(
             var series = 0
             var totalSeconds = 0.0
             var covered = 0
-            val genreSeconds = HashMap<String, Double>()
-            val genreTitles = HashMap<String, Int>()
+            val genreSeconds = java.util.TreeMap<String, Double>(String.CASE_INSENSITIVE_ORDER)
+            val genreTitles = java.util.TreeMap<String, Int>(String.CASE_INSENSITIVE_ORDER)
             val descending = compareByDescending<WatchRecord> { it.watchSeconds }.thenByDescending { it.plays }
                 .thenByDescending { it.lastWatched }.thenBy { it.type }.thenBy { it.id }
             val ranked = java.util.PriorityQueue(descending.reversed())
@@ -199,7 +231,8 @@ data class WatchStats(
                     if (ranked.size == topTitles) ranked.poll()
                     ranked.add(record)
                 }
-                val genres = genresByTitle[entry.key]?.distinct()
+                val genres = genresByTitle[entry.key]?.map(String::trim)?.filter(String::isNotEmpty)
+                    ?.distinctBy { it.lowercase() }
                 if (genres.isNullOrEmpty()) continue
                 covered++
                 val share = record.watchSeconds / genres.size.toDouble()
@@ -230,14 +263,14 @@ data class WatchStats(
                 titlesCount = byTitle.size,
                 moviesCount = movies,
                 seriesCount = series,
-                episodesCount = episodes,
+                episodesCount = clampPlayCount(episodes),
                 topGenres = genres,
                 genreCoverage = covered,
                 longestBinge = binge,
                 topTitles = ranked.sortedWith(descending).map {
                     TitleStat(it.id, it.name, it.type, it.poster, it.watchSeconds, it.plays, it.lastWatched)
                 },
-                recordCount = records.size,
+                recordCount = counted,
                 markCount = marks,
             )
         }

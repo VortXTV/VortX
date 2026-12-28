@@ -26,7 +26,7 @@ function observe(identity: string | null) {
 
 /** Device-only preferences share one positive profile selection, including the account projection's
  *  binding and storage slot. Keep the original caption digest intact, with a distinct domain for each preference. */
-export function viewerLocal(namespace: "night-sound" | "offline" | "live-recordings" | "cinema-intro" | "episode-choices" | "home.hidden" | "episode-alerts" | "caption-style" | "caption-presets" | "playback-rate" | "source-starts" | "source-marks" | "saved-moments" | "playback-sample" | "playback-choices" | "up-next" | "post-play" | "bad-source-auto-retry" | "auto-skip-kinds" | "theme-colours" | "source-badges" | "source-shortlist" | "player-actions" | "playback-shortcuts" | "settings-order" | "advisories" | "player-posters" | "season-subtitles" | "scene-care" | "caption-reading" | "track-preferences" | "service-health") {
+export function viewerLocal(namespace: "night-sound" | "offline" | "live-recordings" | "cinema-intro" | "episode-choices" | "title-skips" | "home.hidden" | "episode-alerts" | "caption-style" | "caption-presets" | "playback-rate" | "source-starts" | "source-marks" | "saved-moments" | "playback-sample" | "playback-choices" | "up-next" | "post-play" | "bad-source-auto-retry" | "auto-skip-kinds" | "theme-colours" | "source-badges" | "source-shortlist" | "player-actions" | "playback-shortcuts" | "settings-order" | "advisories" | "player-posters" | "season-subtitles" | "scene-care" | "caption-reading" | "track-preferences" | "service-health") {
   const { session, revision, mode } = sessionOwner();
   if (mode === "blocked") { observe(null); return null; }
   const accountId = session?.account.id;
@@ -54,8 +54,10 @@ export function viewerLocal(namespace: "night-sound" | "offline" | "live-recordi
   const reading = namespace === "caption-reading";
   const presets = namespace === "caption-presets";
   const choice = presets || namespace === "night-sound" || namespace === "track-preferences" || namespace === "up-next" || namespace === "cinema-intro" || namespace === "playback-shortcuts" || reading || namespace === "source-shortlist" || namespace === "post-play" || namespace === "scene-care" || namespace === "playback-choices" || namespace === "advisories" || namespace === "player-posters";
-  const scoped = choice || namespace === "service-health";
-  const readSlot = namespace === "cinema-intro" ? movieCountSlot : localRecommendationSlot;
+  const titleSkips = namespace === "title-skips";
+  if (titleSkips && session && session.dataKey?.length !== 32) return null;
+  const scoped = choice || titleSkips || namespace === "service-health";
+  const readSlot = namespace === "cinema-intro" || titleSkips ? movieCountSlot : localRecommendationSlot;
   const slot = scoped ? readSlot(profile.id) : undefined;
   if (slot === null) return null;
   const hash = canonicalJSONHashSync([accountId ?? null, profile.id, profile.binding ?? null, profile.slot], namespace + "-v1");
@@ -66,7 +68,7 @@ export function viewerLocal(namespace: "night-sound" | "offline" | "live-recordi
       ? canonicalJSONHashSync([hash, Array.from(session.dataKey)], namespace + "-owner-v1") : undefined,
     key: namespace === "service-health" ? hash + "." + slot : reading ? (profile.binding ? slot + ".reading" : localGlossaryKey(accountId, profile.id)) :
       presets ? (profile.binding ? slot + ".caption-presets" : localCaptionPresetsKey(accountId, profile.id)) :
-      namespace === "episode-choices" ? seriesLocalKey(namespace, session, profile.id, profile.binding) :
+      namespace === "episode-choices" || namespace === "title-skips" ? seriesLocalKey(namespace, session, profile.id, profile.binding) :
       choice && profile.binding ? slot + (namespace === "night-sound" ? ".sound" : namespace === "track-preferences" ? ".tracks" : namespace === "up-next" ? ".up-next" : namespace === "cinema-intro" ? ".cinema-intro" : namespace === "playback-shortcuts" ? ".shortcuts" : namespace === "source-shortlist" ? ".shortlist" : namespace === "post-play" ? ".post-play" : namespace === "scene-care" ? ".scenes" : namespace === "advisories" ? ".advisories" : namespace === "player-posters" ? ".posters" : ".choices") : "vortx.web." + namespace + "." + hash,
     current() {
       return generation === profileGeneration && !!selection() && (!scoped || readSlot(profile.id) === slot) &&

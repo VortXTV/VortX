@@ -193,7 +193,7 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         self.assertGreater(header, status, "the status branch is drawn before the header branch")
         branch = panel[status:header]
         self.assertFalse_in("uppercased()", branch)
-        self.assertTrue_in(".lineLimit(2)", branch)
+        self.assertTrue_in(".lineLimit(panelKind == .skipPreferences ? nil : 2)", branch)
         factory = declaration(self.tv, "private func timingStatusRow(")
         self.assertTrue_in("isHeader: true", factory, "a status row is skipped by focus like a header")
         self.assertTrue_in("isStatus: true", factory)
@@ -209,7 +209,7 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         self.assertGreater(header, status)
         branch = renderer[status:header]
         self.assertFalse_in("uppercased()", branch)
-        self.assertTrue_in(".lineLimit(2)", branch)
+        self.assertTrue_in(".lineLimit(panel == .skipPreferences ? nil : 2)", branch)
 
     def test_notice_view_is_outside_any_alert(self):
         for name, text in (("PlayerScreen.swift", self.ios), ("TVPlayerView.swift", self.tv)):

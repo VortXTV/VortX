@@ -175,7 +175,9 @@ import com.vortx.android.skip.AutoSkipCountdownPolicy
 import com.vortx.android.skip.AutoSkipCountdownState
 import com.vortx.android.skip.IntroPromptTiming
 import com.vortx.android.skip.MpvChapter
-import com.vortx.android.skip.SegmentResolver
+import com.vortx.android.skip.TitleSkipChoices
+import com.vortx.android.skip.TitleSkipPlan
+import com.vortx.android.skip.plan
 import com.vortx.android.skip.SegmentCandidate
 import com.vortx.android.skip.SkipSegment
 import com.vortx.android.skip.SkipSegments
@@ -2986,13 +2988,16 @@ fun PlayerScreen(
             markerChoice = if (mounted()) result else ServerSegmentReader.Choice()
         }
     }
-    val skipTimeline = rememberSkipTimeline(playbackSessionKey, titleMarkers, markerChoice.markers,
-        playerState.durationMs, chapters, currentPlayable.isLive || currentPlayable.isTrailer)
-    val skipSegments = skipTimeline.segments
     // A single terminal sample can also revise the duration. That retires old skip targets, but
     // must not promote an early end while this source’s latest timing is still unknown.
     val waitingForMarkers = ((mayReadTitle || playerState.hasEnded) && skipTitle != null && !skipLookupComplete) ||
         markerChoice.checking
+    val titleSkips = rememberTitleSkipSettings(skipStore, skipTitle, currentPlayable, trackViewer, captionSettings.viewer)
+    val skipPlan = rememberSkipTimeline(playbackSessionKey, titleMarkers, markerChoice.markers,
+        playerState.durationMs, chapters, currentPlayable.isLive || currentPlayable.isTrailer,
+        titleSkips?.choices ?: TitleSkipChoices(), waitingForMarkers)
+    val skipTimeline = skipPlan.timeline
+    val skipSegments = skipTimeline.segments
     SideEffect {
         progressTimeline.protectStory(markerDuration,
             if (waitingForMarkers) Double.POSITIVE_INFINITY else skipTimeline.protectedUntil)
@@ -3090,7 +3095,7 @@ fun PlayerScreen(
     fun skipOwner() = AutoSkipActionOwner(autoSkipIdentity, playbackSessionKey, engine,
         autoSkipCountdown.epoch, skipSeekRevision, playerState)
 
-    fun ownsSkipAction(owner: AutoSkipActionOwner, segment: SkipSegment): Boolean {
+    fun ownsSkipAction(owner: AutoSkipActionOwner, segment: SkipSegment, fromMenu: Boolean = false): Boolean {
         val current = owner.engine.state.value
         return builtEngine === owner.engine &&
             engine === owner.engine &&
@@ -3100,8 +3105,10 @@ fun PlayerScreen(
             skipSeekRevision == owner.seekRevision &&
             (!segment.serverPrompt || (!markerChoice.markers.isNullOrEmpty() && serverReaderCurrent())) &&
             autoSkipIdentity == owner.mediaId &&
-            !autoSkipCountdown.isSuppressed(segment) &&
-            introPrompts.presentedAt(latestSkipSegments, current.positionMs, autoSkipDecision)?.segment == segment &&
+            (if (fromMenu) autoSkipCountdown.canSkipFromMenu(segment) else !autoSkipCountdown.isSuppressed(segment)) &&
+            partySession?.state?.value?.followingHost != true &&
+            (introPrompts.at(latestSkipSegments, current.positionMs) == segment ||
+                introPrompts.presentedAt(latestSkipSegments, current.positionMs, autoSkipDecision)?.segment == segment) &&
             (!introPrompts.adjusts(segment) || (owner.stillMounted(current) && skipStore.canEditPriorities)) &&
             !sourceSwitchState.isSwitching &&
             !playerExitRequested &&
@@ -3128,12 +3135,13 @@ fun PlayerScreen(
         autoSkipDecision = AutoSkipCountdownDecision.Idle
     }
 
-    fun manualSkip(pressed: SkipSegment, owner: AutoSkipActionOwner): Boolean {
+    fun manualSkip(pressed: SkipSegment, owner: AutoSkipActionOwner, fromMenu: Boolean = false): Boolean {
         // The active file may have supplied better timing since the viewer pressed the button.
         val positionMs = owner.engine.state.value.positionMs
         val segment = SkipSegments.manualTarget(latestSkipSegments, positionMs, pressed.kind, introPrompts)
             ?: return false
-        if (!introPrompts.acceptsCorrection(pressed, segment, positionMs) || !ownsSkipAction(owner, segment)) return false
+        if (pressed.promptVisible != segment.promptVisible ||
+            !introPrompts.acceptsCorrection(pressed, segment, positionMs) || !ownsSkipAction(owner, segment, fromMenu)) return false
         val upperBound = latestState.durationMs.takeIf { it > 0L }
         val target = (segment.end * 1000.0).roundToLong()
             .coerceAtLeast(0L)
@@ -3156,7 +3164,34 @@ fun PlayerScreen(
         return true
     }
 
-    val visiblePrompt = if (!controlsLocked && !pip.isInPip && !castOwned && !effectiveError &&
+    fun titleSkipMenu(): TitleSkipMenu? {
+        val settings = titleSkips ?: return null
+        val page = controlSheet.page
+        if (!page.sheet.editingTitleSkips && page.sheet != ControlSheet.PLAYER_SETTINGS) return null
+        fun current() = controlSheet.page === page && settings.current() && evidenceActive() &&
+            !controlsLocked && !pip.isInPip && !castChooserOpen && !stillWatchingPrompt && !awaitingQuality &&
+            currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded() &&
+            sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+            playerState.acceptsTitleSkipEdit(engine.state.value,
+                canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null))
+        if (!current()) return null
+        val active = introPrompts.at(skipSegments, playerState.positionMs)?.takeUnless {
+            it.kind == SkipSegment.Kind.PREVIEW || !autoSkipCountdown.canSkipFromMenu(it)
+        }
+        val owner = skipOwner()
+        return TitleSkipMenu(settings.series, settings.choices, skipPlan, autoSkipDelaySeconds, autoSkipKinds,
+            active?.kind, settings.failed, save = { next ->
+                if (page.sheet.editingTitleSkips && withCurrentSubtitleOwnerState { current() && settings.save(next) }) {
+                    invalidateAutoSkipPending(engine.state.value.positionMs)
+                }
+            }, skip = {
+                if (active != null && page.sheet == ControlSheet.TITLE_SKIPS && current() &&
+                    owner.stillMounted(engine.state.value)) manualSkip(active, owner, fromMenu = true)
+            })
+    }
+
+    val visiblePrompt = if (!controlSheet.value.editingTitleSkips && partyUi?.followingHost != true &&
+        !controlsLocked && !pip.isInPip && !castOwned && !effectiveError &&
         !playerState.hasEnded && !sourceSwitchState.isSwitching && !playerExitRequested) {
         introPrompts.presentedAt(skipSegments, playerState.positionMs, autoSkipDecision)?.takeUnless {
             autoSkipCountdown.isSuppressed(it.segment) || playerState.seekPending && introPrompts.leads(it.segment, playerState.positionMs)
@@ -3168,192 +3203,152 @@ fun PlayerScreen(
         mutableStateOf(visiblePrompt?.manual == false)
     }
 
-    val followingPartyHost = partyUi?.followingHost == true
-    var skipWasFollowing by remember(autoSkipIdentity) { mutableStateOf(false) }
-    // Advance only from real engine telemetry. A paused, buffering, terminal, replacing, cast, PiP,
-    // locked, errored, or exiting player cannot spend countdown time. The decision is retained as Compose
-    // state so its actual five-second (or user-selected) remaining value drives the visible prompt.
-    LaunchedEffect(
-        autoSkipIdentity,
-        autoSkipDelaySeconds,
-        autoSkipKinds,
-        followingPartyHost,
-        replay?.looping,
-        waitingForMarkers,
-        skipSegments,
-        playerState.positionMs,
-        playerState.isPaused,
-        playerState.isBuffering,
-        playerState.hasEnded,
-        effectiveError,
-        sourceSwitchState.isSwitching,
-        castOwned,
-        pip.isInPip,
-        controlsLocked,
-        playerExitRequested,
-        engine,
-    ) {
-        val positionMs = latestState.positionMs.coerceAtLeast(0L)
-        val activeSegment = activeSkipSegment(skipSegments, positionMs)
-        val tailSegment = activeSegment?.isReplayTail == true
-        val suppressAutomaticSkip = partySession?.state?.value?.followingHost == true ||
-            (activeSegment?.kind == SkipSegment.Kind.CREDITS && episodeEnd?.holdsCredits == true) ||
-            (replay?.looping == true && !tailSegment)
-        if (skipWasFollowing != suppressAutomaticSkip) {
-            invalidateAutoSkipPending(positionMs)
-            skipWasFollowing = suppressAutomaticSkip
-        }
-        val awaitingSceneBoundary = waitingForMarkers && tailSegment
-        val engineMounted = builtEngine === engine && engineHolder.get() === engine
-        val playbackActive = engineMounted && !suppressAutomaticSkip &&
-            playbackIntent.snapshot().shouldPlay &&
-            !latestState.isPaused &&
-            !latestState.isBuffering &&
-            !latestState.hasEnded &&
-            !effectiveError &&
-            !sourceSwitchState.isSwitching &&
-            !castOwned &&
-            !pip.isInPip &&
-            !controlsLocked &&
-            !playerExitRequested
-        val expectedMedia = autoSkipIdentity
-        val expectedSession = playbackSessionKey
-        val expectedEngine = engine
-        // Never mutate the object currently held by Compose. The policy mutates its state in place, so
-        // each telemetry sample gets a detached working copy and publishes that replacement atomically.
-        val nextCountdown = autoSkipCountdown.detachedCopy()
-        val decision = AutoSkipCountdownPolicy.advance(
-            state = nextCountdown,
-            mediaId = expectedMedia,
-            segment = activeSegment,
-            positionMs = positionMs,
-            durationMs = latestState.durationMs.takeIf { it > 0L },
-            playbackActive = playbackActive,
-            delaySeconds = if (suppressAutomaticSkip || awaitingSceneBoundary) 0.0 else activeSegment?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds) ?: 0.0,
-        )
-        autoSkipCountdown = nextCountdown
-        autoSkipDecision = decision
-
-        if (decision is AutoSkipCountdownDecision.Skip && activeSegment != null && !activeSegment.serverPrompt) {
-            // Re-check all ownership immediately before the seek. A source switch, user seek, engine
-            // replacement, or cast/PiP transition may have invalidated this decision since the sample.
-            val currentEngineState = expectedEngine.state.value
-            val currentPositionSec = currentEngineState.positionMs.coerceAtLeast(0L) / 1000.0
-            val stillCurrent = autoSkipCountdown.mediaId == expectedMedia &&
-                !activeSegment.manualOnly && activeSkipSegment(latestSkipSegments, currentEngineState.positionMs) == activeSegment &&
-                partySession?.state?.value?.followingHost != true &&
-                AutoSkipCountdownPolicy.isCurrent(
-                    state = autoSkipCountdown,
-                    mediaId = expectedMedia,
-                    segment = activeSegment,
-                    epoch = decision.epoch,
-                ) &&
-                playbackSessionKey == expectedSession && sourceSwitchState.sessionKey == expectedSession &&
-                originalPlaybackOwner?.isActive == true && sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
-                builtEngine === expectedEngine &&
-                engineHolder.get() === expectedEngine &&
+    @Composable
+    @androidx.compose.runtime.NonRestartableComposable
+    fun BindSkipCountdown() {
+        val followingPartyHost = partyUi?.followingHost == true
+        var skipWasFollowing by remember(autoSkipIdentity) { mutableStateOf(false) }
+        // Advance only from real engine telemetry. A paused, buffering, terminal, replacing, cast, PiP,
+        // locked, errored, or exiting player cannot spend countdown time. The decision is retained as Compose
+        // state so its actual five-second (or user-selected) remaining value drives the visible prompt.
+        LaunchedEffect(
+            autoSkipIdentity,
+            autoSkipDelaySeconds,
+            autoSkipKinds,
+            followingPartyHost,
+            partyUi?.phase,
+            controlSheet.value.editingTitleSkips,
+            replay?.looping,
+            waitingForMarkers,
+            skipSegments,
+            playerState.positionMs,
+            playerState.isPaused,
+            playerState.isBuffering,
+            playerState.hasEnded,
+            effectiveError,
+            sourceSwitchState.isSwitching,
+            castOwned,
+            pip.isInPip,
+            controlsLocked,
+            playerExitRequested,
+            engine,
+        ) {
+            val positionMs = latestState.positionMs.coerceAtLeast(0L)
+            val activeSegment = activeSkipSegment(skipSegments, positionMs)
+            val tailSegment = activeSegment?.isReplayTail == true
+            val suppressAutomaticSkip = partySession?.state?.value?.followingHost == true ||
+                !canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) ||
+                controlSheet.value.editingTitleSkips ||
+                (activeSegment?.kind == SkipSegment.Kind.CREDITS && episodeEnd?.holdsCredits == true) ||
+                (replay?.looping == true && !tailSegment)
+            if (skipWasFollowing != suppressAutomaticSkip) {
+                invalidateAutoSkipPending(positionMs)
+                skipWasFollowing = suppressAutomaticSkip
+            }
+            val awaitingSceneBoundary = waitingForMarkers && tailSegment
+            val engineMounted = builtEngine === engine && engineHolder.get() === engine
+            val playbackActive = engineMounted && !suppressAutomaticSkip &&
                 playbackIntent.snapshot().shouldPlay &&
-                !currentEngineState.isPaused &&
-                !currentEngineState.isBuffering &&
-                !currentEngineState.hasEnded &&
-                currentPositionSec >= activeSegment.start &&
-                currentPositionSec < activeSegment.end &&
+                !latestState.isPaused &&
+                !latestState.isBuffering &&
+                !latestState.hasEnded &&
                 !effectiveError &&
                 !sourceSwitchState.isSwitching &&
                 !castOwned &&
                 !pip.isInPip &&
                 !controlsLocked &&
-                !playerExitRequested &&
-                engineMounted &&
-                playbackActive
-            if (stillCurrent) {
-                skipSeekRevision++
-                expectedEngine.seekTo(decision.targetPositionMs)
-                progressTimeline.issuedSkip(currentEngineState, expectedEngine.state.value, activeSegment)
-                val committedCountdown = autoSkipCountdown.detachedCopy()
-                if (
-                    AutoSkipCountdownPolicy.completeIfCurrent(
-                        state = committedCountdown,
+                !playerExitRequested
+            val expectedMedia = autoSkipIdentity
+            val expectedSession = playbackSessionKey
+            val expectedEngine = engine
+            // Never mutate the object currently held by Compose. The policy mutates its state in place, so
+            // each telemetry sample gets a detached working copy and publishes that replacement atomically.
+            val nextCountdown = autoSkipCountdown.detachedCopy()
+            val decision = AutoSkipCountdownPolicy.advance(
+                state = nextCountdown,
+                mediaId = expectedMedia,
+                segment = activeSegment,
+                positionMs = positionMs,
+                durationMs = latestState.durationMs.takeIf { it > 0L },
+                playbackActive = playbackActive,
+                delaySeconds = if (suppressAutomaticSkip || awaitingSceneBoundary) 0.0 else activeSegment?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds) ?: 0.0,
+            )
+            autoSkipCountdown = nextCountdown
+            autoSkipDecision = decision
+
+            if (decision is AutoSkipCountdownDecision.Skip && activeSegment != null && !activeSegment.serverPrompt) {
+                // Re-check all ownership immediately before the seek. A source switch, user seek, engine
+                // replacement, or cast/PiP transition may have invalidated this decision since the sample.
+                val currentEngineState = expectedEngine.state.value
+                val currentPositionSec = currentEngineState.positionMs.coerceAtLeast(0L) / 1000.0
+                val stillCurrent = autoSkipCountdown.mediaId == expectedMedia &&
+                    !activeSegment.manualOnly && activeSkipSegment(latestSkipSegments, currentEngineState.positionMs) == activeSegment &&
+                    partySession?.state?.value?.followingHost != true &&
+                    canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
+                    !controlSheet.value.editingTitleSkips && titleSkips?.current?.invoke() != false &&
+                    playerState.acceptsTitleSkipEdit(currentEngineState, currentPlayable.providerIsCurrent() &&
+                        !currentPlayable.serverAccessEnded()) &&
+                    AutoSkipCountdownPolicy.isCurrent(
+                        state = autoSkipCountdown,
+                        mediaId = expectedMedia,
                         segment = activeSegment,
                         epoch = decision.epoch,
-                    )
-                ) {
-                    autoSkipCountdown = committedCountdown
-                    autoSkipDecision = AutoSkipCountdownDecision.Idle
-                    skipPillFocusedCancel = false
+                    ) &&
+                    playbackSessionKey == expectedSession && sourceSwitchState.sessionKey == expectedSession &&
+                    originalPlaybackOwner?.isActive == true && sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                    builtEngine === expectedEngine &&
+                    engineHolder.get() === expectedEngine &&
+                    playbackIntent.snapshot().shouldPlay &&
+                    !currentEngineState.isPaused &&
+                    !currentEngineState.isBuffering &&
+                    !currentEngineState.hasEnded &&
+                    currentPositionSec >= activeSegment.start &&
+                    currentPositionSec < activeSegment.end &&
+                    !effectiveError &&
+                    !sourceSwitchState.isSwitching &&
+                    !castOwned &&
+                    !pip.isInPip &&
+                    !controlsLocked &&
+                    !playerExitRequested &&
+                    engineMounted &&
+                    playbackActive
+                if (stillCurrent) {
+                    skipSeekRevision++
+                    expectedEngine.seekTo(decision.targetPositionMs)
+                    progressTimeline.issuedSkip(currentEngineState, expectedEngine.state.value, activeSegment)
+                    val committedCountdown = autoSkipCountdown.detachedCopy()
+                    if (
+                        AutoSkipCountdownPolicy.completeIfCurrent(
+                            state = committedCountdown,
+                            segment = activeSegment,
+                            epoch = decision.epoch,
+                        )
+                    ) {
+                        autoSkipCountdown = committedCountdown
+                        autoSkipDecision = AutoSkipCountdownDecision.Idle
+                        skipPillFocusedCancel = false
+                    }
                 }
             }
         }
     }
+    BindSkipCountdown()
 
-    // Community trickplay (shared scrub previews). Three seams, all fail-soft, all keyed per title:
-    //   1. KEY + FETCH  -- below, once the engine reports a real duration.
-    //   2. CAPTURE      -- the wall-clock driver further down.
-    //   3. SERVE        -- suspendable worker preview handed to the chrome's scrubber.
-    // The session owns its own scope (it must outlive this composition to flush on exit), so it is only
-    // remembered here, never scoped to the composition.
-    val trickplay = remember(playbackSessionKey) { TrickplaySession(context, originalPlaybackOwner, trackViewer) }
-    val trickplayPreviewRevision by trickplay.previewRevision.collectAsStateWithLifecycle()
-
-    // KEY + FETCH. Gated on a real reported duration because the content key is
-    // sha1(imdb:season:episode:durationBucket) -- keying on 0 would compute the WRONG key and index a
-    // different pool row. This is the same `durationMs > 0` gate the skip-segment fetch above uses, so it
-    // is the established contract for "the engine now knows the title's real length".
-    //
-    // [TrickplaySession.configure] is idempotent and does the tmdb->imdb resolve itself: a hub/TMDB-catalog
-    // play arrives with mediaRef.imdb == null and only a numeric tmdb id, and a tt-only content key would
-    // silently drop it (the known past root cause of an account that contributed nothing from any device).
-    LaunchedEffect(playbackSessionKey, playerState.durationMs > 0L) {
-        val durationMs = latestState.durationMs
-        // A junk-length file must never key (or feed) the SHARED community pool: its duration bucket
-        // is the wrong file's, not the episode's. Same never-poison rule as the progress writes.
-        if (durationMs <= 0L || isJunkDuration(durationMs, currentPlayable)) return@LaunchedEffect
-        if (currentPlayable.privateSession == null) trickplay.configure(currentPlayable.mediaRef, durationMs / 1000.0)
-    }
-
-    // CAPTURE. A wall-clock driver, deliberately NOT a position-delta driver: Apple runs both (a timePos
-    // handler plus a timer) because a 4K/HDR debrid stream can coalesce or never emit position ticks, and
-    // the timer is the one that always fires. Android's [PlayerState] republishes position ~1s on both
-    // engines, but the timer is still the robust choice and needs no second code path.
-    //
-    // Gates mirror Apple's `maybeCaptureLocalTrickplay`: never grab while paused or buffering (a stalled
-    // frame is a duplicate at best, an unrendered black frame at worst), and never before a real duration
-    // (the session is not keyed yet, so the frame would be buffered against no title and thrown away).
-    // A null return is the normal, expected outcome on the ExoPlayer engine, which cannot read back a
-    // SurfaceView without breaking Dolby Vision -- see [PlayerEngine.captureFrameJpeg]. It is also a
-    // terminal signal for this scheduler: a native renderer that declined or threw once must never be
-    // re-entered every ten seconds. The mpv lane owns its direct-surface guard; this is the caller-side
-    // circuit breaker that guarantees the guard is not repeatedly stressed after an adverse response.
-    val trickplayCapture = remember(engine, playbackSessionKey) { TrickplayCaptureCircuitBreaker() }
-    LaunchedEffect(engine, playbackSessionKey) {
-        if (currentPlayable.privateSession != null) return@LaunchedEffect
-        while (true) {
-            delay((TrickplaySession.CAPTURE_INTERVAL_S * 1000).toLong())
-            val s = latestState
-            // The runtimeMismatch gate keeps a condemned file's frames out of the shared pool (the
-            // configure above already refused to key the session on a junk duration).
-            // The settle check keeps an unrendered mid-switch frame out of the shared timeline.
-            if (s.isPaused || s.isBuffering || s.durationMs <= 0L || runtimeMismatch ||
-                afrHolder.get()?.isSettling() == true || originalPlaybackOwner?.isActive != true
-            ) continue
-            val jpeg = trickplayCapture.attempt {
-                engine.captureFrameJpeg(TRICKPLAY_TILE_MAX_WIDTH)
-            } ?: continue
-            // Read the source height HERE, while the engine is demonstrably alive and rendering, and bank
-            // it with the frame. Doing it at teardown instead would mean a JNI property read against an
-            // engine that may already be released, which is a native crash, not a catchable one.
-            trickplay.recordFrame(jpeg, s.positionMs / 1000.0, videoHeightOf(engine))
-        }
-    }
-
-    // TEARDOWN FLUSH. The session pushes progressively during playback (Apple learned that a teardown may
-    // never fire: the title ends, the device sleeps, auto-advance takes over, or the process is killed), so
-    // this is the backstop that sends the final, fullest set. It survives this composition because the
-    // session owns a SupervisorJob scope rather than a remembered one, and it deliberately touches only
-    // session state, never the engine that is being released alongside it.
-    DisposableEffect(playbackSessionKey) {
-        onDispose { trickplay.finishAndFlush() }
-    }
+    val trickplayCapture = rememberPlaybackPicture(
+        playbackSessionKey, engine, playerState, trackViewer, sourceSwitchCoordinator,
+        privateSession = currentPlayable.privateSession != null,
+        eligible = evidenceActive() && !runtimeMismatch && !castChooserOpen && !pip.isInPip &&
+            !stillWatchingPrompt && !showSkipEditor && !awaitingQuality &&
+            (currentPlayable.downloadedPlaybackAdmission == null || downloadedFileMounted) &&
+            canObserveLocalBuffering(partyUi?.phase, partyPanelOpen),
+        timeline = skipTimeline, scenes = sceneCare.previewRanges, waiting = waitingForMarkers,
+        create = { TrickplaySession(context, originalPlaybackOwner, trackViewer) },
+        canIssue = {
+            evidenceActive() && afrHolder.get()?.isSettling() != true && !castManager.state.value.isConnected &&
+                currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded() &&
+                sourceSwitchState.playable === currentPlayable && withCurrentSubtitleOwnerState { true }
+        },
+    )
 
     fun requestEpisodeSwitch(episode: Episode, advance: Boolean = false) {
         val resolver = currentOnSwitchEpisode
@@ -3387,7 +3382,7 @@ fun PlayerScreen(
         BindEpisodeEnd(episodeEnd, playerState, engine, skipTimeline, waitingForMarkers, isTvPlayer,
             remaining = visiblePrompt?.remainingSeconds,
             keep = { visibleSkip?.let { cancelAutomaticSkip(it, skipOwner()) } },
-            skip = visibleSkip?.takeIf { it.kind == SkipSegment.Kind.CREDITS }?.let { marker ->
+            skip = visibleSkip?.takeIf { it.kind == SkipSegment.Kind.CREDITS && it.promptVisible }?.let { marker ->
                 val owner = skipOwner()
                 val issue: () -> Unit = { manualSkip(marker, owner) }
                 issue
@@ -4966,6 +4961,7 @@ fun PlayerScreen(
             // HDR tone-map (mpv-only). The chrome persists the mode; the host re-applies it to the live engine.
             hdrToneMapAvailable = engine.hdrToneMapAvailable,
             onApplyHdrToneMap = { engine.applyHdrToneMap() },
+            titleSkipMenu = titleSkipMenu(),
             serverSkipAction = serverReader?.let {
                 val choice = markerChoice
                 val label = when {
@@ -4993,10 +4989,8 @@ fun PlayerScreen(
             } else {
                 null
             },
-            // SERVE: bitmap work and bounded local disk fallback stay on the session's worker context.
-            // Revision also refreshes a stationary scrub when a sheet or local frame arrives.
-            scrubPreview = trickplay::loadPreviewAt,
-            scrubPreviewRevision = trickplayPreviewRevision,
+            // Decode only a frame captured in this load, off the UI thread.
+            playbackPicture = trickplayCapture,
             // TV-only chrome opt-ins (both default off on the phone host, leaving its chrome unchanged).
             shareLink = shareLink,
             isTvPlayer = isTvPlayer,
@@ -5379,9 +5373,10 @@ private data class AutoSkipActionOwner(
 private fun rememberSkipTimeline(
     session: PlayerPlaybackSessionKey, title: List<SegmentCandidate>, server: List<SegmentCandidate>?,
     durationMs: Long, chapters: List<PlayerChapter>, ignoreChapters: Boolean,
-): SkipTimeline = remember(session, title, server, durationMs, chapters, ignoreChapters) {
+    choices: TitleSkipChoices, waiting: Boolean,
+): TitleSkipPlan = remember(session, title, server, durationMs, chapters, ignoreChapters, choices, waiting) {
     val markers = if (ignoreChapters) emptyList() else chapters.map { MpvChapter(it.title, it.startMs / 1000.0) }
-    SegmentResolver.timeline(title + server.orEmpty(), durationMs / 1000.0, markers)
+    choices.plan(title + server.orEmpty(), durationMs / 1000.0, markers, waiting)
 }
 
 @Composable
@@ -5507,7 +5502,7 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipButton(
 /// [PlayerEngine.playbackStats] "Resolution" entry ("1920x1080"), which BOTH engines already publish, so
 /// this needs no new engine API. Returns 0 when unknown, which the Worker accepts; Apple passes its
 /// `videoHeight` here. Never throws: an absent or unparseable entry is simply 0.
-private fun videoHeightOf(engine: PlayerEngine): Int {
+internal fun videoHeightOf(engine: PlayerEngine): Int {
     val resolution = runCatching { engine.playbackStats() }.getOrNull()
         ?.firstOrNull { it.first == "Resolution" }?.second ?: return 0
     return resolution.substringAfter('x', "").toIntOrNull() ?: 0
@@ -5741,11 +5736,6 @@ private fun isJunkDuration(fileDurationMs: Long, playable: Playable): Boolean {
 private fun isJunkEof(positionMs: Long, fileDurationMs: Long, playable: Playable): Boolean {
     return isJunkPlayerEof(positionMs, fileDurationMs, playable)
 }
-
-/// Tile width for a captured trickplay frame, in pixels. 480 == the `maxWidth` Apple passes on both of its
-/// capture paths. The sheet builder downscales again to its own 320x180 tile, so this is only the
-/// intermediate that keeps a 4K grab from being carried around at full size.
-private const val TRICKPLAY_TILE_MAX_WIDTH = 480
 
 /// Progress writeback cadence: report the live position to the host every few seconds while playing. The
 /// host debounces the actual engine dispatch, so this only needs to be frequent enough that a save-on-

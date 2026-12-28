@@ -2751,7 +2751,7 @@ struct PlayerScreen: View {
 
     private enum Panel: Identifiable, Equatable {
         case speed, subtitles, subtitleSettings, secondarySubtitles, subtitleLanguage(code: String, label: String), audio, audioSettings, video, sources, sourceAudio, episodes, info, playerSettings, sleep, quality, chapters, engine
-        case queue, queueItem(UUID), customizeControls, replay, liveAlternatives, touchOptions, stationHUD
+        case queue, queueItem(UUID), customizeControls, replay, liveAlternatives, touchOptions, stationHUD, skipPreferences
         var id: Int {
             switch self {
             case .speed: 0; case .subtitles: 1; case .subtitleSettings: 2; case .audio: 3
@@ -2760,6 +2760,7 @@ struct PlayerScreen: View {
             case .chapters: 12; case .engine: 13; case .secondarySubtitles: 14
             case .subtitleLanguage: 15; case .sourceAudio: 16
             case .queue: 17; case .queueItem: 18; case .customizeControls: 19; case .replay: 20; case .liveAlternatives: 21; case .touchOptions: 22; case .stationHUD: 23
+            case .skipPreferences: 24
             }
         }
         var title: String {
@@ -2768,7 +2769,7 @@ struct PlayerScreen: View {
             case .subtitleSettings: "Subtitle Settings"; case .secondarySubtitles: "Second Subtitle"
             case .subtitleLanguage(_, let label): label
             case .audio: "Audio"
-            case .audioSettings: "Audio Settings"; case .video: "Aspect Ratio"
+            case .audioSettings: "Audio Settings"; case .video: String(localized: "Picture & aspect ratio")
             case .sources: "Sources"; case .sourceAudio: "Audio"; case .info: String(localized: "Playback info"); case .playerSettings: "Player Settings"
             case .sleep: "Sleep Timer"; case .episodes: "Episodes"; case .quality: "Quality"
             case .chapters: "Chapters"; case .engine: "Player Engine"
@@ -2778,6 +2779,7 @@ struct PlayerScreen: View {
             case .stationHUD: String(localized: "Channel controls")
             case .liveAlternatives: String(localized: "Alternative channels")
             case .touchOptions: String(localized: "Player options")
+            case .skipPreferences: TitleSkipMenu.title
             }
         }
         /// These panels can lead to a file picker before a replacement stream is ready.
@@ -2855,13 +2857,7 @@ struct PlayerScreen: View {
     /// Wall-clock trickplay capture driver (player-agnostic backstop to the timePos-driven tick). Cancelled on
     /// disappear. See startTrickplayCaptureTimer.
     @State private var trickplayCaptureTimer: Task<Void, Never>?
-    @State private var trickplayRuntimeGate = TrickplayRuntimeLookupGate()
-    @State private var trickplayRuntimeTask: Task<Void, Never>?
-    /// Capture cadence in seconds. Matches the local frame cache's ~10s tile interval and the community
-    /// upload/vtt interval, so timer-driven and timePos-driven captures share one grid.
-    private static var trickplayCaptureIntervalSecs: Double {
-        Double(RemoteConfig.snapshot.captureIntervalSecs)
-    }
+    @StateObject private var sessionPicture = SessionPicture()
     @AppStorage("stremiox.videoSize") private var videoSize = "original"   // whole frame, correct aspect
     @AppStorage("stremiox.seekStep") private var seekStep = "10"            // skip-button step in seconds ("10"/"15"/"30")
     // In-player volume (D5). Persisted 0...100 (libmpv `volume` scale; AVPlayer maps to 0...1) so the level
@@ -3519,6 +3515,7 @@ struct PlayerScreen: View {
     /// and a completion recorded before the reload is never re-sent.
     @State private var playbackSessionID = UUID().uuidString
     @State private var movieWatchSession = MovieWatchSession<PlayerLoadToken>()
+    @State private var liveWatch: LiveWatchRecorder?
 #if os(iOS)
     @State private var playbackIdleTimerOwner = UUID()
 #endif
@@ -3682,6 +3679,10 @@ struct PlayerScreen: View {
     }
     @State private var autoSkipDelaySeconds = AutoSkipSettings.delaySeconds()
     @State private var autoSkipKinds = AutoSkipKinds()
+    private typealias SkipSlot = TitleSkipSlot<PlayerLoadToken>
+    @State private var skipChoiceOwner: SkipSlot?
+    @State private var editingSkipChoices: SkipSlot?
+    @State private var skipChoiceFailed = false
     @State private var episodeEndPreferences = EpisodeEndPreferences.read(profile: nil)
     @State private var episodeSourceUnavailable = false
     @State private var skipFetchOwner: SkipLookupRequestOwner<PlayerLoadToken>?
@@ -3724,6 +3725,9 @@ struct PlayerScreen: View {
                 postPlayAccess = PostPlayAccess.optedIn()
             }
             FullscreenPlaybackGate.shared.playerDidAppear(playbackGateToken)
+            if privatePlayback == nil, !isTrailer, downloadedPlayback == nil, liveWatch == nil, let liveNavigation {
+                liveWatch = LiveWatchRecorder(liveNavigation)
+            }
             if privatePlayback == nil, !isTrailer { RecentPlayback.shared.record(.begin, screen: playbackGateToken) }
             #if os(iOS)
             ApplePlaybackLifecycle.shared.mount(playbackGateToken) { playbackContinuityInput }
@@ -3737,6 +3741,7 @@ struct PlayerScreen: View {
         .playerSoundClock(phase: watchPartyScenePhase) { refreshPlayerSound() }
         .onValueChange(of: watchPartyScenePhase) { phase in
             if phase != .active {
+                liveWatch?.suspend()
                 if let target = nextSourceJoin?.withdraw() { presentStillWatching(pendingNext: target) }
                 nextSourceJoin?.cancel()
             }
@@ -3749,6 +3754,7 @@ struct PlayerScreen: View {
         }
         .onAppear { restoreWatchPartyPlayer() }
         .onReceive(WatchPartyLobby.shared.$connected.removeDuplicates().dropFirst().receive(on: DispatchQueue.main)) { connected in
+            if connected { liveWatch?.suspend() }
             if connected { retireSceneCare(); replayTools.cancel(); restoreWatchPartyPlayer() }
             else if !showWatchParty, watchPartyPanelModel != nil { invalidateWatchPartyOwner() }
         }
@@ -3763,7 +3769,11 @@ struct PlayerScreen: View {
 
     private var playerSceneWithWatchPartyOwnership: some View {
         playerSceneWithPartyPlaybackObservers
-        .onReceive(ProfileStore.shared.$activeID.dropFirst()) { _ in
+        .onReceive(ProfileStore.shared.$activeID.dropFirst()) { next in
+            if next != ProfileStore.shared.activeID {
+                _ = scrubThumbnails.bind(nil)
+                invalidateLocalTrickplayCapture()
+            }
             replayTools.cancel()
             invalidateWatchPartyOwner()
         }
@@ -3797,6 +3807,7 @@ struct PlayerScreen: View {
             if value != 1, watchPartyPanelModel != nil { invalidateWatchPartyOwner() }
         }
         .onValueChange(of: castOwnsPlayback) { casting in
+            if casting { liveWatch?.suspend() }
             if casting { retireSceneCare(); replayTools.cancel() }
             if casting, watchPartyPanelModel != nil { invalidateWatchPartyOwner() }
         }
@@ -3905,6 +3916,10 @@ struct PlayerScreen: View {
         // Panels and the failure screen list sources, so they follow every engine change.
         .onValueChange(of: presentedPanelOwner) {
             panelHistory.invalidate(unless: $0)
+            if panel == .skipPreferences, editingSkipChoices != editableSkipSlot { close() }
+        }
+        .onValueChange(of: panel == .skipPreferences ? currentSkip : nil) { _ in
+            if panel == .skipPreferences { panelRows = skipPreferenceRows() }
         }
         .onValueChange(of: panel != nil || loadFailed) { listsSources in engineChanges.followAll(listsSources) }
         .onValueChange(of: liveAlternativeExpired) { expired in
@@ -3943,6 +3958,8 @@ struct PlayerScreen: View {
             hydrateDirectResumeSeriesInventory()
         }
         .onDisappear {
+            liveWatch?.suspend()
+            liveWatch = nil
             invalidateWatchPartyOwner()
             replayTools.cancel()
             embeddedContributionLoad?.retire(); embeddedContributionLoad = nil
@@ -4624,11 +4641,7 @@ struct PlayerScreen: View {
             srcProbe("LOAD START host=\(url.host ?? "-") resume=\(resumeSeconds > 5 ? "Y@\(Int(resumeSeconds))s" : "N") explicit=\(startedFromExplicitPick ? "Y" : "N") debridRef=\(recordDebridRef != nil ? "Y(\(recordDebridRef!.service))" : "N") trailer=\(isTrailer ? "Y" : "N") willRouteAV=\(srcProbeRouteAV)")
             // Diagnostic-only: a notable transition (a source begins loading) surfaced in the heartbeat too.
             VXProbe.event("player", "open title=\(VXProbeRedaction.identityToken(curTitle))")
-            if privatePlayback == nil {
-                scrubThumbnails.configure(localCacheKey: trickplayLocalCacheKey)
-                configureCommunityTrickplayProvisional()
-                startTrickplayCaptureTimer()   // wall-clock capture backstop (fires on both engines)
-            }
+            reconcileSeekPreviewViewer()
             scheduleHide(); startLoadTimeout(); startIdleWatch()
             if let downloadedPlayback {
                 consecutiveAutoAdvances = downloadedPlayback.consecutiveAutoAdvances
@@ -5480,6 +5493,7 @@ struct PlayerScreen: View {
            event.loadToken == coordinator.player?.activeLoadToken, !event.transportSettled {
             completionEvidence.invalidateSettledPosition(owner: event.loadToken)
             watchedDwell.reset()
+            liveWatch?.suspend()
             return
         }
         if let loadToken, let transfer = engineSurfaceTransfer,
@@ -5565,7 +5579,10 @@ struct PlayerScreen: View {
         case MPVProperty.pausedForCache:
             if let loadToken, loadToken != coordinator.player?.activeLoadToken { return }
             if let b = data as? Bool {
-                if b { watchedDwell.reset() }
+                if b {
+                    watchedDwell.reset()
+                    liveWatch?.suspend()
+                }
                 buffering = b
             }
         case MPVProperty.videoParamsSigPeak:
@@ -5580,6 +5597,7 @@ struct PlayerScreen: View {
                ) {
                 let d = event.seconds
                 updateWatchedDwell(with: event)
+                if liveWatch != nil { observeLiveWatch(event) }
                 guard d.isFinite, d >= 0 else { return }
                 if isTrailer, handleTrailerVideoStall(event) { return }
                 // An earlier request can echo its destination during a new seek. A thumb
@@ -6021,7 +6039,10 @@ struct PlayerScreen: View {
             if let d = data as? Double, d.isFinite, d >= currentTime { bufferedTime = d }
         case MPVProperty.pause:
             if let loadToken, loadToken != coordinator.player?.activeLoadToken { return }
-            if let paused = data as? Bool, paused { watchedDwell.reset() }
+            if let paused = data as? Bool, paused {
+                watchedDwell.reset()
+                liveWatch?.suspend()
+            }
             // play()/pause() emit MPVProperty.pause optimistically and the KVO echo then arrives with the same
             // value, so gate every side effect on a real change: the scrobble pause/resume must fire once per
             // press, not twice (this also collapses the pre-existing KVO double-fire). The now-playing write is
@@ -6416,7 +6437,56 @@ struct PlayerScreen: View {
     /// one-tap resume this stream and reopening the title auto-picks the same quality - the iOS/Mac twin
     // MARK: - Local trickplay capture
 
+    private func reconcileSeekPreviewViewer() {
+        let current = SeekPreviewViewer.current()
+        let owned = privatePlayback == nil && !playbackExited && !isTrailer && current?.viewer.target == playbackMutationTarget
+        guard scrubThumbnails.bind(owned ? current : nil) else { return }
+        invalidateLocalTrickplayCapture()
+        trickplayCaptureTimer?.cancel()
+        guard scrubThumbnails.enabled else { return }
+        scrubThumbnails.configure(localCacheKey: trickplayLocalCacheKey)
+        configureCommunityTrickplayProvisional()
+        startTrickplayCaptureTimer()
+    }
+
+    private var playerVideoVisit: PlayerVideoVisit? {
+        guard !sceneCareUnavailable, !reconnecting, !hasUncommittedIssuedMedia, !persistenceBlockedForExit,
+              supersededAdvance == nil, let viewer = SeekPreviewViewer.current(),
+              viewer.viewer.target == playbackMutationTarget, let player = coordinator.player,
+              let load = player.activeLoadToken, callbackBelongsToCommittedMedia(load),
+              assetSanityAttempt.isAccepted(owner: load), audioAllowsEffects(load),
+              let source = TrickplayCaptureSource(player: player, loadToken: load) else { return nil }
+        if let direct = player as? AVPlayerEngineController, direct.player.isExternalPlaybackActive { return nil }
+        return PlayerVideoVisit(viewer: viewer, source: source, session: playbackSessionID,
+                                sourceGeneration: sourceSwitchGeneration, episodeGeneration: episodeSwitchGeneration)
+    }
+
+    private var pictureTarget: SessionPicture.Target? {
+        guard !isHDR, let player = coordinator.player as? MPVMetalViewController, !player.hdrAvailable,
+              !player.contentIsDolbyVision, let visit = playerVideoVisit else { return nil }
+        return SessionPicture.Target(player: player, visit: visit)
+    }
+
+    private var seekPreviewVisit: SeekPreviewVisit? {
+        guard scrubThumbnails.enabled, let visit = playerVideoVisit else { return nil }
+        let edition = curDebridRef == nil && downloadedPlayback == nil
+            ? curSourceStream?.hostedPreviewEdition(playing: curURL ?? url, isEpisode: isEpisodePlaybackContext) : nil
+        return SeekPreviewVisit(owner: visit, duration: automaticHistoryDuration(owner: visit.source.loadToken),
+                                timeline: skipTimeline, pending: skipTimingPending, personal: sceneCareInput, edition: edition,
+                                metadata: curMeta, details: core.usesNativeProfileState ? core.metaDetails : nil)
+    }
+
     private func showScrubPreview(at time: Double) {
+        scrubThumbnails.cancelCapture()
+        scrubThumbnails.requestPreview(at: time, visit: seekPreviewVisit, current: {
+            guard scrubbing ? scrubTarget == time : hoverPreviewTime == time else { return nil }
+            return seekPreviewVisit
+        }) {
+            showAcceptedScrubPreview(at: time)
+        }
+    }
+
+    private func showAcceptedScrubPreview(at time: Double) {
         scrubThumbnails.showPreview(time: time) {
             guard HostedPreviewConsent.shared.grant != nil,
                   !playbackExited, !effectivelyLive, !castOwnsPlayback, !skipEditActive,
@@ -6454,12 +6524,10 @@ struct PlayerScreen: View {
         return "u:\((curURL ?? url).absoluteString)"
     }
 
-    /// Key community trickplay EARLY off a PROVISIONAL duration from the title's `meta.runtime`, so capture
-    /// begins at the first positive timePos even when mpv never emits its `duration` event (a debrid
-    /// direct-HTTP MKV frequently doesn't). Fail-soft + idempotent: no-op without a tt id / parseable
-    /// runtime; the real mpv duration later re-keys the exact bucket and unblocks uploads.
+    /// Use already loaded metadata only. A missing duration never justifies
+    /// starting a separate runtime or media request for a seek preview.
     private func configureCommunityTrickplayProvisional() {
-        guard privatePlayback == nil else { return }
+        guard privatePlayback == nil, scrubThumbnails.enabled else { return }
         guard let m = curMeta else { return }
         if duration.isFinite, duration > 0 {
             guard let historyDuration = automaticHistoryDuration(owner: coordinator.player?.activeLoadToken) else { return }
@@ -6471,97 +6539,15 @@ struct PlayerScreen: View {
            let secs = loaded.runtimeSeconds, secs > 0 {
             // A tmdb-keyed hub play often carries its imdb id in the loaded meta for free
             // (behaviorHints.defaultVideoId = "tt…" / "tt…:s:e"); prefer it so the store skips its
-            // network resolve. The store resolves any remaining tmdb id itself.
+            // network resolve. An uncached identity stays local.
             let freeTT = m.libraryId.hasPrefix("tt") ? nil : CommunityTrickplay.ttPrefix(loaded.behaviorHints?.defaultVideoId)
             scrubThumbnails.configureCommunity(imdbId: freeTT ?? m.libraryId, season: m.season, episode: m.episode,
                                                duration: secs, isRealDuration: false)
-            return
         }
-        // The engine's metaDetails can be nil or holding ANOTHER title at play time (hub detail ->
-        // add-on detail -> play replaces it, or the load raced), which silently killed the provisional
-        // key: whole sessions captured frames that never became eligible to upload. Log the miss and
-        // self-heal with a one-shot runtime fetch; mpv's real duration (when it does arrive) still
-        // re-keys exactly as before. A tmdb-keyed play resolves its tt id FIRST (Cinemeta only speaks
-        // imdb), and the resolver caches the mapping for the store's own keying. Fail-soft on every step.
-        let key = "\(m.libraryId)|\(m.videoId)"
-        guard let claim = trickplayRuntimeGate.begin(key: key, now: Date.timeIntervalSinceReferenceDate) else { return }
-        trickplayRuntimeTask?.cancel()
-        VXProbe.log("tp", "provisional key MISS: playing=\(VXProbeRedaction.identityToken(m.libraryId)) metaDetails=\(VXProbeRedaction.identityToken(core.metaDetails?.meta?.id)) (fetching runtime)")
-        trickplayRuntimeTask = Task { @MainActor in
-            var succeeded = false
-            defer { trickplayRuntimeGate.finish(claim, now: Date.timeIntervalSinceReferenceDate, succeeded: succeeded) }
-            var ttId = m.libraryId
-            if !ttId.hasPrefix("tt") {
-                guard ttId.lowercased().hasPrefix("tmdb"),
-                      let tt = await CommunityTrickplay.resolveIMDbID(rawId: m.libraryId, seriesHint: m.season != nil) else {
-                    VXProbe.log("tp", "provisional key MISS stays: unresolvable id \(VXProbeRedaction.identityToken(m.libraryId))")
-                    return
-                }
-                ttId = tt
-            }
-            var secs = await Self.cinemetaRuntimeSeconds(kind: "movie", id: ttId)
-            if secs <= 0 { secs = await Self.cinemetaRuntimeSeconds(kind: "series", id: ttId) }
-            guard secs > 0 else {
-                VXProbe.log("tp", "provisional key MISS stays: no cinemeta runtime for \(VXProbeRedaction.identityToken(ttId))")
-                return
-            }
-            guard !Task.isCancelled, duration <= 0,
-                  curMeta?.libraryId == m.libraryId, curMeta?.videoId == m.videoId else { return }
-            succeeded = true
-            scrubThumbnails.configureCommunity(imdbId: ttId, season: m.season, episode: m.episode,
-                                               duration: secs, isRealDuration: false)
-        }
-    }
-
-    /// One-shot Cinemeta runtime for the provisional trickplay key when the engine meta is unavailable
-    /// or mismatched at play time. Returns 0 on any miss (network, shape, unparseable runtime).
-    private static func cinemetaRuntimeSeconds(kind: String, id: String) async -> Double {
-        guard let url = URL(string: "https://v3-cinemeta.strem.io/meta/\(kind)/\(id).json"),
-              let (data, _) = try? await URLSession.shared.data(from: url),
-              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let meta = obj["meta"] as? [String: Any] else { return 0 }
-        return parseRuntimeSeconds(meta["runtime"] as? String)
-    }
-
-    /// Minimal twin of CoreMeta.runtimeSeconds for a raw Cinemeta runtime string ("92 min", "1h 32m",
-    /// "2:05:00"). Kept here because the raw JSON path above never decodes a full CoreMeta.
-    private static func parseRuntimeSeconds(_ raw: String?) -> Double {
-        guard let r = raw?.lowercased().trimmingCharacters(in: .whitespaces), !r.isEmpty else { return 0 }
-        // Twin of CoreMeta.runtimeSeconds: compute in Double and cap each field so an add-on/Cinemeta garbage
-        // value yields 0 rather than trapping on Int overflow. A field over 24h (86_400s) is rejected; the
-        // total must be finite and positive and is clamped to a 24h ceiling.
-        let maxSeconds = 86_400.0
-        func field(_ rawField: Substring) -> Double? {
-            guard let n = Double(rawField.trimmingCharacters(in: .whitespaces)),
-                  n.isFinite, n >= 0, n <= maxSeconds else { return nil }
-            return n
-        }
-        func finalize(_ seconds: Double) -> Double {
-            guard seconds.isFinite, seconds > 0 else { return 0 }
-            return min(seconds, maxSeconds)
-        }
-        if r.contains(":") {
-            let p = r.split(separator: ":").compactMap { field($0) }
-            if p.count == 3 { return finalize(p[0] * 3600 + p[1] * 60 + p[2]) }
-            if p.count == 2 { return finalize(p[0] * 60 + p[1]) }
-        }
-        if let hRange = r.range(of: #"\d+\s*h"#, options: .regularExpression) {
-            let h = Double(r[hRange].filter(\.isNumber)) ?? 0
-            var mins = 0.0
-            if let mRange = r.range(of: #"\d+\s*m"#, options: .regularExpression,
-                                    range: hRange.upperBound..<r.endIndex) {
-                mins = Double(r[mRange].filter(\.isNumber)) ?? 0
-            }
-            guard h <= maxSeconds, mins <= maxSeconds else { return 0 }
-            return finalize(h * 3600 + mins * 60)
-        }
-        let minutes = Double(r.prefix { $0.isNumber }) ?? 0
-        guard minutes <= maxSeconds else { return 0 }
-        return finalize(minutes * 60)
     }
 
     private func maybeCaptureLocalTrickplay(at time: Double) {
-        guard !localTrickplayCaptureBreaker.isOpen else { return }
+        guard scrubThumbnails.enabled, !localTrickplayCaptureBreaker.isOpen else { return }
         // Player-AGNOSTIC capture: both engines emit MPVProperty.timePos (libmpv's coalesced tick and the
         // AVPlayer engine's periodic time observer), so this drives capture on Mac/iOS for libmpv AND AVPlayer.
         // A parallel wall-clock timer (startTrickplayCaptureTimer) is the belt-and-suspenders backstop for a
@@ -6570,7 +6556,7 @@ struct PlayerScreen: View {
         guard TrickplayCaptureCadencePolicy.shouldCapture(
             playbackTime: time,
             lastCaptureTime: lastLocalTrickplayCapture,
-            intervalSeconds: Self.trickplayCaptureIntervalSecs,
+            intervalSeconds: scrubThumbnails.captureInterval,
             playbackActive: !buffering && !isPaused,
             isScrubbing: scrubbing,
             captureInFlight: localTrickplayCaptureInFlight
@@ -6634,10 +6620,11 @@ struct PlayerScreen: View {
     }
 
     private func invalidateLocalTrickplayCapture() {
+        sessionPicture.retire()
+        subtitleTiming.forgetDrift()
+        scrubThumbnails.clear()
+        scrubThumbnails.cancelCapture()
         scrubThumbnails.retireHostedPreview()
-        trickplayRuntimeTask?.cancel()
-        trickplayRuntimeTask = nil
-        trickplayRuntimeGate.cancel()
         localTrickplayCaptureGeneration &+= 1
         localTrickplayCaptureInFlight = false
     }
@@ -6658,6 +6645,12 @@ struct PlayerScreen: View {
         guard !localTrickplayCaptureInFlight else { return }
         guard let player = coordinator.player else { VXProbe.log("tp", "no player mounted at \(Int(time))s"); return }
         guard let captureSource = TrickplayCaptureSource(player: player, loadToken: player.activeLoadToken) else { return }
+        guard let visit = seekPreviewVisit, visit.owner.source == captureSource,
+              scrubThumbnails.beginCapture(at: time, visit: visit, current: {
+                  guard !scrubbing, !buffering, !isPaused, seekPreviewVisit == visit,
+                        let position = coordinator.player?.editionPositionSeconds, position.isFinite else { return false }
+                  return abs(position - time) <= SeekPreviewWindow.captureTolerance && visit.window.permits(position)
+              }) else { return }
         lastLocalTrickplayCapture = time
         localTrickplayCaptureGeneration &+= 1
         let captureGeneration = localTrickplayCaptureGeneration
@@ -6672,6 +6665,7 @@ struct PlayerScreen: View {
             guard !Task.isCancelled,
                   self.ownsLocalTrickplayCapture(captureGeneration) else { return }
             self.localTrickplayCaptureInFlight = false
+            self.scrubThumbnails.cancelCapture()
             VXProbe.log("tp", "\(engine) capture at \(Int(time))s timed out - releasing guard")
         }
         player.captureFrameJPEGData(maxWidth: 480) { data in
@@ -6692,13 +6686,14 @@ struct PlayerScreen: View {
                     watchdog.cancel()
                     guard self.ownsLocalTrickplayCapture(captureGeneration) else { return }
                     self.localTrickplayCaptureInFlight = false
+                    defer { self.scrubThumbnails.cancelCapture() }
                     guard let currentSource = TrickplayCaptureSource(
                         player: self.coordinator.player, loadToken: self.coordinator.player?.activeLoadToken
                     ), currentSource == captureSource,
                        self.assetSanityAttempt.isAccepted(owner: captureSource.loadToken),
                        self.automaticHistoryDuration(owner: captureSource.loadToken) != nil else { return }
                     if self.localTrickplayCaptureBreaker.recordCapture(hadData: false) {
-                        VXProbe.log("tp", "local capture breaker OPEN after 3 consecutive nil frames; preserving remote/community previews")
+                        VXProbe.log("tp", "local capture breaker OPEN after 3 consecutive nil frames; preserving authorized previews")
                     }
                     VXProbe.log("tp", "\(engine) captureFrameJPEGData returned NIL at \(Int(time))s (no video output / protected / not-ready)")
                 }
@@ -6711,6 +6706,7 @@ struct PlayerScreen: View {
                     watchdog.cancel()
                     guard self.ownsLocalTrickplayCapture(captureGeneration) else { return }
                     self.localTrickplayCaptureInFlight = false
+                    defer { self.scrubThumbnails.cancelCapture() }
                     guard let currentSource = TrickplayCaptureSource(
                         player: self.coordinator.player, loadToken: self.coordinator.player?.activeLoadToken
                     ), currentSource == captureSource,
@@ -6734,7 +6730,7 @@ struct PlayerScreen: View {
         trickplayCaptureTimer?.cancel()
         trickplayCaptureTimer = Task { @MainActor in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(Self.trickplayCaptureIntervalSecs))
+                try? await Task.sleep(for: .seconds(scrubThumbnails.captureInterval))
                 guard !Task.isCancelled else { return }
                 guard hasStartedPlaying else { continue }
                 guard let player = coordinator.player else { continue }
@@ -6837,7 +6833,7 @@ struct PlayerScreen: View {
     @ViewBuilder
     private func trickplayPopup(time: Double) -> some View {
         VStack(spacing: 4) {
-            if let image = scrubThumbnails.image {
+            if let image = scrubThumbnails.visibleImage(at: time) {
                 #if canImport(AppKit)
                 let img = Image(nsImage: image)
                 #else
@@ -6846,6 +6842,8 @@ struct PlayerScreen: View {
                 img.resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(width: 320, height: 180)
+                    .privacySensitive()
+                    .accessibilityHidden(true)
                     .background(.black)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -13028,6 +13026,19 @@ struct PlayerScreen: View {
            }, playPause: { viewerToggleFromWatchPartyInput() })
     }
 
+    private func observeLiveWatch(_ event: PlayerTimePositionEvent) {
+        let eligible = isLive && !playbackExited && !castOwnsPlayback && !stillWatchingPrompt
+            && privatePlayback == nil && downloadedPlayback == nil && !isTrailer && !loadFailed
+            && watchPartyScenePhase == .active && watchPartyPanelModel == nil && !showWatchParty && !watchPartySleepHold
+            && hasStartedPlaying && !scrubbing && !buffering && !isPaused && !liveSeekPending
+            && !switchingEpisode && pendingAdvance == nil && supersededAdvance == nil
+            && committedLoadToken == event.loadToken && assetSanityAttempt.isAccepted(owner: event.loadToken)
+            && ownsLivePresentation() && liveNavigation?.isCurrent == true
+        liveWatch?.observe(event, player: coordinator.player, meta: curMeta, stream: curSourceStream,
+                           selected: mountedInstallation, groups: currentSourceGroups,
+                           generation: sourceSwitchGeneration, rate: speed, eligible: eligible)
+    }
+
     private var liveProgrammeOffer: LiveProgrammePlayback? {
         guard ownsLivePresentation(), isLive, !castOwnsPlayback, watchPartyPanelModel == nil,
               !isTrailer, downloadedPlayback == nil, !ProfileStore.shared.needsPicker,
@@ -13038,6 +13049,7 @@ struct PlayerScreen: View {
     }
 
     private func seekLiveProgramme(_ offer: LiveProgrammePlayback) {
+        liveWatch?.suspend()
         guard !liveSeekPending, panel == .playerSettings, acceptsPlayerCommand(withPanel: true) else { return }
         liveSeekPending = true
         Task { @MainActor in
@@ -13738,6 +13750,8 @@ struct PlayerScreen: View {
     /// A9: single logged choke point for a seek so the exportable trail shows every jump (reason, from, to,
     /// duration). maybeResume / nudgeResume and the automatic-skip path log their own dedicated lines.
     private func issueSeek(to target: Double, reason: String) {
+        scrubThumbnails.cancelCapture()
+        scrubThumbnails.clear()
         if reason != "personal-scene" { sceneCare.seek(to: target) }
         if reason != "replay" { replayTools.seek(to: target) }
         if target.isFinite && reason != "automatic-skip" { nextSourceJoin?.withdraw() }
@@ -14474,6 +14488,75 @@ struct PlayerScreen: View {
         return "url:\((curURL ?? url).absoluteString)"
     }
 
+    private var supportsTitleSkips: Bool {
+        guard privatePlayback == nil, !playbackExited, !castOwnsPlayback, !effectivelyLive, !isTrailer,
+              !switchingEpisode, pendingAdvance == nil, supersededAdvance == nil, !hasUncommittedIssuedMedia,
+              downloadedPlayback == nil || (downloadMountAdmitted && downloadedPlayback?.ownsCurrentContext(core: core) == true)
+        else { return false }
+        return true
+    }
+
+    private func skipSlot(profile: UUID?) -> SkipSlot? {
+        guard supportsTitleSkips, let profile, let run = currentSkipLookupOwner else { return nil }
+        return SkipSlot(run: run, profile: profile, owner: UserDefaults.standard.string(forKey: DevicePlaybackMemory.ownerKey))
+    }
+
+    private var editableSkipSlot: SkipSlot? {
+        guard acceptsPlayerCommand(withPanel: true), isSeekable, callbackBelongsToCommittedMedia(committedLoadToken),
+              !showWatchParty, !partyLobby.connected, watchPartyPanelModel?.connected != true else { return nil }
+        return skipSlot(profile: PlayerAutomaticCaptionChoice.preferenceProfile(playbackMutationTarget, core: core))
+    }
+
+    private var ownsSkipCountdown: Bool {
+        guard supportsTitleSkips, isSeekable, !showWatchParty, !watchPartySleepHold,
+              let slot = skipChoiceOwner, slot.run == skipFetchOwner, slot.run == currentSkipLookupOwner,
+              callbackBelongsToCommittedMedia(slot.run.loadToken),
+              PlayerAutomaticCaptionChoice.preferenceProfile(playbackMutationTarget, core: core) == slot.profile
+        else { return false }
+        if partyLobby.connected || watchPartyPanelModel?.connected == true {
+            return watchPartyPanelModel?.isHost == true && watchPartyPanelModel?.canUseRoom == true
+        }
+        return true
+    }
+
+    private var manualTitleSkip: SkipSegment? {
+        guard let active = currentSkip, !autoSkipCountdown.isCompleted(for: active),
+              skipTimeline.manualPrompt(at: currentTime, offset: autoSkipKinds.introPromptOffset,
+                                        pending: skipTimingPending) == active else { return nil }
+        return active
+    }
+
+    private func skipPreferenceRows() -> [Row] {
+        guard let slot = editingSkipChoices, slot == editableSkipSlot else {
+            return [Row(id: TitleSkipMenu.unavailable.id, label: TitleSkipMenu.unavailable.label, isStatus: true)]
+        }
+        let saved = slot.read()
+        var kinds = autoSkipKinds
+        kinds.title = saved ?? TitleSkipRules()
+        var items = saved == nil ? [TitleSkipMenu.damaged, TitleSkipMenu.reset] :
+            TitleSkipMenu.items(series: slot.series, kinds: kinds, delay: autoSkipDelaySeconds,
+                                timeline: skipTimeline, pending: skipTimingPending, manual: manualTitleSkip)
+        if skipChoiceFailed { items.insert(TitleSkipMenu.failed, at: 0) }
+        return items.map { item in
+            guard let action = item.action else { return Row(id: item.id, label: item.label, isStatus: true) }
+            return Row(id: item.id, label: item.label, detail: item.detail, selected: item.selected) {
+                guard panel == .skipPreferences, slot == editingSkipChoices, slot == editableSkipSlot else { return }
+                if case .skip(let segment) = action {
+                    guard segment == manualTitleSkip else { return }
+                    AutoSkipCountdownPolicy.complete(state: &autoSkipCountdown, segment: segment)
+                    close()
+                    issueSeek(to: segment.end, reason: "skip")
+                    currentTime = segment.end
+                    updateCurrentSkip(at: segment.end)
+                    return
+                }
+                let next = action.applying(to: kinds.title)
+                skipChoiceFailed = !slot.save(next, replacing: saved, current: editableSkipSlot)
+                refreshAutoSkipSettings()
+            }
+        }
+    }
+
     private func refreshAutoSkipSettings() {
         let stored = AutoSkipSettings.delaySeconds()
         let profile = PlayerAutomaticCaptionChoice.preferenceProfile(playbackMutationTarget, core: core)
@@ -14485,16 +14568,25 @@ struct PlayerScreen: View {
                 nextVideo.invalidate()
             }
         }
-        let kinds = AutoSkipKinds.read(profile: profile)
-        guard stored != autoSkipDelaySeconds || kinds != autoSkipKinds else { return }
+        var kinds = AutoSkipKinds.read(profile: profile)
+        let slot = skipSlot(profile: profile)
+        let rules = slot?.read()
+        kinds.title = rules ?? TitleSkipRules()
+        let admitted = rules == nil ? nil : slot
+        let ownerChanged = skipChoiceOwner != admitted
+        if ownerChanged { skipChoiceOwner = admitted }
+        guard stored != autoSkipDelaySeconds || kinds != autoSkipKinds || ownerChanged else { return }
         // A leading button can be visible before any countdown owns the position.
         let currentSkip = hasStartedPlaying ? skipSegments.first { $0.contains(currentTime) } : nil
-        let timingChanged = kinds.introPromptOffset != autoSkipKinds.introPromptOffset
+        let timingChanged = kinds.introPromptOffset != autoSkipKinds.introPromptOffset || kinds.title != autoSkipKinds.title
+        let policyChanged = ownerChanged || kinds.title.requireAgreement != autoSkipKinds.title.requireAgreement
         let previousDelay = autoSkipKinds.delay(for: currentSkip, configured: autoSkipDelaySeconds)
         autoSkipKinds = kinds
         autoSkipDelaySeconds = stored
         if timingChanged { updateSkipPrompt(at: currentTime, active: currentSkip) }
-        guard kinds.delay(for: currentSkip, configured: stored) != previousDelay else { return }
+        if !policyChanged {
+            guard kinds.delay(for: currentSkip, configured: stored) != previousDelay else { return }
+        }
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         // Re-evaluate the visible segment immediately. Off keeps the manual Skip affordance while removing
         // the countdown; a newly selected delay starts from the current position, never from stale telemetry.
@@ -14503,11 +14595,13 @@ struct PlayerScreen: View {
 
     private func autoSkipRemaining(for segment: SkipSegment) -> Double? {
         guard !segment.manualOnly, !skipTimingPending || (segment.kind != .credits && segment.kind != .preview) else { return nil }
-        guard watchPartyPanelModel?.isFollowing != true, autoSkipDelaySeconds > 0,
-              autoSkipKinds.delay(for: segment, configured: autoSkipDelaySeconds) > 0,
+        let delay = autoSkipKinds.delay(for: segment, configured: autoSkipDelaySeconds)
+        guard watchPartyPanelModel?.isFollowing != true, delay > 0, ownsSkipCountdown,
+              skipTimeline.allowsCountdown(for: segment, requireAgreement: autoSkipKinds.title.requireAgreement,
+                                           pending: skipTimingPending),
               !autoSkipCountdownShown.isSuppressed(for: segment),
               autoSkipCountdownShown.activeSegment == AutoSkipSegmentKey(segment: segment) else { return nil }
-        return max(0, autoSkipDelaySeconds - autoSkipCountdownShown.accruedPlaybackSeconds)
+        return max(0, delay - autoSkipCountdownShown.accruedPlaybackSeconds)
     }
 
     private func skipImmediately(_ segment: SkipSegment) {
@@ -14634,9 +14728,9 @@ struct PlayerScreen: View {
         let offset = autoSkipKinds.introPromptOffset
         let manual = hasStartedPlaying && offset != 0
             ? skipTimeline.manualPrompt(at: time, offset: offset, pending: skipTimingPending) : active
-        let delayed = active != nil && manual == nil
-        if skipActionDelayed != delayed { skipActionDelayed = delayed }
         let prompt = active ?? manual
+        let delayed = prompt.map { manual == nil || !autoSkipKinds.title.showsButton(for: $0) } ?? false
+        if skipActionDelayed != delayed { skipActionDelayed = delayed }
         if prompt != currentSkip {
             withAnimation(skipReduceMotion ? nil : .easeInOut(duration: 0.2)) { currentSkip = prompt }
         }
@@ -14644,19 +14738,20 @@ struct PlayerScreen: View {
 
     private func updateCurrentSkip(at time: Double) {
         let skip = hasStartedPlaying ? skipSegments.first { $0.contains(time) } : nil
-        let awaitingSceneBoundary = skipTimingPending && (skip?.kind == .credits || skip?.kind == .preview)
+        let allowed = skipTimeline.allowsCountdown(for: skip, requireAgreement: autoSkipKinds.title.requireAgreement,
+                                                   pending: skipTimingPending) && ownsSkipCountdown
         let promptAvailable = !controlsVisible && !isLocked && panel == nil && !skipEditActive
             && !stillWatchingPrompt && !loadFailed
             && (skip?.kind == .credits || upNextRemaining == nil)
         let decision = AutoSkipCountdownPolicy.advance(
             state: &autoSkipCountdown,
             mediaID: autoSkipMediaIdentity,
-            segment: watchPartyPanelModel?.isFollowing == true ? nil : skip,
+            segment: !allowed || watchPartyPanelModel?.isFollowing == true ? nil : skip,
             position: time,
             duration: duration,
             playbackActive: hasStartedPlaying && !isPaused && !buffering && promptAvailable
                 && (skip?.kind != .credits || !upNextSuppressed),
-            delaySeconds: awaitingSceneBoundary ? 0 : autoSkipKinds.delay(for: skip, configured: autoSkipDelaySeconds)
+            delaySeconds: autoSkipKinds.delay(for: skip, configured: autoSkipDelaySeconds)
         )
         if case .skip(_, let target, _) = decision, let skip {
             DiagnosticsLog.log(
@@ -14689,7 +14784,9 @@ struct PlayerScreen: View {
             : SkipTimeline(segments: [], protectedUntil: skipTimeline.protectedUntil)
         refreshUpNextRemaining()
         chapterFractions = ChapterMarks.fractions(chapters: chapters, duration: duration)
+        if skipChoiceOwner?.run != currentSkipLookupOwner { refreshAutoSkipSettings() }
         updateCurrentSkip(at: currentTime)
+        if panel == .skipPreferences { panelRows = skipPreferenceRows() }
     }
     private var currentSkipLookupOwner: SkipLookupRequestOwner<PlayerLoadToken>? {
         guard let m = curMeta, pendingAdvance == nil,
@@ -14714,6 +14811,9 @@ struct PlayerScreen: View {
         #endif
         if retiringSource {
             // The outgoing decoder's chapter list can still be visible during an accepted rebind.
+            skipChoiceOwner = nil
+            editingSkipChoices = nil
+            autoSkipKinds.title = TitleSkipRules()
             skipTimeline = SkipTimeline(segments: [], protectedUntil: 0)
             return
         }
@@ -15647,6 +15747,17 @@ struct PlayerScreen: View {
         var rs: [Row] = [Row(label: SubtitleTimingContract.H_TIMING.text, isHeader: true)]
         let page = subtitleTiming.page()
         for line in page.lines { rs.append(Row(label: line.text, isStatus: true)) }
+        if let visit = playerVideoVisit, subtitleTiming.acceptsDrift, page.rows.contains(.line) {
+            if let offer = subtitleTiming.driftOffer {
+                rs.append(Row(id: "timing.measured", label: String(localized: "Apply measured drift"),
+                                  detail: offer.detail, wraps: true) {
+                    guard panel == .subtitleSettings, playerVideoVisit == visit else { return }
+                    subtitleTiming.applyDrift(offer.id)
+                })
+            } else {
+                rs.append(Row(label: String(localized: "To check drift, match two lines at least five minutes apart."), isStatus: true))
+            }
+        }
         for row in page.rows {
             rs.append(Row(id: "timing." + row.rawValue, label: row.copy.text, detail: subtitleTiming.detail(for: row)) {
                 switch row {
@@ -16809,6 +16920,16 @@ struct PlayerScreen: View {
                                             .padding(.horizontal).padding(.bottom)
                                             .foregroundStyle(.white)
                                     }
+                                } else if p == .video {
+                                    ForEach(panelRows) { row in panelRow(row) }
+                                    if let shown = pictureTarget {
+                                        SessionPictureControls(picture: sessionPicture, shown: shown, current: {
+                                            panel == .video && acceptsPlayerCommand(withPanel: true) ? pictureTarget : nil
+                                        })
+                                    } else {
+                                        Text("Picture adjustments are unavailable for this playback.")
+                                            .font(.subheadline).foregroundStyle(.white).padding()
+                                    }
                                 } else if p == .replay {
                                     // Keep VoiceOver on the same command across repeated taps.
                                     ForEach(panelRows, id: \.label) { row in panelRow(row) }
@@ -16855,7 +16976,7 @@ struct PlayerScreen: View {
             Text(row.label)
                 .font(.subheadline)
                 .foregroundStyle(.white.opacity(0.94))
-                .lineLimit(2)
+                .lineLimit(panel == .skipPreferences ? nil : 2)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal).padding(.vertical, 8)
@@ -16898,7 +17019,7 @@ struct PlayerScreen: View {
                     .contentShape(Rectangle())
                 } else {
                     HStack {
-                        Text(row.label).foregroundStyle(row.selected ? Theme.Palette.onAccent : .white).lineLimit(1)
+                        Text(row.label).foregroundStyle(row.selected ? Theme.Palette.onAccent : .white).lineLimit(panel == .skipPreferences ? nil : 1)
                         Spacer()
                         if row.selected {
                             Image(systemName: "checkmark").foregroundStyle(row.selected ? Theme.Palette.onAccent : Theme.Palette.accent)
@@ -16914,7 +17035,7 @@ struct PlayerScreen: View {
             .disabled(!row.isEnabled)
             .opacity(row.isEnabled ? 1 : 0.6)
             .buttonStyle(.plain)
-            .accessibilityAddTraits(row.isSourceChoice && row.selected ? .isSelected : [])
+            .accessibilityAddTraits((row.isSourceChoice || panel == .skipPreferences) && row.selected ? .isSelected : [])
             .focused($panelFocus, equals: row.id)
             .accessibilityFocused($spokenPanelFocus, equals: row.id)
             .accessibilityLabel(row.sourceBadges?.spoken ?? row.label)
@@ -17109,8 +17230,21 @@ struct PlayerScreen: View {
     private var sceneCareHost: some View {
         SceneCareHost(session: sceneCare, editor: $sceneCareEditor, current: { sceneCareInput },
                       unavailable: sceneCareUnavailable, controlsVisible: controlsVisible)
-            .onValueChange(of: firstFrameCoverMedia) { _ in retireSceneCare() }
-            .onValueChange(of: playbackSessionID) { _ in retireSceneCare() }
+            .onValueChange(of: firstFrameCoverMedia) { _ in retireSceneCare(); invalidateLocalTrickplayCapture() }
+            .onValueChange(of: playbackSessionID) { _ in retireSceneCare(); invalidateLocalTrickplayCapture() }
+            .onValueChange(of: sceneCareUnavailable) { if $0 { invalidateLocalTrickplayCapture() } }
+            .onValueChange(of: skipTimeline) { _ in scrubThumbnails.clear(); scrubThumbnails.cancelCapture() }
+            .onValueChange(of: skipTimingPending) { _ in scrubThumbnails.clear(); scrubThumbnails.cancelCapture() }
+            .onValueChange(of: isHDR) { if $0 { sessionPicture.retire() } }
+            .onValueChange(of: subtitleTiming.driftOffer) { _ in
+                if panel == .subtitleSettings { panelRows = rows(for: .subtitleSettings) }
+            }
+            .onReceive(RecommendationFeedback.shared.$revision.dropFirst().receive(on: DispatchQueue.main)) { _ in
+                reconcileSeekPreviewViewer()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: SeekPreviewViewer.changed)) { _ in
+                reconcileSeekPreviewViewer()
+            }
     }
 
     private func openSceneCare(_ shown: PlayerSceneCare.Input) {
@@ -17444,9 +17578,13 @@ struct PlayerScreen: View {
                 }
             }
         case .replay: return replayRows()
+        case .skipPreferences: return skipPreferenceRows()
         case .playerSettings:
             var rows: [Row] = []
             rows.append(Row(id: "player.info", label: String(localized: "Playback info"), detail: "›") { openPanel(.info) })
+            rows.append(Row(id: "player.picture", label: String(localized: "Picture & aspect ratio"), detail: "›") {
+                openPanel(.video)
+            })
             if let choice = offlineSaveChoice {
                 rows.append(Row(id: "player.offline", label: choice.title, detail: choice.detail) {
                     guard panel == .playerSettings, acceptsPlayerCommand(withPanel: true) else { return }
@@ -17459,6 +17597,14 @@ struct PlayerScreen: View {
                 rows.append(Row(id: "player.replay", label: String(localized: "Replay tools"), detail: "›") {
                     guard panel == .playerSettings, shown.matches(replayInput) else { return }
                     openPanel(.replay)
+                })
+            }
+            if let slot = editableSkipSlot {
+                rows.append(Row(id: "player.skipPreferences", label: TitleSkipMenu.title, detail: "›") {
+                    guard panel == .playerSettings, slot == editableSkipSlot else { return }
+                    editingSkipChoices = slot
+                    skipChoiceFailed = false
+                    openPanel(.skipPreferences)
                 })
             }
             if let shown = sceneCareInput {
@@ -18266,6 +18412,8 @@ struct PlayerScreen: View {
     /// the cover down - so a stuck load can never trap the user with a Task still spinning. Routed from
     /// the always-present pre-start close button, the error-overlay Back, and the top-bar chevron.
     @MainActor private func leavePlayback() {
+        liveWatch?.suspend()
+        liveWatch = nil
         OfflineLibrary.shared.stop(session: playbackSessionID)
         #if os(iOS)
         ApplePlaybackLifecycle.shared.unmount(playbackGateToken)

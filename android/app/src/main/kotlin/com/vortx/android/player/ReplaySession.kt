@@ -16,7 +16,7 @@ internal fun replayAutomaticTails(
     segments: List<SkipSegment>, waitingForMarkers: Boolean, delaySeconds: Int,
     kinds: AutoSkipKinds, countdown: AutoSkipCountdownState,
 ): List<LongRange> {
-    if (waitingForMarkers || delaySeconds <= 0) return emptyList()
+    if (waitingForMarkers) return emptyList()
     return segments.mapNotNull {
         if (!it.isReplayTail || it.automaticDelaySeconds(delaySeconds, kinds) <= 0.0 || countdown.isSuppressed(it)) null
         else (it.start * 1000).roundToLong() until (it.end * 1000).roundToLong()

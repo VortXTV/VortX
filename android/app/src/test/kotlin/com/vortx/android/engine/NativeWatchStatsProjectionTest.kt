@@ -205,4 +205,47 @@ class NativeWatchStatsProjectionTest {
         assertEquals(0.0, stats(rows).totalWatchSeconds, 0.0)
         assertTrue(!stats(rows, 2025).hasData)
     }
+
+    @Test fun paddedEpisodesDoNotRepeatAcrossYearsOrSurviveTheOtherSpellingsReset() {
+        for ((raw, canonical) in listOf("site:42:01:002" to "site:42:1:2", "site:42:003" to "site:42:3")) {
+            val before = unit(raw, midnight - 1, 500, id = "site:42")
+            val after = unit(canonical, midnight, 600, id = "site:42")
+            val result = project(listOf(after, before)).single()
+            assertEquals(canonical, result.unitId)
+            assertEquals(midnight, result.lastWatched?.epochSecond)
+            for ((mark, reset) in listOf(before to canonical, after to raw)) {
+                val library = JSONObject().put("watchLog", JSONObject().put(reset, JSONObject().put("reset_at", midnight)))
+                assertTrue(project(listOf(mark), library = library).isEmpty())
+            }
+        }
+    }
+
+    @Test fun paddedAliasesResolveOnlyAgainstTheAcceptedParentAndKeepOpaqueUnitsDistinct() {
+        val aliases = JSONObject().put("site:42", "show").put("remote:95:5", "show:1:2")
+        val library = JSONObject().put("resumeVault", JSONObject().put("aliases", aliases))
+        val raw = unit("site:42:01:002", midnight, 80, id = "site:42")
+        val alias = unit("remote:95:005", midnight - 1, 80, id = "remote:95")
+        val local = unit("show:1:2", midnight + 1, 80)
+        assertEquals("show:1:2", project(listOf(raw, alias, local), library = library).single().unitId)
+        library.put("watchLog", JSONObject().put("site:42:01:002", JSONObject().put("removed_at", midnight + 1)))
+        assertTrue(project(listOf(local), library = library).isEmpty())
+        val other = listOf("other:01:002", "other:1:2", "site:42:1:+2", "site:42:alt:02",
+            "site:42:alt:2", "site:42:0:0", "site:42:00:00", "site:42:2147483648:01")
+        assertEquals(other.size, project(other.map { unit(it, midnight, 50, id = "site:42") }, library = library).size)
+    }
+
+    @Test fun anExplicitAliasWithAPaddedDestinationSharesMarksAndResetsInEitherDirection() {
+        val aliases = JSONObject().put("other:01:04", "show:01:07")
+        fun library() = JSONObject().put("resumeVault", JSONObject().put("aliases", aliases))
+        val original = unit("show:1:7", midnight, 80)
+        for (linkedUnit in listOf("other:01:04", "other:1:4")) {
+            val linked = unit(linkedUnit, midnight - 1, 80, id = "other")
+            val entries = listOf(linked, original)
+            assertEquals("show:1:7", project(entries, library = library()).single().unitId)
+            for (reset in listOf("show:1:7", "show:01:07", "other:1:4", "other:01:04", "other")) {
+                val log = JSONObject().put(reset, JSONObject().put("reset_at", midnight))
+                assertTrue(reset, project(entries, library = library().put("watchLog", log)).isEmpty())
+            }
+        }
+    }
 }

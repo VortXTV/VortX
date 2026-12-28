@@ -58,6 +58,11 @@ class LiveViewModel internal constructor(
 
     internal fun ownsGuide(source: CatalogRepository) = repo === source && scope.isActive
 
+    override fun onCleared() {
+        LiveViewingDirectory.clear(this)
+        super.onCleared()
+    }
+
     internal fun isCurrentBoard(
         expected: UiState<List<Catalog>>, owner: ContinueWatchingOwner?, profileId: String,
     ): Boolean {
@@ -169,6 +174,7 @@ class LiveViewModel internal constructor(
     }
 
     private fun observeLive() {
+        if (scopeOverride == null) LiveViewingDirectory.observe(this)
         load()
         // Re-widen the board whenever the installed add-on set (or sign-in identity) changes, mirroring
         // Apple LiveView's `onChange(of: core.addons.count) { core.ensureLiveCatalogsLoaded() }`: an

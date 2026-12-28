@@ -7,7 +7,7 @@ import {spawnSync} from 'node:child_process';
 // Compile actual macOS cache/worker and show/clear methods against disposable 2x2 images.
 // No app/package build, playback, network, live cache or account access.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const fixtureRoot = path.join(root, 'app/build');
+const fixtureRoot = process.env.TRICKPLAY_TEST_OUTPUT ?? path.join(root, 'app/build');
 fs.mkdirSync(fixtureRoot, {recursive:true});
 const dir = fs.mkdtempSync(path.join(fixtureRoot, 'trickplay-local-read.'));
 const source = fs.readFileSync(path.join(root, 'app/SourcesShared/ScrubThumbnails.swift'), 'utf8');
@@ -17,19 +17,18 @@ function section(start, end) {
   return source.slice(a, b);
 }
 const fallback = section('    #if VORTX_AETHER_ENGINE\n    /// Fills only a still-missing preview', '    private func showHostedCrop(');
-const settlement = section('        if case .cancelled = result {', '    /// The raw ');
-// Include the actual late-fetch and duration-change paths, without running a network request.
-const rekey = section('        if rekeying, hostedFrameToken != showToken', '        // A bucket-changing');
 const show = section('    func show(time: Double)', '    nonisolated static func decodeCapturedFrame');
-const cancel = section('    private func cancelPendingLocalRead()', '    private func cancelCommunityFetch()');
+const cancel = section('    private func cancelPendingLocalRead()', '    func configure(localCacheKey: String?)');
 for (const required of [
   'cancelPendingLocalRead()\n        retireCommunityUploadIfNeeded()',
-  'pendingLocalReadLease?.cancel()\n        communityFetchTask?.cancel()',
-  'communityFetchPolicy.begin(now: ProcessInfo.processInfo.systemUptime)',
-  'communityFetchPolicy.finish(now: ProcessInfo.processInfo.systemUptime, succeeded: succeeded)',
-  'startCommunityFetchIfNeeded(key: key)',
-]) if (!source.includes(required)) throw Error('Lifecycle/retry wiring missing: ' + required);
-if (show.indexOf('cancelPendingLocalRead()') > show.indexOf('if CommunityTrickplay.isEnabled'))
+  'pendingLocalReadLease?.cancel()',
+  'hostedTask?.cancel()',
+  'self.activeScrubTime == time',
+  'self.previewCurrent?() == true',
+]) if (!source.includes(required)) throw Error('Preview lifecycle wiring missing: ' + required);
+for (const disallowed of ['CommunityTrickplay.fetch(', 'communitySheet', '.nearestCrop(', 'CommunityTrickplay.resolveIMDbID('])
+  if (source.includes(disallowed)) throw Error('An unverified sheet or lookup can enter preview selection: ' + disallowed);
+if (show.indexOf('cancelPendingLocalRead()') > show.indexOf('Self.localFrameCache.exactMemoryImage'))
   throw Error('A new scrub must retire its preceding read before any fast path');
 let cache = source.slice(source.indexOf('private enum LocalTrickplayFramePolicy'), source.lastIndexOf('\n#endif'));
 if (!cache.startsWith('private enum LocalTrickplayFramePolicy')) throw Error('Cache extraction changed');
@@ -47,22 +46,10 @@ const harness = `
     static var localFrameCache: LocalTrickplayFrameCache!
     var image: ScrubImage?
     var previewState: PreviewState = .hidden
-    var localCacheKey: String?
-    var communitySheet: CommunityTrickplay.Sheet?
-    enum CommunityRemotePhase { case idle, loading, settled }
-    var communityRemotePhase = CommunityRemotePhase.settled
+    var localCacheKey: String? { get { scopedFrameKey } set { scopedFrameKey = newValue } }
+    var hostedTask: Task<Void, Never>?
     var activeScrubTime: Double?
     var showToken = 0
-    var hostedFrameToken: Int?
-    enum Result { case cancelled, settled }
-    func settle(_ result: Result = .settled) {
-        let hit = communitySheet != nil
-${settlement}
-    func durationChanged() {
-        communitySheet = nil
-        let rekeying = true
-${rekey}
-    }
     var pendingLocalReadToken: Int?
     var pendingLocalReadLease: TrickplayLocalReadLease?
     init(cache: LocalTrickplayFrameCache, key: String) {
@@ -77,12 +64,6 @@ enum CommunityTrickplay {
     static let isEnabled = true
     // Durable export is disabled in this preview-only fixture; retain the production call signature.
     static func contentKey(imdbId: String, season: Int?, episode: Int?, duration: Double) -> String? { nil }
-    struct Sheet {
-        var frame: ScrubImage?
-        var nearby: ScrubImage?
-        func crop(at time: Double) -> ScrubImage? { frame }
-        func nearestCrop(at time: Double) -> ScrubImage? { nearby }
-    }
 }
 enum PreviewState { case hidden, loading, ready, unavailable }
 `;
@@ -91,6 +72,7 @@ fs.writeFileSync(path.join(dir,'cache.swift'),
 const binary = path.join(dir,'run');
 const compile = spawnSync('xcrun',['swiftc','-swift-version','6','-strict-concurrency=complete',
   '-warnings-as-errors','-num-threads','1','-j','1','-D','VORTX_AETHER_ENGINE','-D','TRICKPLAY_E2E_POLICY_TESTING','-parse-as-library','-o',binary,
+  path.join(root,'app/SourcesShared/SeekPreviewTuning.swift'),
   path.join(root,'app/SourcesShared/TrickplayUploadPolicy.swift'),
   path.join(root,'app/SourcesShared/CommunityTrickplay.swift'),path.join(dir,'cache.swift'),
   path.join(root,'app/Tests/TrickplayLocalReadCancellationTests.swift')],

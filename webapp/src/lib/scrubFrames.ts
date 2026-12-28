@@ -1,20 +1,32 @@
 import { hostedFrames } from "./hostedPreview";
+import type { PreviewSettings } from "./playbackChoices";
 import { observeOutput } from "./playerReceiver";
 import type { MomentSource } from "./savedMoments";
 
-// One local 8 × 8 sheet of already presented pictures. The optional hosted
-// sheet never enters the local capture, saved moments or frame export path.
-const SIDE = 8, WIDTH = 160, HEIGHT = 90;
+// Less than one megapixel at every density. Only already presented frames enter
+// this memory-only sheet. A new sheet does not renew the mounted file's budget.
+const grids = {
+  light: { cells: 32, seconds: 20, width: 160, height: 90 },
+  standard: { cells: 64, seconds: 10, width: 160, height: 90 },
+  dense: { cells: 128, seconds: 5, width: 112, height: 63 },
+};
+const COLS = 8, WIDTH = 160, HEIGHT = 90;
+const SLOW_CAPTURE_MS = 12, MAX_CAPTURE_MS = 96;
+type PreviewOptions = Partial<PreviewSettings> & {
+  allow?: (start: number, end: number, hosted: boolean) => boolean;
+};
 
-export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, source: MomentSource, captureLocal = true) {
+export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, source: MomentSource,
+  captureLocal = true, { density = "standard", delay = 0, allow = () => true }: PreviewOptions = {}) {
+  if (density === "off") return;
+  const { cells, seconds, width, height } = grids[density];
   const times = new Map<number, number>();
   let sheet: HTMLCanvasElement | undefined;
+  let captures = 0, spent = 0;
   let blocked = false, displayed: number | undefined;
   let hosted: ReturnType<typeof hostedFrames>;
-  // Visibility, output and duration events retire pictures. Only mounting a
-  // new source may renew the budget for a hosted index and its single JPEG.
-  let attempted = false;
-  let active: number | undefined;
+  let attempted = false, revision = 0;
+  let active: number | undefined, timer: number | undefined;
   let showingHosted: { x: number; y: number } | undefined;
   let address: string;
   try { address = new URL(source.url).href; } catch { return; }
@@ -22,11 +34,18 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
   function conceal() {
     frame.hidden = true;
     displayed = undefined;
-    if (showingHosted) frame.width = 0;
+    if (frame.width) frame.width = 0;
     showingHosted = undefined;
   }
-  function hide() {
+  function cancel() {
+    revision++;
+    if (timer !== undefined) window.clearTimeout(timer);
+    timer = undefined;
     active = undefined;
+    if (hosted && !hosted.ready()) hosted.dispose();
+  }
+  function hide() {
+    cancel();
     conceal();
   }
   function clear() {
@@ -36,7 +55,6 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     times.clear();
     if (sheet) sheet.width = 0;
     sheet = undefined;
-    frame.width = 0;
   }
   function retire() { blocked = true; clear(); }
   function local() {
@@ -46,44 +64,70 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
       output.local() && document.pictureInPictureElement !== video &&
       Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0 && video.videoHeight > 0;
   }
-  const interval = () => Math.max(1, video.duration / (SIDE * SIDE));
+  const interval = () => Math.max(seconds, video.duration / cells);
   function capture() {
     try {
-      if (blocked || video.paused || video.seeking || video.readyState < 2 || !local()) return;
+      if (active !== undefined) {
+        if (!local() || !source.current()) return clear();
+        if (video.seeking || active >= video.duration) return hide();
+        // Chapters can change in place without a track event or pointer movement.
+        // Recheck the entire displayed interval without repainting or starting a read.
+        if (showingHosted && !hosted?.tile(active)) return hide();
+        if (displayed !== undefined) {
+          const sample = times.get(displayed);
+          if (sample === undefined || !allow(sample, active + 0.001, false)) return hide();
+        }
+      }
+      if (!captureLocal || captures >= cells || spent >= MAX_CAPTURE_MS || blocked || video.paused || video.seeking ||
+          video.readyState < 2 || !local()) return;
       const time = video.currentTime;
       if (!Number.isFinite(time) || time < 0 || time >= video.duration) return;
       const cell = Math.floor(time / interval());
-      if (times.has(cell) || cell >= SIDE * SIDE || !source.current()) return;
+      const before = times.get(cell - 1), after = times.get(cell + 1);
+      if (times.has(cell) || cell >= cells || (before !== undefined && time - before < seconds) ||
+          (after !== undefined && after - time < seconds) || !source.current() || !allow(time, time + 0.001, false)) return;
+      const began = performance.now();
+      captures++;
       if (!sheet) {
         sheet = document.createElement("canvas");
-        sheet.width = SIDE * WIDTH;
-        sheet.height = SIDE * HEIGHT;
+        sheet.width = COLS * width;
+        sheet.height = cells / COLS * height;
       }
       const context = sheet.getContext("2d");
       if (!context) return retire();
-      const scale = Math.min(WIDTH / video.videoWidth, HEIGHT / video.videoHeight);
+      const scale = Math.min(width / video.videoWidth, height / video.videoHeight);
       const w = video.videoWidth * scale, h = video.videoHeight * scale;
-      context.drawImage(video, cell % SIDE * WIDTH + (WIDTH - w) / 2,
-        Math.floor(cell / SIDE) * HEIGHT + (HEIGHT - h) / 2, w, h);
+      context.drawImage(video, cell % COLS * width + (width - w) / 2,
+        Math.floor(cell / COLS) * height + (height - h) / 2, w, h);
+      const cost = performance.now() - began;
+      spent += cost;
+      if (!Number.isFinite(spent) || cost < 0 || cost >= SLOW_CAPTURE_MS) spent = MAX_CAPTURE_MS;
       times.set(cell, time);
     } catch { retire(); }
   }
-  function show(time: number) {
-    if (!sheet && !source.preview) return;
+  function request(time: number) {
+    const token = revision, duration = video.duration;
+    // Coalesce multiple pointer events in one turn before spending the only
+    // hosted attempt. A change during a read aborts it, without a second try.
+    queueMicrotask(() => {
+      if (token !== revision || attempted || !source.preview) return;
+      try {
+        const current = () => duration === video.duration && !video.seeking && local() && source.current();
+        if (!current() || !allow(time, time + 0.001, true)) return;
+        hosted = hostedFrames(source.preview, duration, current,
+          () => { if (token === revision) paint(time); },
+          () => { if (showingHosted) conceal(); }, time, (start, end) => allow(start, end, true));
+        attempted = !!hosted;
+      } catch { hosted?.dispose(); }
+    });
+  }
+  function paint(time: number) {
     try {
       if (!local() || !source.current()) return clear();
-      const duration = video.duration;
-      if (!Number.isFinite(time) || time < 0 || time >= duration) return hide();
-      active = time;
-      if (source.preview) {
+      if (video.seeking || !allow(time, time + 0.001, false)) return hide();
+      if (source.preview && allow(time, time + 0.001, true)) {
         try {
-          if (!attempted) {
-            hosted = hostedFrames(source.preview, duration,
-              () => video.duration === duration && local() && source.current(),
-              () => { if (active !== undefined) show(active); },
-              () => { if (showingHosted) conceal(); });
-            attempted = !!hosted;
-          }
+          if (!attempted) request(time);
           const tile = hosted?.tile(time);
           if (tile) {
             if (showingHosted?.x === tile.x && showingHosted.y === tile.y) return;
@@ -102,28 +146,49 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
       if (!sheet) return conceal();
       const cell = Math.floor(time / interval());
       const sample = times.get(cell);
-      // Never borrow a future picture or present a very old still as the seek destination.
-      if (sample === undefined || sample > time || time - sample > 30) return conceal();
+      // Never borrow a future picture or cross a protected range.
+      if (sample === undefined || sample > time || time - sample > 30 || !allow(sample, time + 0.001, false)) return conceal();
       if (displayed === cell) return;
       frame.width = WIDTH;
       frame.height = HEIGHT;
       const context = frame.getContext("2d");
       if (!context) return retire();
-      context.drawImage(sheet, cell % SIDE * WIDTH, Math.floor(cell / SIDE) * HEIGHT, WIDTH, HEIGHT, 0, 0, WIDTH, HEIGHT);
+      context.drawImage(sheet, cell % COLS * width, Math.floor(cell / COLS) * height, width, height, 0, 0, WIDTH, HEIGHT);
       displayed = cell;
       showingHosted = undefined;
       frame.hidden = false;
     } catch { retire(); }
   }
+  function show(time: number) {
+    if (blocked || (!sheet && !source.preview)) return;
+    if (!Number.isFinite(time) || time < 0 || time >= video.duration || video.seeking) return hide();
+    if (time !== active) {
+      cancel();
+      active = time;
+      if (delay) {
+        conceal();
+        const token = revision;
+        timer = window.setTimeout(() => {
+          if (token !== revision) return;
+          timer = undefined;
+          paint(time);
+        }, delay);
+        return;
+      }
+    }
+    if (timer === undefined) paint(time);
+  }
   const reset = ["emptied", "loadstart", "durationchange", "ended", "error", "enterpictureinpicture"];
   for (const event of reset) video.addEventListener(event, clear);
-  if (captureLocal) video.addEventListener("timeupdate", capture);
+  video.addEventListener("seeking", hide);
+  video.addEventListener("timeupdate", capture);
   const output = pictureOutput(video, clear);
   document.addEventListener("visibilitychange", clear);
   window.addEventListener?.("pagehide", clear);
-  return { show, hide, clear, dispose() {
+  return { show, hide, clear, retire, dispose() {
     retire();
     for (const event of reset) video.removeEventListener(event, clear);
+    video.removeEventListener("seeking", hide);
     video.removeEventListener("timeupdate", capture);
     output.dispose();
     document.removeEventListener("visibilitychange", clear);

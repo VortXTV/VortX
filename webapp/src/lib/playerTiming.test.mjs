@@ -744,3 +744,83 @@ test("without a file handler there is no Add subtitle file row and a drop is lef
   assert.equal(drop.defaultPrevented, false);
   ui.dispose();
 });
+
+const driftCues = [
+  { startMs: 100_000, endMs: 101_000, text: "Early" },
+  { startMs: 1_000_000, endMs: 1_001_000, text: "Late" },
+];
+function matchAt(ui, seconds, index) {
+  ui.video.currentTime = seconds;
+  ui.video.play();
+  ui.video.pause();
+  ui.openMenu();
+  ui.row("R_LINE").click();
+  ui.line(index).click();
+}
+
+test("the timing menu explains the two-line measurement and reports original drift for this video only", () => {
+  const ui = mount(driftCues);
+  try {
+    ui.openMenu();
+    assert.match(ui.menu.textContent, /two lines.*5 min/i);
+    matchAt(ui, 104.417, 0);
+    ui.openMenu();
+    assert.match(ui.menu.textContent, /another line.*5 min/i);
+    matchAt(ui, 1041.917, 1);
+    ui.openMenu();
+    assert.match(ui.menu.textContent, /37\.5 s early.*15:00/);
+    assert.match(ui.menu.textContent, /this video only/i);
+    ui.row("R_BACK_AUTO").click();
+    assert.doesNotMatch(ui.menu.textContent, /37\.5 s early/);
+  } finally { ui.dispose(); }
+});
+
+test("equal subtitle keys cannot carry drift anchors or pending picks across changed tracks, cuts or timelines", () => {
+  for (const change of ["cues", "track", "source", "duration", "off", "reset", "viewer"]) {
+    const ui = mount(driftCues);
+    try {
+      const track = ui.video.textTracks[0];
+      ui.video.src = "file-a";
+      ui.setActive({ key: "addon:one", cues: driftCues, track });
+      matchAt(ui, 104.417, 0);
+      if (change === "cues") ui.setActive({ key: "addon:one", cues: [...driftCues], track });
+      if (change === "track") {
+        ui.video.textTracks[0] = { ...track };
+        ui.setActive({ key: "addon:one", cues: driftCues, track: ui.video.textTracks[0] });
+      }
+      if (change === "source") ui.video.src = "file-b";
+      if (change === "duration") ui.video.duration++;
+      if (change === "off") {
+        ui.setActive(null);
+        ui.controller.refreshSubtitles();
+        ui.setActive({ key: "addon:one", cues: driftCues, track });
+      }
+      if (change === "reset") { ui.openMenu(); ui.row("R_BACK_AUTO").click(); }
+      if (change === "viewer") window.dispatchEvent(new Event("vortx:profile-changed"));
+      matchAt(ui, 1041.917, 1);
+      assert.equal(ui.actions.some(a => a.type === "chooseRatio"), false, change);
+    } finally { ui.dispose(); }
+  }
+  const ui = mount(driftCues);
+  try {
+    ui.video.currentTime = 104.417;
+    ui.video.pause();
+    ui.openMenu();
+    ui.row("R_LINE").click();
+    const first = ui.line(0);
+    ui.setActive({ key: "addon:one", cues: [...driftCues] });
+    first.click();
+    assert.deepEqual(ui.actions, []);
+  } finally { ui.dispose(); }
+});
+
+test("an imprecise rate near a known ratio changes the chosen line only", () => {
+  const ui = mount(driftCues);
+  try {
+    matchAt(ui, 104.417, 0);
+    matchAt(ui, 1041.507, 1);
+    assert.deepEqual(ui.actions.map(a => a.type), ["toolDelta", "toolDelta"]);
+    ui.openMenu();
+    assert.match(ui.menu.textContent, /no reliable frame rate/i);
+  } finally { ui.dispose(); }
+});

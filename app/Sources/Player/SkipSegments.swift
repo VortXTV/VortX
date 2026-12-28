@@ -87,11 +87,48 @@ enum IntroPromptTiming {
     }
 }
 
-/// Profile choices can only turn a countdown into a manual button. The existing delay remains authoritative.
+/// A title may opt back into a countdown without changing any profile or episode-end settings.
+struct TitleSkipRules: Codable, Equatable {
+    enum Mode: String, Codable, CaseIterable { case inherit, automatic, ask, never }
+    struct Choice: Codable, Equatable {
+        var mode = Mode.inherit
+        var showButton = true
+    }
+
+    var intro = Choice()
+    var recap = Choice()
+    var credits = Choice()
+    var requireAgreement = false
+
+    subscript(kind: SkipSegment.Kind) -> Choice {
+        get {
+            switch kind {
+            case .intro: intro
+            case .recap: recap
+            case .credits: credits
+            case .preview: Choice()
+            }
+        }
+        set {
+            switch kind {
+            case .intro: intro = newValue
+            case .recap: recap = newValue
+            case .credits: credits = newValue
+            case .preview: break
+            }
+        }
+    }
+
+    func showsButton(for segment: SkipSegment) -> Bool {
+        self[segment.kind].mode != .never && self[segment.kind].showButton
+    }
+}
+
 struct AutoSkipKinds: Equatable {
     var intro = true
     var recap = true
     var introPromptOffset = 0
+    var title = TitleSkipRules()
 
     static func introKey(_ profile: UUID) -> String { "vortx.autoSkipIntro." + profile.uuidString }
     static func recapKey(_ profile: UUID) -> String { "vortx.autoSkipRecap." + profile.uuidString }
@@ -105,7 +142,12 @@ struct AutoSkipKinds: Equatable {
     }
 
     func delay(for segment: SkipSegment?, configured: Double) -> Double {
-        guard let segment, !segment.manualOnly else { return 0 }
+        guard let segment, !segment.manualOnly, configured.isFinite, (0...120).contains(configured) else { return 0 }
+        switch title[segment.kind].mode {
+        case .automatic: return configured == 0 ? Double(AutoSkipSettings.defaultDelaySeconds) : configured
+        case .ask, .never: return 0
+        case .inherit: break
+        }
         switch segment.kind {
         case .intro: return intro ? configured : 0
         case .recap: return recap ? configured : 0
@@ -174,6 +216,13 @@ struct AutoSkipSegmentKey: Hashable, Equatable {
         startMilliseconds = Int((segment.start * 1000).rounded())
         endMilliseconds = Int((segment.end * 1000).rounded())
     }
+
+    // Late evidence can correct either edge of the same cue. Keep interaction epochs exact,
+    // but never re-arm an equivalent countdown the viewer has already dismissed.
+    func equivalent(to other: Self) -> Bool {
+        kind == other.kind && abs(startMilliseconds - other.startMilliseconds) <= 2000
+            && abs(endMilliseconds - other.endMilliseconds) <= 2000
+    }
 }
 
 /// State for the position-driven automatic-skip countdown. It deliberately contains no Task, Timer, Date,
@@ -191,9 +240,14 @@ struct AutoSkipCountdownState: Equatable {
 
     init(mediaID: String? = nil) { self.mediaID = mediaID }
 
+    func isCompleted(for segment: SkipSegment) -> Bool {
+        let key = AutoSkipSegmentKey(segment: segment)
+        return completedSegments.contains { $0.equivalent(to: key) }
+    }
+
     func isSuppressed(for segment: SkipSegment) -> Bool {
         let key = AutoSkipSegmentKey(segment: segment)
-        return cancelledSegments.contains(key) || completedSegments.contains(key)
+        return cancelledSegments.contains { $0.equivalent(to: key) } || isCompleted(for: segment)
     }
 }
 
@@ -250,9 +304,7 @@ enum AutoSkipCountdownPolicy {
             }
         }
 
-        guard safeDelay > 0,
-              !state.cancelledSegments.contains(key),
-              !state.completedSegments.contains(key) else {
+        guard safeDelay > 0, !state.isSuppressed(for: segment) else {
             return .idle
         }
         if state.accruedPlaybackSeconds >= safeDelay {
@@ -344,6 +396,7 @@ struct SegmentCandidate: Equatable {
     let source: Source
     let confidence: Double
     var releaseMatched = false
+    var identityConfirmed = false
 
     // Pre-scene caches supply no trustworthy tail boundary and no interval to subtract.
     static let incompleteCache = Self(kind: nil, start: 0, end: 0, source: .incompleteCache, confidence: 0)
@@ -365,6 +418,22 @@ struct SkipTimeline: Equatable {
     var protectedScenes: [Range<Double>] = []
     var hasIncompleteCache = false
     var sceneHints = Set<SegmentCandidate.Scene>()
+    enum Agreement { case single, confirmed, conflict, unsupported }
+    var agreement: [AutoSkipSegmentKey: Agreement] = [:]
+
+    func evidence(for segment: SkipSegment) -> Agreement {
+        if segment.manualOnly { return .unsupported }
+        return agreement[AutoSkipSegmentKey(segment: segment)] ?? .single
+    }
+
+    func allowsCountdown(for segment: SkipSegment?, requireAgreement: Bool, pending: Bool) -> Bool {
+        guard let segment, !pending else { return false }
+        switch evidence(for: segment) {
+        case .single: return !requireAgreement || segment.kind == .preview
+        case .confirmed: return true
+        case .conflict, .unsupported: return false
+        }
+    }
 
     /// The first upcoming cue owns its lead-in. Never offer a jump over another cue or protected scene.
     func manualPrompt(at position: Double, offset: Int, pending: Bool) -> SkipSegment? {
@@ -403,6 +472,7 @@ enum SegmentResolver {
 
     static func timeline(_ candidates: [SegmentCandidate], duration: Double) -> SkipTimeline {
         guard duration.isFinite, duration > 0 else { return SkipTimeline(segments: [], protectedUntil: 0) }
+        guard duration <= 604800 else { return SkipTimeline(segments: [], protectedUntil: .infinity) }
         func ms(_ time: Double) -> Double { (time * 1000).rounded() / 1000 }
         let stories = candidates.filter {
             $0.kind == nil && $0.start.isFinite && $0.start >= 0 && $0.start < duration && $0.end > $0.start
@@ -411,10 +481,10 @@ enum SegmentResolver {
         let last = stories.reduce(incomplete ? Double.infinity : 0) { boundary, story in
             max(boundary, story.end.isFinite ? min(story.end, duration) : story.end)
         }
-        var pool = candidates.compactMap { c -> SegmentCandidate? in
+        var pool = candidates.compactMap { c -> (span: SegmentCandidate, original: SegmentCandidate)? in
             guard let kind = c.kind, c.start.isFinite, c.end.isFinite, c.confidence.isFinite else { return nil }
             let start = ms(max(0, min(c.start, duration)))
-            var end = ms(max(0, min(c.end, duration)))
+            var end = min(duration, ms(max(0, min(c.end, duration))))
             guard end - start >= 5 else { return nil }
             switch kind {
             case .intro, .recap:
@@ -424,23 +494,71 @@ enum SegmentResolver {
             }
             // A protection inside a cue shortens the action. No inferred restart on the other side.
             if let scene = stories.first(where: { $0.end > start && $0.start < end }) {
-                end = ms(scene.start)
+                end = min(scene.start, ms(scene.start))
                 guard end > start else { return nil }
             }
-            return SegmentCandidate(kind: kind, start: start, end: end, source: c.source,
-                                    confidence: c.confidence, releaseMatched: c.releaseMatched)
+            let span = SegmentCandidate(kind: kind, start: start, end: end, source: c.source,
+                                        confidence: c.confidence, releaseMatched: c.releaseMatched,
+                                        identityConfirmed: c.identityConfirmed)
+            return (span, c)
+        }
+        // Resolve manual actions as before. Assess the original timings separately, before a scene
+        // shortens two different cues to the same end or the overlap resolver discards a dissenting cue.
+        func bounded(_ cue: SegmentCandidate) -> Bool {
+            guard let kind = cue.kind, cue.start.isFinite, cue.end.isFinite, cue.start >= 0,
+                  cue.end <= duration, cue.end - cue.start >= 5,
+                  cue.confidence.isFinite, cue.confidence > 0, cue.confidence <= 1 else { return false }
+            switch kind {
+            case .intro, .recap: return cue.end - cue.start <= 1200 && cue.end <= duration * 0.6
+            case .credits, .preview: return cue.start >= duration * 0.5
+            }
+        }
+        let evidence = candidates.filter(bounded)
+        func agreement(_ original: SegmentCandidate) -> SkipTimeline.Agreement {
+            guard !original.manualOnly, bounded(original) else { return .unsupported }
+            var firstStart = original.start, lastStart = original.start
+            var firstEnd = original.end, lastEnd = original.end
+            var chapter = false, matched = false
+            for cue in evidence {
+                let overlaps = cue.start < original.end && original.start < cue.end
+                guard cue.kind == original.kind else {
+                    if overlaps { return .conflict }
+                    continue
+                }
+                // Two credit rolls separated by a story chapter are distinct actions.
+                if !overlaps {
+                    if cue.source == .chapter && original.source == .chapter { continue }
+                    if stories.contains(where: { $0.start >= min(cue.end, original.end) &&
+                        $0.start < max(cue.start, original.start) }) { continue }
+                }
+                firstStart = min(firstStart, cue.start)
+                lastStart = max(lastStart, cue.start)
+                firstEnd = min(firstEnd, cue.end)
+                lastEnd = max(lastEnd, cue.end)
+                guard lastStart - firstStart <= 2, lastEnd - firstEnd <= 2 else { return .conflict }
+                // The public service, a mirror and an aggregator can share the same data.
+                // Only a named chapter in this file can independently confirm an exact remote cue.
+                if cue.source == .chapter { chapter = true }
+                if cue.source == .crowdAPI && cue.releaseMatched && cue.identityConfirmed { matched = true }
+            }
+            return chapter && matched ? .confirmed : .single
         }
         // A different cut can combine the recap and opening. Keep the split named in this file.
-        let opening = pool.filter { $0.source == .chapter && ($0.kind == .intro || $0.kind == .recap) }
+        let opening = pool.compactMap { candidate -> SegmentCandidate? in
+            let span = candidate.span
+            return span.source == .chapter && (span.kind == .intro || span.kind == .recap) ? span : nil
+        }
         if opening.contains(where: { $0.kind == .intro }), opening.contains(where: { $0.kind == .recap }) {
-            pool.removeAll { span in
+            pool.removeAll { candidate in
+                let span = candidate.span
                 guard span.source == .crowdAPI, span.kind == .intro || span.kind == .recap else { return false }
                 let matched = opening.filter { $0.start < span.end && span.start < $0.end }
                 return matched.isEmpty || matched.contains { $0.kind != span.kind }
             }
         }
         // Compare evidence before boundaries. Only a winning span can exclude an overlapping neighbour.
-        pool.sort { a, b in
+        pool.sort { lhs, rhs in
+            let a = lhs.span, b = rhs.span
             if (a.source == .manual) != (b.source == .manual) { return a.source == .manual }
             if a.manualOnly != b.manualOnly { return !a.manualOnly }
             if a.confidence != b.confidence { return a.confidence > b.confidence }
@@ -451,17 +569,21 @@ enum SegmentResolver {
             return kinds.firstIndex(of: a.kind)! < kinds.firstIndex(of: b.kind)!
         }
         var result: [SkipSegment] = []
-        for span in pool {
+        var agreements: [AutoSkipSegmentKey: SkipTimeline.Agreement] = [:]
+        for candidate in pool {
+            let span = candidate.span
             guard let kind = span.kind, !result.contains(where: { $0.start < span.end && span.start < $0.end })
             else { continue }
             let tail = kind == .credits || kind == .preview
-            result.append(SkipSegment(kind: kind, start: span.start, end: span.end,
-                                      manualOnly: span.manualOnly || (incomplete && tail)))
+            let segment = SkipSegment(kind: kind, start: span.start, end: span.end,
+                                      manualOnly: span.manualOnly || (incomplete && tail))
+            result.append(segment)
+            agreements[AutoSkipSegmentKey(segment: segment)] = agreement(candidate.original)
         }
         return SkipTimeline(segments: result.sorted { $0.start < $1.start }, protectedUntil: last,
                             protectedSceneEnds: stories.map(\.end),
                             protectedScenes: stories.map { $0.start..<$0.end }, hasIncompleteCache: incomplete,
-                            sceneHints: Set(stories.compactMap(\.scene)))
+                            sceneHints: Set(stories.compactMap(\.scene)), agreement: agreements)
     }
 }
 

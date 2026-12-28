@@ -1,3 +1,6 @@
+import { episodeCoordinates } from "./historyStats";
+import { localAgendaKey, nativeAgendaKey } from "./liveGuide";
+import { clearLiveTime, liveTimeKeys, openLiveTime } from "./liveWatchTime";
 import { canonicalPlaybackIdentity } from "./continue-watching-dedupe";
 import { canonicalJSONHashSync, newProfileEditEventID } from "./nativeProfileEvents";
 import type { HistoryPlayback, ViewerHistory } from "./nativeSyncProjection";
@@ -85,6 +88,7 @@ export function historyArchive(
   if (!selected || selected.id !== id || selected.binding !== binding || mode === "blocked" ||
       !canDisplaySavedPosters(revision)) return null;
   const owner = selected.owner, epoch = generation;
+  const liveKeys = (slot: string) => liveTimeKeys(binding ? nativeAgendaKey(slot) : localAgendaKey(id, account, owner));
   const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(revision);
   // A legacy synchronised main can change while the browser's local owner ID stays the same.
   // Partition those collections without deleting another viewer's imports on a roster change.
@@ -141,8 +145,21 @@ export function historyArchive(
     const unitOf = (row: HistoryEntry) => canonical(row.videoId, row.metaId);
     const completing = completion && unitOf(completion), check = historyIdentityGuard();
     let skipped = source.skipped ?? 0, plays = 0;
+    // Calendar reads alone compare episode coordinates. Portable import and
+    // export preserve exact provider IDs, including their original padding.
+    const resets = through && source.retiredEpisodeParents ? new Map<string, number>() : undefined;
+    const episodeKey = (title: string, suffix: string) => title + "\u001f" + episodeCoordinates(suffix);
+    if (resets && source.retiredEpisodeParents) {
+      for (const [unit, title] of source.retiredEpisodeParents) {
+        const key = episodeKey(title, unit.slice(title.length + 1));
+        resets.set(key, Math.max(resets.get(key) ?? 0, source.retired.get(unit) ?? 0));
+      }
+    }
     function retired(row: HistoryEntry) {
-      const at = Math.max(source.retired.get(unitOf(row)) ?? 0, source.retired.get(canonical(row.metaId)) ?? 0);
+      const title = canonical(row.metaId);
+      const reset = resets && row.type === "series" && row.videoId !== row.metaId
+        ? resets.get(episodeKey(title, row.videoId.slice(row.metaId.length + 1))) : undefined;
+      const at = Math.max(source.retired.get(unitOf(row)) ?? 0, source.retired.get(title) ?? 0, reset ?? 0);
       return at > 0 && Date.parse(row.watchedAt) <= at * 1000;
     }
     function take(row: HistoryEntry) {
@@ -225,6 +242,10 @@ export function historyArchive(
       if (!admitted()) return null;
       return {
         current: admitted,
+        liveTime() {
+          const stamp = canonicalJSONHashSync([key, owner, slot, session ? Array.from(session.dataKey) : null], "live-time-viewer-v1");
+          return openLiveTime(liveKeys(slot), stamp, admitted, newProfileEditEventID);
+        },
         read() {
           if (!admitted()) unavailable();
           const through = new Date().toISOString().slice(0, 19) + "Z";
@@ -377,6 +398,8 @@ export function historyArchive(
         if (before !== raw() || priorMarks !== localStorage.getItem(key + marked)) unavailable();
         const slot = movieSlot?.();
         if (slot != null) {
+          if (!clearLiveTime(liveKeys(slot))) unavailable();
+          guard();
           const counter = movieCountKey(account, id, binding ? slot : undefined);
           forgetMovieCounts(counter);
           window.dispatchEvent(new Event("vortx:movie-counts"));

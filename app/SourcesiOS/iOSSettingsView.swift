@@ -1020,10 +1020,11 @@ struct iOSSettingsView: View {
                 PushLink("Keyboard shortcuts") { PlayerShortcutSettings() }
             }
             PushLink("Seek bar style") { SeekBarStylePicker() }
+            PushLink("Seek previews") { SeekPreviewSettings() }
             PushLink("Your preview server") { HostedPreviewSettings() }
             Toggle("Community scrub previews", isOn: $communityTrickplay)
                 .tint(Theme.Palette.accent)
-            Text("Share and reuse scrub-preview thumbnails across the community, so previews appear instantly without each device regenerating them. Only the generated thumbnails are shared, never any account data.")
+            Text("Contribute captured thumbnails and title timing to the community when sharing is enabled. This player only shows your own frames or verified previews from your server.")
                 .font(.caption).foregroundStyle(.secondary)
             Toggle("Autoplay trailers", isOn: $autoplayTrailers)
                 .tint(Theme.Palette.accent)

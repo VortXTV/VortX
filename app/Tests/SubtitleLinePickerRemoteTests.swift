@@ -272,7 +272,8 @@ private func keyboardContract(_ tv: String) -> Bool {
     let regrab = section(tv, "override func didUpdateFocus(in context: UIFocusUpdateContext,", next: "\n        }\n")
     return lock.contains("!yieldsFocusToTextEntry, context.nextFocusedItem !== view")
         && containsInOrder(update, ["guard entry?.id != textEntryID else { return }", "closeTextEntry()",
-                                    "textEntryID = entry?.id", "stopRepeat()", "DispatchQueue.main.async"])
+                                    "textEntryID = entry?.id", "textEntryOpen = true", "cancelShortcuts()",
+                                    "stopRepeat()", "DispatchQueue.main.async"])
         && regrab.contains("!yieldsFocusToTextEntry, (context.nextFocusedItem as? UIView) !== view")
         && regrab.contains("!self.yieldsFocusToTextEntry, !self.view.isFocused")
         && containsInOrder(begin, ["guard textEntryOpen, textEntryID == entry.id",
@@ -344,7 +345,8 @@ private func tvContract(_ tv: String) -> Bool {
                     "SubtitleLinePickerRemote.elements(picker)", "[]")
     requireRejected("keyboard-corrects-words", tv, ".autocorrectionType = .no", ".autocorrectionType = .yes")
     requireRejected("held-left-repeats-into-the-keyboard", tv,
-                    "textEntryOpen = true\n            stopRepeat()\n", "textEntryOpen = true\n")
+                    "textEntryOpen = true\n            cancelShortcuts()\n            stopRepeat()\n",
+                    "textEntryOpen = true\n            cancelShortcuts()\n")
     requireRejected("focus-pulled-back-from-the-keyboard", tv,
                     "!self.yieldsFocusToTextEntry, !self.view.isFocused", "!self.view.isFocused")
 }

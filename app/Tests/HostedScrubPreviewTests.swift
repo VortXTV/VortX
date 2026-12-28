@@ -129,8 +129,26 @@ enum HostedScrubPreviewTests {
         precondition(show.parse(Data(repeating: 0x20, count: TrickplayDownloadBudget.indexBytes + 1)) == nil)
 
         let manifest = Data(vtt.utf8)
+        for shift in [0.001, -0.001, 0.5, -0.5] {
+            let otherTimeline = make(video: "tt1234567:1:2", type: "series", season: 1, episode: 2,
+                                     duration: 60 + shift)!
+            precondition(otherTimeline.parse(manifest) == nil, "A matching edition cannot authorize another timeline")
+            let refused = await otherTimeline.fetch(current: { true }) { url, _ in
+                precondition(url == show.manifest, "A timeline mismatch must stop before the sprite request")
+                return manifest
+            }
+            precondition(refused == nil)
+        }
+        let subMillisecond = make(video: "tt1234567:1:2", type: "series", season: 1, episode: 2,
+                                  duration: 60.0004)!
+        precondition(subMillisecond.parse(manifest) != nil, "WEBVTT positions have millisecond precision")
         let sheet = await show.fetch(current: { true }) { url, _ in url == show.manifest ? manifest : bytes }
         precondition(sheet?.crop(at: 30)?.width == 160 && sheet?.crop(at: 60) == nil)
+        let hidesScene = { (start: Double, end: Double) in !(start..<end).overlaps(40..<47) }
+        precondition(sheet?.crop(at: 0, permitting: hidesScene) != nil)
+        precondition(sheet?.crop(at: 30, permitting: hidesScene) == nil,
+                     "An earlier scrub must not show a tile crossing a protected scene")
+        precondition(sheet?.crop(at: 47, permitting: hidesScene) == nil)
         let staleSheet = await show.fetch(current: { true }) { url, _ in url == show.manifest ? manifest : otherCut }
         precondition(staleSheet == nil, "A valid same-grid JPEG from another cut must not render")
         let mismatch = Data(vtt.replacingOccurrences(of: "160,", with: "150,").utf8)
@@ -219,7 +237,8 @@ enum HostedScrubPreviewTests {
                      "mediaServerSelectionID == nil", "vortxProvider == nil", "nzbUrl == nil", "edition: edition",
                      "grant.viewer.target == target", "current() == claim", "claim.localKey == localCacheKey",
                      "captureDurations.duration(for: claim.source) == claim.preview.duration",
-                     "hostedFrameToken != showToken", "if !showHostedCrop(at: time) { show(time: time) }"] {
+                     "self.activeScrubTime == time", "previewWindow?.allowsUnseen == true",
+                     "if !showHostedCrop(at: time) { show(time: time) }"] {
             precondition(store.contains(gate))
         }
     }

@@ -1,6 +1,6 @@
 <resources>
     <string name="stats_open">Открыть статистику просмотров</string>
-    <string name="stats_entry">Календарь, история по названиям и итоги года</string>
+    <string name="stats_entry">Календарь, итоги года и учёт времени просмотра ТВ</string>
     <string name="stats_back">Назад</string>
     <string name="stats_overview">Обзор</string>
     <string name="stats_calendar">Календарь</string>
@@ -14,8 +14,8 @@
     <string name="stats_unavailable">История недоступна. Откройте статистику снова в активном профиле без ограничений.</string>
     <string name="stats_retry">Повторить</string>
     <string name="stats_loading">Загрузка истории</string>
-    <string name="stats_empty">В этом профиле пока нет истории просмотров.</string>
-    <string name="stats_coverage">Для каждого фильма или эпизода показана последняя отметка или позиция, включая импорт и ручные отметки. Время просмотра и число сеансов неизвестны. Даты указаны по UTC.</string>
+    <string name="stats_empty">Пока нет истории фильмов и сериалов. Время просмотра ТВ учитывается отдельно.</string>
+    <string name="stats_coverage">Фильмы и сериалы · Для каждого фильма или эпизода показана последняя отметка или позиция, включая импорт. По отметкам и номерам эпизодов нельзя определить время просмотра или число сеансов. Даты указаны по UTC.</string>
     <string name="stats_active_days">Дней с записями</string>
     <string name="stats_movies">Фильмы</string>
     <string name="stats_series">Сериалы</string>
@@ -46,4 +46,34 @@
     <string name="stats_all_titles">Все названия</string>
     <string name="stats_open_title">Открыть историю названия</string>
     <string name="stats_open_date">Показать в календаре</string>
+    <string name="stats_live">ТВ</string>
+    <string name="stats_live_title">Время просмотра ТВ на этом устройстве</string>
+    <string name="stats_live_scope">По умолчанию учёт выключен. Если включить его, этот профиль будет учитывать только просмотр каналов на активном экране. На устройстве сохраняется до %1$d дневных итогов по каналам без названий и ссылок.</string>
+    <string name="stats_live_limits">Учитываются только доступные каналы в текущем списке. Приватный просмотр, трансляция на другое устройство, режим «картинка в картинке», совместный просмотр и мультиэкран исключены. Даты указаны по UTC.</string>
+    <string name="stats_live_listing">Нет доступного списка каналов. Откройте раздел ТВ и вернитесь сюда, чтобы увидеть итоги по доступным каналам.</string>
+    <string name="stats_live_hidden">Раздел ТВ скрыт. Учёт и показ статистики приостановлены.</string>
+    <string name="stats_live_error">Не удалось прочитать или сохранить время просмотра ТВ. Повторите попытку или удалите данные с устройства.</string>
+    <string name="stats_live_enable">Включить учёт времени просмотра ТВ</string>
+    <string name="stats_live_off">Выключить и удалить данные</string>
+    <string name="stats_live_clear">Удалить данные и продолжить учёт</string>
+    <string name="stats_live_today">Сегодня</string>
+    <string name="stats_live_week">Последние 7 дней</string>
+    <string name="stats_live_month">Последние 30 дней</string>
+    <string name="stats_live_all">Весь сохранённый период</string>
+    <string name="stats_live_range">Выбрать период</string>
+    <string name="stats_live_total">ТВ · %1$s</string>
+    <string name="stats_live_empty">За этот период нет записей о времени просмотра ТВ.</string>
+    <string name="stats_live_top">Каналы по времени просмотра</string>
+    <string name="stats_live_rank">%1$d. %2$s</string>
+    <string name="stats_live_station">%1$s · Список %2$d · Канал %3$d</string>
+    <string name="stats_live_hours">%1$d ч %2$d мин %3$d с</string>
+    <string name="stats_live_minutes">%1$d мин %2$d с</string>
+    <string name="stats_live_seconds">%1$d с</string>
+    <string name="stats_live_short">Меньше секунды</string>
+    <string name="stats_live_confirm">Удалить сохранённое время просмотра ТВ?</string>
+    <string name="stats_live_continue">Все итоги этого профиля на устройстве будут удалены безвозвратно. Новые просмотры будут учитываться.</string>
+    <string name="stats_live_stop">Все итоги этого профиля на устройстве будут удалены безвозвратно. Учёт времени прекратится.</string>
+    <string name="stats_live_cancel">Отмена</string>
+    <string name="stats_live_erase">Удалить данные</string>
+    <string name="stats_live_history_off">История каналов отключена. Чтобы учитывать время просмотра, разрешите историю в разделе ТВ, а затем включите учёт здесь.</string>
 </resources>

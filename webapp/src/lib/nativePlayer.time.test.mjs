@@ -923,3 +923,31 @@ test("an automatic native transition retries a missing receipt twice and retires
     assert.deepEqual(calls, closeEarly ? [true] : [true, true, true]);
   });
 });
+
+test("native desktop shows shared film preferences, explains absent timing and never seeks for a setting", async t => {
+  const previous = globalThis.window;
+  globalThis.window = new EventTarget();
+  t.after(() => { globalThis.window = previous; });
+  await withTimers(async () => {
+    const host = document.createElement("div");
+    bridge.host = host;
+    document.body.appendChild(host);
+    const item = { id: "tt0043210", name: "Film", type: "movie" };
+    const browse = { item, current: () => true, sources: () => [] };
+    bridge.seeks.length = 0;
+    await playNative({ infoHash: "a".repeat(40) }, "Film", { item, browse, canControl: () => true });
+    host.querySelector("[data-player-more]").click();
+    const row = key => host.querySelector('[data-title-skip="' + key + '"]');
+    assert.ok(row("open"));
+    row("open").click();
+    assert.match(row("credits-note").textContent, /unavailable|no .*timing/i);
+    row("credits").click();
+    row("credits-auto").click();
+    assert.match(row("credits").textContent, /auto/i);
+    bridge.progress({ positionMs: 2950000, durationMs: 3000000 }, true);
+    assert.deepEqual(bridge.seeks, []);
+    row("reset").click();
+    await closeNative();
+    host.remove();
+  });
+});

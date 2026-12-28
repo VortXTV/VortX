@@ -1603,3 +1603,52 @@ test("a region can refine a browser default without overriding manual or forced 
   video.dispatchEvent(new Event("loadedmetadata"));
   assert.deepEqual(video.textTracks.map(row => row.mode), ["showing", "disabled"]);
 });
+
+test("measured line timing stays on the selected track of this cut, without a saved or fallback correction", async t => {
+  t.after(() => player.close());
+  const url = "https://subs.test/measured/fr.srt";
+  const item = { id: "tt1234567", type: "movie", name: "Synthetic" };
+  const fallbacks = ["https://media.test/cut-a.mp4", "https://media.test/cut-b.mp4"];
+  serve(url, FILE_CUES);
+  const subtitles = Promise.resolve([{ id: "fr", lang: "fr", label: "FR", url }]);
+  await player.play(fallbacks[0], "Synthetic", { item, subtitles, fallbacks });
+  const first = state.controls.at(-1);
+  await waitFor(() => first.video.children[0]?.track.mode === "showing", "first cut shows");
+  const initial = values.get(SUBTITLE_TIMING_STORE_KEY);
+  const original = await browserLoads(first.video.children[0]);
+  const times = timesOf(original);
+  assert.ok(first.ctx.onTimingAction({ type: "toolDelta", tool: "line", deltaSeconds: 4.2 }, true));
+  assert.ok(first.ctx.onTimingAction({ type: "chooseRatio", ratioId: "r25_24" }, true));
+  assert.ok(first.ctx.onTimingAction({ type: "step", deltaSeconds: -4.2 }, true));
+  hooks.flushSubtitleTiming();
+  assert.notDeepEqual(timesOf(original), times);
+  assert.equal(values.get(SUBTITLE_TIMING_STORE_KEY), initial);
+  first.ctx.onTryNextSource();
+  const next = state.controls.at(-1);
+  await waitFor(() => next.video.children[0]?.track.mode === "showing", "other cut shows");
+  assert.equal(status(), TIMING_COPY.ST_ORIGINAL_PLAYER);
+  assert.deepEqual(timesOf(await browserLoads(next.video.children[0])), times);
+});
+
+for (const event of ["durationchange", "loadstart", "emptied"]) {
+  test(`a corrected subtitle reverts on a mounted timeline reset via ${event}`, async t => {
+    t.after(() => player.close());
+    const url = "https://subs.test/retimed/fr.srt";
+    serve(url, FILE_CUES);
+    await player.play("https://media.test/retimed.mp4", "Synthetic", {
+      item: { id: "tt1234568", type: "movie", name: "Synthetic" },
+      subtitles: Promise.resolve([{ id: "fr", lang: "fr", label: "FR", url }]),
+    });
+    const { ctx, video } = state.controls.at(-1);
+    await waitFor(() => video.children[0]?.track.mode === "showing", "subtitle shows");
+    const cues = await browserLoads(video.children[0]);
+    const times = timesOf(cues);
+    assert.ok(ctx.onTimingAction({ type: "toolDelta", tool: "line", deltaSeconds: 2 }, true));
+    hooks.flushSubtitleTiming();
+    assert.notDeepEqual(timesOf(cues), times);
+    if (event === "durationchange") video.duration = 200;
+    video.dispatchEvent(new Event(event));
+    assert.deepEqual(timesOf(cues), times);
+    assert.equal(status(), TIMING_COPY.ST_ORIGINAL_PLAYER);
+  });
+}

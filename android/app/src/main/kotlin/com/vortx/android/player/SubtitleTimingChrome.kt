@@ -143,6 +143,16 @@ internal class SubtitleTimingStrings(resources: Resources) {
     fun label(row: SubtitleTimingRow): String = labels.getValue(row)
 
     fun detail(row: SubtitleTimingRow): String? = details[row]
+
+    private val measured = resources.getString(R.string.picture_preview_drift)
+    private val marked = resources.getString(R.string.picture_preview_mark,
+        com.vortx.android.player.subtitles.SubtitleTimingContract.ANCHOR_MIN_GAP_S / 60)
+
+    fun drift(timing: SubtitleTimingUi): String? = when {
+        timing.driftPerHourMs != null -> measured.format(timing.driftPerHourMs)
+        timing.lineMarked && SubtitleTimingRow.R_LINE in timing.rows -> marked
+        else -> null
+    }
 }
 
 /** What the hand tools' surfaces ask the screen to do (design S2 and S3). */

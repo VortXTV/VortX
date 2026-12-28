@@ -1,6 +1,6 @@
 <resources>
     <string name="stats_open">Open watch stats</string>
-    <string name="stats_entry">Calendar, title history and yearly summaries</string>
+    <string name="stats_entry">Calendar, yearly summaries and optional Live TV time</string>
     <string name="stats_back">Back</string>
     <string name="stats_overview">Overview</string>
     <string name="stats_calendar">Calendar</string>
@@ -14,8 +14,8 @@
     <string name="stats_unavailable">History is unavailable. Reopen Watch Stats from an active, unrestricted profile.</string>
     <string name="stats_retry">Try again</string>
     <string name="stats_loading">Loading history</string>
-    <string name="stats_empty">This profile has no watch history yet.</string>
-    <string name="stats_coverage">Each item shows its latest mark or saved progress, including imports and manual marks. Viewing time and session counts are unavailable. Dates use UTC.</string>
+    <string name="stats_empty">No on-demand history yet. Live TV time is managed separately.</string>
+    <string name="stats_coverage">On demand · Each title or episode keeps its latest mark or saved position, including imports. Marks and episode numbers cannot tell us viewing time or session counts. Dates use UTC.</string>
     <string name="stats_active_days">Days with records</string>
     <string name="stats_movies">Movies</string>
     <string name="stats_series">Series</string>
@@ -46,4 +46,34 @@
     <string name="stats_all_titles">All titles</string>
     <string name="stats_open_title">View title history</string>
     <string name="stats_open_date">Show in calendar</string>
+    <string name="stats_live">Live TV</string>
+    <string name="stats_live_title">Live TV time on this device</string>
+    <string name="stats_live_scope">Off by default. When enabled, this profile saves time only while a channel plays in the foreground. Up to %1$d daily channel totals stay on this device. Channel names and links are never saved with these totals.</string>
+    <string name="stats_live_limits">Only available channels on the current list count. Private viewing, casting, picture in picture, parties and multiview are excluded. Dates use UTC.</string>
+    <string name="stats_live_listing">No eligible channel list is available. Open Live TV, then return here to see totals for available channels.</string>
+    <string name="stats_live_hidden">Live TV is hidden. Collection and display are paused.</string>
+    <string name="stats_live_error">Could not read or save Live TV time. Try again or erase the local record.</string>
+    <string name="stats_live_enable">Turn on Live TV time</string>
+    <string name="stats_live_off">Turn off and erase</string>
+    <string name="stats_live_clear">Erase time and keep tracking</string>
+    <string name="stats_live_today">Today</string>
+    <string name="stats_live_week">Last 7 days</string>
+    <string name="stats_live_month">Last 30 days</string>
+    <string name="stats_live_all">All saved time</string>
+    <string name="stats_live_range">Choose time range</string>
+    <string name="stats_live_total">Live TV · %1$s</string>
+    <string name="stats_live_empty">No recorded Live TV time in this period.</string>
+    <string name="stats_live_top">Top channels by viewing time</string>
+    <string name="stats_live_rank">%1$d. %2$s</string>
+    <string name="stats_live_station">%1$s · List %2$d · Channel %3$d</string>
+    <string name="stats_live_hours">%1$d h %2$d min %3$d s</string>
+    <string name="stats_live_minutes">%1$d min %2$d s</string>
+    <string name="stats_live_seconds">%1$d s</string>
+    <string name="stats_live_short">Less than one second</string>
+    <string name="stats_live_confirm">Erase saved Live TV time?</string>
+    <string name="stats_live_continue">This permanently erases this profile’s totals on this device. New viewing time will still be counted.</string>
+    <string name="stats_live_stop">This permanently erases this profile’s totals on this device and stops collecting viewing time.</string>
+    <string name="stats_live_cancel">Cancel</string>
+    <string name="stats_live_erase">Erase time</string>
+    <string name="stats_live_history_off">Channel history is off. Enable it in Live TV, then turn on viewing time here.</string>
 </resources>

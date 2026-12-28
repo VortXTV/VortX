@@ -39,6 +39,8 @@ internal class SceneCare(
     val menu: SceneMenu? = null,
     val notice: SceneNotice? = null,
     val masking: Boolean = false,
+    // Null means this visit has not established which scene boundaries apply.
+    val previewRanges: List<SceneRange>? = null,
 )
 
 /** Do not display a personal editor or drive another screen during a presentation or mirror. */
@@ -129,7 +131,9 @@ internal fun rememberSceneCare(
     val output = engine as? SceneOutput ?: return SceneCare()
     val load = state.seekLoad
     val duration = state.durationMs
-    if (playable.privateSession != null || title == null || viewer == null ||
+    // A title without a stable identity cannot have a saved scene plan.
+    if (title == null) return SceneCare(previewRanges = emptyList())
+    if (playable.privateSession != null || viewer == null ||
         playable.playbackContext?.owner?.profileId?.let { it != viewer.profileId } == true ||
         !state.startupEvidence.canPrepareQualityMenu || state.startupEvidence == PlaybackStartupEvidence.AUDIO_ONLY ||
         duration <= 0 || !eligible || !phase.isAtLeast(Lifecycle.State.RESUMED)) return SceneCare()
@@ -142,7 +146,7 @@ internal fun rememberSceneCare(
     val local = remember(context) { captionFile(context) }
     val opening = sheet.value == ControlSheet.MORE || sheet.value == ControlSheet.SCENE_CARE
     var used by remember(guard, account) { mutableStateOf(hasScenePlans(local, account, viewer.profileId)) }
-    if (!used && !opening) return SceneCare()
+    if (!used && !opening) return SceneCare(previewRanges = emptyList())
     val slot = owner.slot
     val file = remember(guard, title, duration, owner) {
         val key = sceneKey(account, viewer.profileId, slot, title, duration)
@@ -160,7 +164,7 @@ internal fun rememberSceneCare(
         if (!admitted) saved = null
     }
     val plan = saved ?: return SceneCare()
-    if (!opening && !plan.enabled && plan.mask.isEmpty()) return SceneCare()
+    if (!opening && !plan.enabled && plan.mask.isEmpty()) return SceneCare(previewRanges = emptyList())
 
     val display = singleSceneDisplay()
     val currentIssue by rememberUpdatedState(canIssue)
@@ -232,5 +236,5 @@ internal fun rememberSceneCare(
             accepted
         }) else null
     return SceneCare(menu, notice.takeIf { transport && (it != SceneNotice.MUTED || guard.muting) },
-        plan.mask.isNotEmpty())
+        plan.mask.isNotEmpty(), if (plan.enabled) plan.ranges else emptyList())
 }

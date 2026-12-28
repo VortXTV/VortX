@@ -57,6 +57,7 @@ export interface LiveChannelLookup {
   confirmPlayback?: () => void;
   stationMeta?: (source: string, meta: import("./types").MetaItem) => void;
   panel?: (source: string, playing: () => boolean) => import("./liveStation").LiveStationPanel | undefined;
+  watchTime?: (source: string) => import("./liveWatchTime").LiveTimeSink | undefined;
   recording?: (source: string) => import("./liveRecorder").RecordingStation | undefined;
   programme?: (source: string, now: number) => LiveGuideProgramme | null | undefined;
 }
@@ -220,7 +221,7 @@ export function recordingHeaders(read: (key: string) => string | null): boolean 
     }
     return ["X-Recordable", "X-Allow-Recording", "X-Allow-Record", "X-Can-Record", "X-Recording-Allowed", "X-Allow-Capture",
       "X-Can-Capture", "X-Capture-Allowed", "X-Allow-DVR", "X-DVR-Allowed", "X-Allow-Time-Shift", "X-Allow-Timeshift",
-      "X-Allow-Playback", "X-Playback-Allowed"].every(key => {
+      "X-Allow-Playback", "X-Playback-Allowed", "X-Visible", "X-Available"].every(key => {
       const value = read(key);
       return value === null || value.trim().toLowerCase() === "true";
     });

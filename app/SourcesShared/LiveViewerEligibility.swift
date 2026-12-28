@@ -23,7 +23,7 @@ extension LiveViewerLease {
     /// Aggregate counts across duplicate listings within the same installation.
     /// A portal may split its maximum and active count across different scopes.
     static func allowances(in rows: [CoreBoardRow], installed: [CoreDescriptor],
-                           recording: Bool = false) -> [String: CoreMeta.LiveAllowance] {
+                           recording: Bool = false, singlePlayer: Bool = false) -> [String: CoreMeta.LiveAllowance] {
         var providers: [String: CoreMeta.LiveAllowance] = [:]
         for source in installed {
             var cap = source.liveAllowance ?? .init()
@@ -40,7 +40,9 @@ extension LiveViewerLease {
             for meta in row.items {
                 var cap = meta.liveAllowance
                 cap.merge(provider)
-                if !cap.permits(recording: recording) { cap.restrict(to: 0) }
+                if !(singlePlayer && !recording ? cap.permitsSinglePlayback : cap.permits(recording: recording)) {
+                    cap.restrict(to: 0)
+                }
                 guard cap.remaining != nil else { continue }
                 let key = LiveGuideChannel(id: meta.id, type: meta.type, name: meta.name, logo: meta.logo,
                                            addonBase: base).stationKey

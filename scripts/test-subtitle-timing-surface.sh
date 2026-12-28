@@ -94,6 +94,7 @@ PY
 compile -O -whole-module-optimization "$out/engine-double.swift" \
   app/SourcesShared/SubtitleReferenceNativeQuery.swift \
   app/SourcesShared/SubtitleTimingContract.swift \
+  app/SourcesShared/SubtitleReleaseFingerprint.swift \
   app/SourcesShared/SubtitleTimingMath.swift \
   app/SourcesShared/SubtitleTimingState.swift \
   app/SourcesShared/SubtitleTimingSeam.swift \

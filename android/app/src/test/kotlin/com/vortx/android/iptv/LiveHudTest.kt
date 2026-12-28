@@ -68,7 +68,8 @@ class LiveHudTest {
         memory.write(LiveTVPreferences.OWNER_KEY, LiveTVPreferences.ownerTag("sample"))
         fun keys(id: String): Set<String> {
             val prefix = "vortx.live.layout."+guideDigest(id)+"."
-            return setOf(prefix+"one.hud", prefix+"two.hud", LiveTVPreferences.RECENTS_KEY+".$id")
+            return setOf(prefix+"one.hud", prefix+"two.hud", prefix+"one.viewing", prefix+"two.viewing",
+                LiveTVPreferences.RECENTS_KEY+".$id")
         }
         val sibling = keys("keep")
         val removed = keys("gone")

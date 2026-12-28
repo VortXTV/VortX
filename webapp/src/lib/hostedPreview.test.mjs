@@ -80,7 +80,7 @@ test("movie and episode routes require an exact IMDb identity and physical file 
   }
 });
 
-function fixture({ allow = true, reply, decode } = {}) {
+function fixture({ allow = true, reply, decode, options, captureLocal = true } = {}) {
   const calls = [], draws = [], decoded = [];
   const grant = previewEditor("viewer");
   if (allow) assert.ok(grant?.allow(origin));
@@ -109,7 +109,7 @@ function fixture({ allow = true, reply, decode } = {}) {
   document.createElement = name => Object.assign(create(name), { getContext: canvas.getContext });
   const frames = scrubFrames(video, canvas, {
     identity: ["movie"], url: media.url, current: () => admitted, preview: previewTarget(show, episode, media),
-  });
+  }, captureLocal, options);
   document.createElement = create;
   return { frames, video, canvas, calls, draws, decoded, bitmap, revoke: () => { admitted = false; },
     sample() {
@@ -325,6 +325,95 @@ for (const outcome of ["hit", "denied", "cancelled"]) {
       }
       assert.equal(f.calls.length, count);
       assert.equal(f.calls[0][1].signal.aborted, true);
+    } finally { f.frames.dispose(); }
+  });
+}
+
+test("a seek target change cancels a pending hosted read without retrying, even if the response arrives", async () => {
+  let finish;
+  const f = fixture({ reply: (url, _options, response) =>
+    new Promise(resolve => { finish = () => resolve(response(url, index())); }) });
+  try {
+    f.frames.show(12);
+    await until(() => f.calls.length === 1);
+    f.frames.show(6);
+    assert.equal(f.calls[0][1].signal.aborted, true);
+    finish();
+    await tick();
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.decoded, []);
+    assert.ok(f.canvas.hidden);
+  } finally { f.frames.dispose(); }
+});
+
+test("a hosted sheet must end at the mounted millisecond and cannot cross a protected scene", async () => {
+  const offByOne = fixture({ reply: (url, _options, response) =>
+    response(url, url.endsWith(".vtt") ? index().replace("20.000", "19.999") : jpeg) });
+  try {
+    offByOne.frames.show(15);
+    await until(() => offByOne.calls.length > 0);
+    for (let i = 0; i < 5; i++) await tick();
+    assert.equal(offByOne.calls.length, 1);
+    assert.equal(offByOne.canvas.hidden, true);
+  } finally { offByOne.frames.dispose(); window.dispatchEvent(new Event("pagehide")); }
+
+  const f = fixture({ options: { allow: (start, end) => !(start < 14 && end >= 13) } });
+  try {
+    f.frames.show(13.5);
+    await tick();
+    assert.equal(f.calls.length, 0);
+    f.frames.show(5);
+    await until(() => !f.canvas.hidden);
+    f.frames.show(12);
+    assert.equal(f.canvas.hidden, true, "the covering tile spans protected time");
+    assert.equal(f.calls.length, 2);
+  } finally { f.frames.dispose(); }
+});
+
+test("expensive local capture stops for the mounted source, with no new budget after a visibility reset", t => {
+  const f = fixture({ allow: false });
+  let clock = 0;
+  t.mock.method(performance, "now", () => (clock += 50));
+  try {
+    f.sample();
+    document.dispatchEvent(new FakeEvent("visibilitychange"));
+    f.video.currentTime = 14;
+    f.sample();
+    assert.equal(f.draws.length, 1);
+    f.frames.show(14);
+    assert.ok(f.canvas.hidden);
+  } finally { f.frames.dispose(); }
+});
+
+for (const hosted of [false, true]) {
+  test(`a silent chapter edit erases a stationary ${hosted ? "hosted tile" : "local preview"} without a new read`, async () => {
+    let protectedScene = false;
+    // Neither the seek target (4 s) nor the playback position (5 s) is protected.
+    // The edited scene crosses the local sample-to-target interval or the rest of the server tile.
+    const overlaps = hosted ? (start, end) => start < 8 && end > 7 : (start, end) => start < 3.6 && end > 3.2;
+    const f = fixture({ allow: hosted, captureLocal: !hosted,
+      options: { allow: (start, end) => !protectedScene || !overlaps(start, end) } });
+    try {
+      f.sample();
+      f.frames.show(4);
+      await until(() => !f.canvas.hidden);
+      await tick();
+      if (!hosted) assert.ok(previewEditor("viewer").allow(origin));
+      f.video.currentTime = 5;
+      f.video.paused = true;
+      const draws = f.draws.length;
+      f.sample();
+      assert.equal(f.canvas.hidden, false, "the original interval remains valid");
+      protectedScene = true;
+      f.sample();
+      assert.equal(f.canvas.hidden, true);
+      assert.equal(f.canvas.width, 0);
+      protectedScene = false;
+      f.sample();
+      await tick();
+      assert.equal(f.canvas.hidden, true, "a timeupdate never restores a hidden preview");
+      assert.equal(f.draws.length, draws);
+      assert.equal(f.calls.length, hosted ? 2 : 0);
     } finally { f.frames.dispose(); }
   });
 }

@@ -115,6 +115,33 @@ final class SubtitleTimingCoordinator: ObservableObject {
     /// A seek since the player last paused: a pause before it is no anchor for the line tool.
     private var seekedSincePause = false
 
+    struct DriftOffer: Equatable {
+        let id = UUID()
+        let ratio: SubtitleFrameRatio
+        let tenths: Int64
+        var detail: String { ratio.label + " · " + SubtitleTimingMath.delayText(tenths: tenths) + " s" }
+    }
+
+    private var driftAnchor: SubtitleAnchor?
+    @Published private(set) var driftOffer: DriftOffer?
+
+    var acceptsDrift: Bool {
+        scope != nil && profile?.isEmpty == false && player != nil && waiting == nil
+            && mounting?.rawOnScreen == true && machine.toolStart?.base == .original
+            && machine.activeMount?.subtitleKey == mounting?.subtitleKey && page().rows.contains(.ratio)
+    }
+
+    func forgetDrift() {
+        driftAnchor = nil
+        if driftOffer != nil { driftOffer = nil }
+    }
+
+    func applyDrift(_ id: UUID) {
+        guard let offer = driftOffer, offer.id == id, acceptsDrift, linePicker == nil, earTool == nil else { return }
+        ratioListOpen = false
+        send(.chooseRatio(offer.ratio, anchoredTenths: offer.tenths))
+    }
+
     init(settingOn: @escaping @MainActor () -> Bool = { true },
          communityGate: @escaping @MainActor () -> Bool = { true },
          defaults: UserDefaults = .standard,
@@ -147,6 +174,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
         let id = player.map(ObjectIdentifier.init)
         guard id != self.player else { return }
         self.player = id
+        forgetDrift()
         closeTools()
         dropWorkInFlight()
         startLedger()
@@ -272,6 +300,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
     /// The player closed: the debounced hand timing is written, work still in flight never lands, and the
     /// load's subtitle files leave the device (design S6: a viewer's own file is not kept after the title).
     func endPlayback() {
+        forgetDrift()
         saves.flush()
         dropWorkInFlight()
         removeLocalFiles()
@@ -409,16 +438,30 @@ final class SubtitleTimingCoordinator: ObservableObject {
         linePicker?.cancelComparison(id)
         guard apply, !seekedSincePause, lineListState == machine.state, page().rows.contains(.line),
               linePicker?.list?.subtitleKey == mounting?.subtitleKey else { return false }
-        return pickLine(preview.index)
+        // Only Apply is evidence. Scrolling, selecting, cancelling or inspecting a
+        // comparison must never seed an adjustment on another track or release.
+        let previous = driftAnchor
+        let cue = linePicker?.list?.cues[preview.index]
+        let heard = linePicker?.tool.anchor?.pausedAtMs
+        let original = acceptsDrift
+        let resumes = pickLine(preview.index, measured: original)
+        if original, acceptsDrift, let cue, let heard, heard >= C.LINE_REACTION_MS {
+            let match = SubtitleAnchor(videoMs: heard - C.LINE_REACTION_MS, cueMs: cue.startMs)
+            driftAnchor = match
+            if let previous, let fit = SubtitleTimingMath.measuredDrift(previous, match) {
+                driftOffer = DriftOffer(ratio: fit.ratio, tenths: fit.tenths)
+            }
+        }
+        return resumes
     }
 
     /// Picks line `index` of the picker. A change or a refusal closes the picker; true when playback resumes
     /// (the tool's own control made the pause).
     @discardableResult
-    func pickLine(_ index: Int) -> Bool {
+    func pickLine(_ index: Int, measured: Bool = false) -> Bool {
         guard linePicker?.comparison == nil, let outcome = linePicker?.pick(index) else { return false }
         closeTool(.line)
-        finishTool(.line, outcome)
+        finishTool(.line, outcome, measured: measured)
         return outcome.resumes
     }
 
@@ -459,10 +502,11 @@ final class SubtitleTimingCoordinator: ObservableObject {
         finishTool(.ear, outcome)
     }
 
-    /// A tool result takes the normal hand path (rule 4): saved, posted only when plain, with its notice.
-    private func finishTool(_ tool: SubtitleTimingTool, _ outcome: SubtitleToolOutcome) {
+    /// Confirmed line measurements are local to this mounted file. Other tools
+    /// retain their existing hand timing and contribution rules.
+    private func finishTool(_ tool: SubtitleTimingTool, _ outcome: SubtitleToolOutcome, measured: Bool = false) {
         switch outcome {
-        case .changed(_, let delta, _): send(.toolDelta(tool, deltaSeconds: delta))
+        case .changed(_, let delta, _): send(.toolDelta(tool, deltaSeconds: delta, measured: measured))
         case .refused(let refusal): send(.toolRefused(refusal))
         }
     }
@@ -513,8 +557,12 @@ final class SubtitleTimingCoordinator: ObservableObject {
         let before = machine
         let effects = machine.apply(event) + extra
         switch event {
-        case .load, .mount, .subtitleOff: supersede()
-        default: if SubtitleCandidateCheck.isTimingChange(event) { candidateCheck.cancel() }
+        case .load, .mount, .subtitleOff: forgetDrift(); supersede()
+        default:
+            if SubtitleCandidateCheck.isTimingChange(event) {
+                forgetDrift()
+                candidateCheck.cancel()
+            }
         }
         if !effects.isEmpty {
             var batch = Batch(effects: effects, resetList: resetList(of: effects))

@@ -144,23 +144,34 @@ internal fun WatchStatsScreen(
             val calendar = state.calendar
             val stats = state.stats
             if (state.error != null || update != session.updates.value || !original.current()) {
-                StatsHeader(onBack)
-                Note(stringResource(R.string.stats_unavailable))
-                Control(stringResource(R.string.stats_retry), onClick = { retry++ })
+                var liveOnly by remember { mutableStateOf(false) }
+                fun admitted() = entryCurrent() && original.current() && session.updates.value == update
+                if (liveOnly && admitted()) {
+                    BackHandler { liveOnly = false }
+                    StatsHeader { liveOnly = false }
+                    LiveViewingScreen(original, tv, ::admitted)
+                } else {
+                    StatsHeader(onBack)
+                    Note(stringResource(R.string.stats_unavailable))
+                    Control(stringResource(R.string.stats_retry), onClick = { retry++ })
+                    if (admitted()) Control(stringResource(R.string.stats_live), onClick = { liveOnly = true })
+                }
             } else if (calendar == null || stats == null) {
                 StatsHeader(onBack)
                 Loading()
             } else {
                 var year by remember { mutableStateOf<Int?>(null) }
                 LaunchedEffect(year) { if (year != state.selectedYear) model.selectYear(year) }
-                WatchStatsContent(calendar, stats, state.selectedYear, tv, { year = it }, onBack)
+                WatchStatsContent(calendar, stats, state.selectedYear, tv, { year = it }, onBack) {
+                    LiveViewingScreen(original, tv) { entryCurrent() && original.current() && session.updates.value == update }
+                }
             }
         }
     }
 }
 
 private enum class StatsPage(val label: Int) {
-    OVERVIEW(R.string.stats_overview), CALENDAR(R.string.stats_calendar), TITLES(R.string.stats_titles),
+    OVERVIEW(R.string.stats_overview), CALENDAR(R.string.stats_calendar), TITLES(R.string.stats_titles), LIVE(R.string.stats_live),
 }
 
 private data class Selection(val type: String, val id: String, val name: String)
@@ -168,7 +179,7 @@ private data class Selection(val type: String, val id: String, val name: String)
 @Composable
 internal fun WatchStatsContent(
     calendar: WatchCalendar, stats: WatchStats, year: Int?, tv: Boolean,
-    selectYear: (Int?) -> Unit, onBack: () -> Unit,
+    selectYear: (Int?) -> Unit, onBack: () -> Unit, live: (@Composable () -> Unit)? = null,
 ) {
     var page by remember { mutableStateOf(StatsPage.OVERVIEW) }
     var selected by remember { mutableStateOf<Selection?>(null) }
@@ -182,12 +193,9 @@ internal fun WatchStatsContent(
     }
     BackHandler { back() }
     StatsHeader(::back)
-    if (!stats.hasData && calendar.records.isEmpty()) {
-        Note(stringResource(R.string.stats_empty))
-        return
-    }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         for (tab in StatsPage.entries) {
+            if (tab == StatsPage.LIVE && live == null) continue
             val current = active == tab
             Control(stringResource(tab.label),
                 Modifier.weight(1f).testTag("stats-${tab.name}")
@@ -201,7 +209,12 @@ internal fun WatchStatsContent(
             focus.requestFocus()
         }
     }
+    if (active != StatsPage.LIVE && calendar.records.isEmpty()) {
+        Note(stringResource(R.string.stats_empty))
+        return
+    }
     when (active) {
+        StatsPage.LIVE -> live?.invoke()
         StatsPage.OVERVIEW -> Overview(calendar, stats, year, tv, selectYear) { selected = it }
         StatsPage.CALENDAR -> {
             val date = day
@@ -283,7 +296,7 @@ private fun Overview(
 
 /** Remote viewers need a scroll stop for long sections without actions. */
 @Composable
-private fun ReadingBlock(tv: Boolean, content: @Composable () -> Unit) {
+internal fun ReadingBlock(tv: Boolean, content: @Composable () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     val ring = if (focused) Modifier.border(3.dp, VortXTheme.colors.textPrimary, VortXShapes.control) else Modifier
     Column(Modifier.fillMaxWidth().then(ring).onFocusChanged { focused = it.isFocused }
@@ -481,7 +494,7 @@ private fun HistoryLine(name: String, info: String, date: Instant?, action: Int,
 }
 
 @Composable
-private fun Picker(label: String, description: String, choices: List<String>, modifier: Modifier, choose: (Int) -> Unit) {
+internal fun Picker(label: String, description: String, choices: List<String>, modifier: Modifier, choose: (Int) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box(modifier) {
         Target(Modifier.fillMaxWidth(), description = "$description · $label", action = { expanded = true }) {
@@ -507,7 +520,7 @@ private fun Arrow(icon: ImageVector, label: String, enabled: Boolean, click: () 
 }
 
 @Composable
-private fun Control(label: String, modifier: Modifier = Modifier, selected: Boolean? = null, onClick: () -> Unit) {
+internal fun Control(label: String, modifier: Modifier = Modifier, selected: Boolean? = null, onClick: () -> Unit) {
     Target(modifier, selected, action = onClick) {
         Text(label, style = VortXTheme.type.label, textAlign = TextAlign.Center, modifier = Modifier.padding(5.dp))
     }
@@ -538,7 +551,7 @@ private fun Target(
 }
 
 @Composable
-private fun Loading() {
+internal fun Loading() {
     val description = stringResource(R.string.stats_loading)
     Box(Modifier.fillMaxWidth().heightIn(min = 96.dp), contentAlignment = Alignment.Center) {
         CircularProgressIndicator(Modifier.semantics { contentDescription = description }, color = VortXTheme.colors.accent)
@@ -546,11 +559,11 @@ private fun Loading() {
 }
 
 @Composable
-private fun Heading(label: String) {
+internal fun Heading(label: String) {
     Text(label, style = VortXTheme.type.sectionTitle, modifier = Modifier.semantics { heading() })
 }
 
 @Composable
-private fun Note(label: String) {
+internal fun Note(label: String) {
     Text(label, style = VortXTheme.type.body, color = VortXTheme.colors.textSecondary)
 }

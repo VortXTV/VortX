@@ -213,6 +213,8 @@ internal data class SubtitleTimingUi(
     val line: SubtitleLinePickerUi? = null,
     /** The open ear bar, or null. */
     val ear: SubtitleEarBarUi? = null,
+    val driftPerHourMs: Long? = null,
+    val lineMarked: Boolean = false,
 ) {
     // Off, a viewer file on a download and a reopened local copy share one pool-effect key.
     val communityExternalActive: Boolean get() = externalActive && !localDownload
@@ -268,6 +270,10 @@ internal class PlayerSubtitleTimingHost(
     private var ear: Pair<String, SubtitleEarTool>? = null
     /** The last line the viewer matched in this subtitle: a second one far enough away measures a frame rate. */
     private var lastAnchor: Pair<String, SubtitleTimingMath.Anchor>? = null
+    private var measuredDrift: Long? = null
+    // A title and subtitle label do not identify the release. Adjustments made on a line match
+    // inherit its scope, even after the viewer turns the measured frame rate back off.
+    private var matchedTiming = false
     /** The kept lines of the subtitle on screen only. */
     private var keptLines: Pair<String, List<TimedCue>>? = null
     /** The retimed file of a frame rate choice, made before the machine mounts it. */
@@ -313,10 +319,14 @@ internal class PlayerSubtitleTimingHost(
         this.localDownload = localDownload || key == DOWNLOAD_CAPTION_KEY
         candidates.cancel()
         session.updateTimingContext(timingContext())
-        if (corrected?.first != key) corrected = null
+        // A new file can reuse the same add-on label. Keep anchors, cues and corrections on one mount.
+        corrected = null
+        measuredDrift = null
+        matchedTiming = false
+        lastAnchor = null
+        keptLines = null
+        ratioFile = null
         closeTools()
-        if (keptLines?.first != key) keptLines = null
-        if (ratioFile?.key != key) ratioFile = null
         val event = SubtitleTimingEvent.Mount(key, kind, eligible, record)
         val effects = session.timing(event) { admit() && port.admits() }
         val token = request ?: Any()
@@ -359,7 +369,12 @@ internal class PlayerSubtitleTimingHost(
         attempt = null
         val key = session.timingSubtitleKey
         val verdict = event.verdict
-        if (key != null && verdict is SubtitleTimingVerdict.Corrected) corrected = key to verdict.correctedSrt
+        if (key != null && verdict is SubtitleTimingVerdict.Corrected) {
+            corrected = key to verdict.correctedSrt
+            measuredDrift = verdict.summary.takeIf { it.measured &&
+                kotlin.math.abs(it.ratePpm.toLong()) >= SubtitleTimingContract.RATE_NEGLIGIBLE_PPM }
+                ?.let { Math.round(it.ratePpm * 3.6) }
+        }
         val effects = session.timing(SubtitleTimingEvent.Verdict(number, verdict.result)) { port.admits() }
         if (key != null && acceptedByReference(session.timingState)) fits += key
         val language = key?.let(port::subtitleLanguage)
@@ -415,6 +430,8 @@ internal class PlayerSubtitleTimingHost(
         localDownload = false
         attempt = null
         mountToken = null
+        measuredDrift = null
+        matchedTiming = false
         corrected = null
         closeTools()
         keptLines = null
@@ -471,21 +488,23 @@ internal class PlayerSubtitleTimingHost(
     }
 
     private suspend fun prepareRatio(key: String, ratio: SubtitleFrameRatio): Boolean {
+        val mount = mountToken ?: return false
         ratioFile?.takeIf { it.key == key && it.ratio == ratio }?.let { return true }
         val original = originalLines(key) ?: return false
         val srt = withContext(lineDispatcher) {
             SubtitleTimingMath.retimed(original, ratio)?.let(SubtitleTimingMath::srt)
         } ?: return false
-        if (session.timingSubtitleKey != key) return false
+        if (mount !== mountToken || session.timingSubtitleKey != key || !port.admits()) return false
         ratioFile = RatioFile(key, ratio, srt)
         return true
     }
 
     /** The original lines of [key], read once off the main thread and kept for the subtitle on screen only. */
     private suspend fun originalLines(key: String): List<TimedCue>? {
+        val mount = mountToken ?: return null
         keptLines?.takeIf { it.first == key }?.let { return it.second }
         val cues = SubtitleLineIndex.build(lineDispatcher, onMainThread) { port.originalCues(key) } ?: return null
-        if (session.timingSubtitleKey != key) return null
+        if (mount !== mountToken || session.timingSubtitleKey != key || !port.admits()) return null
         keptLines = key to cues
         return cues
     }
@@ -536,7 +555,8 @@ internal class PlayerSubtitleTimingHost(
         val open = line ?: return false
         val lines = open.lines ?: return false
         val anchor = open.tool.anchorMs ?: return false
-        if (session.timingSubtitleKey != open.key) return false
+        if (session.timingSubtitleKey != open.key || !port.admits()) return false
+        val mount = mountToken ?: return false
         val window = SubtitleLineIndex.window(lines.shown, anchor, lines.tenths / TENTHS_PER_SECOND)
         if (index !in window.start until window.end) return false
         val cue = lines.shown[index]
@@ -549,10 +569,12 @@ internal class PlayerSubtitleTimingHost(
             is SubtitleLineTool.Pick.Accepted -> {
                 line = null
                 pausingForLine = false
+                matchedTiming = true
                 val here = lines.original?.getOrNull(index)?.let { SubtitleTimingMath.Anchor(anchor - SubtitleTimingContract.LINE_REACTION_MS, it.startMs) }
                 val previous = lastAnchor?.takeIf { it.first == open.key }?.second
                 if (here != null) lastAnchor = open.key to here
                 val fixed = here != null && previous != null && applyMeasuredRatio(open.key, previous, here)
+                if (mount !== mountToken || !port.admits()) return false
                 if (!fixed) {
                     val delta = (pick.tenths - lines.tenths) / TENTHS_PER_SECOND
                     event(SubtitleTimingEvent.ToolDelta(SubtitleTimingEvent.Tool.LINE, delta))
@@ -567,13 +589,15 @@ internal class PlayerSubtitleTimingHost(
      * value that lines this line up under it, and the viewer is told. Otherwise only the delay changes.
      */
     private suspend fun applyMeasuredRatio(key: String, previous: SubtitleTimingMath.Anchor, here: SubtitleTimingMath.Anchor): Boolean {
+        val mount = mountToken ?: return false
         val current = (session.timingState as? SubtitleTimingState.Hand)?.ratio
         val fix = SubtitleLineTool.ratioFix(previous, here, current) ?: return false
         if (!prepareRatio(key, fix.ratio)) return false
         event(SubtitleTimingEvent.ChooseRatio(fix.ratio))
         val hand = session.timingState as? SubtitleTimingState.Hand
-        if (hand?.ratio != fix.ratio) return false
+        if (hand?.ratio != fix.ratio || mount !== mountToken || !port.admits()) return false
         event(SubtitleTimingEvent.Step((fix.tenths - hand.tenths) / TENTHS_PER_SECOND))
+        if (mount !== mountToken || !port.admits()) return false
         show(SubtitleTimingText(SubtitleTimingNotice.N_RATIO, ratio = fix.ratio))
         publish()
         return true
@@ -644,6 +668,7 @@ internal class PlayerSubtitleTimingHost(
     private suspend fun event(event: SubtitleTimingEvent) {
         // A viewer timing change ends a candidate check in flight (design 5.8); a community shift is not one.
         if (event !is SubtitleTimingEvent.CommunityShift) candidates.cancel()
+        if (event == SubtitleTimingEvent.UseOriginal || event == SubtitleTimingEvent.BackToAutomatic) lastAnchor = null
         // A viewer change that mounts a prepared file happens only when the player can show that file (design 5.7).
         val viewerChange = event is SubtitleTimingEvent.Step || event is SubtitleTimingEvent.ToolDelta ||
             event is SubtitleTimingEvent.ChooseRatio
@@ -668,18 +693,22 @@ internal class PlayerSubtitleTimingHost(
         undo: Undo? = null,
         withoutPrepared: (() -> List<SubtitleTimingEffect>)? = null,
     ) {
+        // A viewer adjustment may suspend while mounting the retimed file. A later mount also
+        // owns the delay, notice and save, even when it reused the same subtitle label.
+        val originalMount = mountToken
         var pending = effects
         var rawDone = false
         var pickLeft = pick
         val pickAfter = if (SubtitleTimingEffect.ResetDelay in effects) SubtitleTimingEffect.ResetDelay else SubtitleTimingEffect.CancelAttempt
         while (pending.isNotEmpty()) {
-            if (token != null && mountToken !== token) break
+            if (originalMount !== mountToken || token != null && mountToken !== token) break
             val effect = pending.first()
             pending = pending.drop(1)
             when (effect) {
                 // In a mount the attempt bound above is the new one; elsewhere the live attempt is dropped.
                 SubtitleTimingEffect.CancelAttempt -> if (token == null) attempt = null
                 SubtitleTimingEffect.ResetDelay -> if (!port.resetDelay()) {
+                    if (originalMount !== mountToken) break
                     // Rule 1b: no attempt runs, and the machine's answer replaces everything queued behind the
                     // reset, so a delay, a save or an attempt never runs on an unknown delay. Empty means stop.
                     attempt = null
@@ -691,6 +720,7 @@ internal class PlayerSubtitleTimingHost(
                     raw()
                 }
                 is SubtitleTimingEffect.MountPrepared -> if (!mountPrepared(effect)) {
+                    if (originalMount !== mountToken) break
                     // Nothing queued behind the file runs: no delay, save or post. A restoring pick is mounted
                     // again without prepared files (H3); a viewer change does not happen, and the timing (with the
                     // attempt it would have cancelled) is put back unless a newer event moved on.
@@ -700,8 +730,11 @@ internal class PlayerSubtitleTimingHost(
                 is SubtitleTimingEffect.Reselect -> reselect(effect, attemptFollows = pending.any { it is SubtitleTimingEffect.StartAttempt })
                 is SubtitleTimingEffect.StartAttempt -> if (!rawDone || !bound) pending = startAttempt(effect) + pending
                 is SubtitleTimingEffect.ShowNotice -> show(effect.text)
-                is SubtitleTimingEffect.Save -> port.save(effect.subtitleKey, effect.record)
-                is SubtitleTimingEffect.Forget -> port.save(effect.subtitleKey, null)
+                is SubtitleTimingEffect.Save -> if (!matchedTiming) port.save(effect.subtitleKey, effect.record)
+                is SubtitleTimingEffect.Forget -> {
+                    matchedTiming = false
+                    port.save(effect.subtitleKey, null)
+                }
                 // Android never posts a hand delay to the community pool (its context never asks).
                 is SubtitleTimingEffect.PostCommunity -> Unit
             }
@@ -743,14 +776,24 @@ internal class PlayerSubtitleTimingHost(
      */
     private suspend fun mountPrepared(effect: SubtitleTimingEffect.MountPrepared): Boolean {
         val key = effect.subtitleKey
+        val originalMount = mountToken
         val srt = when (val base = effect.base) {
             SubtitleMountBase.EngineCorrected -> corrected?.takeIf { it.first == key }?.second
             // A saved frame rate fix coming back is made from the kept lines like a new choice.
             is SubtitleMountBase.Ratio -> if (prepareRatio(key, base.ratio)) ratioFile?.takeIf { it.key == key && it.ratio == base.ratio }?.srt else null
             SubtitleMountBase.Original -> null
         }
-        return when (port.mountPrepared(effect.subtitleKey, effect.base, srt)) {
-            PlayerSubtitleMountResult.MOUNTED, PlayerSubtitleMountResult.RESELECTED, PlayerSubtitleMountResult.SUPERSEDED -> true
+        if (originalMount !== mountToken || !port.admits()) return false
+        val result = port.mountPrepared(effect.subtitleKey, effect.base, srt)
+        if (originalMount !== mountToken || !port.admits()) return false
+        return when (result) {
+            PlayerSubtitleMountResult.MOUNTED, PlayerSubtitleMountResult.RESELECTED -> true
+            PlayerSubtitleMountResult.SUPERSEDED -> {
+                // A selection can retire without an engine replacement or another mount callback.
+                // Invalidate this mount before perform or the line picker can write a fallback delay.
+                subtitleOff()
+                false
+            }
             PlayerSubtitleMountResult.FULL -> {
                 showLimit()
                 false
@@ -789,6 +832,8 @@ internal class PlayerSubtitleTimingHost(
             ratio = (state as? SubtitleTimingState.Hand)?.ratio,
             line = line?.let(::linePickerUi),
             ear = ear?.second?.let(::earBarUi),
+            driftPerHourMs = measuredDrift.takeIf { shownBase(state).base == ShownBase.Engine },
+            lineMarked = lastAnchor != null && shownBase(state).base == ShownBase.Original,
         )
     }
 

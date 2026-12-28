@@ -40,6 +40,7 @@ struct IntroPromptControl: View {
     private let target: PlaybackMutationTarget
     private let profile: UUID
     @AppStorage private var storedOffset: Int
+    @State private var confirmForget = false
 
     init?(core: CoreBridge) {
         let target = core.captureNativePlaybackTarget()
@@ -95,12 +96,33 @@ struct IntroPromptControl: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(IntroPromptTiming.example(seconds))
                 Text("Automatic skips and their countdowns keep the same timing.")
+                Text("Choose Skip preferences in Player Settings to override these defaults for a series or film.")
             }
             #if os(tvOS)
             .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             #else
             .font(.caption).foregroundStyle(.secondary)
             #endif
+            Button("Forget title skip preferences") {
+                guard PlayerAutomaticCaptionChoice.preferenceProfile(target, core: core) == profile else { return }
+                confirmForget = true
+            }
+            #if os(tvOS)
+            .buttonStyle(ChipButtonStyle(selected: false))
+            #else
+            .buttonStyle(.borderless)
+            #endif
+            .confirmationDialog("Forget skip preferences for all titles?", isPresented: $confirmForget,
+                                titleVisibility: .visible) {
+                Button("Forget", role: .destructive) {
+                    guard PlayerAutomaticCaptionChoice.preferenceProfile(target, core: core) == profile,
+                          let owner = UserDefaults.standard.string(forKey: DevicePlaybackMemory.ownerKey) else { return }
+                    TitleSkipRules.forget(profile: profile, owner: owner)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This clears only this profile’s title choices on this device. Your defaults stay the same.")
+            }
         }
     }
 

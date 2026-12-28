@@ -542,6 +542,52 @@ test("arranging sections stops a restarted diagnostic on hide, an external edit 
   released(third);
 });
 
+test("seek preview tuning belongs to one viewer, preserves playback check choices and survives a TV redraw", async () => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const { playbackChoices } = await import("./playbackChoices.ts");
+  const key = viewerLocal("playback-choices").key;
+  const owner = profiles.activeProfileId();
+  const choice = (field, value) => get(`[data-action="preview-${field}"][data-value="${value}"]`);
+  let other;
+  try {
+    values.set(key, JSON.stringify({ revision: 7, applied: ["linger", "contrast"] }));
+    document.documentElement.classList.add("tv");
+    renderSettings(host);
+    assert.equal(choice("density", "standard")?.getAttribute("aria-pressed"), "true");
+    assert.equal(choice("delay", "1000"), null);
+    choice("delay", "500").focus();
+    choice("delay", "500").click();
+    assert.equal(document.activeElement, choice("delay", "500"));
+    choice("density", "dense").click();
+    assert.equal(choice("density", "dense").getAttribute("aria-pressed"), "true");
+    const current = playbackChoices(viewerLocal("playback-choices"));
+    assert.deepEqual([...current.active], ["linger", "contrast"]);
+    assert.equal(current.save(new Set(["linger"])), true);
+    assert.deepEqual(playbackChoices(viewerLocal("playback-choices")).previews, { density: "dense", delay: 500 });
+    choice("density", "off").click();
+    assert.match(get("[data-preview-status]").textContent, /could not save/i, "a stale menu cannot overwrite a later edit");
+    const retained = values.get(key);
+    const stale = choice("density", "off");
+    other = profiles.addProfile("Another viewer", "blue");
+    stale.click();
+    renderSettings(host);
+    assert.equal(choice("density", "standard").getAttribute("aria-pressed"), "true");
+    assert.equal(values.get(key), retained);
+    choice("density", "off").click();
+    assert.equal(choice("density", "off").getAttribute("aria-pressed"), "true");
+    profiles.setActiveProfile(owner);
+    renderSettings(host);
+    assert.equal(choice("density", "dense").getAttribute("aria-pressed"), "true");
+    assert.equal(choice("delay", "500").getAttribute("aria-pressed"), "true");
+    assert.equal(values.get(key), retained);
+    assert.equal(videos.length, 0);
+  } finally {
+    document.documentElement.classList.remove("tv");
+    if (other) profiles.deleteProfile(other.id);
+    values.delete(key);
+  }
+});
+
 test("a retired account immediately loses its test and the old control", () => {
   inspect();
   const v = start();

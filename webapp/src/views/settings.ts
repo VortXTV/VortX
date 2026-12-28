@@ -12,6 +12,7 @@ import { serviceHealthControls, wireServiceHealth } from "./serviceHealth";
 import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "../lib/account";
 import { sessionOwner } from "../lib/vault";
 import { previewEditor } from "../lib/hostedPreview";
+import { playbackChoices, previewDelays, previewDensities } from "../lib/playbackChoices";
 import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
 import { sourcePreferenceEditor } from "../lib/sourcePreferences";
 import { exportBackup, hasWatchClockWarning, importBackup } from "../lib/store";
@@ -169,6 +170,7 @@ let logoutNotice = "";
 let releasesNotice = "";
 let captions: ReturnType<typeof captionEditor>;
 let previews: ReturnType<typeof previewEditor>;
+let previewSettings: ReturnType<typeof playbackChoices>;
 let nextEditor: ReturnType<typeof upNextSettings> = null;
 let endEditor: ReturnType<typeof postPlaySetting> = null;
 let retryEditor: ReturnType<typeof badSourceAutoRetrySetting> = null;
@@ -250,6 +252,7 @@ function checkFilmSettings() {
 }
 
 export function disposeSettingsHistory(): void {
+  previewSettings = undefined;
   posters = null;
   refreshSettingsSearch = undefined;
   closeFilmSettings?.();
@@ -283,6 +286,9 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   sourceEditor = sourcePreferenceEditor();
   if (sourceEditor?.id !== active.id) sourceEditor = null;
   const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
+  const previewViewer = unavailable || active.kids ? null : viewerLocal("playback-choices");
+  previewSettings = previewViewer && previewViewer.id === active.id && previewViewer.binding === active.nativeBinding
+    ? playbackChoices(previewViewer) : undefined;
   previews = unavailable || active.kids ? undefined : previewEditor(active.id, active.nativeBinding);
   nextEditor = unavailable || active.kids ? null : upNextSettings(active.id, active.nativeBinding);
   endEditor = unavailable || active.kids ? null : postPlaySetting(active.id, active.nativeBinding);
@@ -538,6 +544,24 @@ function metadataSection(mdblistKey: string, tmdbKey: string): string {
   );
 }
 
+function previewTuning(): string {
+  if (!previewSettings) return "";
+  const { density, delay } = previewSettings.previews;
+  const tv = document.documentElement.classList.contains("tv");
+  const densityButtons = segmented(previewDensities.map(value => ({
+    value, label: value[0].toUpperCase() + value.slice(1), on: value === density,
+  })), "preview-density", "value", "Seek thumbnails");
+  const delays = segmented(previewDelays.filter(ms => !tv || ms <= 500).map(ms => ({
+    value: String(ms), label: ms === 0 ? "Instant" : ms === 1000 ? "1 s" : ms + " ms", on: ms === (tv ? Math.min(delay, 500) : delay),
+  })), "preview-delay", "value", "Thumbnail delay");
+  const detail = previewSettings.active.has("frames") ?
+    "Local capture is off in Playback check. Off also hides server pictures." :
+    "Save up to 32, 64 or 128 already played frames in memory. Off hides local and server pictures. Seek times stay visible.";
+  return row("Seek thumbnails", densityButtons, detail) +
+    row("Thumbnail delay", delays, "Wait for the seek position to settle before showing a picture. Applies to this profile on this device.") +
+    '<div class="settings-row-sub" role="status" data-preview-status></div>';
+}
+
 function previewRow(): string {
   if (!previews) return "";
   const input = previews.enabled ? "" : `<input id="preview-server" class="field" type="url" maxlength="270"
@@ -658,6 +682,7 @@ function playbackSection(
     row("Spoiler-safe mode", toggle("toggle-spoiler-safe", protect || player.spoilerSafe, protect, "Spoiler-safe mode"),
       "Hide unwatched episode images, titles and summaries. Hover, move focus or tap once to reveal an episode.") +
     nextRows +
+    previewTuning() +
     previewRow() +
     row("Online skip suggestions", toggle("toggle-online-skip", player.onlineSkipSuggestions, false, "Online skip suggestions"),
       "Send the IMDb ID and episode numbers to VortX for optional skip times when playback starts. Built-in chapters work without this.") +
@@ -1362,6 +1387,15 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ stillWatchingPrompt: !getSettings().stillWatchingPrompt });
     case "set-still-watching-after":
       return commit({ stillWatchingAfterEpisodes: parseStillWatchingEpisodes(Number(d.episodes)) });
+    case "preview-density":
+    case "preview-delay": {
+      if (!previewSettings || !host?.contains(hit.node)) return true;
+      const saved = previewSettings.tune(hit.action === "preview-density" ? "density" : "delay", d.value);
+      rerender();
+      const status = host.querySelector("[data-preview-status]");
+      if (!saved && status) status.textContent = "Could not save seek thumbnails. Check your profile and browser storage.";
+      return true;
+    }
     case "preview-permission": {
       if (!previews || !host?.contains(hit.node)) return true;
       const field = host.querySelector<HTMLInputElement>("#preview-server");

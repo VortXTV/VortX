@@ -15,6 +15,7 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
         set { skipTimeline = SkipTimeline(segments: newValue, protectedUntil: 0) }
     }
     var autoSkipKinds = AutoSkipKinds()
+    var ownsSkipCountdown = true
     var skipActionDelayed = false, skipReduceMotion = false
     var autoSkipCountdownShown: AutoSkipCountdownState { autoSkipCountdown }
     var watchPartyModel: Party? { watchPartyPanelModel }
@@ -428,6 +429,92 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
               "a follower never advances automatically")
         if let visible = guest.currentSkip { guest.makeTap(visible)() }
         check(guest.seeks == [60], "a follower can use a visible manual button locally")
+        let disputed = SkipTransitionPlayer()
+        disputed.autoSkipDelaySeconds = 2
+        disputed.skipTimeline = SegmentResolver.timeline([chapterIntro,
+            SegmentCandidate(kind: .intro, start: 31, end: 99, source: .crowdAPI,
+                             confidence: 0.9, releaseMatched: true, identityConfirmed: true)], duration: 1400)
+        for tick in 32...36 { disputed.sample(Double(tick)) }
+        check(disputed.seeks.isEmpty && disputed.autoSkipRemaining(for: disputed.skipSegments[0]) == nil,
+              "disagreeing exact timings cannot move playback even with the ordinary delay")
+        if let cue = disputed.currentSkip { disputed.makeTap(cue)() }
+        check(disputed.seeks == [90], "disagreement preserves an explicit skip to the admitted end")
+        let override = SkipTransitionPlayer()
+        override.autoSkipKinds.title.intro.mode = .automatic
+        override.autoSkipKinds.title.intro.showButton = false
+        override.skipSegments = [opening]
+        override.sample(30)
+        check(override.skipActionDelayed && override.autoSkipRemaining(for: opening) == 5,
+              "hidden manual button leaves a cancellable countdown even if global Auto is off")
+        override.makeTap(opening)()
+        check(override.seeks.isEmpty, "a tap captured while the button is hidden cannot skip")
+        override.cancelAutomaticSkip(opening)
+        for t in 31...37 { override.sample(Double(t)) }
+        check(override.seeks.isEmpty, "Cancel still wins over the title override")
+        check(override.manualTitleSkip == opening && override.autoSkipCountdown.isSuppressed(for: opening),
+              "Cancel suppresses the pill but retains an explicit action in the title menu")
+        override.sample(65)
+        check(override.manualTitleSkip == nil, "the menu cannot reuse Cancel after leaving the segment")
+        override.sample(33)
+        check(override.manualTitleSkip == opening && override.autoSkipRemaining(for: opening) == nil,
+              "returning to a cancelled segment keeps only the explicit menu action")
+        AutoSkipCountdownPolicy.complete(state: &override.autoSkipCountdown, segment: opening)
+        check(override.manualTitleSkip == nil, "completed menu skip cannot repeat")
+        override.autoSkipMediaIdentity = "episodeB"
+        for t in 30...35 { override.sample(Double(t)) }
+        check(override.seeks == [opening.end], "the next episode starts its own full countdown")
+        let strict = SkipTransitionPlayer()
+        strict.autoSkipKinds.title.requireAgreement = true
+        strict.autoSkipDelaySeconds = 2
+        strict.skipTimeline = SegmentResolver.timeline([chapterIntro], duration: 1400)
+        for t in 30...34 { strict.sample(Double(t)) }
+        check(strict.seeks.isEmpty && !strict.skipActionDelayed && strict.autoSkipRemaining(for: strict.currentSkip!) == nil,
+              "one verified chapter still offers a manual action under strict agreement")
+        strict.skipTimeline = SegmentResolver.timeline([chapterIntro,
+            SegmentCandidate(kind: .intro, start: 30, end: 90, source: .crowdAPI,
+                             confidence: 0.9, releaseMatched: true, identityConfirmed: true)], duration: 1400)
+        strict.sample(35)
+        strict.ownsSkipCountdown = false
+        for t in 36...40 { strict.sample(Double(t)) }
+        check(strict.seeks.isEmpty && strict.autoSkipRemaining(for: strict.currentSkip!) == nil,
+              "a retired viewer or replacement load cannot use a saved Auto choice")
+        strict.ownsSkipCountdown = true
+        strict.sample(41)
+        check(strict.seeks.isEmpty, "a returning owner cannot spend the retired countdown")
+        for t in 42...44 { strict.sample(Double(t)) }
+        check(strict.seeks == [90], "two independent same-cut timings admit the selected countdown")
+        for completed in [false, true] {
+            let adjusted = SkipTransitionPlayer()
+            adjusted.autoSkipDelaySeconds = 2
+            adjusted.skipSegments = [original]
+            adjusted.sample(30)
+            if completed { AutoSkipCountdownPolicy.complete(state: &adjusted.autoSkipCountdown, segment: original) }
+            else { adjusted.cancelAutomaticSkip(original) }
+            let replacement = SkipSegment(kind: .intro, start: 31, end: 92)
+            adjusted.skipSegments = [replacement]
+            for t in 31...35 { adjusted.sample(Double(t)) }
+            check(adjusted.seeks.isEmpty && adjusted.autoSkipRemaining(for: replacement) == nil &&
+                  adjusted.autoSkipCountdown.isSuppressed(for: replacement),
+                  "a corrected cue cannot re-arm a cancelled or completed countdown")
+            check(adjusted.manualTitleSkip == (completed ? nil : replacement),
+                  "only Cancel keeps deliberate control over an equivalent replacement")
+            for distinct in [SkipSegment(kind: .recap, start: 30, end: 90),
+                             SkipSegment(kind: .intro, start: 32.001, end: 90),
+                             SkipSegment(kind: .intro, start: 30, end: 92.001)] {
+                check(!adjusted.autoSkipCountdown.isSuppressed(for: distinct),
+                      "different kinds and distinct cues stay independent")
+            }
+            adjusted.autoSkipMediaIdentity = "episodeB"
+            for t in 31...34 { adjusted.sample(Double(t)) }
+            check(adjusted.seeks == [92], "equivalent timing on a new episode starts its own countdown")
+        }
+        let silent = SkipTransitionPlayer()
+        silent.autoSkipDelaySeconds = 1
+        silent.autoSkipKinds.title.intro.mode = .never
+        silent.skipSegments = [opening]
+        for t in 30...35 { silent.sample(Double(t)) }
+        check(silent.seeks.isEmpty && silent.skipActionDelayed && silent.autoSkipRemaining(for: opening) == nil,
+              "Never leaves the timeline intact without prompting or seeking")
         if failures > 0 { exit(1) }
     }
 }

@@ -97,7 +97,7 @@ class TrickplayConsentGateTest {
     @Test
     fun sameEpochAccessChangeBlocksStoredGrantAndQueuedFinalWithoutDisablingReads() {
         val owner = PlaybackOwnerToken()
-        val viewer = TrackViewer(owner, Any(), "adult", "scope")
+        val viewer = TrackViewer(owner, Any(), "adult", "scope", "synthetic")
         for (replacement in listOf(null, viewer.copy(access = Any()))) {
             var current: TrackViewer? = viewer
             val sharing = PreviewSharing(RevisionContext(), viewer) { current }

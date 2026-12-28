@@ -13,14 +13,16 @@ import { el } from "./dom";
 import { cwPosition, recordProgress, captureProgressAdmission } from "./store";
 import { activeProfile } from "./profiles";
 import { editingKey, playerShortcuts } from "./playerSeek";
-import { getSettings, type SubtitlesMode } from "./settings";
+import { getSettings, onBrowserPermissionsChange, type SubtitlesMode } from "./settings";
 import { subtitleInstallation, type SubtitleTrack } from "./addon";
 import { seasonTrackAllowed } from "./seasonSubtitles";
 import { seriesSubtitles } from "./seriesSubtitles";
 import type { SourceRowFacts } from "./streamRanking";
+import { titleSkipTarget } from "./titleSkip";
 import { mountedSkipTimeline, type CreditScenes, type SkipTimeline } from "./skip";
 import { mountControls, type PlayerController, type SkipSegment } from "./playerControls";
 import type { ControllerInputEvent } from "./gamepad";
+import { measureLiveTime, type LiveTimeSink } from "./liveWatchTime";
 import { isLiveType, recordingHeaders, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
 import type { SpeedMemory } from "./playbackSpeed";
 import type { NightMemory } from "./nightSound";
@@ -102,6 +104,7 @@ export interface PlayOptions {
   live?: boolean;
   liveChannel?: LiveChannelLookup;
   livePanel?: (url: string) => LiveStationPanel | undefined;
+  liveWatchTime?: LiveTimeSink;
   liveRecording?: import("./liveRecorder").RecordingStation;
   liveAlternatives?: LiveChannelLookup["alternatives"];
   liveProgramme?: (url: string, now: number) => LiveGuideProgramme | null | undefined;
@@ -263,6 +266,7 @@ function teardownMedia(host: HTMLElement | null): void {
   sourceAppSubtitles = [];
   sourceOwnFileSink = null;
   if (subtitleTiming && subtitleTiming.token !== playToken) subtitleTiming = null;
+  else if (subtitleTiming?.measured) subtitleTiming = withoutMeasurement(subtitleTiming);
   if (hls) {
     hls.destroy();
     hls = null;
@@ -791,7 +795,7 @@ async function mountAndLoad(
   let recordingPicture = "";
   let timingPending = initialSource && opts.skipTimingPending === true;
   let protectedUntil = timingPending ? Infinity : 0;
-  let maySkipScene: ((start: number, end: number) => boolean) | undefined;
+  let maySkipScene: ((start: number, end: number, preview?: boolean) => boolean) | undefined;
   let refreshTiming: ((force: boolean) => SkipSegment[] | undefined) | undefined;
   const recovery = !protectedPlay && !opts.live && !isHls(url) && opts.item && guard && opts.usenetRecovery && subAbort
     ? wireUsenetRecovery(host, vid, ownsPlay, opts.item, guard, opts.usenetRecovery, subAbort.signal, () => positioned ? undefined : start) : undefined;
@@ -806,6 +810,15 @@ async function mountAndLoad(
           : vid.src === url && (!vid.currentSrc || vid.currentSrc === url))
       ? opts.livePanel?.(url) : undefined
     : undefined;
+  const timeSink = liveStation && initialSource && !protectedPlay && !opts.privatePlayback && opts.liveWatchTime;
+  let timeDenied = false;
+  if (timeSink && subAbort) {
+    measureLiveTime(vid, subAbort.signal, () => !timeDenied && ownsPlay() && !vid.srcObject && !vid.mediaKeys &&
+      !vid.error && !vid.ended && item === opts.item && item.id === replayId && item.resumeId === replayEpisode && (hls
+        ? hls.media === vid && hls.url === url && hls.latestLevelDetails?.live === true &&
+          !!attachedPicture && vid.src === attachedPicture && (!vid.currentSrc || vid.currentSrc === attachedPicture)
+        : vid.src === new URL(url).href && vid.currentSrc === vid.src && vid.duration === Infinity), timeSink);
+  }
   controller = mountControls(host, vid, {
     title,
     dismissAdvisory: () => !!dismissAdvisory?.(),
@@ -828,7 +841,12 @@ async function mountAndLoad(
       current: () => !dismissLower && episodeAdvance !== "requested" && !hls && clearPicture() &&
         opts.replayEligible?.(url) === true,
     } : undefined,
+    canAdjustPicture: !protectedPlay && item && !channel && (item.type === "movie" || item.type === "series") ?
+      () => ownsPlay() && positioned && credited() && !dismissLower && episodeAdvance !== "requested" &&
+        (!file || file.current()) && (playlist ? !!clearStream && clearStream === hls && attachedPicture === vid.src &&
+          clearFrameRendition(clearStream, vid) : vid.src === new URL(url, globalThis.location?.href).href) : undefined,
     canPreviewFrame: capture && file ? clearPicture : undefined,
+    canPreviewRange: (start, end) => maySkipScene?.(start, end, true) === true,
     canSaveFrame: capture ? () => {
       if (playlist) return !!clearStream && clearStream === hls && !!attachedPicture && vid.src === attachedPicture &&
         clearPicture() && clearFrameRendition(clearStream, vid);
@@ -858,6 +876,7 @@ async function mountAndLoad(
     address: url,
     sourcePresentation: () => ownsPlay() ? opts.sourcePresentation?.(url) ?? null : null,
     skipStep: getSettings().skipStep,
+    titleSkip: !channel && !opts.privatePlayback ? titleSkipTarget(item, browse) : undefined,
     skipSegments: initialSource && !timingPending ? opts.skipSegments ?? [] : [],
     refreshSkipTiming: force => refreshTiming?.(force),
     creditScenes: browse && !opts.privatePlayback ? () => scenes : undefined,
@@ -869,6 +888,7 @@ async function mountAndLoad(
     } : undefined,
     autoAdvance: opts.item && nextEpisode ? {
       status: () => ownsPlay() && vid.currentTime >= protectedUntil ? episodeAdvance : null,
+      staying: () => ownsPlay() && episodeAdvance === "stay",
       stay: keepWarm => {
         if (ownsPlay() && episodeAdvance !== "requested") {
           episodeAdvance = "stay";
@@ -973,18 +993,35 @@ async function mountAndLoad(
     },
     // A menu can outlive its viewer even when the source has not changed.
     timing: () => (ownsPlay() ? subtitleTimingSnapshot() : null),
-    onTimingAction: (action) => ownsPlay() && subtitleTimingAction(action),
+    onTimingAction: (action, measured) => {
+      if (!ownsPlay()) return false;
+      if (!measured) return subtitleTimingAction(action);
+      const { duration, src, currentSrc } = vid;
+      return !vid.seeking && !document.hidden && subtitleTimingAction(action,
+        () => ownsPlay() && vid.src === src && vid.currentSrc === currentSrc && Object.is(vid.duration, duration));
+    },
   });
+
+  const resetMeasuredTiming = (event: Event) => {
+    const session = liveSubtitleTiming();
+    if (!ownsPlay() || !session?.measured || (event.type === "durationchange" && session.measured.current())) return;
+    subtitleTiming = withoutMeasurement(session);
+    syncSubtitleTiming(vid, "policy");
+    controller?.refreshSubtitles();
+  };
+  for (const event of ["loadstart", "emptied", "durationchange"]) vid.addEventListener(event, resetMeasuredTiming);
 
   if (item && !opts.live && (item.type === "movie" || item.type === "series")) {
     let provider: SkipTimeline = { candidates: initialSource ? opts.skipSegments ?? [] : [], stories: [] };
-    maySkipScene = (start, end) => {
+    maySkipScene = (start, end, preview) => {
       if (timingPending || provider.incompleteStory || !ownsPlay()) return false;
       let conflict = true;
-      mountedSkipTimeline(provider, vid, spans => {
-        conflict = spans.some(span => span.start < end && start < span.end);
+      const mounted = mountedSkipTimeline(provider, vid, spans => {
+        conflict = spans.some(span => span.start < end && start < span.end &&
+          (!preview || !("kind" in span) || span.kind === "credits" || span.kind === "preview"));
       });
-      return !conflict;
+      // A chapter may have been edited in place and no longer have a usable ending.
+      return !conflict && Number.isFinite(mounted.protectedUntil);
     };
     let chapterCount = 0;
     refreshTiming = force => {
@@ -999,22 +1036,40 @@ async function mountAndLoad(
       }
       if ((!force && count === chapterCount) || !ownsPlay()) return;
       chapterCount = count;
+      if (force && provider.estimates && !getSettings("permissions").onlineSkipSuggestions) {
+        provider = { ...provider, estimates: undefined };
+      }
       const timing = mountedSkipTimeline(provider, vid);
       scenes = timing.scenes;
       protectedUntil = timingPending ? Infinity : timing.protectedUntil;
       return timingPending ? timing.segments.map(segment => {
-        if (segment.kind === "intro") return { ...segment, introLeadFloor: segment.start };
-        return segment.kind === "credits" || segment.kind === "preview" ? { ...segment, manualOnly: true } : segment;
+        if (segment.kind === "intro") return { ...segment, manualOnly: true, introLeadFloor: segment.start };
+        return { ...segment, manualOnly: true };
       }) : timing.segments;
     };
     const updateTiming = () => {
       const segments = refreshTiming?.(true);
       if (segments) controller?.setSkipSegments(segments);
     };
+    if (initialSource && subAbort) {
+      // A quick re-enable cannot restore withdrawn confirmation. Keep all scene holds.
+      const off = onBrowserPermissionsChange(settings => {
+        if (settings.onlineSkipSuggestions || !provider.estimates) return;
+        provider = { ...provider, estimates: undefined };
+        queueMicrotask(updateTiming);
+      });
+      subAbort.signal.addEventListener("abort", off, { once: true });
+    }
     if (initialSource) receiveTiming = timing => {
       if (!ownsPlay()) return;
       timingPending = false;
-      provider = timing;
+      const address = opts.subtitleEpisode;
+      const selected = browse?.episode;
+      const matches = !timing.requestedFor || (item.type === "movie" ? !address && !selected && timing.requestedFor(item.id) :
+        address?.season !== undefined && address.episode !== undefined &&
+        (!browse || selected?.id === item.resumeId && selected?.season === address.season && selected.episode === address.episode) &&
+        timing.requestedFor(item.id, address.season, address.episode));
+      provider = matches ? timing : { candidates: [], stories: [] };
       updateTiming();
     };
     vid.addEventListener("loadedmetadata", updateTiming);
@@ -1023,9 +1078,11 @@ async function mountAndLoad(
     vid.textTracks?.addEventListener?.("removetrack", updateTiming);
     vid.textTracks?.addEventListener?.("change", updateTiming);
   }
+  // A sliding live window can have a finite duration. It is never a VOD
+  // playhead or completion, even when the listing uses a movie or series ID.
   if (opts.item) {
-    wireResume(vid, opts.item, ownsPlay, source.prepared);
-    if (!opts.privatePlayback) controller.finishOnClose = wireProgress(vid, opts.item, ownsPlay,
+    wireResume(vid, channel ? undefined : opts.item, ownsPlay, source.prepared);
+    if (!channel && !opts.privatePlayback) controller.finishOnClose = wireProgress(vid, opts.item, ownsPlay,
       () => credited() && (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))),
       () => {
         refreshTiming?.(true);
@@ -1432,17 +1489,20 @@ async function mountAndLoad(
             recordingPicture = vid.src;
           else recording.abort();
         });
-        const checkRecording = (request: Response | XMLHttpRequest | null) => {
-          if (request && (!("getResponseHeader" in request) || !recordingHeaders(key => request.getResponseHeader(key))))
-            recording.abort();
+      }
+      if (recording || timeSink) {
+        const deny = () => { timeDenied = true; recording?.abort(); };
+        const check = (request: Response | XMLHttpRequest | null) => {
+          if (request && (!("getResponseHeader" in request) || !recordingHeaders(key => request.getResponseHeader(key)))) deny();
         };
-        instance.on(HlsCtor.Events.LEVEL_LOADED, (_, data) => checkRecording(data.networkDetails));
-        instance.on(HlsCtor.Events.FRAG_LOADED, (_, data) => checkRecording(data.networkDetails));
-        instance.on(HlsCtor.Events.KEY_LOADING, () => recording.abort());
+        if (timeSink) instance.on(HlsCtor.Events.MANIFEST_LOADED, (_, data) => check(data.networkDetails));
+        instance.on(HlsCtor.Events.LEVEL_LOADED, (_, data) => check(data.networkDetails));
+        instance.on(HlsCtor.Events.FRAG_LOADED, (_, data) => check(data.networkDetails));
+        instance.on(HlsCtor.Events.KEY_LOADING, deny);
       }
       instance.loadSource(url);
       instance.attachMedia(vid);
-      if (capture || livePanel) attachedPicture = vid.src;
+      if (capture || livePanel || timeSink) attachedPicture = vid.src;
       controller.setHls(instance); // wire the Quality + Audio-track menus from this source's levels
       // Share a fixed budget across fatal network and media errors on this source.
       // Reattachment can emit playing again without advancing a single frame.
@@ -1983,12 +2043,12 @@ function startAtLinkTime(video: HTMLVideoElement, token: number): boolean {
   return true;
 }
 
-/** A private session may read an existing resume point without installing a single writer. */
-function wireResume(video: HTMLVideoElement, item: CWItem, admitted: () => boolean, prepared: boolean): void {
+/** A private session may read a saved place. A live link can only use its explicit start. */
+function wireResume(video: HTMLVideoElement, item: CWItem | undefined, admitted: () => boolean, prepared: boolean): void {
   const token = playToken;
   const requiredResume = !!sessionOptions.continuity && (sessionIndex > 0 || sessionOptions.continuity.requiredStart !== undefined);
   const resume = () => {
-    if (!admitted() || requiredResume || startAtLinkTime(video, token)) return;
+    if (!admitted() || requiredResume || startAtLinkTime(video, token) || !item) return;
     // A fallback may already have resumed at this play's actual position, ahead of any saved place.
     if (video.currentTime > 1) return;
     const pos = cwPosition(item.resumeId ?? item.id);
@@ -2224,7 +2284,7 @@ function wireKeyboard(
         break;
       case "KeyS":
       case "s":
-        handled = clickVisibleControl("pl-skipseg");
+        handled = clickVisibleControl("pl-skipseg") || !!controller?.manualSkip?.();
         break;
       case "KeyT":
       case "t":
@@ -2739,6 +2799,8 @@ interface SubtitleTimingSession {
   /** The played id saved timings are keyed by, or "" when unknown (nothing is then saved). */
   readonly resumeId: string;
   readonly machine: TimingState;
+  /** Line matches are observations about this mounted track and cut only. */
+  readonly measured?: { track: TextTrack; current(): boolean };
   readonly choice: SubtitleChoice | null;
   /** The machine's player delay, in seconds on the 0.1 s grid. */
   readonly delaySeconds: number;
@@ -2798,10 +2860,13 @@ function mountedAppSubtitle(session: SubtitleTimingSession): AppSubtitle | null 
  *  saved timing); the file it has mounted is only re-timed. A viewer turning subtitles off, or picking a
  *  track the browser owns, unmounts it. While a fallback waits for the session's file, nothing changes. */
 function syncSubtitleTiming(video: HTMLVideoElement, origin: "viewer" | "policy"): void {
-  const session = liveSubtitleTiming();
+  let session = liveSubtitleTiming();
   if (!session) return;
   const showing = selectableSubtitleTracks(video).find((track) => track.mode === "showing") ?? null;
   const app = showing ? sourceAppSubtitles.find((sub) => sub.track === showing) ?? null : null;
+  if (session.measured && (session.measured.track !== showing || !session.measured.current())) {
+    session = subtitleTiming = withoutMeasurement(session);
+  }
   if (app) {
     const manual = origin === "viewer" || (session.choice?.kind === "app" && session.choice.key === app.key &&
       session.choice.index === app.index && session.choice.manual);
@@ -2823,12 +2888,17 @@ function syncSubtitleTiming(video: HTMLVideoElement, origin: "viewer" | "policy"
   if (session.machine.subtitle) dispatchTiming({ type: "subtitleOff" });
 }
 
+function withoutMeasurement(session: SubtitleTimingSession): SubtitleTimingSession {
+  return { ...session, measured: undefined, mount: null, delaySeconds: 0, machine: initialTiming(session.machine.context) };
+}
+
 /** Run one timing event through the machine and its effects, in order. */
 function dispatchTiming(event: TimingEvent): void {
   const session = liveSubtitleTiming();
   if (!session) return;
   const { state, effects } = reduceTiming(session.machine, event);
-  let next: SubtitleTimingSession = { ...session, machine: state };
+  const reset = event.type === "mount" || event.type === "subtitleOff" || event.type === "useOriginal" || event.type === "backToAutomatic";
+  let next: SubtitleTimingSession = { ...session, machine: state, measured: reset ? undefined : session.measured };
   for (const effect of effects) next = runTimingEffect(next, effect);
   subtitleTiming = state.subtitle === null ? { ...next, mount: null } : next;
   controller?.setTimingStatus(statusText(state));
@@ -2853,7 +2923,7 @@ function runTimingEffect(session: SubtitleTimingSession, effect: TimingEffect): 
       controller?.timingNotice(effect.text);
       return session;
     case "save":
-      if (session.resumeId) saveTiming(timingKey(session.resumeId, effect.subtitleKey), effect.record);
+      if (session.resumeId && !session.measured) saveTiming(timingKey(session.resumeId, effect.subtitleKey), effect.record);
       return session;
     case "forget":
       if (session.resumeId) saveTiming(timingKey(session.resumeId, effect.subtitleKey), null);
@@ -2866,13 +2936,17 @@ function runTimingEffect(session: SubtitleTimingSession, effect: TimingEffect): 
 /** A viewer's timing change for the app file showing on the current source. False (nothing changes) when
  *  no app file is mounted here, the player session has ended, or a frame rate fix would push a cue past the
  *  cue timeline. The status changes at once; the cue rewrite waits for the end of a burst of changes. */
-function subtitleTimingAction(action: TimingAction): boolean {
+function subtitleTimingAction(action: TimingAction, measured?: () => boolean): boolean {
   const session = liveSubtitleTiming();
   const active = session ? mountedAppSubtitle(session) : null;
   if (!session || !active) return false;
   if (action.type === "chooseRatio" && action.ratioId !== null) {
     const ratio = frameRatioById(action.ratioId);
     if (!ratio || retimeCues(active.cues, ratio, session.delaySeconds) === null) return false;
+  }
+  if (measured) {
+    if (!measured() || active.track.mode !== "showing") return false;
+    subtitleTiming = { ...session, measured: { track: active.track, current: measured } };
   }
   keepSource();
   dispatchTiming(action);
@@ -2907,13 +2981,15 @@ function rewriteAppSubtitles(): void {
   cancelSubtitleRewrite();
   const session = liveSubtitleTiming();
   const mount = session?.mount;
-  if (!session || !mount) return;
+  if (!session || !mount || (session.measured && !session.measured.current())) return;
   const timing: AppliedTiming = {
     ratio: mount.ratioId === null ? null : frameRatioById(mount.ratioId),
     handSeconds: session.delaySeconds,
   };
   for (const sub of sourceAppSubtitles) {
-    if (sub.key === mount.key) applyAppSubtitleTiming(sub, timing);
+    if (sub.key === mount.key && (!session.measured || (sub.track === session.measured.track && sub.track.mode === "showing"))) {
+      applyAppSubtitleTiming(sub, timing);
+    }
   }
 }
 

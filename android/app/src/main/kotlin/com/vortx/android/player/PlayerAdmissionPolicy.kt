@@ -43,7 +43,8 @@ private fun minimumPlausibleRuntimeMs(playable: Playable): Long {
 
 /** Local, cast, and exit writes use the same ratio-poisoning policy, even for a manually chosen file. */
 internal fun canReportPlayerProgress(playable: Playable, positionMs: Long, durationMs: Long): Boolean =
-    playable.privateSession == null && !playable.isTrailer && positionMs >= 0L && durationMs > 0L && durationMs >= minimumPlausibleRuntimeMs(playable)
+    playable.privateSession == null && !playable.isTrailer && !playable.isLive &&
+        positionMs >= 0L && durationMs > 0L && durationMs >= minimumPlausibleRuntimeMs(playable)
 
 internal enum class MountedAudioVerdict { PENDING, ACCEPTED, WRONG, UNVERIFIED }
 

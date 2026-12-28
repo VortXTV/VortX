@@ -1,0 +1,37 @@
+<resources>
+    <string name="picture_preview_title">Picture and seek previews</string>
+    <string name="picture_preview_native">Adjust the video colours for this viewing only. Original restores the starting picture.</string>
+    <string name="picture_preview_shade">This player can dim or tint the picture below the captions for this viewing only. Original removes the tint.</string>
+    <string name="picture_preview_original">Original</string>
+    <string name="picture_preview_cinema">Cinema</string>
+    <string name="picture_preview_vivid">Vivid</string>
+    <string name="picture_preview_warm">Warm</string>
+    <string name="picture_preview_cool">Cool</string>
+    <string name="picture_preview_night">Night</string>
+    <string name="picture_preview_brightness">Brightness</string>
+    <string name="picture_preview_contrast">Contrast</string>
+    <string name="picture_preview_saturation">Saturation</string>
+    <string name="picture_preview_dim">Dimming</string>
+    <string name="picture_preview_warmth">Warmth</string>
+    <string name="picture_preview_density">Seek previews</string>
+    <string name="picture_preview_local">Saved for this profile on this device. Where supported, capture a frame at most every 20, 10 or 5 seconds. Off stops captures and hides previews.</string>
+    <string name="picture_preview_read">Saved for this profile on this device. This player can capture previews from supported, unprotected SDR video only.</string>
+    <string name="picture_preview_contribute">Contribute seek previews</string>
+    <string name="picture_preview_off">Off</string>
+    <string name="picture_preview_light">Light · 20 s</string>
+    <string name="picture_preview_standard">Standard · 10 s</string>
+    <string name="picture_preview_dense">Dense · 5 s</string>
+    <string name="picture_preview_delay">Show a preview after</string>
+    <string name="picture_preview_instant">Instant</string>
+    <string name="picture_preview_delay_ms">%1$d ms</string>
+    <string name="picture_preview_how">Drag the seek bar or select it with OK or Enter. Protected scenes stay hidden. Spoiler-safe mode also hides what comes next.</string>
+    <string name="picture_preview_failed">This change could not be applied. Try again during playback.</string>
+    <string name="picture_preview_reset">Reset picture</string>
+    <string name="picture_preview_done">Done</string>
+    <string name="picture_preview_inspect">Inspect the timeline without seeking</string>
+    <string name="picture_preview_arrows">Use Left or Right to preview. Back cancels.</string>
+    <string name="picture_preview_go">Seek to %1$s</string>
+    <string name="picture_preview_cancel">Cancel</string>
+    <string name="picture_preview_drift">Measured subtitle timing correction · %1$+d ms per hour</string>
+    <string name="picture_preview_mark">Line matched for this viewing. Match a second line at least %1$d minutes away to check for drift.</string>
+</resources>

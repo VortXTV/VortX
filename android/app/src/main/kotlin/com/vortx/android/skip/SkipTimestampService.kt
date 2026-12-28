@@ -280,7 +280,7 @@ object SkipTimestampService {
     }
 
     /// null intro start = from 0; null credits end = to end of file. Mirrors Apple `candidates(from:...)`.
-    private fun candidatesFrom(spans: List<StoredSpan>, duration: Double, confidence: Double = 0.9,
+    internal fun candidatesFrom(spans: List<StoredSpan>, duration: Double, confidence: Double = 0.9,
                                direct: Boolean = false): List<SegmentCandidate> =
         spans.mapNotNull { span ->
             if (span.kind == "post_credit") {
@@ -293,14 +293,16 @@ object SkipTimestampService {
             val end = span.endMs?.let { it / 1000.0 } ?: duration
             SegmentCandidate(kind, start, end, SegmentCandidate.Source.CROWD_API,
                 span.confidence?.coerceAtMost(confidence) ?: confidence,
-                releaseMatched = direct && span.releaseMatched && duration > 0 && start >= 0 && end <= duration && span.endMs != null)
+                releaseMatched = direct && span.releaseMatched && duration > 0 && start >= 0 && end <= duration && span.endMs != null,
+                identityMatched = direct && span.identityMatched && span.startMs != null,
+                boundedTiming = span.startMs != null && span.endMs != null)
         }
 
     // MARK: - Response parsing (org.json equivalents of the Apple Decodable structs)
 
     /// SkipDB `/api/segments`: one object per type (or null / excluded). `outro` maps to "credits". Returns
     /// (spans, intro_length_estimate_ms). Include a span only when start_ms is present (Apple's guard).
-    private fun parseSkipDB(body: String, imdbId: String, season: Int?, episode: Int?): Pair<List<StoredSpan>, Int?>? {
+    internal fun parseSkipDB(body: String, imdbId: String, season: Int?, episode: Int?): Pair<List<StoredSpan>, Int?>? {
         // Preserve raw number tokens. Android's JSONObject rounds decimals and can reject the
         // entire body for a single overflowing exponent, taking valid neighbouring spans with it.
         val root = runCatching { OHJson.Obj(body.toByteArray()) }.getOrNull() ?: return null
@@ -311,6 +313,9 @@ object SkipTimestampService {
                 if (value == null) root.isNull(field) else root.exactInt(field) == value
             if (!matches("season", season) || !matches("episode", episode)) return null
         }
+        // A legacy response may still supply a button. Only an explicit echo can confirm a second clock.
+        val confirmed = root["imdb_id"] != null && (season == null && episode == null ||
+            season != null && episode != null && root["season"] != null && root["episode"] != null)
         val segments = runCatching { root.obj("segments") }.getOrNull() ?: return null
         val out = mutableListOf<StoredSpan>()
         val estimate = root.exactInt("intro_length_estimate_ms")?.takeIf { it >= 0 }
@@ -339,7 +344,8 @@ object SkipTimestampService {
             }
             if (match == "out-of-range") continue
             val kind = if (wire == "outro") "credits" else wire
-            out.add(StoredSpan(kind, start, end, confidence.coerceAtMost(0.9), releaseMatched = match == "exact"))
+            out.add(StoredSpan(kind, start, end, confidence.coerceAtMost(0.9), releaseMatched = match == "exact",
+                identityMatched = confirmed && match == "exact"))
         }
         if (out.isEmpty() && malformed) return null
         return Pair(out, estimate)

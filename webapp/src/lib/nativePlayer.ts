@@ -1,4 +1,5 @@
 import { desktopMovieCoverage } from "./movieCoverage";
+import { isLiveType } from "./liveGuide";
 import type { StartAdvisory } from "./contentAdvisories";
 import { mountUpNext } from "./upNextView";
 import type { UpNext } from "./upNext";
@@ -15,6 +16,8 @@ import { nativeSeasonFiles } from "./nativeSeasonFiles";
 import { nativeScenes } from "./nativeScenes";
 import { nativeNightSound } from "./nativeNightSound";
 import { soundAt, soundSettings, type PlaybackSound } from "./nightSound";
+import { titleSkipTarget } from "./titleSkip";
+import { mountTitleSkips } from "./titleSkipMenu";
 import { nativeReplay } from "./nativeReplay";
 import { decoderCategory, nativeInfoReader } from "./nativePlaybackInfo";
 import { mountPlaybackProblem } from "./playbackProblem";
@@ -120,6 +123,7 @@ let seasonFiles: ReturnType<typeof nativeSeasonFiles> | undefined;
 let tracks: ReturnType<typeof nativeTracks> | undefined;
 let scenes: ReturnType<typeof nativeScenes>;
 let sound: ReturnType<typeof nativeNightSound> | undefined;
+let titleSkips: ReturnType<typeof mountTitleSkips>;
 let problem: ReturnType<typeof mountPlaybackProblem>;
 let dismissAdvisory: (() => boolean) | undefined;
 
@@ -191,6 +195,7 @@ function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
   const active = () => !menu.hidden || !actions.panel.hidden;
   const close = (restore = true) => {
     if (!active()) return;
+    titleSkips?.close();
     menu.hidden = actions.panel.hidden = true;
     actions.more.setAttribute("aria-expanded", "false");
     if (restore && current()) {
@@ -214,6 +219,7 @@ function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
     void tracks?.refresh();
     scenes?.refresh();
     sound?.refresh();
+    titleSkips?.refresh();
     actions.more.setAttribute("aria-expanded", "true");
     revealChrome(host);
     const buttons = Array.from(menu.querySelectorAll<HTMLElement>("button:not([disabled])")).filter(button => !button.closest("[hidden]"));
@@ -233,7 +239,7 @@ function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
   });
   function dismiss() {
     if (!active()) return false;
-    if (!actions.dismissEditor()) close();
+    if (!actions.dismissEditor() && !titleSkips?.back()) close();
     return true;
   }
   const navigate = (direction: number, repeat: boolean, wrap = false) => {
@@ -367,6 +373,8 @@ function teardown(keepProblem = false): void {
   tracks = undefined;
   seasonFiles?.dispose();
   seasonFiles = undefined;
+  titleSkips?.dispose();
+  titleSkips = undefined;
   scenes?.dispose();
   scenes = undefined;
   sound?.dispose();
@@ -651,7 +659,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   host.classList.remove("hidden");
   host.setAttribute("aria-hidden", "false");
   setStatus(host, "Starting…");
-  const admitted = captureProgressAdmission(options.live ? undefined : options.item);
+  const live = options.live || isLiveType(options.item?.type);
+  const admitted = captureProgressAdmission(live ? undefined : options.item);
   const replayViewer = viewerLocal("player-actions");
   const trackViewer = trackEditor(viewerLocal("track-preferences"));
   const preferences = () => trackPlan(getSettings(), trackViewer?.current() ? trackViewer.values : undefined, options.titleTracks);
@@ -680,6 +689,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     seasonFiles?.dispose();
     tracks?.dispose();
     replay?.dispose();
+    titleSkips?.dispose();
     scenes?.dispose();
     sound?.dispose();
     controlsMenu?.close(false);
@@ -789,7 +799,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
 
   const item = options.item;
   const replayId = item?.id, replayType = item?.type, replayEpisode = item?.resumeId;
-  const resume = item ? cwPosition(item.resumeId ?? item.id) : 0;
+  const resume = item && !live ? cwPosition(item.resumeId ?? item.id) : 0;
   const start = options.startSeconds;
   const initialTime = start !== undefined && Number.isFinite(start) && start >= 0 ? start : resume > 5 ? resume : 0;
   const soundViewer = viewerLocal("night-sound");
@@ -867,6 +877,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
         item.id === replayId && item.type === replayType && item.resumeId === replayEpisode);
   }
   const browse = options.browse;
+  const target = !options.live ? titleSkipTarget(item, browse) : undefined;
+  if (target) titleSkips = mountTitleSkips(host.querySelector<HTMLElement>(".pa-native")!, target, canControl);
   const scope = browse?.seasonFiles, n = browse?.episode?.episode;
   if (tools && scope && item && n !== undefined && browse?.episode?.season === scope.season &&
       browse.episode.id === item.resumeId && scope.matches(item, n)) {
@@ -955,6 +967,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     seasonFiles?.dispose();
     tracks?.dispose(false);
     replay?.dispose();
+    titleSkips?.dispose();
     scenes?.dispose();
     sound?.dispose();
     retireNativeProblem();
@@ -991,7 +1004,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       nearEnd = { at: performance.now(), duration: position.duration };
     } else {
       nearEnd = null;
-      if (item) recordProgress(item, position.seconds, position.duration, admitted);
+      if (item && !live) recordProgress(item, position.seconds, position.duration, admitted);
     }
   }).then(off => {
     if (ownsMonitor()) unlisten = off;
@@ -1058,7 +1071,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     }
     // A stop, initial idle or legacy state without an explicit end only dismisses the overlay.
     const finished = status.reason === "eof" && nearEnd && performance.now() - nearEnd.at < MAX_PROGRESS_AGE_MS;
-    if (item && finished && nearEnd && !requestedNext) {
+    if (item && !live && finished && nearEnd && !requestedNext) {
       if (coverage?.sufficient()) admitted.movieEnd?.();
       recordProgress(item, nearEnd.duration, nearEnd.duration, admitted);
     }

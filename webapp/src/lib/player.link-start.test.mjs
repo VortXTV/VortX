@@ -9,7 +9,7 @@ const state = globalThis.__playerLinkStart = { controls: [], saved: 0, progress:
 const mocks = {
   "./dom": "export const el = () => globalThis.__playerLinkStart.host;",
   "./store": "export const cwPosition = () => globalThis.__playerLinkStart.saved; export const recordProgress = (_item, time) => globalThis.__playerLinkStart.progress.push(time); export const captureProgressAdmission = () => () => globalThis.__playerLinkStart.allowed !== false;",
-  "./settings": "export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'off', subtitleLang: '' });",
+  "./settings": "export const onBrowserPermissionsChange = () => () => {}; export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'off', subtitleLang: '' });",
   "./desktop": "export const nativePlaybackOwned = () => false;",
   "./nativePlayer": "export const releaseNative = () => {};",
   "./subtitleTimingStore": "export const timingKey = () => null; export const loadTiming = () => null; export const saveTiming = () => {};",
@@ -24,7 +24,7 @@ registerHooks({ resolve(specifier, context, next) {
   if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|liveLocks|trackPreferences|subtitleLanguageFilter|preparedEpisodeVideo|usenetReleaseMemory|subtitleCues|subtitleFile|subtitleTiming|seriesSubtitles|streamSubtitles|addon|liveGuide|nativeProfileEvents|watchHistoryDevice|familyPicker|filmOrder|series|libraryTime|skip|store|profiles|settings|themeFile)\.ts$/.test(context.parentURL ?? "")) {
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(seasonSubtitles|seasonSubtitleStore|series|viewerLocal)\.ts$/.test(context.parentURL ?? "")) {
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(seasonSubtitles|seasonSubtitleStore|series|viewerLocal|titleSkip)\.ts$/.test(context.parentURL ?? "")) {
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
   return next(specifier, context);

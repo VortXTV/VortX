@@ -205,7 +205,7 @@ class TrickplayPublicationTest {
         assertNotNull(coordinator.request("one", TrickplayUploadCoordinator.Kind.FINAL, 2, 3, 0, true, true))
     }
 
-    @Test fun `actual session joins claims to resolve fetch crop frame flush and revocation`() {
+    @Test fun `actual session joins current local frames to optional contribution flush and revocation`() {
         val source = productionSource()
         val revoke = source.substringAfter("private fun revokeContributionConsent()").substringBefore("private fun resetRetainedState()")
         assertTrue(revoke.contains("publication.withState"))
@@ -220,11 +220,11 @@ class TrickplayPublicationTest {
         assertTrue(source.contains("resolution.admit(request)"))
         assertTrue(source.contains("admission.lookup.result.await()"))
         assertTrue(source.contains("admission.lookup.result.complete(resolved)"))
-        assertTrue(source.contains("publication.publish(request, key, fetched)"))
+        assertFalse(source.contains("CommunityTrickplay.fetch("))
         assertTrue(source.contains("publication.isCurrent(expected)"))
-        assertTrue(source.contains("localCache.previewAt(expected.key, timeSeconds)"))
+        assertTrue(source.contains("localCache.previewAt(targetMs, shield, playedMs, density)"))
         assertTrue(source.contains("sourceOwner !== source"))
-        assertTrue(source.contains("localCache.store(key, timeSeconds, jpeg)"))
+        assertTrue(source.contains("localCache.store(timeMs, jpeg)"))
         val finish = source.substringAfter("fun finishAndFlush()").substringBefore("private fun uploadDecision(")
         assertTrue(finish.contains("val source = publication.close()"))
         assertTrue(finish.contains("admissionQueue.closeAndEnqueue"))

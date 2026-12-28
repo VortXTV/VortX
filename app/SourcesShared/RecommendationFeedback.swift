@@ -85,7 +85,7 @@ import Foundation
             .sink { [weak self] _ in self?.invalidate() }.store(in: &observations)
     }
 
-    /// A deleted viewer also retires their guide, agenda and exact station layout
+    /// A deleted viewer also retires their guide, agenda, live viewing and exact station layout
     /// slots. Do not match alternate stations or unrelated suffixes under this prefix.
     private static func auxiliaryProfile(_ key: String) -> UUID? {
         let live = "vortx.live.layout."
@@ -95,6 +95,16 @@ import Foundation
             let tail = suffix.dropFirst(36)
             guard tail.isEmpty || tail == ".sound.v1" else { return nil }
             return UUID(uuidString: String(suffix.prefix(36)))
+        }
+        let previews = "vortx.local.seekPreviews.v1."
+        if key.hasPrefix(previews) { return UUID(uuidString: String(key.dropFirst(previews.count))) }
+        let intro = "vortx.autoSkipIntro."
+        if key.hasPrefix(intro) {
+            // A per-title choice is distinct from the profile's default intro switch.
+            let fields = key.dropFirst(intro.count).split(separator: ".", omittingEmptySubsequences: false)
+            guard fields.count == 5, fields[1] == "titleChoices", fields[2] == "v1",
+                  !fields[3].isEmpty, !fields[4].isEmpty else { return nil }
+            return UUID(uuidString: String(fields[0]))
         }
         let recents = "vortx.live.recents."
         if key.hasPrefix(recents) { return UUID(uuidString: String(key.dropFirst(recents.count))) }
@@ -114,7 +124,7 @@ import Foundation
             if fields[1] == "stationHistoryOff" || (slot.count == 2 && slot[0] == "stationPlayback" && !slot[1].isEmpty) {
                 return UUID(uuidString: String(fields[0]))
             }
-            if slot.count == 2, slot[1] == "agenda" || slot[1] == "guide" {
+            if slot.count == 2, slot[1] == "agenda" || slot[1] == "guide" || slot[1] == "viewing" {
                 return UUID(uuidString: String(fields[0]))
             }
             guard slot.count == 1 || slot[1] == "groups", slot[0].utf8.count == 64,
@@ -191,7 +201,8 @@ import Foundation
         let guide = "vortx.live.layout." + active.profileID.uuidString + "."
         let replaced = defaults.dictionaryRepresentation().keys.filter { key in
             slots.contains { key.hasPrefix($0) && key != $0 + stamp } ||
-                (key.hasPrefix(guide) && key.hasSuffix(".guide") && key != guide + stamp + ".guide")
+                (key.hasPrefix(guide) && key.hasSuffix(".guide") && key != guide + stamp + ".guide") ||
+                (key.hasPrefix(guide) && key.hasSuffix(".viewing") && key != guide + stamp + ".viewing")
         }
         if !replaced.isEmpty {
             VortXSyncManager.suppressHousekeeping { [defaults] in

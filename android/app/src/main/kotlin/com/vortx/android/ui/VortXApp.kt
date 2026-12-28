@@ -1321,7 +1321,7 @@ fun VortXApp(
                 // token is captured SYNCHRONOUSLY here, at play launch, and the repository verifies it
                 // under the owner fence when the async begin runs -- any profile/account/principal/
                 // revision change in between fails closed instead of retargeting the session.
-                val beginHistory = !historyPlayable.isTrailer &&
+                val beginHistory = !historyPlayable.isTrailer && !historyPlayable.isLive &&
                     (historyPlayable.downloadedPlaybackAdmission == null || isDownloadedPlaybackAdmissionCurrent(historyPlayable))
                 if (beginHistory) {
                     playbackSessions.begin(playbackSession, historyPlayable.playbackContext, historyOwnerToken)

@@ -53,6 +53,8 @@ export type ViewerHistory = {
   entries: HistoryPlayback[];
   skipped: number;
   retired: Map<string, number>;
+  // Preserve the known boundary for Stats. A numeric provider ID can look like a season.
+  retiredEpisodeParents?: Map<string, string>;
   canonical?: (id: string, metaId?: string) => string;
 };
 const historyByViewer = new WeakMap<NativeViewer, ViewerHistory>();
@@ -364,7 +366,12 @@ function playback(raw: unknown, saved: NativeMediaItem[], alternates?: Record<st
       // Only the log key can retire a unit. Conflicting context cannot move that
       // removal to a parent series, or attribute playback to an unrelated episode.
       const conflict = context.videoId != null && historyKey(context.videoId, context.metaId) !== unit;
-      if (removed) history.retired.set(unit, Math.max(removed, history.retired.get(unit) ?? 0));
+      if (removed) {
+        history.retired.set(unit, Math.max(removed, history.retired.get(unit) ?? 0));
+        if (context.type !== "movie" && unit.startsWith(title + ":") && /^\d+(?::\d+)?$/.test(unit.slice(title.length + 1))) {
+          (history.retiredEpisodeParents ??= new Map()).set(unit, title);
+        }
+      }
       if (conflict) { history.skipped++; continue; }
       const videoId = context.videoId ?? (unit === title || unit.startsWith(title + ":")
         ? context.metaId + unit.slice(title.length) : key);

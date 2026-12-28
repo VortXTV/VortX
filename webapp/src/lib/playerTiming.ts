@@ -1,6 +1,8 @@
 import { escapeHtml } from "./dom";
 import { retimeCues, type Cue } from "./subtitleCues";
 import {
+  ALIGN_MAX_MEDIAN_RESIDUAL_MS,
+  ANCHOR_MIN_GAP_S,
   FRAME_RATIOS,
   HAND_MAX_ABS_S,
   HAND_STEP_COARSE_S,
@@ -274,7 +276,7 @@ export interface TimingSurfaceOptions {
   readonly earBar: HTMLElement;
   readonly snapshot: () => TimingSnapshot | null;
   /** Ask the player for a timing change; false when nothing changed. */
-  readonly act: (action: TimingAction) => boolean;
+  readonly act: (action: TimingAction, measured?: boolean) => boolean;
   /** Show a timing notice in the player's notice slot. */
   readonly notice: (text: string) => void;
   /** Redraw the Subtitles menu if it is open. */
@@ -313,14 +315,22 @@ export interface TimingSurfaces {
   /** The showing subtitle may have changed: a tool opened for another subtitle closes with no change. True when
    *  the menu's view changed. */
   sync(): boolean;
+  clearMatches(): void;
   setStatus(text: string): void;
   dispose(): void;
 }
 
-interface LineSession {
+interface LineOrigin {
+  readonly src: string;
+  readonly currentSrc: string;
+  readonly duration: number;
+  readonly track?: TextTrack;
   readonly key: string;
-  /** The file's own cue times, for anchors. */
   readonly cues: readonly Cue[];
+}
+
+interface LineSession {
+  readonly origin: LineOrigin;
   /** The same cues as shown before the hand value (a frame rate fix applied). */
   readonly shown: readonly Cue[];
   readonly tool: LineToolState;
@@ -346,7 +356,20 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
   let ear: EarSession | null = null;
   let earSignature = "";
   /** The last line the viewer matched in this subtitle: a second one far enough away measures a frame rate. */
-  let lastAnchor: { readonly key: string; readonly anchor: RatioAnchor } | null = null;
+  let lastAnchor: { origin: LineOrigin; anchor: RatioAnchor; report: string } | null = null;
+  const sameFile = (origin: LineOrigin, active: TimingSnapshot["active"] | undefined) =>
+    !!active && active.key === origin.key && active.track === origin.track && active.cues === origin.cues &&
+    video.src === origin.src && video.currentSrc === origin.currentSrc && Object.is(video.duration, origin.duration);
+  function clearMatches() {
+    if (!lastAnchor && !line) return;
+    lastAnchor = null;
+    if (line) {
+      line = null;
+      view = "main";
+      focusRequest = rowFocus("R_LINE");
+    }
+    options.renderMenu();
+  }
   let focusRequest: (() => HTMLElement | null) | null = null;
   /** The tool's own Pause control asked for the pause that is pending. */
   let pausing = false;
@@ -399,7 +422,9 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
     // tool waits for a pause and never pauses on its own.
     const tool = openLineTool(video.paused && !seekedSincePause ? "paused" : "playing", positionMs());
     line = placeLines(
-      { key: active.key, cues: active.cues, shown, tool, start: 0, end: 0, nearest: null, query: "", selected: null },
+      { origin: { key: active.key, track: active.track, cues: active.cues, src: video.src,
+        currentSrc: video.currentSrc, duration: video.duration }, shown, tool,
+        start: 0, end: 0, nearest: null, query: "", selected: null },
       snapshot.state,
     );
     view = "line";
@@ -598,16 +623,17 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
 
   /** Two matched lines far enough apart measure a frame rate. A table ratio other than the one in effect
    *  is applied with the hand value that lines this line up under it; otherwise only the delay changes. */
-  function applyMeasuredRatio(previous: RatioAnchor, here: RatioAnchor, snapshot: TimingSnapshot): boolean {
-    const ratio = ratioFromAnchors(previous, here);
-    if (!ratio || ratio.id === ratioOf(snapshot.state)?.id) return false;
+  function applyMeasuredRatio(ratio: FrameRatio, here: RatioAnchor, snapshot: TimingSnapshot, origin: LineOrigin): boolean {
+    if (ratio.id === ratioOf(snapshot.state)?.id) return false;
     const scaled = retimeCues([{ startMs: here.cueMs, endMs: here.cueMs + 1, text: "" }], ratio, 0);
     if (!scaled) return false;
     const target = toTenths(here.videoMs - scaled[0].startMs);
     if (!(Math.abs(target) <= HAND_MAX_TENTHS)) return false;
-    if (!options.act({ type: "chooseRatio", ratioId: ratio.id })) return false;
-    const kept = tenthsOf(handOf(options.snapshot()?.state ?? snapshot.state));
-    options.act({ type: "step", deltaSeconds: (target - kept) / 10 });
+    if (!options.act({ type: "chooseRatio", ratioId: ratio.id }, true)) return false;
+    const next = options.snapshot();
+    if (!next || !sameFile(origin, next.active)) return false;
+    const kept = tenthsOf(handOf(next.state));
+    if (!options.act({ type: "step", deltaSeconds: (target - kept) / 10 }, true)) return false;
     options.notice(copyText("N_RATIO", { label: ratio.label }));
     return true;
   }
@@ -616,12 +642,13 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
     const snapshot = options.snapshot();
     const session = line;
     const index = Number(value);
-    if (!session || !snapshot || snapshot.active?.key !== session.key) return;
+    if (!session || !snapshot || document.hidden || !video.paused || video.seeking ||
+        !sameFile(session.origin, snapshot.active)) return;
     if (!Number.isInteger(index) || index < session.start || index >= session.end) return;
     const anchorMs = session.tool.anchorMs;
-    const cue = session.cues[index];
+    const cue = session.origin.cues[index];
     const shownCue = session.shown[index];
-    if (anchorMs === null || !cue || !shownCue) return;
+    if (anchorMs === null || !cue || !shownCue || positionMs() !== anchorMs) return;
     const hand = handOf(snapshot.state);
     const pick = linePick(session.tool, shownCue.startMs + tenthsOf(hand) * 100, hand);
     if (!pick) return;
@@ -630,11 +657,28 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
       return;
     }
     const here: RatioAnchor = { videoMs: anchorMs - LINE_REACTION_MS, cueMs: cue.startMs };
-    const previous = lastAnchor?.key === session.key ? lastAnchor.anchor : null;
-    lastAnchor = { key: session.key, anchor: here };
-    if (!previous || !applyMeasuredRatio(previous, here, snapshot)) {
-      options.act({ type: "toolDelta", tool: "line", deltaSeconds: (tenthsOf(pick.handSeconds) - tenthsOf(hand)) / 10 });
+    const previous = lastAnchor && sameFile(lastAnchor.origin, snapshot.active) ? lastAnchor.anchor : null;
+    let report = `Match another line at least ${ANCHOR_MIN_GAP_S / 60} min away to measure drift.`;
+    let ratio: FrameRatio | null = null;
+    if (previous && Number.isFinite(video.duration) && video.duration > 0) {
+      const elapsed = here.videoMs - previous.videoMs, interval = here.cueMs - previous.cueMs;
+      if (Math.abs(elapsed) >= ANCHOR_MIN_GAP_S * 1000 && elapsed * interval > 0) {
+        const change = Math.abs(elapsed) - Math.abs(interval);
+        const direction = change > 0 ? "early" : "late";
+        const amount = Math.abs(change) < 50 ? "under 0.05 s" : (Math.abs(change) / 1000).toFixed(1) + " s " + direction;
+        report = `Original subtitle drift · ${amount} over ${clock(Math.abs(interval))}.`;
+        ratio = ratioFromAnchors(previous, here);
+        // A nearby nominal rate can still miss the earlier line by several seconds.
+        if (ratio && Math.abs(elapsed - interval * ratio.numerator / ratio.denominator) > ALIGN_MAX_MEDIAN_RESIDUAL_MS) ratio = null;
+        if (!ratio && Math.abs(change) > ALIGN_MAX_MEDIAN_RESIDUAL_MS) report += " No reliable frame rate match.";
+      }
     }
+    if (!ratio || !applyMeasuredRatio(ratio, here, snapshot, session.origin)) {
+      if (!sameFile(session.origin, options.snapshot()?.active) ||
+          !options.act({ type: "toolDelta", tool: "line", deltaSeconds: (tenthsOf(pick.handSeconds) - tenthsOf(hand)) / 10 }, true)) return;
+    }
+    if (!sameFile(session.origin, options.snapshot()?.active)) return;
+    lastAnchor = { origin: session.origin, anchor: here, report };
     options.closeMenus();
     if (pick.resumes) void video.play().catch(() => undefined);
   }
@@ -654,6 +698,7 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
   function chooseRatio(value: string): void {
     const ratioId = value === "off" ? null : frameRatioById(value)?.id;
     if (ratioId === undefined || view !== "ratio") return;
+    lastAnchor = null;
     view = "main";
     focusRequest = rowFocus("R_RATIO");
     options.act({ type: "chooseRatio", ratioId });
@@ -757,6 +802,7 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
 
   function chooseRow(value: string, byPointer: boolean): void {
     if (!isCopyId(value)) return;
+    if (value !== "R_LINE" && value !== "R_RATIO") lastAnchor = null;
     const delta = STEP_DELTAS[value];
     if (delta !== undefined) {
       options.act({ type: "step", deltaSeconds: delta });
@@ -794,11 +840,12 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
   function sync(): boolean {
     const active = options.snapshot()?.active;
     const key = active?.key ?? null;
+    if (lastAnchor && !sameFile(lastAnchor.origin, active)) lastAnchor = null;
     if (ear && ear.key !== key) {
       closeEar();
       options.restoreFocus();
     }
-    if (view === "main" || (key !== null && (line === null || (line.key === key && line.cues === active?.cues)))) return false;
+    if (view === "main" || (key !== null && (line === null || sameFile(line.origin, active)))) return false;
     view = "main";
     line = null;
     return true;
@@ -807,8 +854,15 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
   return {
     view: () => view,
     groupMarkup(subtitleShowing: boolean): string {
-      const group = timingGroupView(options.snapshot(), subtitleShowing);
-      return group ? timingGroupMarkup(group) : "";
+      const snapshot = options.snapshot();
+      const group = timingGroupView(snapshot, subtitleShowing);
+      if (!group) return "";
+      if (!snapshot?.active?.cues.length || video.duration < ANCHOR_MIN_GAP_S || !Number.isFinite(video.duration)) {
+        return timingGroupMarkup(group);
+      }
+      if (lastAnchor && !sameFile(lastAnchor.origin, snapshot.active)) lastAnchor = null;
+      const detail = lastAnchor?.report ?? `For drift, match two lines at least ${ANCHOR_MIN_GAP_S / 60} min apart.`;
+      return timingGroupMarkup({ ...group, status: [...group.status, detail + " Line matches apply to this video only."] });
     },
     viewMarkup(): string {
       return view === "line" ? linePickerMarkup(lineView()) : view === "ratio" ? ratioMarkup() : "";
@@ -882,7 +936,7 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
       line = null;
       focusRequest = null;
     },
-    sync,
+    sync, clearMatches,
     setStatus(next: string): void {
       if (sync()) {
         options.renderMenu();
