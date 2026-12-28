@@ -42,11 +42,17 @@ internal fun parseMpvTrackSnapshot(json: String?, selectedVideoId: Int? = null):
         val array = JSONArray(json)
         val audio = mutableListOf<PlayerTrack>()
         val subtitles = mutableListOf<PlayerTrack>()
+        val seen = mutableSetOf<Pair<String, Int>>()
+        val duplicates = mutableSetOf<Pair<String, Int>>()
         for (index in 0 until array.length()) {
             val track = array.getJSONObject(index)
             val type = track.optString("type")
-            val id = track.optInt("id", -1)
-            if (id < 0) continue
+            if (type != "audio" && type != "sub") continue
+            val id = positiveTrackNumber(track.opt("id")) ?: continue
+            if (!seen.add(type to id)) {
+                duplicates.add(type to id)
+                continue
+            }
             val entry = PlayerTrack(
                 id = id,
                 title = track.optString("title").ifEmpty {
@@ -64,12 +70,17 @@ internal fun parseMpvTrackSnapshot(json: String?, selectedVideoId: Int? = null):
                     sdh = type == "sub" && track.opt("hearing-impaired") == true,
                     commentary = track.opt("commentary") == true,
                     containerDefault = track.opt("default") == true,
+                    original = if (type == "audio" && track.opt("original") == true) true else null,
                 ),
             )
             when (type) {
                 "audio" -> audio.add(entry)
                 "sub" -> subtitles.add(entry)
             }
+        }
+        if (duplicates.isNotEmpty()) {
+            audio.removeAll { ("audio" to it.id) in duplicates }
+            subtitles.removeAll { ("sub" to it.id) in duplicates }
         }
         val video = if (selectedVideoId != null && json.length <= 1024 * 1024) array.selectedVideo(selectedVideoId) else null
         // Profile and level describe the input. Neither proves an enhancement layer or display mapping.

@@ -510,6 +510,10 @@ struct ContinueWatchingServiceTests {
         require(key(Array(nine.prefix(8)) + [row("8", progress: 0.6)]) == capped,
                 "unpublished ninth-row progress does not cause a shelf write")
         let invalidPrefix = (0..<TopShelfSnapshot.maxItems).map { row(String(repeating: "x", count: 257) + String($0)) }
+        var markedLive = row("private", poster: "https://images.invalid/private.jpg")
+        markedLive.indicatesLive = true
+        let withoutLive = FixtureTopShelfMapper.items(from: [markedLive] + nine, source: .local)
+        require(withoutLive == capped.items, "a Live marker cannot reach shelf artwork under a movie label")
         let actionable = FixtureTopShelfMapper.items(from: invalidPrefix + nine, source: .local)
         require(actionable == capped.items,
                 "unroutable history ahead of valid rows does not consume the Top Shelf cap")

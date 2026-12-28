@@ -298,6 +298,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         // O(1)-ish signature: three epochs + one fold of the small inputs. No per-stream work.
         var hasher = Hasher()
         hasher.combine(ctx.metaId)
+        hasher.combine(LiveStationPrivacy.shared.revision)
         hasher.combine(ctx.streamId)
         hasher.combine(ctx.auxiliaryTarget)
         hasher.combine(ctx.mediaServerTarget)
@@ -537,6 +538,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     }
 
     private struct OutputIdentity: Equatable {
+        let stationRevision: UUID
         let page: PageIdentity
         let searchOwner: UUID?
     }
@@ -625,6 +627,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             .store(in: &subscriptions)
 
         var events: [AnyPublisher<Void, Never>] = [
+            LiveStationPrivacy.shared.$revision.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             core.streamsEpochPublisher.map { _ in () }.eraseToAnyPublisher(),      // ready-stream set really changed
             core.$addons.map { _ in () }.eraseToAnyPublisher(),            // add-on installed/removed (tombstones)
             DebridKeys.shared.objectWillChange.receive(on: DispatchQueue.main).eraseToAnyPublisher(),
@@ -767,7 +770,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     }
 
     private func outputIdentity(for context: Context) -> OutputIdentity {
-        OutputIdentity(page: pageIdentity(for: context), searchOwner: torbox?.currentOwnerToken)
+        OutputIdentity(stationRevision: LiveStationPrivacy.shared.revision,
+                       page: pageIdentity(for: context), searchOwner: torbox?.currentOwnerToken)
     }
 
     private func pageIdentity(for context: Context) -> PageIdentity {
@@ -858,6 +862,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let includeReportedTags = retainsQuickFilters && quickFilterSession.selection.requiresReportedTags
 
         // Immutable snapshot on the main actor; everything below is value types.
+        let stationRevision = LiveStationPrivacy.shared.revision
         let raw = ctx.streamId.map { core.streamGroups(forStreamId: $0) } ?? core.streamGroups()
         // A delayed stream reply may follow an embedded result from a later installation.
         // Capture the same active inventory used by Add-ons for the display projection only.
@@ -1081,7 +1086,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                       ObjectIdentifier(core) == originalCoreIdentity else { return }
                 // A contributor can finish or retry while detached ranking is running. Never attach a
                 // complete receipt to a rank built from a different contributor generation.
-                guard core.streamsEpoch == signature.streamsEpoch,
+                guard LiveStationPrivacy.shared.revision == stationRevision,
+                      core.streamsEpoch == signature.streamsEpoch,
                       workerPreferences.releases.revision == UsenetReleaseMemory.shared.revision,
                       UsenetIndexerRefusals.shared.accepts(refusals, scope: core.indexerRefusalScope(for: ctx.metaId)),
                       torbox.epoch == signature.torboxEpoch,

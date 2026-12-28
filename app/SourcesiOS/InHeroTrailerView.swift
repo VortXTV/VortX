@@ -46,6 +46,24 @@ struct InHeroTrailerView: View {
     var volume: Double?
     /// The idle gate changes independently of the source and never restarts the clip.
     var allowSound = true
+    var timing = TrailerTiming("auto")
+    var isCurrent: @MainActor () -> Bool = { true }
+    @Environment(\.homeTrailerFocus) private var trailerFocus
+    @StateObject private var presentation = TrailerPresentation()
+    @State private var displayedLoad: PlayerLoadToken?
+
+    private var soundAllowed: Bool { presentation.soundAllowed(inline: allowSound) }
+
+    private var expandAction: TrailerExpandAction? {
+        guard showClip, !presentation.expanded, let displayedLoad else { return nil }
+        return TrailerExpandAction(owner: ObjectIdentifier(presentation), audible: soundEnabled) {
+            presentation.expand(focus: trailerFocus, audible: soundEnabled) {
+                guard showClip, !failed, serverReady, isCurrent(), let player = coordinator.player else { return false }
+                return player.activeLoadToken == displayedLoad && coordinator.playUrl == url
+                    && coordinator.playAudioSidecar == audioSidecar && !FullscreenPlaybackGate.shared.playerActive
+            }
+        }
+    }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -74,7 +92,6 @@ struct InHeroTrailerView: View {
     /// Set after the async reachability probe confirms the embedded server is up. The clip is only mounted
     /// when the server is online (a YouTube `/yt` trailer needs the server to resolve it).
     @State private var serverReady = false
-    private static let startDelay: TimeInterval = 0.4
     /// Cross-fade duration for the clip reveal.
     private static let fadeDuration: Double = 0.6
 
@@ -101,12 +118,15 @@ struct InHeroTrailerView: View {
                         guard serverReady, engine === coordinator.player, engine.activeLoadToken == owner else { return }
                         handleProperty(engine, name, data)
                     }
+                    .trailerViewport(presentation)
                     .allowsHitTesting(false)   // ambient: never in the tap path
                     .opacity(showClip ? 1 : 0)
                     .animation(reduceMotion ? nil : .easeOut(duration: Self.fadeDuration), value: showClip)
                     .overlay(scrim.trailerChrome())
+                    .preference(key: TrailerExpandKey.self, value: expandAction)
+                    .preference(key: TrailerExpandedKey.self, value: presentation.expanded)
                     .preference(key: TrailerBackdropMovingKey.self, value: showClip)
-                    .preference(key: TrailerBackdropPlayingKey.self, value: showClip && allowSound && soundEnabled)
+                    .preference(key: TrailerBackdropPlayingKey.self, value: showClip && soundAllowed && soundEnabled)
             }
         }
         .frame(height: height)
@@ -115,7 +135,7 @@ struct InHeroTrailerView: View {
         // Rebuild the whole layer (new coordinator, restarted delay) when the trailer changes, so A's clip
         // never lingers over B's backdrop.
         .id(url)
-        .onValueChange(of: allowSound) { allowed in
+        .onValueChange(of: soundAllowed) { allowed in
             if !allowed { mutePreview() }
         }
         .onDisappear {
@@ -145,7 +165,7 @@ struct InHeroTrailerView: View {
         // Single-parameter onChange form: the iOS target deploys to 16.0, where the zero-parameter
         // iOS 17 overload does not exist (it broke the CI iOS build).
         .onValueChange(of: playbackGate.playerActive) { active in
-            if active { showClip = false; firstOutputAt = nil; mutePreview() }
+            if active { hidePreview() }
         }
         // Decorative ambient layer; the hero title / actions carry the accessible content.
         .accessibilityHidden(true)
@@ -189,8 +209,9 @@ struct InHeroTrailerView: View {
             case .waiting:
                 return
             case .moving:
+                if let displayedLoad, displayedLoad != event.loadToken { hidePreview(); return }
                 // Never unmute from an idle callback alone. The current load must still be rendering.
-                if TrailerPreviewAudio.mayReveal(visible: showClip, allowed: allowSound, volume: volume,
+                if TrailerPreviewAudio.mayReveal(visible: showClip, allowed: soundAllowed, volume: volume,
                                                  covered: FullscreenPlaybackGate.shared.playerActive), let volume {
                     if !soundRequested {
                         soundRequested = true
@@ -204,7 +225,11 @@ struct InHeroTrailerView: View {
                     }
                 }
                 if let firstOutputAt {
-                    if !showClip, now - firstOutputAt >= Self.startDelay {
+                    if !showClip, now - firstOutputAt >= timing.revealDelay(tv: false) {
+                        guard isCurrent() else { hidePreview(finished: true); return }
+                        let facts = mpv.mediaSummary()
+                        presentation.videoSize = CGSize(width: facts.width, height: facts.height)
+                        displayedLoad = event.loadToken
                         withAnimation(reduceMotion ? nil : .easeOut(duration: Self.fadeDuration)) { showClip = true }
                     }
                     if let window, event.seconds >= window.start + window.length {
@@ -236,6 +261,8 @@ struct InHeroTrailerView: View {
     }
 
     private func hidePreview(finished: Bool = false) {
+        presentation.close()
+        displayedLoad = nil
         mutePreview()
         firstOutputAt = nil
         showClip = false

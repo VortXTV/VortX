@@ -516,8 +516,8 @@ struct PlayerRecoveryAudioChoice: Equatable {
     }
 
     private static func variant(_ language: String) -> String? {
-        let parts = normalized(language).split(whereSeparator: { $0 == "-" || $0 == "_" })
-        return parts.count > 1 ? parts.dropFirst().joined(separator: "-") : nil
+        guard let tag = TrackLanguage(language), tag.isVariant else { return nil }
+        return tag.code
     }
 
     static func requiresTitle(_ title: String) -> Bool {

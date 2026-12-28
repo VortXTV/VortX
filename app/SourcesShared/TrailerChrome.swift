@@ -68,6 +68,7 @@ private struct TrailerIdleScope: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var moving = false
     @State private var audible = false
+    @State private var expanded = false
     @State private var receded = false
     @State private var clock = TrailerIdleClock()
 
@@ -92,11 +93,16 @@ private struct TrailerIdleScope: ViewModifier {
             .onPreferenceChange(TrailerBackdropPlayingKey.self) { [binding = $audible] in
                 binding.wrappedValue = $0
             }
-            .onValueChange(of: audible) { playing in onPlaying(playing) }
+            .onPreferenceChange(TrailerExpandedKey.self) { [binding = $expanded] in
+                binding.wrappedValue = $0
+            }
+            // A silent expanded preview must hold Home rotation too.
+            .onValueChange(of: audible || expanded) { playing in onPlaying(playing) }
             .onDisappear {
                 onPlaying(false)
                 moving = false
                 audible = false
+                expanded = false
                 wake()
             }
             #if os(iOS)

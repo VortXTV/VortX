@@ -85,11 +85,26 @@ enum CaptionMenuTests {
             return nil
         }
         precondition(links.count == 60 && links.first == best.url)
-        precondition(rows.first { $0.label == best.captionMenuTitle }?.detail == "Release match · Timing verified")
+        precondition(rows.first { $0.label == best.captionMenuTitle }?.detail == "EN-GB · Release match · Timing verified")
         precondition(rows.allSatisfy { !($0.label + $0.detail + ($0.accessibilityID ?? "")).contains("example.invalid") })
         let off = choicesMenu.rows(language: "en", primary: nil, release: absent, loadingURL: best.url,
             preferred: nil, addonBadge: { _ in nil }, poolBadge: { _ in nil })
         precondition(off.allSatisfy { !$0.selected })
+        precondition(CaptionMenu.presentation(added).lang == "en-gb")
+        precondition(rows.contains { $0.accessibilityID == "subtitles.primary.4" && $0.detail.contains("EN-GB") })
+        precondition(rows.contains { $0.label == best.captionMenuTitle && $0.detail.contains("EN-GB") })
+        precondition(CaptionMenu.secondTrackNotice(supportsTwo: false, aligned: false, tracks: tracks) != nil)
+        precondition(CaptionMenu.secondTrackNotice(supportsTwo: true, aligned: true, tracks: tracks) != nil)
+        precondition(CaptionMenu.secondTrackNotice(supportsTwo: true, aligned: false, tracks: [added, unavailable]) != nil)
+        precondition(CaptionMenu.secondTrackNotice(supportsTwo: true, aligned: false, tracks: tracks) == nil)
+        precondition(CaptionMenu.secondaryTracks([added, added, unavailable, embedded]) == [embedded])
+        let firstAudio = MPVTrack(id: 181, type: "audio", title: "Hi-Fi", lang: "pob",
+                                  selected: false, original: true)
+        let shown = CaptionMenu.presentation(firstAudio)
+        precondition(shown.id == firstAudio.id && shown.lang == "pt-br" && shown.title.contains("Original"))
+        let sdh = MPVTrack(id: 831, type: "sub", title: "Dialogue", lang: "en",
+                           selected: true, hearingImpaired: true)
+        precondition(CaptionMenu.presentation(sdh).title.contains("SDH"))
         print("PASS caption menu sections, ISO aliases, retained Off, private labels, stable exact release priority before limit")
     }
 }
@@ -129,7 +144,7 @@ enum SubtitleTimingCoordinator {
 }
 @MainActor enum TrackSelector {
     static var preferred: String?
-    static func keepingPreferredSubtitleLanguages<T>(_ items: [T], language: (T) -> String) -> [T] {
+    static func keepingPreferredSubtitleLanguages<T>(_ items: [T], languages: [String]? = nil, language: (T) -> String) -> [T] {
         guard let preferred else { return items }
         return items.filter { [preferred, "und"].contains(language($0)) }
     }

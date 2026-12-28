@@ -14,6 +14,8 @@ fn main() {
             "mpv_step_frame",
             "mpv_replay_position",
             "mpv_set_scene_ranges",
+            "mpv_tracks",
+            "mpv_choose_track",
         ]),
     ))
     .expect("failed to run the Tauri build script");

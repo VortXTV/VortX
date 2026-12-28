@@ -31,6 +31,7 @@ internal suspend fun observeTrailerIdle(input: Flow<Unit>, setIdle: (Boolean) ->
 /** Swallow the entire waking Select or Back press. Directional navigation keeps its normal focus move. */
 internal class PreviewWake {
     var wake: (() -> Unit)? = null
+    var expand: (() -> Boolean)? = null
     private var key = -1
     private var start = -1L
 
@@ -40,12 +41,20 @@ internal class PreviewWake {
             return true
         }
         if (!down) return false
+        if (wake == null && (code == KeyEvent.KEYCODE_MEDIA_PLAY || code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) &&
+            expand?.invoke() == true
+        ) {
+            key = code
+            start = downTime
+            return true
+        }
         val reveal = wake ?: return false
         reveal()
         when (code) {
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
             KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_BACK,
-            KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BUTTON_B -> {
+            KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BUTTON_B,
+            KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
                 key = code
                 start = downTime
                 return true

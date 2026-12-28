@@ -19,11 +19,48 @@ enum CaptionMenu {
         return SourcePresentationPolicy.playerText(name: value, description: nil, filename: nil).first
     }
 
-    /// The secondary picker uses the same privacy rules but must retain the original record for selection.
+    static func detail(_ detail: String, language: String, title: String? = nil, hearing: Bool = false) -> String {
+        var fields = [String]()
+        if let tag = TrackLanguage.resolve(language, title: title), tag.isVariant { fields.append(tag.code.uppercased()) }
+        if hearing && !TrackHearingPreference.isMarked(title ?? "") { fields.append("SDH") }
+        if !detail.isEmpty { fields.append(detail) }
+        return fields.joined(separator: " · ")
+    }
+
+    static func secondaryTracks(_ tracks: [MPVTrack]) -> [MPVTrack] {
+        let groups = Dictionary(grouping: tracks, by: \.id)
+        return tracks.filter { $0.id >= 0 && $0.isSelectable && groups[$0.id]?.count == 1 }
+    }
+
+    static func secondTrackNotice(supportsTwo: Bool, aligned: Bool, tracks: [MPVTrack]) -> String? {
+        if !supportsTwo {
+            #if os(tvOS)
+            return String(localized: "This Apple TV player shows one subtitle at a time. Choose another track to replace it.")
+            #else
+            return String(localized: "This player shows one subtitle at a time. Choose another track to replace it.")
+            #endif
+        }
+        if aligned {
+            return String(localized: "To add a second subtitle, first switch from the timed file to an embedded track.")
+        }
+        if tracks.count >= 2 && secondaryTracks(tracks).count < 2 {
+            return String(localized: "A second subtitle needs two playable tracks with distinct IDs.")
+        }
+        return nil
+    }
+
+    /// Display the disposition carried by the backend without changing the action's identity.
     static func presentation(_ track: MPVTrack) -> MPVTrack {
-        MPVTrack(id: track.id, type: track.type, title: label(track.title) ?? "", lang: languageKey(track.lang),
+        let name = label(track.title) ?? ""
+        var fields = name.isEmpty ? [] : [name]
+        if track.type == "audio", track.original, !TrackLanguage.isOriginal(name) {
+            fields.append(String(localized: "Original audio"))
+        }
+        if track.type == "sub", track.hearingImpaired, !TrackHearingPreference.isMarked(name) { fields.append("SDH") }
+        return MPVTrack(id: track.id, type: track.type, title: fields.joined(separator: " · "),
+                 lang: TrackLanguage.resolve(track.lang, title: track.title)?.code ?? "und",
                  selected: track.selected, forced: track.forced, unavailableReason: track.unavailableReason,
-                 isAddedSubtitle: track.isAddedSubtitle)
+                 isAddedSubtitle: track.isAddedSubtitle, hearingImpaired: track.hearingImpaired, original: track.original)
     }
 
     static func sections(_ tracks: [MPVTrack], language: String) -> [(added: Bool, tracks: [MPVTrack])] {

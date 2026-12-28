@@ -19,6 +19,8 @@ struct SeriesSubtitleChoice: Codable, Equatable, Sendable {
     var ts: Date
     /// Local fingerprint of the installation and language variant for an explicit forced file.
     var forcedInstallation: String? = nil
+    /// Local refinement only. The existing profile register still carries just the base language.
+    var variant: String? = nil
 }
 
 /// Per-profile, per-series subtitle memory: the next episode follows the viewer's last explicit subtitle choice
@@ -96,7 +98,9 @@ enum SeriesSubtitleMemory {
             let code = choice.language.flatMap { code in
                 (2...3).contains(code.utf8.count) && code.utf8.allSatisfy { (97...122).contains($0) } ? code : nil
             }
-            let name = code.flatMap { Locale.current.localizedString(forLanguageCode: $0) } ?? "On"
+            let variant = choice.variant.flatMap(TrackLanguage.init).flatMap { $0.base == code ? $0.code : nil }
+            let name = variant.flatMap { Locale.current.localizedString(forIdentifier: $0) }
+                ?? code.flatMap { Locale.current.localizedString(forLanguageCode: $0) } ?? "On"
             return choice.forced ? name + " (forced)" : name
         }
     }
@@ -133,8 +137,10 @@ enum SeriesSubtitleMemory {
             let fingerprint = forcedInstallation.flatMap { value in
                 kind == .addon && forced && value.utf8.count == 64 && value.allSatisfy(\.isHexDigit) ? value : nil
             }
-            return SeriesSubtitleChoice(enabled: true, language: canonicalLanguage(language), kind: kind,
-                                        forced: forced, ts: Date(), forcedInstallation: fingerprint)
+            let tag = language.flatMap(TrackLanguage.init)
+            return SeriesSubtitleChoice(enabled: true, language: tag?.base, kind: kind,
+                                        forced: forced, ts: Date(), forcedInstallation: fingerprint,
+                                        variant: tag?.isVariant == true ? tag?.code : nil)
         }
     }
 
@@ -144,7 +150,7 @@ enum SeriesSubtitleMemory {
     static func recordOff(seriesKey: String) {
         store(seriesKey: seriesKey) { previous in
             SeriesSubtitleChoice(enabled: false, language: previous?.language, kind: previous?.kind,
-                                 forced: previous?.forced ?? false, ts: Date())
+                                 forced: previous?.forced ?? false, ts: Date(), variant: previous?.variant)
         }
     }
 

@@ -44,6 +44,8 @@ enum XperienceAddonBinding {
             self.transportDigest = XperienceCollections.digestBytes(Data(normalized.utf8))
         }
         var mapping: Mapping { .init(manifestID: manifestID, transportDigest: transportDigest) }
+        // Station locks identify the exact installation, including the original spelling.
+        var stationProvider: String { XperienceCollections.digestBytes(Data(configuredTransport.utf8)) }
         var safeHost: String { URLComponents(string: configuredTransport)?.host ?? "" }
     }
     enum Resolution: Equatable, Sendable {

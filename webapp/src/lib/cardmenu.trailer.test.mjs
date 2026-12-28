@@ -312,3 +312,53 @@ test("a controller direction at the end of a rail still reports viewer activity"
   assert.equal(document.activeElement, card);
   assert.equal(activity, 1);
 });
+
+test("saving before a lightweight poster loads keeps its existing artwork without a request", async t => {
+  const f = await setup(t);
+  const { browserLibraryItems } = await import("./store.ts" + f.query);
+  const poster = "https://art.invalid/film.jpg";
+  f.host.innerHTML = f.board.posterCard({ ...movie, poster }, undefined, false, false, false, true);
+  const card = f.host.querySelector("a.poster");
+  assert.equal(card.querySelector("img").hasAttribute("src"), false);
+  f.open(card);
+  f.menu().children.find(button => button.textContent.trim() === "Add to Library").click();
+  assert.equal(browserLibraryItems()[0].poster, poster);
+  assert.deepEqual(f.calls, []);
+});
+
+for (const stage of ["ordinary", "queued", "loaded"]) {
+  test("a saved " + stage + " small-screen poster restores its original artwork on a larger display", async t => {
+    const f = await setup(t);
+    const { browserLibraryItems } = await import("./store.ts" + f.query);
+    const { updateSettings } = await import("./settings.ts" + f.query);
+    const { catalogueArtwork } = await import("./browsePresentation.ts" + f.query);
+    const poster = "https://image.tmdb.org/t/p/original/cover.jpg";
+    const deferred = stage !== "ordinary";
+    updateSettings({ lightweightBrowsing: deferred });
+    f.host.innerHTML = f.board.posterCard({ ...movie, poster }, undefined, false, false, false, deferred);
+    const card = f.host.querySelector("a.poster");
+    if (stage === "loaded") {
+      const previous = globalThis.IntersectionObserver;
+      globalThis.IntersectionObserver = class {
+        constructor(run) { this.run = run; }
+        observe(target) { this.run([{ target, isIntersecting: true }]); }
+        unobserve() {}
+        disconnect() {}
+      };
+      const queue = catalogueArtwork(() => true);
+      t.after(() => { queue.dispose(); globalThis.IntersectionObserver = previous; });
+      queue.track(card);
+      await f.advance(120);
+    }
+    const image = card.querySelector("img");
+    assert.equal(image.getAttribute(stage === "queued" ? "data-poster-src" : "src"), "https://image.tmdb.org/t/p/w185/cover.jpg");
+    f.open(card);
+    f.menu().children.find(button => button.textContent.trim() === "Add to Library").click();
+    const saved = browserLibraryItems()[0];
+    assert.equal(saved.poster, poster);
+    Object.assign(window, { innerWidth: 2560, innerHeight: 1440 });
+    updateSettings({ lightweightBrowsing: false });
+    assert.equal(f.render(saved).querySelector("img").getAttribute("src"), poster);
+    assert.deepEqual(f.calls, []);
+  });
+}

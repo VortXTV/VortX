@@ -100,6 +100,7 @@
 
 /* Keep long lists off the per-row blur path. Reduced motion
    continues to control animation independently of the system contrast settings. */
+:root[data-lightweight="true"],
 :root[data-perf="reduced"] {
   --glass-lift: 0 2px 0 0 rgba(0, 0, 0, 0.26);
   --glass-blur: none;
@@ -2082,6 +2083,13 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
   opacity: 0;
   transition: opacity var(--dur-state) var(--ease);
 }
+.featured-trailer[data-framing="fit"] {
+  object-fit: contain;
+  background: #000;
+}
+.featured:not(.preview-idle):not(.preview-expanded) .featured-trailer[data-framing="zoom"] {
+  transform: scale(1.15);
+}
 .featured:not(.is-swapping) .featured-trailer.playing {
   opacity: 1;
 }
@@ -2114,6 +2122,7 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
 }
 /* Keep the original hero's layout and scroll position. The same video covers the
    catalogue while idle, below the full player, menus and announcements. */
+.featured.preview-expanded,
 .featured.preview-idle { z-index: 17; overflow: visible; }
 .featured.preview-idle .featured-trailer.playing {
   position: fixed;
@@ -2123,6 +2132,63 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
   pointer-events: auto;
   cursor: none;
 }
+.featured.preview-idle .featured-trailer.playing,
+#featured-expanded .featured-trailer {
+  object-position: center !important;
+}
+html.trailer-open, html.trailer-open body { overflow: hidden; }
+#featured-expanded {
+  position: fixed;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  background: #000;
+  touch-action: manipulation;
+}
+#featured-expanded .featured-trailer {
+  position: relative;
+  min-height: 0;
+  flex: 1 1 0;
+  object-fit: contain;
+  opacity: 1;
+}
+.trailer-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  padding: 0.75rem 5vw max(1rem, env(safe-area-inset-bottom, 0px));
+  color: var(--text);
+  background: var(--bg);
+}
+.tv .trailer-controls { padding-bottom: 5vh; }
+.trailer-controls .chip { min-height: 44px; min-width: 44px; }
+.trailer-controls .chip[hidden] { display: none; }
+.trailer-time { font-variant-numeric: tabular-nums; }
+
+:root[data-lightweight="true"] .featured-bg,
+:root[data-lightweight="true"] .featured-content,
+:root[data-lightweight="true"] .poster-art,
+:root[data-lightweight="true"] .poster,
+:root[data-ambient="off"] .featured-bg,
+:root[data-ambient="off"] .featured-content,
+:root[data-ambient="system"][data-discharging] .featured-bg,
+:root[data-ambient="system"][data-discharging] .featured-content {
+  animation: none;
+  transition: none;
+}
+:root[data-ambient="off"] .featured:not(.is-swapping) .featured-bg,
+:root[data-ambient="system"][data-discharging] .featured:not(.is-swapping) .featured-bg {
+  opacity: 0.7;
+}
+:root[data-lightweight="true"] .poster:hover,
+:root[data-lightweight="true"] .poster:focus { transform: none; }
+:root[data-lightweight="true"] .poster .poster-art { box-shadow: none; }
+:root[data-lightweight="true"].tv,
+:root[data-lightweight="true"].tv .rail { scroll-behavior: auto; }
+
 @keyframes kenburns {
   from {
     transform: scale(1);
@@ -2181,6 +2247,8 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
   gap: var(--space-sm);
   margin-top: var(--space-xs);
 }
+.featured-actions [data-feature-step] { min-width: 44px; min-height: 44px; justify-content: center; }
+.featured-actions [data-feature-step="1"] .ico { transform: rotate(180deg); }
 .featured-synopsis {
   margin: 0;
   max-width: 760px;

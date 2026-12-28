@@ -61,6 +61,7 @@ export interface WallStation {
   addon: Addon;
   provider: string;
   limit(): number;
+  acceptsStation?: (transport: string) => boolean;
 }
 
 // A guide read may finish after the wall opens. A station object lives for one listing only.
@@ -111,7 +112,7 @@ export function wallSource(addon: Addon, def: AddonCatalogDef, unique: boolean) 
 }
 
 export function wallStations(visible: LiveGuideChannel[], sources: ReturnType<typeof wallSource>[],
-  installed: Set<string>, numbers: Map<string, number>): WallStation[] {
+  installed: Set<string>, numbers: Map<string, number>, admitted?: (channel: LiveGuideChannel) => boolean): WallStation[] {
   const stations: WallStation[] = [];
   const byBase = new Map<string, typeof sources>();
   for (const source of sources) {
@@ -132,6 +133,8 @@ export function wallStations(visible: LiveGuideChannel[], sources: ReturnType<ty
     const position = number ? "Channel " + number : "Position " + (stations.length + 1);
     const name = eventLabel(channel.name, "");
     stations.push({ channel, addon: candidates[0].addon, provider: new URL(addonBase).origin, limit: ceiling,
+      acceptsStation: transport => transport === addonBase && channel.addonBase === addonBase &&
+        channel.type === type && channel.id === id && channel.stationKey === stationKey && !!admitted?.(channel) && ceiling() > 0,
       label: [name, position, "Source " + sourceNumbers.get(addonBase)].filter(Boolean).join(" · ") });
   }
   return stations;
@@ -145,6 +148,7 @@ export async function resolveWallStation(station: WallStation, current: () => bo
   const withdrawn = new Set<string>();
   const groups = await fetchStreams([station.addon], type, id, {
     current, signal, privateCatalog: true, foreground: true, focusedTitle: true,
+    acceptsStation: transport => current() && !!station.acceptsStation?.(transport),
     observeHeaders(headers) {
       policy = wallHeaders(headers);
       // Retiring this request too soon could discard a still lower limit in the body.

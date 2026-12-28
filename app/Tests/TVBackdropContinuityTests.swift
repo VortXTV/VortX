@@ -19,6 +19,13 @@ import Foundation
     }
 }
 
+@MainActor final class LiveStationPrivacy {
+    static let shared = LiveStationPrivacy()
+    var revision = UUID()
+    static var membership: LiveStationPrivacy { shared }
+    func withholds(_ id: String, from base: String) -> Bool { false }
+    static func permitsArtwork(_ data: Data, id: String, type: String, endpoint: URL) async -> Bool { true }
+}
 struct ProfileAddonPreferences {
     var disabledAddonURLsOverride: [String]?
 }
@@ -546,6 +553,10 @@ extension FocusedItemModel {
         profiles.main?.addonPreferences = ProfileAddonPreferences(disabledAddonURLsOverride: ["hidden"])
         precondition(!model.permitsArtwork(model.artworkID))
         model.seedIfEmpty(hero("new grant"))
+        precondition(model.permitsArtwork(model.artworkID))
+        LiveStationPrivacy.shared.revision = UUID()
+        precondition(!model.permitsArtwork(model.artworkID), "a revoked station cannot retain its backdrop")
+        model.seedIfEmpty(hero("fresh grant"))
         precondition(model.permitsArtwork(model.artworkID))
         model.focus(hero("stale"))
         CoreBridge.shared.grant = UUID()

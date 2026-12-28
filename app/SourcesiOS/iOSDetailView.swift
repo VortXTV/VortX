@@ -344,6 +344,7 @@ struct iOSDetailView: View {
     @State private var jumpedToMovieSources = false
     @Environment(\.cinemaCompactBottomInset) private var compactBottomInset
     @Environment(\.liveChannelPage) private var liveChannelPage
+    @ObservedObject private var liveProtection = LiveTVPreferences.shared
     let id: String
     let type: String
     let title: String
@@ -399,6 +400,7 @@ struct iOSDetailView: View {
     // #44: the in-hero auto-play trailer is skipped when the user prefers reduced motion (the hero then
     // stays a still backdrop). Read here so the hero composition can gate the clip overlay.
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.browseDecorations) private var decorations
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var accessibilityContrast
 #if os(iOS)
@@ -1338,6 +1340,15 @@ struct iOSDetailView: View {
     }
 
     var body: some View {
+        if LiveStationPrivacy.permitsDetail(type: type, id: id, page: liveChannelPage,
+            metadata: meta, from: core.metaDetails?.selectedEpisodeProvider) {
+            admittedDetail
+        } else {
+            Text("The channel list has changed. Open Live TV to choose a channel.")
+        }
+    }
+
+    @ViewBuilder private var admittedDetail: some View {
         detailLifecycle
         .cinemaIntroCover($cinemaIntro, routeID: metaRequestID)
         .recommendationNotice($recommendationNotice)
@@ -1427,10 +1438,12 @@ struct iOSDetailView: View {
         cancelPendingQuickWatch()
         let title = "\(m.name) Trailer"
         let request = TrailerRequest.from(meta: m, explicit: true)
+        let stationRevision = LiveStationPrivacy.shared.revision
         let generation = quickWatchRouteGeneration
         let owner = PlaybackMutationTarget.capture(core: core)
         func isCurrent() -> Bool {
-            !Task.isCancelled && generation == quickWatchRouteGeneration && presentation == nil
+            stationRevision == LiveStationPrivacy.shared.revision && !Task.isCancelled
+                && generation == quickWatchRouteGeneration && presentation == nil
                 && owner.stillOwnsCurrentContext(core: core) && meta?.hasSamePresentation(as: m) == true
         }
         Task { @MainActor in
@@ -1747,6 +1760,7 @@ struct iOSDetailView: View {
         }
         // Chrome stays inside the same rounded bounds; the entire card respects the page's safe area.
         .overlay(alignment: .topLeading) { heroChrome }
+        .trailerExpandControl(trailing: 72)
         .trailerIdleScope()
         .frame(width: cardWidth, alignment: .leading)
         .cinemaHeroCard()
@@ -1899,7 +1913,8 @@ struct iOSDetailView: View {
     /// The art the tint derives from: the SAME fallback chain `backdrop(height:)` paints, so tint and art
     /// always agree. Also the `.task(id:)` key, so a late meta hydrate recomputes.
     private var tintArtURL: String? {
-        meta?.background ?? meta?.poster ?? seedBackdrop ?? FeaturedHeroItem.metahubBackground(forId: id)
+        guard decorations else { return nil }
+        return meta?.background ?? meta?.poster ?? seedBackdrop ?? FeaturedHeroItem.metahubBackground(forId: id)
     }
 
     /// The title palette remains a restrained wash over the opaque canvas. The hero's last
@@ -1909,7 +1924,7 @@ struct iOSDetailView: View {
                                                highContrast: accessibilityContrast == .increased)
         return ZStack {
             Theme.Palette.canvas
-            if alpha > 0 {
+            if decorations, alpha > 0 {
                 let tint = dominantTint ?? Theme.Palette.accent
                 LinearGradient(stops: [
                     .init(color: .clear, location: 0.0),
@@ -1995,6 +2010,7 @@ struct iOSDetailView: View {
         let contentMode: ContentMode
 
         @Environment(\.displayScale) private var displayScale
+        @Environment(\.browseRendering) private var rendering
         @State private var image: VXPosterImage?
         @State private var imageRequest: Request?
 
@@ -2015,7 +2031,7 @@ struct iOSDetailView: View {
             GeometryReader { viewport in
                 let request = Request(
                     url: candidateURL,
-                    maxPixel: Self.maxPixel(for: viewport.size, displayScale: displayScale)
+                    maxPixel: rendering.heroPixels(Self.maxPixel(for: viewport.size, displayScale: displayScale))
                 )
                 Group {
                     if let image, imageRequest == request {
@@ -4070,8 +4086,10 @@ struct iOSDetailView: View {
             resumeSuggestion?.isCurrent(for: moviePlaybackMeta) == true) else { return }
         if quickWatchScope == nil { WatchPartyLobby.shared.sources.manualPick(videoID: moviePlaybackMeta.videoId) }
         if quickWatchScope == nil { cancelPendingQuickWatch() }
+        let stationRevision = LiveStationPrivacy.shared.revision
         let route = quickWatchRouteGeneration
         @MainActor func trackerChoiceIsCurrent() -> Bool {
+            guard stationRevision == LiveStationPrivacy.shared.revision else { return false }
             guard let resumeSuggestion else { return true }
             return !Task.isCancelled && presentation == nil && route == quickWatchRouteGeneration
                 && resumeSuggestion.isCurrent(for: moviePlaybackMeta)
@@ -4401,7 +4419,9 @@ struct iOSDetailView: View {
         guard initialTraktNextEpisodeOffer == nil else { return }
         cancelPendingQuickWatch()
         let name = "\(moviePlaybackMeta.name) Trailer"
-        guard let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name) else { return }
+        let stationRevision = LiveStationPrivacy.shared.revision
+        guard let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name),
+              stationRevision == LiveStationPrivacy.shared.revision else { return }
         presentation = .trailerPlayer(url: launch.url, title: launch.title, audioSidecar: launch.audioSidecar)
     }
 
@@ -4446,6 +4466,7 @@ struct iOSDetailView: View {
         if let preparingAttempt, stream.isUsenet { preparation.report(.usenet, for: preparingAttempt) }
         let movieOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)
         let movieAttempt = movieFiles.begin(stream, movie: moviePlaybackMeta.type == "movie", providerBase: movieOrigin?.engineBase)
+        let stationRevision = LiveStationPrivacy.shared.revision
         let movieRoute = quickWatchRouteGeneration
         let permitsUncachedResolution = canResolveMovieWithoutURL(stream)
         let ref: DebridPlaybackRef?
@@ -4491,14 +4512,15 @@ struct iOSDetailView: View {
         var didTransferPlayback = false
         var attemptPrime: Task<Void, Never>?
         defer { if !didTransferPlayback { ref?.nativeUsenetLease?.close(); attemptPrime?.cancel() } }
-        guard partyLaunch?.isCurrent != false,
+        guard stationRevision == LiveStationPrivacy.shared.revision, partyLaunch?.isCurrent != false,
               sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
         let prime = ref == nil
         let pm = moviePlaybackMeta
         // A tapped source-list row / quality pick is an EXPLICIT choice: the player honors it on a
         // start-timeout (retries in place) rather than hopping to a different, lower-quality source.
         @MainActor func movieCurrent() -> Bool {
-            guard let movieOrigin, movieRoute == quickWatchRouteGeneration, presentation == nil,
+            guard stationRevision == LiveStationPrivacy.shared.revision, let movieOrigin,
+                  movieRoute == quickWatchRouteGeneration, presentation == nil,
                   initialContinueWatchingIntent?.isCurrent() != false, partyLaunch?.isCurrent != false else { return false }
             return SourceOrigin.current(for: stream, clicked: movieOrigin, groups: sourceList.groups) != nil
         }
@@ -4558,7 +4580,7 @@ struct iOSDetailView: View {
             moviePlaybackMessage = ServerEditionPlayback.retryMessage
             return
         }
-        guard initialContinueWatchingIntent?.isCurrent() != false,
+        guard stationRevision == LiveStationPrivacy.shared.revision, initialContinueWatchingIntent?.isCurrent() != false,
               let admittedResume = initialResumeGate.admit(
             resumeProposal,
             currentSessionID: TraktAuth.storedSessionID
@@ -4798,6 +4820,7 @@ struct iOSDetailView: View {
             handoffRouteIsCurrent: detailHandoffIsCurrent,
             liveHandoffIsCurrent: { stream, origin in
                 guard presentation == nil,
+                      LiveStationPrivacy.permitsDetail(type: type, id: livePlaybackMeta.libraryId, page: liveChannelPage),
                       SourceOrigin.current(for: stream, clicked: origin, groups: sourceList.groups) != nil else { return false }
                 return liveChannelPage?.admitsPlayback(type: type, id: livePlaybackMeta.libraryId, origin: origin.engineBase,
                     selected: core.metaDetails?.selected?.liveProvider) != false
@@ -4846,6 +4869,7 @@ struct iOSDetailView: View {
         let clicked = liveChannelPage == nil ? nil : sourceOrigin
         let origin = SourceOrigin.current(for: stream, clicked: clicked, groups: sourceList.groups)
         guard clicked == nil || origin != nil,
+              LiveStationPrivacy.permitsDetail(type: type, id: m.id, page: liveChannelPage),
               liveChannelPage?.admitsPlayback(type: type, id: m.id, origin: origin?.engineBase,
                   selected: core.metaDetails?.selected?.liveProvider) != false else { return }
         let boundOrigin = liveChannelPage == nil ? nil : origin
@@ -7409,7 +7433,9 @@ struct iOSEpisodeStreams: View {
         let name = "\(meta.name) Trailer"
         if initialTraktNextEpisodeOffer != nil,
            !episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) { return }
-        guard let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name) else { return }
+        let stationRevision = LiveStationPrivacy.shared.revision
+        guard let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name),
+              stationRevision == LiveStationPrivacy.shared.revision else { return }
         guard presentation == nil,
               episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
         presentation = .trailer(launch)
@@ -7440,6 +7466,7 @@ struct iOSEpisodeStreams: View {
         }
         guard partyLaunch?.isCurrent != false else { return }
         if quickWatchScope == nil { cancelPendingAutoPick() }
+        let stationRevision = LiveStationPrivacy.shared.revision
         let target = shownVideo
         let targetGeneration = episodeTargetGeneration
         guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
@@ -7522,7 +7549,7 @@ struct iOSEpisodeStreams: View {
         defer {
             if !didTransferPlayback { ref?.nativeUsenetLease?.close(); attemptPrime?.cancel() }
         }
-        guard partyLaunch?.isCurrent != false, presentation == nil,
+        guard stationRevision == LiveStationPrivacy.shared.revision, partyLaunch?.isCurrent != false, presentation == nil,
               episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope),
               sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
         guard let playURL = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
@@ -7554,7 +7581,7 @@ struct iOSEpisodeStreams: View {
         let editionIsCurrent = automaticChoice?.isCurrent ?? ServerEditionPlayback.shared.launchAdmission(stream, meta: pm)
         let resumeProposal = await proposedResume(pm, source: stream)
         guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
-        guard partyLaunch?.isCurrent != false, presentation == nil,
+        guard stationRevision == LiveStationPrivacy.shared.revision, partyLaunch?.isCurrent != false, presentation == nil,
               episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
         guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
         guard !Task.isCancelled else { return }
@@ -7575,7 +7602,7 @@ struct iOSEpisodeStreams: View {
         let engineVideoID = EpisodePlaybackIdentity.boundVideoID(
             requestedVideoID: pm.videoId, bindingSucceeded: bindingSucceeded
         )
-        guard partyLaunch?.isCurrent != false, presentation == nil,
+        guard stationRevision == LiveStationPrivacy.shared.revision, partyLaunch?.isCurrent != false, presentation == nil,
               episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
         guard initialContinueWatchingIntent?.isCurrent() != false, offeredPlaybackIsCurrent(pm),
               let admittedResume = initialStartGate.admit(
@@ -7584,7 +7611,8 @@ struct iOSEpisodeStreams: View {
         ) else { return }
         // Playing: the row goes back to a plain source row. A play that could not start keeps Play now.
         guard partyLaunch?.isCurrent != false else { return }
-        guard admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: ref, meta: pm) else { return }
+        guard stationRevision == LiveStationPrivacy.shared.revision,
+              admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: ref, meta: pm) else { return }
         torBoxWait?.played()
         didTransferPlayback = true
         presentation = .player(iOSDetailView.PlayerLaunch(url: playURL, title: name, headers: stream.requestHeaders,
@@ -8365,7 +8393,8 @@ struct iOSEpisodeStreams: View {
                 headers: best.requestHeaders,
                 mode: preparedMode,
                 startAtSeconds: resolvedResume,
-                ownerIdentity: owner
+                ownerIdentity: owner,
+                initialAudioLanguages: PlayerAutomaticCaptionChoice.preparedAudio(pm, episodeAudio: choice.audioLanguage)
             ) {
                 preparedRemux = VortXPreparedRemuxAttachment(
                     handle: handle,

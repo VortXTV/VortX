@@ -46,7 +46,7 @@ registerHooks({ resolve(specifier, context, next) {
   // contract they import) resolve to their .ts source, as do the real controls the timing surface tests mount, the
   // real settings those controls read (which take the automatic timing default from the contract), and the TV
   // remote layer with its own imports, including the router and the link parser it reads.
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|preparedEpisodeVideo|usenetReleaseMemory|playerControls|playbackProblem|webPlaybackInfo|playerBrowseView|playerBrowse|episodeNavigation|episodeShuffle|sourceSearch|streamRanking|archiveSource|desktop|filmOrder|series|vortxLink|playerTiming|scrubFrames|hostedPreview|router|settings|sourceBadges|sourceBadgeColours|themeFile|subtitleCues|subtitleFile|subtitleTiming|tvnav|captionStyle|viewerLocal|savedMoments|playbackSpeed|legacyCaptions|captionRenderer|profiles|store|liveGuide|nativeProfileEvents|watchHistoryDevice|familyPicker|skip|addon|seriesSubtitles|streamSubtitles|seasonSubtitles|seasonSubtitleStore|seasonFilesView|captionReading|readingDictionary)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|liveLocks|trackPreferences|subtitleLanguageFilter|preparedEpisodeVideo|usenetReleaseMemory|playerControls|playbackProblem|webPlaybackInfo|playerBrowseView|playerBrowse|episodeNavigation|episodeShuffle|sourceSearch|streamRanking|archiveSource|desktop|filmOrder|series|vortxLink|playerTiming|scrubFrames|hostedPreview|router|settings|sourceBadges|sourceBadgeColours|themeFile|subtitleCues|subtitleFile|subtitleTiming|tvnav|captionStyle|viewerLocal|savedMoments|playbackSpeed|legacyCaptions|captionRenderer|profiles|store|liveGuide|nativeProfileEvents|watchHistoryDevice|familyPicker|skip|addon|seriesSubtitles|streamSubtitles|seasonSubtitles|seasonSubtitleStore|seasonFilesView|captionReading|readingDictionary)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   return next(specifier, context);
 } });
 class Video extends EventTarget {
@@ -1301,4 +1301,85 @@ test("only the selected direct file passes its scrub target into the player", as
     await player.play("https://media.test/preview.mp4", "Station", { ...options, live: true });
     assert.equal(state.controls.at(-1).ctx.momentSource?.preview, undefined);
   } finally { player.close(); }
+});
+
+test("regional picks use trusted labels, numeric regions and script, while C can switch a different variant", async () => {
+  state.languageOverrides = { audioLang: "pt-BR", subtitleLang: "zh-Hant" };
+  try {
+    await player.play("https://media.invalid/regions.mp4", "Regions");
+    const { video, ctx } = state.controls.at(-1);
+    video.audioTracks = [
+      { enabled: true, language: "pt-PT", label: "Brazilian Portuguese" },
+      { enabled: false, language: "por", label: "Portuguese" },
+      { enabled: false, language: "por", label: "Portuguese (Brazil)" },
+      { enabled: false, language: "pob", label: "Commentary" },
+    ];
+    const caption = (language, label) => ({ kind: "subtitles", language, label, mode: "disabled" });
+    const simple = caption("zh-Hans", "ZH"), traditional = caption("chi-Hant-TW", "ZH");
+    video.textTracks.push(simple, traditional);
+    video.dispatchEvent(new Event("loadedmetadata"));
+    assert.deepEqual(video.audioTracks.map(t => t.enabled), [false, false, true, false]);
+    assert.match(ctx.audioMenu().tracks[2].label, /pt-br/i);
+    assert.deepEqual(video.textTracks.map(t => t.mode), ["disabled", "showing"]);
+    ctx.onSelectSubtitle(simple);
+    assert.equal(pressC(), true);
+    assert.equal(traditional.mode, "showing");
+    assert.equal(pressC(), true);
+    assert.equal(traditional.mode, "disabled");
+    const stale = ctx.audioMenu().tracks[0];
+    video.audioTracks = [{ language: "en", label: "Main", enabled: true }];
+    stale.choose();
+    assert.equal(video.audioTracks[0].enabled, true);
+    state.languageOverrides = { audioLang: "es-419", subtitleLang: "pt-BR" };
+    await player.play("https://media.invalid/new.mp4", "Replacement");
+    const next = state.controls.at(-1).video;
+    next.audioTracks = [{ language: "es", enabled: true }, { language: "spa_419", enabled: false }];
+    next.textTracks.push(caption("pt-PT", ""), caption("por", ""), caption("pob", ""));
+    next.dispatchEvent(new Event("loadedmetadata"));
+    assert.equal(next.audioTracks[1].enabled, true);
+    assert.equal(next.textTracks[2].mode, "showing");
+  } finally { player.close(); delete state.languageOverrides; }
+});
+
+test("Original follows only an explicit main original or the current title's language and leaves unknown defaults alone", async () => {
+  state.languageOverrides = { audioLang: "" };
+  try {
+    for (const [titleTracks, marked, expected] of [
+      [{ original: "fr-CA" }, "", 2], [undefined, "Original", 1], [undefined, "", 0],
+    ]) {
+      await player.play("https://media.invalid/original.mp4", "Original", { titleTracks });
+      const { video, ctx } = state.controls.at(-1);
+      video.audioTracks = [
+        { enabled: true, language: "", label: "" },
+        { enabled: false, language: "ja", label: marked },
+        { enabled: false, language: "fr-CA", label: "French" },
+        { enabled: false, language: "fra-CA", label: "Original commentary" },
+      ];
+      video.dispatchEvent(new Event("loadedmetadata"));
+      assert.equal(video.audioTracks.findIndex(t => t.enabled), expected);
+      assert.equal(ctx.audioMenu().tracks.length, 4);
+      ctx.audioMenu().tracks[3].choose();
+      video.dispatchEvent(new Event("loadedmetadata"));
+      assert.equal(video.audioTracks[3].enabled, true);
+    }
+  } finally { player.close(); delete state.languageOverrides; }
+});
+
+test("a TV without selectable audio or a browser refusing a switch explains its fallback", async () => {
+  state.languageOverrides = { audioLang: "pt-BR" };
+  const root = document.documentElement;
+  try {
+    document.documentElement = { classList: { contains: key => key === "tv" } };
+    await player.play("https://media.invalid/tv.mp4", "TV");
+    const { video, ctx } = state.controls.at(-1);
+    assert.match(ctx.audioMenu().reason, /TV.*source/i);
+    video.audioTracks = [{ language: "en", enabled: true },
+      { language: "pt-BR", get enabled() { return false; }, set enabled(_v) {} }];
+    video.dispatchEvent(new Event("loadedmetadata"));
+    assert.match(ctx.audioMenu().reason, /cannot switch|could not switch/i);
+    assert.equal(video.audioTracks[0].enabled, true);
+    video.audioTracks = [{ language: "pt-BR", enabled: true }];
+    video.dispatchEvent(new Event("loadedmetadata"));
+    assert.match(ctx.audioMenu().reason, /preferred/i);
+  } finally { player.close(); delete state.languageOverrides; document.documentElement = root; }
 });

@@ -67,7 +67,8 @@ private struct HomeGenreTarget: ViewModifier {
 
     var current: Bool {
         let store = HomeCatalogueStore.shared
-        guard store.owner == owner, store.revision == revision, store.layout.genres[row] == filter,
+        guard !source.isLive || !LiveStationPrivacy.restrictsListings,
+              store.owner == owner, store.revision == revision, store.layout.genres[row] == filter,
               !HomeRailPreferences.shared.isHidden(.addonCatalogs), store.layout.visible(row),
               reader.isCurrent(registryGeneration: generation),
               source.isEnabled(disabled: ProfileStore.activeDisabledAddons()),
@@ -98,6 +99,8 @@ struct HomeGenreView: View {
     let isActive: Bool
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var store = HomeCatalogueStore.shared
+    @ObservedObject private var liveProtection = LiveTVPreferences.shared
+    @ObservedObject private var stationPrivacy = LiveStationPrivacy.shared
     @ObservedObject private var profiles = ProfileStore.shared
     @ObservedObject private var rails = HomeRailPreferences.shared
     @ObservedObject private var prefs = CatalogPreferences.shared
@@ -128,6 +131,7 @@ struct HomeGenreView: View {
         .onAppear { appeared = true; refresh() }
         .onDisappear { appeared = false; visit?.results.cancel() }
         .onValueChange(of: scenePhase) { _ in refresh() }
+        .onValueChange(of: liveProtection.protectionRevision) { _ in refresh() }
         .onValueChange(of: isActive) { _ in refresh() }
         .onValueChange(of: prefs.hidden) { _ in refresh() }
         .onValueChange(of: rails.isHidden(.addonCatalogs)) { _ in refresh() }
@@ -172,6 +176,8 @@ private struct HomeGenrePage: View {
     let grid: Bool
     @Environment(\.homeGenreHistory) private var watchHistory
     @ObservedObject private var store = HomeCatalogueStore.shared
+    @ObservedObject private var liveProtection = LiveTVPreferences.shared
+    @ObservedObject private var stationPrivacy = LiveStationPrivacy.shared
     @ObservedObject private var profiles = ProfileStore.shared
     @ObservedObject private var prefs = CatalogPreferences.shared
     @ObservedObject private var rails = HomeRailPreferences.shared
@@ -179,7 +185,7 @@ private struct HomeGenrePage: View {
 
     var body: some View {
         let history = results.items.first.map { LiveTypes.contains($0.type) } == true ? HomeWatchHistory() : watchHistory
-        let cards = history.visible(results.items)
+        let cards = history.visible(results.items.excludingUnboundLive(LiveStationPrivacy.membership, provider: visit.source.stationProvider))
         Group {
             if !visit.current {
                 Text("These catalogues changed. Return to Home and try again.")
@@ -246,7 +252,7 @@ private struct HomeGenrePage: View {
         guard !grid, store.layout.releaseSources.contains(visit.row),
               visit.current, !results.items.isEmpty else { return [:] }
         let page = HomeReleasePage(origin: ObjectIdentifier(results), count: results.items.count) { [visit] in
-            visit.current ? visit.results.items : nil
+            visit.current ? visit.results.items.excludingUnboundLive(LiveStationPrivacy.membership, provider: visit.source.stationProvider) : nil
         }
         return [visit.row: page]
     }
@@ -280,7 +286,7 @@ private struct HomeGenrePage: View {
 
     private func card(_ item: CoreMeta) -> some View {
         NavigationLink {
-            if visit.current {
+            if visit.current, ![item].excludingUnboundLive(LiveStationPrivacy.membership, provider: visit.source.stationProvider).isEmpty {
                 #if os(tvOS)
                 DetailView(type: item.type, id: item.id)
                 #else

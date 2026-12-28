@@ -1,3 +1,4 @@
+import { catalogueArtwork } from "../lib/browsePresentation";
 import { bindPosterOwner } from "../lib/posterOwner";
 import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
@@ -10,6 +11,7 @@ import { bindFamilyPicker } from "./familyPicker";
 import { bindDiscoverFilters } from "./discoverFilters";
 import { guideAddress } from "./discoverGuide";
 import { mountFeatured, posterCard, updatePageAction } from "./board";
+import { LIVE_LOCKS_KEY, liveLocks } from "../lib/liveLocks";
 import { dismissDiscoverPreview, previewAccess, showDiscoverPreview } from "./discoverPreview";
 
 // Discover: browse ONE catalog at a time, matching the app. A featured hero, a content-type switch, the
@@ -57,6 +59,7 @@ interface CatState {
   grid: HTMLElement;
   live: ReturnType<typeof watchLiveCatalogue>;
   filters?: ReturnType<typeof bindDiscoverFilters>;
+  artwork?: ReturnType<typeof catalogueArtwork>;
   started?: boolean;
   token: number;
   canPreview: () => boolean;
@@ -70,11 +73,16 @@ export function disposeDiscover(): void {
   cat = null;
   previous?.filters?.dispose();
   previous?.live.dispose();
+  previous?.artwork?.dispose();
   previous?.controller.abort();
   const picker = document.getElementById("family-picker-slot");
   if (picker) { picker.hidden = true; picker.textContent = ""; }
   dismissDiscoverPreview();
 }
+
+if (typeof window !== "undefined") window.addEventListener?.("storage", ({ key }) => {
+  if (key === LIVE_LOCKS_KEY && cat) disposeDiscover();
+});
 
 /** Render the Discover shell: featured hero + type chips + catalog chips + an empty grid. */
 export function renderDiscoverShell(host: HTMLElement, addons: Addon[], type: string): void {
@@ -146,7 +154,9 @@ async function loadSelectedCatalog(): Promise<void> {
   const live = isLiveType(ref.def.type) && refs.filter(r => catalogKey(r) === curKey).length === 1
     ? addonOrder([ref.addon], "catalog") : null;
   const route = globalThis.location?.hash;
-  const canPreview = previewAccess(ref.addon.transportUrl);
+  const locks = liveLocks();
+  const ownsPreview = previewAccess(ref.addon.transportUrl);
+  const canPreview = () => locks.current() && ownsPreview();
   let observeFamily: ReturnType<typeof bindFamilyPicker>;
   const state: CatState = {
     ref, grid, pages: catalogPages(ref, undefined, {
@@ -166,10 +176,11 @@ async function loadSelectedCatalog(): Promise<void> {
     // checks the original route independently, including changes before the next render.
     canGuide: () => !!live?.addons.includes(ref.addon) && live.current() && order.current() &&
       curType === ref.def.type && catalogKey(ref) === curKey,
-    current: () => token === reqToken && !state.controller.signal.aborted && globalThis.location?.hash === route &&
+    current: () => token === reqToken && locks.current() && !state.controller.signal.aborted && globalThis.location?.hash === route &&
       document.getElementById("discover-grid") === grid && order.current(),
   };
   cat = state;
+  state.artwork = catalogueArtwork(() => gridCurrent(state));
   bindPosterOwner(grid, () => gridCurrent(state));
   const filters = document.getElementById("discover-filters");
   if (filters && order.bound && refs.filter(row => catalogKey(row) === curKey).length === 1) {
@@ -252,7 +263,7 @@ function appendCards(grid: HTMLElement, items: MetaItem[], state: CatState): num
     const card = document.createElement("div");
     card.className = "discover-card";
     card.setAttribute("role", "listitem");
-    card.innerHTML = posterCard(item);
+    card.innerHTML = posterCard(item, undefined, false, false, false, !!state.artwork);
     card.querySelector("a.poster")?.removeAttribute("role");
     const guide = offerGuide ? guideAddress(state.ref, item) : null;
     if (guide || (offer && (item.type === "movie" || item.type === "series") && item.name?.trim() && item.id.trim())) {
@@ -269,6 +280,7 @@ function appendCards(grid: HTMLElement, items: MetaItem[], state: CatState): num
     }
     if (!state.filters || state.filters.add(item, card)) {
       grid.appendChild(card);
+      state.artwork?.track(card);
       count++;
     }
   }

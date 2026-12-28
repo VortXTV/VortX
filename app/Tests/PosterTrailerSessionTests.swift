@@ -45,6 +45,14 @@ struct PlaybackMutationTarget {
     @MainActor static func capture(core: CoreBridge) -> Self { .init(viewer: core.viewer) }
     @MainActor func stillOwnsCurrentContext(core: CoreBridge) -> Bool { viewer == core.viewer }
 }
+@MainActor final class LiveStationPrivacy {
+    static let shared = LiveStationPrivacy()
+    var revision = UUID()
+    static var membership: LiveStationPrivacy { shared }
+    var denied: String?
+    func withholds(_ id: String, from base: String) -> Bool { denied == base }
+}
+
 struct PosterTrailer: Equatable {
     let type, id, title: String
     struct Playback: Identifiable {
@@ -145,6 +153,9 @@ struct PosterTrailerButtonFixture: View {
                        .init(manifest: .init(types: ["series"]), baseUrl: "https://series.invalid"),
                        .init(baseUrl: "http://invalid.invalid")]
         ProfileStore.disabled = ["https://disabled.invalid/manifest.json"]
+        LiveStationPrivacy.shared.denied = permitted.transportUrl
+        precondition(PosterTrailerSession.sources(title).isEmpty)
+        LiveStationPrivacy.shared.denied = nil
         PosterTrailer.lookup = { urls in
             reads += 1
             precondition(urls.map(\.absoluteString) == ["https://meta.invalid/meta/movie/tt1234567.json"])
@@ -190,6 +201,7 @@ struct PosterTrailerButtonFixture: View {
         precondition(!session.unavailable)
         let original = core.addons
         let changes: [@MainActor () -> Void] = [{ core.viewer = UUID() }, { visible = false },
+                                              { LiveStationPrivacy.shared.revision = UUID() },
                                               { core.addons = [] }, { profiles.active?.isKids = true },
                                               { MacPlayerHost.shared.content = AnyView(Text("Another movie")) },
                                               { session.cancel(card: old) }]

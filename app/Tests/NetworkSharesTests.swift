@@ -72,6 +72,10 @@ enum NetworkSharesTests {
         check("ambiguous, forced-only and unlabelled siblings require a deliberate row choice",
               preferred(scriptChoices, "zh") == nil && preferred(scriptChoices, "sr-Latn") == nil &&
               preferred(videos.first?.subtitles ?? [], "en") == nil)
+        check("a hearing preference cannot resolve different unrequested scripts",
+              NetworkSharePolicy.preferredSubtitle(scriptChoices, language: "zh", rejected: [], preferHearing: true) {
+                  String($0.split(separator: "-").first ?? "")
+              } == nil)
         let conflicting = NetworkSharePolicy.visible([movie, entry("Film.S01E01.pt-BR.mkv"), entry("Film.S01E01.pt-BR.srt")])
         check("a tagged second edition stays ambiguous", conflicting.allSatisfy { $0.subtitles.isEmpty })
         for path in ["https://nas.invalid:444/films/Film.S01E01.srt", "http://nas.invalid/films/Film.S01E01.srt",
@@ -408,7 +412,9 @@ enum NetworkSharesTests {
                   shortcut.contains("NetworkShareCaptionSelection.preferred(availableShareCaptions") &&
                   shortcut.contains("selectShareCaption(sibling)") &&
                   player.contains("title: title, lang: choice.language ??") &&
-                  player.contains("NetworkShareCaptionSelection.preferred(siblings"))
+                  shortcut.contains("MoatConsent.contributeAndConsume && VortXSyncManager.shared.isSignedIn") &&
+                  shortcut.contains("sibling: sibling?.language") &&
+                  player.contains("NetworkShareCaptionSelection.preferred(offers.folder, preferences: playbackTrackPreferences)"))
         }
         let mpv = source("Sources/Player/MPVMetalViewController")
         let prepared = mpv.components(separatedBy: "func mountPreparedLocalSubtitle(").last?

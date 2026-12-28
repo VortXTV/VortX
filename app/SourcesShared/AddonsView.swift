@@ -192,7 +192,8 @@ private struct AddonPanelScrollContainer<Content: View>: View {
             return Row(id: .init(digest: digest, occurrence: occurrence), index: index, addon: addon)
         }
         // The existing order schema cannot distinguish two identical installation keys.
-        canMove = ordered.count > 1 && viewer != nil && registryGeneration != nil && core.nativePlaybackTargetIsCurrent(target)
+        canMove = (!LiveStationPrivacy.settingsLocked || !ordered.contains(where: LiveStationPrivacy.isLive))
+            && ordered.count > 1 && viewer != nil && registryGeneration != nil && core.nativePlaybackTargetIsCurrent(target)
             && !profiles.needsPicker && profiles.active?.isKids == false
             && ProfileAddonPreferencesPolicy.unique(ordered.map(\.transportUrl)).count == ordered.count
     }
@@ -211,6 +212,7 @@ private struct AddonPanelScrollContainer<Content: View>: View {
 
     func editTarget(at index: Int, core: CoreBridge, profiles: ProfileStore, revision: Int, signedIn: Bool) -> CoreBridge.NativeAddonEditTarget? {
         guard !sharesMain, isCurrent(at: index, core: core, profiles: profiles, revision: revision, signedIn: signedIn),
+              !LiveStationPrivacy.settingsLocked || !LiveStationPrivacy.isLive(rows[index].addon),
               !rows[index].addon.isProtected, let viewer, let registryGeneration else { return nil }
         return .init(viewer: viewer, generation: registryGeneration)
     }
@@ -259,7 +261,8 @@ private struct AddonPanelScrollContainer<Content: View>: View {
 
     func move(from source: IndexSet, to destination: Int, core: CoreBridge, profiles: ProfileStore,
               revision: Int, signedIn: Bool) {
-        guard canMove, let profileID, let registryGeneration, let first = source.first, let last = source.last,
+        guard canMove, !LiveStationPrivacy.settingsLocked || !rows.contains(where: { LiveStationPrivacy.isLive($0.addon) }),
+              let profileID, let registryGeneration, let first = source.first, let last = source.last,
               rows.indices.contains(last), (0...rows.count).contains(destination),
               isCurrent(at: first, core: core, profiles: profiles, revision: revision, signedIn: signedIn) else { return }
         let urls = rows.map(\.addon.transportUrl)
@@ -272,7 +275,8 @@ private struct AddonPanelScrollContainer<Content: View>: View {
     @discardableResult
     func move(at index: Int, by delta: Int, core: CoreBridge, profiles: ProfileStore,
               revision: Int, signedIn: Bool) -> PendingFocus? {
-        guard canMove, delta == -1 || delta == 1, let profileID, let registryGeneration,
+        guard canMove, !LiveStationPrivacy.settingsLocked || !rows.contains(where: { LiveStationPrivacy.isLive($0.addon) }),
+              delta == -1 || delta == 1, let profileID, let registryGeneration,
               isCurrent(at: index, core: core, profiles: profiles, revision: revision, signedIn: signedIn) else { return nil }
         let urls = rows.map(\.addon.transportUrl)
         guard let moved = AddonReorderMove.move(urls, key: urls[index], by: delta) else { return nil }
@@ -302,6 +306,7 @@ struct AddonsView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
     @ObservedObject private var health = AddonHealthStore.shared
+    @ObservedObject private var liveSettings = LiveTVPreferences.shared
     @State private var newAddonURL = ""
     @State private var installOwner: CoreBridge.NativeAddonEditTarget?
     @State private var installWork: Task<Void, Never>?
@@ -396,7 +401,8 @@ struct AddonsView: View {
                             .vortxCardButton()
                             // Both drag and remote-button reorder go through the same profile boundary:
                             // Main edits account order; a shared profile writes only its personal ranking.
-                            if core.addonsForManagement.count > 1 {
+                            if core.addonsForManagement.count > 1,
+                               !LiveStationPrivacy.settingsLocked || !core.addonsForManagement.contains(where: LiveStationPrivacy.isLive) {
                                 NavigationLink {
                                     #if os(tvOS)
                                     AddonReorderTVView()
@@ -449,7 +455,12 @@ struct AddonsView: View {
                             }
                             let cards = AddonCardOrder(core: core, profiles: profiles, revision: orderObserver.revision)
                             ForEach(cards.rows) { row in
-                                addonRow(row, cards: cards)
+                                if LiveStationPrivacy.settingsLocked && LiveStationPrivacy.isLive(row.addon) {
+                                    Label("Live source changes are locked. Open Live TV settings in Main.", systemImage: "lock")
+                                        .font(Theme.Typography.label)
+                                } else {
+                                    addonRow(row, cards: cards)
+                                }
                             }
                         }
                     }
@@ -465,6 +476,9 @@ struct AddonsView: View {
             #endif
             .task(id: core.addonsForManagement.count) { health.probe(core.addonsForManagement.map(\.transportUrl)) }
             .onValueChange(of: profiles.activeID) { _ in retireAddonViewer() }
+            .onValueChange(of: liveSettings.layoutRevision) { _ in
+                if LiveStationPrivacy.settingsLocked { retireAddonViewer() }
+            }
             .onReceive(profiles.$pickedThisLaunch.dropFirst()) { picked in if !picked { retireAddonViewer() } }
             .onReceive(NotificationCenter.default.publisher(for: LegacyWatchOwnership.sessionDidChange)) { _ in retireAddonViewer() }
             .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)) { _ in retireAddonViewer() }
@@ -885,13 +899,14 @@ struct AddonsView: View {
     }
 
     private func updateVisibility(_ addon: CoreDescriptor, disabled: Bool) {
-        guard visibilityUpdate == nil else { return }
+        guard visibilityUpdate == nil, !LiveStationPrivacy.settingsLocked || !LiveStationPrivacy.isLive(addon) else { return }
         let admission = core.captureNativeProfileActionAdmission()
         let operation = UUID()
         visibilityOperation = operation
         visibilityUpdate = addon.transportUrl
         visibilityMessages[addon.transportUrl] = nil
         Task { @MainActor in
+            guard !LiveStationPrivacy.settingsLocked || !LiveStationPrivacy.isLive(addon) else { return }
             let accepted = await profiles.setAddonDisabledForActive(base: addon.transportUrl,
                 disabled: disabled, admission: admission)
             guard visibilityOperation == operation, profiles.activeID == admission.profileID else { return }

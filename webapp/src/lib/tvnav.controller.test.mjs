@@ -344,3 +344,18 @@ test("controller Back retreats from the shortcut choice before leaving Settings"
   browser.controllerNavigate("back");
   assert.equal(state.route, "home");
 });
+
+test("expanded featured trailer keeps controller focus inside its controls and owns Back", () => {
+  reset();
+  const layer = document.getElementById("main").appendChild(document.createElement("div"));
+  layer.id = "featured-expanded";
+  layer.innerHTML = '<button id="close-preview" data-trailer-back>Back</button><button id="pause-preview">Pause</button>';
+  let closed = 0;
+  layer.querySelector("[data-trailer-back]").addEventListener("click", () => { closed++; });
+  document.getElementById("p2").focus();
+  assert.equal(browser.controllerNavigate("select"), true);
+  assert.equal(focused(), "close-preview");
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.equal(closed, 1);
+  assert.deepEqual(state.calls, []);
+});

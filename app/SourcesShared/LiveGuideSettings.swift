@@ -73,6 +73,7 @@ import UniformTypeIdentifiers
 
 struct LiveGuideSettingsButton: View {
     var model: LiveGuideModel?
+    var approval: LivePINRequest?
     var begin: () -> Void = {}
     @ObservedObject private var feedback = RecommendationFeedback.shared
     @ObservedObject private var live = LiveTVPreferences.shared
@@ -83,8 +84,10 @@ struct LiveGuideSettingsButton: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        if !hidden, feedback.viewer != nil, LiveStationAccess().allowsAlternatives {
+        if !hidden, feedback.viewer != nil, LiveStationAccess().allowsAlternatives,
+           approval?.permits(.settings) ?? !LiveStationPrivacy.settingsLocked {
             Button {
+                guard approval?.permits(.settings) ?? !LiveStationPrivacy.settingsLocked else { return }
                 begin()
                 guard let request = LiveGuideSettingsRequest() else { failed = true; return }
                 editing = request
@@ -94,7 +97,7 @@ struct LiveGuideSettingsButton: View {
             .buttonStyle(ChipButtonStyle(selected: false))
             .focused($focused)
             .sheet(item: $editing, onDismiss: { focused = true }) { request in
-                LiveGuideSettings(request: request, model: model)
+                LiveGuideSettings(request: request, model: model, approval: approval)
             }
             .alert("Couldn’t open guide settings. Open Live TV and try again.", isPresented: $failed) {
                 Button("Done", role: .cancel) {}
@@ -129,13 +132,19 @@ private struct LiveGuideSettings: View {
     private enum Page: Hashable { case main, groups, languages, stations, station, listings, artwork, importText }
     private enum Focus: Hashable { case back, search, item(String) }
 
-    init(request: LiveGuideSettingsRequest, model: LiveGuideModel?) {
+    let approval: LivePINRequest?
+
+    init(request: LiveGuideSettingsRequest, model: LiveGuideModel?, approval: LivePINRequest?) {
+        self.approval = approval
         self.request = request
         self.model = model
         _draft = State(initialValue: request.initial)
     }
 
-    private var allowed: Bool { !hidden && request.current && model?.current() != false }
+    private var allowed: Bool {
+        !hidden && request.current && model?.current() != false &&
+            (approval?.permits(.settings) ?? !LiveStationPrivacy.settingsLocked)
+    }
     private var current: Bool { presented && allowed && phase == .active }
     private var projection: LiveGuideProjection { request.projection(draft) }
 

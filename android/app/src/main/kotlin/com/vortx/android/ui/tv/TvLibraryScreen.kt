@@ -249,6 +249,7 @@ private fun TvLibraryContent(
     val plan = remember(refined, finish, times) { finish.library(refined, times) }
     val shown = plan.items
 
+    val previewFocus = remember(filterScope, result.owner) { TvPreviewFocus() }
     var focusedItem by remember(filterScope) { mutableStateOf<MetaItem?>(null) }
     val heroItem = focusedItem?.let { focused -> shown.firstOrNull { it.id == focused.id && it.type == focused.type } }
         ?: shown.firstOrNull()
@@ -324,7 +325,7 @@ private fun TvLibraryContent(
                     }
                 }
                 TvAmbientHero(enriched, modifier = Modifier.fillMaxWidth().height(heroHeight),
-                    trailerVisible = active && visible)
+                    previewFocus = previewFocus, trailerVisible = active && visible)
             }
             item(key = "library-controls", span = { GridItemSpan(maxLineSpan) }) {
                 TvLibraryControls(
@@ -360,6 +361,7 @@ private fun TvLibraryContent(
     ) { item ->
         TvLibraryPosterCard(
             item = item,
+            modifier = Modifier.previewFocus(previewFocus, item),
             focusRequester = requester.takeIf { searchResultItemKey(item) == target },
             timeLabel = if (finish == FinishWithin.OFF) null else finishLabel(plan.times[item.type to item.id]),
             onClick = { rememberTvCard(item, open = { onItem(item) }) },

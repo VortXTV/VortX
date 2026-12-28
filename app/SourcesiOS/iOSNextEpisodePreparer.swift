@@ -150,7 +150,9 @@ final class iOSNextEpisodePreparer: ObservableObject {
                 generation: request.preparedRemuxGeneration, sourceSignature: signature)
             guard let handle = await AVPlayerEngineController.prepareRemuxTransport(input: url,
                 headers: stream.requestHeaders, mode: remuxMode, startAtSeconds: retained.resume,
-                ownerIdentity: owner) else { return unconfirmed }
+                ownerIdentity: owner,
+                initialAudioLanguages: PlayerAutomaticCaptionChoice.preparedAudio(retained.meta, episodeAudio: choice.audioLanguage)
+            ) else { return unconfirmed }
             attachment = VortXPreparedRemuxAttachment(handle: handle, ownerIdentity: owner)
         }
         guard admitted() else {
@@ -262,7 +264,9 @@ final class iOSNextEpisodePreparer: ObservableObject {
             let owner = VortXPreparedRemuxOwnerIdentity(mediaID: playbackMeta.videoId,
                 generation: request.preparedRemuxGeneration, sourceSignature: signature)
             if let handle = await AVPlayerEngineController.prepareRemuxTransport(input: url, headers: best.requestHeaders,
-                mode: remuxMode, startAtSeconds: resume, ownerIdentity: owner) {
+                mode: remuxMode, startAtSeconds: resume, ownerIdentity: owner,
+                initialAudioLanguages: PlayerAutomaticCaptionChoice.preparedAudio(playbackMeta, episodeAudio: choice.audioLanguage)
+            ) {
                 attachment = VortXPreparedRemuxAttachment(handle: handle, ownerIdentity: owner)
                 // As above, construct/register the owned attachment before checking staleness. Otherwise a
                 // successful handle returned after a profile switch is silently discarded without abandon.

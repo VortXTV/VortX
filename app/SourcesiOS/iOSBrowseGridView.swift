@@ -304,6 +304,7 @@ enum iOSPillMetrics {
 /// miss never latches a blank tile. Mirrors `AsyncImage`'s success/placeholder shape so a caller keeps its
 /// own placeholder (a gradient base, or the service-tile name fallback).
 private struct iOSTileImage<Placeholder: View>: View {
+    @Environment(\.browseRendering) private var rendering
     let url: String?
     var maxPixel: CGFloat = 900
     var contentMode: ContentMode = .fill
@@ -312,6 +313,7 @@ private struct iOSTileImage<Placeholder: View>: View {
 
     private var synchronousCache: VXPosterImage? {
         guard let raw = url, let u = URL(string: raw) else { return nil }
+        let maxPixel = min(self.maxPixel, CGFloat(rendering.posterPixels))
         return PosterImageLoader.cached(u, maxPixel: maxPixel)
     }
 
@@ -323,7 +325,7 @@ private struct iOSTileImage<Placeholder: View>: View {
                 placeholder()
             }
         }
-        .task(id: url) { await load() }
+        .task(id: [url ?? "", String(rendering.posterPixels)]) { await load() }
     }
 
     private func imageView(_ img: VXPosterImage) -> Image {
@@ -336,7 +338,10 @@ private struct iOSTileImage<Placeholder: View>: View {
 
     private func load() async {
         image = nil   // clear so a recycled tile with a changed URL never shows stale art; warm cells repaint from synchronousCache
-        if let img = await PosterImageLoader.load(url, maxPixel: maxPixel) { image = img }
+        if let cached = synchronousCache { image = cached; return }
+        guard await rendering.readyForArtwork() else { return }
+        let maxPixel = min(self.maxPixel, CGFloat(rendering.posterPixels))
+        if let img = await PosterImageLoader.load(url, maxPixel: maxPixel), !Task.isCancelled { image = img }
     }
 }
 

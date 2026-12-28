@@ -12,7 +12,7 @@ from pathlib import Path
 source = Path('app/SourcesShared/CoreModels.swift').read_text()
 with Path(sys.argv[1]).open('w') as out:
     print('import Foundation', file=out)
-    for marker in ['struct CoreMetaItem:', 'struct CoreMetaBehaviorHints:', 'struct CoreLink:',
+    for marker in ['enum LiveTypes {', 'struct CoreMetaItem:', 'struct CoreMetaBehaviorHints:', 'struct CoreLink:',
                    'struct PlayerLoadToken:', 'struct PlayerLoadProvenanceState:', 'struct CoreVideo:', 'extension Array where Element == CoreVideo {',
                    'extension ISO8601DateFormatter {', 'enum EpisodePlaybackIdentity {', 'struct CoreStream:',
                    'struct CoreStreamBehaviorHints:', 'struct CoreProxyHeaders:', 'extension CoreStream {']:

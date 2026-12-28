@@ -275,9 +275,11 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         }
     }
 
+    internal val liveLocks by lazy { com.vortx.android.iptv.LiveLockStore(noBackupFilesDir) }
     private val nativeRepository: NativeCatalogRepository by lazy { NativeCatalogRepository(AndroidNativePlaybackResolver(this), nativeAccounts.changes.map { Unit },
         { check(syncManager?.signOut() == true) { "Account sign-out could not be stored securely" } },
         filmOrders = { filmOrders },
+        liveLocks = liveLocks,
         captureReclaimAdmission = { session, owner ->
             syncManager?.let { manager -> com.vortx.android.engine.captureNativeReclaimAdmission(nativeAccounts, session, owner,
                 { if (syncManager === manager) manager.sessionOwnerSnapshot() else com.vortx.android.sync.SessionOwnerSnapshot.UnknownOrUnavailable(0) },

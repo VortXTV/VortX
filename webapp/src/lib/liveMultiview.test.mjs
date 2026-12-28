@@ -1218,3 +1218,22 @@ test("an unsuccessful later catalogue page can withdraw a previously available c
   }
   assert.equal(reads.length, 0);
 });
+
+test("Multiview reads only the projected station under a lock and retires it on a lock change", async () => {
+  const { liveLocks, LIVE_LOCKS_KEY } = await import("./liveLocks.ts");
+  const { channelsFrom } = await import("./liveGuide.ts");
+  const [first] = channelsFrom([{ addonBase: addon.transportUrl, items: metas }]);
+  const edit = liveLocks().editor(addon.transportUrl, "a".repeat(64), () => true);
+  edit.toggle(first);
+  assert.equal(edit.review()(), true);
+  await open();
+  click(pane(0));
+  assert.ok(!all(act("play")).some(button => button.textContent.includes("Arena")));
+  await play(0, "Books");
+  assert.deepEqual(reads.map(r => r.id), ["b"]);
+  assert.equal(calls.length, 1);
+  saved.delete(LIVE_LOCKS_KEY);
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: LIVE_LOCKS_KEY }));
+  assert.equal(find(modal), null);
+  assert.equal(players[0].destroyed, true);
+});

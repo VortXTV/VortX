@@ -1013,6 +1013,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
     // Configured immediately before loadFile and consumed even on rejection.
     var nextVideoRemuxInput: NextVideoInput?
+    /// Supplied by this surface for one proposed load only. An unrelated load cannot inherit it.
+    var nextAudioLanguages: [String]?
     private var mountedNextVideo: NextVideoInput?
 
     /// Set by the presenting surface before the first load and retained across item replacements.
@@ -1493,10 +1495,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         mode: VortXPreparedRemuxMode,
         startAtSeconds: Double = 0,
         ownerIdentity: VortXPreparedRemuxOwnerIdentity,
+        initialAudioLanguages: [String]? = nil,
         selectedAudioStreamIndex: Int? = nil
     ) async -> VortXPreparedRemuxHandle? {
         guard VortXRemuxHLSServer.deliveryEnabled else { return nil }
-        let preferences = TrackPreferences.current
+        let preferences = TrackPreferences.current.withInitialAudio(initialAudioLanguages)
         let normalized = VortXEngineProtocol.normalizedAudioSelectionPreferences(
             preferredLanguages: preferences.audioLanguages,
             rejectTerms: preferences.rejectTerms)
@@ -1547,6 +1550,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     @discardableResult
     func loadFile(_ url: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
                   reusing loadToken: PlayerLoadToken?) -> PlayerLoadToken {
+        let initialAudioLanguages = nextAudioLanguages
+        nextAudioLanguages = nil
         // Even a declined multipart request retires work for the previous load.
         retireSubtitleContributionLoad()
         retireSubtitleAlignment(cause: .successor)
@@ -1589,7 +1594,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         let isIntentRemount = pendingPlaybackIntent != nil
             && (loadToken != nil || carriesOwnedRecoveryIntent)
         if !isIntentRemount {
-            let preferences = TrackPreferences.current
+            let preferences = TrackPreferences.current.withInitialAudio(initialAudioLanguages)
             if let normalized = VortXEngineProtocol.normalizedAudioSelectionPreferences(
                 preferredLanguages: preferences.audioLanguages,
                 rejectTerms: preferences.rejectTerms
@@ -7096,7 +7101,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         return group.options.enumerated().map { idx, opt in
             MPVTrack(id: idx, type: type, title: opt.displayName,
                      lang: opt.extendedLanguageTag ?? "", selected: flags[idx],
-                     forced: opt.hasMediaCharacteristic(.containsOnlyForcedSubtitles))
+                     forced: opt.hasMediaCharacteristic(.containsOnlyForcedSubtitles),
+                     unavailableReason: opt.isPlayable ? nil : String(localized: "This track cannot play on this device."),
+                     hearingImpaired: opt.hasMediaCharacteristic(.describesMusicAndSoundForAccessibility)
+                        || opt.hasMediaCharacteristic(.transcribesSpokenDialogForAccessibility),
+                     original: opt.hasMediaCharacteristic(.isOriginalContent))
         }
     }
 

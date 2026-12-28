@@ -183,7 +183,7 @@ function retireNativeRecommendations(scope: string, roster: Profile[]) {
   const session = sessionOwner().session;
   const keep = new Set(roster.flatMap(row => row.recommendationSlot
     ? [row.recommendationSlot, nativeOfflineKey(row.recommendationSlot, session), row.recommendationSlot + ".choices", row.recommendationSlot + ".advisories", row.recommendationSlot + ".post-play", row.recommendationSlot + ".shortlist",
-      row.recommendationSlot + ".up-next", row.recommendationSlot + ".cinema-intro", row.recommendationSlot + ".draws", row.recommendationSlot + ".posters", row.recommendationSlot + ".reading", row.recommendationSlot + ".scenes", nativeAgendaKey(row.recommendationSlot), nativeAgendaKey(row.recommendationSlot) + ".guide", nativeAgendaKey(row.recommendationSlot) + ".recordings", ...shortcutModes(row.recommendationSlot + ".shortcuts")] : []));
+      row.recommendationSlot + ".up-next", row.recommendationSlot + ".cinema-intro", row.recommendationSlot + ".draws", row.recommendationSlot + ".tracks", row.recommendationSlot + ".posters", row.recommendationSlot + ".reading", row.recommendationSlot + ".scenes", nativeAgendaKey(row.recommendationSlot), nativeAgendaKey(row.recommendationSlot) + ".guide", nativeAgendaKey(row.recommendationSlot) + ".recordings", ...shortcutModes(row.recommendationSlot + ".shortcuts")] : []));
   try {
     for (let index = localStorage.length - 1; index >= 0; index--) {
       const key = localStorage.key(index);
@@ -453,7 +453,7 @@ export function localGlossaryKey(account: string | undefined, id: string) {
 
 function preferenceKeys(account: string, id: string, owner: boolean): string[] {
   const slot = [account, id, null, owner ? "captions" : "captions." + id];
-  const keys = ["home.hidden", "playback-choices", "advisories", "up-next", "cinema-intro", "player-posters", "scene-care", "post-play", "source-shortlist"].map(name =>
+  const keys = ["home.hidden", "playback-choices", "advisories", "up-next", "cinema-intro", "player-posters", "scene-care", "post-play", "source-shortlist", "track-preferences"].map(name =>
     "vortx.web." + name + "." + canonicalJSONHashSync(slot, name + "-v1"));
   return [...keys, keys[0] + ".draws", localAgendaKey(id, account, owner), localAgendaKey(id, account, owner) + ".guide", localAgendaKey(id, account, owner) + ".recordings", localGlossaryKey(account, id), ...movieCountKeys(account, id), ...localShortcutKeys(slot)];
 }
@@ -464,7 +464,7 @@ export function localRecommendationSlot(id: string): string | null {
     return key && !failedRetirements.has(key) && !failedRetirements.has(key + ".choices") && !failedRetirements.has(key + ".reading") &&
       !failedRetirements.has(key + ".up-next") && !failedRetirements.has(key + ".cinema-intro") && !failedRetirements.has(key + ".scenes") && !failedRetirements.has(key + ".advisories") && !failedRetirements.has(key + ".draws") &&
       !failedRetirements.has(key + ".posters") && !failedRetirements.has(key + ".post-play") &&
-      !failedRetirements.has(key + ".shortlist") && !failedRetirements.has(nativeAgendaKey(key)) &&
+      !failedRetirements.has(key + ".tracks") && !failedRetirements.has(key + ".shortlist") && !failedRetirements.has(nativeAgendaKey(key)) &&
       !failedRetirements.has(nativeAgendaKey(key) + ".guide") && !failedRetirements.has(nativeAgendaKey(key) + ".recordings") &&
       !shortcutModes(key + ".shortcuts").some(mode => failedRetirements.has(mode)) ? key : null;
   }
@@ -729,6 +729,10 @@ function forgetLocalPlayback(id: string): void {
     try { localStorage.removeItem(skipKey); } catch { /* Continue with the saved moments. */ }
     if (!owns()) return;
     try { localStorage.removeItem("vortx.web.player-posters." + canonicalJSONHashSync(slot, "player-posters-v1")); } catch { /* Continue. */ }
+    if (!owns()) return;
+    const tracks = "vortx.web.track-preferences." + canonicalJSONHashSync(slot, "track-preferences-v1");
+    try { localStorage.removeItem(tracks); }
+    catch { if (owns()) try { localStorage.setItem(tracks, "{}"); } catch { /* Storage unavailable. */ } }
     const layout = "vortx.web.settings-order." + canonicalJSONHashSync(slot, "settings-order-v1");
     if (!owns()) return;
     try { localStorage.removeItem(layout); } catch { /* Continue with the remaining preferences. */ }

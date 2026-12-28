@@ -265,6 +265,7 @@ struct VortXiOSApp: App {
                 // sheet. See MacRootProfileCoverOverlay / MacProfileCoverHost in PlatformModifiers.
                 .modifier(MacRootProfileCoverOverlay())
                 #endif
+                .modifier(BrowseAppearanceRoot())
                 .environmentObject(account)
                 .environmentObject(core)
                 .environmentObject(ThemeManager.shared)

@@ -55,6 +55,21 @@ struct LiveGuideChannel: Identifiable, Hashable, Sendable, CustomStringConvertib
         return channel
     }
 
+    /// The same source can relabel a station from TV to channel or sports. A
+    /// restriction follows that source's exact ID even if the playback route changes.
+    var lockKey: String { Self.lockKey(base: addonBase, id: id) }
+
+    static func lockKey(base: String, id: String) -> String {
+        "station." + digest("\(base.utf16.count):\(base)\(id)")
+    }
+
+    /// A provider-free favourite or lookup cannot distinguish an absent protected peer.
+    func requiringProvider() -> Self {
+        var value = self
+        value.legacyKey = nil
+        return value
+    }
+
     /// Mixed Live rails also carry sports, events and on-demand titles.
     var isLinearStation: Bool {
         Self.isLinearType(type)

@@ -658,6 +658,7 @@ final class LiveTVPreferences: ObservableObject {
     static let profileKeyPrefixes = [favouritesKey, recentsKey, remindersKey, numbersKey, layoutKey].map { $0 + "." }
 
     @Published private(set) var layoutRevision = UUID()
+    @Published private(set) var protectionRevision = UUID()
     @Published private(set) var alternativeRevision = UUID()
     @Published private(set) var agendaRevision = UUID()
     @Published private(set) var guideRevision = UUID()
@@ -1157,5 +1158,138 @@ extension LiveTVPreferences {
         guard guideRecord(for: scope, current: current) == next else { return false }
         guideRevision = UUID()
         return true
+    }
+}
+
+/// A device policy for one signed-in account. A group also withholds its stations on
+/// other rails, including the members seen at the time of the edit. Neither resetting a
+/// viewer's layout nor changing profiles removes these restrictions.
+struct LiveStationProtection: Codable, Equatable {
+    struct Playlist: Codable, Equatable {
+        var groups: [String: Set<String>] = [:]
+        var channels: Set<String> = []
+        var empty: Bool { groups.isEmpty && channels.isEmpty }
+    }
+
+    var settingsLocked = false
+    var playlists: [String: Playlist] = [:]
+    var restrictsListings: Bool { !playlists.isEmpty }
+
+    /// Keep an opaque, PIN-protected way to clear rules for an unloaded or removed source.
+    func editorSources(available: [String]) -> [String] {
+        var seen = Set<String>()
+        return (available + playlists.keys.sorted()).filter { seen.insert($0).inserted }
+    }
+
+    fileprivate var valid: Bool {
+        func station(_ key: String) -> Bool {
+            key.hasPrefix("station.") && LiveChannelLayout.digest(String(key.dropFirst(8)))
+        }
+        return playlists.allSatisfy { key, value in
+            LiveChannelLayout.digest(key) && !value.empty && value.channels.allSatisfy(station) &&
+                value.groups.allSatisfy { group, keys in
+                    group.hasPrefix("rail.") && LiveChannelLayout.digest(String(group.dropFirst(5))) &&
+                        !keys.isEmpty && keys.allSatisfy(station)
+                }
+        }
+    }
+}
+
+extension LiveTVPreferences {
+    /// The device-only prefix is excluded from settings import, backup and sync. An
+    /// unavailable or damaged record cannot be interpreted as permission to show Live.
+    func protection(owner: String) -> LiveStationProtection? {
+        guard LiveChannelLayout.digest(owner) else { return nil }
+        let slot = "vortx.live.protection.v1." + owner
+        guard let bytes = storage.data(forKey: slot) else {
+            return storage.containsValue(forKey: slot) ? nil : .init()
+        }
+        guard bytes.count <= 900_000,
+              let value = try? JSONDecoder().decode(LiveStationProtection.self, from: bytes),
+              value.valid else { return nil }
+        return value
+    }
+
+    func saveProtection(_ next: LiveStationProtection, replacing previous: LiveStationProtection?,
+                        owner: String, current: () -> Bool) -> Bool {
+        let slot = "vortx.live.protection.v1." + owner
+        let revision = protectionRevision
+        guard LiveChannelLayout.digest(owner), current(), next.valid,
+              let bytes = try? LiveTVJSON.encoder().encode(next), bytes.count <= 900_000 else { return false }
+        let prior = storage.data(forKey: slot)
+        let hadValue = storage.containsValue(forKey: slot)
+        guard protection(owner: owner) == previous, current(), revision == protectionRevision else { return false }
+        guard next != previous else { return true }
+        let attempted = next == LiveStationProtection() ? nil : bytes
+        storage.setData(attempted, forKey: slot)
+        let confirmed = protection(owner: owner) == next && current() && revision == protectionRevision
+        // A synchronous observer may retire the grant during storage. Roll back only
+        // our attempted value, preserving newer edits and even damaged original bytes.
+        if !confirmed, revision == protectionRevision, storage.data(forKey: slot) == attempted,
+           storage.containsValue(forKey: slot) == (attempted != nil) {
+            storage.setData(prior ?? (hadValue ? Data() : nil), forKey: slot)
+        }
+        pendingVisit = nil
+        protectionRevision = UUID()
+        layoutRevision = UUID()
+        return confirmed
+    }
+}
+
+/// One shared retry budget per owner, independent of the number of sheets or windows.
+struct LivePINAttempts {
+    private var failures = 0
+    private(set) var retryAt: TimeInterval = 0
+
+    mutating func verify(at now: TimeInterval, matches: () -> Bool) -> Bool {
+        guard now.isFinite, now >= retryAt else { return false }
+        if matches() {
+            failures = 0
+            return true
+        }
+        failures += 1
+        if failures == 3 {
+            retryAt = now + 30
+            failures = 0
+        }
+        return false
+    }
+}
+
+/// One presentation only. A successful check is never a viewing entitlement. Closing
+/// the page or leaving the foreground invalidates every retained copy of this request.
+@MainActor final class LivePINSession {
+    enum Route: Equatable { case playlist(String), settings }
+    struct Context: Equatable {
+        var owner: String
+        var viewer: UUID
+        var registry: UUID
+        var lifetime: UUID
+        var revision: UUID
+        var route: Route
+    }
+
+    private let context: Context
+    private let opened: TimeInterval
+    private var approved: TimeInterval?
+    private var revoked = false
+
+    init(context: Context, now: TimeInterval) {
+        self.context = context
+        opened = now
+    }
+
+    func revoke() { revoked = true }
+
+    func verify(_ current: Context?, now: TimeInterval, matches: () -> Bool) -> Bool {
+        guard !revoked, approved == nil, current == context, now >= opened, now < opened + 120,
+              matches(), !revoked else { return false }
+        approved = now
+        return true
+    }
+
+    func permits(_ current: Context?, now: TimeInterval) -> Bool {
+        guard !revoked, current == context, let approved else { return false }
+        return now >= approved && now < approved + 120
     }
 }

@@ -70,6 +70,7 @@ struct HomeView: View {
     @State private var liveStation: LiveStationChoice?
     @State private var continueWatchingRequestID: UUID?
     @State private var resumeHoardTask: Task<Void, Never>?
+    @Environment(\.browseRendering) private var rendering
     @AppStorage("stremiox.autoplayTrailers") private var autoplayTrailers = true
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared   // #105: rails vs poster-wall Home layout
     @ReducedMotion private var reduceMotion
@@ -290,7 +291,9 @@ struct HomeView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .ignoresSafeArea()   // absolute top-left, clear of the hero title below
             }
+            .trailerExpandControl()
             .trailerIdleScope()
+            .environment(\.homeTrailerFocus, focusModels.liveFocus)
             .background(Theme.Palette.canvas.ignoresSafeArea())
             .background(TVTabStackAnchor(tab: 0))
             .navigationDestination(for: XperienceHomeRoute.self) { _ in
@@ -334,7 +337,6 @@ struct HomeView: View {
         homeShell
         .onAppear {
             core.refreshHomeCatalogueDemand()
-            configureMetaSources()
             if isActive, scenePhase == .active { HomeContinueWatchingSelection.refreshCurrent(core: core, profiles: profiles) }
             seed()
             refreshTopPicks()
@@ -441,7 +443,7 @@ struct HomeView: View {
         // non-secret account-boundary generation is published by StremioAccount and is the refresh edge
         // for that replacement; CoreBridge rotates its settled binding before a history receipt is accepted.
         .onReceive(account.$credentialBoundaryGeneration) { _ in refreshTopPicks() }
-        .onChange(of: core.addons.count) { configureMetaSources(); refreshReleaseCalendar() }
+        .onChange(of: core.addons.count) { refreshReleaseCalendar() }
         // Trakt disconnect: drop the watchlist rail immediately rather than waiting for the refresh window.
         .onReceive(NotificationCenter.default.publisher(for: TraktRailsModel.disconnectedNote)) { _ in traktRails.clear() }
         // SIMKL disconnect: same contract as Trakt above, drop the plan-to-watch rail now.
@@ -593,12 +595,6 @@ struct HomeView: View {
         releaseCalendar.refreshUpcoming(core: core, account: account, profiles: profiles)
     }
 
-    /// The hero enrichment asks the user's own meta add-ons, so every id scheme resolves.
-    private func configureMetaSources() {
-        let metaUrls = core.addons.filter(\.providesMeta).map(\.transportUrl)
-        heroTrailer.configureMetaSources(transportUrls: metaUrls)
-    }
-
     private var canSeedHero: Bool { engineOpen && scenePhase == .active && !profiles.needsPicker }
 
     private var localHeroHistory: [CoreCWItem] {
@@ -616,7 +612,7 @@ struct HomeView: View {
 
     private func seed() {
         seedHeroIfEmpty()
-        focusModel.warm(localHeroHistory.map(\.focusedHero))
+        if !rendering.lightweight { focusModel.warm(localHeroHistory.map(\.focusedHero)) }
         // Mirror Continue Watching onto the tvOS Home screen's Top Shelf. Hooked HERE because `seed()`
         // is already the point every input the shelf cares about converges on: it runs on appear and on
         // each of the Continue Watching / overlay-profile-history / active-profile changes, so the shelf
@@ -971,11 +967,13 @@ private struct TopShelfHandoff: ViewModifier {
 @MainActor final class HomeFocusModels: ObservableObject {
     let focus = FocusedItemModel()
     let trailer = HomeHeroTrailerModel()
+    let liveFocus = TrailerFocus()
 
     init() {
-        // Drive the focus-settled hero trailer (#44): every hero change re-arms the 3s debounce and tears
+        // Drive the focus-settled hero trailer (#44): every hero change re-arms the focus debounce and tears
         // down the current trailer, so scrolling catalog-to-catalog never loads a clip.
         focus.onHeroIDChange = { [weak trailer] hero in trailer?.focusChanged(to: hero) }
+        liveFocus.onChange = { [weak trailer] title in trailer?.updateFocus(title) }
     }
 }
 
@@ -984,6 +982,8 @@ private struct TopShelfHandoff: ViewModifier {
 private struct HomeHeroTrailerLayer: View {
     @Environment(\.ambientShowing) private var ambientShowing
     @ObservedObject var model: HomeHeroTrailerModel
+    @ObservedObject private var stationPrivacy = LiveStationPrivacy.shared
+    @AppStorage(BrowseRendering.delayKey) private var delay = "auto"
     @EnvironmentObject private var presenter: PlayerPresenter
     let enabled: Bool
 
@@ -993,17 +993,21 @@ private struct HomeHeroTrailerLayer: View {
 
     var body: some View {
         ZStack {
-            if let presentation, let hero = model.settledHero(for: presentation) {
+            if let presentation, let hero = model.settledHero(for: presentation), model.sourceStillCurrent() {
                 TrailerAutoplayView(metaID: hero.id, type: hero.type, fetchDefault: {
                     await model.fetchTrailer(for: hero, generation: presentation)
+                }, stillFocused: {
+                    model.settledHero(for: presentation) == hero && model.sourceStillCurrent()
                 })
                 .id(presentation)
                 .ignoresSafeArea()
             }
         }
         .onChange(of: presentation, initial: true) { _, generation in
+            model.updateTiming(TrailerTiming(delay))
             model.updatePresentation(presenter, generation: generation)
         }
+        .onChange(of: delay) { _, choice in model.updateTiming(TrailerTiming(choice)) }
         .onDisappear { model.updatePresentation(presenter, generation: nil) }
     }
 }
@@ -1012,24 +1016,39 @@ private struct HomeHeroTrailerLayer: View {
     /// The settled item owns the entire preview, including the metadata lookup.
     @Published private var settled: FocusedHero?
 
-    /// Seconds focus must rest on one item before its trailer loads, so flicking past catalogs never loads.
-    private static let settleDelay: Duration = .seconds(3)
+    private var liveFocus: TrailerFocus.Title?
+    private var timing = TrailerTiming("auto")
+    private let clock: any Clock<Duration>
+
+    init(clock: any Clock<Duration> = ContinuousClock()) {
+        self.clock = clock
+    }
+
+    func updateTiming(_ choice: TrailerTiming) {
+        guard timing != choice else { return }
+        timing = choice
+        restartPreview()
+    }
+
+    func updateFocus(_ title: TrailerFocus.Title?) {
+        guard liveFocus != title else { return }
+        liveFocus = title
+        restartPreview()
+    }
 
     private var pending: Task<Void, Never>?
     private var focusedHero: FocusedHero?
     private weak var presenter: PlayerPresenter?
     private var presentationGeneration: UUID?
-    /// Base URLs of the user's meta-serving add-ons (set by HomeView via `configureMetaSources`), walked to
-    /// resolve the focused item's meta the same way `FocusedItemModel` enriches the backdrop.
-    private var metaSourceBases: [String] = []
+    private var resolvedSources: (title: PosterTrailer, endpoints: [URL], revision: UUID)?
 
-    func configureMetaSources(transportUrls: [String]) {
-        metaSourceBases = transportUrls.map { url in
-            url.hasSuffix("manifest.json") ? String(url.dropLast("manifest.json".count)) : url
-        }
+    func sourceStillCurrent() -> Bool {
+        guard let resolvedSources else { return true }
+        return resolvedSources.revision == LiveStationPrivacy.shared.revision &&
+            PosterTrailerSession.sources(resolvedSources.title) == resolvedSources.endpoints
     }
 
-    /// Focus settled on (or moved to) an item. Tear down any current trailer immediately, then arm the 3s
+    /// Focus settled on (or moved to) an item. Tear down any current trailer immediately, then arm the
     /// settle timer; if focus moves again before it fires the timer is cancelled, so no request is made.
     /// `hero == nil` (focus left the rails) just tears down.
     func focusChanged(to hero: FocusedHero?) {
@@ -1052,92 +1071,55 @@ private struct HomeHeroTrailerLayer: View {
     }
 
     private func restartPreview() {
+        resolvedSources = nil
         pending?.cancel()
         pending = nil
         if settled != nil { settled = nil }
         guard let hero = focusedHero, let generation = presentationGeneration,
               mayResolve(hero, generation: generation) else { return }
-        pending = Task { [weak self] in
-            try? await Task.sleep(for: Self.settleDelay)
+        let delay = timing.beforeRequest(homeTV: true)
+        pending = Task { [weak self, clock] in
+            do { try await clock.sleep(for: delay) } catch { return }
             guard let self, self.mayResolve(hero, generation: generation) else { return }
             self.settled = hero
         }
     }
 
     private func mayResolve(_ hero: FocusedHero, generation: UUID) -> Bool {
-        !Task.isCancelled && focusedHero?.id == hero.id && focusedHero?.type == hero.type &&
+        !Task.isCancelled && liveFocus == .init(id: hero.id, type: hero.type) &&
+            focusedHero?.id == hero.id && focusedHero?.type == hero.type &&
             presentationGeneration == generation &&
             presenter?.request == nil && presenter?.requestGeneration == generation
     }
 
-    /// Walk Cinemeta (for tt ids) + every installed meta add-on for this item's meta, building a
-    /// `TrailerRequest` from the first response that carries a trailer. Mirrors `FocusedItemModel`'s
-    /// enrichment fetch (short timeout, cache-first), so it is cheap and never blocks.
+    /// Use the same live registry and title admission as the explicit poster action. An IMDb id
+    /// alone grants no provider access. Preserve the Home cache policy and stop at the first match.
     func fetchTrailer(for hero: FocusedHero, generation: UUID) async -> TrailerRequest? {
-        var bases = metaSourceBases
-        if hero.id.hasPrefix("tt") { bases.insert("https://v3-cinemeta.strem.io/", at: 0) }
-        let candidates = bases.compactMap { URL(string: "\($0)meta/\(hero.type)/\(hero.id).json") }
-        let imdbID = hero.id.hasPrefix("tt") ? hero.id : nil
-        for url in candidates {
-            guard mayResolve(hero, generation: generation) else { return nil }
+        struct Response: Decodable { let meta: CoreMetaItem? }
+        guard let title = PosterTrailer(type: hero.type, id: hero.id, title: hero.title) else { return nil }
+        let owner = PlaybackMutationTarget.capture(core: .shared)
+        let sources = PosterTrailerSession.sources(title)
+        let revision = LiveStationPrivacy.shared.revision
+        func current() -> Bool {
+            revision == LiveStationPrivacy.shared.revision && mayResolve(hero, generation: generation) && owner.stillOwnsCurrentContext(core: .shared)
+                && PosterTrailerSession.permitted(.shared) && PosterTrailerSession.sources(title) == sources
+        }
+        for url in sources {
+            guard current() else { return nil }
             var request = URLRequest(url: url)
             request.timeoutInterval = 6
             request.cachePolicy = .returnCacheDataElseLoad
             guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  mayResolve(hero, generation: generation),
-                  (response as? HTTPURLResponse)?.statusCode == 200,
-                  let decoded = try? JSONDecoder().decode(TrailerMetaResponse.self, from: data),
-                  let meta = decoded.meta else { continue }
-            if var trailer = meta.trailerRequest(title: hero.title) {
-                // Attach the hero's id / type / year for any downstream keying; the ambient in-hero clip now
-                // plays the meta's own YouTube trailer through the `/yt` native resolver (via `playableURL` ->
-                // `nativeFullTrailerURL`), the SAME path the full Trailer button uses. The retired R2 `/clip`
-                // pool no longer factors in, so a trailer with no direct stream and no YouTube id resolves to
-                // nil and the still backdrop stays (fail-soft).
-                trailer.imdbID = imdbID
-                trailer.mediaType = hero.type
-                trailer.year = meta.year
-                return trailer
-            }
+                  current(), response.url == url, (response as? HTTPURLResponse)?.statusCode == 200,
+                  let meta = (try? JSONDecoder().decode(Response.self, from: data))?.meta,
+                  meta.type == title.type, meta.id == title.id, !meta.indicatesLive,
+                  LiveStationPrivacy.permitsPreview(meta, endpoint: url),
+                  let trailer = TrailerRequest.from(meta: meta) else { continue }
+            resolvedSources = (title, sources, revision)
+            return trailer
         }
-        // No add-on-listed trailer (or no meta at all, e.g. a hub title Cinemeta doesn't know): with the R2
-        // `/clip` pool retired there is no id-only ambient source, so `playableURL` would resolve to nil and
-        // the hero keeps its still backdrop + Ken Burns. Return nil rather than a trailer-less request.
         return nil
     }
-}
-
-/// The add-on meta response, narrowed to the trailer fields (parity with `TrailerRequest.from(meta:)` over
-/// the same shape the engine decodes into `CoreMetaItem`).
-private struct TrailerMetaResponse: Decodable {
-    struct Link: Decodable { let name: String; let category: String; let url: String? }
-    struct Meta: Decodable {
-        let trailerStreams: [CoreStream.Trailer]?
-        let links: [Link]?
-        let releaseInfo: String?
-
-        /// 4-digit release year from releaseInfo ("2024", "2024-2025", "2024-"): the /clip resolver's
-        /// title+year disambiguator for heroes without an imdb id. Nil when not parseable.
-        var year: String? {
-            let yr = (releaseInfo?.prefix(4)).map(String.init)
-            return (yr?.count == 4 && yr?.allSatisfy(\.isNumber) == true) ? yr : nil
-        }
-
-        /// Build a `TrailerRequest`: prefer a direct (non-YouTube) trailer stream, else a YouTube id from
-        /// `trailerStreams` or a "Trailer" link. Nil when neither exists (so the still art stays).
-        func trailerRequest(title: String) -> TrailerRequest? {
-            let direct = (trailerStreams ?? [])
-                .compactMap { $0.ytId == nil ? $0.url : nil }
-                .compactMap { URL(string: $0) }
-                .first
-            let yt = (trailerStreams ?? []).compactMap(\.ytId).first { !$0.isEmpty }
-                ?? (links ?? []).first { $0.category.caseInsensitiveCompare("Trailer") == .orderedSame }?
-                    .url.flatMap(CoreMetaItem.youTubeID(from:))
-            guard direct != nil || yt != nil else { return nil }
-            return TrailerRequest(title: title, youTubeID: yt, directURL: direct)
-        }
-    }
-    let meta: Meta?
 }
 
 /// Eyebrow kicker + section title, the shared header for every rail.

@@ -128,6 +128,16 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Year
 import java.util.concurrent.atomic.AtomicLong
 
+/** A lock can change while a tab and its cached results are off screen. Retire the
+ * old cards locally, without turning a family-control edit into a provider request. */
+internal fun CatalogRepository.onLiveProtectionChanged(scope: CoroutineScope, action: () -> Unit) {
+    val locks = (this as? NativeCatalogRepository)?.liveLocks ?: return
+    val original = locks.contentChanges.value
+    scope.launch {
+        locks.contentChanges.collect { if (it !== original) action() }
+    }
+}
+
 /// Maps a repository [Result] to a [UiState], turning a thrown/failed add-on call into a visible
 /// error instead of an empty screen. Shared by every catalog ViewModel.
 private fun <T> Result<T>.toUiState(): UiState<T> = fold(
@@ -1066,7 +1076,8 @@ class HomeViewModel internal constructor(
             homeSelection.applyToAdmitted(ticket, admitted, if (currentInterests) forYouCatalogs else emptyList(),
                 editorialRails, watched?.items?.firstOrNull(), isLive = railPreferences.taste::isLive)
         } else admitted
-        _state.value = UiState.Success(visible)
+        val protected = renderedOwner?.let { (repo as? NativeCatalogRepository)?.livePolicy(it) }
+        _state.value = UiState.Success(protected?.generalRows(visible) ?: visible)
     }
 
     /** The profile's synced catalog layout, the same hide and order rule Apple's Home board applies. */
@@ -1320,6 +1331,17 @@ class DiscoverViewModel(
     init {
         viewModelScope.launch {
             repo.ctxUpdates().collect { reconcileSelection() }
+        }
+        repo.onLiveProtectionChanged(viewModelScope) {
+            val current = (_state.value as? UiState.Success)?.data
+            val viewer = repo.continueWatchingOwner()
+            val rules = (repo as? NativeCatalogRepository)?.livePolicy(viewer)
+                ?: return@onLiveProtectionChanged
+            if (!rules.protected) return@onLiveProtectionChanged
+            beginSelection(false)
+            currentRequestJson = null
+            _state.value = UiState.Success(if (current?.owner == viewer) rules.generalDiscover(current)
+                else DiscoverResult(owner = viewer))
         }
         viewModelScope.launch {
             advancedFilters.drop(1).collectLatest {
@@ -1588,6 +1610,11 @@ class LibraryViewModel(private val repo: CatalogRepository) : ViewModel() {
                 load(currentRequestJson, showLoading = !everLoaded)
             }
         }
+        repo.onLiveProtectionChanged(viewModelScope) {
+            randomPicker.clear()
+            tvReturnFocus = null
+            load(currentRequestJson)
+        }
         viewModelScope.launch {
             // A locked/pending profile handoff can intentionally suppress repository ctx emission.
             ProfileStore.sharedOrNull()?.activeProfile?.collect { profile ->
@@ -1671,6 +1698,7 @@ class LibraryLandingViewModel(private val repo: CatalogRepository) : ViewModel()
         viewModelScope.launch {
             repo.ctxUpdates().collect { load(showLoading = !everLoaded) }
         }
+        repo.onLiveProtectionChanged(viewModelScope) { load(showLoading = true) }
     }
 
     fun retry() = load(showLoading = true)
@@ -1764,6 +1792,12 @@ class SearchViewModel(
     internal val liveStations = LiveViewModel(repo, stateScope, searchProjection = true)
 
     init {
+        repo.onLiveProtectionChanged(stateScope) {
+            viewerGeneration++
+            dispatched = null
+            pageRequests.tryReceive()
+            _request.value = SearchRequest("", true, historyStore.viewer())
+        }
         // The same profile ID can exist under two accounts. Retire old queries even when the
         // activity still owns this ViewModel and no Search screen is currently collecting it.
         stateScope.launch {

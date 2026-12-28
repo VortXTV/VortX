@@ -55,6 +55,7 @@ import com.vortx.android.iptv.GuideEdits
 import com.vortx.android.iptv.GuideProjection
 import com.vortx.android.iptv.LiveGuideChannel
 import com.vortx.android.iptv.LiveGuideLoader
+import com.vortx.android.iptv.LiveLockRules
 import com.vortx.android.iptv.LiveStationBoard
 import com.vortx.android.iptv.LiveTVPreferences
 import com.vortx.android.iptv.LocalXmlGuide
@@ -73,10 +74,14 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal fun LiveLockRules.permitsGuideEdit(throughSettings: Boolean) =
+    !unavailable && (!settings || throughSettings)
+
 /** This instance owns the dialog, file picker result and unsaved changes. A new board gets a new instance. */
 internal class GuideEditSession(
     val board: LiveStationBoard, private val viewer: FixtureViewer, private val live: LiveTVPreferences,
     private val state: LiveTVPreferences.State, private val current: () -> Boolean,
+    private val throughSettings: Boolean = false,
 ) {
     var edits by mutableStateOf<GuideEdits?>(null)
         private set
@@ -86,6 +91,11 @@ internal class GuideEditSession(
     @Volatile var retired = false
 
     fun valid() = !retired && viewer.active() && current() && live.layoutCurrent(state, viewer.publisher)
+
+    // Read-only projection remains available. Only the settings route supplies an authenticated
+    // viewer whose current() closure rechecks the original device approval and lock revision.
+    fun canEdit() = valid() && board.locks.permitsGuideEdit(throughSettings) &&
+        live.liveLocks?.read(viewer.publisher.accountSlot)?.rules?.permitsGuideEdit(throughSettings) == true
 
     suspend fun load() {
         val saved = withContext(Dispatchers.IO) { live.guideEdits(state, viewer.publisher) { isActive && valid() } }
@@ -97,9 +107,9 @@ internal class GuideEditSession(
 
     suspend fun save(before: GuideEdits, changes: GuideEdits): Boolean {
         val saved = withContext(Dispatchers.IO) {
-            live.saveGuideEdits(state, viewer.publisher, before, changes) { isActive && valid() }
+            live.saveGuideEdits(state, viewer.publisher, before, changes) { isActive && canEdit() }
         }
-        if (!saved || !valid()) return false
+        if (!saved || !canEdit()) return false
         showEmpty = false
         edits = changes
         return true
@@ -109,10 +119,10 @@ internal class GuideEditSession(
 @Composable
 private fun rememberGuideSession(
     board: LiveStationBoard, viewer: FixtureViewer, live: LiveTVPreferences, state: LiveTVPreferences.State,
-    current: () -> Boolean,
+    current: () -> Boolean, throughSettings: Boolean = false,
 ): GuideEditSession {
-    val session = remember(board, viewer, live, state.binding, state.layoutRevision) {
-        GuideEditSession(board, viewer, live, state, current)
+    val session = remember(board, viewer, live, state.binding, state.layoutRevision, throughSettings) {
+        GuideEditSession(board, viewer, live, state, current, throughSettings)
     }
     DisposableEffect(session) { onDispose { session.retired = true } }
     LaunchedEffect(session) { session.load() }
@@ -153,7 +163,7 @@ internal fun rememberGuidePanel(
         projected to clipped
     }
     if (tools.editor != null) {
-        if (tools.editor === session && session != null && session.valid()) {
+        if (tools.editor === session && session != null && session.canEdit()) {
             GuideEditDialog(session, tv, raw, exclusions) { tools.editor = null }
         } else LaunchedEffect(session) { tools.editor = null }
     }
@@ -165,10 +175,12 @@ internal fun rememberGuidePanel(
 @Composable
 internal fun GuideEditButton(panel: GuidePanel, tools: GuideTools, tv: Boolean) {
     val session = panel.session ?: return
-    val edit = { if (session.valid()) tools.editor = session }
-    val label = stringResource(R.string.guide_edit)
-    val button = Modifier.testTag("guide-edit-open")
-    if (tv) TvFilterChip(label, false, edit, button) else Chip(label, false, edit, button)
+    if (session.canEdit()) {
+        val edit = { if (session.canEdit()) tools.editor = session }
+        val label = stringResource(R.string.guide_edit)
+        val button = Modifier.testTag("guide-edit-open")
+        if (tv) TvFilterChip(label, false, edit, button) else Chip(label, false, edit, button)
+    }
     if (session.edits?.populated == true) {
         val toggle = { if (session.valid()) session.showEmpty = !session.showEmpty }
         val filter = stringResource(R.string.guide_edit_populated)
@@ -226,7 +238,7 @@ internal fun GuideSettingsEntry(viewer: AddonViewer) {
             }
         }
     } else {
-        val session = rememberGuideSession(board, FixtureViewer(publisher, access), live, state, current)
+        val session = rememberGuideSession(board, FixtureViewer(publisher, access), live, state, current, throughSettings = true)
         key(session) { GuideEditDialog(session, tv, emptyMap(), emptySet(), close) }
     }
 }
@@ -265,7 +277,7 @@ private fun GuideEditDialog(
     var busy by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     var closed by remember { mutableStateOf(false) }
-    fun active() = !closed && scope.isActive && session.valid()
+    fun active() = !closed && scope.isActive && session.canEdit()
     fun back() {
         if (busy) return
         when (page) {

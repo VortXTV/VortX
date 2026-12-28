@@ -25,12 +25,18 @@ internal data class TrailerAutoplay(
     val order: TrailerAutoplayOrder = TrailerAutoplayOrder.ANY,
     val teasersOnly: Boolean = false,
     val phoneEnabled: Boolean = false,
+    val delay: PreviewDelay = PreviewDelay.AUTO,
+    val framing: PreviewFraming = PreviewFraming.FILL,
+    val focal: PreviewFocal = PreviewFocal.CENTER,
 ) {
     fun encode(): String = JSONObject()
         .put("trailerAutoplaySound", sound)
         .put("trailerAutoplayOrder", order.storageValue)
         .put("trailerAutoplayTeasersOnly", teasersOnly)
         .put("phoneEnabled", phoneEnabled)
+        .put("delay", delay.name)
+        .put("framing", framing.name)
+        .put("focal", focal.name)
         .toString()
 
     companion object {
@@ -41,6 +47,9 @@ internal data class TrailerAutoplay(
                 order = TrailerAutoplayOrder.fromStorage(obj.opt("trailerAutoplayOrder") as? String),
                 teasersOnly = obj.opt("trailerAutoplayTeasersOnly") == true,
                 phoneEnabled = obj.opt("phoneEnabled") == true,
+                delay = PreviewDelay.entries.firstOrNull { it.name == obj.opt("delay") } ?: PreviewDelay.AUTO,
+                framing = PreviewFraming.entries.firstOrNull { it.name == obj.opt("framing") } ?: PreviewFraming.FILL,
+                focal = PreviewFocal.entries.firstOrNull { it.name == obj.opt("focal") } ?: PreviewFocal.CENTER,
             )
         }
     }

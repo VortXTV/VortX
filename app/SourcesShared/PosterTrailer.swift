@@ -52,7 +52,9 @@ struct PosterTrailer: Equatable, Sendable {
             let remaining = deadline.timeIntervalSinceNow
             guard remaining > 0 else { break }
             guard let meta = await metadata(url, timeout: min(4, remaining), current: current) else { continue }
-            guard !Task.isCancelled, current(), !meta.indicatesLive else { return nil }
+            guard !Task.isCancelled, current(), !meta.indicatesLive,
+                  meta.trailerStreams?.contains(where: { $0.indicatesLive || LiveTypes.contains($0.declaredType ?? "") }) != true,
+                  LiveStationPrivacy.permitsPreview(meta, endpoint: url) else { return nil }
             guard let request = TrailerRequest.from(meta: meta, explicit: true) else { continue }
             if let direct = request.directURL {
                 let allowed = await AddonURLGuard.validate(direct, access: .publicNetwork) == nil

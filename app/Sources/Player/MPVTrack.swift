@@ -16,6 +16,8 @@ struct MPVTrack: Identifiable, Equatable {
     var unavailableReason: String? = nil
     /// True only for a file mounted alongside the container on this player.
     var isAddedSubtitle = false
+    var hearingImpaired = false
+    var original = false
     var isSelectable: Bool { unavailableReason == nil }
 
     var label: String {
@@ -41,7 +43,8 @@ struct MPVTrack: Identifiable, Equatable {
             guard track.type == "sub", track.id == primaryID, track.selected else { return track }
             return MPVTrack(id: track.id, type: track.type, title: track.title, lang: track.lang, selected: false,
                             forced: track.forced, unavailableReason: track.unavailableReason,
-                            isAddedSubtitle: track.isAddedSubtitle)
+                            isAddedSubtitle: track.isAddedSubtitle, hearingImpaired: track.hearingImpaired,
+                            original: track.original)
         }
     }
 }

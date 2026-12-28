@@ -34,24 +34,33 @@ import SwiftUI
 
     /// Only consult installed, enabled metadata providers that serve this exact title.
     /// Configuration stays on its original endpoint. No stream requests or detail loads.
-    private func sources(_ title: PosterTrailer) -> [URL] {
+    static func sources(_ title: PosterTrailer) -> [URL] {
+        metadataSources(type: title.type, id: title.id)
+    }
+
+    static func metadataSources(type: String, id: String) -> [URL] {
+        guard ["movie", "series"].contains(type), !id.isEmpty, !id.contains("/") else { return [] }
         let disabled = ProfileStore.activeDisabledAddons()
+        let membership = LiveStationPrivacy.membership
+        var seen = Set<URL>()
         return CoreBridge.shared.addons.compactMap { addon in
             let manifest = addon.manifest
-            guard manifest.types?.contains(title.type) != false,
+            guard !membership.withholds(id, from: addon.transportUrl),
+                  manifest.types?.contains(type) != false,
                   manifest.resources?.contains(where: { resource in
                       guard resource.name == "meta", !resource.invalidTypes,
-                            resource.types?.contains(title.type) != false else { return false }
+                            resource.types?.contains(type) != false else { return false }
                       guard let prefixes = resource.idPrefixes ?? manifest.idPrefixes else { return true }
-                      return prefixes.contains { !$0.isEmpty && title.id.hasPrefix($0) }
+                      return prefixes.contains { !$0.isEmpty && id.hasPrefix($0) }
                   }) == true,
                   !disabled.contains(ProfileAddonPreferencesPolicy.identity(addon.transportUrl)),
                   !disabled.contains(ProfileAddonPreferencesPolicy.identity(addon.baseUrl)),
                   addon.transportUrl.hasSuffix("/manifest.json"),
                   let base = URL(string: addon.transportUrl), base.scheme == "https", base.host != nil,
                   base.user == nil, base.password == nil, base.fragment == nil, base.query == nil else { return nil }
-            return base.deletingLastPathComponent().appendingPathComponent("meta")
-                .appendingPathComponent(title.type).appendingPathComponent(title.id + ".json")
+            let endpoint = base.deletingLastPathComponent().appendingPathComponent("meta")
+                .appendingPathComponent(type).appendingPathComponent(id + ".json")
+            return seen.insert(endpoint).inserted ? endpoint : nil
         }
     }
 
@@ -69,8 +78,9 @@ import SwiftUI
         guard let presenter, presenter.request == nil else { return }
         let generation = presenter.requestGeneration
         #endif
+        let stationRevision = LiveStationPrivacy.shared.revision
         let permitted: @MainActor @Sendable () -> Bool = { [weak self] in
-            guard let self, !Task.isCancelled, stillVisible(),
+            guard let self, !Task.isCancelled, stillVisible(), stationRevision == LiveStationPrivacy.shared.revision,
                   viewer.stillOwnsCurrentContext(core: .shared), Self.permitted(.shared),
                   !FullscreenPlaybackGate.shared.playerActive else { return false }
             #if os(tvOS)
@@ -84,9 +94,9 @@ import SwiftUI
         guard permitted() else { return }
         cancel()
         pending = card
-        let endpoints = sources(title)
+        let endpoints = Self.sources(title)
         let current: @MainActor @Sendable () -> Bool = { [weak self] in
-            permitted() && self?.pending == card && self?.sources(title) == endpoints
+            permitted() && self?.pending == card && Self.sources(title) == endpoints
         }
         work = Task { @MainActor [weak self] in
             let playback = await title.resolve(sources: endpoints, current: current)

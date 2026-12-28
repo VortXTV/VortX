@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="track_region_title">Language and region for this profile</string>
+    <string name="track_region_detail">The player tries your chosen region or script first, then compatible tracks and the languages listed above. Original uses the catalogue language or a clearly marked original audio track. These choices stay on this device.</string>
+    <string name="track_region_audio">First choice for audio</string>
+    <string name="track_region_caption">First choice for subtitles</string>
+    <string name="track_region_default">Use usual preferences</string>
+    <string name="track_region_original">Original language</string>
+    <string name="track_region_anime">Separate preferences for anime</string>
+    <string name="track_region_anime_detail">Use these choices only for titles identified as anime. A separate audio choice takes priority over matching audio to subtitles.</string>
+    <string name="track_region_anime_audio">Anime audio</string>
+    <string name="track_region_anime_caption">Anime subtitles</string>
+    <string name="track_region_anime_full">Show full subtitles for anime</string>
+    <string name="track_region_anime_full_detail">Use full dialogue even with preferred audio. A manual choice or a saved series setting still takes priority.</string>
+    <string name="track_region_sdh_auto">Automatic captions</string>
+    <string name="track_region_sdh_auto_detail">Use track order and your exclusions. Caption text cleanup is a separate setting.</string>
+    <string name="track_region_sdh_avoid">Avoid SDH captions</string>
+    <string name="track_region_sdh_avoid_detail">Prefer ordinary dialogue. Allow SDH if it is the only matching version, even if SDH is in your exclusions.</string>
+    <string name="track_region_unavailable_audio">Some audio formats cannot play on this device. Choose another available track or source.</string>
+    <string name="track_region_unavailable_subtitle">Some subtitle formats cannot display on this device. Choose another available track or file.</string>
+    <string name="track_region_single_caption">This player can show one subtitle at a time. Choosing a new track replaces the current one.</string>
+    <string name="track_region_second_active">Showing as the second subtitle</string>
+    <string name="track_region_anime_active">Anime preferences are active</string>
+    <string name="track_region_close">Close</string>
+</resources>

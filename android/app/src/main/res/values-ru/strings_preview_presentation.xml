@@ -1,0 +1,27 @@
+<resources>
+    <string name="preview_delay">Задержка предпросмотра</string>
+    <string name="preview_delay_auto">Авто (3 с)</string>
+    <string name="preview_delay_seconds">%1$d с</string>
+    <string name="preview_framing">Размер видео при предпросмотре</string>
+    <string name="preview_fit">Вместить</string>
+    <string name="preview_fill">Заполнить</string>
+    <string name="preview_zoom">Увеличить</string>
+    <string name="preview_focal">Оставить в кадре при обрезке</string>
+    <string name="preview_center">Центр</string>
+    <string name="preview_top">Верх</string>
+    <string name="preview_bottom">Низ</string>
+    <string name="preview_left">Слева</string>
+    <string name="preview_right">Справа</string>
+    <string name="preview_expand">Развернуть предпросмотр</string>
+    <string name="preview_collapse">Вернуться к каталогу</string>
+    <string name="preview_expand_tv">Развернуть кнопкой воспроизведения</string>
+    <string name="preview_sound_detail">Разрешить звук после пяти секунд бездействия во время предпросмотра.</string>
+    <string name="browse_effects">Эффекты в каталоге</string>
+    <string name="browse_lightweight">Облегчённый режим</string>
+    <string name="browse_lightweight_detail">Уменьшить размер изображений, отключить прозрачность и сократить анимацию на устройстве. Загружать новые обложки после остановки прокрутки.</string>
+    <string name="browse_ambient">Фоновые эффекты</string>
+    <string name="browse_ambient_system">Выкл. при работе от батареи</string>
+    <string name="browse_ambient_always">Всегда</string>
+    <string name="browse_ambient_off">Выкл.</string>
+    <string name="browse_ambient_detail">Управляет движением фона. В облегчённом режиме и при уменьшении движения фон неподвижен. Автозапуск трейлеров настраивается отдельно.</string>
+</resources>

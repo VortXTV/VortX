@@ -1250,7 +1250,10 @@ class MpvPlayer private constructor(
         mpv.setPropertyString(PROP_SPEED, speed.toString())
     }
 
-    override fun selectAudioTrack(id: Int) { mpv.setPropertyString(PROP_AID, id.toString()) }
+    override fun selectAudioTrack(id: Int) {
+        if (released.get() || originalPlaybackOwner?.isActive != true || state.value.audioTracks.none { it.id == id }) return
+        mpv.setPropertyString(PROP_AID, id.toString())
+    }
 
     override fun selectSubtitleTrack(id: Int?) {
         val original = beginSubtitleSelection() ?: return
@@ -1358,6 +1361,8 @@ class MpvPlayer private constructor(
     override fun applySubtitleDecision(track: Int?, visible: Boolean, request: PlayerSubtitleSelection): Boolean =
         synchronized(subtitleGenerationGate) {
             if (!isSubtitleSelectionCurrentLocked(request)) return@synchronized false
+            if (track != null && track >= 0 &&
+                (track == secondarySubtitleId || state.value.subtitleTracks.none { it.id == track })) return@synchronized false
             replay.end()
             downloadedCaptions.clear()
             for ((name, value) in mpvPrimarySubtitleWrites(mpv.getPropertyInt(PROP_SID), track, visible)) {
@@ -1868,6 +1873,7 @@ class MpvPlayer private constructor(
         val original = beginSubtitleSelection() ?: return
         synchronized(subtitleGenerationGate) {
             if (!isSubtitleSelectionCurrentLocked(original)) return
+            if (id != null && id >= 0 && (id == primarySubtitleId || state.value.subtitleTracks.none { it.id == id })) return
             // A hidden primary still holds its track, and mpv refuses one track in both slots: release it first.
             if (id != null && id >= 0 && mpv.getPropertyString(PROP_SUB_VISIBILITY) == "no" &&
                 mpv.getPropertyInt(PROP_SID) == id) {

@@ -364,12 +364,13 @@ fun TvPlayButton(
 /// bar. The caller layers scrims + content over it.
 @Composable
 fun TvBackdrop(url: String?, seed: String, modifier: Modifier = Modifier, fallbackUrls: List<String?> = emptyList()) {
+    val effects = com.vortx.android.ui.prefs.currentVisualEffects()
     FallbackArtwork(
         urls = listOf(url) + fallbackUrls,
         contentDescription = null,
         modifier = modifier.background(backdropBrush(seed, VortXTheme.colors)),
-        // Settings > Effects and performance > Artwork HD: decode at most 1080p even on a 4K TV.
-        maxDecodePx = if (com.vortx.android.ui.prefs.currentVisualEffects().hdArtworkOnly) HD_LONG_EDGE_PX else null,
+        // Use the measured browsing limit when smaller than the ordinary HD cap.
+        maxDecodePx = if (effects.hdArtworkOnly && effects.artworkLimitPx == null) HD_LONG_EDGE_PX else null,
     )
 }
 

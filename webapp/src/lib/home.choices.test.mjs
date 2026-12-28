@@ -2527,3 +2527,72 @@ test("an outgoing Kids profile cannot open or save a public Home card for the ne
   document.body.querySelector(".ctx-menu")?.children[1].click();
   assert.deepEqual([blocked, f.store.inLibrary("tt1234567")], [true, false]);
 });
+
+test("lightweight browsing bounds real artwork and coalesces work while a row moves", async t => {
+  const observations = new Map(), pending = new Map();
+  let id = 0;
+  globalThis.IntersectionObserver = class {
+    constructor(run) { this.run = run; }
+    observe(target) { observations.set(target, visible => this.run([{ target, isIntersecting: visible, intersectionRatio: Number(visible) }])); }
+    unobserve(target) { observations.delete(target); }
+    disconnect() { observations.clear(); }
+  };
+  t.after(() => { delete globalThis.IntersectionObserver; });
+  const cards = Array.from({ length: 24 }, (_, i) => ({ ...item("title" + i), poster: "https://image.tmdb.org/t/p/original/P" + i + ".jpg",
+    background: "https://image.tmdb.org/t/p/original/B" + i + ".jpg" }));
+  const counts = [];
+  for (const lightweightBrowsing of [false, true]) {
+    const f = await setup(["one"]);
+    Object.assign(window, { innerWidth: 1280, innerHeight: 720, devicePixelRatio: 1,
+      setTimeout(fn) { pending.set(++id, fn); return id; }, clearTimeout(key) { pending.delete(key); } });
+    f.local.values.set("vortx.web.settings.v1", JSON.stringify({ lightweightBrowsing }));
+    f.replies.set("one", { metas: cards });
+    await f.load();
+    const row = f.el("rail-body-0");
+    const images = row.querySelectorAll("img");
+    const loaded = () => images.filter(img => img.hasAttribute("src")).length;
+    assert.equal(images.length, 24);
+    const initial = loaded();
+    for (const image of images) {
+      observations.get(image)?.(true);
+      row.dispatchEvent(new FakeEvent("scroll"));
+    }
+    counts.push([initial, loaded()]);
+    if (lightweightBrowsing) {
+      assert.equal(pending.size, 1);
+      assert.equal(f.timers.size, 0);
+      for (const image of images.slice(8)) observations.get(image)?.(false);
+      const runBatch = () => { const jobs = [...pending.values()]; pending.clear(); jobs.forEach(run => run()); };
+      runBatch();
+      assert.equal(loaded(), 4);
+      assert.equal(images[0].getAttribute("src"), "https://image.tmdb.org/t/p/w185/P0.jpg");
+      const stale = [...pending.values()];
+      f.board.disposeFeatured();
+      stale.forEach(run => run());
+      assert.equal(loaded(), 4, "a retired surface must not start another decode");
+      assert.equal(pending.size, 0);
+    }
+    assert.match(f.el("featured").querySelector(".featured-bg").getAttribute("style"), /\/w1280\/B0.jpg/);
+    f.board.disposeFeatured();
+  }
+  assert.deepEqual(counts, [[24, 24], [0, 0]]);
+});
+
+test("artwork sizing leaves signed, private and small URLs byte-exact and high-resolution displays alone", async () => {
+  const f = await setup(["one"]);
+  const render = poster => {
+    const shell = document.createElement("div");
+    shell.innerHTML = f.board.posterCard({ ...item("poster"), poster });
+    return shell.querySelector("img").getAttribute("src");
+  };
+  Object.assign(window, { innerWidth: 1280, innerHeight: 720, devicePixelRatio: 1 });
+  for (const url of ["https://img.invalid/t/p/original/abc.jpg", "https://image.tmdb.org/t/p/w92/abc.jpg",
+    "https://image.tmdb.org/t/p/original/abc.jpg?token=private", "https://image.tmdb.org/t/p/original/abc.jpg#hash",
+    "https://image.tmdb.org.invalid/t/p/original/abc.jpg"]) assert.equal(render(url), url);
+  const url = "https://image.tmdb.org/t/p/original/abc.jpg";
+  assert.equal(render(url), "https://image.tmdb.org/t/p/w185/abc.jpg");
+  window.devicePixelRatio = 2;
+  assert.equal(render(url), url);
+  Object.assign(window, { innerWidth: 390, innerHeight: 844, devicePixelRatio: 3 });
+  assert.equal(render(url), url);
+});

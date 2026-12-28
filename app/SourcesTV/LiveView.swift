@@ -40,7 +40,9 @@ struct LiveView: View {
                                 chips(board).padding(.vertical, Theme.Space.sm)
                             }
                             if board.channels.isEmpty {
-                                Text("All channels are hidden. Use Manage channels to show them again.")
+                                Text(LiveStationPrivacy.restrictsListings || LiveStationPrivacy.settingsLocked
+                                    ? String(localized: "No channels are available. Main can review channel locks and playlist settings.")
+                                    : String(localized: "All channels are hidden. Use Manage channels to show them again."))
                                     .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                                     .padding(.horizontal, Theme.Space.screenEdge)
                             }
@@ -56,6 +58,7 @@ struct LiveView: View {
                                 .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                                 .padding(.horizontal, Theme.Space.screenEdge)
                         } else if account.isSignedIn || vortxSync.isSignedIn {
+                            if LiveStationPrivacy.current?.restrictsListings == true { LiveStationLockButton() }
                             emptyState
                         } else {
                             CoreEmptyState.signedOut
@@ -81,8 +84,7 @@ struct LiveView: View {
         // Widen the Home board so live catalogs (ordered after an add-on's movie/series catalogs, hence
         // outside the default window) hydrate here; re-run when add-ons finish loading async.
         .onAppear { core.ensureLiveCatalogsLoaded(); seed() }
-        .onChange(of: core.liveBoardRows.first?.id) { seed() }
-        .onChange(of: live.layoutRevision) { focusModel.resetFocus(); seed() }
+        .onChange(of: LiveStationAccess().catalogue?.id) { focusModel.resetFocus(); seed() }
         .onChange(of: core.addons.count) { core.ensureLiveCatalogsLoaded() }
     }
 

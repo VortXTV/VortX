@@ -23,10 +23,12 @@ import Foundation
         let position, duration: Double
         let paused, upNext, captionsReady, busy: Bool
         let mute: Bool?
+        let preferences: @MainActor () -> TrackPreferences
 
         init?(player: (any PlayerEngine)?, viewer: PlaybackMutationTarget, session: String, source: Int, episode: Int,
               position: Double, duration: Double, paused: Bool, live: Bool, trailer: Bool, shared: Bool,
-              upNext: Bool, mute: Bool?, captionsReady: Bool, busy: Bool) {
+              upNext: Bool, mute: Bool?, captionsReady: Bool, busy: Bool,
+              preferences: @escaping @MainActor () -> TrackPreferences = { .current }) {
             guard !live, !trailer, !shared, duration.isFinite, duration > 0,
                   position.isFinite, position >= 0, position < duration,
                   let player, player.replayEligible, player.permitsReplay(from: position, through: position),
@@ -45,6 +47,7 @@ import Foundation
             self.mute = mute
             self.captionsReady = captionsReady
             self.busy = busy
+            self.preferences = preferences
         }
 
         var current: Bool { load.isCurrent && player?.activeLoadToken == load.token }
@@ -285,15 +288,15 @@ import Foundation
         let tracks = player.tracks(ofType: "sub")
         if tracks.contains(where: { $0.selected && $0.isSelectable && $0.id != releasing }) { return -1 }
         guard player.replaySubtitleRevision != nil else { return nil }
-        let preferences = TrackPreferences.current
+        let preferences = input.preferences()
         let counts = Dictionary(grouping: tracks, by: \.id)
         let available = tracks.filter {
             $0.id >= 0 && $0.isSelectable && counts[$0.id]?.count == 1 &&
-                !TrackSelector.isRejected($0, preferences.rejectTerms) && player.canUseReplaySubtitle($0.id)
+                !preferences.hearing.rejects(title: $0.title, terms: preferences.rejectTerms) && player.canUseReplaySubtitle($0.id)
         }
         for language in preferences.subtitleLanguages {
             if let track = SeriesSubtitleContinuity.toggleOnTrack(available, language: language,
-                rejectTerms: preferences.rejectTerms, heldHiddenID: player.hiddenPrimarySubtitleID) {
+                rejectTerms: preferences.rejectTerms, heldHiddenID: player.hiddenPrimarySubtitleID, hearing: preferences.hearing) {
                 return track.id
             }
         }

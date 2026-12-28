@@ -5,8 +5,7 @@
 // Compiles the REAL FeaturedHeroModel.swift and the REAL FullscreenPlaybackGate.swift with small value stubs
 // for the catalog types the seed builders read. A manual Clock is injected into the model, so the 12 s rotation,
 // the interaction resume and the seed debounce are stepped by the test and no case waits on wall time. Item ids
-// carry no `tt` prefix and no meta add-on is configured, so enrichment finds no endpoint and nothing touches the
-// network.
+// are synthetic and the URLSession double cannot contact a network.
 
 import Combine
 import Foundation
@@ -20,9 +19,42 @@ enum CoreStream {
     }
 }
 
-struct CoreDescriptor {
-    let transportUrl: String
-    let providesMeta: Bool
+@MainActor final class CoreBridge {
+    static let shared = CoreBridge()
+    var generation = 1
+}
+struct PlaybackMutationTarget {
+    let generation: Int
+    @MainActor static func capture(core: CoreBridge) -> Self { .init(generation: core.generation) }
+    @MainActor func stillOwnsCurrentContext(core: CoreBridge) -> Bool { generation == core.generation }
+}
+@MainActor final class LiveStationPrivacy {
+    static let shared = LiveStationPrivacy()
+    @Published var revision = UUID()
+    static var allowed = true
+    static func permitsArtwork(_ data: Data, id: String, type: String, endpoint: URL) async -> Bool { allowed }
+}
+@MainActor enum PosterTrailerSession {
+    static var base: String?
+    static func metadataSources(type: String, id: String) -> [URL] {
+        guard let base else { return [] }
+        return [URL(string: "\(base)/meta/\(type)/\(id).json")!]
+    }
+}
+@MainActor final class URLSession {
+    static let shared = URLSession()
+    var requests = 0
+    var onRequest: () -> Void = {}
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let url = request.url!
+        precondition(url.host?.hasSuffix(".invalid") == true)
+        requests += 1
+        await Task.yield()
+        onRequest()
+        let id = url.deletingPathExtension().lastPathComponent
+        let payload = #"{"meta":{"id":"\#(id)","type":"movie","description":"accepted","trailerStreams":[{"ytId":"fixture_AAA"}]}}"#
+        return (Data(payload.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
 }
 
 struct CoreMeta {
@@ -189,8 +221,89 @@ private enum FeaturedHeroPlaybackQuietCases {
         return condition()
     }
 
+    static func checkSettledEnrichment() async {
+        let clock = ManualClock()
+        let model = FeaturedHeroModel(clock: clock)
+        model.setLightweightBrowsing(true)
+        let first = "https://one.invalid"
+        let next = "https://two.invalid"
+        let session = URLSession.shared
+        let title = items("settled")
+        PosterTrailerSession.base = first
+        func start() async {
+            model.seed(title, reduceMotion: true)
+            require(await waitUntil { clock.pendingSleeps == 1 }, "one visible title owns the settle timer")
+        }
+        func finish() async {
+            clock.advance(by: .milliseconds(160))
+            await settle()
+        }
+        await start()
+        PosterTrailerSession.base = next
+        await finish()
+        if session.requests != 0 { emit("FAIL stale pre-delay metadata endpoint received a request"); exit(1) }
+        await start()
+        CoreBridge.shared.generation += 1
+        await finish()
+        require(session.requests == 0, "a viewer change during the delay prevents any request")
+        await start()
+        session.onRequest = { PosterTrailerSession.base = first }
+        await finish()
+        require(session.requests == 1 && model.hero?.description == nil, "a replaced provider cannot publish")
+        await start()
+        session.onRequest = { CoreBridge.shared.generation += 1 }
+        await finish()
+        require(session.requests == 2 && model.hero?.description == nil, "a retired viewer cannot publish")
+        await start()
+        session.onRequest = {}
+        await finish()
+        require(await waitUntil { model.hero?.description == "accepted" }, "the current title still enriches")
+        require(model.hero?.trailerYouTubeID == "fixture_AAA", "the admitted trailer reaches the current hero")
+        let second = FeaturedHeroModel(clock: clock)
+        second.setLightweightBrowsing(true)
+        second.seed(title, reduceMotion: true)
+        require(second.hero?.trailerYouTubeID == "fixture_AAA" && clock.pendingSleeps == 0,
+                "the same viewer and provider reuse the completed enrichment")
+        LiveStationPrivacy.shared.revision = UUID()
+        require(second.hero == nil && model.hero == nil, "a changed lock clears an already enriched hero")
+        second.stop()
+        LiveStationPrivacy.allowed = false
+        await start()
+        await finish()
+        require(model.hero?.description == nil && model.hero?.trailerYouTubeID == nil,
+                "a refused response cannot restore the old cache or trailer")
+        LiveStationPrivacy.allowed = true
+        CoreBridge.shared.generation += 1
+        model.seed(title, reduceMotion: true)
+        if model.hero?.trailerYouTubeID != nil || model.hero?.description != nil {
+            emit("FAIL the replacement viewer inherited a previous trailer through same-title merging")
+            exit(1)
+        }
+        model.stop()
+        PosterTrailerSession.base = nil
+        let successor = FeaturedHeroModel(clock: clock)
+        successor.seed(title, reduceMotion: true)
+        require(successor.hero?.trailerYouTubeID == nil && successor.hero?.description == nil,
+                "a new model cannot inherit a revoked cached trailer")
+        successor.stop()
+    }
+
     static func main() async {
+        await checkSettledEnrichment()
         let gate = FullscreenPlaybackGate.shared
+
+        let lightClock = ManualClock()
+        let light = FeaturedHeroModel(clock: lightClock)
+        light.setLightweightBrowsing(true)
+        light.seed(items("one", "two"), reduceMotion: false)
+        await settle()
+        require(lightClock.pendingSleeps == 0, "lightweight browsing arms no rotation timer")
+        let startPage = light.page
+        light.step(by: 1)
+        require(light.page != startPage, "manual paging remains available in lightweight mode")
+        light.setLightweightBrowsing(false)
+        require(await waitUntil { lightClock.pendingSleeps > 0 }, "normal browsing resumes rotation")
+        light.stop()
 
         // Control: the injected clock drives the real rotation loop.
         let clock = ManualClock()

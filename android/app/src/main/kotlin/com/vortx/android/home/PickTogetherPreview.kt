@@ -200,9 +200,13 @@ data class GroupPreview internal constructor(
 
 /** A repeated identity can revoke a group choice. Keep the original Home card and its display hints. */
 internal fun MetaItem.withGroupEvidence(other: MetaItem): MetaItem {
-    val first = groupPreview ?: return this
-    val combined = other.groupPreview?.takeIf { name == other.name && genres == other.genres }?.let(first::intersect)
-    return if (first == combined) this else copy(groupPreview = combined)
+    val combined = groupPreview?.let { first ->
+        other.groupPreview?.takeIf { name == other.name && genres == other.genres }?.let(first::intersect)
+    }
+    val live = liveEvidence || other.liveEvidence
+    val aliases = if (other.liveAliases.isEmpty()) liveAliases else liveAliases + other.liveAliases
+    return if (groupPreview == combined && liveEvidence == live && liveAliases == aliases) this
+        else copy(groupPreview = combined, liveEvidence = live, liveAliases = aliases)
 }
 
 internal fun mergeHomePreviews(

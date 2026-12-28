@@ -1,6 +1,10 @@
 package com.vortx.android.ui.prefs
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import androidx.compose.runtime.Composable
@@ -11,6 +15,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.core.content.ContextCompat
 import com.vortx.android.player.PerformanceMode
 
 /**
@@ -32,7 +38,25 @@ object VisualEffects {
         OFF("off"),
     }
 
-    data class State(val backdrop: Backdrop, val glass: Boolean, val motion: Boolean, val hdArtworkOnly: Boolean)
+    data class State(
+        val backdrop: Backdrop,
+        val glass: Boolean,
+        val motion: Boolean,
+        val hdArtworkOnly: Boolean,
+        val lightweight: Boolean = false,
+        val ambientMotion: Boolean = true,
+        val artworkLimitPx: Int? = null,
+    )
+
+    // A separate file keeps this hardware choice out of shared settings and account backups.
+    internal fun browsingPrefs(context: Context): SharedPreferences =
+        context.applicationContext.getSharedPreferences("vortx_browsing_effects", Context.MODE_PRIVATE)
+
+    internal const val KEY_LIGHTWEIGHT = "lightweight"
+    internal const val KEY_AMBIENT = "ambient"
+
+    internal fun ambient(prefs: SharedPreferences): AmbientEffects =
+        AmbientEffects.entries.firstOrNull { it.name == prefs.getString(KEY_AMBIENT, null) } ?: AmbientEffects.SYSTEM
 
     const val KEY_BACKDROP = "vortx.effects.backdrop"
     const val KEY_GLASS = "vortx.effects.glass"
@@ -105,12 +129,43 @@ fun rememberVisualEffects(): VisualEffects.State {
     val context = LocalContext.current.applicationContext
     val prefs = remember(context) { VisualEffects.prefs(context) }
     var state by remember(context) { mutableStateOf(VisualEffects.current(context)) }
-    DisposableEffect(prefs) {
+    val browsing = remember(context) { VisualEffects.browsingPrefs(context) }
+    var lightweight by remember(browsing) { mutableStateOf(browsing.getBoolean(VisualEffects.KEY_LIGHTWEIGHT, false)) }
+    var ambient by remember(browsing) { mutableStateOf(VisualEffects.ambient(browsing)) }
+    DisposableEffect(prefs, browsing) {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             if (key == null || key in VisualEffects.OBSERVED_KEYS) state = VisualEffects.current(context)
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
-        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+        val localListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            lightweight = browsing.getBoolean(VisualEffects.KEY_LIGHTWEIGHT, false)
+            ambient = VisualEffects.ambient(browsing)
+        }
+        browsing.registerOnSharedPreferenceChangeListener(localListener)
+        onDispose {
+            prefs.unregisterOnSharedPreferenceChangeListener(listener)
+            browsing.unregisterOnSharedPreferenceChangeListener(localListener)
+        }
     }
-    return state
+    var onBattery by remember(context) { mutableStateOf(false) }
+    if (ambient == AmbientEffects.SYSTEM && !lightweight && state.motion) {
+        DisposableEffect(context) {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    onBattery = intent.getBooleanExtra(BatteryManager.EXTRA_PRESENT, false) &&
+                        intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1) == 0
+                }
+            }
+            ContextCompat.registerReceiver(context, receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED)?.let { receiver.onReceive(context, it) }
+            onDispose { context.unregisterReceiver(receiver) }
+        }
+    }
+    val window = LocalWindowInfo.current.containerSize
+    return state.copy(
+        glass = state.glass && !lightweight,
+        lightweight = lightweight,
+        ambientMotion = ambientMotion(ambient, onBattery, lightweight, state.motion),
+        artworkLimitPx = browseArtworkLimit(maxOf(window.width, window.height), lightweight),
+    )
 }

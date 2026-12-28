@@ -56,6 +56,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.vortx.android.R
 import com.vortx.android.VortXApplication
+import com.vortx.android.ui.components.BrowseMotion
 import com.vortx.android.ui.components.CardTrailerMenu
 import com.vortx.android.ui.components.canOfferCardTrailer
 import com.vortx.android.model.Catalog
@@ -102,6 +103,7 @@ import com.vortx.android.ui.components.preferredArtworkCandidates
 import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.rememberReducedMotion
+import com.vortx.android.ui.tv.ExpandPreview
 import com.vortx.android.ui.tv.HeroTrailerChrome
 import com.vortx.android.ui.tv.HeroTrailerLayer
 import com.vortx.android.ui.tv.trailerOverlay
@@ -301,6 +303,7 @@ private fun HomeContent(
             homeListState.animateScrollToItem(0)
         }
     }
+    BrowseMotion(homeListState) {
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         state = homeListState,
@@ -353,7 +356,7 @@ private fun HomeContent(
                 }
                 PhoneHeroHeader(
                     candidates = heroCandidates,
-                    trailerVisible = visible,
+                    trailerVisible = visible && interestsPicker == null && genreGrid == null,
                     onItem = { item ->
                         if (item.continueWatchingPermit == null || viewModel.isContinueWatchingTapCurrent(item)) onItem(item)
                     },
@@ -432,6 +435,7 @@ private fun HomeContent(
             }
         }
     }
+    }
 }
 
 @Composable
@@ -478,9 +482,10 @@ private fun PhoneHeroHeader(
     val selected = candidates[index]
     val chrome = remember(selected.type, selected.id) { HeroTrailerChrome() }
     var trailerMenu by remember(selected) { mutableStateOf(false) }
-    val covered = trailerMenu || !LocalWindowInfo.current.isWindowFocused
-    LaunchedEffect(selectedIdentity, candidateIds, interactionHeld, reducedMotion, chrome.playing, covered) {
-        if (covered || chrome.playing || !PhoneHeroPolicy.shouldRotate(candidates.size, reducedMotion, interactionHeld)) return@LaunchedEffect
+    val covered = trailerMenu || !trailerVisible || !LocalWindowInfo.current.isWindowFocused
+    val animate = com.vortx.android.ui.prefs.currentVisualEffects().ambientMotion
+    LaunchedEffect(selectedIdentity, candidateIds, interactionHeld, reducedMotion, chrome.playing, covered, animate) {
+        if (covered || !animate || chrome.playing || !PhoneHeroPolicy.shouldRotate(candidates.size, reducedMotion, interactionHeld)) return@LaunchedEffect
         delay(PhoneHeroPolicy.ROTATION_INTERVAL_MS)
         if (chrome.playing) return@LaunchedEffect
         val next = PhoneHeroPolicy.nextIndex(index, candidates.size, forward = true)
@@ -671,12 +676,13 @@ private fun PhoneHeroHeader(
                                 .background(if (active) colors.accent else colors.textPrimary.copy(alpha = 0.28f), CircleShape),
                         )
                     }
-                    if (interactionHeld) {
+                    if (interactionHeld && animate && !reducedMotion) {
                         TextButton(onClick = { interactionHeld = false }) { Text("Resume") }
                     }
                 }
             }
         }
+        ExpandPreview(chrome, modifier = Modifier.align(Alignment.TopEnd).padding(VortXTheme.spacing.sm))
     }
 }
 

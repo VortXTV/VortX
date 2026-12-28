@@ -7,7 +7,7 @@ import { getSettings, onSettingsChange } from "./settings";
 /** Use only the negotiated file's clock. The overlay never passes a path, file content
  *  or subtitle command to the shell. A slow sample expires without queuing more calls. */
 export function nativeSeasonFiles(host: HTMLElement, scope: SeasonSubtitles, episode: number,
-  driver: NonNullable<ReturnType<typeof captureNativeReplay>>, current: () => boolean) {
+  driver: NonNullable<ReturnType<typeof captureNativeReplay>>, current: () => boolean, preferences = getSettings) {
   const menu = host.querySelector<HTMLElement>(".pa-native")!;
   const launch = document.createElement("button");
   launch.className = "pl-menu-item";
@@ -32,7 +32,7 @@ export function nativeSeasonFiles(host: HTMLElement, scope: SeasonSubtitles, epi
   let pending = false, disposed = false, seeking = false, revision = 0;
   let sampledAt = -Infinity;
   const live = () => !disposed && host.isConnected && current();
-  const active = () => !!file && (manual ?? seasonTrackAllowed(file, getSettings()));
+  const active = () => !!file && (manual ?? seasonTrackAllowed(file, preferences()));
   function clear() {
     revision++;
     clock = undefined;
@@ -89,8 +89,9 @@ export function nativeSeasonFiles(host: HTMLElement, scope: SeasonSubtitles, epi
     file = undefined;
   }
   const off = scope.watch(dispose);
-  let previous = getSettings();
-  const offSettings = onSettingsChange(settings => {
+  let previous = preferences();
+  const offSettings = onSettingsChange(() => {
+    const settings = preferences();
     if (previous.subtitlesMode === settings.subtitlesMode && previous.subtitleLang === settings.subtitleLang &&
         previous.subtitleFallbackLang === settings.subtitleFallbackLang) return;
     if (settings.subtitlesMode === "off") manual = undefined;

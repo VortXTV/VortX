@@ -126,6 +126,11 @@ struct iOSSettingsView: View {
     @AppStorage(PlaybackSettings.Key.customMpvOptions) private var customMpvOptions = ""
     @AppStorage(VXProbe.defaultsKey) private var probeLogging = false   // gated diagnostic logging + heartbeat
     @AppStorage(PerformanceMode.overrideKey) private var perfMode = "auto"
+    @AppStorage(BrowseRendering.lightKey) private var lightweightBrowsing = false
+    @AppStorage(BrowseRendering.ambientKey) private var ambientEffects = "auto"
+    @AppStorage(BrowseRendering.delayKey) private var trailerDelay = "auto"
+    @AppStorage(BrowseRendering.framingKey) private var trailerFraming = "fill"
+    @AppStorage(BrowseRendering.focalKey) private var trailerFocal = "center"
     @AppStorage(AudioOutputMode.key) private var audioOutput = AudioOutputMode.auto.rawValue
     @AppStorage(PlaybackSettings.Key.videoUpscaling) private var videoUpscaling = PerformanceMode.isConstrainedDevice
         ? VideoUpscaling.performance.rawValue : VideoUpscaling.standard.rawValue
@@ -1035,6 +1040,27 @@ struct iOSSettingsView: View {
                 }
                 Toggle("Teasers only", isOn: $trailerAutoplayTeasersOnly)
                     .tint(Theme.Palette.accent)
+                Picker("Trailer delay", selection: $trailerDelay) {
+                    Text("Auto").tag("auto")
+                    Text("1 second").tag("1")
+                    Text("3 seconds").tag("3")
+                    Text("5 seconds").tag("5")
+                    Text("10 seconds").tag("10")
+                }
+                Picker("Preview framing", selection: $trailerFraming) {
+                    Text("Fit").tag("fit")
+                    Text("Fill").tag("fill")
+                    Text("Zoom").tag("zoom")
+                }
+                if trailerFraming != "fit" {
+                    Picker("Focal point", selection: $trailerFocal) {
+                        Text("Center").tag("center")
+                        Text("Top").tag("top")
+                        Text("Bottom").tag("bottom")
+                        Text("Left").tag("left")
+                        Text("Right").tag("right")
+                    }
+                }
                 Text("Oldest and Latest use the trailer's publication date. If no trailer matches, the artwork stays visible. You can still play trailers manually.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -2168,6 +2194,19 @@ struct iOSSettingsView: View {
             }
             .disabled(theme.imported != nil)
 
+            Toggle("Lightweight browsing", isOn: $lightweightBrowsing)
+                .tint(Theme.Palette.accent)
+            Text("Uses smaller artwork, waits for cards to settle and turns off ambient effects on this device.")
+                .font(.caption).foregroundStyle(.secondary)
+            if !lightweightBrowsing {
+                Picker("Ambient effects", selection: $ambientEffects) {
+                    Text("Auto").tag("auto")
+                    Text("Always").tag("always")
+                    Text("Off").tag("off")
+                }
+                Text("Auto turns off artwork motion, tint and blur on battery or in Low Power Mode. Trailer and player settings stay the same.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             LabeledContent("Performance") {
                 VortXSegmented(options: [.init(value: "auto", title: "Auto"), .init(value: "full", title: "Full"),
                                          .init(value: "reduced", title: "Reduced")],
@@ -2232,14 +2271,8 @@ struct iOSSettingsView: View {
                 #else
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 #endif
-            if let preference = AddonSubtitleHearingToggle(core: core) {
+            if let preference = ProfileTrackSettings(core: core) {
                 preference.id(profiles.activeID).tint(Theme.Palette.accent)
-                Text("When full subtitles are on, prefer files marked SDH or CC for this profile on this device.")
-                    #if os(macOS)
-                    .font(.footnote).foregroundStyle(Theme.Palette.textSecondary)
-                    #else
-                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-                    #endif
             }
             // Subtitle timing design S1 and 5.10: the contract's name and description, nothing else.
             Toggle(SubtitleTimingContract.S_NAME.text, isOn: $autoSubtitleTiming)
@@ -2594,7 +2627,7 @@ private enum SettingsSearchSection: String, SettingsSectionItem {
                                 "skip intro button timing", "intro timing", "intro prompt", "intro offset", "intro delay",
                                 "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews", "your preview server",
                                 "trickplay", "autoplay trailers", "trailer sound", "which trailer", "teasers only",
-                                "trailer language", "default volume",
+                                "trailer language", "trailer delay", "preview framing", "focal point", "default volume",
                                 "auto-add watched", "automatically retry failed sources", "landscape", "background playback", "keep playing", "play in",
                                 "external player", "still watching", "idle", "time label", "time left", "ends at",
                                 "clock", "hold to speed up", "hold speed"] + PlayerControllerCopy.searchTerms
@@ -2622,7 +2655,7 @@ private enum SettingsSearchSection: String, SettingsSectionItem {
                                   "theme file", "import theme",
                                   "hide poster labels", "accent", "background", "oled", "dolby vision", "hdr",
                                   "match frame rate", "frame rate", "judder", "24p", "refresh rate",
-                                  "text size", "performance",
+                                  "text size", "performance", "lightweight browsing", "ambient effects",
                                   "top shelf", "tv home screen", "home screen", "continue watching",
                                   "quick view", "quick-view", "title preview"]
         case .audioSubtitle: return ["audio language", "fallback audio", "subtitle language", "fallback subtitle",

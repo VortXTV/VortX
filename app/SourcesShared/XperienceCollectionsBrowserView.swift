@@ -395,6 +395,8 @@ private struct XperienceCollectionPage: View {
 }
 
 private struct XperienceFolderPage: View {
+    @ObservedObject private var liveProtection = LiveTVPreferences.shared
+    @ObservedObject private var stationPrivacy = LiveStationPrivacy.shared
     @ObservedObject var model: XperienceCollectionsViewModel
     let namespace: String
     let collectionID: String
@@ -410,7 +412,9 @@ private struct XperienceFolderPage: View {
                     ForEach(collection.folders.filter { folderID == nil || $0.id == folderID }, id: \.id) { folder in
                         Text(folder.title).font(Theme.Typography.cardTitle)
                         ForEach(Array(folder.sources.enumerated()), id: \.offset) { index, source in
-                            if source.isAddon {
+                            if LiveTypes.contains(source.type ?? ""), LiveStationPrivacy.restrictsListings {
+                                Text("The channel list has changed. Open Live TV to choose a channel.")
+                            } else if source.isAddon {
                                 NavigationLink(value: model.route(.catalog(namespace, collectionID, folder.id, index))) {
                                     VStack(alignment: .leading, spacing: Theme.Space.xs) {
                                         Text("\(source.type ?? "") · \(source.catalogID ?? "Catalog")")
@@ -439,6 +443,8 @@ private struct XperienceCatalogPage: View {
     let folderID: String
     let sourceIndex: Int
     let routeGeneration: UUID
+    @ObservedObject private var liveProtection = LiveTVPreferences.shared
+    @ObservedObject private var stationPrivacy = LiveStationPrivacy.shared
     @State private var items: [CoreMeta] = []
     @State private var offset = 0
     @State private var busy = false
@@ -467,7 +473,8 @@ private struct XperienceCatalogPage: View {
                     if let message { Text(message).foregroundStyle(Theme.Palette.textSecondary) }
                     if busy { ProgressView().accessibilityLabel("Loading catalog") }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 300))], spacing: Theme.Space.md) {
-                        ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                        let visible = items.excludingUnboundLive(LiveStationPrivacy.membership)
+                        ForEach(Array(visible.enumerated()), id: \.offset) { _, item in
                             NavigationLink(value: model.route(.detail(item.type, item.id, item.name))) {
                                 VStack(alignment: .leading, spacing: Theme.Space.sm) {
                                     Image(systemName: "film").font(Theme.Typography.screenTitle).accessibilityHidden(true)
@@ -546,12 +553,20 @@ private struct XperienceCatalogPage: View {
         do {
             let request = try model.catalogRequest(namespace: selected.namespace, collectionID: selected.collectionID,
                                                    folderID: selected.folderID, index: selected.sourceIndex)
+            if LiveTypes.contains(request.source.type ?? ""), LiveStationPrivacy.restrictsListings {
+                message = String(localized: "The channel list has changed. Open Live TV to choose a channel.")
+                return
+            }
             let page = try await XperienceCatalogClient.load(source: request.source, candidate: request.candidate, skip: skip)
             guard !Task.isCancelled, loadRequestID == requestID, activeSelection == selected,
                   model.accepts(request.generation), model.accepts(selected.generation) else { return }
             if !next { items = []; offset = 0 }
             var seen = Set(items.map { Identity(type: $0.type, id: $0.id) })
-            for item in page where seen.insert(.init(type: item.type, id: item.id)).inserted && items.count < XperienceCatalogClient.maximumItems { items.append(item) }
+            let provider = request.candidate.stationProvider
+            for var item in page where seen.insert(.init(type: item.type, id: item.id)).inserted && items.count < XperienceCatalogClient.maximumItems {
+                item.listingProvider = provider
+                items.append(item)
+            }
             offset += page.count
             let supportsSkip = request.candidate.catalogs.contains { catalog in
                 catalog.supportsSkip &&

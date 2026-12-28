@@ -1,5 +1,9 @@
 import Foundation
 
+@MainActor enum LiveStationPrivacy {
+    static func permitsPreview(_ item: CoreMetaItem, endpoint: URL) -> Bool { true }
+}
+
 // Local substitutes for the three network boundaries. All trailer parsing and routing is production code.
 @MainActor enum AddonURLGuard {
     enum Scope { case publicNetwork }
@@ -94,6 +98,15 @@ import Foundation
             let result = await run(live, secondData: fallback)
             precondition(result == nil && AddonURLGuard.seen == [first] && YouTubeDirectResolver.seen.isEmpty)
         }
+        for flags in [["isLive": true] as [String: Any], ["type": "Sports"], ["behaviorHints": ["scheduled": true]]] {
+            let marked = try payload(["trailerStreams": [flags.merging(["ytId": yt]) { _, new in new }]])
+            let blocked = await run(marked, secondData: fallback)
+            if blocked != nil || AddonURLGuard.seen != [first] || !YouTubeDirectResolver.seen.isEmpty {
+                print("FAIL a live-marked trailer reached the resolver")
+                exit(1)
+            }
+        }
+        print("PASS live, typed and scheduled trailers stay out of poster playback")
         for fields: [String: Any] in [[:], ["trailerStreams": [["url": "http://private.invalid/a.mp4"]]],
                                       ["trailerStreams": [["url": film, "externalUrl": film]]],
                                       ["trailerStreams": [["ytId": "../bad"]]]] {

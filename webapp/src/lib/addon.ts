@@ -17,7 +17,8 @@ import type {
   StreamResponse,
 } from "./types";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
-import { baseLanguage } from "./subtitleLanguageFilter";
+import { liveLocks } from "./liveLocks";
+import { baseLanguage, captionLanguage, sdhCaption } from "./subtitleLanguageFilter";
 import { noteSubtitleOwners } from "./streamSubtitles";
 import { isNativeAddonManifest } from "./nativeSyncProjection";
 import { readCappedBytes, readProviderText, RESOURCE_BYTES } from "./responseBytes";
@@ -445,11 +446,14 @@ function acceptsOffset(def: AddonCatalogDef, skip: number): boolean {
 
 /** Preserve ordinary rail indices. Only the Home editor sees dormant genre-required slots,
  *  including those whose last option was withdrawn, so a saved selection can still be cleared. */
-export function catalogRefs(addons: Addon[], purpose: "browse" | "search" | "home" = "browse"): CatalogRef[] {
+export function catalogRefs(addons: Addon[], purpose: "browse" | "search" | "home" | "live" = "browse"): CatalogRef[] {
   const refs: CatalogRef[] = [], dormant: CatalogRef[] = [];
+  const locks = liveLocks();
+  const withhold = purpose !== "live" && locks.restricted;
   for (const addon of addons) {
-    if (!resourceNames(addon.manifest).includes("catalog")) continue;
+    if (!resourceNames(addon.manifest).includes("catalog") || (withhold && !locks.forSource(addon)({}))) continue;
     for (const def of addon.manifest.catalogs ?? []) {
+      if (withhold && isLiveType(def.type)) continue;
       const ref = { addon, def };
       if (purpose === "search" ? acceptsSearch(ref) : acceptsCatalog(def, "browse")) refs.push(ref);
       else if (purpose === "home" && allowsCatalogRoute(def, "genre") && admitsCatalogType(addon, def.type)) {
@@ -488,15 +492,16 @@ function validMetas(list: unknown): MetaItem[] {
 }
 
 // Validate before removing duplicates. A broken card cannot reserve a valid sibling's ID.
-function catalogCards(list: unknown): MetaItem[] {
-  return validMetas(list)
+function catalogCards(list: unknown, allows?: (row: unknown) => boolean): MetaItem[] {
+  const rows = validMetas(list);
+  return (allows ? rows.filter(allows) : rows)
     .map(item => detailMeta(item, item.type, item.id))
     .filter(item => item !== null);
 }
 
 /** A provider cursor belongs to one catalogue selection, including its query. The protocol counts
  * raw entries, while end detection counts distinct typed titles, before any local visibility filter. */
-export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?: string; privateCatalog?: boolean; include?: (card: MetaItem) => boolean; retainDuplicate?: (card: MetaItem) => boolean;
+export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?: string; privateCatalog?: boolean; liveGuide?: boolean; include?: (card: MetaItem) => boolean; retainDuplicate?: (card: MetaItem) => boolean;
   observePage?: (rows: readonly unknown[], envelope: unknown, headers: Headers, strict: boolean, redirected: boolean) => void }) {
   const { genre, retainDuplicate } = options ?? {};
   const { transportUrl, manifest: { id: manifestID } } = ref.addon;
@@ -512,9 +517,12 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
     get issue() { return issue; },
     label: `${ref.addon.manifest.name} · ${ref.def.type}`,
     async read(mounted: () => boolean, signal?: AbortSignal): Promise<MetaItem[] | null> {
+      const locks = liveLocks();
+      const permits = options?.liveGuide ? undefined : locks.forSource(ref.addon);
       const current = () => !signal?.aborted && mounted() && ref.addon.transportUrl === transportUrl &&
-        ref.def.type === type && ref.def.id === id && allowed();
+        ref.def.type === type && ref.def.id === id && allowed() && (!permits || !locks.available || locks.current());
       if (loading || done || !current()) return null;
+      if (permits && !permits({ type })) { done = true; return []; }
       loading = true;
       const extra: Record<string, string | number> = {};
       if (query !== undefined) extra.search = query;
@@ -526,7 +534,9 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
         if (!headers || observed || !current()) return;
         observed = true;
         const rows = Array.isArray(data?.metas) ? data.metas : [];
-        options?.observePage?.(rows, data, headers, strict, redirected);
+        if (!options?.observePage) return;
+        const visible = permits && locks.restricted ? rows.filter(permits) : rows;
+        options.observePage(visible, data, headers, strict, redirected);
       };
       try {
         const url = catalogUrl(ref, Object.keys(extra).length ? extra : undefined);
@@ -535,14 +545,16 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
           live ? observe : undefined);
         if (!current()) return null;
         if (!Array.isArray(data?.metas)) throw new ProviderError("Invalid catalogue");
+        // The Live cursor must see all memberships before the station veto is applied.
         const cards = catalogCards(data.metas);
         // Even a malformed repeat with no display name can withdraw a previously accepted card.
         if (!live) observe(true, data);
         if (data.metas.length && !cards.length) throw new ProviderError("Invalid catalogue");
-        const fresh = distinctTitles(cards, seen);
+        const distinct = distinctTitles(cards, seen);
+        const fresh = permits ? distinct.filter(permits) : distinct;
         issue = "";
         skip += data.metas.length;
-        done = !fresh.length || !acceptsOffset(ref.def, skip);
+        done = !distinct.length || !acceptsOffset(ref.def, skip);
         if (done) seen.clear();
         // Count the raw provider page even if a mixed reply contains titles excluded from Search.
         if (options?.include) return fresh.filter(options.include);
@@ -550,7 +562,7 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
         // Only distinct cards count towards pagination and ordinary catalogues still return those alone.
         if (!retainDuplicate || fresh.length === cards.length) return fresh;
         const added = new Set(fresh);
-        return cards.filter(card => added.has(card) || retainDuplicate(card));
+        return cards.filter(card => added.has(card) || (!permits || permits(card)) && retainDuplicate(card));
       } catch (error) {
         if (!current()) return null;
         // A later page with no readable body may still carry a header veto.
@@ -577,8 +589,12 @@ export async function fetchCatalog(ref: CatalogRef, skip = 0, current = () => tr
   if (!acceptsCatalog(ref.def, "browse") || !acceptsOffset(ref.def, skip)) return [];
   const url = catalogUrl(ref, skip > 0 ? { skip } : undefined);
   try {
-    const data = await resourceJson<CatalogResponse>(url, current);
-    return catalogCards(data.metas);
+    const locks = liveLocks();
+    const permits = locks.forSource(ref.addon);
+    if (!permits({ type: ref.def.type })) return [];
+    const active = () => current() && locks.current();
+    const data = await resourceJson<CatalogResponse>(url, active);
+    return active() ? catalogCards(data.metas, permits) : [];
   } catch {
     return [];
   }
@@ -620,7 +636,10 @@ export async function fetchSimilar(meta: MetaItem, addons: Addon[], request: Rec
     const type = meta.type;
     const url = catalogUrl(ref, { genre });
     // A cast hop may outlive the initiating Detail page, never the exact genre source or grant.
-    const source = () => ref.addon.transportUrl === transport && ref.addon.manifest.id === manifest &&
+    const locks = liveLocks();
+    const permits = locks.forSource(ref.addon);
+    if (!permits(meta)) return [];
+    const source = () => locks.current() && ref.addon.transportUrl === transport && ref.addon.manifest.id === manifest &&
       owner(transport) && catalogUrl(ref, { genre }) === url &&
       genreSource([ref.addon], type, { owner, visible }, genre)?.def === ref.def;
     const current = () => !request.signal.aborted && request.current() && source();
@@ -646,9 +665,9 @@ export async function fetchSimilar(meta: MetaItem, addons: Addon[], request: Rec
     const results: MetaItem[] = [];
     const ids = new Map([[meta.id, [...initial.ids]]]);
     for (const row of validMetas(rows)) {
-      if (row.type !== type || seen.has(row.id)) continue;
+      if (row.type !== type || seen.has(row.id) || !permits(row)) continue;
       const group = index.group(row.id);
-      if (!group) continue;
+      if (!group || [...group.ids].some(id => !permits({ id }))) continue;
       seen.add(row.id);
       if (!group.blocked && group !== initial) {
         const item = detailMeta(row, type, row.id, ref.addon);
@@ -726,13 +745,15 @@ export function searchableRefs(addons: Addon[], types: string[], query?: string,
 /** Fetch one searchable catalog's page of results for `query`, with an optional `skip` for paging.
  *  Validated + empty on failure, so one bad add-on never breaks the merged results grid. */
 export async function fetchSearchPage(ref: CatalogRef, query: string, skip = 0, current = () => true, signal?: AbortSignal): Promise<MetaItem[]> {
-  const allowed = () => current() && acceptsSearch(ref, query) && acceptsOffset(ref.def, skip);
-  if (!allowed()) return [];
+  const locks = liveLocks();
+  const permits = locks.forSource(ref.addon);
+  const allowed = () => current() && (!locks.available || locks.current()) && acceptsSearch(ref, query) && acceptsOffset(ref.def, skip);
+  if (!allowed() || !permits({ type: ref.def.type })) return [];
   const extra: Record<string, string | number> = { search: query };
   if (skip > 0) extra.skip = skip;
   try {
     const data = await resourceJson<CatalogResponse>(catalogUrl(ref, extra), allowed, { signal, privateCatalog: true });
-    return allowed() ? catalogCards(data.metas) : [];
+    return allowed() ? catalogCards(data.metas, permits) : [];
   } catch {
     return [];
   }
@@ -746,9 +767,11 @@ interface MetadataRead {
 }
 /** Only an open detail page may retain the remaining candidates for a later viewer action. */
 interface DetailRequest extends MetadataRead {
+  acceptsStation?: (transport: string) => boolean;
   focused?: boolean;
   current(): boolean;
   remaining?(addons: Addon[]): void;
+  received?(addon: Addon, incomplete: boolean): void;
 }
 
 // Duplicate resource declarations cannot hide a refusal behind an earlier permissive entry.
@@ -902,9 +925,11 @@ export function detailMeta(meta: MetaItem, type: string, id: string, provider?: 
 /** Fetch a single title's full meta (description, videos/episodes, links) from the first add-on that
  *  serves `meta` for this id. Returns null when no add-on can resolve it. */
 export async function fetchMeta(addons: Addon[], type: string, id: string, detail?: DetailRequest): Promise<MetaItem | null> {
+  const locks = liveLocks();
   const seen = new Set<string>();
   const candidates = addons.filter(addon => {
-    if (!supportsResource(addon, "meta", type, id)) return false;
+    if (!supportsResource(addon, "meta", type, id) ||
+        (!locks.forSource(addon)({ type, id }) && !detail?.acceptsStation?.(addon.transportUrl))) return false;
     if (!detail) return true;
     const base = addonBaseDir(addon.transportUrl);
     if (seen.has(base)) return false;
@@ -914,8 +939,8 @@ export async function fetchMeta(addons: Addon[], type: string, id: string, detai
   const generation = healthGeneration("addons");
   for (const [index, addon] of candidates.entries()) {
     const transport = addon.transportUrl;
-    const current = () => !detail || (!detail.signal?.aborted && detail.current() &&
-      addon.transportUrl === transport && (!detail.owner || detail.owner(transport)));
+    const current = () => (!locks.available || locks.current()) && (!detail || (!detail.signal?.aborted && detail.current() &&
+      addon.transportUrl === transport && (!detail.owner || detail.owner(transport))));
     if (!current()) return null;
     const base = addonBaseDir(transport);
     try {
@@ -923,10 +948,23 @@ export async function fetchMeta(addons: Addon[], type: string, id: string, detai
       const data = await readMetadata(addon, url, type, id, generation, detail);
       if (!current()) return null;
       if (!data?.meta) continue;
+      let incomplete = false;
+      if (locks.restricted && detail?.acceptsStation?.(transport)) {
+        if (!locks.stationResponse(addon)(data.meta)) continue;
+      } else if (locks.restricted) {
+        const permits = locks.forSource(addon);
+        if (type === "series" && Array.isArray(data.meta.videos)) {
+          const episodes = data.meta.videos.filter(permits);
+          incomplete = episodes.length !== data.meta.videos.length;
+          if (incomplete) data.meta = { ...data.meta, videos: episodes };
+        }
+        if (!permits(data.meta)) continue;
+      }
       const meta = detail ? detailMeta(data.meta, type, id, addon) : data.meta;
       if (!meta) continue;
       if (isLiveType(type) && typeof meta === "object" &&
           (recordingDenied(data) || recordingDenied(data.meta) || recordingInstallationDenied(addon, type, id))) refuseRecording(meta);
+      detail?.received?.(addon, incomplete);
       if (type === "series") detail?.remaining?.(candidates.slice(index + 1));
       return meta;
     } catch {
@@ -964,8 +1002,13 @@ export function streamRequestID(addon: Addon, type: string, id: string, movieVid
   return supportsResource(addon, "stream", type, id) ? id : undefined;
 }
 
-interface StreamListing extends ResourceRead {
+interface PlaybackIdentity {
+  acceptsStation?: (transport: string) => boolean;
+  titleId?: string;
   movieVideoID?: string;
+}
+
+interface StreamListing extends ResourceRead, PlaybackIdentity {
   current: () => boolean;
   onGroup?: (group: StreamGroup, pending: number) => void;
   watchedInstallation?: (transport: string) => boolean;
@@ -975,9 +1018,15 @@ interface StreamListing extends ResourceRead {
  *  empty and failed installations, in the original order, for explicit single-provider retry. */
 export async function fetchStreams(addons: Addon[], type: string, id: string,
   listing?: StreamListing): Promise<StreamGroup[]> {
-  const current = () => !listing || (!listing.signal?.aborted && listing.current());
+  const locks = liveLocks();
+  const current = () => (!locks.available || locks.current()) && (!listing || (!listing.signal?.aborted && listing.current()));
   const seen = new Set<string>();
-  const target = (addon: Addon) => streamRequestID(addon, type, id, listing?.movieVideoID);
+  const target = (addon: Addon) => {
+    const request = streamRequestID(addon, type, id, listing?.movieVideoID);
+    if (locks.restricted && !listing?.acceptsStation?.(addon.transportUrl) &&
+        !locks.forSource(addon)({ type, id, metaId: listing?.titleId, videoId: request, defaultVideoId: listing?.movieVideoID })) return;
+    return request;
+  };
   const candidates: { addon: Addon; requestID: string }[] = [];
   for (const addon of addons) {
     if (seen.has(addon.transportUrl)) continue;
@@ -1029,7 +1078,9 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
           recordingRows.set(key, false);
         }
       }
-      const streams = data.streams.map(displayStream).filter(isStreamRow);
+      const rows = !locks.restricted ? data.streams : data.streams.filter(
+        listing?.acceptsStation?.(transportUrl) ? locks.stationResponse(addon) : locks.forSource(addon));
+      const streams = rows.map(displayStream).filter(isStreamRow);
       if (!streams.length) throw new ProviderError(data.streams.length ? "Invalid sources" : "No sources");
       if (observe) for (const row of streams) if (row.url) {
         const key = mediaPath(row.url);
@@ -1087,28 +1138,32 @@ export function subtitleInstallation(track: SubtitleTrack, episode: string): str
  *  of that language are kept, its number in the list ("EN", or "FR 1", "FR 2"). */
 export function keepSubtitleTracks(tracks: SubtitleTrack[], sourceNumber?: (track: SubtitleTrack) => number): SubtitleTrack[] {
   const perLanguage = new Map<string, number>();
-  const kept: Array<{ track: SubtitleTrack; key: string; number: number }> = [];
+  const kept: Array<{ track: SubtitleTrack; key: string; lang: string; number: number }> = [];
   for (const track of tracks) {
     if (kept.length >= WEB_MAX_TRACKS) break;
-    const key = track.lang.toLowerCase();
+    const lang = captionLanguage(track.lang, track.label);
+    const key = lang.toLowerCase();
     const number = (perLanguage.get(key) ?? 0) + 1;
     if (number > WEB_MAX_PER_LANGUAGE) continue;
     perLanguage.set(key, number);
-    kept.push({ track, key, number });
+    kept.push({ track, key, lang, number });
   }
-  return kept.map(({ track, key, number }) => {
-    const language = track.lang.toUpperCase();
+  return kept.map(({ track, key, lang, number }) => {
+    const language = lang.toUpperCase();
     // A release name can signal forced lines. Only the role belongs in the menu.
     const info = track as SubtitleTrack & { subtitleFileName?: unknown; forced?: unknown };
     const forced = info.forced === true || (typeof info.subtitleFileName === "string" &&
       info.subtitleFileName.length <= 512 && /(?:^|[^\p{L}\p{N}])forced(?:$|[^\p{L}\p{N}])/iu.test(info.subtitleFileName));
+    const accessible = (track as { sdh?: unknown }).sdh === true ||
+      (track as { hearingImpaired?: unknown }).hearingImpaired === true || sdhCaption({ label: track.label }) ||
+      (typeof info.subtitleFileName === "string" && info.subtitleFileName.length <= 512 && sdhCaption({ label: info.subtitleFileName }));
     const result: SubtitleTrack = {
       id: typeof track.id === "string" ? track.id : track.url,
       ...(forced ? { forcedLines: true } : {}),
       ...(sourceNumber ? { sourceNumber: sourceNumber(track) } : {}),
       url: track.url,
-      lang: track.lang,
-      label: (perLanguage.get(key) ?? 0) > 1 ? `${language} ${number}` : language,
+      lang,
+      label: ((perLanguage.get(key) ?? 0) > 1 ? `${language} ${number}` : language) + (accessible ? " · SDH" : ""),
     };
     const origin = subtitleOrigins.get(track);
     if (origin) subtitleOrigins.set(result, origin);
@@ -1120,16 +1175,26 @@ export function keepSubtitleTracks(tracks: SubtitleTrack[], sourceNumber?: (trac
  *  keeping a few files per language (keepSubtitleTracks) so the player adds a sane number of <track>s
  *  and the viewer has another file to pick by hand. Empty on failure. `id` is the title id for movies,
  *  or the episode video id (ttSeries:S:E) for series. */
-export async function fetchSubtitles(addons: Addon[], type: string, id: string): Promise<SubtitleTrack[]> {
-  const candidates = addons.filter((a) => supportsResource(a, "subtitles", type, id));
+export async function fetchSubtitles(addons: Addon[], type: string, id: string,
+  selection?: PlaybackIdentity & { current?: () => boolean }): Promise<SubtitleTrack[]> {
+  const locks = liveLocks();
+  const current = () => locks.current() && (!selection?.current || selection.current());
+  const target = { type, id, metaId: selection?.titleId, defaultVideoId: selection?.movieVideoID };
+  const eligible = (addon: Addon) => supportsResource(addon, "subtitles", type, id) &&
+    (selection?.acceptsStation?.(addon.transportUrl) || locks.forSource(addon)(target));
+  if (!current()) return [];
+  const candidates = addons.filter(eligible);
   const groups = await Promise.all(
     candidates.map(async (addon): Promise<SubtitleTrack[]> => {
-      const base = addonBaseDir(addon.transportUrl);
+      const { transportUrl } = addon;
+      const base = addonBaseDir(transportUrl);
       const url = `${base}/subtitles/${encodeURIComponent(type)}/${encodeId(id)}.json`;
       try {
         const data = await fetchJson<{ subtitles?: SubtitleTrack[] }>(url);
+        if (!current() || addon.transportUrl !== transportUrl || !eligible(addon)) return [];
+        const permits = selection?.acceptsStation?.(transportUrl) ? locks.stationResponse(addon) : locks.forSource(addon);
         const tracks = (data.subtitles ?? []).filter(
-          (s) => s && typeof s.url === "string" && typeof s.lang === "string" && /^https?:\/\//i.test(s.url),
+          (s) => s && typeof s.url === "string" && typeof s.lang === "string" && /^https?:\/\//i.test(s.url) && permits(s),
         );
         if (type === "series" && tracks.length && tracks.length <= 512 && addon.transportUrl.length <= 4096 &&
             typeof addon.manifest.id === "string" && addon.manifest.id.trim() && addon.manifest.id.length <= 256 &&
@@ -1148,6 +1213,7 @@ export async function fetchSubtitles(addons: Addon[], type: string, id: string):
       }
     }),
   );
+  if (!current()) return [];
   // Identify only retained matches, without carrying provider URLs, names or self-reported origins.
   const kept = keepSubtitleTracks(groups.flat(), groups.length > 1
     ? track => groups.findIndex(group => group.includes(track)) + 1 : undefined);

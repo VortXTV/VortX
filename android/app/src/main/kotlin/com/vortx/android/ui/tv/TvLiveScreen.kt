@@ -4,6 +4,8 @@ import com.vortx.android.ui.components.LiveMultiview
 import com.vortx.android.ui.components.LiveBackupEditor
 import com.vortx.android.ui.components.LiveRecordLibraryButton
 import com.vortx.android.ui.components.LocalLiveRecordViewModel
+import com.vortx.android.ui.components.LiveLockEditor
+import com.vortx.android.ui.components.LiveSettingsGate
 import com.vortx.android.ui.components.rememberLiveBackupAccess
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -62,6 +64,7 @@ import coil3.compose.AsyncImage
 import com.vortx.android.R
 import com.vortx.android.iptv.LiveGuideChannel
 import com.vortx.android.iptv.LiveStationBoard
+import com.vortx.android.ui.components.visibilityMessage
 import com.vortx.android.iptv.LiveTVPreferences
 import com.vortx.android.iptv.LiveViewModel
 import com.vortx.android.iptv.key
@@ -104,22 +107,25 @@ import kotlinx.coroutines.delay
 fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, modifier: Modifier = Modifier) {
     com.vortx.android.ui.components.GuideSettingsSource(viewModel)
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val boardOwner by viewModel.boardOwner.collectAsStateWithLifecycle()
     when (val s = state) {
         is UiState.Loading -> TvLoading(modifier)
         is UiState.Error -> TvError(s.message, onRetry = viewModel::retry, modifier = modifier)
         is UiState.Success ->
-            if (s.data.isEmpty()) {
+            if (s.data.isEmpty() && boardOwner == null) {
                 TvEmpty(
                     "No Live TV add-ons installed. Install an add-on that provides live TV, channels, or " +
                         "events in Settings > Add-ons and its channels will show up here.",
                     modifier,
                 )
             } else {
-                val publisher = viewModel.boardOwner.collectAsStateWithLifecycle().value ?: return TvLoading(modifier)
+                val publisher = boardOwner ?: return TvLoading(modifier)
                 val live = rememberLiveTVPreferences(publisher)
                 val openedFor = live.state.collectAsStateWithLifecycle().value
+                val lockRevision = live.liveLocks?.changes?.collectAsStateWithLifecycle()?.value
                 val current = {
-                    viewModel.isCurrentBoard(s, publisher, openedFor.profileId) &&
+                    live.liveLocks?.changes?.value === lockRevision &&
+                        viewModel.isCurrentBoard(s, publisher, openedFor.profileId) &&
                         live.isCurrent(openedFor, publisher) && live.state.value.layoutRevision == openedFor.layoutRevision
                 }
                 if (!current()) return TvLoading(modifier)
@@ -127,6 +133,7 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                 val board = rememberLiveBoard(s.data, live, openedFor, publisher, current) ?: return TvLoading(modifier)
                 if (board === unreadableLiveBoard) return TvError(stringResource(R.string.live_station_read_error),
                     onRetry = viewModel::retry, modifier = modifier)
+                var locking by remember(board) { mutableStateOf(false) }
                 var editing by remember(board) { mutableStateOf(false) }
                 val backupAccess = rememberLiveBackupAccess(publisher)
                 var multiview by remember(board, backupAccess) { mutableStateOf(false) }
@@ -143,11 +150,19 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                         LocalFixtureViewer provides backupAccess?.let { FixtureViewer(publisher, it) }) {
                         if (multiview && backupAccess != null) {
                             LiveMultiview(viewModel, s, board, publisher, backupAccess, tv = true) { multiview = false }
+                        } else if (locking) {
+                            LiveLockEditor(publisher, s.data, board, true, modifier) { locking = false }
                         } else if (editingBackups && backupAccess != null) {
-                            LiveBackupEditor(viewModel, s, board, live, openedFor, publisher, backupAccess,
-                                tv = true, modifier = modifier) { editingBackups = false }
+                            LiveSettingsGate(publisher, true, modifier, current, { editingBackups = false }) { allowed ->
+                                LiveBackupEditor(viewModel, s, board, live, openedFor, publisher, { backupAccess() && allowed() },
+                                    tv = true, modifier = modifier) { editingBackups = false }
+                            }
                         } else if (editing) {
-                            LiveChannelEditor(board, live, openedFor, publisher, tv = true, modifier = modifier) { editing = false }
+                            LiveSettingsGate(publisher, true, modifier, current, { editing = false }) { allowed ->
+                                CompositionLocalProvider(LocalLiveBoardCurrent provides allowed) {
+                                    LiveChannelEditor(board, live, openedFor, publisher, tv = true, modifier = modifier) { editing = false }
+                                }
+                            }
                         } else if (showGuide && board.channels.isNotEmpty()) {
                             TvLiveGuideScreen(
                                 channels = channels,
@@ -165,6 +180,7 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                             ) {
                                 CompositionLocalProvider(LocalLiveTileNumbers provides numbers.byKey) {
                                     TvLiveContent(board, live, open, Modifier, onGuide = { numberInput.cancel(); showGuide = true },
+                                        onLocks = { numberInput.cancel(); if (current()) locking = true },
                                         onOpenRecordings = numberInput::cancel,
                                         onMultiview = backupAccess?.let { allowed -> {
                                             numberInput.cancel()
@@ -200,6 +216,7 @@ private fun TvLiveContent(
     onOpenRecordings: () -> Unit,
     onMultiview: (() -> Unit)?,
     onManage: () -> Unit,
+    onLocks: () -> Unit,
     onBackups: (() -> Unit)?,
 ) {
     val colors = VortXTheme.colors
@@ -261,6 +278,11 @@ private fun TvLiveContent(
                         TvFilterChip(stringResource(R.string.live_manage_channels), false, onManage,
                             modifier = if (rails.isEmpty()) Modifier.focusRequester(firstCardFocus) else Modifier)
                     }
+                    if (board.lockSources.isNotEmpty()) {
+                        TvFilterChip(stringResource(R.string.live_locks), false, onLocks,
+                            modifier = if (rails.isEmpty() && board.playlists.isEmpty()) Modifier.focusRequester(firstCardFocus)
+                                else Modifier)
+                    }
                     if (onBackups != null && board.channels.isNotEmpty()) {
                         TvFilterChip(stringResource(R.string.live_backups), false, onBackups)
                     }
@@ -272,9 +294,9 @@ private fun TvLiveContent(
                     }
                 }
             }
-            if (board.channels.isEmpty() && board.allChannels.isNotEmpty()) {
+            board.visibilityMessage()?.let { message ->
                 item(key = "live-hidden") {
-                    Text(stringResource(R.string.live_all_hidden), style = VortXTheme.type.body,
+                    Text(stringResource(message), style = VortXTheme.type.body,
                         modifier = Modifier.padding(horizontal = TvDimens.edge))
                 }
             }

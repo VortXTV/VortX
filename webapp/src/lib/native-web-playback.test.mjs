@@ -38,7 +38,7 @@ const nativeMocks = {
       {movieEnd:item?.type==="movie"?()=>f.movieEnds++:undefined})};
     export const recordProgress=(item,t,d,admitted)=>{if(admitted())f.recorded.push(item.resumeId)};
     export const cwPosition=()=>f.resume;`,
-  "./settings": `export const getSettings=()=>({timeLabelMode:"total",showClock:false});
+  "./settings": `export const getSettings=()=>({timeLabelMode:"total",showClock:false,...f.trackSettings});
     export const onSettingsChange=()=>()=>{};export const updateSettings=()=>{};`,
   "./dom": `export const el=()=>f.player;export const escapeHtml=String;`,
 };
@@ -2698,4 +2698,108 @@ test("Up next desktop source choice confirms one destination and never creates t
   await press('[data-action="play-stream"]');
   assert.deepEqual(f.starts, [75, 75]);
   assert.equal(f.creates.length, 2);
+});
+
+test("native tracks use actual per-kind IDs, confirm choices, and retire stale or replaced menus", async () => {
+  const f = await setup("#/watch/movie/tt5");
+  f.trackSettings = { audioLang: "pt-BR", subtitleLang: "zh-Hant", subtitlesMode: "always" };
+  const invoke = globalThis.__TAURI__.core.invoke;
+  const changes = [];
+  const track = (kind, id, language, selected = false) => ({
+    kind, id, language, selected, forced: false, sdh: false, original: false, commentary: false, descriptive: false, default: false,
+  });
+  let rows = [track("audio", 37, "pt-PT", true), track("audio", 91, "pob"),
+    { ...track("audio", 99, "pt-BR"), commentary: true },
+    track("sub", 91, "zh-Hans"), track("sub", 123, "chi-Hant-TW")];
+  globalThis.__TAURI__.core.invoke = async (name, args) => {
+    if (name === "mpv_tracks" || name === "mpv_choose_track") {
+      assert.equal(args.sessionId, "1");
+      if (name === "mpv_choose_track") {
+        assert.deepEqual(args.expected, rows);
+        changes.push([args.kind, args.id]);
+        rows = rows.map(row => row.kind === args.kind ? { ...row, selected: row.id === args.id } : row);
+      }
+      return structuredClone(rows);
+    }
+    const reply = await invoke(name, args);
+    if (name === "server_base_url") reply.methods.push("mpv_tracks", "mpv_choose_track");
+    return reply;
+  };
+  try {
+    assert.ok(await desktop.primeTorrentServer());
+    await press();
+    await flush();
+    assert.deepEqual(changes, [["audio", 91], ["sub", 123]]);
+    f.player.querySelector("[data-player-more]").click();
+    await flush();
+    const button = key => f.player.querySelector('[data-native-track="' + key + '"]');
+    assert.equal(button("audio:91").getAttribute("aria-checked"), "true");
+    assert.equal(button("sub:123").getAttribute("aria-checked"), "true");
+    const comment = button("audio:99");
+    comment.focus();
+    comment.click();
+    await flush();
+    assert.deepEqual(changes.at(-1), ["audio", 99]);
+    assert.equal(document.activeElement, button("audio:99"));
+    button("sub:0").click();
+    await flush();
+    assert.deepEqual(changes.at(-1), ["sub", 0]);
+    const old = button("sub:91");
+    rows = [track("audio", 99, "it", true), track("sub", 91, "en")];
+    await pollStatus();
+    old.click();
+    await flush();
+    assert.equal(changes.length, 4);
+    f.account++;
+    button("sub:91")?.click();
+    await flush();
+    assert.equal(changes.length, 4);
+  } finally { delete f.trackSettings; }
+});
+
+test("native tracks explain a legacy shell without sending unsupported commands", async () => {
+  const f = await setup("#/watch/movie/tt5", true);
+  await press();
+  f.player.querySelector("[data-player-more]").click();
+  await flush();
+  assert.match(f.player.querySelector(".pa-native").textContent, /audio and subtitles.*native player/i);
+  assert.equal(f.commands.some(name => name.startsWith("mpv_track") || name === "mpv_choose_track"), false);
+});
+
+test("an unconfirmed automatic switch does not loop, and a changed native inventory can recover", async () => {
+  const f = await setup("#/watch/movie/tt5");
+  f.trackSettings = { audioLang: "en-GB", subtitlesMode: "off" };
+  const invoke = globalThis.__TAURI__.core.invoke;
+  const changes = [];
+  const row = (id, language, selected) => ({
+    kind: "audio", id, language, selected, forced: false, sdh: false, original: false,
+    commentary: false, descriptive: false, default: false,
+  });
+  let rows = [row(9, "fr", true), row(13, "en-GB", false)];
+  globalThis.__TAURI__.core.invoke = async (name, args) => {
+    if (name === "mpv_choose_track") {
+      changes.push(args.id);
+      if (args.id === 14) rows = [row(9, "fr", false), row(14, "en-GB", true)];
+      return structuredClone(rows);
+    }
+    if (name === "mpv_tracks") return structuredClone(rows);
+    const reply = await invoke(name, args);
+    if (name === "server_base_url") reply.methods.push("mpv_tracks", "mpv_choose_track");
+    return reply;
+  };
+  try {
+    assert.ok(await desktop.primeTorrentServer());
+    await press();
+    await pollStatus();
+    await pollStatus();
+    assert.deepEqual(changes, [13]);
+    f.player.querySelector("[data-player-more]").click();
+    await flush();
+    assert.match(f.player.querySelector(".pa-native").textContent, /could not switch/i);
+    assert.equal(f.player.querySelector('[data-native-track="audio:9"]').getAttribute("aria-checked"), "true");
+    rows = [row(9, "fr", true), row(14, "en-GB", false)];
+    await pollStatus();
+    assert.deepEqual(changes, [13, 14]);
+    assert.equal(f.player.querySelector('[data-native-track="audio:14"]').getAttribute("aria-checked"), "true");
+  } finally { delete f.trackSettings; }
 });

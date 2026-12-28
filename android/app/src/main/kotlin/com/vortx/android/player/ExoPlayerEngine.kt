@@ -114,7 +114,59 @@ internal fun media3TrackDisposition(type: Int, roles: Int, selection: Int) = Tra
         roles and (C.ROLE_FLAG_TRANSCRIBES_DIALOG or C.ROLE_FLAG_CAPTION) != 0,
     commentary = (roles and C.ROLE_FLAG_COMMENTARY) != 0,
     containerDefault = (selection and C.SELECTION_FLAG_DEFAULT) != 0,
+    original = if (type == C.TRACK_TYPE_AUDIO && roles and C.ROLE_FLAG_DUB != 0) false else null,
 )
+
+/// Map Media3 [Tracks] to the chrome's [PlayerTrack] lists. The engine-native id is the group index
+/// encoded with the track index inside it, so [selectAudioTrack] / [selectSubtitleTrack] can rebuild
+/// the override. Kept simple: one entry per selectable format.
+internal data class MappedTracks(val audio: List<PlayerTrack>, val subs: List<PlayerTrack>,
+                                val unsupportedAudio: Boolean, val unsupportedSubs: Boolean)
+
+@UnstableApi
+internal fun mapMedia3Tracks(tracks: Tracks, serverFile: Boolean): MappedTracks {
+    val audio = mutableListOf<PlayerTrack>()
+    val subs = mutableListOf<PlayerTrack>()
+    var unsupportedAudio = false
+    var unsupportedSubs = false
+    tracks.groups.forEachIndexed { groupIndex, group ->
+        if (group.type != C.TRACK_TYPE_AUDIO && group.type != C.TRACK_TYPE_TEXT) return@forEachIndexed
+        for (trackIndex in 0 until group.length) {
+            val id = media3SelectableTrackId(groupIndex, trackIndex, group.getTrackSupport(trackIndex))
+            if (id == null) {
+                if (group.type == C.TRACK_TYPE_AUDIO) unsupportedAudio = true else unsupportedSubs = true
+                continue
+            }
+            val format = group.getTrackFormat(trackIndex)
+            val entry = PlayerTrack(
+                id = id,
+                title = format.label ?: format.language ?: "Track ${audio.size + subs.size + 1}",
+                lang = format.language,
+                selected = group.isTrackSelected(trackIndex),
+                fileAudio = group.type == C.TRACK_TYPE_AUDIO &&
+                    (!serverFile ||
+                        format.cryptoType == C.CRYPTO_TYPE_NONE && format.drmInitData == null),
+                // Carry the container's forced disposition so TrackSelector's forced-subtitle policy
+                // can key off the flag (not the title text), matching the mpv engine.
+                forced = (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0,
+                disposition = media3TrackDisposition(group.type, format.roleFlags, format.selectionFlags)
+                    .withHearingLabel(group.type, group.getTrackSupport(trackIndex), format.label, format.labels),
+                // Audio channel count for the fidelity tie-break (0 for non-audio; NO_VALUE there).
+                channels = if (group.type == C.TRACK_TYPE_AUDIO && format.channelCount != Format.NO_VALUE) {
+                    format.channelCount
+                } else {
+                    0
+                },
+            )
+            when (group.type) {
+                C.TRACK_TYPE_AUDIO -> audio.add(entry)
+                C.TRACK_TYPE_TEXT -> subs.add(entry)
+                else -> Unit
+            }
+        }
+    }
+    return MappedTracks(audio, subs, unsupportedAudio, unsupportedSubs)
+}
 
 /// The Media3/ExoPlayer [PlayerEngine]: the DV/Atmos-preferred engine AND the runtime fallback when
 /// libmpv is unavailable. This is the same ExoPlayer setup the original [PlayerScreen] carried (one
@@ -510,7 +562,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     ) {
         if (metadataInputs.isReleased || serverInterrupted) return
         val current = _state.value
-        val (audio, subs) = if (tracks != null) mapTracks(tracks) else current.audioTracks to current.subtitleTracks
+        val mapped = tracks?.let(::mapTracks)
         _state.value = current.copy(
             positionMs = player.currentPosition.coerceAtLeast(0L),
             durationMs = current.observedDurationMs(player.duration),
@@ -518,8 +570,10 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             isPaused = !player.playWhenReady,
             isBuffering = buffering,
             hasEnded = ended,
-            audioTracks = audio,
-            subtitleTracks = subs,
+            audioTracks = mapped?.audio ?: current.audioTracks,
+            subtitleTracks = mapped?.subs ?: current.subtitleTracks,
+            unsupportedAudioTracks = mapped?.unsupportedAudio ?: current.unsupportedAudioTracks,
+            unsupportedSubtitleTracks = mapped?.unsupportedSubs ?: current.unsupportedSubtitleTracks,
             metadata = activeMetadata(),
         )
     }
@@ -832,45 +886,8 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         _state.value = _state.value.copy(startupEvidence = settledStartupEvidence(_state.value.startupEvidence, evidence))
     }
 
-    /// Map Media3 [Tracks] to the chrome's [PlayerTrack] lists. The engine-native id is the group index
-    /// encoded with the track index inside it, so [selectAudioTrack] / [selectSubtitleTrack] can rebuild
-    /// the override. Kept simple: one entry per selectable format.
-    private fun mapTracks(tracks: Tracks): Pair<List<PlayerTrack>, List<PlayerTrack>> {
-        val audio = mutableListOf<PlayerTrack>()
-        val subs = mutableListOf<PlayerTrack>()
-        tracks.groups.forEachIndexed { groupIndex, group ->
-            for (trackIndex in 0 until group.length) {
-                val format = group.getTrackFormat(trackIndex)
-                val id = encodeTrackId(groupIndex, trackIndex)
-                val entry = PlayerTrack(
-                    id = id,
-                    title = format.label ?: format.language ?: "Track ${audio.size + subs.size + 1}",
-                    lang = format.language,
-                    selected = group.isTrackSelected(trackIndex),
-                    fileAudio = group.type == C.TRACK_TYPE_AUDIO && group.getTrackSupport(trackIndex) == C.FORMAT_HANDLED &&
-                        (lastPlayable?.playbackLease !is MediaServerPlayback ||
-                            format.cryptoType == C.CRYPTO_TYPE_NONE && format.drmInitData == null),
-                    // Carry the container's forced disposition so TrackSelector's forced-subtitle policy
-                    // can key off the flag (not the title text), matching the mpv engine.
-                    forced = (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0,
-                    disposition = media3TrackDisposition(group.type, format.roleFlags, format.selectionFlags)
-                        .withHearingLabel(group.type, group.getTrackSupport(trackIndex), format.label, format.labels),
-                    // Audio channel count for the fidelity tie-break (0 for non-audio; NO_VALUE there).
-                    channels = if (group.type == C.TRACK_TYPE_AUDIO && format.channelCount != Format.NO_VALUE) {
-                        format.channelCount
-                    } else {
-                        0
-                    },
-                )
-                when (group.type) {
-                    C.TRACK_TYPE_AUDIO -> audio.add(entry)
-                    C.TRACK_TYPE_TEXT -> subs.add(entry)
-                    else -> Unit
-                }
-            }
-        }
-        return audio to subs
-    }
+    private fun mapTracks(tracks: Tracks) =
+        mapMedia3Tracks(tracks, lastPlayable?.playbackLease is MediaServerPlayback)
 
     private fun encodeTrackId(group: Int, track: Int): Int = group * 1000 + track
 
@@ -1197,7 +1214,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             C.TRACK_TYPE_TEXT !in player.trackSelectionParameters.disabledTrackTypes) return emptyList()
         val tracks = player.currentTracks
         if (tracks.groups.size > 4096 || tracks.groups.any { it.length > 1000 }) return emptyList()
-        val subtitles = mapTracks(tracks).second
+        val subtitles = mapTracks(tracks).subs
         if (subtitles != state.value.subtitleTracks || subtitles.any { it.selected }) return emptyList()
         return subtitles.filter { track ->
             val group = tracks.groups[track.id / 1000]
@@ -1259,6 +1276,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     override fun selectAudioTrack(id: Int) = selectTrack(id, C.TRACK_TYPE_AUDIO)
 
     override fun selectSubtitleTrack(id: Int?) {
+        if (id != null && !canSelectTrack(id, C.TRACK_TYPE_TEXT)) return
         if (beginSubtitleSelection() == null) return
         applySubtitleTrack(id)
     }
@@ -1273,19 +1291,24 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
                 .build()
             return
         }
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            .build()
         selectTrack(id, C.TRACK_TYPE_TEXT)
     }
 
+    private fun canSelectTrack(id: Int, type: Int): Boolean {
+        if (id < 0 || subtitleReleased || originalPlaybackOwner?.isActive != true ||
+            Looper.myLooper() !== player.applicationLooper) return false
+        val group = player.currentTracks.groups.getOrNull(id / 1000) ?: return false
+        val index = id % 1000
+        return group.type == type && index < group.length &&
+            media3SelectableTrackId(id / 1000, index, group.getTrackSupport(index)) == id
+    }
+
     private fun selectTrack(id: Int, type: Int) {
-        val groupIndex = id / 1000
-        val trackIndex = id % 1000
-        val group = player.currentTracks.groups.getOrNull(groupIndex) ?: return
-        if (group.type != type) return
+        if (!canSelectTrack(id, type)) return
+        val group = player.currentTracks.groups[id / 1000]
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, trackIndex))
+            .setTrackTypeDisabled(type, false)
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, id % 1000))
             .build()
     }
 
@@ -1336,7 +1359,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         originalPlaybackOwner?.isActive == true && subtitleSelections.isCurrent(request)
 
     override fun selectSubtitleTrack(id: Int?, request: PlayerSubtitleSelection): Boolean {
-        if (!isSubtitleSelectionCurrent(request)) return false
+        if (!isSubtitleSelectionCurrent(request) || id != null && !canSelectTrack(id, C.TRACK_TYPE_TEXT)) return false
         retireOwnedSubtitle()
         applySubtitleTrack(id)
         return true
@@ -1727,6 +1750,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         if (pendingSidecar !== pending) return
         pendingSidecar = null
         val group = groups[exact.group]
+        if (media3SelectableTrackId(exact.group, exact.track, group.getTrackSupport(exact.track)) == null) return
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, exact.track))

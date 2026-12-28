@@ -64,6 +64,12 @@ export interface Settings extends BadgeSettings {
   // The apps' Playback "Trailer language" row (stremiox.trailerLanguage). Empty follows the audio language, then
   // the browser's language. Device-local: never in the account sync lists (the playback parser rejects it).
   trailerLanguage: string;
+  // Presentation stays on this device. Zero retains the browser's automatic delay.
+  trailerDelay: 0 | 1 | 3 | 5 | 10;
+  trailerFraming: "fit" | "fill" | "zoom";
+  trailerFocus: "center" | "top" | "bottom" | "left" | "right";
+  lightweightBrowsing: boolean;
+  ambientEffects: "system" | "always" | "off";
   mdblistKey: string; // optional MDBList API key for IMDb/RT/TMDB ratings on the detail page
   subtitleScale: number; // 0.7 - 1.8, scales the player's subtitle text (video::cue)
   subtitleBackground: boolean; // legacy translucent-backing flag; superseded by subtitleEdge (kept for migration)
@@ -183,6 +189,19 @@ export const TEXT_STEP = 0.05;
 
 const KEY = "vortx.web.settings.v1";
 
+/** These local choices never grant playback or sound. */
+function browseChoices(s: Partial<Settings>) {
+  const { trailerDelay, trailerFraming, trailerFocus, ambientEffects } = s;
+  return {
+    trailerDelay: trailerDelay === 1 || trailerDelay === 3 || trailerDelay === 5 || trailerDelay === 10 ? trailerDelay : 0,
+    trailerFraming: trailerFraming === "fit" || trailerFraming === "zoom" ? trailerFraming : "fill",
+    trailerFocus: trailerFocus === "top" || trailerFocus === "bottom" || trailerFocus === "left" || trailerFocus === "right"
+      ? trailerFocus : "center",
+    lightweightBrowsing: s.lightweightBrowsing === true,
+    ambientEffects: ambientEffects === "always" || ambientEffects === "off" ? ambientEffects : "system",
+  } as const;
+}
+
 const DEFAULTS: Settings = {
   ...BADGE_DEFAULTS,
   accentID: "vortx",
@@ -197,6 +216,7 @@ const DEFAULTS: Settings = {
   trailerAutoplayOrder: "any",
   trailerAutoplayTeasersOnly: false,
   trailerLanguage: "",
+  ...browseChoices({}),
   mdblistKey: "",
   subtitleScale: 1,
   subtitleBackground: true,
@@ -316,6 +336,7 @@ export function canonicalizeSettings(s: Settings): Settings {
   return {
     ...s,
     ...badgeSettings(s),
+    ...browseChoices(s),
     // Old local exports may contain an unreadable preference. Keep the rest available, and keep
     // unknown array slots because a newer build can understand them.
     sourceOrder: Array.isArray(s.sourceOrder) ? s.sourceOrder : [...DEFAULTS.sourceOrder],
@@ -447,6 +468,7 @@ export function getSettings(refresh?: "permissions" | "episode-preview"): Settin
 export function applySettingsSnapshot(snapshot: Partial<Settings>): Settings {
   const patch = { ...snapshot };
   for (const key of browserPermissions) delete patch[key];
+  for (const key of Object.keys(browseChoices({})) as (keyof Settings)[]) delete patch[key];
   return updateSettings(patch);
 }
 
@@ -455,7 +477,7 @@ export function updateSettings(patch: Partial<Settings>): Settings {
   const previous = getSettings("permissions");
   const next = { ...previous, ...patch };
   if (previous.mdblistKey !== next.mdblistKey) forgetMDBListHealth();
-  Object.assign(next, badgeSettings(next));
+  Object.assign(next, badgeSettings(next), browseChoices(next));
   cache = next;
   try {
     const raw = JSON.stringify(next);
@@ -566,6 +588,8 @@ export function applySettings(s: Settings = getSettings()): void {
     typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   const reduceMotion = s.performance === "reduced" || (s.performance === "auto" && osReduce);
   root.dataset.perf = reduceMotion ? "reduced" : "full";
+  root.setAttribute?.("data-lightweight", String(s.lightweightBrowsing));
+  root.setAttribute?.("data-ambient", s.ambientEffects);
 
   // Subtitle style: the player's native <track> cues read these via `video::cue` (see app.css).
   for (const [key, value] of Object.entries(subtitlePaint(s))) root.style.setProperty(key, value);

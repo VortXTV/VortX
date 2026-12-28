@@ -95,6 +95,7 @@ struct LiveStationBoard {
         let title: String
         let items: [Listing]
         var playlist = ""
+        var foldedAliases: [String: [String]] = [:]
     }
     private(set) var channels: [LiveGuideChannel]
     private(set) var rows: [Rail] = []
@@ -102,6 +103,9 @@ struct LiveStationBoard {
     private(set) var hiddenKeys = Set<String>()
     private(set) var collections = LiveStationGroups()
     private(set) var explicit: [String: Int] = [:]
+    private(set) var requiresProvider = false
+    private var incompleteGroups = Set<String>()
+    private(set) var membership = LiveStationMembership(policy: .init())
     private var ambiguousIDs = Set<String>()
     private(set) var disputedStations = Set<String>()
     var groupKeys: Set<String> { Set(rows.map(\.id)) }
@@ -123,12 +127,16 @@ struct LiveStationBoard {
         let exact = Dictionary(channels.map { (LiveStationIdentity($0.addonBase, $0.type, $0.id), $0) },
                                uniquingKeysWith: { first, _ in first })
         for row in source {
+            if row.pageFailed || row.pageIncomplete { incompleteGroups.insert("rail." + LiveGuideChannel.digest(row.id)) }
             let base = LiveGuideChannel.base(of: row)
             var seen: [String: String] = [:]
+            var foldedAliases: [String: [String]] = [:]
             let items = row.items.compactMap { meta -> Listing? in
                 guard let channel = exact[LiveStationIdentity(base, meta.type, meta.id)] else { return nil }
                 if let name = seen[channel.key] {
                     if name != meta.name { disputedStations.insert(channel.key) }
+                    let aliases = meta.stationAliases
+                    if !aliases.isEmpty { foldedAliases[channel.key, default: []] += aliases }
                     return nil
                 }
                 seen[channel.key] = meta.name
@@ -141,7 +149,8 @@ struct LiveStationBoard {
             }
             if !items.isEmpty {
                 rows.append(.init(id: "rail." + LiveGuideChannel.digest(row.id), title: row.title,
-                                  items: items, playlist: base.isEmpty ? "" : LiveGuideChannel.digest(base)))
+                                  items: items, playlist: base.isEmpty ? "" : LiveGuideChannel.digest(base),
+                                  foldedAliases: foldedAliases))
             }
         }
     }
@@ -160,6 +169,37 @@ struct LiveStationBoard {
     func sourcesAvailable(in manifests: [String]) -> Bool {
         let installed = Set(manifests.map(LiveGuideChannel.digest))
         return rows.allSatisfy { $0.playlist.isEmpty || installed.contains($0.playlist) }
+    }
+
+    /// A locked group dominates every alias on the same playlist. An incomplete board
+    /// cannot establish current membership, so wait for the protected groups to arrive.
+    func protected(by policy: LiveStationProtection?, pageable: Set<String> = [],
+                   unavailable: Set<String> = [], installed: [CoreDescriptor]? = nil,
+                   previous: LiveStationMembership? = nil) -> LiveStationBoard {
+        if policy?.restrictsListings == false { return self }
+        var result = self
+        result.requiresProvider = true
+        let membership = LiveStationMembership(policy: policy, rails: rows,
+            unavailable: incompleteGroups.union(pageable).union(unavailable), installed: installed, previous: previous)
+        result.membership = membership
+        var filters: [String: LiveChannelLayout] = [:]
+        for (source, rails) in Dictionary(grouping: rows, by: \.playlist) {
+            let locks = policy?.playlists[source] ?? .init()
+            var hiddenStations = Set<String>()
+            var layout = LiveChannelLayout()
+            for rail in rails {
+                if membership.unavailable(source) || policy == nil || source.isEmpty || locks.groups[rail.id] != nil {
+                    if !layout.hidesGroup(rail.id) { layout.toggleGroup(rail.id) }
+                }
+                for item in rail.items where (!item.channel.isLinearStation && !item.channel.isEventListing)
+                    || membership.withholds(item.channel.id, provider: source) {
+                    hiddenStations.insert(item.id)
+                }
+            }
+            for key in hiddenStations { layout.toggleChannel(key) }
+            filters[source] = layout
+        }
+        return result.applying(filters)
     }
 
     /// Sort each playlist within its own positions. Form the guide from these same rails,
@@ -213,6 +253,7 @@ struct LiveStationBoard {
                         }
                     }
                 }
+                if requiresProvider { channel = channel.requiringProvider() }
                 if channel != item.channel { items[index] = Listing(channel: channel, meta: item.meta) }
                 if result.byKey[item.id] == nil {
                     result.channels.append(channel)
@@ -359,7 +400,7 @@ struct LiveChannelPage: View {
         let destination = LiveChannelDestination(channel: channel, access: choice.access,
             original: replacement, selection: $replacement)
         Group {
-            if !choice.access.accepts(channel) ||
+            if !destination.isCurrent || !choice.access.accepts(channel) ||
                 (channel.isLinearStation || channel.isEventListing) && !choice.access.allowsLinearDetail {
                 Text("The channel list has changed. Open Live TV to choose a channel.")
             } else {
@@ -519,6 +560,7 @@ struct LiveGuideGrid: View {
     private struct Viewer: Hashable {
         let binding: UUID
         let registry: UUID?
+        let revision: UUID
     }
 
     var body: some View {
@@ -531,9 +573,10 @@ struct LiveGuideGrid: View {
             let visible = board.channels.filter(listed.contains)
             let disabled = LiveGuideChannel.disabledSchedules(in: rows)
                 .union(live.declinedSchedules(registry: core.nativeRegistryBinding?.generation))
-            let events = LiveGuideChannel.eventKinds(from: rows, channels: board.channels, visibleGroups: board.groupKeys)
+            let events = LiveGuideChannel.eventKinds(from: rows, channels: visible, visibleGroups: board.groupKeys)
             ViewerGuideGrid(channels: visible, events: events, disabled: disabled, catalogue: catalogue.id, onOpen: onOpen)
-                .id(Viewer(binding: live.binding, registry: core.nativeRegistryBinding?.generation))
+                .id(Viewer(binding: live.binding, registry: core.nativeRegistryBinding?.generation,
+                           revision: live.layoutRevision))
         } else {
             Text("The guide is unavailable for this profile.")
                 .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)

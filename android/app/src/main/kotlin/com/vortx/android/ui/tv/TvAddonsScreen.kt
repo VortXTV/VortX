@@ -106,6 +106,10 @@ internal fun TvAddonsScreen(
     val canManageAddons = accountReadiness == AddonAccountReadiness.Ready
     val viewerCurrent = viewModel.retains(viewer)
     val canEdit = canManageAddons && viewer?.canEdit == true && viewerCurrent
+    val locks = com.vortx.android.ui.components.rememberLiveSourceLocks(viewer)
+    val protectedSources = remember(management, locks) {
+        management?.addons.orEmpty().filterTo(mutableSetOf(), locks::protectsSource)
+    }
     val state = if (observed is UiState.Success) {
         management?.takeIf { viewerCurrent && it.viewerToken === viewer?.token }?.let { UiState.Success(it.addons) }
             ?: UiState.Loading
@@ -149,7 +153,7 @@ internal fun TvAddonsScreen(
     // Per-add-on Configure QR (Apple `ConfigureAddonView` tvOS path): TV has no browser, so it shows the
     // add-on's configuration page as a QR to finish on a phone. Null when no Configure sheet is open.
     var configureAddon by remember(viewer) { mutableStateOf<InstalledAddon?>(null) }
-    if (canEdit) configureAddon?.let { addon ->
+    if (canEdit) configureAddon?.takeUnless { it in protectedSources }?.let { addon ->
         TvAddonConfigureDialog(addon = addon, onDismiss = { configureAddon = null })
     }
     var showCommunityProviders by remember { mutableStateOf(false) }
@@ -256,6 +260,10 @@ internal fun TvAddonsScreen(
                     item { Text(stringResource(R.string.addon_health_empty), style = VortXTheme.type.body) }
                 } else {
                     items(current.data, key = InstalledAddon::presentationKey) { addon ->
+                        if (addon in protectedSources) {
+                            Text(stringResource(R.string.live_lock_source_hidden), style = VortXTheme.type.body)
+                            return@items
+                        }
                         TvAddonRow(
                             addon = addon,
                             health = health[AddonHealthStore.normalizeUrl(addon.transportUrl)]
@@ -269,8 +277,8 @@ internal fun TvAddonsScreen(
                             },
                             onMoveUp = { moveAddon(addon, TvAddonMoveDirection.UP) },
                             onMoveDown = { moveAddon(addon, TvAddonMoveDirection.DOWN) },
-                            canMoveUp = !savingOrder && changingVisibility == null && current.data.indexOfFirst { it.transportUrl == addon.transportUrl } > 0,
-                            canMoveDown = !savingOrder && changingVisibility == null && current.data.indexOfFirst { it.transportUrl == addon.transportUrl } < current.data.lastIndex,
+                            canMoveUp = protectedSources.isEmpty() && !savingOrder && changingVisibility == null && current.data.indexOfFirst { it.transportUrl == addon.transportUrl } > 0,
+                            canMoveDown = protectedSources.isEmpty() && !savingOrder && changingVisibility == null && current.data.indexOfFirst { it.transportUrl == addon.transportUrl } < current.data.lastIndex,
                             moveFocus = moveFocus,
                             moveFocusSequence = moveFocusSequence,
                         )

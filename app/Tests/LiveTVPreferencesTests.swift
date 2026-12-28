@@ -17,12 +17,14 @@ private final class MemoryStorage: LiveTVStorage {
     var refuseWrites = false
     var wrongType: String?
     var reads = 0
+    var changed: (() -> Void)?
     func data(forKey key: String) -> Data? { reads += 1; return values[key] }
     func containsValue(forKey key: String) -> Bool { values[key] != nil || wrongType == key }
     func setData(_ data: Data?, forKey key: String) {
         if refuseWrites { return }
         if wrongType == key { wrongType = nil }
         values[key] = data
+        changed?()
     }
 }
 
@@ -33,6 +35,7 @@ enum LiveTVPreferencesTests {
         library()
         numbers()
         stationNumbers()
+        stationProtection()
         channelLayout()
         stationEdits()
         alternativeChannels()
@@ -48,6 +51,95 @@ enum LiveTVPreferencesTests {
 
     static func channel(_ id: String, _ name: String, type: String = "tv") -> LiveGuideChannel {
         LiveGuideChannel(id: id, type: type, name: name, logo: nil, addonBase: "https://a.example/manifest.json")
+    }
+
+    static func stationProtection() {
+        let storage = MemoryStorage()
+        let prefs = LiveTVPreferences(storage: storage, profileID: "Main")
+        let owner = LiveGuideChannel.digest("synthetic-owner")
+        let other = LiveGuideChannel.digest("other-owner")
+        let source = LiveGuideChannel.digest("test-playlist")
+        let group = "rail." + LiveGuideChannel.digest("test-group")
+        let station = channel("test-channel", "Fixture station")
+        var rules = LiveStationProtection()
+        rules.settingsLocked = true
+        rules.playlists[source] = .init(groups: [group: [station.lockKey]], channels: [])
+        check("a removed source remains available only as an opaque editor choice",
+              rules.editorSources(available: []) == [source] &&
+              rules.editorSources(available: [other, source, other]) == [other, source])
+        let prior = prefs.layoutRevision
+        check("a stale editor cannot write a rule", !prefs.saveProtection(rules, replacing: .init(), owner: owner, current: { false }))
+        check("the rule and settings lock are one device-only change",
+              prefs.saveProtection(rules, replacing: .init(), owner: owner, current: { true }) &&
+              prefs.layoutRevision != prior && prefs.protection(owner: owner) == rules)
+        check("a stale snapshot cannot overwrite a lock", !prefs.saveProtection(.init(), replacing: .init(), owner: owner, current: { true }))
+        prefs.bind(profileID: "Kids")
+        check("the owner policy applies across profiles, never across accounts",
+              prefs.protection(owner: owner) == rules && prefs.protection(owner: other) == .init())
+        let slot = storage.values.keys.first { $0.hasPrefix("vortx.live.protection.") }!
+        let encoded = String(decoding: storage.values[slot]!, as: UTF8.self)
+        check("no source, user, PIN or channel labels are stored", !encoded.contains("test-") &&
+              !encoded.contains("Fixture") && !encoded.contains("synthetic") && !encoded.contains("pin"))
+        final class Grant { var current = true }
+        let grant = Grant()
+        storage.changed = { grant.current = false }
+        let write = prefs.saveProtection(.init(), replacing: rules, owner: owner, current: { grant.current })
+        check("an expiry during the write preserves the old lock bytes", !write &&
+              storage.values[slot] == Data(encoded.utf8) && prefs.protection(owner: owner) == rules)
+        var newer = rules
+        newer.settingsLocked = false
+        let newerBytes = try! JSONEncoder().encode(newer)
+        grant.current = true
+        storage.values[slot] = Data(encoded.utf8)
+        storage.changed = { storage.values[slot] = newerBytes; grant.current = false }
+        check("a conflicting writer retains its value during rollback", !prefs.saveProtection(.init(),
+              replacing: rules, owner: owner, current: { grant.current }) && storage.values[slot] == newerBytes)
+        storage.changed = nil
+        storage.values[slot] = Data("{}".utf8)
+        grant.current = true
+        storage.changed = { grant.current = false }
+        check("failed recovery cannot erase a damaged policy", !prefs.saveProtection(.init(), replacing: nil,
+              owner: owner, current: { grant.current }) && storage.values[slot] == Data("{}".utf8))
+        storage.changed = nil
+        check("damaged filters close the guide and settings", prefs.protection(owner: owner) == nil)
+        storage.values[slot] = nil
+        storage.wrongType = slot
+        check("unknown storage is not an empty rule", prefs.protection(owner: owner) == nil)
+        var attempts = LivePINAttempts()
+        var prompts = 0
+        for _ in 0..<3 {
+            check("incorrect PIN denies access", !attempts.verify(at: 100) { prompts += 1; return false })
+        }
+        check("cooldown survives new prompts and suppresses checks",
+              !attempts.verify(at: 129) { prompts += 1; return true } && prompts == 3)
+        check("a fresh PIN is required after cooldown", attempts.verify(at: 131) { true })
+        let route = LivePINSession.Route.playlist(source)
+        let viewer = UUID(), registry = UUID(), lifetime = UUID(), revision = UUID()
+        var context = LivePINSession.Context(owner: owner, viewer: viewer, registry: registry,
+                                              lifetime: lifetime, revision: revision, route: route)
+        let session = LivePINSession(context: context, now: 200)
+        check("an unverified session cannot present the protected editor", !session.permits(context, now: 201))
+        check("a failed attempt does not unlock", !session.verify(context, now: 201) { false } && !session.permits(context, now: 201))
+        check("an explicit approval admits only the original route",
+              session.verify(context, now: 202) { true } && session.permits(context, now: 203))
+        for alter in [
+            { (c: inout LivePINSession.Context) in c.owner = other },
+            { c in c.viewer = UUID() }, { c in c.registry = UUID() },
+            { c in c.lifetime = UUID() }, { c in c.revision = UUID() },
+            { c in c.route = .playlist(other) }, { c in c.route = .settings }
+        ] {
+            var stale = context
+            alter(&stale)
+            check("a changed authority cannot reuse a PIN approval", !session.permits(stale, now: 203))
+        }
+        check("expiry and monotonic clock rollback are denied", !session.permits(context, now: 322) &&
+              !session.permits(context, now: 199))
+        session.revoke()
+        check("cancel, remount or background invalidates the old challenge",
+              !session.permits(context, now: 203) && !session.verify(context, now: 203) { true })
+        context.route = .settings
+        let stale = LivePINSession(context: context, now: 1)
+        check("a late PIN cannot approve an expired settings request", !stale.verify(context, now: 121) { true })
     }
 
     static func library() {

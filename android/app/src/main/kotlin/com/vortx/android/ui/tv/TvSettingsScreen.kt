@@ -75,6 +75,7 @@ import com.vortx.android.sync.VortXSyncManager
 import com.vortx.android.sync.presentationKey
 import com.vortx.android.ui.prefs.TabBarPrefs
 import com.vortx.android.ui.prefs.VisualEffects
+import com.vortx.android.ui.screens.BrowsingEffectsSettings
 import com.vortx.android.ui.screens.AccountContent
 import com.vortx.android.ui.screens.WatchHistoryTransferScreen
 import com.vortx.android.ui.screens.AppearanceScreen
@@ -430,7 +431,7 @@ fun TvSettingsScreen(
         // Live TV: add / remove M3U + Xtream playlists. Needs the catalog repository (the converter output
         // installs as a normal add-on), exactly like the phone nav's IPTVSettingsScreen call.
         BackHandler { route = TvSettingsRoute.ROOT }
-        IPTVSettingsScreen(repo = repo, onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier)
+        IPTVSettingsScreen(repo = repo, onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier, tv = true)
         return
     }
 
@@ -800,6 +801,7 @@ fun TvSettingsScreen(
                     autoRetryLabel, "auto retry", "auto-retry", "automatic retry", "failed stream",
                     "gamepad", "game controller", "skip forward", "skip back", "chapter",
                     "audio description", "hearing", "sdh", "forced", "track priorities", "subtitle language",
+                    stringResource(R.string.track_region_title), "anime", "original language", "region", "script",
                     "match frame rate", "afr", "refresh rate", "24p", "community scrub previews",
                     "trickplay", "scrub", "trailers", "time label", "time left", "ends at", "total time", "clock",
                 )) { title ->
@@ -1076,9 +1078,10 @@ fun TvSettingsScreen(
                 }
             }
 
-            section(SettingsSlot.EFFECTS, stringResource(R.string.settings_order_effects), show("effects", "performance", "animation", "glass", "blur", "backdrop", "artwork", "smoothness")) { title ->
+            section(SettingsSlot.EFFECTS, stringResource(R.string.settings_order_effects), show("effects", "performance", "animation", "glass", "blur", "backdrop", "artwork", "smoothness", "lightweight", "battery", "ambient")) { title ->
                 // Each one Auto (follows Performance) or an explicit choice; applies as you move around.
                 TvSettingsSection(title) {
+                    BrowsingEffectsSettings(tv = true)
                     TvEffectChoice(
                         title = "Focus backdrop",
                         detail = "The art of the title you focus fills the screen. Still swaps it without a fade; Off keeps a plain background and only the details change.",

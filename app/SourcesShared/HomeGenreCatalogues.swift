@@ -11,6 +11,8 @@ struct HomeGenreCatalogues {
         fileprivate let screen: CatalogueExportScreen
         fileprivate let installation: String
 
+        var stationProvider: String { candidate.stationProvider }
+        var isLive: Bool { LiveTypes.contains(catalog.type) }
         func isEnabled(disabled: Set<String>) -> Bool { !disabled.contains(installation) }
         func accepts(_ item: CoreMeta) -> Bool { item.type.utf8.elementsEqual(catalog.type.utf8) }
 

@@ -26,6 +26,14 @@ enum CatalogPrefsStore {
     static func hidden() -> Set<String> { [] }
 }
 
+extension UserProfile {
+    func pinMatches(_ input: String) -> Bool { false }
+}
+
+enum ContinueWatchingPreferences {
+    static let selectionEpoch: UInt64 = 0
+}
+
 extension ProfileStore {
     struct PickerPresentation { var pinChallenge: UUID? }
     func pickerPresentation() -> PickerPresentation { .init() }
@@ -34,7 +42,12 @@ extension ProfileStore {
 }
 
 enum VortxNativeCoreFacade {
-    struct RegistryBinding: Equatable { let profileID: String; let generation: UUID }
+    struct RegistryBinding: Equatable {
+        struct Scope: Equatable { let ownerProfileID: String; let account: String }
+        let profileID: String
+        let generation: UUID
+        let scope: Scope
+    }
 }
 
 
@@ -49,6 +62,10 @@ extension CoreBridge {
     var liveBoardRows: [CoreBoardRow] { [] }
     var addons: [CoreDescriptor] { [] }
     func ensureLiveCatalogsLoaded() {}
+    func canLoadHomeWatchPage(_ row: CoreBoardRow) -> Bool { false }
+    func canChallengeLiveOwner(_ target: PlaybackMutationTarget) -> Bool { false }
+    func refreshLiveProtection() {}
+    var playerActive: Bool { false }
 }
 
 #if os(tvOS)

@@ -46,8 +46,8 @@ internal class LiveChannelVisit(
     }
 
     fun selectionFor(route: Long, target: MetaItem): LiveStationSelection? =
-        station.takeIf { generation == route && (item.type == MediaType.TV || item.type == MediaType.CHANNEL) &&
-            target.type == item.type && target.id == item.id }
+        station.takeIf { generation == route && target.type == item.type && target.id == item.id &&
+            (item.type == MediaType.TV || item.type == MediaType.CHANNEL || station.exclusive && item.liveEvidence) }
 }
 
 /** A Live tap can narrow the enabled registry. It can never add a provider or outlive its board. */
@@ -101,7 +101,8 @@ class LivePlayerChannels internal constructor(
     internal fun canChooseBackup() = backups?.visit === visit && live.backupsCurrent(original, visit.owner) &&
         mounted() && visit.current() && backups.current()
 
-    internal fun recordingBoard() = live.stationBoard(visit.board.data, original, visit.owner, current = visit.current)
+    internal fun recordingBoard() = live.stationBoard(visit.board.data, original, visit.owner,
+        searchProjection = visit.vm.searchProjection, current = visit.current)
 
     internal fun recordingViewerCurrent() = live.layoutCurrent(original, visit.owner)
 
@@ -170,7 +171,8 @@ internal fun liveNeighbours(
         val item = visible.byKey[channel.key]?.item ?: return@mapNotNull null
         val key = item.type to item.id
         val provider = stations[key]?.first ?: return@mapNotNull null
-        if (provider != channel.addonBase || !channel.legacyAllowed) ambiguous.add(key)
+        // Locked boards disable all legacy keys. Duplicates were checked against the full input above.
+        if (provider != channel.addonBase || (!channel.legacyAllowed && !visible.locks.protected)) ambiguous.add(key)
         stations[key] = provider to item
         key
     } ?: stations.keys.toList()

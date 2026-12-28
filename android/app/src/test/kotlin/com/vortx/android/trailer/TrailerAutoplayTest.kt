@@ -40,7 +40,8 @@ class TrailerAutoplayTest {
         assertFalse(defaults.sound || defaults.teasersOnly || defaults.phoneEnabled)
         assertEquals("any", defaults.order.storageValue)
         first.autoplayTrailers = false
-        val chosen = oldest.copy(sound = true, teasersOnly = true, phoneEnabled = true)
+        val chosen = oldest.copy(sound = true, teasersOnly = true, phoneEnabled = true,
+            delay = PreviewDelay.TEN, framing = PreviewFraming.ZOOM, focal = PreviewFocal.BOTTOM)
         first.trailerAutoplay = chosen
         assertFalse(mounted().autoplayTrailers)
         assertEquals(chosen, mounted().trailerAutoplay)
@@ -62,7 +63,7 @@ class TrailerAutoplayTest {
         assertEquals(defaults, mounted().trailerAutoplay)
         active = viewer("owner", "b")
         assertEquals(latest, mounted().trailerAutoplay)
-        local.edit().putString(active!!.key, """{"trailerAutoplaySound":"true","trailerAutoplayOrder":"final"}""").apply()
+        local.edit().putString(active.key, """{"trailerAutoplaySound":"true","trailerAutoplayOrder":"final"}""").apply()
         assertEquals(defaults, mounted().trailerAutoplay)
         active = null
         mounted().trailerAutoplay = chosen

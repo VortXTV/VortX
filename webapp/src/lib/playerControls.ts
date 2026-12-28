@@ -183,7 +183,7 @@ export interface PlayerControlsCtx {
     series?: { remember?: () => boolean; forget?: () => boolean };
     offered?: OfferedSubtitle[];
     matches?: ReadonlyMap<TextTrack, {
-      origin: string; local: boolean; language: string; forced: boolean; endSeconds: number | undefined; streamSlot?: number;
+      origin: string; local: boolean; language: string; forced: boolean; sdh?: boolean; endSeconds: number | undefined; streamSlot?: number;
     }>;
   };
   onRemoveSubtitle?: (track: TextTrack) => boolean;
@@ -1323,6 +1323,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
           const language = (match.language ?? track.language)?.toUpperCase();
           detail.push(match.origin, language && language !== "UND" ? language : "Language unknown");
           if (match.forced) detail.push("Forced");
+          if (match.sdh) detail.push("SDH");
           if (match.endSeconds !== undefined) {
             detail.push("Original end " + fmt(match.endSeconds));
             if (!ctx.live && Number.isFinite(video.duration) && video.duration > 0) {
@@ -1357,7 +1358,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       : "";
     subsMenu.innerHTML =
       `<div class="pl-menu-h">Subtitles</div>${explanation(selection?.reason)}${series}${rows}${offered}${tracks.length || offeredFiles.length ? "" : '<div class="pl-menu-empty">No subtitles for this source</div>'}${seasonFiles}${addFile}` +
-      (reading?.launcher() ?? "") + legacy + timing.groupMarkup(anyShowing) +
+      (reading?.launcher() || explanation(reading || video.mediaKeys ?
+        "Second captions are unavailable for protected video. Use the main subtitle track." :
+        "Second captions are unavailable for this profile. Use the main subtitle track.")) +
+      legacy + timing.groupMarkup(anyShowing) +
       (ctx.privatePlayback ? explanation("Private playback uses your saved subtitle style. Timing changes stay in this player.") :
       `<div class="pl-menu-h">Size</div>${menuItems(sizeRows, "player-subsize")}` +
       `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}` +
@@ -1740,6 +1744,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       hls.currentLevel = Number(value);
       buildSettingsMenu();
     } else if (action === "player-audio") {
+      if (disposed || openMenu !== "settings" || !settingsMenu.contains(btn) || document.hidden) return;
       audioChoices[Number(value)]?.();
       buildSettingsMenu();
     } else if (action === "player-speed") {

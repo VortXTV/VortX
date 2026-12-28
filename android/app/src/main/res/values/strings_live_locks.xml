@@ -1,0 +1,29 @@
+<resources>
+    <string name="live_locks">Live TV locks</string>
+    <string name="live_lock_back">Back</string>
+    <string name="live_lock_confirm">Confirm device lock</string>
+    <string name="live_lock_confirm_hint">Confirm your screen lock to edit these controls for up to two minutes. Leaving the editor ends approval.</string>
+    <string name="live_lock_main">Use the signed-in, unrestricted Main profile to edit locks on this device.</string>
+    <string name="live_lock_device">A secure device screen lock is required. Some TVs do not support screen lock confirmation. Existing locks stay in place.</string>
+    <string name="live_lock_failed">Confirmation was cancelled, expired or unavailable. No changes were made.</string>
+    <string name="live_lock_unavailable">Live TV locks could not be read. Protected content and settings are unavailable.</string>
+    <string name="live_lock_settings_prompt">Approve Live TV settings for this visit.</string>
+    <string name="live_lock_groups_prompt">Approve editing locks for this playlist.</string>
+    <string name="live_lock_settings">Protect Live TV settings</string>
+    <string name="live_lock_settings_on">Live settings protection is on</string>
+    <string name="live_lock_settings_off">Live settings protection is off</string>
+    <string name="live_lock_settings_enable">Protect settings</string>
+    <string name="live_lock_settings_disable">Remove settings protection</string>
+    <string name="live_lock_settings_detail">Require device confirmation to edit playlists, channel layouts and backup stations. This applies to this account on this device. Changing it keeps your group and channel locks. Playlists with locks always require confirmation for source changes.</string>
+    <string name="live_lock_hint">Choose a playlist in Live TV order. Locks hide groups and stations for this account on this device. While any are locked, browse stations in Live TV. They are omitted from general search and other catalogues. These controls do not filter manually entered links, other apps or other devices.</string>
+    <string name="live_lock_playlist">Playlist %1$d</string>
+    <string name="live_lock_scope">A group lock also hides its stations in other groups on this playlist. Removing a lock and saving makes those stations available again.</string>
+    <string name="live_lock_add">Lock</string>
+    <string name="live_lock_remove">Remove lock</string>
+    <string name="live_lock_clear">Clear playlist locks</string>
+    <string name="live_lock_missing">This playlist is unavailable. Clear its saved locks only if you want to remove protection.</string>
+    <string name="live_lock_all">No channels are visible. Main can check Live TV locks and channel visibility.</string>
+    <string name="live_lock_source_hidden">Protected Live TV source. Manage locks in Live TV.</string>
+    <string name="live_lock_pending">A locked group is missing or incomplete. Its playlist stays hidden until all channels are available or Main removes the lock in Live TV locks.</string>
+    <string name="live_lock_partial">Some groups have more pages. Locking an incomplete group hides the entire playlist until the group is complete or Main removes the lock.</string>
+</resources>

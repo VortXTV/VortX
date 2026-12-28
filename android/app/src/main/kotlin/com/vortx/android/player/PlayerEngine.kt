@@ -417,6 +417,8 @@ data class TrackDisposition(
     val sdh: Boolean = false,
     val commentary: Boolean = false,
     val containerDefault: Boolean = false,
+    /** Null leaves room for an explicit track label. A declared dub is never original. */
+    val original: Boolean? = null,
 )
 
 /// A single chapter marker from the container, for the chrome's chapter picker. `startMs` is the chapter
@@ -460,6 +462,8 @@ data class PlayerState(
     val seekTargetMs: Long? = null,
     /** First clock of the confirmed seek. The collector can wake after the next several ticks. */
     val seekLandingMs: Long? = null,
+    val unsupportedAudioTracks: Boolean = false,
+    val unsupportedSubtitleTracks: Boolean = false,
 )
 
 enum class EngineFallbackReason {

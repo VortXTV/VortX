@@ -4,8 +4,20 @@ import Foundation
 /// acknowledged active record, including its parental and account binding evidence.
 enum UnrestrictedProfileAccess {
     static func allows(_ profile: UserProfile, state: VortxJSON, host: VortxJSON) -> Bool {
+        !profile.hasPin && allows(profile, state: state, host: host, requiredPIN: nil)
+    }
+
+    /// Only admits a local PIN prompt for Main. Other adult-only actions still reject
+    /// protected profiles, and a match here does not answer the prompt.
+    static func permitsLivePINChallenge(_ profile: UserProfile, state: VortxJSON, host: VortxJSON) -> Bool {
+        guard profile.isOwner, let pin = profile.pin, pin.utf8.count == 71, pin.hasPrefix("sha256:"),
+              pin.dropFirst(7).allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return false }
+        return allows(profile, state: state, host: host, requiredPIN: pin)
+    }
+
+    private static func allows(_ profile: UserProfile, state: VortxJSON, host: VortxJSON, requiredPIN: String?) -> Bool {
         let id = profile.id.uuidString
-        guard !profile.hasPin, !profile.isKids, !profile.usesOwnAccount,
+        guard !profile.isKids, !profile.usesOwnAccount,
               let ownerID = host["ownerProfileId"]?.stringValue, UUID(uuidString: ownerID)?.uuidString == ownerID,
               let account = host["scope"]?.stringValue, !account.isEmpty,
               profile.isOwner == (ownerID == id), state["activeProfileId"] == .string(id),
@@ -14,7 +26,7 @@ enum UnrestrictedProfileAccess {
               owner["owner"] == .bool(true), owner["deleted"] == .bool(false),
               let record = records[id], record["id"] == .string(id), record["deleted"] == .bool(false),
               record["owner"] == .bool(profile.isOwner), record["parental"]?["kids"] == .bool(false),
-              record["pin"] == nil || record["pin"] == .null,
+              (record["pin"] ?? .null) == (requiredPIN.map(VortxJSON.string) ?? .null),
               record["locked"] == nil || record["locked"] == .bool(false),
               record["parental"]?["pin"] == nil || record["parental"]?["pin"] == .null,
               record["parental"]?["locked"] == nil || record["parental"]?["locked"] == .bool(false),

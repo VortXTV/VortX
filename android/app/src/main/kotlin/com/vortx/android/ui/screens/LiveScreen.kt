@@ -4,6 +4,8 @@ import com.vortx.android.ui.components.LiveMultiview
 import com.vortx.android.ui.components.LiveBackupEditor
 import com.vortx.android.ui.components.LiveRecordLibraryButton
 import com.vortx.android.ui.components.LocalLiveRecordViewModel
+import com.vortx.android.ui.components.LiveLockEditor
+import com.vortx.android.ui.components.LiveSettingsGate
 import com.vortx.android.ui.components.rememberLiveBackupAccess
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -54,6 +56,7 @@ import coil3.compose.AsyncImage
 import com.vortx.android.R
 import com.vortx.android.iptv.LiveGuideChannel
 import com.vortx.android.iptv.LiveStationBoard
+import com.vortx.android.ui.components.visibilityMessage
 import com.vortx.android.iptv.LiveTVPreferences
 import com.vortx.android.iptv.LiveViewModel
 import com.vortx.android.iptv.key
@@ -96,11 +99,12 @@ import com.vortx.android.ui.theme.VortXTheme
 fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, modifier: Modifier = Modifier) {
     com.vortx.android.ui.components.GuideSettingsSource(viewModel)
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val boardOwner by viewModel.boardOwner.collectAsStateWithLifecycle()
     when (val s = state) {
         is UiState.Loading -> LiveLoadingColumn(modifier)
         is UiState.Error -> ErrorState(s.message, onRetry = viewModel::retry, modifier = modifier)
         is UiState.Success ->
-            if (s.data.isEmpty()) {
+            if (s.data.isEmpty() && boardOwner == null) {
                 // Mirrors Apple `iOSLiveView.emptyState`: no CTA, just a nudge -- switching to the Add-ons
                 // tab is owned by the shell, so this stays guidance rather than a button.
                 EmptyState(
@@ -109,11 +113,13 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                     modifier,
                 )
             } else {
-                val publisher = viewModel.boardOwner.collectAsStateWithLifecycle().value ?: return LiveLoadingColumn(modifier)
+                val publisher = boardOwner ?: return LiveLoadingColumn(modifier)
                 val live = rememberLiveTVPreferences(publisher)
                 val openedFor = live.state.collectAsStateWithLifecycle().value
+                val lockRevision = live.liveLocks?.changes?.collectAsStateWithLifecycle()?.value
                 val current = {
-                    viewModel.isCurrentBoard(s, publisher, openedFor.profileId) &&
+                    live.liveLocks?.changes?.value === lockRevision &&
+                        viewModel.isCurrentBoard(s, publisher, openedFor.profileId) &&
                         live.isCurrent(openedFor, publisher) && live.state.value.layoutRevision == openedFor.layoutRevision
                 }
                 if (!current()) return LiveLoadingColumn(modifier)
@@ -121,6 +127,7 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                 val board = rememberLiveBoard(s.data, live, openedFor, publisher, current) ?: return LiveLoadingColumn(modifier)
                 if (board === unreadableLiveBoard) return ErrorState(stringResource(R.string.live_station_read_error),
                     onRetry = viewModel::retry, modifier = modifier)
+                var locking by remember(board) { mutableStateOf(false) }
                 var editing by remember(board) { mutableStateOf(false) }
                 val backupAccess = rememberLiveBackupAccess(publisher)
                 var multiview by remember(board, backupAccess) { mutableStateOf(false) }
@@ -135,11 +142,19 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                         LocalFixtureViewer provides backupAccess?.let { FixtureViewer(publisher, it) }) {
                         if (multiview && backupAccess != null) {
                             LiveMultiview(viewModel, s, board, publisher, backupAccess, tv = false) { multiview = false }
+                        } else if (locking) {
+                            LiveLockEditor(publisher, s.data, board, false, modifier) { locking = false }
                         } else if (editingBackups && backupAccess != null) {
-                            LiveBackupEditor(viewModel, s, board, live, openedFor, publisher, backupAccess,
-                                tv = false, modifier = modifier) { editingBackups = false }
+                            LiveSettingsGate(publisher, false, modifier, current, { editingBackups = false }) { allowed ->
+                                LiveBackupEditor(viewModel, s, board, live, openedFor, publisher, { backupAccess() && allowed() },
+                                    tv = false, modifier = modifier) { editingBackups = false }
+                            }
                         } else if (editing) {
-                            LiveChannelEditor(board, live, openedFor, publisher, tv = false, modifier = modifier) { editing = false }
+                            LiveSettingsGate(publisher, false, modifier, current, { editing = false }) { allowed ->
+                                CompositionLocalProvider(LocalLiveBoardCurrent provides allowed) {
+                                    LiveChannelEditor(board, live, openedFor, publisher, tv = false, modifier = modifier) { editing = false }
+                                }
+                            }
                         } else if (showGuide && board.channels.isNotEmpty()) {
                             val channels = board.channels
                             LiveGuideScreen(
@@ -156,6 +171,7 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                             }) {
                                 CompositionLocalProvider(LocalLiveTileNumbers provides numbers.byKey) {
                                     LiveContent(board, live, open, Modifier, onGuide = { input.cancel(); showGuide = true },
+                                        onLocks = { input.cancel(); if (current()) locking = true },
                                         onOpenRecordings = input::cancel,
                                         onMultiview = backupAccess?.let { allowed -> {
                                             input.cancel()
@@ -186,6 +202,7 @@ private fun LiveContent(
     onOpenRecordings: () -> Unit,
     onMultiview: (() -> Unit)?,
     onManage: () -> Unit,
+    onLocks: () -> Unit,
     onBackups: (() -> Unit)?,
 ) {
     val current = LocalLiveBoardCurrent.current
@@ -227,6 +244,7 @@ private fun LiveContent(
                     Chip(stringResource(R.string.live_wall_title), false, onMultiview)
                 }
                 if (board.playlists.isNotEmpty()) Chip(stringResource(R.string.live_manage_channels), false, onManage)
+                if (board.lockSources.isNotEmpty()) Chip(stringResource(R.string.live_locks), false, onLocks)
                 if (onBackups != null && board.channels.isNotEmpty()) {
                     Chip(stringResource(R.string.live_backups), false, onBackups)
                 }
@@ -238,9 +256,9 @@ private fun LiveContent(
                 }
             }
         }
-        if (board.channels.isEmpty() && board.allChannels.isNotEmpty()) {
+        board.visibilityMessage()?.let { message ->
             item(key = "live-hidden") {
-                Text(stringResource(R.string.live_all_hidden), style = VortXTheme.type.body,
+                Text(stringResource(message), style = VortXTheme.type.body,
                     modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
             }
         }

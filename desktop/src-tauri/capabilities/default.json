@@ -18,6 +18,8 @@
     "allow-mpv-set-replay-range",
     "allow-mpv-step-frame",
     "allow-mpv-replay-position",
-    "allow-mpv-set-scene-ranges"
+    "allow-mpv-set-scene-ranges",
+    "allow-mpv-tracks",
+    "allow-mpv-choose-track"
   ]
 }

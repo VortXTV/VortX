@@ -5,6 +5,7 @@ import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
 import { escapeHtml } from "./dom.ts";
 import * as timingContract from "./subtitleTimingContract.ts";
+import { captionLanguage, sdhCaption } from "./subtitleLanguageFilter.ts";
 
 // Pure modules imported below (subtitleCues and the timing contract it imports) use extension-less imports.
 registerHooks({
@@ -145,7 +146,8 @@ test("invalid priority movements cannot write settings or rerender", () => {
 function subtitleListing() {
   const source = sourcePart("./addon.ts", "const subtitleOrigins =", "/** Fetch subtitle options");
   const js = stripTypeScriptTypes(source.replace(/^export /gm, ""), { mode: "strip" }) + ";return keepSubtitleTracks;";
-  return Function("WEB_MAX_PER_LANGUAGE", "WEB_MAX_TRACKS", js)(timingContract.WEB_MAX_PER_LANGUAGE, timingContract.WEB_MAX_TRACKS);
+  return Function("WEB_MAX_PER_LANGUAGE", "WEB_MAX_TRACKS", "captionLanguage", "sdhCaption", js)(
+    timingContract.WEB_MAX_PER_LANGUAGE, timingContract.WEB_MAX_TRACKS, captionLanguage, sdhCaption);
 }
 function subtitleMenuItems() {
   const source = sourcePart("./playerControls.ts", "function menuItems(", "export function mountControls(");

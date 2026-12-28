@@ -44,7 +44,7 @@ enum DevicePlaybackMemory {
         LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
         SeriesSubtitleMemory.keyPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
         "vortx.streams.shortlist.v1.",
-        "vortx.streams.sourceLimits.patternSync.", "vortx.preferAddonSDH.",
+        "vortx.streams.sourceLimits.patternSync.", "vortx.preferAddonSDH.", "vortx.local.trackOptions.v1.",
         "vortx.local.movieWatchCounts.v1.", "vortx.local.cinemaIntro.v1.", "vortx.local.sceneCare.v1.", "vortx.local.readingGlossary.v1.",
         "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
         "vortx.local.episodeEnd.v1.",

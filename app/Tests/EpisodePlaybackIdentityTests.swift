@@ -543,8 +543,19 @@ private func supplementalEpisodeTests() {
     }
     let shell = entry("preferred", ["videos": [], "name": "Localised", "releaseInfo": "2024–"])
     let donor = entry("second")
+    let liveDonor = entry("second", ["videos": [["id": "new", "season": 1, "episode": 1, "isLive": true]]])
+    expect(choices([shell, liveDonor]).isEmpty, "a live donor cannot lose its flag in manual episode choices")
     let other = entry("third")
     let details = metaDetails(entries: [shell, donor])
+    var held = metaEntry(base: "second", state: "Loading")
+    held["retainedWhileLoading"] = donor["content"]
+    let guarded = metaDetails(entries: [donor, held, shell, other], streamIDs: [("new", "Ready"), ("open", "Ready")])
+        .onDemandProjection(withholds: { id, base in base == "stream-new" && id == "new" },
+                            permitsMetadata: { _, base in base != "second" })
+    expect(guarded.meta?.name == "Localised" && guarded.metaItems[1].retainedWhileLoading == nil &&
+           guarded.supplementalEpisodes(for: "show", admitted: true).map(\.id) == ["third"] &&
+           guarded.streams[0].content?.ready == nil && guarded.streams[1].content?.ready != nil,
+           "blocked preferred, retained and donor rows are withdrawn without hiding another source")
     expect(choices([shell, donor]) == ["second"], "late exact series offers manual episode choices")
     expect(details.meta?.name == "Localised" && details.meta?.videos?.isEmpty == true
            && details.appleCWTerminalFullMeta(for: "show")?.videos?.isEmpty == true
@@ -643,6 +654,7 @@ private func supplementalEpisodeTests() {
     expect(manual.contains("profiles.active?.isKids == false")
            && manual.contains("stillOwnsCurrentContext(core: core)")
            && manual.contains("core.currentMetaLoadTarget") && manual.contains("choices(owner).contains(video)")
+           && manual.contains("chosen.stationRevision == LiveStationPrivacy.shared.revision")
            && manual.contains("chosen.disabled == ProfileStore.activeDisabledAddons()")
            && manual.contains("chosen.order == ProfileStore.activeAddonOrder(")
            && manual.contains("episodes: [chosen.video]") && manual.contains("seasonEpisodes: [chosen.video]")

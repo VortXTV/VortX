@@ -100,6 +100,10 @@ fun AddonsScreen(
     val canManageAddons = accountReadiness == AddonAccountReadiness.Ready
     val current = viewModel.retains(viewer)
     val canEdit = canManageAddons && viewer?.canEdit == true && current
+    val locks = com.vortx.android.ui.components.rememberLiveSourceLocks(viewer)
+    val protectedSources = remember(management, locks) {
+        management?.addons.orEmpty().filterTo(mutableSetOf(), locks::protectsSource)
+    }
     val state = if (observed is UiState.Success) {
         management?.takeIf { current && it.viewerToken === viewer?.token }?.let { UiState.Success(it.addons) }
             ?: UiState.Loading
@@ -123,7 +127,7 @@ fun AddonsScreen(
 
     // Change-URL sheet state (Apple `EditAddonURLView`): the add-on being edited, or null when closed.
     var changeUrlAddon by remember(viewer) { mutableStateOf<InstalledAddon?>(null) }
-    if (canEdit) changeUrlAddon?.let { addon ->
+    if (canEdit) changeUrlAddon?.takeUnless { it in protectedSources }?.let { addon ->
         ChangeAddonUrlDialog(
             addon = addon,
             viewModel = viewModel,
@@ -181,7 +185,7 @@ fun AddonsScreen(
                 WatchPartyToolbarIcon(watchPartyRoom)
                 // Reorder needs at least two add-ons to mean anything (same practical gate as
                 // Apple's Reorder entry point). Each drop applies immediately, so "Done" just exits.
-                if (canManageAddons && installed.size > 1) {
+                if (canManageAddons && protectedSources.isEmpty() && installed.size > 1) {
                     TextButton(onClick = { reorderMode = !reorderMode }) {
                         Text(if (reorderMode) "Done" else "Reorder", color = colors.accent, style = VortXTheme.type.label)
                     }
@@ -192,7 +196,7 @@ fun AddonsScreen(
             Text(stringResource(R.string.addon_order_failed), color = colors.textPrimary, style = VortXTheme.type.body)
         }
         val rendered = management
-        if (canManageAddons && current && reorderMode && rendered != null && state is UiState.Success) {
+        if (canManageAddons && protectedSources.isEmpty() && current && reorderMode && rendered != null && state is UiState.Success) {
             // A registry refresh retires any gesture still holding the previous order.
             key(rendered) {
                 AddonReorderList(
@@ -327,6 +331,10 @@ fun AddonsScreen(
                             else stringResource(R.string.addon_health_empty)) }
                     } else {
                         items(s.data, key = { it.presentationKey }) { addon ->
+                            if (addon in protectedSources) {
+                                Text(stringResource(R.string.live_lock_source_hidden), style = VortXTheme.type.body)
+                                return@items
+                            }
                             AddonRow(
                                 addon = addon,
                                 health = health[AddonHealthStore.normalizeUrl(addon.transportUrl)] ?: AddonHealth.Unknown,

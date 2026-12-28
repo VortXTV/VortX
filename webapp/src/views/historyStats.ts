@@ -1,4 +1,5 @@
 import { escapeHtml } from "../lib/dom";
+import { LIVE_LOCKS_KEY, liveLocks } from "../lib/liveLocks";
 import { episodeFilter, episodeLabel, historyStats, searchText } from "../lib/historyStats";
 import type { openWatchHistory } from "../lib/store";
 import { onSessionAuthority } from "../lib/vault";
@@ -71,12 +72,17 @@ export function mountHistoryStats(host: HTMLElement, archive: ReturnType<typeof 
     }
     window.addEventListener("storage", ({ key }) => {
       if (!key || key === "vortx.session.v1" || key === "vortx.web.profiles.v1" || key.startsWith("vortx.web.activeProfile.v1")) retire();
-      else if (key.startsWith("vortx.history.") || key.startsWith("vortx.web.cw.")) clear();
+      else if (key === LIVE_LOCKS_KEY || key.startsWith("vortx.history.") || key.startsWith("vortx.web.cw.")) clear();
     }, options);
     body.hidden = false;
     toggle.setAttribute("aria-expanded", "true");
     try {
-      const data = historyStats(access.read());
+      const snapshot = access.read();
+      const locks = liveLocks();
+      const entries = locks.restricted ? snapshot.entries.filter(row =>
+        locks.allowsTitle({ id: row.metaId }) && locks.allowsTitle({ id: row.videoId }) &&
+        locks.allowsTitle({ id: snapshot.canonical?.(row.metaId) })) : snapshot.entries;
+      const data = historyStats({ ...snapshot, entries });
       if (!current() || body.hidden) return;
       // All handlers referencing a snapshot belong to the disposable subtree.
       const content = body.appendChild(document.createElement("div"));

@@ -1,4 +1,5 @@
 import type { Addon } from "./types";
+import { LIVE_LOCKS_KEY } from "./liveLocks";
 import { searchChoices, searchStorageChanged } from "./addonSearch";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { sourcePreferenceProfile, installedUrls, hasNativeAccountProjection, captureProgressAdmission } from "./store";
@@ -8,7 +9,7 @@ import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from ".
 export type AddonTask = "catalog" | "search" | "stream";
 
 export function affectsAddonOrder(key: string | null): boolean {
-  return !key || key.startsWith("vortx.web.activeProfile.v1") || key === "vortx.web.profiles.v1" ||
+  return !key || key === LIVE_LOCKS_KEY || key.startsWith("vortx.web.activeProfile.v1") || key === "vortx.web.profiles.v1" ||
     key.startsWith("vortx.web.addons.v1");
 }
 

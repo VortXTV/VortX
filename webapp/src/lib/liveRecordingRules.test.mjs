@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import "./auth-adoption.fixtures.mjs";
+import { Storage } from "./auth-adoption.fixtures.mjs";
+
+// This fixture has a readable station policy and no locked channels.
+globalThis.localStorage = new Storage();
 
 const time = Date.parse("2026-10-01T12:00:00Z");
 const minute = 60000;

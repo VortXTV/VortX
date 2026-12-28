@@ -15,6 +15,7 @@ struct SeriesSubtitleChoice {
     let language: String?
     let forced, enabled: Bool
     let forcedInstallation: String?
+    var variant: String? = nil
 }
 struct TrackPreferences {
     enum Policy { case always, forced, off }
@@ -24,6 +25,8 @@ struct TrackPreferences {
     var audioLanguages = ["en"]
     var subtitleLanguages = ["fr", "en"]
     var rejectTerms = ["commentary"]
+    var hearing: TrackHearingPreference = .auto
+    var originalAudio = false
 }
 
 @MainActor protocol PlayerEngine: AnyObject {

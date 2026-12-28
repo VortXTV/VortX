@@ -7,6 +7,81 @@ import SwiftUI
 /// add-on and asks the converter to revoke the link. Signing out does not revoke it.
 struct IPTVSettingsView: View {
     @ObservedObject private var store = IPTVPlaylistStore.shared
+    @ObservedObject private var profiles = ProfileStore.shared
+    @ObservedObject private var live = LiveTVPreferences.shared
+    @State private var challenge: LivePINRequest?
+    @State private var unavailable = false
+
+    var body: some View {
+        Group {
+            if LiveStationPrivacy.settingsLocked, profiles.active?.isOwner == true, !profiles.needsPicker {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: Theme.Space.md) {
+                        Text("Live TV (IPTV)").screenTitleStyle()
+                        Text("The Main PIN is required to view or change playlist settings on this device.")
+                        Button("Unlock playlist settings") { begin() }.buttonStyle(PrimaryActionStyle())
+                    }.padding(Theme.Space.lg)
+                }
+            } else {
+                IPTVPlaylistPanel(approval: nil, begin: begin)
+            }
+        }
+        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .sheet(item: $challenge) { request in
+            LiveOwnerGate(request: request) {
+                if request.previous?.settingsLocked == true {
+                    IPTVPlaylistPanel(approval: request, begin: begin)
+                } else {
+                    LiveSettingsConfirmation(request: request)
+                }
+            }
+        }
+        .alert("Set a PIN for Main in Profiles, then reopen Live TV settings after sign-in finishes.", isPresented: $unavailable) {
+            Button("Done", role: .cancel) {}
+        }
+    }
+
+    private func begin() {
+        let opened = store.playlists
+        challenge = LivePINRequest(.settings, inventoryCurrent: { store.playlists == opened })
+        unavailable = challenge == nil
+    }
+}
+
+private struct LiveSettingsConfirmation: View {
+    let request: LivePINRequest
+    @Environment(\.dismiss) private var dismiss
+    @State private var failed = false
+
+    var body: some View {
+        VStack(spacing: Theme.Space.md) {
+            if request.previous == nil {
+                Text("Live TV locks could not be read. Resetting removes all channel and settings locks for this account on this device.")
+                Button("Reset damaged Live TV locks", role: .destructive) {
+                    if request.resetDamagedPolicy() { dismiss() } else { failed = true }
+                }
+            } else {
+                Text("Require the Main PIN for IPTV settings on this device. Live add-on changes, channel layout and backup editing will be unavailable until you turn off this setting.")
+                Button("Lock playlist settings") {
+                    if request.setSettingsLock(true) { dismiss() } else { failed = true }
+                }.buttonStyle(PrimaryActionStyle())
+            }
+            Button("Cancel") { dismiss() }.buttonStyle(ChipButtonStyle(selected: false))
+        }
+        .padding(Theme.Space.lg)
+        .alert("Couldn’t save Live TV locks. Open the controls again.", isPresented: $failed) {
+            Button("Done") { dismiss() }
+        }
+    }
+}
+
+private struct IPTVPlaylistPanel: View {
+    let approval: LivePINRequest?
+    let begin: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmDisable = false
+    @State private var failed = false
+    @ObservedObject private var store = IPTVPlaylistStore.shared
     @VisibleCore private var core
     @ObservedObject private var profiles = ProfileStore.shared
 
@@ -44,9 +119,28 @@ struct IPTVSettingsView: View {
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
 
-                LiveGuideSettingsButton()
-                    .disabled(isWorking || removingSlug != nil)
-                if profiles.active?.isOwner == true, profiles.active?.isKids == false, !profiles.needsPicker {
+                if profiles.active?.isOwner == true, profiles.active?.isKids == false, !profiles.needsPicker,
+                   approved {
+                    LiveGuideSettingsButton(approval: approval)
+                        .disabled(isWorking || removingSlug != nil)
+                    if let approval {
+                        Button("Done") { dismiss() }
+                        Text("This screen locks again after two minutes or when you leave.")
+                            .font(Theme.Typography.label)
+                        Button("Turn off playlist protection") { confirmDisable = true }
+                            .disabled(isWorking || removingSlug != nil)
+                            .confirmationDialog("Turn off playlist protection on this device?", isPresented: $confirmDisable,
+                                                titleVisibility: .visible) {
+                                Button("Turn off playlist protection", role: .destructive) {
+                                    if approval.setSettingsLock(false) { dismiss() } else { failed = true }
+                                }
+                                Button("Cancel", role: .cancel) {}
+                            }
+                    } else {
+                        Button("Lock playlist settings", action: begin)
+                            .buttonStyle(ChipButtonStyle(selected: false))
+                            .disabled(isWorking || removingSlug != nil)
+                    }
                     if !store.playlists.isEmpty { installedSection }
                     registrationRecovery
                     addSection.disabled(isWorking)
@@ -61,12 +155,26 @@ struct IPTVSettingsView: View {
         .background(Theme.Palette.canvas.ignoresSafeArea())
         .liveTVProfileBinding()
         .task(id: core.captureNativeAddonEditTarget()?.generation) {
-            refreshRemovals(core.captureNativeAddonEditTarget())
+            refreshRemovals(currentTarget())
+        }
+        .alert("Couldn’t save Live TV locks. Open the controls again.", isPresented: $failed) {
+            Button("Done") { dismiss() }
         }
     }
 
+    private var approved: Bool { approval?.permits(.settings) ?? !LiveStationPrivacy.settingsLocked }
+
+    private func currentTarget() -> CoreBridge.NativeAddonEditTarget? {
+        guard approved, var target = core.captureNativeAddonEditTarget() else { return nil }
+        if let approval {
+            target.liveSettingsApproval = { approval.permits(.settings) }
+            target.liveRemovalCompletion = { approval.permitsConfirmedRemoval }
+        }
+        return target
+    }
+
     @ViewBuilder private var registrationRecovery: some View {
-        if let target = core.captureNativeAddonEditTarget(), let owner = core.nativePlaylistRemovalOwner(target) {
+        if let target = currentTarget(), let owner = core.nativePlaylistRemovalOwner(target) {
             if let pendingRegistrations {
                 let mine = pendingRegistrations.filter { $0.belongs(to: owner) }
                 if !mine.isEmpty {
@@ -91,7 +199,7 @@ struct IPTVSettingsView: View {
         Task { @MainActor in
             defer {
                 removingSlug = nil
-                refreshRemovals(core.captureNativeAddonEditTarget())
+                refreshRemovals(currentTarget())
             }
             let complete = await IPTVPlaylistAdmission.retryRegistrations(pending, target: target, core: core, store: store)
             if !complete, !Task.isCancelled, core.nativeAddonEditTargetIsCurrent(target) {
@@ -103,7 +211,7 @@ struct IPTVSettingsView: View {
     // MARK: Installed playlists
 
     @ViewBuilder private var installedSection: some View {
-        let target = core.captureNativeAddonEditTarget()
+        let target = currentTarget()
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Text("Your playlists").font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
             ForEach(store.playlists, id: \.presentationID) { playlist in
@@ -238,7 +346,8 @@ struct IPTVSettingsView: View {
 
     private func submit() {
         guard !isWorking, removingSlug == nil, profiles.active?.isOwner == true,
-              let context = IPTVPlaylistAdmission.captureRegistration(core: core, store: store) else {
+              let target = currentTarget(),
+              let context = IPTVPlaylistAdmission.captureRegistration(core: core, store: store, presented: target) else {
             errorMessage = "Open Main and wait for your add-ons to load."
             return
         }
@@ -251,9 +360,9 @@ struct IPTVSettingsView: View {
         Task { @MainActor [m3uURL, xtreamHost, xtreamUser, xtreamPass] in
             defer {
                 isWorking = false
-                refreshRemovals(core.captureNativeAddonEditTarget())
+                refreshRemovals(currentTarget())
             }
-            guard core.nativePlaylistRemovalOwner(context.target) == context.owner,
+            guard context.target.permitsLiveSettings, core.nativePlaylistRemovalOwner(context.target) == context.owner,
                   core.nativeAddonEditTargetIsCurrent(context.target) else { return }
             let result: Result<IPTVConverterClient.Registration, IPTVConverterClient.ClientError>
             let credentials: IPTVCredentials
@@ -301,7 +410,7 @@ struct IPTVSettingsView: View {
             defer { removingSlug = nil }
             if !(await IPTVPlaylistAdmission.remove(playlist, target: target, core: core, store: store)) {
                 guard core.nativeAddonEditorIsCurrent(target) else { return }
-                refreshRemovals(core.captureNativeAddonEditTarget())
+                refreshRemovals(currentTarget())
                 errorMessage = "Couldn’t confirm removal. Check your connection and retry from Main."
             } else {
                 VortXSyncManager.shared.requestSyncSoon()
@@ -360,8 +469,9 @@ struct IPTVSettingsView: View {
 
     /// Check both the pre-registration inventory and the current one. A response cannot turn
     /// a known slug into fresh rollback authority just because the old viewer disappeared.
-    static func captureRegistration(core: CoreBridge, store: IPTVPlaylistStore) -> RegistrationContext? {
-        guard let target = core.captureNativeAddonEditTarget(),
+    static func captureRegistration(core: CoreBridge, store: IPTVPlaylistStore,
+                                    presented: CoreBridge.NativeAddonEditTarget? = nil) -> RegistrationContext? {
+        guard let target = presented ?? core.captureNativeAddonEditTarget(), target.permitsLiveSettings,
               let owner = core.nativePlaylistRemovalOwner(target),
               store.pendingRegistrations(owner: owner) != nil else { return nil }
         var occupied = Set(store.playlists.map(\.id))
@@ -377,7 +487,7 @@ struct IPTVSettingsView: View {
 
     private static func unused(_ receipt: IPTVPlaylist.Registration, owner: Data,
                                target: CoreBridge.NativeAddonEditTarget, core: CoreBridge, store: IPTVPlaylistStore) -> Bool {
-        guard !Task.isCancelled, receipt.valid, receipt.belongs(to: owner),
+        guard !Task.isCancelled, target.permitsLiveSettings, receipt.valid, receipt.belongs(to: owner),
               core.nativePlaylistRemovalOwner(target) == owner, core.nativeAddonEditTargetIsCurrent(target),
               store.pendingRegistrations(owner: owner)?.contains(receipt) == true,
               store.registrationSlotAvailable(receipt.slug) else { return false }
@@ -452,7 +562,7 @@ struct IPTVSettingsView: View {
 
     static func remove(_ playlist: IPTVPlaylist, target: CoreBridge.NativeAddonEditTarget,
                        core: CoreBridge, store: IPTVPlaylistStore) async -> Bool {
-        guard matches(slug: playlist.id, url: playlist.transportUrl),
+        guard target.permitsLiveSettings, matches(slug: playlist.id, url: playlist.transportUrl),
               let owner = core.nativePlaylistRemovalOwner(target), core.nativeAddonEditTargetIsCurrent(target),
               store.playlists.filter({ $0.id == playlist.id }) == [playlist],
               removalsInFlight.insert(playlist.id).inserted else { return false }
@@ -477,7 +587,11 @@ struct IPTVSettingsView: View {
         // A missing descriptor alone never authorises an operation against a converter slug.
         guard acknowledged(), let phase = store.removalPhase(playlist, owner: owner), phase != .requested else { return false }
         if phase == .uninstalled {
-            guard await IPTVConverterClient.revoke(slug: playlist.id),
+            // Never revoke after relock or expiry. The exact receipt remains
+            // available for a new approved retry, even after native uninstall.
+            let completion = row.flatMap { _ in target.liveRemovalCompletion }
+            guard completion?() ?? target.permitsLiveSettings,
+                  await IPTVConverterClient.revoke(slug: playlist.id),
                   store.markRemoval(.revoked, for: playlist, owner: owner, isCurrent: acknowledged)
             else { return false }
         }

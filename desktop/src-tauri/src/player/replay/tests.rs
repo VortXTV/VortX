@@ -12,6 +12,7 @@ struct Peer {
     change_owner_on: Option<Value>,
     switch_row_after: Option<Value>,
     skip_seek: bool,
+    skip_track: bool,
     revoke_on: Option<Value>,
     watches: Vec<(String, UnixStream)>,
 }
@@ -103,6 +104,23 @@ impl Fixture {
                         "get_property" => {
                             let key = cmd[1].as_str().unwrap();
                             data = p.properties.get(key).expect("unexpected property").clone();
+                        }
+                        "set_property"
+                            if cmd[1] == "file-local-options/aid"
+                                || cmd[1] == "file-local-options/sid" =>
+                        {
+                            if !p.skip_track {
+                                let kind = if cmd[1] == "file-local-options/aid" {
+                                    "audio"
+                                } else {
+                                    "sub"
+                                };
+                                for row in p.properties["track-list"].as_array_mut().unwrap() {
+                                    if row["type"] == kind {
+                                        row["selected"] = json!(row["id"] == cmd[2]);
+                                    }
+                                }
+                            }
                         }
                         "set_property" => p.properties[cmd[1].as_str().unwrap()] = cmd[2].clone(),
                         "seek" if cmd[2] == "absolute+exact" && !p.skip_seek => {
@@ -839,4 +857,140 @@ fn scene_unsettled_seek_outside_a_range_does_not_arm_auto_skip() {
             .count(),
         1
     );
+}
+
+fn native_track_fixture() -> Fixture {
+    let f = Fixture::new();
+    f.peer().properties["track-list"] = json!([
+        {"type":"video", "id":1, "selected":true},
+        {"type":"audio", "id":9, "selected":true, "lang":"por", "title":"Portuguese (Brazil)", "default":true},
+        {"type":"audio", "id":42, "selected":false, "lang":"jpn", "title":"Original commentary"},
+        {"type":"sub", "id":9, "selected":false, "lang":"zh-Hant", "hearing-impaired":true, "title":"Private metadata"},
+        {"type":"sub", "id":67, "selected":false, "external":true, "external-filename":"private file"},
+        {"type":"sub", "id":68, "selected":false, "lang":"https://private.invalid/en"}
+    ]);
+    f.peer().properties["sub-visibility"] = json!(true);
+    f
+}
+
+#[test]
+fn native_track_commands_remain_typed_and_confirm_the_active_id() {
+    use tracks::Kind;
+    let f = native_track_fixture();
+    for stale in ["", "091", "92"] {
+        assert!(tracks::list(stale).is_err());
+    }
+    assert!(f.peer().commands.is_empty());
+    let rows = tracks::list(SESSION).unwrap();
+    let safe = serde_json::to_value(&rows).unwrap();
+    assert_eq!(safe.as_array().unwrap().len(), 4);
+    assert_eq!(safe[0]["language"], "pt-BR");
+    assert_eq!(safe[1]["commentary"], true);
+    assert_eq!(safe[2]["sdh"], true);
+    assert_eq!(safe[3]["language"], "");
+    assert!(!safe.to_string().to_lowercase().contains("private"));
+    for (kind, id) in [
+        (Kind::Audio, 0),
+        (Kind::Sub, 42),
+        (Kind::Sub, 67),
+        (Kind::Audio, 1),
+    ] {
+        assert!(tracks::choose(SESSION, &rows, kind, id).is_err());
+    }
+    assert!(f.peer().writes().is_empty());
+    let switched = tracks::choose(SESSION, &rows, Kind::Audio, 42).unwrap();
+    assert!(tracks::choose(SESSION, &rows, Kind::Sub, 9).is_err());
+    let selected = tracks::choose(SESSION, &switched, Kind::Sub, 9).unwrap();
+    tracks::choose(SESSION, &selected, Kind::Sub, 0).unwrap();
+    assert_eq!(
+        f.peer().writes(),
+        [
+            json!(["set_property", "file-local-options/aid", 42]),
+            json!(["set_property", "file-local-options/sid", 9]),
+            json!(["set_property", "file-local-options/sid", "no"])
+        ]
+    );
+}
+
+#[test]
+fn native_track_changes_fail_closed_for_ambiguous_replaced_or_retired_files() {
+    use tracks::Kind;
+    let f = native_track_fixture();
+    let rows = tracks::list(SESSION).unwrap();
+    f.peer().properties["track-list"][2]["id"] = json!(9);
+    assert!(tracks::list(SESSION).is_err());
+    f.peer().properties["track-list"][2]["id"] = json!(42);
+    f.peer().properties["track-list"][2]["lang"] = json!("en");
+    assert!(tracks::choose(SESSION, &rows, Kind::Audio, 42).is_err());
+    f.peer().properties["track-list"][2]["lang"] = json!("jpn");
+    f.peer().switch_row_after = Some(json!(["get_property", "track-list"]));
+    assert!(tracks::choose(SESSION, &rows, Kind::Audio, 42).is_err());
+    assert!(f.peer().writes().is_empty());
+    f.peer().properties["playlist-count"] = json!(1);
+    f.peer().properties["playlist-playing-pos"] = json!(0);
+    f.peer().switch_row_after = None;
+    f.peer().revoke_on = Some(json!(["get_property", "track-list"]));
+    assert!(tracks::choose(SESSION, &rows, Kind::Audio, 42).is_err());
+    assert!(f.peer().writes().is_empty());
+}
+
+#[test]
+fn native_track_selection_never_claims_an_unconfirmed_switch_or_hidden_captions() {
+    let f = native_track_fixture();
+    let rows = tracks::list(SESSION).unwrap();
+    f.peer().skip_track = true;
+    assert!(tracks::choose(SESSION, &rows, tracks::Kind::Sub, 9).is_err());
+    f.peer().skip_track = false;
+    f.peer().properties["sub-visibility"] = json!(false);
+    assert!(tracks::choose(SESSION, &rows, tracks::Kind::Sub, 9).is_err());
+}
+
+#[test]
+fn native_track_projection_discards_private_identifiers_and_invalid_external_flags() {
+    let f = native_track_fixture();
+    f.peer().properties["track-list"][5]["lang"] = json!("en-private-id");
+    let rows = tracks::list(SESSION).unwrap();
+    let safe = serde_json::to_value(rows).unwrap();
+    assert_eq!(safe[3]["language"], "");
+    f.peer().properties["track-list"][2]["external"] = json!("true");
+    assert!(tracks::list(SESSION).is_err());
+    assert!(f.peer().writes().is_empty());
+}
+
+#[test]
+fn native_track_titles_respect_negated_accessibility_labels_and_explicit_flags() {
+    let f = native_track_fixture();
+    for label in [
+        "non-SDH",
+        "Not hearing impaired",
+        "CC off",
+        "No CC",
+        "SDH-free",
+    ] {
+        f.peer().properties["track-list"][5]["title"] = json!(label);
+        f.peer().properties["track-list"][3]["title"] = json!(label);
+        let safe = serde_json::to_value(tracks::list(SESSION).unwrap()).unwrap();
+        assert_eq!(safe[3]["sdh"], false, "{label}");
+        assert_eq!(safe[2]["sdh"], true, "{label}");
+    }
+}
+
+#[test]
+fn native_track_projection_refines_only_consistent_constrained_labels() {
+    let f = native_track_fixture();
+    for (tag, title, expected) in [
+        ("fre", "French (Canada) [SDH]", "fr-CA"),
+        ("chi", "Traditional Chinese", "zh-Hant"),
+        ("srp", "Serbian (Latin)", "sr-Latn"),
+        ("Portuguese", "Portuguese (Portugal)", "pt-PT"),
+        ("eng", "English (Australia)", "en-AU"),
+        ("en-GB", "American English", "en-GB"),
+        ("fr", "Portuguese (Brazil)", "fr"),
+        ("por", "Private Release Portuguese (Brazil)", "por"),
+    ] {
+        f.peer().properties["track-list"][5]["lang"] = json!(tag);
+        f.peer().properties["track-list"][5]["title"] = json!(title);
+        let safe = serde_json::to_value(tracks::list(SESSION).unwrap()).unwrap();
+        assert_eq!(safe[3]["language"], expected, "{title}");
+    }
 }

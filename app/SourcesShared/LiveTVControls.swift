@@ -29,11 +29,14 @@ private struct LiveTVProfileBinding: ViewModifier {
 /// A menu can outlive the viewer or the line-up that supplied its legacy alias.
 @MainActor struct LiveStationAccess {
     private let binding = LiveTVPreferences.shared.binding
+    private let protection = LiveTVPreferences.shared.protectionRevision
     private let kidsAtSelection = ProfileStore.shared.active?.isKids
     private let registry = CoreBridge.shared.nativeRegistryBinding
     private let owner = PlaybackMutationTarget.capture(core: CoreBridge.shared)
 
-    var isCurrent: Bool {
+    var isCurrent: Bool { isCurrentViewer && LiveTVPreferences.shared.protectionRevision == protection }
+
+    var isCurrentViewer: Bool {
         let live = LiveTVPreferences.shared
         return live.binding == binding && live.profileID == (ProfileStore.shared.activeID?.uuidString ?? "default") &&
             registry != nil && CoreBridge.shared.nativeRegistryBinding == registry && owner.stillOwnsCurrentContext(core: CoreBridge.shared)
@@ -142,7 +145,7 @@ private struct LiveChannelMenu: ViewModifier {
                     favourite ? Label("Remove from favourites", systemImage: "star.slash")
                         : Label("Add to favourites", systemImage: "star")
                 }
-                if channel.isLinearStation, access.allowsAlternatives {
+                if channel.isLinearStation, access.allowsAlternatives, !LiveStationPrivacy.settingsLocked {
                     Button { editAlternatives(access) } label: {
                         Label("Alternative channels", systemImage: "arrow.triangle.swap")
                     }
@@ -164,7 +167,7 @@ private struct LiveChannelMenu: ViewModifier {
                 } label: {
                     favourite ? Text("Remove from favourites") : Text("Add to favourites")
                 }
-                if channel.isLinearStation, access.allowsAlternatives {
+                if channel.isLinearStation, access.allowsAlternatives, !LiveStationPrivacy.settingsLocked {
                     Button("Alternative channels") { editAlternatives(access) }
                 }
             }

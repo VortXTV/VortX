@@ -384,6 +384,7 @@ struct TVPlayerView: View {
         rememberWatchedSourceClass(seriesKey: key)
         refreshTracks()
         if !appliedAutoTracks, !audioTracks.isEmpty {
+            updateDiscoveredTracks(coordinator.player?.activeLoadToken)
             appliedAutoTracks = true
             autoSelectTracks()
         }
@@ -608,6 +609,7 @@ struct TVPlayerView: View {
     @State private var readingSession: CaptionReadingSession?
     @State private var readingPanel: CaptionReadingSession?
     @State private var subtitleTracks: [MPVTrack] = []
+    @State private var automaticInventory = TrackSelector.Inventory<PlayerLoadToken>()
     @State private var appliedAutoTracks = false       // auto-select audio/subtitle once per load
     // External subtitles from the account's subtitle add-ons (e.g. OpenSubtitles), listed in the
     // subtitles panel next to the file's embedded tracks. Picking one sub-adds it into mpv, after
@@ -2154,6 +2156,7 @@ struct TVPlayerView: View {
         } else if useAVPlayerEngine {
             if let resumeOrigin = initialAVResumeOrigin {
                 AVPlayerEngineView(coordinator: coordinator)
+                    .initialAudio { playbackTrackPreferences.initialAudioLanguages }
                     .localPlaybackOnly(privatePlayback != nil)
                     // AVFoundation and the remux server apply required headers themselves. A loopback proxy
                     // would hide the original container from remux routing and defeat the resume-origin mount.
@@ -3454,6 +3457,7 @@ struct TVPlayerView: View {
             refreshSkipSegments()
             // An empty discovery snapshot cannot consume defaults or issue an automatic Off.
             // Clearing an empty selection can itself publish another track-list change.
+            updateDiscoveredTracks(loadToken)
             let firstAutomaticTrackPass = !appliedAutoTracks && (!audioTracks.isEmpty || !subtitleTracks.isEmpty)
             if firstAutomaticTrackPass {
                 appliedAutoTracks = true
@@ -4959,6 +4963,10 @@ struct TVPlayerView: View {
                                       detail: "›") { openReading(scope) })
             }
             rows += secondarySubtitleRows(forMenu: true)
+            if let player = coordinator.player, let reason = CaptionMenu.secondTrackNotice(
+                supportsTwo: player.supportsSecondarySubtitles, aligned: aligned != nil, tracks: subtitleTracks) {
+                rows.append(OptionRow(label: reason, isStatus: true))
+            }
             rows.append(OptionRow(
                 label: String(localized: "Off"),
                 isSelected: aligned == nil && primary == nil
@@ -5130,7 +5138,9 @@ struct TVPlayerView: View {
     /// Group tracks by language so multiple same-language tracks read clearly (e.g. an "English" header
     /// with two variants), instead of a flat list of identical "English" rows.
     private func groupedTrackRows(_ tracks: [MPVTrack], select: @escaping (Int) -> Void) -> [OptionRow] {
-        let groups = Dictionary(grouping: tracks) { $0.lang.isEmpty ? "und" : $0.lang.lowercased() }
+        let groups = Dictionary(grouping: tracks.map(CaptionMenu.presentation)) {
+            TrackLanguage.resolve($0.lang, title: $0.title)?.code ?? "und"
+        }
         var rows: [OptionRow] = []
         for code in groups.keys.sorted(by: { langName($0) < langName($1) }) {
             guard let ts = groups[code] else { continue }   // defensive; key comes from groups.keys so always present (mirrors iOS)
@@ -5168,16 +5178,20 @@ struct TVPlayerView: View {
     }
 
     private func langName(_ code: String) -> String {
+        if let tag = TrackLanguage(code), tag.isVariant {
+            return Locale.current.localizedString(forIdentifier: tag.code) ?? tag.code.uppercased()
+        }
         // Delegate to the shared helper so tvOS shows FULL names (English/French/Italian) and handles
         // 3-letter ISO 639-2 codes (eng/fre/ita) and region-tagged codes (pt-BR) gracefully, matching iOS/Mac.
-        fullLanguageName(code)
+        return fullLanguageName(code)
     }
 
     private var captionOffers: CaptionOffers {
         let community = MoatConsent.contributeAndConsume && VortXSyncManager.shared.isSignedIn
             ? pooledSubs.filter { $0.contentKey == communityContentKey } : []
         return CaptionOffers(player: coordinator.player, tracks: subtitleTracks, addons: subtitleMenuFiles,
-            pooled: community, folder: availableShareCaptions, addedURLs: addedSubURLs, addedPoolIDs: addedPooledIDs)
+            pooled: community, folder: availableShareCaptions, addedURLs: addedSubURLs, addedPoolIDs: addedPooledIDs,
+            preferredLanguages: playbackTrackPreferences.subtitleLanguages)
     }
 
     private func captionLanguageRows(_ code: String) -> [OptionRow] {
@@ -5196,7 +5210,7 @@ struct TVPlayerView: View {
         let stream = currentStream
         let release = CaptionMenu.Release(filename: stream?.behaviorHints?.filename, name: stream?.name,
                                           description: stream?.description)
-        let preferred = NetworkShareCaptionSelection.preferred(offers.folder, preferences: .current)
+        let preferred = NetworkShareCaptionSelection.preferred(offers.folder, preferences: playbackTrackPreferences)
         let entries = offers.rows(language: code, primary: primary, release: release, loadingURL: subtitleLoadingURL,
             preferred: preferred,
             addonBadge: { sub in subtitleTiming.fitBadge(SubtitleTimingCoordinator.addonKey(url: sub.url)) },
@@ -6255,7 +6269,8 @@ struct TVPlayerView: View {
                      captionsReady: appliedAutoTracks && subtitleLoadingURL == nil &&
                          subtitleAlignmentPresentation == nil && pendingSubtitleReapply == nil,
                      busy: buffering || scrubbing || reconnecting || inFlightSeekTarget != nil ||
-                         holdsSeekProgress(token) || postFrameResumeSeekWatchdogTarget != nil || !player.replayReady)
+                         holdsSeekProgress(token) || postFrameResumeSeekWatchdogTarget != nil || !player.replayReady,
+                     preferences: { playbackTrackPreferences })
     }
 
     private func replayRows() -> [OptionRow] {
@@ -6601,6 +6616,7 @@ struct TVPlayerView: View {
         let route: String
         if player is AVPlayerEngineController {
             route = "avplayer"
+            (player as? AVPlayerEngineController)?.nextAudioLanguages = playbackTrackPreferences.initialAudioLanguages
             candidateToken = player.loadFile(
                 url, headers: headers, live: live, audioSidecar: sidecar,
                 reusing: loadToken
@@ -7987,7 +8003,7 @@ struct TVPlayerView: View {
                     selected: $0.isSelectable && $0.id == id,
                     forced: $0.forced,
                     unavailableReason: $0.unavailableReason,
-                    isAddedSubtitle: $0.isAddedSubtitle)
+                    isAddedSubtitle: $0.isAddedSubtitle, hearingImpaired: $0.hearingImpaired, original: $0.original)
             }
         }
         if type == "audio" { audioTracks = remap(audioTracks) } else { subtitleTracks = remap(subtitleTracks) }
@@ -7996,11 +8012,7 @@ struct TVPlayerView: View {
 
     /// Auto-pick defaults once per load, while retaining explicit recovery intent across staged track-list events.
     private func autoSelectTracks(applyAutomaticSelections: Bool = true) {
-        let preferences = TrackPreferences.$audioLanguagesOverride.withValue(
-            incomingEpisodeChoice?.audioLanguage.map { [$0] } ?? TrackPreferences.audioLanguagesOverride
-        ) {
-            TrackPreferences.current
-        }
+        let preferences = playbackTrackPreferences
         let pick = TrackSelector.select(audio: audioTracks, subtitles: subtitleTracks, preferences: preferences)
         let remuxOwnsInitialAudio =
             (coordinator.player as? AVPlayerEngineController)?.isRemuxMounted == true
@@ -11762,7 +11774,8 @@ struct TVPlayerView: View {
             SeriesSubtitleMemory.recordOn(seriesKey: series, language: file.language, kind: .addon, forced: true,
                                           forcedInstallation: file.installation)
         } else {
-            SeriesSubtitleMemory.recordOn(seriesKey: series, language: track?.lang, kind: kind,
+            let language = track.flatMap { TrackLanguage.resolve($0.lang, title: $0.title)?.code } ?? track?.lang
+            SeriesSubtitleMemory.recordOn(seriesKey: series, language: language, kind: kind,
                                           forced: track.map { $0.forced || $0.title.lowercased().contains("forced") } ?? false)
         }
     }
@@ -11776,13 +11789,51 @@ struct TVPlayerView: View {
             preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles)
     }
 
+    /// Resolve against the actual load, not a previous title still visible on the detail screen.
+    private var playbackTrackPreferences: TrackPreferences {
+        guard !isTrailer else { return .current }
+        let media = pendingAdvance?.meta ?? curMeta ?? meta
+        return PlayerAutomaticCaptionChoice.preferences(target: playbackMutationTarget, core: core, media: isCurrentLiveStream ? nil : media,
+            explicitAudio: incomingEpisodeChoice?.audioLanguage.map { [$0] }, audio: audioTracks)
+    }
+
+    /// The first inventory still uses the existing recovery path. On later publications,
+    /// never replace a manual, secondary, attached or pending choice, or remount remux audio.
+    private func updateDiscoveredTracks(_ token: PlayerLoadToken?) {
+        guard let token, let player = coordinator.player, player.activeLoadToken == token,
+              !leftPlayback, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+        let change = automaticInventory.publish(owner: token, first: !appliedAutoTracks,
+            audio: audioTracks, subtitles: subtitleTracks,
+            protectAudio: pendingAudioReapply != nil || issuedAudio?.belongs(to: token) == true ||
+                (player as? AVPlayerEngineController)?.isRemuxMounted == true,
+            // A declined add-on search is not a selected caption. Later dialogue or audio can change the policy.
+            protectSubtitles: userPickedSubtitle || pendingSubtitleReapply != nil ||
+                !addedSubURLs.isEmpty || !addedPooledIDs.isEmpty ||
+                subtitleLoadingURL != nil || seasonSubtitles.isReading || player.secondarySubtitleID >= 0 ||
+                player.alignedExternalSubtitle != nil || selectedAetherExternalSubtitle != nil)
+        guard change.audio || change.subtitles else { return }
+        let preferences = playbackTrackPreferences
+        if change.audio,
+           let id = TrackSelector.select(audio: audioTracks, subtitles: [], preferences: preferences).audio,
+           TrackSelector.shouldApplyAudioSelection(id, to: audioTracks) {
+            pendingAutomaticAudioLanguage = audioTracks.first(where: { $0.id == id })?.lang
+            player.setAudioTrack(id)
+        }
+        guard change.subtitles, player.activeLoadToken == token else { return }
+        let decision = subtitleLoadDecision(preferences)
+        let visibleID = subtitleTracks.first(where: { $0.selected && $0.isSelectable })?.id ?? -1
+        guard visibleID != (decision.visible ? decision.track : -1) else { return }
+        if decision.visible { noteEmbeddedSubtitleTiming(decision.track) }
+        player.applySubtitleDecision(track: decision.track, visible: decision.visible)
+    }
+
     private func togglePreferredSubtitle() -> Bool {
         guard hasStartedPlaying, !leftPlayback, !loadFailed, !refinding, !showOptions,
               !stillWatching, !showStreamQR, !showWatchParty, !scrubbing,
               pendingAdvance == nil, supersededAdvance == nil, !hasUncommittedIssuedMedia,
               subtitleLoadingURL == nil, pendingSubtitleReapply == nil,
               let player = coordinator.player, player.activeLoadToken != nil else { return false }
-        let preferences = TrackPreferences.current
+        let preferences = playbackTrackPreferences
         let tracks = player.tracks(ofType: "sub")
         let activeLanguage = player.alignedExternalSubtitle?.lang ?? selectedAetherExternalSubtitle?.lang
             ?? TrackSelector.primarySubtitleLanguage(
@@ -11796,29 +11847,35 @@ struct TVPlayerView: View {
                 (!addedPooledIDs.contains($0.id) || isAetherEngineActive) }
             : []
         for language in preferences.subtitleLanguages {
-            if let activeLanguage, TrackSelector.matches(activeLanguage, language) {
-                selectPrimarySubtitleTrack(-1, language: "off")
-                return true
-            }
             // The held hidden track turns on with a visibility switch; any other track would write `sid`.
             let loaded = SeriesSubtitleContinuity.toggleOnTrack(
                 primaryCandidates, language: language, rejectTerms: preferences.rejectTerms,
-                heldHiddenID: heldHiddenID)
-            let addon = TrackSelector.preferredSubtitle(in: availableAddon, languages: [language], language: \.lang)
-            if let addon, TrackPreferences.prefersAddonSubtitles || loaded == nil {
+                heldHiddenID: heldHiddenID, hearing: preferences.hearing)
+            let addon = PlayerAutomaticCaptionChoice.dialogue(in: availableAddon, languages: [language],
+                preferences: preferences, target: playbackMutationTarget, core: core)
+            let sibling = NetworkShareCaptionSelection.preferred(availableShareCaptions,
+                preferences: preferences, language: language)
+            let pooled = TrackSelector.preferredSubtitle(in: availablePooled, languages: [language], language: \.lang)
+            let choice = TrackSelector.subtitleShortcut(for: language, active: activeLanguage, loaded: loaded,
+                addon: addon.flatMap { TrackLanguage.resolve($0.lang, title: $0.releaseName)?.code },
+                sibling: sibling?.language, pooled: pooled?.lang, preferAddon: TrackPreferences.prefersAddonSubtitles)
+            if choice == .off {
+                selectPrimarySubtitleTrack(-1, language: "off")
+                return true
+            }
+            if choice == .addon, let addon {
                 selectAddonSubtitle(addon)
                 return true
             }
-            if let loaded {
+            if choice == .loaded, let loaded {
                 selectPrimarySubtitleTrack(loaded.id, language: langName(loaded.lang))
                 return true
             }
-            if let sibling = NetworkShareCaptionSelection.preferred(availableShareCaptions,
-                    preferences: preferences, language: language) {
+            if choice == .sibling, let sibling {
                 selectShareCaption(sibling)
                 return true
             }
-            if let pooled = TrackSelector.preferredSubtitle(in: availablePooled, languages: [language], language: \.lang) {
+            if choice == .pooled, let pooled {
                 selectPrimaryPooledSubtitle(pooled)
                 return true
             }
@@ -11843,7 +11900,7 @@ struct TVPlayerView: View {
         // this: a default English track being auto-selected while the viewer wants Turkish was latching the
         // add-on fetch off, missing the exact case the feature exists for. wantsExternalSubtitle already keeps
         // a real chain match (returns false) and respects the off / forced-only policies.
-        let prefs = TrackPreferences.current
+        let prefs = playbackTrackPreferences
         // The series memory overrides the policy here too: a remembered Off never fetches, and a remembered
         // language this file lacks is fetched in exactly that language even where the policy would veto it.
         let decision = subtitleLoadDecision(prefs)
@@ -11871,7 +11928,8 @@ struct TVPlayerView: View {
                 return
             }
             languages = requested
-            pick = TrackSelector.preferredSubtitle(in: addonSubs, languages: languages, language: \.lang)
+            pick = PlayerAutomaticCaptionChoice.dialogue(in: addonSubs, languages: languages,
+                preferences: prefs, target: playbackMutationTarget, core: core)
                 .map { .dialogue($0) }
         }
         if let pick {
@@ -11898,7 +11956,8 @@ struct TVPlayerView: View {
                     selectAddonSubtitle(chosen, automatic: true)
                 }
                 if PlayerAutomaticCaptionChoice.begin(offers: inventory, request: pick,
-                    languages: languages, preferences: prefs, target: owner.target, core: core, completion: apply) { return }
+                    languages: languages, preferences: prefs, target: owner.target, core: core,
+                    currentPreferences: { playbackTrackPreferences }, completion: apply) { return }
                 if installedOnly, let sub = pick.fallback { apply(sub) }
             }
             guard !installedOnly, let sub = pick.fallback else { return }
@@ -11907,7 +11966,9 @@ struct TVPlayerView: View {
         }
         guard !installedOnly else { return }
         // Tier 2 - community-pooled subtitles, when no add-on had the chain language. Same tolerant match.
-        let pooledPick = TrackSelector.preferredSubtitle(in: pooledSubs, languages: languages, language: \.lang)
+        let availablePool = MoatConsent.contributeAndConsume && VortXSyncManager.shared.isSignedIn
+            ? pooledSubs.filter { $0.contentKey == communityContentKey } : []
+        let pooledPick = TrackSelector.preferredSubtitle(in: availablePool, languages: languages, language: \.lang)
         if let sub = pooledPick {
             autoAddonSubTried = true
             VXProbe.event("subs", "subs selected \(langName(sub.lang)) (community auto)")
@@ -12424,7 +12485,7 @@ struct TVPlayerView: View {
                 (explicit || (!userPickedSubtitle && !autoAddonSubTried))
         }
         return seasonSubtitles.restore(access, explicit: explicit, current: current, accepts: { language in
-            let preferences = TrackPreferences.current
+            let preferences = playbackTrackPreferences
             return SeasonSubtitleBatch.shouldRestore(language: language, preferences: preferences,
                 audio: audioTracks, subtitles: subtitleTracks, viewerPicked: userPickedSubtitle,
                 seriesChoice: subtitleLoadDecision(preferences).source == .seriesMemory)
@@ -12789,7 +12850,8 @@ struct TVPlayerView: View {
             seriesSubtitleHold.clear()
             if sub.streamSession == nil {
                 let series = seriesSubtitleMemoryKey
-                SeriesSubtitleMemory.recordOn(seriesKey: series ?? "", language: sub.lang, kind: .addon,
+                let language = TrackLanguage.resolve(sub.lang, title: sub.releaseName)?.code ?? sub.lang
+                SeriesSubtitleMemory.recordOn(seriesKey: series ?? "", language: language, kind: .addon,
                     forced: AutomaticCaptionChoice.isForced(sub.releaseName, explicit: sub.forced),
                     forcedInstallation: PlayerAutomaticCaptionChoice.forcedInstallation(sub, series: series))
             }
@@ -16071,7 +16133,8 @@ struct TVPlayerView: View {
                         headers: pre.stream.requestHeaders,
                         mode: preparedMode,
                         startAtSeconds: pre.preparedResumeOrigin,
-                        ownerIdentity: owner
+                        ownerIdentity: owner,
+                        initialAudioLanguages: playbackTrackPreferences.initialAudioLanguages
                     ) {
                         preparedRemux = VortXPreparedRemuxAttachment(
                             handle: handle,

@@ -11,6 +11,8 @@ struct HomeBingeCatView: View {
     @State private var sources: [BingeCatCatalogue] = []
     @State private var selection: BingeCatCatalogue?
     @State private var query = ""
+    @ObservedObject private var liveProtection = LiveTVPreferences.shared
+    @ObservedObject private var stationPrivacy = LiveStationPrivacy.shared
     @State private var items: [CoreMeta] = []
     @State private var offset: Int?
     @State private var task: Task<Void, Never>?
@@ -80,13 +82,14 @@ struct HomeBingeCatView: View {
             .receive(on: DispatchQueue.main)) { _ in refresh() }
         .onValueChange(of: store.revision) { _ in refresh() }
         .onValueChange(of: prefs.hidden) { _ in refresh() }
+        .onValueChange(of: liveProtection.protectionRevision) { _ in refresh() }
     }
 
     private var grid: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 300))], spacing: Theme.Space.md) {
-            ForEach(items, id: \.catalogIdentity) { item in
+            ForEach(items.excludingUnboundLive(LiveStationPrivacy.membership), id: \.catalogIdentity) { item in
                 NavigationLink {
-                    if owner == store.owner {
+                    if owner == store.owner, ![item].excludingUnboundLive(LiveStationPrivacy.membership).isEmpty {
                         #if os(tvOS)
                         DetailView(type: item.type, id: item.id)
                         #else
@@ -122,6 +125,7 @@ struct HomeBingeCatView: View {
             disabled: ProfileStore.activeDisabledAddons(), hidden: CatalogPrefsStore.hidden(),
             layout: store.layout, searchAllowed: { core.installedSearchChoice(for: $0)?.allows($1) == true })
             .filter { search ? $0.searchable : $0.browseable }
+            .excludingUnboundLive(LiveStationPrivacy.restrictsListings, type: \.type)
         if let selection, !next.contains(selection) { retire(); self.selection = nil }
         if selection == nil && next.count == 1 { selection = next.first }
         sources = next
@@ -141,7 +145,8 @@ struct HomeBingeCatView: View {
     }
 
     private func route(_ source: BingeCatCatalogue, skip: Int?) -> URL? {
-        guard owner == store.owner, selection == source else { return nil }
+        guard owner == store.owner, selection == source,
+              !LiveTypes.contains(source.type) || !LiveStationPrivacy.restrictsListings else { return nil }
         return source.url(installed: core.addons, disabled: ProfileStore.activeDisabledAddons(),
                           hidden: CatalogPrefsStore.hidden(), layout: store.layout,
                           query: search ? query : nil, skip: skip,
@@ -157,6 +162,7 @@ struct HomeBingeCatView: View {
         }
         let original = requestID
         message = nil
+        let provider = LiveGuideChannel.digest(core.addons[source.instance - 1].transportUrl)
         let permission = search ? core.captureInstalledSearch(for: core.addons[source.instance - 1].transportUrl) : nil
         let needsSearch = search
         let permitted: @Sendable () -> Bool = {
@@ -172,7 +178,10 @@ struct HomeBingeCatView: View {
                     (!needsSearch || permission?($0.type) == true) && seen.insert($0.catalogIdentity).inserted
                 }
                 let count = (skip ?? 0) + page.count
-                items.append(contentsOf: batch.prefix(max(0, XperienceCatalogClient.maximumItems - items.count)))
+                for var item in batch.prefix(max(0, XperienceCatalogClient.maximumItems - items.count)) {
+                    item.listingProvider = provider
+                    items.append(item)
+                }
                 offset = !batch.isEmpty && count < XperienceCatalogClient.maximumItems &&
                     route(source, skip: count) != nil ? count : nil
                 if items.isEmpty { message = String(localized: "No matching titles.") }

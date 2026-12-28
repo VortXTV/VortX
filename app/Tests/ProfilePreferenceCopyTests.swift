@@ -153,6 +153,22 @@ enum ProfilePreferenceCopyTests {
             print("FAIL admitted restricted, malformed or mismatched active profile")
             exit(1)
         }
+        var main = source
+        let digest = "sha256:" + String(repeating: "a", count: 64)
+        main.pin = digest
+        let pinned = snapshot(pin: .string(digest))
+        precondition(UnrestrictedProfileAccess.permitsLivePINChallenge(main, state: pinned, host: host))
+        precondition(!UnrestrictedProfileAccess.allows(main, state: pinned, host: host))
+        for denied in [snapshot(), snapshot(pin: .string("invalid")), snapshot(kids: true, pin: .string(digest)),
+                       snapshot(pin: .string(digest), ceiling: .string("PG")),
+                       snapshot(pin: .string(digest), locked: true), snapshot(pin: .string(digest), deleted: true),
+                       snapshot(pin: .string(digest), parentalLock: .bool(true)),
+                       snapshot(pin: .string(digest), parentalPin: .string(digest))] {
+            precondition(!UnrestrictedProfileAccess.permitsLivePINChallenge(main, state: denied, host: host))
+        }
+        main.isOwner = false
+        precondition(!UnrestrictedProfileAccess.permitsLivePINChallenge(main, state: pinned, host: host))
+        print("PASS Live PIN challenge checks the acknowledged owner, PIN and all parental restrictions")
         let preview = AdultPreviewFixture()
         let target = preview.install(source, state: snapshot(ceiling: .null), host: host, scope: suite)
         precondition(preview.isUnrestrictedActiveAdult(target))

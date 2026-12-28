@@ -51,7 +51,7 @@ object SeriesSubtitleContinuity {
             return Decision(TrackSelector.SUBTITLE_OFF, false, External.None, Source.SERIES_MEMORY,
                 forcedInstallation = memory.forcedInstallation.takeIf { memory.language != null })
         }
-        val remembered = memory.language?.let { rememberedTrack(subtitles, it, memory.forced, preferences.rejectTerms) }
+        val remembered = memory.language?.let { rememberedTrack(subtitles, it, memory.forced, preferences) }
         if (!memory.enabled) {
             return Decision((remembered ?: chainCandidate)?.id ?: TrackSelector.SUBTITLE_OFF, false, External.None,
                 Source.SERIES_MEMORY)
@@ -105,12 +105,14 @@ object SeriesSubtitleContinuity {
 
     /** A track of the remembered kind in the remembered language; the only such track is used even if rejected. */
     private fun rememberedTrack(tracks: List<PlayerTrack>, language: String, forced: Boolean,
-                                reject: List<String>): PlayerTrack? {
+                                preferences: TrackPreferences): PlayerTrack? {
         val sameKind = tracks.filter { track ->
             val isForced = track.forced || track.title.lowercase().contains("forced")
-            TrackSelector.matches(track.lang, language) && isForced == forced
+            isForced == forced
         }
-        return sameKind.firstOrNull { !TrackSelector.isRejected(it, reject) } ?: sameKind.firstOrNull()
+        val preferred = sameKind.bestLanguage(listOf(language))
+        if (!forced) TrackSelector.preferredCaption(preferred, preferences, listOf(language))?.let { return it }
+        return preferred.firstOrNull { !TrackSelector.isRejected(it, preferences.rejectTerms) } ?: preferred.firstOrNull()
     }
 }
 

@@ -150,6 +150,7 @@ class CredentialBackupRulesTest {
             "vortx_track_priorities.xml",
             com.vortx.android.model.TrackPreferencesStore.AUTO_SKIP_KINDS_FILE + ".xml",
             com.vortx.android.model.TrackPreferencesStore.TRAILER_AUTOPLAY_FILE + ".xml",
+            "vortx_browsing_effects.xml",
             "vortx_torrent_order.xml",
             // Watch Party visibility belongs to this installation, even across device transfer.
             "vortx_watch_party_device.xml",

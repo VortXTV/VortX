@@ -2,7 +2,7 @@ package com.vortx.android.sources
 
 import android.content.Context
 import android.content.SharedPreferences
-import com.vortx.android.player.TrackSelector
+import com.vortx.android.player.RegionalTrackLanguage
 import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.profile.ProfileStore
 import java.security.MessageDigest
@@ -15,7 +15,7 @@ import org.json.JSONObject
 data class SeriesSubtitleChoice(
     /** On or Off. An explicit Off is remembered just like an explicit pick. */
     val enabled: Boolean,
-    /** Canonical base language (`en`, `ja`); null when the chosen track carried no usable tag. */
+    /** Canonical language tag (`en-GB`, `ja`); null when the chosen track carried no usable tag. */
     val language: String?,
     val kind: Kind?,
     /** Whether the chosen track was a forced (foreign-parts-only) subtitle. */
@@ -109,8 +109,8 @@ class SeriesSubtitleMemory internal constructor(
             get() {
                 val value = choice ?: return "Profile defaults"
                 if (!value.enabled) return "Off"
-                val code = value.language?.takeIf { it.length in 2..3 && it.all { c -> c in 'a'..'z' } }
-                val name = code?.let { java.util.Locale.forLanguageTag(it).displayLanguage } ?: "On"
+                val code = RegionalTrackLanguage.parse(value.language)?.tag
+                val name = code?.let { java.util.Locale.forLanguageTag(it).displayName } ?: "On"
                 return if (value.forced) "$name (forced)" else name
             }
     }
@@ -194,7 +194,6 @@ class SeriesSubtitleMemory internal constructor(
         const val MAX_SERIES = 200
         const val KEEP_SERIES = 180
         private const val APPLE_REFERENCE_UNIX_SECONDS = 978_307_200.0
-        private val unknownLanguages = setOf("", "und", "unknown", "mul", "zxx")
 
         private const val OWNER_FIELD = "owner"
         private val installationFormat = Regex("[0-9a-f]{64}")
@@ -218,11 +217,7 @@ class SeriesSubtitleMemory internal constructor(
             MessageDigest.getInstance("SHA-256").digest("series-subtitle-owner|$owner".toByteArray())
                 .joinToString("") { "%02x".format(it) }.take(OWNER_TAG_CHARS)
 
-        fun canonicalLanguage(raw: String?): String? {
-            val trimmed = raw?.trim()?.lowercase() ?: return null
-            if (trimmed in unknownLanguages) return null
-            return TrackSelector.canonical(trimmed).takeUnless { it in unknownLanguages }
-        }
+        fun canonicalLanguage(raw: String?): String? = RegionalTrackLanguage.parse(raw)?.tag
 
         internal fun prune(choices: Map<String, SeriesSubtitleChoice>): Map<String, SeriesSubtitleChoice> {
             if (choices.size <= MAX_SERIES) return choices

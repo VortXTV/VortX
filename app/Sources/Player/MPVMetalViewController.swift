@@ -5082,6 +5082,7 @@ final class MPVMetalViewController: PlatformViewController {
                   fields.pointee.num == 0 || (fields.pointee.keys != nil && fields.pointee.values != nil) else { return nil }
             var id = 0, type = "", title = "", lang = ""
             var selected = false, forced = false, dependent = false, external = false
+            var hearingImpaired = false, original = false
             var seen = Set<String>()
             for field in 0..<Int(fields.pointee.num) {
                 guard let keyPointer = fields.pointee.keys[field] else { return nil }
@@ -5099,19 +5100,22 @@ final class MPVMetalViewController: PlatformViewController {
                     if key == "type" { type = text }
                     else if key == "title" { title = text }
                     else { lang = text }
-                case "selected", "forced", "dependent", "external":
+                case "selected", "forced", "dependent", "external", "hearing-impaired", "original":
                     guard seen.insert(key).inserted, value.format == MPV_FORMAT_FLAG else { return nil }
                     let flag = value.u.flag > 0
                     if key == "selected" { selected = flag }
                     else if key == "forced" { forced = flag }
                     else if key == "external" { external = flag }
+                    else if key == "hearing-impaired" { hearingImpaired = flag }
+                    else if key == "original" { original = flag }
                     else { dependent = flag }
                 default: break
                 }
             }
             guard matches(type), !dependent else { continue }
             result.append(MPVTrack(id: id, type: type, title: title, lang: lang,
-                                   selected: selected, forced: forced, isAddedSubtitle: type == "sub" && external))
+                                   selected: selected, forced: forced, isAddedSubtitle: type == "sub" && external,
+                                   hearingImpaired: hearingImpaired, original: original))
         }
         return result
     }
@@ -5137,7 +5141,9 @@ final class MPVMetalViewController: PlatformViewController {
                 lang: getString("track-list/\(i)/lang") ?? "",
                 selected: getFlag("track-list/\(i)/selected"),
                 forced: getFlag("track-list/\(i)/forced"),
-                isAddedSubtitle: type == "sub" && getFlag("track-list/\(i)/external")
+                isAddedSubtitle: type == "sub" && getFlag("track-list/\(i)/external"),
+                hearingImpaired: getFlag("track-list/\(i)/hearing-impaired"),
+                original: getFlag("track-list/\(i)/original")
             ))
         }
         return result

@@ -43,6 +43,8 @@ struct FeaturedHeroTintSnapshot<Tint> {
 /// full-screen native player cover. The cross-fade, rotation, and the hero clip honour
 /// `accessibilityReduceMotion` (the view swaps instantly and the clip is skipped when set).
 struct FeaturedHeroView: View {
+    @Environment(\.browseDecorations) private var decorations
+    @Environment(\.browseRendering) private var rendering
     @ObservedObject var model: FeaturedHeroModel
     /// Open the featured title's detail page (hero Play button).
     let onOpen: (FeaturedHeroItem) -> Void
@@ -90,7 +92,7 @@ struct FeaturedHeroView: View {
 
     private var heroTintKey: FeaturedHeroTintKey {
         .init(id: model.hero?.id, type: model.hero?.type,
-              artwork: model.hero?.backdrop ?? model.hero?.poster)
+              artwork: decorations ? (model.hero?.backdrop ?? model.hero?.poster) : nil)
     }
     private var currentHeroTint: Color? { heroTint?.value(for: heroTintKey) }
 
@@ -146,6 +148,9 @@ struct FeaturedHeroView: View {
 
     var body: some View {
         confinedHero
+            .onAppear { model.setLightweightBrowsing(rendering.lightweight) }
+            .onValueChange(of: rendering.lightweight) { model.setLightweightBrowsing($0) }
+            .trailerExpandControl()
             .trailerIdleScope(onPlaying: model.setAudiblePreview)
             .cinemaHeroCard()
             .padding(.horizontal, CinemaHeroCardGeometry.inset)
@@ -207,7 +212,7 @@ struct FeaturedHeroView: View {
         // already edge-to-edge, a fixed-height ambient scroll-header.
         // Animate the swap on the hero id; the model already wraps content changes in the matching
         // cross-fade, but keying the container guarantees art + overlay move as one.
-        .animation(reduceMotion ? nil : .easeOut(duration: FeaturedHeroModel.heroCrossfade),
+        .animation(reduceMotion || !decorations ? nil : .easeOut(duration: FeaturedHeroModel.heroCrossfade),
                    value: model.hero?.id)
         // Dynamic dominant-color backdrop: recompute the band's base tint per featured title, off-main and
         // cached (PosterImageLoader.averageColor). Cross-fades with the art; nil keeps the canvas fallback.
@@ -364,7 +369,7 @@ struct FeaturedHeroView: View {
     private var cachedPosterImage: VXPosterImage? {
         guard let poster = model.hero?.poster, let url = URL(string: poster) else { return nil }
         return PosterImageLoader.cached(url, maxPixel: Self.posterFallbackMaxPixel)
-            ?? PosterImageLoader.cached(url)
+            ?? PosterImageLoader.cached(url, maxPixel: CGFloat(rendering.posterPixels))
     }
 
     @ViewBuilder
@@ -857,19 +862,21 @@ private struct KenBurnsLayerHost: UIViewRepresentable {
     let backdrop: String?
     let poster: String?
     let reduceMotion: Bool
+    @Environment(\.browseDecorations) private var decorations
+    @Environment(\.browseRendering) private var rendering
     var usesAcceptedImageFallback = false
 
     func makeCoordinator() -> KenBurnsLoader { KenBurnsLoader() }
 
     func makeUIView(context: Context) -> KenBurnsBackingView {
         let view = KenBurnsBackingView(frame: .zero)
-        KenBurnsPan.configure(view.artLayer, reduceMotion: reduceMotion, epoch: view.animationEpoch)
+        KenBurnsPan.configure(view.artLayer, reduceMotion: reduceMotion || !decorations, epoch: view.animationEpoch)
         load(on: view, coordinator: context.coordinator)
         return view
     }
 
     func updateUIView(_ view: KenBurnsBackingView, context: Context) {
-        KenBurnsPan.reconcile(view.artLayer, reduceMotion: reduceMotion, epoch: view.animationEpoch)
+        KenBurnsPan.reconcile(view.artLayer, reduceMotion: reduceMotion || !decorations, epoch: view.animationEpoch)
         load(on: view, coordinator: context.coordinator)
     }
 
@@ -887,10 +894,9 @@ private struct KenBurnsLayerHost: UIViewRepresentable {
 
     private func heroMaxPixel(for view: UIView) -> Int {
         let bounds = view.window?.screen.nativeBounds ?? UIScreen.main.nativeBounds
-        return HeroArtworkQualityPolicy.maxPixel(
-            for: .mobile,
-            displayLongEdge: Int(max(bounds.width, bounds.height))
-        )
+        let edge = Int(max(bounds.width, bounds.height))
+        let requested = HeroArtworkQualityPolicy.maxPixel(for: .mobile, displayLongEdge: edge)
+        return rendering.heroPixels(requested, display: edge)
     }
 }
 #elseif canImport(AppKit)
@@ -935,20 +941,22 @@ private struct KenBurnsLayerHost: NSViewRepresentable {
     let backdrop: String?
     let poster: String?
     let reduceMotion: Bool
+    @Environment(\.browseDecorations) private var decorations
+    @Environment(\.browseRendering) private var rendering
     var usesAcceptedImageFallback = false
 
     func makeCoordinator() -> KenBurnsLoader { KenBurnsLoader() }
 
     func makeNSView(context: Context) -> KenBurnsBackingView {
         let view = KenBurnsBackingView(frame: .zero)
-        KenBurnsPan.configure(view.artLayer, reduceMotion: reduceMotion, epoch: view.animationEpoch)
+        KenBurnsPan.configure(view.artLayer, reduceMotion: reduceMotion || !decorations, epoch: view.animationEpoch)
         load(on: view, coordinator: context.coordinator)
         installScreenChangeHandler(on: view, coordinator: context.coordinator)
         return view
     }
 
     func updateNSView(_ view: KenBurnsBackingView, context: Context) {
-        KenBurnsPan.reconcile(view.artLayer, reduceMotion: reduceMotion, epoch: view.animationEpoch)
+        KenBurnsPan.reconcile(view.artLayer, reduceMotion: reduceMotion || !decorations, epoch: view.animationEpoch)
         load(on: view, coordinator: context.coordinator)
         installScreenChangeHandler(on: view, coordinator: context.coordinator)
     }
@@ -967,10 +975,11 @@ private struct KenBurnsLayerHost: NSViewRepresentable {
 
     private func heroMaxPixel(for view: NSView) -> Int {
         guard let screen = view.window?.screen ?? NSScreen.main else {
-            return HeroArtworkQualityPolicy.fullHDLongEdge
+            return rendering.heroPixels(HeroArtworkQualityPolicy.fullHDLongEdge)
         }
         let longEdge = max(screen.frame.width, screen.frame.height) * screen.backingScaleFactor
-        return HeroArtworkQualityPolicy.maxPixel(for: .macOS, displayLongEdge: Int(longEdge))
+        let requested = HeroArtworkQualityPolicy.maxPixel(for: .macOS, displayLongEdge: Int(longEdge))
+        return rendering.heroPixels(requested, display: Int(longEdge))
     }
 
     /// SwiftUI reuses the representable's coordinator while replacing its value. Refresh this closure on every

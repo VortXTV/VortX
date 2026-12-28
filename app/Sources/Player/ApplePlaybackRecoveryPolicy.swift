@@ -298,6 +298,8 @@ enum AppleTrackRecoveryPolicy {
             row = track
         }
 
+        func belongs(to owner: Owner?) -> Bool { owner == self.owner }
+
         func currentID(owner: Owner?, tracks: [MPVTrack]) -> Int? {
             guard owner == self.owner, tracks.contains(where: {
                 $0.isSelectable && $0.id == row.id && $0.lang == row.lang && $0.title == row.title
@@ -343,16 +345,12 @@ enum AppleTrackRecoveryPolicy {
         case .pooled:
             return pooledChoiceAvailable ? .applyImmediately : .retain
         case let .embedded(lang, title):
-            let language = lang.lowercased()
-            let title = title.lowercased()
-            if let exact = tracks.first(where: {
-                $0.isSelectable && $0.lang.lowercased() == language && $0.title.lowercased() == title
-            }) {
-                return .selectEmbedded(exact.id)
+            let language = TrackLanguage.resolve(lang, title: title)?.code ?? lang.lowercased()
+            let matches = tracks.filter {
+                $0.isSelectable && $0.id >= 0 &&
+                    (TrackLanguage.resolve($0.lang, title: $0.title)?.code ?? $0.lang.lowercased()) == language
             }
-            if let match = tracks.first(where: {
-                $0.isSelectable && $0.lang.lowercased() == language
-            }) {
+            if let match = matches.first(where: { $0.title.lowercased() == title.lowercased() }) ?? matches.first {
                 return .selectEmbedded(match.id)
             }
             return .retain

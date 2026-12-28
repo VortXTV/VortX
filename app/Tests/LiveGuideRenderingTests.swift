@@ -260,6 +260,123 @@ enum LiveGuideRenderingTests {
             precondition(missingSource.homeRow == nil && missingSource.rows.first?.items.map(\.id) == [foreign.key])
             print("PASS  follows survive provider renames, picks stay stable, hidden and missing stations never reappear")
         }
+
+        var locks = LiveStationProtection()
+        locks.playlists[playlist] = .init(groups: [raw.rows[2].id: [charlie.lockKey, delta.lockKey]], channels: [bravo.lockKey])
+        precondition(LiveTypes.contains(" Sports "))
+        let film = try! JSONDecoder().decode(CoreMeta.self, from: Data(#"{"id":"1","type":"movie","name":"Film"}"#.utf8))
+        for marker in ["live", "isLive", "is_live", "hasScheduledVideos", "scheduled", "isScheduled", "is_scheduled", "has_scheduled_videos"] {
+            for payload in [[marker: true] as [String: Any], ["behaviorHints": [marker: true]]] {
+                var title: [String: Any] = ["id": "1", "type": "movie", "name": "Title"]
+                title.merge(payload) { _, new in new }
+                let marked = try! JSONDecoder().decode(CoreMetaItem.self, from: JSONSerialization.data(withJSONObject: title))
+                var episode = payload
+                episode["id"] = "1:2:3"
+                let series: [String: Any] = ["id": "1", "type": "series", "name": "Series", "videos": [episode]]
+                let episodes = try! JSONDecoder().decode(CoreMetaItem.self, from: JSONSerialization.data(withJSONObject: series))
+                guard marked.indicatesLive, episodes.indicatesLive else {
+                    print("FAIL a live marker on title or episode was ignored")
+                    exit(1)
+                }
+            }
+        }
+        let direct = try! JSONDecoder().decode(CoreStream.self, from: Data(#"{"url":"https://fixture.invalid/movie"}"#.utf8))
+        let marked = try! JSONDecoder().decode(CoreStream.self, from: Data(#"{"behaviorHints":{"isLive":true}}"#.utf8))
+        let typed = try! JSONDecoder().decode(CoreStream.self, from: Data(#"{"type":"sports"}"#.utf8))
+        let itemsBySource = [CoreStreamSourceGroup(id: first, addon: "A", streams: [direct, marked, typed]),
+                             CoreStreamSourceGroup(id: other, addon: "B", streams: [direct, marked])]
+        let membership = raw.protected(by: locks).membership
+        let unbound = itemsBySource.excludingUnboundLive(membership, id: bravo.id)
+        precondition(unbound.count == 1 && unbound[0].id == other && unbound[0].streams == [direct])
+        precondition(itemsBySource.excludingUnboundLive(.init(policy: .init()), id: bravo.id) == itemsBySource)
+        let redirected = try! JSONDecoder().decode(CoreMetaItem.self,
+            from: Data(#"{"id":"1","name":"Title","type":"movie","behaviorHints":{"defaultVideoId":"2"}}"#.utf8))
+        precondition(!membership.permitsMetadata(redirected, from: first))
+        precondition(membership.permitsMetadata(redirected, from: other))
+        print("PASS unbound titles, episodes, sources and default video redirects respect Live restrictions")
+        let mixedHome = CoreBoardRow(id: "row", title: "Films", type: "movie", items: [film, b], engineIndex: 2)
+        let generic = (source + [mixedHome]).excludingUnboundLive(.init(policy: nil))
+        precondition(generic.count == 1 && generic.first?.items.map(\.name) == ["Film"])
+        precondition(source.excludingUnboundLive(.init(policy: .init())).count == source.count)
+        precondition(LiveStationPrivacy.isLive(["catalogs": [["type": "SpOrTs"]]], address: first))
+        precondition(LiveStationPrivacy.isLive(["resources": ["meta", ["types": ["tv"]]]], address: first))
+        precondition(!LiveStationPrivacy.isLive(["types": ["movie"]], address: first))
+        let liveRequest = CoreRequest(base: first, path: .init(resource: "catalog", type: "tv", id: "1", extra: []))
+        let selectable = CoreDiscoverSelectable(types: [.init(type: "tv", selected: true, request: liveRequest)],
+            catalogs: [.init(catalog: "Private Group", selected: true, request: liveRequest)],
+            extra: [.init(name: "Private Programme", options: [])], nextPage: .init(request: liveRequest))
+        let page = CoreCatalogPage(pageGeneration: "1", request: .init(base: first,
+            path: .init(resource: "catalog", type: "tv", id: "1")), content: .ready([a]))
+        let discover = CoreDiscover(selectable: selectable, catalog: [page], retryRequest: liveRequest)
+        let filtered = discover.excludingUnboundLive(.init(policy: nil))
+        precondition(filtered.selectable.types.isEmpty && filtered.items.isEmpty &&
+                     filtered.selectable.catalogs.isEmpty && filtered.selectable.extra.isEmpty &&
+                     filtered.selectable.nextPage == nil && filtered.retryRequest == nil)
+        let libraryData = Data(#"[{"_id":"2","name":"Live","type":"Tv","state":{}},{"_id":"2","name":"Film","type":"movie","state":{}},{"_id":"3","name":"Show","type":"series","behaviorHints":{"live":true},"state":{}},{"_id":"4","name":"Sports","type":"movie","is_live":true,"state":{}}]"#.utf8)
+        let items = try! JSONDecoder().decode([CoreCWItem].self, from: libraryData)
+        let lockedLibrary = CoreLibrary(selectable: .init(types: [], sorts: []), catalog: items)
+        guard lockedLibrary.excludingUnboundLive(.init(policy: nil)).catalog.map(\.name) == ["Film"] else {
+            print("FAIL a library row marked live leaked under a movie or series label")
+            exit(1)
+        }
+        precondition(items.excludingUnboundLive(false, type: \.type).count == 4)
+        precondition([b, film].excludingUnboundLive(.init(policy: nil)).map(\.name) == ["Film"])
+        let recommendations = [CoreSearchSuggestion(id: "1", name: "Private", type: "events", poster: nil, releaseInfo: nil)]
+        let markedSuggestion = try! JSONDecoder().decode(CoreSearchSuggestion.self,
+            from: Data(#"{"id":"2","type":"movie","name":"Private","live":true}"#.utf8))
+        precondition((recommendations + [markedSuggestion]).excludingUnboundLive(.init(policy: nil)).isEmpty)
+        print("PASS Home, Discover, Search, Library and Continue Watching exclude unbound Live results")
+        var failedRail = source
+        failedRail[2].pageFailed = true
+        var nextGeneration = source
+        nextGeneration[2].pageGeneration = "replacement"
+        var loading = source
+        loading[2].pageIncomplete = true
+        guard !LiveStationIndex.sameRows(failedRail, source), !LiveStationIndex.sameRows(nextGeneration, source),
+              !LiveStationIndex.sameRows(loading, source),
+              LiveStationBoard(loading).protected(by: locks).channels.map(\.key) == [foreign.key],
+              raw.protected(by: locks, pageable: [raw.rows[2].id]).channels.map(\.key) == [foreign.key],
+              LiveStationBoard(failedRail).protected(by: locks).channels.map(\.key) == [foreign.key] else {
+            print("FAIL a failed page left the source visible or reused stale group membership")
+            exit(1)
+        }
+        print("PASS a failed locked page closes its playlist and invalidates the cached catalogue")
+        let safe = raw.protected(by: locks)
+        precondition(safe.channels.map(\.key) == [alpha.key, foreign.key])
+        precondition(safe.rows.map(\.title) == ["Sport", "Other"])
+        precondition(!safe.permitsLookup(type: "tv", id: bravo.id, provider: playlist))
+        precondition(!safe.permitsLookup(type: "tv", id: foreign.id, provider: nil))
+        precondition(safe.permitsLookup(type: "tv", id: foreign.id, provider: LiveGuideChannel.digest(other)))
+        precondition(!safe.permitsLookup(type: "TV", id: foreign.id, provider: LiveGuideChannel.digest(other)))
+        precondition(!LiveStationPrivacy.permitsDetail(type: "tv", id: bravo.id, page: nil))
+        precondition(!LiveStationPrivacy.permitsDetail(type: "movie", id: bravo.id, page: nil, scheduled: true))
+        precondition(LiveStationPrivacy.permitsDetail(type: "movie", id: bravo.id, page: nil))
+        print("PASS stale deep links, scheduled metadata and provider-free source actions cannot bypass Live locks")
+        precondition(safe.rows.flatMap(\.items).map(\.name) == ["Alpha", "Other Bravo"])
+        precondition(safe.saved([bravo.key, charlie.key, "tv|3", "tv|2", delta.key]).isEmpty)
+        precondition(safe.channelSteps(for: charlie) == nil)
+        precondition(LiveChannelNumbers.lineup(raw.channels).restricted(to: safe.channels).byNumber[103] == nil)
+        precondition(LiveGuideDiscovery(channels: safe.channels, events: [:], schedules: [:],
+                                        sportsOnly: false, query: "Charlie", now: Date()).isEmpty)
+        let safeCatalogue = LiveStationCatalogue(complete: safe, visible: safe, layouts: [:], revision: UUID())
+        precondition(!safeCatalogue.allowsReminder(charlie.key) && !safeCatalogue.allowsReminder("station.absent"))
+        precondition(!safeCatalogue.allowsReminder("tv|1") && safeCatalogue.allowsReminder(alpha.key))
+        let mixed = LiveStationBoard([row(first, "Sport", [a, b, c], 0), row(other, "Other", [e], 1)])
+        precondition(mixed.protected(by: locks).channels.map(\.key) == [foreign.key])
+        precondition(raw.protected(by: nil).rows.isEmpty)
+        let duplicate = LiveStationBoard([row(first, "Sport", [a, b, c], 0), row(first, "Arena", [c, d, a], 2)])
+        precondition(duplicate.protected(by: locks).channels.isEmpty)
+        precondition(raw.protected(by: LiveStationProtection()).channels == raw.channels)
+        let changed = try! JSONDecoder().decode(CoreMeta.self, from: Data(#"{"id":"2","type":"CHANNEL","name":"Renamed"}"#.utf8))
+        let oldMember = try! JSONDecoder().decode(CoreMeta.self, from: Data(#"{"id":"3","type":"TV","name":"Same member"}"#.utf8))
+        let relabelled = LiveStationBoard([row(first, "Sport", [changed, oldMember], 0),
+                                         row(first, "Arena", [d], 2), row(other, "Other", [e], 1)])
+        guard relabelled.protected(by: locks).channels.map(\.key) == [foreign.key] else {
+            print("FAIL same-provider ID exposed by a changed type or a missing old group member")
+            exit(1)
+        }
+        print("PASS same-provider locks survive type drift while another provider may reuse an ID")
+        print("PASS locked stations, group aliases and new members stay off art, editor, guide, reminders and saved rails")
         var rules = LiveChannelLayout()
         rules.groupOrder = .ascending
         rules.channelOrder = .descending
@@ -425,7 +542,136 @@ enum LiveGuideRenderingTests {
         print("PASS  10,000 stations, 1,000 hidden. Inventory \(Int(built.timeIntervalSince(start) * 1000)) ms, filter and order \(Int(Date().timeIntervalSince(built) * 1000)) ms")
     }
 
+    static func stationMembership() {
+        let base = "https://first.invalid/manifest.json", other = "https://second.invalid/manifest.json"
+        let playlist = LiveGuideChannel.digest(base)
+        func meta(_ id: String, _ name: String) -> CoreMeta {
+            try! JSONDecoder().decode(CoreMeta.self, from: Data(#"{"id":"\#(id)","name":"\#(name)","type":"tv"}"#.utf8))
+        }
+        func row(_ group: String, _ items: [CoreMeta]) -> CoreBoardRow {
+            .init(id: "\(base)|tv|\(group)", title: group, type: "tv", items: items, engineIndex: 0)
+        }
+        let old = meta("old", "Original"), fresh = meta("new", ""), alias = meta("new", "Alias")
+        let source = [row("locked", [old, fresh]), row("free", [alias, meta("open", "Free")])]
+        let board = LiveStationBoard(source)
+        let locks = LiveStationProtection(playlists: [playlist: .init(groups: [
+            board.rows[0].id: [LiveGuideChannel.lockKey(base: base, id: "old")]
+        ])])
+        let direct = try! JSONDecoder().decode(CoreStream.self, from: Data(#"{"url":"https://fixture.invalid/movie"}"#.utf8))
+        let streams = [base, other].map { CoreStreamSourceGroup(id: $0, addon: "Example", streams: [direct]) }
+        func title(_ fields: String) -> CoreMetaItem {
+            try! JSONDecoder().decode(CoreMetaItem.self, from: Data(#"{"name":"Alias","type":"movie",\#(fields)}"#.utf8))
+        }
+        var failed = false
+        func check(_ allowed: Bool, _ label: String) {
+            print(allowed ? "PASS" : "FAIL", label)
+            if !allowed { failed = true }
+        }
+        let visible = board.protected(by: locks)
+        check(visible.channels.map(\.id) == ["open"], "unnamed new member hides its differently named Live alias")
+        check(streams.excludingUnboundLive(visible.membership, id: "new").map(\.id) == [other], "direct source honours fresh group membership")
+        for fields in [#""id":"new""#, #""id":"film","behaviorHints":{"defaultVideoId":"new"}"#,
+                       #""id":"film","videos":[{"id":"new"}]"#] {
+            let movie = title(fields)
+            check(!visible.membership.permitsMetadata(movie, from: base) && visible.membership.permitsMetadata(movie, from: other),
+                  "metadata IDs and video redirects stay provider bound")
+        }
+        let trailer = title(#""id":"film","trailerStreams":[{"ytId":"abcdefghijk","isLive":true}]"#)
+        check(!visible.membership.permitsMetadata(trailer, from: other), "live trailer cannot seed art or playback")
+        let rules = visible.membership
+        let endpoint = URL(string: "https://first.invalid/meta/movie/film.json")!
+        check(!LiveStationPrivacy.permitsPreview(trailer, endpoint: endpoint), "a marked trailer cannot start a preview")
+        let art = [
+            #"{"meta":{"isLive":true}}"#, #"{"meta":{"videos":[{"id":"open","isLive":true}]}}"#,
+            #"{"meta":{"trailerStreams":[{"ytId":"abcdefghijk","isLive":true}]}}"#,
+            #"{"meta":{"trailerStreams":[{"type":"tv"}]}}"#
+        ]
+        check(art.allSatisfy { LivePreviewEvidence.decode(Data($0.utf8))?.marked == true },
+              "sparse artwork checks title, video and trailer flags")
+        let evidence = LivePreviewEvidence.decode(Data(#"{"meta":{"id":"film","videos":[{"id":"new"}]}}"#.utf8))!
+        func accepts(_ endpoint: URL) -> Bool {
+            rules.permitsPreview(id: "film", type: "movie", endpoint: endpoint) { source in
+                !evidence.aliases.contains { rules.withholds($0, from: source) }
+            }
+        }
+        check(!evidence.marked && !accepts(endpoint) && accepts(URL(string: "https://second.invalid/meta/movie/film.json")!),
+              "unmarked art checks video aliases only at the matching endpoint")
+        let redirected = try! JSONDecoder().decode(CoreMeta.self, from: Data(#"{"id":"new","name":"","type":"tv","behaviorHints":{"defaultVideoId":"another"}}"#.utf8))
+        let repeated = LiveStationBoard([row("locked", [old, fresh, redirected]), source[1]]).protected(by: locks)
+        check(repeated.membership.withholds("another", from: base), "folded duplicate rows retain redirected identities")
+        let linked = try! JSONDecoder().decode(CoreMeta.self, from: Data(#"{"id":"another","name":"Alias","type":"tv","behaviorHints":{"featuredVideoId":"programme"}}"#.utf8))
+        let individual = LiveStationProtection(playlists: [playlist: .init(channels: [
+            LiveGuideChannel.lockKey(base: base, id: "new")
+        ])])
+        let named = LiveStationBoard([row("free", [linked, redirected, meta("programme", "Programme"), meta("open", "Free")])])
+            .protected(by: individual)
+        check(named.channels.map(\.id) == ["open"] && named.membership.withholds("programme", from: base) &&
+              !named.membership.withholds("programme", from: other), "individual station locks cover chained video aliases in either row order")
+        let film = try! JSONDecoder().decode(CoreMeta.self, from: Data(#"{"id":"new","type":"movie","name":"Film"}"#.utf8))
+        let redirect = try! JSONDecoder().decode(CoreMeta.self, from: Data(#"{"id":"feature","type":"movie","name":"Film","behaviorHints":{"defaultVideoId":"new"}}"#.utf8))
+        let episode = try! JSONDecoder().decode(CoreMeta.self, from: Data(#"{"id":"series","type":"series","name":"Film","videos":[{"id":"new"}]}"#.utf8))
+        let aliases = [film, redirect, episode]
+        let foreign = LiveGuideChannel.digest(other)
+        check(aliases.excludingUnboundLive(rules, provider: playlist).isEmpty &&
+              aliases.excludingUnboundLive(rules, provider: foreign).count == 3,
+              "previews check station, default and video IDs without crossing installations")
+        var local = film, peer = film
+        local.listingProvider = playlist
+        peer.listingProvider = foreign
+        check([local, peer].visibleSearch(rules).map(\.listingProvider) == [foreign],
+              "filter before search deduplication when the second provider is permitted")
+        let home = [base, other].map { CoreBoardRow(id: "\($0)|movie|all", title: "Films",
+            type: "movie", items: aliases, engineIndex: 0) }
+        check(home.excludingUnboundLive(rules).map(\.id) == [home[1].id], "Home rows keep exact catalogue ownership")
+        let discover = CoreDiscover(selectable: .init(types: [], catalogs: [], extra: [], nextPage: nil),
+            catalog: [base, other].map { .init(pageGeneration: "1", request: .init(base: $0,
+                path: .init(resource: "catalog", type: "movie", id: "films")), content: .ready(aliases)) }, retryRequest: nil)
+        check(discover.excludingUnboundLive(rules).catalog.map { $0.content?.ready?.count } == [0, 3],
+              "Discover pages retain permitted films")
+        let saved = try! JSONDecoder().decode([CoreCWItem].self, from: Data(#"[{"_id":"new","name":"A","type":"movie","state":{}},{"_id":"show","type":"series","name":"B","state":{"video_id":"new"}},{"_id":"programme","name":"D","type":"movie","behaviorHints":{"featuredVideoId":"new"},"state":{}},{"_id":"other","name":"C","type":"movie","state":{}}]"#.utf8))
+        check(saved.excludingUnboundLive(rules).map(\.name) == ["C"], "saved rows remove known title and episode aliases")
+        let suggestions = try! JSONDecoder().decode([CoreSearchSuggestion].self, from: Data(#"[{"id":"new","name":"A","type":"movie"},{"id":"feature","type":"movie","name":"B","behaviorHints":{"defaultVideoId":"new"}},{"id":"programme","name":"D","type":"movie","behaviorHints":{"featuredVideoId":"new"}},{"id":"other","name":"C","type":"movie"}]"#.utf8))
+        check(suggestions.excludingUnboundLive(rules).map(\.name) == ["C"], "provider-free suggestions with known locked IDs stay hidden")
+        let selected = streams.excludingUnboundLive(rules, id: "unrelated", titleID: "new")
+        check(selected.map(\.id) == [other], "a redirected stream retains the selected title lock")
+        let locked = board.rows[0].id
+        var loading = source, failedPage = source
+        loading[0].pageIncomplete = true
+        failedPage[0].pageFailed = true
+        let addon = CoreDescriptor(manifest: .init(name: "Test", catalogs: [.init(type: "tv", id: "locked")]), transportUrl: base)
+        check(board.protected(by: locks, installed: [addon]).channels.map(\.id) == ["open"],
+              "one declaration and one complete locked row admit unrelated stations")
+        let duplicate = LiveStationBoard(source + [source[0]])
+        let unavailable = [
+            board.protected(by: locks, pageable: [locked]), board.protected(by: locks, unavailable: [locked]),
+            board.protected(by: locks, installed: []), board.protected(by: locks, installed: [addon, addon]),
+            LiveStationBoard(loading).protected(by: locks),
+            LiveStationBoard(failedPage).protected(by: locks), duplicate.protected(by: locks),
+            LiveStationBoard([source[1]]).protected(by: locks)
+        ]
+        check(unavailable.allSatisfy { snapshot in
+            snapshot.channels.isEmpty &&
+                streams.excludingUnboundLive(snapshot.membership, id: "open").map(\.id) == [other] &&
+                !snapshot.membership.permitsMetadata(title(#""id":"open""#), from: base)
+        }, "missing, ambiguous, removed, hidden, partial, pageable and failed groups close only their installation")
+        let interrupted = LiveStationBoard([source[1]]).protected(by: locks, previous: rules).membership
+        check(interrupted.withholds("new") && !interrupted.withholds("other"),
+              "an incomplete refresh retains only known denials in provider-free history")
+        let replaced = LiveStationBoard([row("locked", [meta("replacement", "Other")]), source[1]])
+            .protected(by: locks, previous: interrupted).membership
+        check(!replaced.withholds("new", from: base) && replaced.withholds("old", from: base) &&
+              replaced.withholds("replacement", from: base), "fresh complete membership replaces dynamic aliases and retains saved locks")
+        let publisher = LiveStationPrivacy.shared
+        let first = publisher.publish(rules)
+        let revision = publisher.revision
+        check(first && !publisher.publish(rules) && publisher.revision == revision &&
+              publisher.publish(replaced) && publisher.revision != revision,
+              "equal refreshes preserve a selection but changed membership invalidates it")
+        if failed { exit(1) }
+    }
+
     static func main() {
+        stationMembership()
         channelManagement()
         alternativeChannels()
         let viewer = UUID()

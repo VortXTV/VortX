@@ -16,6 +16,8 @@ struct TrackPreferences {
     let subtitleLanguages: [String]
     let forcedPolicy: ForcedPolicy
     let rejectTerms: [String]
+    var hearing: TrackHearingPreference = .auto
+    var originalAudio = false
 
     static let subtitlesOnlyPreferred = false
     static let current = TrackPreferences(
@@ -126,7 +128,10 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
         }
         let automatic = (trialIndex ?? trial?.eligibleFallback(0)).map { offers[$0] }
         check("full external dialogue follows an explicit script before provider order", automatic?.id == 3)
-        check("legacy order stays available when the trial is disabled", original?.id == 1)
+        check("manual regional order still includes forced rows when the trial is disabled", original?.id == 2)
+        let safe = TrackSelector.dialogue(in: offers, languages: ["zh-Hant", "en"], reject: [], hearing: .auto,
+                                          metadata: { ($0.lang, $0.title, $0.forced) })
+        check("the local dialogue fallback skips the wrong script and forced release", safe?.id == 3)
         let mixedRegions = AutomaticCaptionChoice(preferred: "en",
             labels: [("en-US", "English Forced"), ("eng_GB", "Dialogue"), ("en-CA", "Alternate")],
             rejected: [], canonical: TrackSelector.canonical)
@@ -302,6 +307,18 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
 
             ProfileStore.shared.activeID = profileA
         }
+
+        let regionalRows = [sub(42, "pt-PT"), sub(305, "pob"), sub(13, "por-BR", "SDH")]
+        SeriesSubtitleMemory.recordOn(seriesKey: "regional", language: "por_BR", kind: .embedded, forced: false)
+        SeriesSubtitleMemory.invalidateCache()
+        let regionalMemory = SeriesSubtitleMemory.choice(for: "regional")
+        let regionalDecision = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: regionalRows,
+            preferences: forcedOnly, memory: regionalMemory)
+        check("manual regional memory survives a different track inventory", regionalDecision.track == 305)
+        check("manual regional memory still shares only the canonical language",
+              SeriesSubtitleShare(local: regionalMemory, saved: nil)?.localValue == "full.pt")
+        check("a held hidden alternate no longer masks the requested exact region",
+              SeriesSubtitleContinuity.toggleOnTrack(regionalRows, language: "pt-BR", rejectTerms: [], heldHiddenID: 42)?.id == 305)
 
         // 3. A subtitle record must never invalidate the prepared next episode: it is a sibling store, outside
         // SeriesSourceSticky's snapshot equality.
@@ -659,7 +676,7 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
         for path in ["app/SourcesTV/SettingsView.swift", "app/SourcesiOS/iOSSettingsView.swift"] {
             let settings = try String(contentsOfFile: path, encoding: .utf8)
             check("\(path) offers the viewer-bound SDH setting beside add-on preferences",
-                  settings.contains("AddonSubtitleHearingToggle(core: core)"))
+                  settings.contains("ProfileTrackSettings(core: core)"))
         }
         let chooser = try String(contentsOfFile: "app/Sources/Player/PlayerAutomaticCaptionChoice.swift", encoding: .utf8)
         let background = chooser.components(separatedBy: "await Task.detached(priority: .utility)").last?

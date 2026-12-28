@@ -4,6 +4,7 @@ use super::*;
 use std::ops::Range;
 
 pub(crate) mod scene;
+pub(crate) mod tracks;
 
 const A: &str = "file-local-options/ab-loop-a";
 const B: &str = "file-local-options/ab-loop-b";
@@ -16,6 +17,7 @@ pub(super) struct State {
     // A pause may interrupt a slow A–B seek. Only a frame step requires the
     // pause state and the following command to be mutually exclusive.
     frame: Mutex<()>,
+    tracks: Mutex<()>,
     range: RwLock<LoopState>,
     scenes: Mutex<scene::State>,
 }

@@ -71,6 +71,7 @@ import { episodeButtons, episodeFailure, episodeHint, episodeKinds, episodeNames
 import { ALERT_CAPS, episodeAlertSettings } from "../lib/episodeAlerts";
 import { playerPosterSetting, viewerLocal } from "../lib/viewerLocal";
 import { cinemaPreferences } from "../lib/cinemaIntro";
+import { regionalLanguages, trackEditor, trackPlan } from "../lib/trackPreferences";
 import { advisoryPreferences, categories, durations, kinds, observeAdvisoryViewer } from "../lib/contentAdvisories";
 import { STILL_WATCHING_EPISODE_CHOICES, parseStillWatchingEpisodes } from "../lib/stillWatching";
 import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
@@ -296,6 +297,10 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   markEditor = unavailable || active.kids ? null : sourceMarks(active);
   const badgeEditor = unavailable || active.kids ? null : badgePackEditor(active);
   const s = getSettings("permissions");
+  const trackViewer = unavailable || active.kids ? null : viewerLocal("track-preferences");
+  const tracks = trackViewer && trackViewer.id === active.id && trackViewer.binding === active.nativeBinding
+    ? trackEditor(trackViewer) : null;
+  const languages = trackPlan(s, tracks?.values);
   if (!previous || !captions?.current()) captions = captionEditor();
   else captions.refresh();
   const style = captions.look();
@@ -331,7 +336,8 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
       ${streamsSection(s)}
       ${usenetReleasesSection()}
       ${appearanceSection(s.accentID, s.background, s.textScale, s.performance, badgeEditor ? look : null)}
-      ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming, s.subOnlyPreferred, s.audioFallbackLang, s.subtitleFallbackLang)}
+      ${audioSubtitlesSection(languages.audioLang, languages.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming,
+        s.subOnlyPreferred, languages.audioFallbackLang, languages.subtitleFallbackLang, tracks)}
       ${subtitleStyleSection(style.subtitleScale, style.subtitleFont, style.subtitleColor, style.subtitleEdge, style.subBrightness,
         sample(style), captionRows(captions, row))}
       ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
@@ -349,7 +355,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
     target.querySelector(".caption-sample")?.closest(".settings-card")?.querySelectorAll("button")
       .forEach(button => { button.disabled = true; });
   }
-  wireSettings(target);
+  wireSettings(target, tracks);
   if ((advisoryEditor || cinemaEditor) && typeof window !== "undefined") {
     closeFilmSettings = observeAdvisoryViewer(checkFilmSettings);
   }
@@ -550,6 +556,7 @@ function previewRow(): string {
 
 /** The Playback fields the screen shows beyond the first four arguments. */
 type PlaybackRowFields = Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "verticalSwipes" | "trailerLanguage" | "autoSkipDelaySeconds"
+  | "trailerDelay" | "trailerFraming" | "trailerFocus"
   | "trailerAutoplayAllowed" | "trailerAutoplaySound" | "trailerAutoplayOrder" | "trailerAutoplayTeasersOnly"
   | "stillWatchingPrompt" | "stillWatchingAfterEpisodes">;
 
@@ -665,6 +672,7 @@ function playbackSection(
     "Any lets VortX choose. For publication dates, add a TMDB key in Metadata. Undated previews keep their listed order.") +
     row("Teasers only", toggle("toggle-trailer-teasers", player.trailerAutoplayTeasersOnly, false, "Teasers only"),
       "Autoplay TMDB trailers with the word 'Teaser' in the title. Add a TMDB key in Metadata. If none match, the artwork stays visible. The Trailer button still plays the full trailer.") +
+    trailerPresentationRows(player) +
     trailerLanguageRow(player.trailerLanguage) +
     playerTimeRows(player) +
     row("Player controls",
@@ -769,6 +777,22 @@ function stillWatchingRows(on: boolean, afterEpisodes: number): string {
   );
   return prompt + row(countName, counts,
     "Counts episodes that started by themselves, one after another. Any press, click or key starts the count again.");
+}
+
+function trailerPresentationRows(player: PlaybackRowFields): string {
+  return row("Trailer delay", segmented([0, 1, 3, 5, 10].map(seconds => ({
+    value: String(seconds), label: seconds ? seconds + "s" : "Auto", on: player.trailerDelay === seconds,
+  })), "set-trailer-delay", "delay", "Trailer delay"),
+  "Wait before starting a featured preview on this device. Auto waits half a second.") +
+    row("Trailer framing", segmented([
+      { value: "fit", label: "Fit", on: player.trailerFraming === "fit" },
+      { value: "fill", label: "Fill", on: player.trailerFraming === "fill" },
+      { value: "zoom", label: "Zoom", on: player.trailerFraming === "zoom" },
+    ], "set-trailer-framing", "framing", "Trailer framing"),
+    "Fit shows the entire picture. Fill and Zoom crop the preview. Expand shows the whole trailer without restarting it.") +
+    row("Trailer focal point", segmented(["center", "top", "bottom", "left", "right"].map(value => ({
+      value, label: value === "center" ? "Centre" : value[0].toUpperCase() + value.slice(1), on: player.trailerFocus === value,
+    })), "set-trailer-focus", "focus", "Trailer focal point"), "Keep this part of a cropped preview in view.");
 }
 
 /** The apps' Trailer language row. Automatic (empty) follows the audio language, then the browser's language. */
@@ -933,6 +957,7 @@ function usenetReleasesSection(): string {
 }
 
 function appearanceSection(accentID: string, background: string, textScale: number, performance: Performance, badges: Settings | null): string {
+  const { lightweightBrowsing, ambientEffects } = getSettings();
   const swatches = ACCENTS.map(
     (a) =>
       `<button class="swatch${a.id === accentID ? " selected" : ""}" style="--sw:${a.base}" data-action="set-accent" aria-pressed="${a.id === accentID}" data-accent="${a.id}" title="${a.label}" aria-label="${a.label}"></button>`,
@@ -968,7 +993,15 @@ function appearanceSection(accentID: string, background: string, textScale: numb
     ], "player-posters", "posters", "Player poster orientation") + '<span role="status" data-poster-status></span>',
     "Auto follows your synced poster style when available. Episodes always use wide thumbnails.") : "") +
     row("App text size", stepper("text-size", Math.round(textScale * 100), textScale <= TEXT_MIN + 0.001, textScale >= TEXT_MAX - 0.001, "text")) +
-    row("Performance", perf, "Reduced trims animations for low-power devices");
+    row("Performance", perf, "Reduced trims animations for low-power devices") +
+    row("Lightweight browsing", toggle("toggle-lightweight", lightweightBrowsing, false, "Lightweight browsing"),
+      "On this device, load smaller artwork where available, wait for rows to settle and turn off automatic spotlight rotation and blur.") +
+    row("Ambient effects", segmented([
+      { value: "system", label: "System", on: ambientEffects === "system" },
+      { value: "always", label: "Always", on: ambientEffects === "always" },
+      { value: "off", label: "Off", on: ambientEffects === "off" },
+    ], "set-ambient", "ambient", "Ambient effects"),
+    "System dims the backdrop and stops decorative motion on battery when supported. Reduced motion and lightweight browsing take priority.");
   return group("appearance", "Appearance", body, "Accent, background, text size, and performance apply across the whole app instantly.");
 }
 
@@ -980,6 +1013,7 @@ function audioSubtitlesSection(
   onlyPreferred: boolean,
   audioFallback = "",
   subtitleFallback = "",
+  tracks?: ReturnType<typeof trackEditor>,
 ): string {
   // Order and ids follow TrackPreferences.ForcedPolicy (off / forced / always). "Always" is what the webapp
   // used to call "on".
@@ -988,19 +1022,34 @@ function audioSubtitlesSection(
     { value: "forced", label: "Forced", on: mode === "forced" },
     { value: "always", label: "Always", on: mode === "always" },
   ], "subtitles-mode", "mode");
+  const extra = tracks ? tracks.values : null;
+  const options = (id: string, name: string, selected: string, choices: string[][]) =>
+    `<select class="settings-select" id="${id}" aria-label="${name}" data-select="${id}">${choices.map(([value, label]) =>
+      `<option value="${value}"${value === selected ? " selected" : ""}>${label}</option>`).join("")}</select>`;
   const body =
-    row("Audio language", langSelect("audio-lang", audioLang, "Original", "Audio language")) +
-    row("Backup audio language", langSelect("audio-fallback", audioFallback, "None", "Backup audio language")) +
-    row("Subtitle language", langSelect("subtitle-lang", subtitleLang, "None", "Subtitle language")) +
-    row("Backup subtitle language", langSelect("subtitle-fallback", subtitleFallback, "None", "Backup subtitle language")) +
+    row("Audio language", langSelect("audio-lang", audioLang, "Original", "Audio language", !!extra),
+      "Original follows a marked original track or title language. Otherwise the source chooses.") +
+    row("Backup audio language", langSelect("audio-fallback", audioFallback, "None", "Backup audio language", !!extra)) +
+    row("Subtitle language", langSelect("subtitle-lang", subtitleLang, "None", "Subtitle language", !!extra)) +
+    row("Backup subtitle language", langSelect("subtitle-fallback", subtitleFallback, "None", "Backup subtitle language", !!extra)) +
     row("Subtitles", subMode) +
+    (extra ?
+      row("SDH captions", options("caption-sdh", "SDH captions", extra.sdh,
+        [["auto", "Auto"], ["prefer", "Prefer"], ["avoid", "Avoid"]]),
+        "Prefer or avoid captions with sound descriptions when the language matches. Auto keeps the source order. Caption text stays unchanged.") +
+      row("Anime audio", langSelect("anime-audio", extra.animeAudio, "Use profile", "Anime audio", true),
+        "Applies only to titles identified as anime. Animation alone does not count.") +
+      row("Anime subtitle language", langSelect("anime-subtitle", extra.animeSubtitle, "Use profile", "Anime subtitle language", true)) +
+      row("Anime subtitles", options("anime-mode", "Anime subtitles", extra.animeMode,
+        [["profile", "Use profile"], ["always", "Always"], ["off", "Off"]]) + '<span role="status" data-track-status></span>',
+        "Always requests full dialogue for anime, even if subtitles are usually off. Manual choices still take priority.") : "") +
     row("Only show subtitles in my languages",
       toggle("toggle-sub-only-preferred", onlyPreferred, false, "Only show subtitles in my languages"),
       "Keeps both languages, the selected track, forced captions, unlabelled tracks and your files.") +
     // Stored on this device only. The web player cannot check timing itself yet, so the extra line says
     // where the hand timing is instead (design S1 and S5).
     row(TIMING_COPY.S_NAME, toggle("toggle-sub-timing", autoTiming), TIMING_COPY.S_DESCRIPTION, TIMING_COPY.S_WEB_EXTRA);
-  return group("audio", "Audio & Subtitles", body, "Choose a first language to use its backup on this device. Original keeps the source’s audio choice.");
+  return group("audio", "Audio & Subtitles", body, "Choose a first language to use its backup. Regions, scripts, backups, SDH and anime choices stay with this profile on this device. Track access depends on the player.");
 }
 
 function subtitleStyleSection(
@@ -1152,8 +1201,12 @@ function secretField(id: string, key: string, value: string, placeholder: string
   </span>`;
 }
 
-function langSelect(id: string, value: string, defaultLabel: string, name: string): string {
-  const opts = LANGS.map((l) => {
+function langSelect(id: string, value: string, defaultLabel: string, name: string, regional = false): string {
+  const choices = regional ? [...LANGS, { code: "sr", name: "Serbian" }].flatMap(language => [
+    language, ...regionalLanguages.filter(([code]) => code.startsWith(language.code + "-")).map(([code, name]) => ({ code, name })),
+  ]) : LANGS;
+  if (id === "anime-audio") choices.splice(1, 0, { code: "original", name: "Original" });
+  const opts = choices.map((l) => {
     const label = l.code === "" ? defaultLabel : l.name;
     return `<option value="${l.code}"${l.code === value ? " selected" : ""}>${label}</option>`;
   }).join("");
@@ -1411,6 +1464,16 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ hideAV1: !getSettings().hideAV1 });
     case "toggle-direct":
       return commit({ directLinksOnly: !getSettings().directLinksOnly });
+    case "toggle-lightweight":
+      return commit({ lightweightBrowsing: !getSettings().lightweightBrowsing });
+    case "set-ambient":
+      return commit({ ambientEffects: d.ambient === "always" || d.ambient === "off" ? d.ambient : "system" });
+    case "set-trailer-delay":
+      return commit({ trailerDelay: Number(d.delay) as Settings["trailerDelay"] });
+    case "set-trailer-framing":
+      return commit({ trailerFraming: d.framing as Settings["trailerFraming"] });
+    case "set-trailer-focus":
+      return commit({ trailerFocus: d.focus as Settings["trailerFocus"] });
     case "set-trailer-order":
       return commit({ trailerAutoplayOrder: canonTrailerOrder(d.order) });
     case "toggle-trailer-teasers":
@@ -1590,7 +1653,7 @@ function downloadBackup(): void {
 }
 
 /** Attach change listeners for the native <select> controls (languages) + the text inputs (keys/filters). */
-function wireSettings(target: HTMLElement): void {
+function wireSettings(target: HTMLElement, tracks?: ReturnType<typeof trackEditor>): void {
   const choices = target.querySelector<HTMLElement>("[data-episode-notice]")?.closest<HTMLElement>(".settings-section");
   choices?.addEventListener("keydown", event => {
     blockHeldActivation(event);
@@ -1611,6 +1674,34 @@ function wireSettings(target: HTMLElement): void {
   target.querySelectorAll<HTMLSelectElement>("select[data-select]").forEach((sel) => {
     sel.addEventListener("change", () => {
       if (!sel.isConnected) return;
+      const id = sel.dataset.select ?? "";
+      if (tracks && id !== "trailer-lang") {
+        const keys = {
+          "audio-lang": "audioVariant", "subtitle-lang": "subtitleVariant", "audio-fallback": "audioFallback",
+          "subtitle-fallback": "subtitleFallback", "anime-audio": "animeAudio", "anime-subtitle": "animeSubtitle",
+          "anime-mode": "animeMode", "caption-sdh": "sdh",
+        } as const;
+        if (!Object.prototype.hasOwnProperty.call(keys, id)) return;
+        const field = keys[id as keyof typeof keys];
+        const primary = field === "audioVariant" || field === "subtitleVariant";
+        const selected = sel.value;
+        const status = target.querySelector<HTMLElement>("[data-track-status]");
+        const known = !primary || LANGS.some(lang => lang.code === selected) || selected === "sr" || selected.includes("-");
+        if (!known || document.hidden || !target.contains(sel) || sel.closest("[hidden]") ||
+            !tracks.save(field, primary && !selected.includes("-") ? "" : selected)) {
+          sel.value = sel.querySelector<HTMLOptionElement>("option[selected]")?.value ?? "";
+          if (status) status.textContent = "Could not save this choice. Reopen Settings and try again.";
+          return;
+        }
+        if (status) status.textContent = "";
+        for (const option of sel.querySelectorAll("option")) option.defaultSelected = option.value === selected;
+        if (primary) {
+          const base = selected.split("-")[0];
+          if (field === "audioVariant") updateSettings({ audioLang: base });
+          else updateSettings({ subtitleLang: base });
+        }
+        return;
+      }
       if (sel.dataset.select === "audio-fallback") updateSettings({ audioFallbackLang: sel.value });
       else if (sel.dataset.select === "subtitle-fallback") updateSettings({ subtitleFallbackLang: sel.value });
       else if (sel.dataset.select === "audio-lang") updateSettings({ audioLang: sel.value });

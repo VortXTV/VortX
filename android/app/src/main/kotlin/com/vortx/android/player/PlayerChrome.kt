@@ -165,7 +165,9 @@ import com.vortx.android.player.subtitles.SubtitleTimingRow
 import com.vortx.android.player.subtitles.SubtitleFileImport
 import com.vortx.android.player.subtitles.ViewerSubtitleFile
 import com.vortx.android.model.Episode
-import com.vortx.android.model.LanguagePriority
+import com.vortx.android.model.appliesToAnime
+import com.vortx.android.model.forTitle
+import com.vortx.android.model.originalTrackLanguage
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.TrackPreferences
@@ -554,10 +556,15 @@ internal fun PlayerChrome(
     val registry = LocalActivityResultRegistryOwner.current?.activityResultRegistry
     val externalResults = remember(scrubOwner, registry) { ExternalPlayerResults() }
     DisposableEffect(externalResults) { onDispose { externalResults.retire() } }
-    val trackStore = remember(context) {
+    val trackStore = remember(context, playable.mountIdentity) {
         TrackPreferencesStore(context.applicationContext, PerformanceMode.isConstrainedDevice(context))
     }
-    var trackPrefs by remember { mutableStateOf(trackStore.current) }
+    var trackPrefs by remember(trackStore) { mutableStateOf(trackStore.current) }
+    val originalLanguage = remember(playable.mountIdentity, state.audioTracks) {
+        playable.originalTrackLanguage(state.audioTracks)
+    }
+    val activePolicy = if (trackPrefs.regional.appliesToAnime(playable) && trackPrefs.regional.animeFull)
+        TrackPreferences.ForcedPolicy.ALWAYS else trackPrefs.forcedPolicy
     val engineChoices = remember { PlayerLaunchPolicy.choices(MpvEngineFactory.isBundled) }
 
     // The persisted seek-bar style, read once and updatable live by the in-player Seek Bar Style sheet. A
@@ -576,38 +583,37 @@ internal fun PlayerChrome(
     // Persist a new preference and apply it to the LIVE engine so the couch pick takes effect now, not just on
     // the next load. The subtitle apply keys off TrackSelector exactly as the auto-picker does (a -1 result is
     // "off"). Audio is left alone when neither the chain nor the English fallback matched (null id).
-    fun applyPreferredAudioLanguage(code: String) {
-        val next = trackPrefs.copy(audioLanguages = LanguagePriority.normalized(listOf(code) + trackPrefs.audioLanguages))
+    fun applyPreferredLanguage(code: String, captions: Boolean) {
+        val local = trackStore.canEditPriorities
+        val next = trackPrefs.withPreferredLanguage(playable, captions, code, local)
         trackPrefs = next
-        if (playable.privateSession == null) trackStore.save(next)
-        TrackSelector.select(state.audioTracks, state.subtitleTracks, next, trackStore.matchAudioSub)
-            .audioId?.let { onSelectAudio(it) }
+        if (playable.privateSession == null && local) trackStore.savePriorities(next)
+        if (playable.privateSession == null && !local) trackStore.save(next)
+        val effective = next.forTitle(playable, false, state.audioTracks).preferences
+        val available = state.subtitleTracks.filterNot { it.id == secondarySubtitleId }
+        if (captions) {
+            TrackSelector.preferredCaption(available, effective)?.let { onSelectSubtitle(it.id) }
+        } else {
+            TrackSelector.select(state.audioTracks, available, effective).audioId?.let(onSelectAudio)
+        }
     }
     fun selectManualAudioTrack(track: PlayerTrack) {
-        // WHY audit 08.2: a manual per-title pick promotes its clean language globally, matching Apple.
-        val raw = track.lang?.trim()?.lowercase().orEmpty()
-        val base = raw.substringBefore('-')
-        val code = if (base.matches(Regex("[a-z]{2,3}")) && base !in setOf("und", "unknown", "zxx", "mul")) {
-            TrackSelector.canonical(raw).takeIf { it.length == 2 && it.all(Char::isLetter) }
-        } else {
-            null
-        }
-        if (code != null) {
-            val next = trackPrefs.copy(
-                audioLanguages = LanguagePriority.normalized(listOf(code) + trackPrefs.audioLanguages),
-            )
+        // Carry a known variant in the viewer's local priority, never a private or unknown label.
+        val code = track.regionalLanguage()?.tag?.takeIf { playbackAudioLanguage(track.lang) != null }
+        if (code != null && playable.privateSession == null && trackStore.canEditPriorities) {
+            val next = trackPrefs.withPreferredLanguage(playable, captions = false, code, local = true)
+            trackStore.savePriorities(next)
             trackPrefs = next
-            if (playable.privateSession == null) trackStore.save(next)
         }
         onSelectAudio(track.id)
     }
     fun applySubtitlePreferences(next: TrackPreferences) {
         trackPrefs = next
         if (playable.privateSession == null) trackStore.save(next)
-        val subtitleId = TrackSelector
-            .select(state.audioTracks, state.subtitleTracks, next, trackStore.matchAudioSub)
-            .subtitleId
-        onSelectSubtitle(if (subtitleId == null || subtitleId < 0) null else subtitleId)
+        val (effective, linked) = next.forTitle(playable, trackStore.matchAudioSub, state.audioTracks)
+        val subtitleId = TrackSelector.select(state.audioTracks, state.subtitleTracks.filterNot { it.id == secondarySubtitleId },
+            effective, linked).subtitleId
+        onSelectSubtitle(subtitleId?.takeIf { it >= 0 })
     }
 
     Box(modifier = modifier.playerSheetBackKeys(page.takeIf { openSheet != ControlSheet.NONE })) {
@@ -1086,7 +1092,8 @@ internal fun PlayerChrome(
                     val stereo = serverStereoTrack()
                     state.audioTracks.forEach { track ->
                         val detail = context.trackDetail(track, track.selected, trackChoices.audioChoice,
-                            inheritedAudio.takeUnless { trackChoices.audio == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION })
+                            inheritedAudio.takeUnless { trackChoices.audio == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION },
+                            original = originalLanguage)
                         add(
                             SheetOption(
                                 label = trackLabel(track.title, track.lang),
@@ -1100,13 +1107,17 @@ internal fun PlayerChrome(
                             ),
                         )
                     }
+                    if (state.unsupportedAudioTracks) add(SheetOption(context.getString(R.string.track_region_unavailable_audio),
+                        false, enabled = false, isHeader = true))
+                    if (trackPrefs.regional.appliesToAnime(playable)) add(SheetOption(
+                        context.getString(R.string.track_region_anime_active), false, enabled = false, isHeader = true))
                     // TV: the persistent preferred-audio-language pick (phone edits this in Settings).
                     if (isTvPlayer && playable.privateSession == null) {
                         add(
                             SheetOption(
                                 label = "Preferred audio language",
                                 selected = false,
-                                detail = preferredLanguageDetail(trackPrefs.audioLanguages),
+                                detail = context.trackLanguageName(trackPrefs.preferredLanguage(playable, captions = false)),
                                 opens = ControlSheet.AUDIO_LANGUAGE,
                                 dismissOnPick = false,
                             ),
@@ -1170,12 +1181,18 @@ internal fun PlayerChrome(
                             SheetOption(
                                 label = trackLabel(track.title, track.lang),
                                 selected = primary,
-                                detail = context.trackDetail(track, primary, trackChoices.subtitleChoice),
+                                detail = if (dualActive && track.id == secondarySubtitleId)
+                                    context.getString(R.string.track_region_second_active)
+                                else context.trackDetail(track, primary, trackChoices.subtitleChoice,
+                                    original = originalLanguage, caption = true),
+                                enabled = !dualActive || track.id != secondarySubtitleId,
                                 isChoice = true,
                                 onPick = { onSelectSubtitle(track.id) },
                             ),
                         )
                     }
+                    if (state.unsupportedSubtitleTracks) add(SheetOption(
+                        context.getString(R.string.track_region_unavailable_subtitle), false, enabled = false, isHeader = true))
                     // Add-on subtitles, after the embedded tracks (Apple lists them the same way):
                     // picking one mounts it on the live engine, after which it also appears above as
                     // a regular (selected) track.
@@ -1254,13 +1271,15 @@ internal fun PlayerChrome(
                             ),
                         )
                     }
+                    if (!secondarySubtitleAvailable) add(SheetOption(
+                        context.getString(R.string.track_region_single_caption), false, enabled = false, isHeader = true))
                     // TV: preferred subtitle language + the Off / Forced only / Always on policy.
                     if (isTvPlayer && playable.privateSession == null) {
                         add(
                             SheetOption(
                                 label = "Subtitle language & forced",
                                 selected = false,
-                                detail = trackPrefs.forcedPolicy.label,
+                                detail = activePolicy.label,
                                 opens = ControlSheet.SUBTITLE_LANGUAGE,
                                 dismissOnPick = false,
                             ),
@@ -1309,6 +1328,7 @@ internal fun PlayerChrome(
                                 SheetOption(
                                     label = trackLabel(track.title, track.lang),
                                     selected = track.id == secondarySubtitleId,
+                                    detail = context.trackLanguageDetail(track, originalLanguage, caption = true),
                                     isChoice = true,
                                     onPick = { onSelectSecondarySubtitle(track.id) },
                                 ),
@@ -1998,13 +2018,14 @@ internal fun PlayerChrome(
             )
             ControlSheet.AUDIO_LANGUAGE -> ControlSelectionSheet(
                 title = "Preferred audio language",
-                options = TrackPreferences.commonLanguages.map { (code, label) ->
+                options = context.trackLanguageMenu(trackStore.canEditPriorities,
+                    trackPrefs.preferredLanguage(playable, captions = false)).map { (code, label) ->
                     SheetOption(
                         label = label,
-                        selected = TrackSelector.matches(trackPrefs.audioLanguages.firstOrNull(), code),
+                        selected = trackPrefs.preferredLanguage(playable, captions = false).equals(code, true),
                         isChoice = true,
                         dismissOnPick = false,
-                        onPick = { applyPreferredAudioLanguage(code) },
+                        onPick = { applyPreferredLanguage(code, captions = false) },
                     )
                 },
                 emberAccent = emberAccent,
@@ -2018,32 +2039,18 @@ internal fun PlayerChrome(
                         add(
                             SheetOption(
                                 label = policy.label,
-                                selected = trackPrefs.forcedPolicy == policy,
+                                selected = activePolicy == policy,
                                 isChoice = true,
                                 dismissOnPick = false,
-                                onPick = { applySubtitlePreferences(trackPrefs.copy(forcedPolicy = policy)) },
+                                onPick = { applySubtitlePreferences(trackPrefs.withSubtitlePolicy(playable, policy)) },
                             ),
                         )
                     }
                     add(SheetOption("Preferred subtitle language", false, enabled = false, isHeader = true))
-                    TrackPreferences.commonLanguages.forEach { (code, label) ->
-                        add(
-                            SheetOption(
-                                label = label,
-                                selected = TrackSelector.matches(trackPrefs.subtitleLanguages.firstOrNull(), code),
-                                isChoice = true,
-                                dismissOnPick = false,
-                                onPick = {
-                                    applySubtitlePreferences(
-                                        trackPrefs.copy(
-                                            subtitleLanguages = LanguagePriority.normalized(
-                                                listOf(code) + trackPrefs.subtitleLanguages,
-                                            ),
-                                        ),
-                                    )
-                                },
-                            ),
-                        )
+                    val current = trackPrefs.preferredLanguage(playable, captions = true)
+                    context.trackLanguageMenu(trackStore.canEditPriorities, current).forEach { (code, label) ->
+                        add(SheetOption(label = label, selected = current.equals(code, true), isChoice = true,
+                            dismissOnPick = false, onPick = { applyPreferredLanguage(code, captions = true) }))
                     }
                 },
                 emberAccent = emberAccent,
@@ -2414,12 +2421,6 @@ private fun sleepStatusDetail(minutes: Int?, atEpisodeEnd: Boolean): String = wh
     atEpisodeEnd -> stringResource(R.string.player_sleep_episode_end)
     minutes != null -> playerCount(R.plurals.player_time_duration_minute, minutes)
     else -> stringResource(R.string.player_sleep_off)
-}
-
-/// The right-aligned human label of the top preferred language (TV language rows), e.g. "English".
-private fun preferredLanguageDetail(languages: List<String>): String {
-    val code = languages.firstOrNull() ?: return ""
-    return TrackPreferences.commonLanguages.firstOrNull { it.first == code }?.second ?: code.uppercase()
 }
 
 private fun sourceLanguageLabel(code: String): String =
@@ -3923,7 +3924,9 @@ private fun ChromeIcon(
 }
 
 private fun Context.trackDetail(track: PlayerTrack, selected: Boolean, choice: TrackChoice?,
-                                inherited: PlaybackAudioIntent? = null): String = buildList {
+                                inherited: PlaybackAudioIntent? = null, original: String? = null,
+                                caption: Boolean = false): String = buildList {
+    trackLanguageDetail(track, original, caption).takeIf { it.isNotEmpty() }?.let(::add)
     if (selected) {
         if (inherited?.matchingTracks(listOf(track))?.isNotEmpty() == true) {
             add(getString(R.string.track_reason_saved_audio))

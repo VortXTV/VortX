@@ -47,6 +47,7 @@ import com.vortx.android.config.RemoteConfig
 import com.vortx.android.config.RemoteConfigDefaults
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.TrackPreferencesStore
+import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlayerVolumeSettings
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.trailer.TrailerAutoplay
@@ -66,9 +67,7 @@ import com.vortx.android.ui.theme.rememberReducedMotion
 /// available (via the existing [rememberHeroTrailerPlayable] -> [TrailerCoordinator] path).
 ///
 /// PARITY + ISOLATION:
-///   * Non-focusable, hit-testing-free (like Apple's hero): the rails below own D-pad focus, so pressing up
-///     from the top row still lands on the tab bar. No focusable buttons live in the band (Apple's Home hero
-///     deliberately carries none, so it never competes with the rails for focus).
+///   * Only a moving preview offers an explicit expansion control. It never requests focus.
 ///   * Crossfade animates ALPHA only (compositor-friendly), Ken Burns animates scale/translation only -- no
 ///     layout animation, matching DESIGN-SYSTEM.md.
 ///   * Ambient motion is gated on the Apple-parity "Autoplay trailers" setting
@@ -77,43 +76,65 @@ import com.vortx.android.ui.theme.rememberReducedMotion
 ///     reduced-motion signal ([rememberReducedMotion]): reduced motion pins a still frame, no pan, no clip.
 ///   * The TV layout shares just the ambient player and its lifecycle with the phone billboard.
 @Composable
-internal fun TvAmbientHero(item: MetaItem?, modifier: Modifier = Modifier, trailerVisible: Boolean = true) {
+internal fun TvAmbientHero(
+    item: MetaItem?,
+    previewFocus: TvPreviewFocus,
+    modifier: Modifier = Modifier,
+    trailerVisible: Boolean = true,
+) {
     val colors = VortXTheme.colors
     val reducedMotion = rememberReducedMotion()
     // Settings > Effects and performance: animated, still (no crossfade, no pan) or no focus art.
-    val backdrop = currentVisualEffects().backdrop
-    val stillBackdrop = reducedMotion || backdrop != VisualEffects.Backdrop.ANIMATED
+    val effects = currentVisualEffects()
+    val backdrop = effects.backdrop
+    val stillBackdrop = reducedMotion || !effects.ambientMotion || backdrop != VisualEffects.Backdrop.ANIMATED
 
     // A crossfade for both the backdrop and the overlay, keyed on the focused item so art and text swap in
     // lockstep. Instant under reduced motion or a still backdrop; the standard hero cross-fade otherwise.
     val heroSpec: FiniteAnimationSpec<Float> =
         if (stillBackdrop) snap() else tween(VortXMotion.HERO_MS, easing = VortXMotion.easing)
 
-    val chrome = remember(item?.type, item?.id) { HeroTrailerChrome() }
+    val chrome = remember(previewFocus, item?.type, item?.id) { HeroTrailerChrome() }
     Box(modifier = modifier.background(colors.canvas).clipToBounds()) {
         // 1) Backdrop layer: the still art (with Ken Burns) plus the base legibility scrims, crossfaded.
         if (backdrop != VisualEffects.Backdrop.OFF) {
             Crossfade(targetState = item, animationSpec = heroSpec, label = "tvHeroBackdrop") { current ->
-                TvHeroBackdropLayer(current, stillBackdrop)
+                TvHeroBackdropLayer(current, stillBackdrop || chrome.playing)
             }
         }
 
-        if (trailerVisible && !stillBackdrop) HeroTrailerLayer(item, reducedMotion, chrome, phone = false, modifier = Modifier.fillMaxSize())
+        if (trailerVisible && backdrop == VisualEffects.Backdrop.ANIMATED && previewFocus.owns(item)) {
+            HeroTrailerLayer(item, reducedMotion, chrome, phone = false, modifier = Modifier.fillMaxSize(),
+                focused = { previewFocus.owns(item) })
+        }
 
         // 3) Metadata overlay: logo/title, year, rating, genre, synopsis on the lower-left band, crossfaded
         //    in lockstep with the backdrop so it always reads over whichever layer (still or clip) is behind.
         Crossfade(targetState = item, modifier = Modifier.trailerOverlay(chrome), animationSpec = heroSpec, label = "tvHeroOverlay") { current ->
             if (current != null) TvHeroOverlay(current)
         }
+        if (item != null && chrome.playing) {
+            ExpandPreview(chrome, tv = true, modifier = Modifier.align(Alignment.TopEnd)
+                .padding(TvDimens.edge).previewFocus(previewFocus, item))
+        }
     }
 }
 
 /** Dispose the entire resolver and player while the hero is covered or its owner is changing. */
 @Composable
-internal fun HeroTrailerLayer(item: MetaItem?, reducedMotion: Boolean, chrome: HeroTrailerChrome, phone: Boolean, modifier: Modifier) {
+internal fun HeroTrailerLayer(
+    item: MetaItem?,
+    reducedMotion: Boolean,
+    chrome: HeroTrailerChrome,
+    phone: Boolean,
+    modifier: Modifier,
+    focused: () -> Boolean = { true },
+) {
     if (item == null || !item.mayAutoplayTrailer() || reducedMotion) return
     if (LocalTvHeroCovered.current || !LocalWindowInfo.current.isWindowFocused) return
-    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val window = LocalWindowInfo.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val lifecycle by lifecycleOwner.lifecycle.currentStateFlow.collectAsState()
     if (!lifecycle.isAtLeast(Lifecycle.State.RESUMED)) return
     if (!RemoteConfig.isFeatureOn("trailers", RemoteConfigDefaults.FEATURE_TRAILERS)) return
     val app = LocalContext.current.applicationContext
@@ -122,18 +143,30 @@ internal fun HeroTrailerLayer(item: MetaItem?, reducedMotion: Boolean, chrome: H
     val profile = profiles.activeProfile.collectAsStateWithLifecycle().value
     if (profiles.needsPicker || profile?.isKids != false) return
     val roster = profiles.pickerRoster.collectAsStateWithLifecycle().value
-    val trackStore = remember(app, viewer, roster) { TrackPreferencesStore(app) }
+    val epoch = remember(app, viewer, roster, profile) { PlaybackOwnerEpoch.capture() } ?: return
+    val trackStore = remember(app, viewer, roster, profile) { TrackPreferencesStore(app) }
     if (!trackStore.canEditPriorities) return
     val settings = rememberAutoplayTrailers(app, trackStore)
     val autoplay = settings.options
     if (!(if (phone) autoplay.phoneEnabled else settings.tvEnabled)) return
     // A new owner, focus or filter gets fresh state immediately, including if a cancelled lookup returns late.
-    key(trackStore, item.type, item.id, item.trailerYouTubeId, autoplay.order, autoplay.teasersOnly, settings.language) {
-        val trailer = rememberHeroTrailerPlayable(item, autoplay, settings.language, phone)
+    val admitted: () -> Boolean = {
+        focused() && window.isWindowFocused && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            PlaybackOwnerEpoch.isCurrent(epoch) && trackStore.canEditPriorities &&
+            profiles.active == profile && !profiles.needsPicker &&
+            RemoteConfig.isFeatureOn("trailers", RemoteConfigDefaults.FEATURE_TRAILERS)
+    }
+    if (!admitted()) return
+    key(trackStore, chrome, item.type, item.id, item.trailerYouTubeId, autoplay.order,
+        autoplay.teasersOnly, autoplay.delay, settings.language) {
+        val trailer = rememberHeroTrailerPlayable(item, autoplay, settings.language, phone, admitted)
         if (trailer != null) {
             TvHeroAmbientTrailer(
                 playable = trailer,
                 sound = autoplay.sound,
+                framing = autoplay.framing,
+                focal = autoplay.focal,
+                admitted = admitted,
                 muted = settings.muted,
                 volume = settings.volume,
                 chrome = chrome,

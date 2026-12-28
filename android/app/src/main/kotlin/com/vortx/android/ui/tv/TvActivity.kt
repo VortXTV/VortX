@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.isActive
@@ -167,15 +168,20 @@ class TvActivity : ComponentActivity() {
                         app.awaitAccountSyncStartup()
                         val repo = app.catalogRepository
                         var published: Triple<PlaybackOwnerToken, WatchNextOwnerStamp, WatchNextPublication>? = null
-                        repo.ctxUpdates().onStart { emit(Unit) }.flowOn(Dispatchers.IO).conflate().collect {
+                        val updates = repo.ctxUpdates().onStart { emit(Unit) }.flowOn(Dispatchers.IO)
+                        updates.combine(app.liveLocks.contentChanges) { _, rules -> rules }.conflate().collect { rules ->
                             val previous = published
                             published = withContext(Dispatchers.IO) {
                                 val epoch = PlaybackOwnerEpoch.capture() ?: return@withContext null
                                 val mount = app.captureWatchNextMount(epoch) ?: return@withContext null
-                                val admit: (() -> Boolean) -> Boolean = { write -> mount.admit { isActive && write() } }
+                                val admit: (() -> Boolean) -> Boolean = { write ->
+                                    mount.admit { isActive && app.liveLocks.contentChanges.value === rules && write() }
+                                }
                                 val stamp = WatchNextPublisher.prepareMountedOwner(applicationContext, mount.identity, admit)
                                     ?: return@withContext null
-                                val candidate = watchNextPublication(mount.owner, repo.continueWatchingSnapshot(mount.owner))
+                                val candidate = watchNextPublication(mount.owner, repo.continueWatchingSnapshot(mount.owner),
+                                    (repo as? com.vortx.android.engine.NativeCatalogRepository)?.livePolicy(mount.owner)
+                                        ?: app.liveLocks.read(mount.owner.accountSlot).rules)
                                     ?: return@withContext null
                                 val projection = Triple(epoch, stamp, candidate)
                                 if (projection == previous) return@withContext previous

@@ -28,10 +28,16 @@ internal data class WatchNextPublication(
 internal fun watchNextPublication(
     expectedOwner: ContinueWatchingOwner,
     snapshot: Result<ContinueWatchingSnapshot>,
+): WatchNextPublication? = watchNextPublication(expectedOwner, snapshot, com.vortx.android.iptv.LiveLockRules())
+
+internal fun watchNextPublication(
+    expectedOwner: ContinueWatchingOwner,
+    snapshot: Result<ContinueWatchingSnapshot>,
+    locks: com.vortx.android.iptv.LiveLockRules,
 ): WatchNextPublication? {
     if (!continueWatchingOwnerIsKnown(expectedOwner, expectedOwner.profileId)) return null
     val current = snapshot.getOrNull()?.takeIf { it.owner == expectedOwner } ?: return null
-    val items = current.items.filterNot { it.watched }.map {
+    val items = locks.generalItems(current.items).filterNot { it.watched }.map {
         WatchNextPublisher.Item(it.type, it.id, it.name, it.poster, it.resumeSeconds, it.progress)
     }
     return WatchNextPublication(expectedOwner, items)

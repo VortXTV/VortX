@@ -882,3 +882,89 @@ test("personal scenes retain manual audio decisions through a transient buffer u
   video.readyState = 4; ui.event("playing");
   assert.equal(video.muted, false);
 });
+
+test("profile anime and SDH choices reach the mounted player and retire on another title", async t => {
+  const ui = await fixture(t);
+  const realm = "?auth-fixture=replay-" + serial;
+  const { viewerLocal } = await import("./viewerLocal.ts" + realm);
+  const { trackEditor, titleTracks } = await import("./trackPreferences.ts" + realm);
+  const editor = trackEditor(viewerLocal("track-preferences"));
+  assert.ok(editor?.save("animeAudio", "ja"));
+  assert.ok(editor.save("animeSubtitle", "en-GB"));
+  assert.ok(editor.save("sdh", "prefer"));
+  ui.settings.updateSettings({ audioLang: "fr", subtitleLang: "fr", subtitlesMode: "off" });
+  const videoFor = async meta => {
+    const video = await ui.play({ titleTracks: titleTracks(meta) }, [
+      track("en-GB"), { ...track("eng_GB"), label: "English [SDH]" }, track("fr"),
+    ]);
+    video.audioTracks = [{ language: "fr", enabled: true }, { language: "jpn", enabled: false }];
+    ui.event("loadedmetadata");
+    return video;
+  };
+  const identified = { type: "series", id: "kitsu:12", name: "A" };
+  const off = await videoFor(identified);
+  assert.equal(off.audioTracks[1].enabled, true);
+  assert.equal(off.textTracks.some(row => row.mode === "showing"), false, "a language alone cannot turn on subtitles");
+  assert.ok(editor.save("animeMode", "always"));
+  const anime = await videoFor(identified);
+  assert.deepEqual(anime.textTracks.map(row => row.mode), ["disabled", "showing", "disabled"]);
+  assert.ok(editor.save("sdh", "avoid"));
+  const next = await videoFor({ type: "series", id: "tt1", genres: ["Anime"] });
+  assert.deepEqual(next.textTracks.map(row => row.mode), ["showing", "disabled", "disabled"]);
+  const unrelated = await videoFor({ type: "series", id: "tt2", genres: ["Animation"], name: "Anime" });
+  assert.equal(unrelated.audioTracks[0].enabled, true);
+  assert.equal(unrelated.textTracks.some(row => row.mode === "showing"), false);
+  localStorage.setItem("vortx.web.activeProfile.v1", "second");
+  assert.equal(editor.save("animeAudio", "fr"), false);
+  const second = trackEditor(viewerLocal("track-preferences"));
+  assert.ok(second);
+  assert.equal(second.values.animeAudio, "");
+});
+
+test("anime full captions and temporary replay skip signs and commentary but leave them selectable", async t => {
+  const ui = await fixture(t);
+  const realm = "?auth-fixture=replay-" + serial;
+  const { viewerLocal } = await import("./viewerLocal.ts" + realm);
+  const { trackEditor } = await import("./trackPreferences.ts" + realm);
+  const editor = trackEditor(viewerLocal("track-preferences"));
+  assert.ok(editor?.save("animeSubtitle", "en-GB"));
+  assert.ok(editor.save("animeMode", "always"));
+  const mixed = () => [
+    { ...track("en-GB"), kind: "forced", label: "Signs" },
+    { ...track("en-GB"), label: "Director commentary" },
+    track("eng_GB"),
+  ];
+  const options = { titleTracks: { anime: true, original: "" }, subtitleChoiceCurrent: () => true };
+  const video = await ui.play(options, mixed());
+  assert.deepEqual(video.textTracks.map(row => row.mode), ["disabled", "disabled", "showing"]);
+  ui.find("#pl-subs-btn").click();
+  const buttons = [...ui.find("#pl-menu-subs").querySelectorAll('[data-action="player-subtitle"]')];
+  buttons.find(row => row.textContent.includes("commentary")).click();
+  ui.event("loadedmetadata");
+  assert.deepEqual(video.textTracks.map(row => row.mode), ["disabled", "showing", "disabled"]);
+  assert.ok(editor.save("animeMode", "off"));
+  const replay = await ui.play(options, mixed());
+  ui.press("captions");
+  assert.deepEqual(replay.textTracks.map(row => row.mode), ["disabled", "disabled", "showing"]);
+});
+
+test("protected playback explains why the second caption file is unavailable", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play({}, [track("fr")]);
+  video.mediaKeys = {};
+  ui.find("#pl-subs-btn").click();
+  assert.match(ui.find("#pl-menu-subs").textContent, /second captions.*unavailable.*protected/i);
+});
+
+test("SDH preference refines a browser default in its own language without a primary preference", async t => {
+  const ui = await fixture(t);
+  const realm = "?auth-fixture=replay-" + serial;
+  const { viewerLocal } = await import("./viewerLocal.ts" + realm);
+  const { trackEditor } = await import("./trackPreferences.ts" + realm);
+  assert.ok(trackEditor(viewerLocal("track-preferences"))?.save("sdh", "prefer"));
+  ui.settings.updateSettings({ subtitleLang: "", subtitlesMode: "always" });
+  const video = await ui.play({ subtitleChoiceCurrent: () => true }, [
+    track("fr", "showing"), { ...track("en"), label: "English CC" }, { ...track("fr"), label: "French SDH" },
+  ]);
+  assert.deepEqual(video.textTracks.map(row => row.mode), ["disabled", "disabled", "showing"]);
+});

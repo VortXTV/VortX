@@ -507,7 +507,8 @@ enum TopShelfSnapshotWriter {
             publishEmpty(.historyUnavailable)
             return
         }
-        let selectedRows = shelfCandidates(from: rows, source: selection.source)
+        let permitted = rows.excludingUnboundLive(LiveStationPrivacy.membership, always: true)
+        let selectedRows = shelfCandidates(from: permitted, source: selection.source)
         let pending = snapshotItems(from: selectedRows, source: selection.source, displayProgress: selection.displayProgress)
         // Warm artwork for exactly the rows that qualified for publication.
         let sourceItems = selectedRows.map { WarmCandidate(id: $0.id, type: $0.type, poster: $0.poster) }
@@ -722,6 +723,9 @@ enum TopShelfSnapshotWriter {
         source: TraktPlaybackShadow.ContinueWatchingSource
     ) -> [CoreCWItem] {
         Array(cw.lazy
+            // The system shelf cannot hold a provider-bound Live selection. Reject
+            // explicit Live evidence before allocating an artwork slot or a link.
+            .filter { !$0.indicatesLive }
             // The rail's own prune rule. `CoreBridge` already applies `isFinished` before publishing
             // the rail, but the shelf re-applies it rather than trusting that, because a shelf is
             // rendered from a FILE that can outlive the process that wrote it: a title finished on
@@ -1067,13 +1071,14 @@ enum TopShelfSnapshotWriter {
         if currentSpotlightDay != nil {
             let discovery = ["|movie|year", "|series|year", "|movie|top", "|series|top"]
                 .compactMap { suffix in rows.first { $0.id.hasSuffix(suffix) } }
-                .map { $0.items.prefix(50).map(catalogCandidate) }
+                .map { Array($0.items.lazy.filter { !$0.indicatesLive }.prefix(50)).map(catalogCandidate) }
             let mixed = TopShelfPlan.roundRobin(discovery)
             if !mixed.isEmpty { return .answered(mixed) }
         }
         let films = rows.first { (row: CoreBoardRow) -> Bool in row.type == "movie" }?.items ?? []
         let series = rows.first { (row: CoreBoardRow) -> Bool in row.type == "series" }?.items ?? []
-        return .answered(TopShelfPlan.interleave(films: films.map(catalogCandidate), series: series.map(catalogCandidate)))
+        return .answered(TopShelfPlan.interleave(films: films.filter { !$0.indicatesLive }.map(catalogCandidate),
+                                                series: series.filter { !$0.indicatesLive }.map(catalogCandidate)))
     }
 
     /// One built-in catalog record as a raw candidate, its text within the bounds the reader applies.

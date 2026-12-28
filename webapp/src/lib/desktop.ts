@@ -48,6 +48,7 @@ const REQUIRED = ["mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative",
 type Server = {
   base: string; invoke: Invoke; versioned: boolean;
   replay?: { range: boolean; frame: boolean; scenes: boolean };
+  tracks: boolean;
 };
 let server: Server | undefined;
 let discovery = 0;
@@ -120,7 +121,8 @@ export async function primeTorrentServer(startup?: AbortSignal): Promise<boolean
       const replay = Array.isArray(methods) && methods.includes("mpv_replay_position") ?
         { range: methods.includes("mpv_set_replay_range"), frame: methods.includes("mpv_step_frame"),
           scenes: methods.includes("mpv_set_scene_ranges") } : undefined;
-      server = { base, invoke, versioned: typeof reply !== "string", replay };
+      const tracks = Array.isArray(methods) && methods.includes("mpv_tracks") && methods.includes("mpv_choose_track");
+      server = { base, invoke, versioned: typeof reply !== "string", replay, tracks };
       return true;
     }
     return false;
@@ -569,6 +571,56 @@ export function captureNativePlayback(): (phase?: "afterStop") => boolean {
     if (phase === "afterStop") return generation !== null && requestedGeneration === generation + 1 &&
       pendingGeneration === null && !!owner && owner === currentServer();
     return generation === activeGeneration && owner === activeServer && id === activeSession && nativePlaybackActive();
+  };
+}
+
+export type NativeTrack = {
+  kind: "audio" | "sub"; id: number; language: string; selected: boolean;
+  default: boolean; original: boolean; forced: boolean; commentary: boolean; descriptive: boolean; sdh: boolean;
+};
+
+function checkedTracks(rows: unknown): NativeTrack[] | null {
+  if (!Array.isArray(rows) || rows.length > 128) return null;
+  const seen = new Set<string>(), active = new Set<string>();
+  const flags = ["selected", "default", "original", "forced", "commentary", "descriptive", "sdh"] as const;
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || Object.keys(row).length !== flags.length + 3 ||
+        (row.kind !== "audio" && row.kind !== "sub") || !Number.isInteger(row.id) || row.id < 1 || row.id > 2147483647 ||
+        typeof row.language !== "string" || (row.language && !/^[a-z]{2,3}(?:[-_][a-z]{4})?(?:[-_](?:[a-z]{2}|\d{3}))?$/i.test(row.language)) ||
+        flags.some(key => typeof row[key] !== "boolean")) return null;
+    const key = row.kind + ":" + row.id;
+    if (seen.has(key) || (row.selected && active.has(row.kind))) return null;
+    if (row.selected) active.add(row.kind);
+    seen.add(key);
+  }
+  return rows;
+}
+
+/** Both commands belong to one negotiated file. Only the most recent complete inventory can make a choice. */
+export function captureNativeTracks() {
+  const owner = activeServer, sessionId = activeSession;
+  if (!owner?.tracks || !owner.versioned || !sessionId || !nativePlaybackActive()) return;
+  const current = captureNativePlayback();
+  let latest: NativeTrack[] | null = null;
+  let busy = false;
+  const request = async (change?: { expected: NativeTrack[]; kind: NativeTrack["kind"]; id: number }) => {
+    if (busy || !current() || (change && (latest !== change.expected ||
+        !(change.kind === "sub" && change.id === 0) && !latest.some(row => row.kind === change.kind && row.id === change.id)))) return null;
+    busy = true;
+    latest = null;
+    try {
+      const reply = change ? await owner.invoke<unknown>("mpv_choose_track", { sessionId, ...change }) :
+        await owner.invoke<unknown>("mpv_tracks", { sessionId });
+      const rows = current() && checkedTracks(reply);
+      if (!rows || (change && rows.some(row => row.kind === change.kind && row.selected !== (row.id === change.id))) ||
+          (change?.id && !rows.some(row => row.kind === change.kind && row.id === change.id))) return null;
+      return latest = rows;
+    } catch { return null; }
+    finally { busy = false; }
+  };
+  return {
+    read: () => request(),
+    select: (expected: NativeTrack[], kind: NativeTrack["kind"], id: number) => request({ expected, kind, id }),
   };
 }
 

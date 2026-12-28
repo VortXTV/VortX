@@ -42,7 +42,37 @@ struct CoreCWItem: Decodable, Identifiable, Sendable {
     /// Optional accepted catalog facts; absence means unknown, including older saved rows.
     var genres: [String]? = nil
 
-    enum CodingKeys: String, CodingKey { case id = "_id", type, name, poster, state, removed, temp, previouslyWatched, genres }
+    /// Lightweight saved rows and suggestions may still carry explicit live hints.
+    /// Retain only positive evidence, never a provider's whole hint object.
+    struct LiveFlag: Decodable, Equatable, Sendable {
+        let marked: Bool
+        var defaultVideoId, featuredVideoId: String?
+        private enum Video: String, CodingKey { case defaultVideoId, featuredVideoId }
+        private enum Key: String, CodingKey, CaseIterable {
+            case live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos
+        }
+        init(from decoder: Decoder) {
+            if let hints = try? decoder.container(keyedBy: Key.self) {
+                let video = try? decoder.container(keyedBy: Video.self)
+                defaultVideoId = try? video?.decode(String.self, forKey: .defaultVideoId)
+                featuredVideoId = try? video?.decode(String.self, forKey: .featuredVideoId)
+                marked = Key.allCases.contains { (try? hints.decode(Bool.self, forKey: $0)) == true }
+            } else {
+                marked = (try? decoder.singleValueContainer().decode(Bool.self)) == true
+            }
+        }
+    }
+
+    var live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos, behaviorHints: CoreCWItem.LiveFlag?
+    var indicatesLive: Bool {
+        [live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos, behaviorHints]
+            .contains { $0?.marked == true }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id = "_id", type, name, poster, state, removed, temp, previouslyWatched, genres
+        case live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos, behaviorHints
+    }
 
     /// 0…1 watch progress (timeOffset/duration; both in ms).
     var progress: Double {
@@ -399,8 +429,12 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     var previewMPAA, previewMPAARating, previewRated: PreviewFact<String>?
     var previewMaturityRating, previewMaturity, previewParentalRating: PreviewFact<String>?
     var previewRestricted, previewIsRestricted, previewBlocked, previewIsReleased: PreviewFact<Bool>?
-    var previewScheduled, previewIsScheduled, previewUpcoming, previewUnreleased: PreviewFact<Bool>?
+    var previewScheduled, previewIsScheduled, previewSnakeIsScheduled, previewUpcoming, previewUnreleased: PreviewFact<Bool>?
     var previewAliasID: PreviewFact<String>?
+    struct StationVideo: Decodable, Sendable { let id: String }
+    var stationVideos: PreviewFact<[StationVideo]>?
+    // Assigned only by the catalogue publisher. Provider data cannot claim another installation.
+    var listingProvider: String?
     var previewGeoBlocked, previewHiddenRecommendations, previewSnakeSchedule: PreviewFact<Bool>?
     var previewYear, previewReleaseYear: ReleaseYear?
     var previewReleaseDate, previewFirstAirDate: ReleaseStamp?
@@ -589,7 +623,7 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
         let certificates: [PreviewFact<String>]
         let releaseStamps: [ReleaseStamp]
         let years: [ReleaseYear]
-        let defaultVideoId: String?
+        let defaultVideoId, featuredVideoId: String?
         let allowedRegions, availableRegions, blockedRegions: PreviewFact<[String]>?
         private enum CodingKeys: String, CodingKey, CaseIterable {
             case hasScheduledVideos, live, isLive, adult, isAdult, nsfw, isNSFW, sensitive, isSensitive
@@ -598,10 +632,10 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
             case allowedRegions, availableRegions, blockedRegions
             case restricted, isRestricted, blocked, isReleased
             case certification, ageRating, contentRating, mpaa, mpaaRating, rated, maturityRating, maturity, parentalRating
-            case released, releaseDate, alternateDate = "release_date", firstAirDate, year, releaseYear, defaultVideoId
+            case released, releaseDate, alternateDate = "release_date", firstAirDate, year, releaseYear, defaultVideoId, featuredVideoId
             case snakeLive = "is_live", snakeSchedule = "has_scheduled_videos"
             case geoBlocked, hiddenFromRecommendations
-            case scheduled, isScheduled, upcoming, unreleased
+            case scheduled, isScheduled, is_scheduled, upcoming, unreleased
         }
         init(from decoder: Decoder) {
             let hints = try? decoder.container(keyedBy: CodingKeys.self)
@@ -610,7 +644,7 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
                 hints?.contains(key) == true && (try? hints?.decode(Bool.self, forKey: key)) != true
             }
             hasScheduledVideos = try? hints?.decode(Bool.self, forKey: .hasScheduledVideos)
-            indicatesLive = [CodingKeys.isLive, .live, .snakeLive].contains { key in
+            indicatesLive = [CodingKeys.isLive, .live, .snakeLive, .scheduled, .isScheduled, .is_scheduled, .snakeSchedule].contains { key in
                 (try? hints?.decode(Bool.self, forKey: key)) == true
             }
             allowedRegions = try? hints?.decode(PreviewFact<[String]>.self, forKey: .allowedRegions)
@@ -624,6 +658,7 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
             }
             years = [CodingKeys.year, .releaseYear].compactMap { try? hints?.decode(ReleaseYear.self, forKey: $0) }
             defaultVideoId = try? hints?.decode(String.self, forKey: .defaultVideoId)
+            featuredVideoId = try? hints?.decode(String.self, forKey: .featuredVideoId)
             futureOnly = (try? hints?.decode(Bool.self, forKey: .upcoming)) == true
                 || (try? hints?.decode(Bool.self, forKey: .unreleased)) == true
                 || (try? hints?.decode(Bool.self, forKey: .isReleased)) == false
@@ -631,7 +666,7 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
                 guard let hints, hints.contains(key), !ratings.contains(key) else { return false }
                 switch key {
                 case .allowedRegions, .availableRegions, .blockedRegions, .released, .releaseDate, .alternateDate,
-                     .firstAirDate, .year, .releaseYear, .defaultVideoId: return false
+                     .firstAirDate, .year, .releaseYear, .defaultVideoId, .featuredVideoId: return false
                 case .upcoming, .unreleased, .isReleased:
                     return (try? hints.decode(Bool.self, forKey: key)) == nil
                 case .availableInRegion, .regionAvailable, .available, .visible:
@@ -651,7 +686,8 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     var indicatesLive: Bool {
         hasScheduledVideos?.value == true || behaviorHints?.hasScheduledVideos == true ||
             behaviorHints?.indicatesLive == true || previewLive?.value == true ||
-            previewIsLive?.value == true || snakeLiveFlag?.value == true
+            previewIsLive?.value == true || snakeLiveFlag?.value == true || previewScheduled?.value == true ||
+            previewIsScheduled?.value == true || previewSnakeIsScheduled?.value == true || previewSnakeSchedule?.value == true
     }
     var scheduleDisabled: Bool { hasScheduledVideos?.value == false || behaviorHints?.hasScheduledVideos == false }
 
@@ -727,13 +763,14 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
         case previewAdult = "adult", previewIsAdult = "isAdult", previewNSFW = "nsfw"
         case previewIsNSFW = "isNSFW", previewSensitive = "sensitive", previewIsSensitive = "isSensitive"
         case previewHidden = "hidden", previewIsHidden = "isHidden"
-        case previewAliasID = "_id", previewGeoBlocked = "geoBlocked"
+        case previewAliasID = "_id", previewGeoBlocked = "geoBlocked", stationVideos = "videos"
         case previewHiddenRecommendations = "hiddenFromRecommendations", previewSnakeSchedule = "has_scheduled_videos"
         case previewRuntimeMinutesField = "runtimeMinutes", previewDurationMinutes = "durationMinutes"
         case previewMPAARating = "mpaaRating", previewRated = "rated"
         case previewMaturityRating = "maturityRating", previewMaturity = "maturity", previewParentalRating = "parentalRating"
         case previewRestricted = "restricted", previewIsRestricted = "isRestricted", previewBlocked = "blocked"
         case previewIsReleased = "isReleased", previewScheduled = "scheduled", previewIsScheduled = "isScheduled"
+        case previewSnakeIsScheduled = "is_scheduled"
         case previewUpcoming = "upcoming", previewUnreleased = "unreleased"
         case previewYear = "year", previewReleaseYear = "releaseYear"
         case previewReleaseDate = "release_date", previewFirstAirDate = "firstAirDate"
@@ -796,6 +833,11 @@ struct CoreSearchSuggestion: Decodable, Identifiable {
     let type: String
     let poster: String?
     let releaseInfo: String?
+    var live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos, behaviorHints: CoreCWItem.LiveFlag?
+    var indicatesLive: Bool {
+        [live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos, behaviorHints]
+            .contains { $0?.marked == true }
+    }
 }
 
 // MARK: ctx (only what we need: addon manifests for catalog row titles)
@@ -1027,6 +1069,7 @@ struct CoreManifestCatalog: Decodable {
 struct CoreBoardRow: Identifiable {
     var pageGeneration: String? = nil
     var pageFailed = false
+    var pageIncomplete = false
     let id: String
     let title: String
     let type: String
@@ -1049,7 +1092,9 @@ enum LiveTypes {
         "tv", "channel", "channels", "events", "event",
         "sport", "sports", "live", "linear", "iptv",
     ]
-    static func contains(_ type: String) -> Bool { all.contains(type.lowercased()) }
+    static func contains(_ type: String) -> Bool {
+        all.contains(type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
 }
 
 // MARK: meta_details
@@ -1250,6 +1295,42 @@ struct CoreMetaDetails: Decodable, Sendable {
 }
 
 extension CoreMetaDetails {
+    /// Filter the full response before selecting a preferred provider. In particular,
+    /// a retained preview or a secondary episode list must pass the same check as the
+    /// preferred title. Preserve terminal requests so settlement still completes.
+    func onDemandProjection(withholds: (String, String) -> Bool,
+                            permitsMetadata: (CoreMetaItem, String) -> Bool) -> Self {
+        let selectedIDs = [selected?.metaPath.id, selected?.streamPath?.id].compactMap { $0 }
+        func blocked(_ request: CoreResourceRequest) -> Bool {
+            withholds(request.path.id, request.base) ||
+                selectedIDs.contains { withholds($0, request.base) }
+        }
+        var denied = Set<Data>()
+        let metadata: [CoreMetaEntry] = metaItems.map { entry in
+            let base = entry.request.base
+            let refused = blocked(entry.request) || entry.content?.ready.map { !permitsMetadata($0, base) } == true
+            if refused {
+                denied.insert(Data(base.utf8))
+                return .init(request: entry.request, content: .err, retainedWhileLoading: nil)
+            }
+            if let retained = entry.retainedWhileLoading?.ready, !permitsMetadata(retained, base) {
+                if entry.content?.ready == nil { denied.insert(Data(base.utf8)) }
+                return .init(request: entry.request, content: entry.content, retainedWhileLoading: nil)
+            }
+            return entry
+        }
+        func admitted(_ group: CoreStreamGroup) -> CoreStreamGroup {
+            if blocked(group.request) || denied.contains(Data(group.request.base.utf8)) {
+                return .init(request: group.request, content: .err)
+            }
+            guard let streams = group.content?.ready else { return group }
+            let permitted = streams.filter { !$0.indicatesLive && !LiveTypes.contains($0.declaredType ?? "") }
+            return permitted.count == streams.count ? group : .init(request: group.request, content: .ready(permitted))
+        }
+        return .init(selected: selected, metaItems: metadata, streams: streams.map(admitted),
+                     metaStreams: metaStreams?.map(admitted), libraryItem: libraryItem, watchedVideoIds: watchedVideoIds)
+    }
+
     /// Manual detail choices only. Never promote a secondary list into the preferred metadata
     /// used by progress, completion, automatic playback or download season boundaries.
     func supplementalEpisodes(for requestedID: String, streamID: String? = nil, admitted: Bool) -> [CoreVideo] {
@@ -1260,7 +1341,7 @@ extension CoreMetaDetails {
               let primary = preferredMetadata?.entry,
               primary.request.path == path, let shell = primary.content?.ready,
               shell.id == requestedID, shell.type == path.type, shell.videos?.isEmpty != false,
-              shell.behaviorHints?.hasScheduledVideos != true else { return [] }
+              !shell.indicatesLive else { return [] }
 
         let identity = ProfileAddonPreferencesPolicy.identity
         let primaryBase = identity(primary.request.base)
@@ -1273,7 +1354,7 @@ extension CoreMetaDetails {
             guard !base.isEmpty, base != primaryBase, !disabled.contains(base),
                   entry.request.path == path, let candidate = entry.content?.ready,
                   candidate.id == requestedID, candidate.type == path.type,
-                  candidate.behaviorHints?.hasScheduledVideos != true,
+                  !candidate.indicatesLive,
                   let videos = candidate.videos, !videos.isEmpty else { continue }
             guard Self.agreeOnYear(shell.releaseInfo, candidate.releaseInfo),
                   Self.consistentEpisodes(videos, title: requestedID, preferred: shell, donor: candidate) else { continue }
@@ -1379,14 +1460,19 @@ struct CoreMetaItem: Decodable, Sendable {
         let value: Bool?
         init(from decoder: Decoder) { value = try? decoder.singleValueContainer().decode(Bool.self) }
     }
-    private let hasScheduledVideos: ScheduleFlag?
-    var indicatesLive: Bool { hasScheduledVideos?.value == true || behaviorHints?.hasScheduledVideos == true }
+    private let hasScheduledVideos, live, isLive, is_live, scheduled, isScheduled, is_scheduled, has_scheduled_videos: ScheduleFlag?
+    var indicatesLive: Bool {
+        [hasScheduledVideos, live, isLive, is_live, scheduled, isScheduled, is_scheduled, has_scheduled_videos]
+            .contains { $0?.value == true } || behaviorHints?.indicatesLive == true ||
+            videos?.contains(where: \.indicatesLive) == true
+    }
     var scheduleDisabled: Bool { hasScheduledVideos?.value == false || behaviorHints?.hasScheduledVideos == false }
     private let castRows, actors, actor, director, directorRows, writer, writerRows: CreditRows?
 
     private enum CodingKeys: String, CodingKey {
         case id, type, name, poster, background, logo, description, releaseInfo, runtime
         case links, videos, trailerStreams, behaviorHints, hasScheduledVideos, actors, actor, director, writer, contentAdvisories
+        case live, isLive, is_live, scheduled, isScheduled, is_scheduled, has_scheduled_videos
         case castRows = "cast", directorRows = "directors", writerRows = "writers"
     }
 
@@ -1411,6 +1497,13 @@ struct CoreMetaItem: Decodable, Sendable {
         trailerStreams = try row.decodeIfPresent([CoreStream].self, forKey: .trailerStreams)
         behaviorHints = try row.decodeIfPresent(CoreMetaBehaviorHints.self, forKey: .behaviorHints)
         hasScheduledVideos = try row.decodeIfPresent(ScheduleFlag.self, forKey: .hasScheduledVideos)
+        live = try row.decodeIfPresent(ScheduleFlag.self, forKey: .live)
+        isLive = try row.decodeIfPresent(ScheduleFlag.self, forKey: .isLive)
+        is_live = try row.decodeIfPresent(ScheduleFlag.self, forKey: .is_live)
+        scheduled = try row.decodeIfPresent(ScheduleFlag.self, forKey: .scheduled)
+        isScheduled = try row.decodeIfPresent(ScheduleFlag.self, forKey: .isScheduled)
+        is_scheduled = try row.decodeIfPresent(ScheduleFlag.self, forKey: .is_scheduled)
+        has_scheduled_videos = try row.decodeIfPresent(ScheduleFlag.self, forKey: .has_scheduled_videos)
         castRows = try row.decodeIfPresent(CreditRows.self, forKey: .castRows)
         actors = try row.decodeIfPresent(CreditRows.self, forKey: .actors)
         actor = try row.decodeIfPresent(CreditRows.self, forKey: .actor)
@@ -1639,9 +1732,15 @@ struct CoreMetaBehaviorHints: Decodable, Equatable, Sendable {
     /// passing the raw tmdb id instead silently drops every imdb add-on from the plan.
     let defaultVideoId: String?
 
-    private enum CodingKeys: String, CodingKey { case hasScheduledVideos, featuredVideoId, defaultVideoId }
+    let indicatesLive: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case hasScheduledVideos, featuredVideoId, defaultVideoId, live, isLive, is_live, scheduled, isScheduled, is_scheduled, has_scheduled_videos
+    }
     init(from decoder: Decoder) {
         let hints = try? decoder.container(keyedBy: CodingKeys.self)
+        indicatesLive = [CodingKeys.hasScheduledVideos, .live, .isLive, .is_live, .scheduled, .isScheduled, .is_scheduled, .has_scheduled_videos]
+            .contains { (try? hints?.decode(Bool.self, forKey: $0)) == true }
         hasScheduledVideos = try? hints?.decode(Bool.self, forKey: .hasScheduledVideos)
         featuredVideoId = try? hints?.decode(String.self, forKey: .featuredVideoId)
         defaultVideoId = try? hints?.decode(String.self, forKey: .defaultVideoId)
@@ -1765,6 +1864,7 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
     let advisoryScope: LabelScope
     /// Additional provider aliases affect shuffle only, never labels, advisories or Next.
     let shuffleVeto: Bool
+    private(set) var indicatesLive = false
 
     init(id: String, title: String?, released: String?, overview: String?, thumbnail: String?, season: Int?, episode: Int?) {
         self.id = id
@@ -1800,6 +1900,9 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
         season = try row.decodeIfPresent(Int.self, forKey: .season)
         episode = try row.decodeIfPresent(Int.self, forKey: .episode)
         permitsAirInventory = (try? Self.allowsAirInventory(decoder)) == true
+        let hints = try? row.nestedContainer(keyedBy: Field.self, forKey: .behaviorHints)
+        indicatesLive = [Field.live, .isLive, .is_live, .scheduled, .isScheduled, .is_scheduled, .hasScheduledVideos, .has_scheduled_videos]
+            .contains { (try? row.decode(Bool.self, forKey: $0)) == true || (try? hints?.decode(Bool.self, forKey: $0)) == true }
         let scope = try? Self.scope(row, id: id)
         labelScope = scope?.label ?? .refused
         advisoryScope = scope?.advisory ?? .refused
@@ -2589,6 +2692,8 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     private(set) var name: String?
     private(set) var description: String?
     private(set) var behaviorHints: CoreStreamBehaviorHints?
+    private(set) var indicatesLive = false
+    private(set) var declaredType: String?
     /// Native Stremio USENET source fields (part of the stream spec, alongside url / ytId / infoHash):
     /// `nzbUrl` is an http(s) link to an `.nzb`, and `fileMustInclude` is an optional regex that picks the
     /// video inside the (potentially multi-file) usenet download. A stream with a non-nil `nzbUrl` is a
@@ -2847,6 +2952,7 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
 extension CoreStream {
     private enum CodingKeys: String, CodingKey {
         case url, ytId, infoHash, fileIdx, sources, externalUrl, name, description, title, behaviorHints
+        case type, live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos
         case nzbUrl, nzbUrls, servers, fileMustInclude, vortxProvider, vortx
         case rarUrls, zipUrls, sevenZipUrls = "7zipUrls", tgzUrls, tarUrls
         case subtitles, headers, requestHeaders, proxyHeaders, drm, drmInfo, license, licenseUrl
@@ -2934,6 +3040,10 @@ extension CoreStream {
     /// source list showed only the add-on's short name, like "Debridio 1080p".
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let flags = try? container.nestedContainer(keyedBy: CodingKeys.self, forKey: .behaviorHints)
+        declaredType = try? container.decode(String.self, forKey: .type)
+        indicatesLive = [CodingKeys.live, .isLive, .is_live, .scheduled, .isScheduled, .is_scheduled, .hasScheduledVideos, .has_scheduled_videos]
+            .contains { (try? container.decode(Bool.self, forKey: $0)) == true || (try? flags?.decode(Bool.self, forKey: $0)) == true }
         if let notice = Self.archiveNotice(container, ordinal: decoder.codingPath.last?.intValue ?? 0) {
             archive = notice
             name = notice.name

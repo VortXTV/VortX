@@ -32,40 +32,55 @@ val LiveGuideChannel.legacyKey: String? get() = if (legacyAllowed) LiveChannelKe
 /** Keep the original metadata object for playback, even when two providers list the same channel ID. */
 class LiveStationBoard internal constructor(
     catalogs: List<Catalog>, internal val layouts: Map<String, LiveChannelLayout>, omittedVisibility: Boolean,
+    internal val locks: LiveLockRules = LiveLockRules(),
     internal val choices: LiveStationChoices = LiveStationChoices(), private val absentNumbers: Set<Int> = emptySet(),
     internal val searchProjection: Boolean = false, internal val viewerScope: String? = null,
+    published: LiveLockRules? = null,
 ) {
     constructor(catalogs: List<Catalog>) : this(catalogs, emptyMap(), false)
     internal constructor(catalogs: List<Catalog>, layouts: Map<String, LiveChannelLayout>) : this(catalogs, layouts, false)
 
     data class Listing(val channel: LiveGuideChannel, val item: MetaItem)
-    data class Rail(val id: String, val title: String, val items: List<Listing>, val source: String? = null)
+    data class Rail(
+        val id: String, val title: String, val items: List<Listing>, val source: String? = null,
+        internal val incomplete: Boolean = false,
+    )
 
     // Resolve provider collisions, schedule vetoes and number claims before applying display choices.
     internal val allChannels = LiveGuidePolicy.channels(catalogs) { base, id ->
         layouts.isEmpty() || base.isEmpty() || layouts[guideDigest(base)]?.groupHidden(guideDigest(id)) != true
     }.let { rows -> if (searchProjection) rows.map { it.copy(legacyAllowed = false) } else rows }
     internal val playlists: Map<String, List<Rail>>
+    internal val lockSources: List<String>
+    internal val incompleteLocks: Boolean
     val channels: List<LiveGuideChannel>
     val rows: List<Rail>
     val byKey: Map<String, Listing>
-    private val filtering = omittedVisibility || layouts.values.any { it.filtersVisibility }
+    private val filtering = locks.protected || omittedVisibility || layouts.values.any { it.filtersVisibility }
 
     init {
         val byStation = allChannels.associateBy { Triple(it.addonBase, it.type, it.id) }
-        val groups = catalogs.groupBy { it.id to LiveGuidePolicy.listingBase(it) }.map { (key, matches) ->
+        val raw = catalogs.groupBy { it.id to LiveGuidePolicy.listingBase(it) }.map { (key, matches) ->
             val (id, base) = key
             val items = matches.asSequence().flatMap { it.items }.map { item ->
                 val station = byStation.getValue(Triple(base.orEmpty(), item.type.id, item.id))
                 // A shared station can have a different name or logo in a hidden group.
                 val logo = item.logo ?: item.poster
-                val channel = if (station.name == item.name && station.logo == logo) station
-                    else station.copy(name = item.name, logo = logo)
+                val channel = if (station.name == item.name && station.logo == logo && !locks.protected) station
+                    else station.copy(name = item.name, logo = logo, legacyAllowed = station.legacyAllowed && !locks.protected)
                 Listing(channel, item)
             }.distinctBy { it.channel.key }.toList()
             val groupKey = if (base == null) "unassigned." + guideDigest(id) else guideDigest(id)
-            Rail(groupKey, matches.first().title, items, base?.let(::guideDigest))
+            Rail(groupKey, matches.first().title, items, base?.let(::guideDigest),
+                matches.any { it.pageLoading || it.hasNextPage || it.pagePrompt != null })
         }
+        lockSources = (raw.mapNotNull { it.source } + locks.playlists.keys).distinct()
+        // The Live tab can omit films that connect two station aliases. Its own projection
+        // can narrow the full Home publication but must never widen it.
+        val projection = locks.onBoard(catalogs).visible(raw)
+        val admitted = published?.visible(projection.rows)
+        val groups = admitted?.rows ?: projection.rows
+        incompleteLocks = projection.incomplete || admitted?.incomplete == true
         playlists = groups.filter { it.source != null }.groupBy { checkNotNull(it.source) }
         rows = arrangedLiveRows(groups, playlists, layouts)
         val index = mutableMapOf<String, Listing>()
@@ -73,7 +88,7 @@ class LiveStationBoard internal constructor(
             for (group in rows) for (listing in group.items) {
                 val channel = listing.channel
                 if (index.putIfAbsent(channel.key, listing) != null) continue
-                channel.legacyKey?.let { index.putIfAbsent(it, listing) }
+                if (!locks.protected) channel.legacyKey?.let { index.putIfAbsent(it, listing) }
                 add(channel)
             }
         }
@@ -128,7 +143,7 @@ class LiveStationBoard internal constructor(
     internal fun visibleNumbers(
         defaults: LiveChannelNumbers.Lineup, confirmed: Map<String, Int>? = null,
     ): LiveChannelNumbers.Lineup {
-        if (!searchProjection && layouts.isEmpty() && absentNumbers.isEmpty()) return defaults
+        if (!filtering && !searchProjection && layouts.isEmpty() && absentNumbers.isEmpty()) return defaults
         // Keep the unmodified default reservations on disk. Removing an override restores them.
         val manual = layouts.values.flatMap { layout ->
             layout.stationNumbers.map { (station, number) -> "station.$station" to number }
@@ -607,6 +622,10 @@ class LiveTVPreferences(
     // Session-only witness for Search. Never persist, share between viewers, or retain provider data.
     private class ConfirmedNumbers(val scope: String, val revision: Long, val byKey: Map<String, Int>)
     @Volatile private var confirmedNumbers: ConfirmedNumbers? = null
+
+    private var publishedLocks: ((ContinueWatchingOwner) -> LiveLockRules)? = null
+    internal var liveLocks: LiveLockStore? = null
+        private set
     private var assignments: Map<String, Int>? = null
     private val mutableState = MutableStateFlow(load(profileId, nowMs))
     val state: StateFlow<State> = mutableState.asStateFlow()
@@ -768,6 +787,8 @@ class LiveTVPreferences(
         catalogs: List<Catalog>, expected: State, publisher: ContinueWatchingOwner,
         searchProjection: Boolean = false, current: () -> Boolean,
     ): LiveStationBoard? = stationRead {
+        val revision = liveLocks?.changes?.value
+        val locks = liveLocks?.read(publisher.accountSlot)
         val prefix = viewerLayoutPrefix(expected, publisher)
         val layouts = mutableMapOf<String, LiveChannelLayout>()
         val present = mutableSetOf<String>()
@@ -793,8 +814,11 @@ class LiveTVPreferences(
         }
         val choices = stationChoices(expected, publisher, current) ?: return@stationRead null
         if (!current() || !layoutCurrent(expected, publisher)) return@stationRead null
-        val board = LiveStationBoard(catalogs, layouts, omittedVisibility, choices, absentNumbers, searchProjection, prefix)
-        board.takeIf { current() && layoutCurrent(expected, publisher) }
+        val board = LiveStationBoard(catalogs, layouts, omittedVisibility,
+            locks?.rules ?: LiveLockRules(), choices, absentNumbers, searchProjection, prefix,
+            if (locks?.rules?.protected == true) publishedLocks?.invoke(publisher) else null)
+        board.takeIf { current() && layoutCurrent(expected, publisher) &&
+            liveLocks?.read(publisher.accountSlot) === locks && liveLocks?.changes?.value === revision }
     }
 
     internal fun channelLayout(
@@ -1138,6 +1162,13 @@ class LiveTVPreferences(
             instance ?: run {
                 val store = ProfileStore.sharedOrNull()
                 LiveTVPreferences(SharedPreferencesLiveTVStorage(context), store?.activeProfileId ?: DEFAULT_PROFILE).also { prefs ->
+                    (context.applicationContext as? com.vortx.android.VortXApplication)?.let { app ->
+                        prefs.liveLocks = app.liveLocks
+                        prefs.publishedLocks = { viewer ->
+                            (app.catalogRepository as? com.vortx.android.engine.NativeCatalogRepository)
+                                ?.livePolicy(viewer) ?: LiveLockRules.denied
+                        }
+                    }
                     store?.addSwitchListener { prefs.bind(store.activeProfileId) }
                     instance = prefs
                 }

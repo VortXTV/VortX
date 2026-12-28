@@ -778,23 +778,26 @@ internal class PlaybackBingeAudioPreference {
         private set
 
     private var role = PlaybackAudioIntent.Role.MAIN
+    private var selectedVariant: String? = null
     private var unverifiedSelection = false
 
     fun select(value: String?, role: PlaybackAudioIntent.Role = PlaybackAudioIntent.Role.MAIN) {
         language = com.vortx.android.player.playbackAudioLanguage(value)
         this.role = role
+        selectedVariant = com.vortx.android.player.RegionalTrackLanguage.parse(value)?.takeIf { it.base == language && it.tag != language }?.tag
         unverifiedSelection = language == null
         revision++
     }
 
     fun inherited(verifiedLanguage: String): PlaybackAudioIntent? =
         if (unverifiedSelection || language != null && language != verifiedLanguage) null
-        else PlaybackAudioIntent(verifiedLanguage, role)
+        else PlaybackAudioIntent(verifiedLanguage, role, selectedVariant)
 
     fun reset() {
         unverifiedSelection = false
         language = null
         role = PlaybackAudioIntent.Role.MAIN
+        selectedVariant = null
         revision++
     }
 
@@ -849,6 +852,7 @@ class DetailViewModel(
     val routeType: MediaType get() = type
     internal val choosingDownloadSource: Boolean get() = continueWatchingAdmission?.peerTarget != null
     private var continueChoiceConsumed = false
+    @Volatile private var titleWithdrawn = false
 
     internal fun takeContinueSourceChoice(detail: MetaDetail, selected: String?): Boolean {
         if (continueWatchingAdmission?.sourceChoice == null || continueChoiceConsumed ||
@@ -1720,6 +1724,25 @@ class DetailViewModel(
     /// to run on every tick; it only replaces [_meta] once the initial load (below) has already
     /// succeeded, so it can never race ahead of or clobber the first load.
     init {
+        if (liveStation == null && repo is NativeCatalogRepository) repo.onLiveProtectionChanged(viewModelScope) {
+            val detail = (_meta.value as? UiState.Success)?.data ?: return@onLiveProtectionChanged
+            val policy = repo.livePolicy(repo.continueWatchingOwner())
+            if (policy.allowsGeneral(detail)) {
+                val relations = policy.generalRelations(detail.relations)
+                if (relations.size != detail.relations.size) _meta.value = UiState.Success(detail.copy(relations = relations))
+                return@onLiveProtectionChanged
+            }
+            titleWithdrawn = true
+            profileReloadJob?.cancel()
+            sourceLoadJob?.cancel()
+            invalidateWarmNextSource()
+            abandonPlaybackRoute()
+            sourceRequestFence.invalidate(sourceSticky.currentProfileId())
+            sourcesReady = false
+            _streams.value = UiState.Loading
+            _meta.value = UiState.Loading
+            _metaUnavailable.value = true
+        }
         viewModelScope.launch {
             repo.ctxUpdates().collect { clearRandomEpisodePick() }
         }
@@ -1921,7 +1944,7 @@ class DetailViewModel(
         loadMetaOnce(initialProfile)?.let { return publishMeta(it) }
         if (sourceSticky.currentProfileId() != initialProfile) return null
 
-        if (liveStation != null || seriesMix != null) {
+        if (liveStation != null || seriesMix != null || !canRecoverTitle()) {
             _metaUnavailable.value = true
             return null
         }
@@ -1937,8 +1960,7 @@ class DetailViewModel(
                 metaId = recovered
                 loadMetaOnce(initialProfile)?.let { return publishMeta(it) }
                 if (sourceSticky.currentProfileId() != initialProfile) return null
-                // Recovered to a `tt` but Cinemeta still has no meta: a placeholder keeps hero + sources.
-                return publishMeta(placeholderMeta())
+                if (canRecoverTitle()) return publishMeta(placeholderMeta())
             }
         }
         _metaUnavailable.value = true
@@ -2000,6 +2022,8 @@ class DetailViewModel(
         }
     }
 
+    private fun canRecoverTitle() = !titleWithdrawn && (repo !is NativeCatalogRepository || repo.generalTitleAllowed(type, metaId))
+
     /// A minimal placeholder meta for the current [metaId] (a `tt`): a hero + the standard metahub backdrop/
     /// logo, named from the tapped card ([routeName]) so a meta-less title still reads as itself.
     private fun placeholderMeta(): MetaDetail =
@@ -2009,6 +2033,7 @@ class DetailViewModel(
     /// the ORIGINAL route id again (not the previously-recovered one), and re-run the load. Mirrors Apple
     /// `retryMeta`.
     fun retryMeta() {
+        titleWithdrawn = false
         offlineSeasonBoundaryFence.invalidate()
         offlineSeasonBoundaryRefresh?.cancel()
         clearRandomEpisodePick()
@@ -2128,6 +2153,10 @@ class DetailViewModel(
                 }
                 val accepted = movieOpening.collect(META_WATCHDOG_MS, preview) { detail, updates ->
                     if (!current()) return@collect
+                    if (detail == null && !canRecoverTitle()) {
+                        _metaUnavailable.value = true
+                        return@collect
+                    }
                     publishMeta(detail ?: placeholderMeta())
                     // This batch is already running. Servers activated during metadata
                     // loading join the next refresh without repeating this add-on lookup.
@@ -2306,6 +2335,7 @@ class DetailViewModel(
     }
 
     private fun rebuildForProfile(profileId: String) {
+        titleWithdrawn = false
         _releaseOrder.value = false
         clearRandomEpisodePick()
         resetPlaybackAudioIntent(refreshRanking = false)
@@ -3340,6 +3370,7 @@ class DetailViewModel(
         val ref = if (manualEpisode == null) currentMediaRef() else null
         val skipIdentity = (_meta.value as? UiState.Success)?.data?.skipIdentity(metaId, type, request.targetId, episode)
         val advisories = (_meta.value as? UiState.Success)?.data?.contentAdvisories
+        val trackFacts = (_meta.value as? UiState.Success)?.data?.takeIf { it.id == metaId && it.type == type }?.trackFacts
         playbackResolveJob?.cancel()
         // Capture, rather than re-read a nullable guard: retiring a random intent must never turn
         // a late resolver into an ordinary, unguarded one.
@@ -3422,6 +3453,7 @@ class DetailViewModel(
                             mediaRef = ref,
                             skipIdentity = skipIdentity,
                             contentAdvisories = advisories,
+                            trackFacts = trackFacts,
                             watchPartyVideoId = episode?.id ?: id,
                             expectedDurationMs = expectedRuntimeMs(),
                             posterUrl = nowPlayingPoster(episode),
@@ -3481,6 +3513,7 @@ class DetailViewModel(
         val ref = if (manualDetail == null) currentMediaRef() else null
         val skipIdentity = (_meta.value as? UiState.Success)?.data?.skipIdentity(metaId, type, request.targetId, episode)
         val advisories = (_meta.value as? UiState.Success)?.data?.contentAdvisories
+        val trackFacts = (_meta.value as? UiState.Success)?.data?.takeIf { it.id == metaId && it.type == type }?.trackFacts
         val playAdmission = providerPlayAdmission(!automatic && switchIsCurrent != null, actionOwner) {
             manualSelectionCurrent() && switchIsCurrent?.invoke() == true && sourceSwitchCommitGate.isValid() &&
                 sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
@@ -3507,6 +3540,7 @@ class DetailViewModel(
                     mediaRef = ref,
                     skipIdentity = skipIdentity,
                     contentAdvisories = advisories,
+                    trackFacts = trackFacts,
                     watchPartyVideoId = episode?.id ?: id,
                     expectedDurationMs = expectedRuntimeMs(),
                     posterUrl = nowPlayingPoster(episode),
@@ -3732,6 +3766,7 @@ class DetailViewModel(
                         mediaRef = mediaRef,
                         skipIdentity = detail.skipIdentity(metaId, type, target.id, target),
                         contentAdvisories = detail.contentAdvisories,
+                        trackFacts = detail.trackFacts,
                         watchPartyVideoId = target.id,
                         expectedDurationMs = expectedRuntimeMs(),
                         posterUrl = nowPlayingPoster(target),
@@ -3806,6 +3841,7 @@ class DetailViewModel(
                 mediaRef = buildMediaRef(type, id, target, detail.name, detail.releaseInfo?.take(4)?.toIntOrNull()),
                 skipIdentity = detail.skipIdentity(metaId, type, target.id, target),
                 contentAdvisories = detail.contentAdvisories,
+                trackFacts = detail.trackFacts,
                 watchPartyVideoId = target.id,
                 expectedDurationMs = expectedRuntimeMs(), posterUrl = nowPlayingPoster(target),
                 isLive = isLivePlayback(), episodeTitle = target.title.takeIf { it.isNotBlank() },
@@ -4187,6 +4223,7 @@ class DetailViewModel(
         val episode = currentModelEpisode()
         val skipIdentity = (_meta.value as? UiState.Success)?.data?.skipIdentity(metaId, type, request.targetId, episode)
         val advisories = (_meta.value as? UiState.Success)?.data?.contentAdvisories
+        val trackFacts = (_meta.value as? UiState.Success)?.data?.takeIf { it.id == metaId && it.type == type }?.trackFacts
         val actionOwner = debridKeys.ownerToken()
         val classWrite = if (type == MediaType.SERIES) sourceSticky.capture(id) else null
         playbackResolveJob?.cancel()
@@ -4225,6 +4262,7 @@ class DetailViewModel(
                             mediaRef = ref,
                             skipIdentity = skipIdentity,
                             contentAdvisories = advisories,
+                            trackFacts = trackFacts,
                             watchPartyVideoId = episode?.id ?: id,
                             expectedDurationMs = expectedRuntimeMs(),
                             posterUrl = nowPlayingPoster(episode),
@@ -4288,6 +4326,7 @@ class DetailViewModel(
     }
 
     fun isRouteAdmissionCurrent(): Boolean {
+        if (titleWithdrawn) return false
         if (liveStation != null && !liveStation.current(repo.continueWatchingOwner(), type, metaId)) return false
         if (continueWatchingAdmission?.isCurrent() == false) return false
         val peer = continueWatchingAdmission?.peerTarget ?: return true
@@ -4786,7 +4825,7 @@ class DetailViewModel(
 
     /** Semantic audio intent only; local engine track ids never cross episode boundaries. */
     fun notePlaybackAudioIntent(intent: PlaybackAudioIntent) {
-        playbackAudioPreference.select(intent.language, intent.role)
+        playbackAudioPreference.select(intent.variant ?: intent.language, intent.role)
         invalidateWarmNextSource()
         refreshPlaybackAudioRanking()
     }

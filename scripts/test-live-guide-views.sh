@@ -16,6 +16,17 @@ trap 'rm -rf "$dir"' EXIT
           /^struct CoreLink: /,/^}/p; /^struct CoreVideo: /,/^}/p; /^struct EPGSchedule /,/^}/p;
           /^extension Array where Element == CoreVideo /,/^}/p; /^extension ISO8601DateFormatter /,/^}/p' \
     app/SourcesShared/CoreModels.swift
+  sed -n '/^struct CoreBoardRow:/,/^}/p; /^struct CoreCatalogPage:/,/^}/p; /^struct CoreResourceRequest:/,/^}/p;
+          /^struct CoreResourcePath:/,/^}/p; /^enum CoreLoadable</,/^}/p; /^struct CoreSearchSuggestion:/,/^}/p;
+          /^struct CoreDiscover: Decodable/,/^struct CoreLibraryRequest: Codable/{p;};
+          /^struct CoreLibraryRequest: Codable/,/^}/ { /^struct CoreLibraryRequest: Codable/!p; }' app/SourcesShared/CoreModels.swift
+  sed -n '/^struct CoreCWItem: /,/^}/p; /^struct CoreLibState: /,/^}/p' app/SourcesShared/CoreModels.swift
+  sed -n '/^struct CoreStream: /,/^}/p; /^extension CoreStream {/,/^}/p; /^struct CoreStreamBehaviorHints: /,/^}/p; /^struct CoreProxyHeaders: /,/^}/p;
+          /^struct CoreStreamSourceGroup: /,/^}/p' app/SourcesShared/CoreModels.swift
+  printf '%s\n' 'enum EpisodePlaybackIdentity {'
+  sed -n '/    static func playableTorrentFileIndex(/,/^    }/p; /    static func usesSeriesLifecycle(/,/^    }/p' app/SourcesShared/CoreModels.swift
+  printf '%s\n' '}'
+  sed -n '/^enum StremioServer {/,$p' app/Tests/ProviderResourceHostStubs.swift | sed '/^final class CommunityStreamGateway:/,/^}/d'
   sed -n '/^indirect enum VortxJSON/,/^}/p' app/SourcesShared/VortxResourceBridge.swift
   sed -n '/^enum VortxNativeError/,/^}/p' app/SourcesShared/VortxNativeRuntime.swift
   printf '%s\n' 'enum VortxNativeHostPreferences {'
@@ -38,6 +49,7 @@ SWIFT
 shared=(
   "$dir/support.swift" app/Tests/ForYouViewStubs.swift app/Tests/NetworkShareViewStubs.swift app/Tests/LiveGuideViewStubs.swift
   app/Tests/LiveViewStubs.swift app/SourcesShared/ValueChangeObservation.swift
+  app/SourcesShared/UsenetStreamValidation.swift app/SourcesShared/LiveStationLocks.swift
   app/SourcesShared/LiveStationAlternatives.swift app/SourcesShared/ProfileAddonPreferences.swift app/SourcesShared/TabBarPrefs.swift
   app/SourcesShared/ReceiverURLPolicy.swift app/SourcesShared/AirPlayVideoPolicy.swift
   app/SourcesShared/LiveResponsePermissions.swift
@@ -206,6 +218,38 @@ check(phonePlayer.includes('onValueChange(of: liveAlternativeExpired)') && tvPla
       'retired actions close the picker and keyboard and remote focus can leave search');
 const bridge = read('app/SourcesShared/CoreBridge.swift');
 const ios = read('app/SourcesiOS/iOSDetailView.swift');
+const locks = read('app/SourcesShared/LiveStationLocks.swift');
+const manager = read('app/SourcesShared/LiveChannelManagement.swift');
+const repair = slice(manager, 'struct LiveStationRepairButton', 'struct LiveChannelManagementButton');
+check(repair.includes('!LiveStationPrivacy.settingsLocked') &&
+      /repair\(selected, current: \{[^}]*!LiveStationPrivacy.settingsLocked/.test(repair),
+      'an old repair confirmation cannot reset channel settings while Main has locked them');
+check(tv.includes('onChange(of: LiveStationAccess().catalogue?.id)') && tv.includes('access.accepts(item.channel)') &&
+      tv.includes('focusModel.resetFocus(); seed()'),
+      'same-rail membership changes revoke a focused station and its pending backdrop');
+check(bridge.includes('search.items.visibleSearch(') && bridge.includes('self.refreshLiveProtection(boardRefresh: true)') &&
+      bridge.includes('stationViewer?.isCurrentViewer') && locks.includes('item.listingProvider'),
+      'published searches keep provider ownership until filtering and replacements recheck stored rows');
+
+check(read('app/SourcesShared/HomeGenreView.swift').includes('excludingUnboundLive(') &&
+      bridge.includes('LiveStationPrivacy.permitsLookup(') && bridge.includes('stationInventory.excludingUnboundLive('),
+      'cached genre pages, fresh direct requests and Home board refreshes use the restriction');
+const tvTitles = read('app/SourcesTV/DetailView.swift');
+const shelfWriter = read('app/SourcesTV/TopShelfSnapshotWriter.swift');
+check(slice(ios, 'private func playTrailer(', '\n    }').includes('stationRevision == LiveStationPrivacy.shared.revision') &&
+      slice(tvTitles, 'private func ownsTrailerAction(', '\n    }').includes('stationRevision == LiveStationPrivacy.shared.revision') &&
+      slice(tvTitles, 'private func playTrailerStream(', '\n    }').includes('stationRevision == LiveStationPrivacy.shared.revision'),
+      'delayed title and source trailers cannot revive an earlier station permission');
+check(slice(ios, 'private func playMovie(', '\n    }').includes('stationRevision == LiveStationPrivacy.shared.revision') &&
+      slice(ios, 'private func playStream(', '\n    }').includes('stationRevision == LiveStationPrivacy.shared.revision') &&
+      slice(ios, 'private func play(\n', '\n    }').includes('stationRevision == LiveStationPrivacy.shared.revision') &&
+      slice(tvTitles, 'private func playBestResolving(', '\n    }').includes('stationRevision == LiveStationPrivacy.shared.revision') &&
+      slice(tvTitles, 'private func playResolving(', '\n    }').includes('stationRevision == LiveStationPrivacy.shared.revision'),
+      'source and Watch callbacks cannot revive an earlier station permission');
+check(slice(shelfWriter, 'static func publishCurrent()', '\n    }').includes('rows.excludingUnboundLive(LiveStationPrivacy.membership'),
+      'all system shelf selections apply known denials before warming');
+check(bridge.includes('stationSearch.items.visibleSearch(membership)') && bridge.includes('searchPublication.accepts(stationSearch.token)'),
+      'a retained search rechecks both providers before choosing a newly permitted peer');
 const livePlay = slice(ios, 'private func playLiveStream(', '\n    }');
 check(ios.includes('playLiveStream(stream, url: url, sourceOrigin: origin, enginePreference: preference)') &&
       livePlay.includes('SourceOrigin.current(for: stream, clicked: clicked, groups: sourceList.groups)') &&
@@ -224,6 +268,8 @@ check(grid.includes('access.accepts(channel)') && grid.includes('selection.wrapp
       'overlapping and explicitly linked stations pin the exact live provider, including delayed source actions');
 for (const file of ['app/SourcesiOS/iOSDetailView.swift', 'app/SourcesTV/DetailView.swift']) {
   const source = read(file);
+  check((source.match(/LiveStationPrivacy\.permitsDetail\(/g) || []).length >= 2,
+        file + ' protects the whole detail screen and delayed play or handoff');
   check(source.includes('liveChannelPage?.isCurrent != false') &&
         source.includes('core.metaDetails?.selected?.liveProvider == liveChannelPage?.provider') &&
         source.includes('liveProvider: liveChannelPage?.provider') &&

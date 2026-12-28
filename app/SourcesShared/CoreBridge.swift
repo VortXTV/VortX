@@ -538,7 +538,7 @@ final class CoreBridge: ObservableObject {
               let preview = Self.nativeLegacyDecode(CoreCWPreview.self, value: receipt.values[field]),
               facade.acceptsChange(receipt, field: field), facade.topShelfProjection == nil,
               nativePlaybackBinding(target)?.0 === facade else { return nil }
-        return preview.items
+        return preview.items.excludingUnboundLive(LiveStationPrivacy.membership, always: true)
     }
 
     /// If the merge committed but publication failed, clear immediately. The
@@ -788,6 +788,28 @@ final class CoreBridge: ObservableObject {
         return nativePlaybackBinding(target)?.0 === facade && facade.registryBinding == registry
     }
 
+    /// This admits a challenge, never an edit. Check the live, acknowledged owner
+    /// record, including restrictions that are absent from the display profile.
+    @MainActor func canChallengeLiveOwner(_ target: PlaybackMutationTarget) -> Bool {
+        let profiles = ProfileStore.shared
+        let sync = VortXSyncManager.shared
+        guard !enginePublicationBlocked, !profiles.needsPicker, !ProfileStore.activeIsKids(),
+              profiles.nativeProfileError == nil, profiles.pickerPresentation().pinChallenge == nil,
+              sync.isSignedIn, sync.accountRestoreState == .ready, !sync.accountSignInAgainRequired,
+              let profile = profiles.active, case .native(let binding?) = target,
+              case .account(let id) = binding.credential.scope, profile.id == binding.profileID,
+              sync.account?.id == id.uuidString.lowercased(),
+              profiles.nativePreferenceProjectionMatches(target),
+              let (facade, _) = nativePlaybackBinding(target), let registry = facade.registryBinding,
+              registry.profileID == profile.id.uuidString, registry.scope.account == binding.credential.namespace,
+              let snapshot = facade.profileSnapshot(), snapshot.generation == binding.accountGeneration,
+              snapshot.host["scope"] == .string(registry.scope.account),
+              snapshot.host["ownerProfileId"] == .string(registry.scope.ownerProfileID),
+              UnrestrictedProfileAccess.permitsLivePINChallenge(profile, state: snapshot.state, host: snapshot.host)
+        else { return false }
+        return nativePlaybackBinding(target)?.0 === facade && facade.registryBinding == registry
+    }
+
     /// Account ownership alone does not prove add-on ownership. A secondary with an independent
     /// account can still use Main's installations, which this shortcut must never reorder.
     @MainActor func nativeAddonOrderGeneration(for profile: UserProfile, requirePublishedOrder: Bool = true) -> UUID? {
@@ -818,6 +840,14 @@ final class CoreBridge: ObservableObject {
     struct NativeAddonEditTarget {
         let viewer: NativeNavigationTarget
         let generation: UUID
+
+        // Only the Main IPTV sheet supplies this check. A retained editor or an
+        // installation submitted while unlocked must observe a later lock.
+        var liveSettingsApproval: (@MainActor () -> Bool)?
+        var liveRemovalCompletion: (@MainActor () -> Bool)?
+        @MainActor var permitsLiveSettings: Bool {
+            liveSettingsApproval?() ?? !LiveStationPrivacy.settingsLocked
+        }
     }
 
     @MainActor func captureNativeAddonEditTarget(requirePublishedOrder: Bool = true) -> NativeAddonEditTarget? {
@@ -862,6 +892,7 @@ final class CoreBridge: ObservableObject {
 
     @MainActor private func dispatchNativeRemoval(_ descriptor: CoreDescriptor, target: NativeAddonEditTarget) -> Bool {
         guard !descriptor.isProtected, nativeAddonEditTargetIsCurrent(target),
+              !LiveStationPrivacy.isLive(descriptor) || target.permitsLiveSettings,
               let raw = rawAddonsByUrl[descriptor.transportUrl] else { return false }
         return dispatchCtx(["action": addonMutationAction("UninstallAddon", local: "UninstallAddonLocal"),
                             "args": raw, "expectedRegistry": target.generation.uuidString])
@@ -1962,10 +1993,13 @@ final class CoreBridge: ObservableObject {
         // Legacy nonmetadata slots intentionally retain their existing semantics.
         // Check after EACH setter/callout, not just after the pending-M clear.
         continueWatching = []; guard owns() else { return nil }
+        stationViewer = nil
+        stationInventory = []
         boardRows = []; guard owns() else { return nil }
         library = nil; guard owns() else { return nil }
         discover = nil; guard owns() else { return nil }
         searchPageOptions = []
+        stationSearch = nil
         searchResults = []; guard owns() else { return nil }
         searchSuggestions = []; guard owns() else { return nil }
         searchIsLoading = false; guard owns() else { return nil }
@@ -1990,6 +2024,10 @@ final class CoreBridge: ObservableObject {
     /// Decoded screen state, refreshed on the main queue as the engine emits field changes.
     @Published private(set) var continueWatching: [CoreCWItem] = []
     @Published private(set) var boardRows: [CoreBoardRow] = []
+    // Retain the authorised native inventory separately from provider-free Home rows.
+    // Only the Live projection and its Main PIN editor read channel membership.
+    private var stationInventory: [CoreBoardRow] = []
+    @MainActor private var stationViewer: LiveStationAccess?
     #if os(tvOS)
     @MainActor private var shelfCatalogBoard: NativeShelfCatalogBoard?
     #endif
@@ -2749,6 +2787,12 @@ final class CoreBridge: ObservableObject {
             }
             if editing { action["expectedRegistry"] = target.generation.uuidString }
         }
+        let liveSource = LiveStationPrivacy.isLive(manifest, address: identity) ||
+            replacingDescriptor.map(LiveStationPrivacy.isLive) == true ||
+            addonsForManagement.contains { $0.transportUrl == identity && LiveStationPrivacy.isLive($0) }
+        if liveSource, target?.permitsLiveSettings != true {
+            return .failed(retryable: false, message: String(localized: "Live source changes are locked. Open Live TV settings in Main."))
+        }
         let clearTombstoneBeforeDispatch: (() -> Void)? = {
             guard !self.usesNativeProfileState else { return }
             AddonTombstones.forget(identityURL.absoluteString)
@@ -3428,6 +3472,8 @@ final class CoreBridge: ObservableObject {
             guard owns() else { return }
             self.continueWatching = []; guard owns() else { return }
             self.homeCatalogueIndex = nil; self.homeCatalogueOwner = nil; self.homeCatalogueWindowActive = false
+            self.stationViewer = nil
+            self.stationInventory = []
             self.boardRows = []; guard owns() else { return }
             self.discover = nil; guard owns() else { return }
             self.library = nil; guard owns() else { return }
@@ -3852,6 +3898,7 @@ final class CoreBridge: ObservableObject {
     private var searchLoaded = false
     @MainActor private var searchPageOptions: [VortxNativeCoreFacade.SearchPageOption] = []
     private let searchPublication = CoreSearchPublicationFence()
+    @MainActor private var stationSearch: (token: UUID, viewer: LiveStationAccess, items: [CoreMeta])?
     private struct SearchQueryEnvelope: Decodable {
         struct Selection: Decodable { let extra: [[String]]? }
         let selected: Selection?
@@ -3879,6 +3926,7 @@ final class CoreBridge: ObservableObject {
         searchLoaded = false
         searchPageOptions = []
         _ = searchPublication.prepare("")
+        stationSearch = nil
         searchResults = []
         searchSuggestions = []
         searchIsLoading = false
@@ -3929,6 +3977,7 @@ final class CoreBridge: ObservableObject {
         dispatch(action: ["action": "Unload"], field: "search")
         let clear: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self, self.searchPublication.accepts(prepared.token) else { return }
+            self.stationSearch = nil
             self.searchResults = []; self.searchSuggestions = []
             self.searchIsLoading = trimmed.count >= 2
         }
@@ -3992,6 +4041,7 @@ final class CoreBridge: ObservableObject {
             dispatch(action: ["action": "Unload"], field: "search")
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.searchPublication.accepts(token) else { return }
+                self.stationSearch = nil
                 self.searchResults = []
             }
             return
@@ -4141,7 +4191,24 @@ final class CoreBridge: ObservableObject {
     @MainActor
     func streamGroups() -> [CoreStreamSourceGroup] {
         guard let details = metaDetails else { return [] }
-        return assembleStreamGroups(details, streamId: nil) + indexerGroups(for: details, streamID: nil)
+        return admittedStreamGroups(details, streamID: nil)
+    }
+
+    @MainActor private func admittedStreamGroups(_ details: CoreMetaDetails, streamID: String?) -> [CoreStreamSourceGroup] {
+        let groups = assembleStreamGroups(details, streamId: streamID) + indexerGroups(for: details, streamID: streamID)
+        guard LiveStationPrivacy.restrictsListings else { return groups }
+        if let selected = details.selected, LiveTypes.contains(selected.metaPath.type) || selected.liveProvider != nil {
+            guard let provider = selected.liveProvider, LiveTypes.contains(selected.metaPath.type),
+                  LiveStationPrivacy.permitsLookup(type: selected.metaPath.type, id: selected.metaPath.id, provider: provider)
+            else { return [] }
+            return groups.filter { LiveGuideChannel.digest($0.id) == provider }
+        }
+        guard details.meta?.indicatesLive != true else { return [] }
+        let membership = LiveStationPrivacy.membership
+        if let metadata = details.meta, let base = details.selectedEpisodeProvider,
+           !membership.permitsMetadata(metadata, from: base) { return [] }
+        return groups.excludingUnboundLive(membership,
+            id: streamID ?? details.selected?.streamPath?.id ?? details.selectedMetaID, titleID: details.selectedMetaID)
     }
 
     /// Management rows may be waiting for a just-replaced inventory to publish.
@@ -4337,7 +4404,7 @@ final class CoreBridge: ObservableObject {
     @MainActor
     func streamGroups(forStreamId streamId: String) -> [CoreStreamSourceGroup] {
         guard let details = metaDetails else { return [] }
-        return assembleStreamGroups(details, streamId: streamId) + indexerGroups(for: details, streamID: streamId)
+        return admittedStreamGroups(details, streamID: streamId)
     }
 
     /// Stream-addon load progress for one stream/episode id (see `streamLoadProgress`).
@@ -5102,7 +5169,7 @@ final class CoreBridge: ObservableObject {
                   CredentialScopeRegistry.shared.isCurrent(credentialCapture) else { return }
             // The kernel has already selected the live title/episode and applied its tombstones.
             // Legacy owner floors/history unions must not resurrect superseded native rows.
-            self.continueWatching = preview
+            self.continueWatching = preview.excludingUnboundLive(LiveStationPrivacy.membership)
             if recordsHistoryReceipt, decodedPreview != nil {
                 self.recordAcceptedHistoryReceipt(
                     fields: ["continue_watching_preview"],
@@ -6858,7 +6925,7 @@ final class CoreBridge: ObservableObject {
     }
 
     /// Cheap query lookup from the original Sendable value. The actual search board parse,
-    /// per-catalog loading walk and result deduplication remain in the detached worker.
+    /// per-catalog loading walk and provider attribution remain in the detached worker.
     private static func nativeLegacySearchQuery(_ receipt: VortxNativeCoreFacade.ChangeReceipt) -> String? {
         for entry in receipt.values["search"]?["selected"]?["extra"]?.array ?? [] {
             guard let pair = entry.array, pair.count == 2, pair[0] == .string("search"),
@@ -7019,11 +7086,16 @@ final class CoreBridge: ObservableObject {
                     return content.isLoading
                 }
             }
-            var seen = Set<[String]>()
-            var unique: [CoreMeta] = []
-            for item in catalogs.flatMap({ $0 }).compactMap({ $0.content?.ready }).flatMap({ $0 })
-                where seen.insert(item.catalogIdentity).inserted { unique.append(item) }
-            search = .init(isLoading: isLoading, items: unique)
+            var items: [CoreMeta] = []
+            for page in catalogs.joined() {
+                guard let ready = page.content?.ready else { continue }
+                let provider = LiveGuideChannel.digest(page.request.base)
+                for var item in ready {
+                    item.listingProvider = provider
+                    items.append(item)
+                }
+            }
+            search = .init(isLoading: isLoading, items: items)
         }
         let local = work.fields.contains("local_search")
             ? nativeLegacyDecode(CoreLocalSearchState.self, value: values["local_search"]) : nil
@@ -7051,7 +7123,7 @@ final class CoreBridge: ObservableObject {
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "discover"),
            next.shouldPublish(over: discoverPublishedFingerprint, work: work, pageInFlight: discoverPageInFlight) {
             discoverPublishedFingerprint = next.fingerprint
-            discover = next.value
+            discover = next.value?.excludingUnboundLive(LiveStationPrivacy.membership)
             if nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "discover"),
                next.value?.isLoadingPage != true { discoverPageInFlight = false }
             if nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "discover"),
@@ -7074,11 +7146,14 @@ final class CoreBridge: ObservableObject {
             searchIsLoading = search.isLoading
             if nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "search"),
                searchPublication.accepts(searchToken),
-               !search.isLoading || !search.items.isEmpty { searchResults = search.items }
+               !search.isLoading || !search.items.isEmpty {
+                stationSearch = (searchToken, LiveStationAccess(), search.items)
+                searchResults = search.items.visibleSearch(LiveStationPrivacy.membership)
+            }
         }
         if work.fields.contains("local_search"),
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "local_search") {
-            searchSuggestions = sample.suggestions
+            searchSuggestions = sample.suggestions.excludingUnboundLive(LiveStationPrivacy.membership)
         }
     }
 
@@ -7123,7 +7198,7 @@ final class CoreBridge: ObservableObject {
         if fields.contains("library"),
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "library"),
            CredentialScopeRegistry.shared.isCurrent(origin.credential) {
-            library = value
+            library = value?.excludingUnboundLive(LiveStationPrivacy.membership)
             if value != nil,
                nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "library"),
                CredentialScopeRegistry.shared.isCurrent(origin.credential) {
@@ -7140,7 +7215,7 @@ final class CoreBridge: ObservableObject {
             let isLatest = cwGeneration == continueWatchingRebuildGeneration
             continueWatchingRebuildLock.unlock()
             if isLatest {
-                continueWatching = preview?.items ?? []
+                continueWatching = preview?.items.excludingUnboundLive(LiveStationPrivacy.membership) ?? []
                 continueWatchingRebuildLock.lock()
                 let stillLatest = cwGeneration == continueWatchingRebuildGeneration
                 continueWatchingRebuildLock.unlock()
@@ -7197,7 +7272,12 @@ final class CoreBridge: ObservableObject {
             // The synchronous publisher first announces the old board. Never pair it with the new grant.
             self.shelfCatalogBoard = nil
             #endif
-            self.boardRows = sample.rows
+            self.stationViewer = LiveStationAccess()
+            self.stationInventory = sample.rows
+            self.boardRows = sample.rows.excludingUnboundLive(LiveStationPrivacy.membership)
+            guard self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "board"),
+                  self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "ctx") else { return }
+            self.refreshLiveProtection(boardRefresh: true)
             guard self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "board"),
                   self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "ctx") else { return }
             self.homeReleaseBoard = sample.releaseBoard
@@ -7252,6 +7332,7 @@ final class CoreBridge: ObservableObject {
             var row = CoreBoardRow(id: key, title: titles[key] ?? request.path.id,
                                    type: request.path.type, items: items, engineIndex: engineIndex)
             row.pageGeneration = catalog.last?.pageGeneration
+            row.pageIncomplete = catalog.contains { $0.content?.ready == nil }
             if case .err = catalog.last?.content { row.pageFailed = true }
             rows.append(row)
         }
@@ -7381,6 +7462,7 @@ final class CoreBridge: ObservableObject {
             var row = CoreBoardRow(id: key, title: titles[key] ?? request.path.id,
                                    type: request.path.type, items: items, engineIndex: engineIndex)
             row.pageGeneration = catalog.last?.pageGeneration
+            row.pageIncomplete = catalog.contains { $0.content?.ready == nil }
             if case .err = catalog.last?.content { row.pageFailed = true }
             rows.append(row)
         }
@@ -7405,7 +7487,9 @@ final class CoreBridge: ObservableObject {
     /// catalog manager never lists a ghost entry for an add-on the user uninstalled (#121).
     @MainActor
     var allCatalogs: [CatalogInfo] {
-        installedCatalogs(includeTombstoned: false, includeDisabled: false)
+        let restricted = LiveStationPrivacy.restrictsListings || LiveStationPrivacy.settingsLocked
+        return installedCatalogs(includeTombstoned: false, includeDisabled: false)
+            .excludingUnboundLive(restricted, type: \.type)
     }
 
     /// Normalized transport URLs of engine-ctx add-ons the user REMOVED (durable `AddonTombstones`)
@@ -7454,17 +7538,66 @@ final class CoreBridge: ObservableObject {
         let rows = buildBoardRows()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.publicationStillCurrent(publicationToken) else { return }
-            self.boardRows = rows
+            self.stationViewer = LiveStationAccess()
+            self.stationInventory = rows
+            self.boardRows = rows.excludingUnboundLive(LiveStationPrivacy.membership)
+            guard self.publicationStillCurrent(publicationToken) else { return }
+            self.refreshLiveProtection(boardRefresh: true)
             self.refreshHomeCatalogueDemand()
         }
     }
 
-    /// The Home board rows whose content type is Live TV (tv / channel / events), for the Live
-    /// surface. Derived from the already-published `boardRows`, so it tracks the engine's catalog
-    /// state live without a second decode and stays correct as add-ons are installed/removed.
+    /// Raw membership is needed to detect duplicate stations across protected groups.
+    /// UI, guide and playback must resolve selections through LiveStationAccess.
     @MainActor
     var liveBoardRows: [CoreBoardRow] {
-        boardRows.filter { LiveTypes.contains($0.type) }
+        guard stationViewer?.isCurrentViewer == true else { return [] }
+        return stationInventory.filter { LiveTypes.contains($0.type) }
+    }
+
+    /// Invalidate already-published, unbound content synchronously. A subscriber can
+    /// switch profiles during any setter, so never replay the previous viewer's rows.
+    @MainActor func refreshLiveProtection(boardRefresh: Bool = false) {
+        let target = PlaybackMutationTarget.capture(core: self)
+        let revision = LiveTVPreferences.shared.layoutRevision
+        func current() -> Bool {
+            target.stillOwnsCurrentContext(core: self) && revision == LiveTVPreferences.shared.layoutRevision
+        }
+        let membership = LiveStationPrivacy.membership
+        guard current() else { return }
+        let changed = LiveStationPrivacy.shared.publish(membership)
+        guard current() else { return }
+        if !boardRefresh { boardRows = stationInventory.excludingUnboundLive(membership) }
+        guard current(), !boardRefresh || changed else { return }
+        discoverPublishedFingerprint = nil
+        #if os(tvOS)
+        defer {
+            if current() { TopShelfSnapshotWriter.publishCurrent() }
+        }
+        #endif
+        if let stationSearch, stationSearch.viewer.isCurrentViewer, searchPublication.accepts(stationSearch.token) {
+            searchResults = stationSearch.items.visibleSearch(membership)
+        } else if membership.restricted {
+            searchResults = searchResults.excludingUnboundLive(membership)
+        }
+        guard current(), membership.restricted else { return }
+        discover = discover?.excludingUnboundLive(membership)
+        guard current() else { return }
+        searchSuggestions = searchSuggestions.excludingUnboundLive(membership)
+        guard current() else { return }
+        library = library?.excludingUnboundLive(membership)
+        guard current() else { return }
+        continueWatching = continueWatching.excludingUnboundLive(membership)
+        guard current() else { return }
+        if let details = metaDetails, let selection = details.selected {
+            if LiveTypes.contains(selection.metaPath.type) {
+                if !boardRefresh || !LiveStationPrivacy.permitsLookup(type: selection.metaPath.type,
+                    id: selection.metaPath.id, provider: selection.liveProvider) { unloadMeta() }
+            } else if Self.protectedMetadata(details, membership: membership) != details {
+                // Retire the old frame and its outstanding source callbacks together.
+                unloadMeta()
+            }
+        }
     }
 
     #if os(tvOS)
@@ -8703,6 +8836,7 @@ extension CoreBridge {
     @MainActor
     private func loadDirectMetadata(type: String, id: String, streamType: String?, streamId: String?,
                                     liveProvider: String?, guessStream: Bool) -> NativeMetadataHostRequest? {
+        guard LiveStationPrivacy.permitsLookup(type: type, id: id, provider: liveProvider) else { return nil }
         let action = Self.nativeDirectMetadataLoadAction(type: type, id: id, streamType: streamType,
             streamID: streamId, liveProvider: liveProvider, guessStream: guessStream)
         guard let entry = prepareNativeMetadataDirectEntry(action: action) else { return nil }
@@ -8774,6 +8908,7 @@ extension CoreBridge {
     @MainActor
     func refindSources(type: String, id: String, streamType: String? = nil, streamId: String? = nil,
                        liveProvider: String? = nil) {
+        guard LiveStationPrivacy.permitsLookup(type: type, id: id, provider: liveProvider) else { return }
         let action: VortxJSON = .object(["action": .string("Unload")])
         guard let entry = prepareNativeMetadataDirectEntry(action: action) else { return }
         appleCWMetaRefreshRequest = nil
@@ -9199,6 +9334,13 @@ extension CoreBridge {
         if kind == .libraryOverlay { ownedMetadataOverlayTask = task }
         else { ownedMetadataTask = task }
     }
+    private static func protectedMetadata(_ details: CoreMetaDetails, membership: LiveStationMembership) -> CoreMetaDetails {
+        guard membership.restricted, details.selected?.liveProvider == nil,
+              !LiveTypes.contains(details.selected?.metaPath.type ?? "") else { return details }
+        return details.onDemandProjection(withholds: { membership.withholds($0, from: $1) },
+                                          permitsMetadata: { membership.permitsMetadata($0, from: $1) })
+    }
+
     @MainActor private func publishOwnedMetadata(_ sample: NativeMetadataSample,
         operation: NativeMetadataOperation) {
         let owns: @MainActor @Sendable () -> Bool = { self.nativeMetadataOperationIsCurrent(operation) }
@@ -9213,13 +9355,15 @@ extension CoreBridge {
                 isCurrent: owns, finalAdmission: sourceAdmission)
             return // no sources/status/epoch/phase settlement from a library marker
         }
-        let details = sample.details
+        let privacy = LiveStationPrivacy.shared.revision
+        let details = sample.details.map { Self.protectedMetadata($0, membership: LiveStationPrivacy.membership) }
         // One immutable frame commits metadata, ready-set epoch and normalized
         // same-buffer status BEFORE any fanout, under original source F admission.
         // This cannot lose an epoch if native B retires A during its later fanout.
         guard commitOwnedMetadataFrame(details: details, status: sample.status,
-            expectedProposal: proposal.metadata, isCurrent: owns,
+            expectedProposal: proposal.metadata, isCurrent: { owns() && privacy == LiveStationPrivacy.shared.revision },
             finalAdmission: sourceAdmission), owns() else { return }
+        guard privacy == LiveStationPrivacy.shared.revision else { return }
         ownedStreamReuse = sample.reuse
         // Ordinary same-route Load deliberately invalidates indexers but may keep
         // a decoded-equivalent ready presentation. Its seed must relaunch the

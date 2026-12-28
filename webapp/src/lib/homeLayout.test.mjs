@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import "./auth-adoption.fixtures.mjs";
+import { Storage } from "./auth-adoption.fixtures.mjs";
+
+globalThis.localStorage = new Storage();
 const { isBingeCat, importXperience, readLayout } = await import("./homeLayout.ts");
 const { catalogKey } = await import("./homeChoices.ts");
 

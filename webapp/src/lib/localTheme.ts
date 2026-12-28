@@ -1,3 +1,4 @@
+import { observeBrowsePower } from "./browsePresentation";
 import { applyColours, applySettings, onSettingsChange } from "./settings";
 import {
   adjustUntil, contrastRatio, hexColor, parseHexColor, TEXT_CONTRAST_FLOOR, THEME_FORMAT, THEME_INKS,
@@ -94,6 +95,7 @@ export function localThemeEditor() {
 /** Overlay device-only colours after boot, profile hydration and ordinary settings writes.
  *  Never send an imported palette through the settings listeners or profile look sync. */
 export function initLocalTheme(): void {
+  observeBrowsePower(document.documentElement);
   const overlay = () => {
     const colors = localThemeEditor()?.saved();
     if (colors) show(colors);

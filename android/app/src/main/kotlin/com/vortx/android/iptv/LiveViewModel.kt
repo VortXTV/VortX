@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vortx.android.data.AddonManagementSnapshot
 import com.vortx.android.data.CatalogRepository
+import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.data.HomeUpdate
 import com.vortx.android.model.MetaItem
@@ -43,6 +44,7 @@ class LiveViewModel internal constructor(
     private val repo: CatalogRepository,
     private val scopeOverride: CoroutineScope? = null,
     internal val searchProjection: Boolean = false,
+    private val liveLocks: LiveLockStore? = (repo as? NativeCatalogRepository)?.liveLocks,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow<UiState<List<Catalog>>>(UiState.Loading)
@@ -68,14 +70,22 @@ class LiveViewModel internal constructor(
         val epoch = PlaybackOwnerEpoch.capture() ?: return null
         val board = state.value as? UiState.Success ?: return null
         val owner = boardOwner.value ?: return null
-        val channel = LiveGuidePolicy.channels(board.data).singleOrNull {
+        val locks = liveLocks?.read(owner.accountSlot)
+        val protected = locks?.rules?.protected == true
+        val visible = if (protected) LiveStationBoard(board.data, emptyMap(), false, checkNotNull(locks).rules,
+            published = (repo as? NativeCatalogRepository)?.livePolicy(owner)) else null
+        if (visible != null && visible.rows.none { row -> row.items.any { it.item === item } }) return null
+        val channel = (visible?.channels ?: LiveGuidePolicy.channels(board.data)).singleOrNull {
             it.id == item.id && it.type == item.type.id && (key == null || it.key == key)
         } ?: return null
-        val onBoard = { boardOwner.value == owner && state.value === board && PlaybackOwnerEpoch.isCurrent(epoch) }
+        val source = if (protected) guideDigest(channel.addonBase) else null
+        val onBoard = { boardOwner.value == owner && state.value === board && PlaybackOwnerEpoch.isCurrent(epoch) &&
+            liveLocks?.read(owner.accountSlot) === locks && (source == null || repo !is NativeCatalogRepository ||
+                repo.livePolicy(owner).allowsStation(source, channel.id)) }
         // Search can exclude other installations with the same ID. Its reduced inventory
         // cannot prove an unqualified key is unique or widen the provider set.
         val station = LiveStationSelection(owner, if (searchProjection) channel.copy(legacyAllowed = false) else channel,
-            onBoard = onBoard)
+            exact = protected, onBoard = onBoard)
         if (board.data.none { row -> station.belongsTo(row) && row.items.any { it === item } } ||
             repo.continueWatchingOwner() != owner || !onBoard()) return null
         return LiveChannelVisit(this, owner, generation, item, board, station) {
@@ -101,7 +111,8 @@ class LiveViewModel internal constructor(
         board: LiveStationBoard, expected: UiState.Success<List<Catalog>>, publisher: ContinueWatchingOwner,
         current: () -> Boolean,
     ): Pair<AddonManagementSnapshot, LiveBackupIndex>? {
-        fun valid() = current() && isCurrentBoard(expected, publisher, publisher.profileId)
+        fun valid() = current() && isCurrentBoard(expected, publisher, publisher.profileId) &&
+            (liveLocks == null || liveLocks.read(publisher.accountSlot).rules === board.locks)
         if (!valid()) return null
         val snapshot = repo.addonManagementSnapshot().getOrNull() ?: return null
         currentCoroutineContext().ensureActive()
@@ -130,6 +141,8 @@ class LiveViewModel internal constructor(
 
     internal fun admitsChannel(visit: LiveChannelVisit, item: MetaItem): Boolean {
         if (visit.vm !== this || !visit.current()) return false
+        if (item !== visit.item && liveLocks?.read(visit.owner.accountSlot)?.rules?.protected == true &&
+            channelVisit(item, visit.generation) == null) return false
         val row = visit.board.data.firstOrNull { catalog ->
             (item !== visit.item || visit.station.belongsTo(catalog)) && catalog.items.any { it === item }
         } ?: return false
@@ -181,7 +194,7 @@ class LiveViewModel internal constructor(
                 delay(EMPTY_TIMEOUT_MS)
                 if (_state.value is UiState.Loading) _state.value = UiState.Success(emptyList())
             }
-            repo.homeUpdates()
+            ((repo as? NativeCatalogRepository)?.liveBoardUpdates() ?: repo.homeUpdates())
                 .catch { error ->
                     _state.value = UiState.Error(error.message ?: "Couldn't load Live TV. Check your connection and try again.")
                 }
@@ -196,7 +209,11 @@ class LiveViewModel internal constructor(
                     // sign-out clear), so reaching here means the board has content to classify.
                     val reduced = reducer.reduce(update) ?: return@collect
                     val liveRows = (reduced as UiState.Success).data.filter(::isLiveRow)
-                    publisher.value = update.owner.takeIf { liveRows.isNotEmpty() && it.profileId == update.profileId }
+                    // Keep Main's editor reachable if the last protected source has disappeared.
+                    publisher.value = update.owner.takeIf {
+                        it.profileId == update.profileId && (liveRows.isNotEmpty() || boardFullyLoaded &&
+                            it.principal.startsWith("account.") && liveLocks?.read(it.accountSlot)?.rules?.protected == true)
+                    }
                     when {
                         liveRows.isNotEmpty() -> _state.value = UiState.Success(liveRows)
                         // Empty live set is a real, settled answer only once the WHOLE board has loaded

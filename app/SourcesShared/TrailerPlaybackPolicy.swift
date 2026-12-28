@@ -10,6 +10,14 @@ struct TrailerBackdropMovingKey: PreferenceKey {
     }
 }
 
+struct TrailerExpandedKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        let child = nextValue()
+        value = value || child
+    }
+}
+
 struct TrailerBackdropPlayingKey: PreferenceKey {
     static let defaultValue = false
     static func reduce(value: inout Bool, nextValue: () -> Bool) {

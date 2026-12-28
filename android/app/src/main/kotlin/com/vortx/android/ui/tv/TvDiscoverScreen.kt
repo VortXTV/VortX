@@ -92,6 +92,7 @@ fun TvDiscoverScreen(
     val successData = (state as? UiState.Success<DiscoverResult>)?.data
     val tools = rememberDiscoverTools(viewModel, successData, tv = true, onItem)
     val shownItems = tools.shown
+    val previewFocus = remember(tools.query, successData?.owner) { TvPreviewFocus() }
     var focusedItem by remember(tools.query, successData?.owner) { mutableStateOf<MetaItem?>(null) }
     val heroItem = focusedItem?.takeIf { it in shownItems } ?: shownItems.firstOrNull()
     val enriched = if (tools.localOnly) heroItem else rememberEnrichedHeroItem(heroItem)
@@ -133,7 +134,8 @@ fun TvDiscoverScreen(
         false
     }) {
         TvAmbientHero(enriched, modifier = Modifier.fillMaxWidth().height(heroHeight),
-            trailerVisible = !tools.dialogOpen && !tools.localOnly)
+            previewFocus = previewFocus,
+            trailerVisible = !tools.dialogOpen && !tools.localOnly && !discoverGridState.isScrollInProgress)
         TvDiscoverFilters(
             filters = filters,
             advancedFilterCount = tools.query.activeCount,
@@ -185,6 +187,7 @@ fun TvDiscoverScreen(
                 }) {
                     TvPosterCard(
                         item = item,
+                        modifier = Modifier.previewFocus(previewFocus, item),
                         onClick = {
                             if (viewModel.acceptsDiscoverItem(s.data, item, tools.query)) {
                                 viewModel.rememberGridReturn(item)

@@ -90,7 +90,8 @@ internal fun rememberLiveBoard(
     catalogs: List<Catalog>, live: LiveTVPreferences, expected: LiveTVPreferences.State,
     publisher: ContinueWatchingOwner, current: () -> Boolean, searchProjection: Boolean = false,
 ): LiveStationBoard? {
-    val result = remember(catalogs, live, publisher, expected.binding, expected.layoutRevision, searchProjection) {
+    val protection = live.liveLocks?.changes?.collectAsStateWithLifecycle()?.value
+    val result = remember(catalogs, live, publisher, expected.binding, expected.layoutRevision, searchProjection, protection) {
         mutableStateOf<LiveStationBoard?>(null)
     }
     LaunchedEffect(result) {
@@ -99,7 +100,7 @@ internal fun rememberLiveBoard(
         }
         if (current() && live.layoutCurrent(expected, publisher)) result.value = board ?: unreadableLiveBoard
     }
-    return result.value
+    return result.value.takeIf { live.liveLocks?.changes?.value === protection && current() }
 }
 
 /** The app's Live TV memory, which follows the active profile. */
@@ -167,8 +168,10 @@ internal fun rememberLiveGuideLoader(
     channels: List<LiveGuideChannel>, live: LiveTVPreferences, state: LiveTVPreferences.State,
 ): LiveGuideLoader = androidx.compose.runtime.key(channels, live, state.binding) {
     val scope = rememberCoroutineScope()
-    remember {
-        LiveGuideLoader(scope, current = { live.isCurrent(state) }, onLoaded = { channel, programmes ->
+    val boardCurrent = LocalLiveBoardCurrent.current
+    val board = LocalLiveStationBoard.current
+    remember(board) {
+        LiveGuideLoader(scope, current = { live.isCurrent(state) && (board == null || boardCurrent()) }, onLoaded = { channel, programmes ->
             live.reconcile(state, channel, programmes)
         })
     }

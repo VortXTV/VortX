@@ -52,7 +52,7 @@ struct LiveStationCatalogue {
     /// its reminder saved and dormant until the viewer can see the exact listing again.
     func allowsReminder(_ key: String) -> Bool {
         !visible.hiddenKeys.contains(key) &&
-            (visible.byKey[key] != nil || !layouts.values.contains(where: \.filtersVisibility))
+            (visible.byKey[key] != nil || (!visible.requiresProvider && !layouts.values.contains(where: \.filtersVisibility)))
     }
 
     /// Only substitute the presentation text. Watch and Dismiss need the saved value unchanged.
@@ -133,8 +133,28 @@ struct LiveStationCatalogue {
         guard lhs.count == rhs.count else { return false }
         return zip(lhs, rhs).allSatisfy { a, b in
             a.id.utf8.elementsEqual(b.id.utf8) && a.title == b.title &&
-                a.type == b.type && sameBuffer(a.items, b.items)
+                a.type == b.type && a.engineIndex == b.engineIndex && a.pageGeneration == b.pageGeneration && a.pageFailed == b.pageFailed &&
+                a.pageIncomplete == b.pageIncomplete && sameBuffer(a.items, b.items)
         }
+    }
+
+    /// Before PIN approval the chooser receives no playlist names or membership.
+    func lockChoices(_ access: LiveStationAccess) -> [String] {
+        guard access.canBrowseGuide, let policy = LiveStationPrivacy.current else { return [] }
+        let installed = CoreBridge.shared.addons.map { LiveGuideChannel.digest($0.transportUrl) }
+        let rows = access.catalogue != nil ? Set(raw?.rows.map(\.playlist) ?? []) : []
+        return policy.editorSources(available: installed.filter(rows.contains))
+    }
+
+    func lockEditor(_ challenge: LivePINRequest, playlist: String) -> LiveStationCatalogue.Playlist? {
+        guard challenge.permits(.playlist(playlist)) else { return nil }
+        let groups = raw?.rows.filter { $0.playlist == playlist } ?? []
+        if LiveStationAccess().catalogue != nil, !groups.isEmpty, Set(groups.map(\.id)).count == groups.count,
+           let addon = CoreBridge.shared.addons.first(where: { LiveGuideChannel.digest($0.transportUrl) == playlist }) {
+            return .init(id: playlist, name: addon.manifest.name, groups: groups, declared: [])
+        }
+        guard challenge.previous?.playlists[playlist] != nil else { return nil }
+        return .init(id: playlist, name: String(localized: "Unavailable playlist"), groups: [], declared: [])
     }
 
     func catalogue(_ access: LiveStationAccess) -> LiveStationCatalogue? {
@@ -179,8 +199,17 @@ struct LiveStationCatalogue {
                 groupRepair = scope
             }
         }
-        let visible = raw.applying(layouts, groups: groups, unavailable: blocked)
-        let snapshot = LiveStationCatalogue(complete: raw, visible: visible, layouts: layouts,
+        let policy = LiveStationPrivacy.current
+        var pageable = Set<String>()
+        if let policy, policy.playlists.values.contains(where: { !$0.groups.isEmpty }) {
+            for row in source where CoreBridge.shared.canLoadHomeWatchPage(row) {
+                pageable.insert("rail." + LiveGuideChannel.digest(row.id))
+            }
+        }
+        let permitted = raw.protected(by: policy, pageable: pageable, unavailable: blocked,
+                                      installed: addons, previous: LiveStationPrivacy.shared.previous)
+        let visible = permitted.applying(layouts, groups: groups, unavailable: blocked)
+        let snapshot = LiveStationCatalogue(complete: permitted, visible: visible, layouts: layouts,
                                              revision: live.layoutRevision, unavailable: blocked, groupRepair: groupRepair)
         guard access.isCurrent, canEdit == access.allowsAlternatives else { return nil }
         installed = addons
@@ -301,7 +330,7 @@ private struct LiveChannelEditRequest: Identifiable {
 
     @MainActor func permits(_ playlist: String) -> Bool {
         let core = CoreBridge.shared
-        return access.canBrowseGuide && access.allowsAlternatives &&
+        return !LiveStationPrivacy.settingsLocked && access.canBrowseGuide && access.allowsAlternatives &&
             core.addons.contains { LiveGuideChannel.digest($0.transportUrl) == playlist } &&
             core.liveBoardRows.contains { LiveGuideChannel.digest(LiveGuideChannel.base(of: $0)) == playlist }
     }
@@ -330,14 +359,14 @@ struct LiveStationRepairButton: View {
 
     var body: some View {
         let access = LiveStationAccess()
-        if access.allowsAlternatives, let scope = damaged(in: access) {
+        if !LiveStationPrivacy.settingsLocked, access.allowsAlternatives, let scope = damaged(in: access) {
             Button("Reset unreadable channel settings") { target = scope }
                 .buttonStyle(ChipButtonStyle(selected: false))
                 .confirmationDialog("Reset unreadable channel settings?", isPresented: Binding(
                     get: { target != nil }, set: { if !$0 { target = nil } }
                 ), titleVisibility: .visible, presenting: target) { selected in
                     Button("Reset", role: .destructive) {
-                        failed = !LiveTVPreferences.shared.repair(selected, current: { access.allowsAlternatives })
+                        failed = !LiveTVPreferences.shared.repair(selected, current: { !LiveStationPrivacy.settingsLocked && access.allowsAlternatives })
                     }
                     Button("Cancel", role: .cancel) {}
                 } message: { _ in
@@ -356,10 +385,11 @@ struct LiveChannelManagementButton: View {
 
     var body: some View {
         let access = LiveStationAccess()
-        if access.canBrowseGuide && access.allowsAlternatives {
+        if access.canBrowseGuide { LiveStationLockButton() }
+        if access.canBrowseGuide && access.allowsAlternatives && !LiveStationPrivacy.settingsLocked {
             if let scope = access.catalogue?.groupRepair { LiveStationRepairButton(group: scope) }
             Button {
-                guard access.canBrowseGuide, access.allowsAlternatives, let catalogue = access.catalogue else { unavailable = true; return }
+                guard !LiveStationPrivacy.settingsLocked, access.canBrowseGuide, access.allowsAlternatives, let catalogue = access.catalogue else { unavailable = true; return }
                 let playlists = catalogue.playlists
                 guard !playlists.isEmpty else { unavailable = true; return }
                 editing = LiveChannelEditRequest(access: access, catalogue: catalogue, playlists: playlists,

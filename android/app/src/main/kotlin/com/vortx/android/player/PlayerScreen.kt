@@ -143,6 +143,7 @@ import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferencesStore
+import com.vortx.android.model.forTitle
 import com.vortx.android.moat.MoatConsent
 import com.vortx.android.player.audio.AudioRoute
 import com.vortx.android.player.audio.AudioRouteMonitor
@@ -2029,12 +2030,14 @@ fun PlayerScreen(
     // The results list in the chrome's subtitle sheet under the embedded tracks; picking one mounts
     // it on the live engine. Each engine selects the exact requested file; the UI never guesses
     // identity from inventory count/order, which can change when unrelated sidecars finish.
-    val trackPreferences = remember(playbackSessionKey) {
-        TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context)).current
+    val trackSetup = remember(playbackSessionKey) {
+        val store = TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context))
+        store.current to store.matchAudioSub
     }
-    val matchAudioSub = remember(playbackSessionKey) {
-        TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context)).matchAudioSub
+    val titleTracks = remember(playbackSessionKey, playerState.audioTracks) {
+        trackSetup.first.forTitle(currentPlayable, trackSetup.second, playerState.audioTracks)
     }
+    val (trackPreferences, matchAudioSub) = titleTracks
     val preferAddonSubtitles = remember(playbackSessionKey) { TrackPreferencesStore(context).prefersAddonSubtitles }
     // Per-series subtitle memory (Apple SeriesSubtitleMemory): the next episode follows the viewer's last explicit
     // On/Off for this show. Series only; a movie keeps the global policy.
@@ -2129,24 +2132,30 @@ fun PlayerScreen(
         }
     }
     fun selectPrimarySubtitle(id: Int?, admit: () -> Boolean = { true }) {
-        if (id != null && id >= 0 && isSeasonCaptionKey(engine.mountedSubtitleKey(id))) return
+        val track = id?.takeIf { it >= 0 }?.let { picked ->
+            if (picked == engine.secondarySubtitleId || isSeasonCaptionKey(engine.mountedSubtitleKey(picked))) return
+            playerState.subtitleTracks.singleOrNull { it.id == picked }?.takeIf {
+                engine.state.value.subtitleTracks.singleOrNull { row -> row.id == picked } == it
+            } ?: return
+        }
         cancelAutomaticPoolSelection()
         cancelAddonSubtitlePreparation()
         showControls()
         trackSelectionPhases = trackSelectionPhases.holdSubtitle().copy(
             subtitleChoice = TrackChoice(id ?: TrackSelector.SUBTITLE_OFF, R.string.track_reason_manual))
-        val track = id?.takeIf { it >= 0 }?.let { picked -> playerState.subtitleTracks.firstOrNull { it.id == picked } }
-        rememberSeriesSubtitle(track?.lang, if (id == null || id < 0) null else com.vortx.android.sources.SeriesSubtitleChoice.Kind.EMBEDDED,
+        rememberSeriesSubtitle(track?.regionalLanguage()?.tag, if (id == null || id < 0) null else com.vortx.android.sources.SeriesSubtitleChoice.Kind.EMBEDDED,
             forced = track?.let { it.forced || it.title.lowercase().contains("forced") } ?: false)
         if (track == null) {
             engine.selectSubtitleTrack(id)
             mountShownSubtitleTiming(null)
             return
         }
-        mountShownSubtitleTiming(track, admit) { engine.selectSubtitleTrack(id) }
+        mountShownSubtitleTiming(track, { admit() && engine.state.value.subtitleTracks.singleOrNull { it.id == id } == track &&
+            id != engine.secondarySubtitleId }) { engine.selectSubtitleTrack(id) }
     }
     fun selectPlaybackAudio(id: Int) {
-        val track = engine.state.value.audioTracks.firstOrNull { it.id == id } ?: return
+        val track = engine.state.value.audioTracks.singleOrNull { it.id == id } ?: return
+        if (playerState.audioTracks.singleOrNull { it.id == id } != track) return
         showControls()
         if (sourceSwitchState.pendingSwitch?.automatic == true) {
             sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)
@@ -2706,7 +2715,7 @@ fun PlayerScreen(
                     val attached = StreamSubtitleChoices.inventory(sourceSwitchState, installed,
                         context.getString(com.vortx.android.R.string.track_tag_forced))
                     val found = TrackSelector.keepingPreferredSubtitleLanguages(attached, store.subtitlesOnlyPreferred,
-                        store.current.subtitleLanguages, AddonSubtitle::lang)
+                        trackPreferences.subtitleLanguages, AddonSubtitle::lang)
                     admitLookup { streamSubtitles = found; true }
                 }
                 if (sources.isEmpty()) return@LaunchedEffect
@@ -2718,7 +2727,7 @@ fun PlayerScreen(
                         val found = TrackSelector.keepingPreferredSubtitleLanguages(
                             items = rows,
                             enabled = store.subtitlesOnlyPreferred,
-                            preferredLanguages = store.current.subtitleLanguages,
+                            preferredLanguages = trackPreferences.subtitleLanguages,
                             language = AddonSubtitle::lang,
                         )
                         admitLookup {
@@ -2743,14 +2752,12 @@ fun PlayerScreen(
             }
         }
         // Preference-driven auto track selection (the Android port of Apple TrackSelector). Audio and subtitle
-        // inventories can arrive independently, so each type gets one default decision once *its own*
-        // selectable inventory appears. A viewer's manual or external subtitle pick holds that type until this
-        // loaded engine is replaced; a late inventory must not clobber manual Off or a selected add-on track.
-        // Read once per load alongside the preferences: when ON, the auto audio pick follows the subtitle chain
-        // (Apple `matchAudioSub`). Separate from [trackPreferences] because it is not part of the value struct.
+        // inventories can arrive independently. Recheck changed formats, preserving manual and external choices.
         LaunchedEffect(playbackSessionKey, engine, playerState.audioTracks, playerState.subtitleTracks, trackSelectionPhases) {
             val audioTracks = latestState.audioTracks
             val subtitleTracks = latestState.subtitleTracks
+            if (engine.state.value.audioTracks != audioTracks || engine.state.value.subtitleTracks != subtitleTracks) return@LaunchedEffect
+            trackSelectionPhases = trackSelectionPhases.observing(audioTracks, subtitleTracks)
             val match = TrackSelector.suppressFullCaptions(audioTracks, trackPreferences)
             var retireAutomaticCaption = false
             if (match != null && subtitleSeriesKey?.let(seriesSubtitleMemory::choice) == null) {
@@ -2852,19 +2859,16 @@ fun PlayerScreen(
             val original = engine.captureSubtitleSelection() ?: return@LaunchedEffect
             val sub = if (useRanking) {
                 val settings = TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context))
-                fun stillPreferred() = settings.current == trackPreferences && settings.matchAudioSub == matchAudioSub &&
+                fun stillPreferred() = settings.current.forTitle(currentPlayable, settings.matchAudioSub, latestState.audioTracks) == titleTracks &&
                     settings.prefersAddonSubtitles == preferAddonSubtitles
                 if (!stillPreferred() || !admitCaptionAction { engine.isSubtitleSelectionCurrent(original) }) return@LaunchedEffect
                 val before = latestState
-                val (fallback, chosen) = withContext(Dispatchers.Default) {
+                val chosen = withContext(Dispatchers.Default) {
                     if (installation != null) {
-                        val match = AutomaticCaptionChoice.rememberedForced(inventory, installation, subtitleSeriesKey,
-                            trackPreferences.rejectTerms) ?: return@withContext null
-                        return@withContext match to match
+                        return@withContext AutomaticCaptionChoice.rememberedForced(inventory, installation, subtitleSeriesKey,
+                            trackPreferences.rejectTerms)
                     }
-                    val first = AutomaticCaptionChoice.firstLanguageMatch(inventory, languages) ?: return@withContext null
-                    first to AutomaticCaptionChoice.choose(inventory, first, languages, trackPreferences.preferSdh,
-                        trackPreferences.rejectTerms)
+                    AutomaticCaptionChoice.installedDialogue(inventory, languages, trackPreferences)
                 } ?: return@LaunchedEffect
                 if (!trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication)) ||
                     !stillPreferred() || !admitCaptionAction { engine.isSubtitleSelectionCurrent(original) } ||
@@ -2877,15 +2881,12 @@ fun PlayerScreen(
                     return@LaunchedEffect
                 }
                 if (RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, true)) {
-                    chosen ?: return@LaunchedEffect
+                    chosen
                 } else {
                     if (external == null) return@LaunchedEffect
-                    AutomaticCaptionChoice.choose(listOf(fallback), fallback, languages, trackPreferences.preferSdh,
-                        trackPreferences.rejectTerms) ?: return@LaunchedEffect
+                    AutomaticCaptionChoice.localDialogue(inventory, languages, trackPreferences) ?: return@LaunchedEffect
                 }
-            } else languages.asSequence().mapNotNull { language ->
-                inventory.firstOrNull { TrackSelector.matches(it.lang, language) }
-            }.firstOrNull() ?: return@LaunchedEffect
+            } else AutomaticCaptionChoice.localDialogue(inventory, languages, trackPreferences) ?: return@LaunchedEffect
             // Reserve before mounting: the engine publishes a new inventory for the sidecar, which recomposes
             // this effect. The reservation prevents a second automatic overlay for the same loaded engine.
             trackSelectionPhases = trackSelectionPhases.recordAddonSelection()
@@ -2901,12 +2902,10 @@ fun PlayerScreen(
             val languages = automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks)
                 ?: return@LaunchedEffect
             if (!trackSelectionPhases.mayAttemptPool(latestState.subtitleTracks.isNotEmpty(), addonLookupSettled,
-                    languages.any { language -> addonSubtitles.any { TrackSelector.matches(it.lang, language) } })) return@LaunchedEffect
+                    AutomaticCaptionChoice.localDialogue(addonSubtitles, languages, trackPreferences) != null)) return@LaunchedEffect
             val query = subtitlePoolQuery ?: return@LaunchedEffect
             val readEpoch = pooledPublicationEpoch?.takeIf { it == currentPoolEpoch } ?: return@LaunchedEffect
-            val sub = languages.asSequence().mapNotNull { language ->
-                pooledSubtitles.firstOrNull { it.contentKey == query.contentKey && TrackSelector.matches(it.lang, language) }
-            }.firstOrNull() ?: return@LaunchedEffect
+            val sub = AutomaticCaptionChoice.pooledDialogue(pooledSubtitles, languages, query.contentKey) ?: return@LaunchedEffect
             selectAutomaticPooledSubtitle(sub, readEpoch)
         }
 
@@ -4833,7 +4832,9 @@ fun PlayerScreen(
             primarySubtitleId = engine.primarySubtitleId,
             secondarySubtitleId = engine.secondarySubtitleId,
             onSelectSecondarySubtitle = secondary@{ id ->
-                if (id != null && id >= 0 && isSeasonCaptionKey(engine.mountedSubtitleKey(id))) return@secondary
+                if (!engine.secondarySubtitleAvailable || id != null && (id == engine.primarySubtitleId ||
+                        isSeasonCaptionKey(engine.mountedSubtitleKey(id)) ||
+                        engine.state.value.subtitleTracks != playerState.subtitleTracks)) return@secondary
                 cancelAutomaticPoolSelection()
                 cancelAddonSubtitlePreparation()
                 showControls()

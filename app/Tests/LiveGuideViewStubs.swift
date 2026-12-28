@@ -24,19 +24,10 @@ extension View {
 
 enum VortXEdgeAuth { static func sign(_ request: inout URLRequest) {} }
 
-struct CoreBoardRow: Identifiable {
-    let id: String
-    let title: String
-    let type: String
-    let items: [CoreMeta]
-    let engineIndex: Int
-}
-
 // Keep the mounted item, time ranges, date seeks and asset loading on the real platform SDK.
 struct PlayerLoadToken: Equatable {}
 struct PlaybackMeta { let type, libraryId, videoId: String }
 struct SourceOrigin { let engineBase: String? }
-struct CoreStream: Decodable, Equatable, Sendable { let url, ytId: String?; let isTorrent, isUsenet: Bool }
 struct CoreMetaDetails {
     struct Content { let ready: CoreMetaItem? }
     struct Path { let type, id, resource: String }

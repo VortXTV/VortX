@@ -126,6 +126,18 @@ private enum NativeServerAndTVAudioRecoveryTests {
             choice: .embedded(lang: "en", title: "English"), tracks: subtitleTracks, pooledChoiceAvailable: false) == .selectEmbedded(17))
         check("later audio arrival restores exact manual audio", AppleTrackRecoveryPolicy.audioAction(
             choice: manualAudio, tracks: audioTracks, automaticID: nil) == .reapply(8))
+        let regional = [MPVTrack(id: 21, type: "sub", title: "Dialogue", lang: "pt-PT", selected: false),
+                        MPVTrack(id: 37, type: "sub", title: "Dialogue", lang: "por_BR", selected: false)]
+        check("embedded recovery rematches aliases with the same region and a fresh ID",
+              AppleTrackRecoveryPolicy.subtitleAction(choice: .embedded(lang: "pob", title: "Dialogue"),
+                  tracks: regional, pooledChoiceAvailable: false) == .selectEmbedded(37))
+        check("an incompatible regional subtitle is not an exact recovery match",
+              AppleTrackRecoveryPolicy.subtitleAction(choice: .embedded(lang: "pob", title: "Dialogue"),
+                  tracks: [regional[0]], pooledChoiceAvailable: false) == .retain)
+        let mixes = regional.map { MPVTrack(id: $0.id, type: "audio", title: "Main", lang: $0.lang, selected: false) }
+        check("manual recovery distinguishes a Brazilian alias from a Portugal dub",
+              AppleTrackRecoveryPolicy.audioAction(choice: .init(language: "pob", title: "Main"),
+                  tracks: mixes, automaticID: nil) == .reapply(37))
         check("manual subtitle Off is actionable before track discovery", AppleTrackRecoveryPolicy.subtitleAction(
             choice: .off, tracks: [], pooledChoiceAvailable: false) == .applyImmediately)
         check("manual external subtitle is actionable before track discovery", AppleTrackRecoveryPolicy.subtitleAction(
@@ -188,6 +200,8 @@ private enum NativeServerAndTVAudioRecoveryTests {
         let inventory = [selectedDub, british, commentary]
         let restored = AppleTrackRecoveryPolicy.audioAction(choice: special, tracks: inventory, automaticID: british.id)
         let ticket = AppleTrackRecoveryPolicy.IssuedAudio(owner: 9, track: commentary)
+        check("a manual choice protects its load even while its row temporarily disappears",
+              ticket?.belongs(to: 9) == true && ticket?.belongs(to: 10) == false)
         check("a track-list issue survives first-frame admission while AVKit is unsettled",
               restored == .reapply(commentary.id)
                 && AppleTrackRecoveryPolicy.admissionAudio(

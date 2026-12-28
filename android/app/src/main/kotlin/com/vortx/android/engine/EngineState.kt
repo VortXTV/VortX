@@ -1,5 +1,8 @@
 package com.vortx.android.engine
 
+import com.vortx.android.iptv.liveEvidence
+import com.vortx.android.iptv.liveAliases
+import com.vortx.android.iptv.guideDigest
 import com.vortx.android.home.GroupPreview
 import com.vortx.android.home.withGroupEvidence
 import com.vortx.android.iptv.LiveGuidePolicy
@@ -99,13 +102,17 @@ internal object EngineState {
                     pageLoading = true
                 }
                 val content = page.readyArray("content") ?: continue
+                // Live entries are already bound to a playlist by the board. General cards
+                // travel separately through Search, Discover and other presentation caches.
+                val source = if (rowType?.let(LiveTypes::contains) == true) null
+                    else page.optJSONObject("request")?.optStringOrNull("base")?.let(::guideDigest)
                 for (metaIdx in 0 until content.length()) {
                     val raw = content.optJSONObject(metaIdx) ?: continue
                     // Only Discover needs a veto for a live card. On the board a station
                     // has no film limits and must retain its ordinary guide identity.
                     val evidence = if (!discover && LiveTypes.contains(raw.optString("type"))) null
                         else GroupPreview.from(raw).withinCatalogue(catalogue)
-                    val item = parseMetaPreview(raw, evidence, discover)
+                    val item = parseMetaPreview(raw, evidence, discover, source)
                     if (discover) {
                         items += item
                         continue
@@ -300,6 +307,8 @@ internal object EngineState {
             val duration = state?.optDouble("duration", 0.0) ?: 0.0
             val clockedRewind = activity != null && timeOffset == 0.0 && duration.isFinite() && duration > 0 && preferredEpisode != null
             val item = MetaItem(
+                liveEvidence = obj.liveEvidence(),
+                liveAliases = obj.liveAliases(),
                 id = obj.optString("_id").ifEmpty { obj.optString("id") },
                 type = type,
                 name = obj.optString("name"),
@@ -568,7 +577,13 @@ internal object EngineState {
         val type = MediaType.fromId(metaObj.optString("type", "movie"))
         val youtube = parseTrailerYouTubeId(metaObj)
         val cast = parseCredits(metaObj, "cast", "actors", "actor")
+        val genres = parseGenres(metaObj)
         return MetaDetail(
+            liveSource = ready.singleOrNull { it.value === metaObj }?.base?.takeIf { it.isNotBlank() }?.let(::guideDigest),
+            liveAliases = metaObj.liveAliases(),
+            liveEvidence = metaObj.liveEvidence() || metaObj.optJSONArray("videos")?.let { videos ->
+                (0 until videos.length()).any { videos.optJSONObject(it)?.liveEvidence() == true }
+            } == true,
             id = metaObj.optString("id"),
             type = type,
             name = metaObj.optString("name"),
@@ -581,7 +596,8 @@ internal object EngineState {
             // Read the rating from `links` (mirroring Apple `CoreMetaItem.imdbRating`); the engine emits
             // no top-level `imdbRating`, so the old top-level read decoded null every time.
             imdbRating = parseImdbRating(metaObj),
-            genres = parseGenres(metaObj),
+            genres = genres,
+            trackFacts = com.vortx.android.model.TrackTitleFacts.from(metaObj, genres),
             cast = cast.map { it.name },
             castCredits = cast,
             directors = parseCredits(metaObj, "director", "directors").map { it.name },
@@ -931,9 +947,12 @@ internal object EngineState {
     /// `imdbRating`/`genres` are read from `links` (the engine emits no top-level rating/genres for a
     /// preview -- category "imdb" carries the rating in its name, category "Genres" carries each genre).
     private fun parseMetaPreview(
-        obj: JSONObject, groupPreview: GroupPreview? = null, discover: Boolean = false,
+        obj: JSONObject, groupPreview: GroupPreview? = null, discover: Boolean = false, source: String? = null,
     ): MetaItem = MetaItem(
         groupPreview = groupPreview,
+        liveSource = source,
+        liveAliases = obj.liveAliases(),
+        liveEvidence = obj.liveEvidence(),
         liveScheduleDisabled = LiveTypes.contains(obj.optString("type")) && LiveGuidePolicy.scheduleDisabled(obj),
         providerNumbers = listOf(obj.opt("channelNumber"), obj.opt("tvg-chno")).mapNotNull { field ->
             when (field) {
@@ -969,6 +988,8 @@ internal object EngineState {
     private fun parseLibraryItem(obj: JSONObject): MetaItem {
         val state = obj.optJSONObject("state")
         return MetaItem(
+            liveEvidence = obj.liveEvidence(),
+            liveAliases = obj.liveAliases(),
             id = obj.optString("_id").ifEmpty { obj.optString("id") },
             type = MediaType.fromId(obj.optString("type", "movie")),
             name = obj.optString("name"),
@@ -1265,6 +1286,7 @@ internal object EngineState {
             else -> "This archive format is unsupported."
         }
         return StreamSource(id = "archive:$ordinal:$key", addon = addon, title = "${archiveKeys.getValue(key)} archive",
+            liveEvidence = obj.liveEvidence(), liveAliases = obj.liveAliases(),
             description = "Unavailable · $reason", archive = StreamSource.Archive(ordinal, member, lengths.orEmpty()))
     }
 
@@ -1327,6 +1349,7 @@ internal object EngineState {
             },
             requestHeaders = parseProxyRequestHeaders(behaviorHints),
             streamSubtitles = streamSubtitles(obj, transport, behaviorHints),
+            liveEvidence = obj.liveEvidence(), liveAliases = obj.liveAliases(),
         ).withDeclaredIndex(if (obj.opt("infoHash") is String) obj.opt("fileIdx") else null)
     }
 

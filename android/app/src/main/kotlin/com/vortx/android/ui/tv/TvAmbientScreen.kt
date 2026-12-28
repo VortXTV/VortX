@@ -51,7 +51,6 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -65,7 +64,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import coil3.compose.AsyncImage
 import com.vortx.android.R
 import com.vortx.android.ambient.AmbientFeed
 import com.vortx.android.ambient.AmbientIdleController
@@ -474,7 +472,7 @@ private data class AmbientFrame(val slide: AmbientSlide, val window: Int)
 
 @Composable
 private fun TvAmbientScreen(state: AmbientIdleState, slide: AmbientSlide) {
-    val reduced = VortXTheme.reducedMotion
+    val reduced = VortXTheme.reducedMotion || !com.vortx.android.ui.prefs.currentVisualEffects().ambientMotion
     val shown = state.shownSeconds
     // Sample wall time on the idle tick. Elapsed time drives the rotation, even across clock changes.
     val minute = System.currentTimeMillis() / 60_000L
@@ -496,7 +494,7 @@ private fun TvAmbientScreen(state: AmbientIdleState, slide: AmbientSlide) {
             .background(Color.Black)
             .semantics { contentDescription = label },
     ) {
-        Crossfade(targetState = AmbientFrame(slide, window), animationSpec = tween(1_600), label = "ambientSlide") { frame ->
+        Crossfade(targetState = AmbientFrame(slide, window), animationSpec = if (reduced) snap() else tween(1_600), label = "ambientSlide") { frame ->
             // Under Reduce Motion each picture keeps its own still position, so the move hides inside the fade.
             val held = if (reduced) AmbientIdleController.drift(frame.window * AmbientIdleController.SLIDE_SECONDS.toDouble(), true) else null
             Box(
@@ -529,7 +527,10 @@ private fun AmbientSlideArt(slide: AmbientSlide, minute: Long) {
                 ),
             )
         } else {
-            AsyncImage(model = slide.poster, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            com.vortx.android.ui.components.FallbackArtwork(
+                urls = listOf(slide.poster), contentDescription = null, modifier = Modifier.fillMaxSize(),
+                crossfade = false,
+            )
         }
         Box(
             modifier = Modifier.fillMaxSize().background(

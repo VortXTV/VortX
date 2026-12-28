@@ -19,12 +19,6 @@ extension View {
 extension CoreDescriptor.Manifest { var id: String? { nil } }
 extension CoreDescriptor { var liveAllowance: CoreMeta.LiveAllowance? { nil } }
 
-extension CoreStream {
-    var isCommunityJavaScriptProvider: Bool { false }
-    var communityPlaybackGrant: UUID? { nil }
-    var vortxProvider: String? { nil }
-    var requestHeaders: [String: String]? { nil }
-}
 enum DiagnosticsLog { static func log(_ category: String, _ text: String) {} }
 enum DebridPublicURLPolicy { static func permits(_ url: URL) -> Bool { false } }
 @MainActor final class CatalogPreferences {

@@ -112,6 +112,7 @@ fun AppearanceScreen(
             }
 
             SourceBadgeSettings(isTv)
+            if (!isTv) BrowsingEffectsSettings(tv = false)
 
             if (showProfileColors) SettingsSection(
                 title = "Background",

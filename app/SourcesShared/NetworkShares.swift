@@ -615,7 +615,7 @@ enum NetworkSharePolicy {
 
     /// Match only the current listing. Never read a sibling to break a tie or infer an unlabelled file.
     static func preferredSubtitle(_ choices: [NetworkShareSubtitle], language: String, rejected: [String],
-                                  canonical: (String) -> String) -> NetworkShareSubtitle? {
+                                  preferHearing: Bool? = nil, canonical: (String) -> String) -> NetworkShareSubtitle? {
         let requested = language.lowercased()
         guard isLanguage(requested), choices.count <= 16 else { return nil }
         let base = canonical(requested), suffix = requested.drop(while: { $0 != "-" })
@@ -625,7 +625,14 @@ enum NetworkSharePolicy {
             return suffix.isEmpty || hint.drop(while: { $0 != "-" }) == suffix
         }
         let exact = matches.filter { $0.language?.drop(while: { $0 != "-" }) == suffix }
-        let candidates = exact.isEmpty ? matches : exact
+        var candidates = exact.isEmpty ? matches : exact
+        if let preferHearing {
+            // Role is a tie-break only within a single verified variant.
+            let variants = Set(candidates.compactMap { $0.language?.drop(while: { $0 != "-" }) })
+            guard variants.count == 1 else { return nil }
+            let preferred = candidates.filter { ["sdh", "cc", "hi"].contains($0.role ?? "") == preferHearing }
+            if !preferred.isEmpty { candidates = preferred }
+        }
         return candidates.count == 1 ? candidates.first : nil
     }
 

@@ -1,3 +1,4 @@
+import { LIVE_LOCKS_KEY } from "../lib/liveLocks";
 import { addonOrder, affectsAddonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
 import { catalogRefs, catalogPages, supportsResource, type CatalogRef } from "../lib/addon";
@@ -19,6 +20,8 @@ import { bindHomeReleases } from "./homeReleases";
 import { isBingeCat } from "../lib/homeLayout";
 import { dashboardShell } from "./catalogDashboard";
 import { personaliseBoard } from "./homePersonalisation";
+import { browseArtwork, catalogueArtwork } from "../lib/browsePresentation";
+import { getSettings } from "../lib/settings";
 import { previewFeatured } from "./featuredTrailer";
 import { canDisplaySavedPosters, onSessionAuthority, sessionOwner } from "../lib/vault";
 
@@ -173,6 +176,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
   const readable = () => current() && (!order.layout || order.layout.readable());
   if (!readable()) { retire(); return; }
   const live = watchLiveCatalogue(retire);
+  const artwork = catalogueArtwork(readable);
   const viewer = order.bound ? openHomeChoices() : null;
   const stations = order.bound ? bindHomeStations(addons, refs, readable) : undefined;
   const repaint = new Map<number, () => void>();
@@ -214,6 +218,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
   }, retire, watch.reset, () => { releases?.refresh(); stations?.refresh(); });
   if (layout && viewer) releases = bindHomeReleases(viewer, layout.releaseRows, posterCard, watch);
   releaseBoard = () => {
+    artwork?.dispose();
     readers.forEach(reader => reader.abort());
     releases?.dispose();
     stations?.dispose();
@@ -270,7 +275,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
       failure?.remove();
       failure = undefined;
       const items = pending.splice(0, 30);
-      const html = items.map(item => posterCard(item)).join("");
+      const html = items.map(item => posterCard(item, undefined, false, false, false, !!artwork)).join("");
       let firstVisible: HTMLElement | undefined;
       if (!painted) body.innerHTML = "";
       if (html) {
@@ -285,6 +290,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
             shown.push(items[index]);
           }
           body.appendChild(card);
+          artwork?.track(card);
           releases?.track(card, items[index]);
           stations?.track(card, items[index]);
         });
@@ -331,9 +337,8 @@ const HERO_FADE_MS = 280; // cross-fade out before swapping art + overlay, then 
 let releaseFeatured: (() => void) | undefined;
 
 /** One featured item's billboard markup (art layer + scrim + bottom-left content block). */
-function featuredHero(item: MetaItem): string {
+function featuredHero(item: MetaItem, bg = httpUrl(item.background) || httpUrl(item.poster)): string {
   const name = escapeHtml(catalogueName(item));
-  const bg = httpUrl(item.background) || httpUrl(item.poster);
   const logo = httpUrl(item.logo);
   const href = hashFor({ name: "detail", type: item.type, id: item.id });
   const title = logo
@@ -380,9 +385,28 @@ export function mountFeatured(pool: MetaItem[], current: () => boolean = () => t
   let index = 0;
   host.hidden = false;
   bindPosterOwner(host, current);
+  const manualOnly = getSettings().lightweightBrowsing;
   const show = () => {
-    host.innerHTML = featuredHero(pool[index]);
-    return previewFeatured(host, pool[index], () => current() && canPreview());
+    const item = pool[index];
+    host.innerHTML = featuredHero(item, browseArtwork(item.background, true) || browseArtwork(item.poster, true));
+    if (manualOnly && pool.length > 1) {
+      const actions = host.querySelector(".featured-actions");
+      for (const step of [-1, 1]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "chip";
+        button.setAttribute("data-feature-step", String(step));
+        button.setAttribute("aria-label", step === 1 ? "Next featured title" : "Previous featured title");
+        button.innerHTML = icon("chevron-left");
+        button.addEventListener("click", () => {
+          if (button.isConnected && manual(step, true)) {
+            host.querySelector<HTMLButtonElement>(`[data-feature-step="${step}"]`)?.focus({ preventScroll: true });
+          }
+        });
+        actions?.appendChild(button);
+      }
+    }
+    return previewFeatured(host, item, () => current() && canPreview());
   };
   let stopPreview = show();
   if (pool.length < 2) { releaseFeatured = stopPreview; return; }
@@ -394,8 +418,10 @@ export function mountFeatured(pool: MetaItem[], current: () => boolean = () => t
   let hovering = false;
   let finger: Touch | undefined;
   let retired = false;
-  const available = () => !retired && !document.hidden && !host.hidden &&
-    document.getElementById("featured") === host && !host.contains?.(document.activeElement) &&
+  const holdingPreview = () => host.classList.contains("preview-playing") || host.classList.contains("preview-pending") ||
+    host.classList.contains("preview-expanded");
+  const available = (explicit = false) => !retired && !document.hidden && !host.hidden && !host.classList.contains("preview-expanded") &&
+    document.getElementById("featured") === host && (explicit || !host.contains?.(document.activeElement)) &&
     !document.getElementById("card-menu") && !document.getElementById("card-trailer-status") &&
     !document.getElementById("discover-preview") && document.getElementById("player")?.getAttribute("aria-hidden") !== "false";
   const paint = (step: number) => {
@@ -412,7 +438,7 @@ export function mountFeatured(pool: MetaItem[], current: () => boolean = () => t
   };
   const resume = () => {
     pause();
-    if (retired || hovering || finger || motion.matches) return;
+    if (retired || hovering || finger || motion.matches || manualOnly) return;
     const mine = revision;
     timer = window.setInterval(() => {
       if (mine !== revision) return;
@@ -421,21 +447,27 @@ export function mountFeatured(pool: MetaItem[], current: () => boolean = () => t
         releaseFeatured = undefined;
         return;
       }
-      if (motion.matches || !available() || !current() || host.classList.contains("preview-playing")) return;
+      if (motion.matches || !available() || !current() || holdingPreview()) return;
+      const { ambientEffects, performance } = getSettings();
+      if (performance === "reduced" || ambientEffects === "off" ||
+          (ambientEffects === "system" && document.documentElement.hasAttribute?.("data-discharging"))) {
+        paint(1);
+        return;
+      }
       host.classList.add("is-swapping");
       fade = window.setTimeout(() => {
         if (mine !== revision) return;
         fade = undefined;
         host.classList.remove("is-swapping");
         // Focus may have entered Play while the old title was fading out.
-        if (!motion.matches && available() && current() && !host.classList.contains("preview-playing")) paint(1);
+        if (!motion.matches && available() && current() && !holdingPreview()) paint(1);
       }, HERO_FADE_MS);
     }, HERO_ROTATE_MS);
   };
   const enter = () => { hovering = true; pause(); };
   const leave = () => { hovering = false; resume(); };
-  const manual = (step: number) => {
-    if (!available() || !current()) return false;
+  const manual = (step: number, explicit = false) => {
+    if (!available(explicit) || !current()) return false;
     paint(step);
     resume();
     return true;
@@ -529,6 +561,18 @@ export function disposeFeatured(): void {
   releaseFeatured = undefined;
 }
 
+// Detail can cover an intact Home, Library, Search or Discover screen. Withdraw
+// the old posters even if the former route has already stopped handling events.
+if (typeof window !== "undefined") window.addEventListener?.("storage", ({ key }) => {
+  if (key !== LIVE_LOCKS_KEY) return;
+  const host = globalThis.document?.getElementById?.("main");
+  const panel = host?.querySelector?.<HTMLElement>(".board") ??
+    (host?.querySelector?.("#discover-grid") ?? host?.querySelector?.("#search-grid"))?.closest(".discover");
+  if (!panel) return;
+  disposeFeatured();
+  panel.innerHTML = '<p role="status">Channel locks changed. Reopen this page to refresh.</p><a class="chip" href="#/live">Go to Live</a>';
+});
+
 // A detail hash encodes type and id separately. Duplicate cards share a key, movie/series
 // collisions do not. Read the current library once per change, never once per poster.
 let savedHrefs = new Set<string>();
@@ -568,13 +612,15 @@ export function initSavedPosters(): void {
 /** A single poster card linking to the detail route (an anchor, so it is keyboard-focusable). When a
  *  `progress` fraction (0..1) is given, a thin watched-progress track is drawn under the art (used by
  *  the Continue Watching rail); omitted everywhere else, so other grids are unchanged. */
-export function posterCard(item: MetaItem, progress?: number, current = false, watched = false, resume = false, card?: ContinueCard): string {
+export function posterCard(item: MetaItem, progress?: number, current = false, watched = false, resume = false, deferArt = false, card?: ContinueCard): string {
   const name = escapeHtml(catalogueName(item));
-  const art = card?.art === false ? "" : httpUrl(item.poster);
+  const art = card?.art === false ? "" : browseArtwork(item.poster);
+  // Keep sizing local to this render. The Library may next open on a much larger screen.
+  const original = art && item.poster && art !== item.poster ? ` data-poster-original="${escapeHtml(item.poster)}"` : "";
   const movie = item.type === "movie" && !isSchedule(item) ? " data-focus-movie" : "";
   const href = hashFor({ name: "detail", type: item.type, id: item.id });
   const inner = art
-    ? `<img class="poster-art" loading="lazy" referrerpolicy="no-referrer" src="${escapeHtml(art)}" alt="${name}" />`
+    ? `<img class="poster-art" loading="lazy" decoding="async" referrerpolicy="no-referrer"${original} ${deferArt ? "data-poster-src" : "src"}="${escapeHtml(art)}" alt="${name}" />`
     : `<div class="poster-art poster-art-empty" aria-hidden="true">${name.slice(0, 1)}</div>`;
   const caption = card?.labels === false ? "" :
     `<span class="poster-name">${watched ? '<span role="img" aria-label="Watched">✓</span> ' : ""}${name}</span>`;
@@ -595,7 +641,7 @@ export function posterCard(item: MetaItem, progress?: number, current = false, w
 export function removableCard(item: MetaItem, kind: "cw" | "lib" | "watchlist", label: string, progress?: number, card?: ContinueCard): string {
   const resume = kind === "cw" && (item.type === "movie" || item.type === "series");
   const details = resume && card?.action !== "details" ? `<a class="card-details" href="${escapeHtml(hashFor({ name: "detail", type: item.type, id: item.id }))}" aria-label="Details for ${escapeHtml(item.name ?? "")}">Details</a>` : "";
-  return `<div class="card-wrap"${card ? ' data-cw-card' : ""}${resume || card ? ' role="listitem"' : ""}>${posterCard(item, progress, false, false, resume, card)}${details}<button class="card-remove" type="button" data-action="remove-saved" data-id="${escapeHtml(item.id)}" data-type="${escapeHtml(item.type ?? "")}" data-kind="${kind}" aria-label="${escapeHtml(label)}">×</button></div>`;
+  return `<div class="card-wrap"${card ? ' data-cw-card' : ""}${resume || card ? ' role="listitem"' : ""}>${posterCard(item, progress, false, false, resume, false, card)}${details}<button class="card-remove" type="button" data-action="remove-saved" data-id="${escapeHtml(item.id)}" data-type="${escapeHtml(item.type ?? "")}" data-kind="${kind}" aria-label="${escapeHtml(label)}">×</button></div>`;
 }
 
 const RAIL_TYPE_LABEL: Record<string, string> = { movie: "Movies", series: "Series", channel: "Channels", tv: "TV" };

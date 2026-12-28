@@ -61,6 +61,7 @@
         <exclude domain="sharedpref" path="vortx_track_priorities.xml" />
         <exclude domain="sharedpref" path="vortx_auto_skip_kinds.xml" />
         <exclude domain="sharedpref" path="vortx_trailer_autoplay.xml" />
+        <exclude domain="sharedpref" path="vortx_browsing_effects.xml" />
         <exclude domain="sharedpref" path="vortx_torrent_order.xml" />
         <exclude domain="sharedpref" path="vortx_network_shares.xml" />
         <exclude domain="sharedpref" path="vortx_network_shares_plain.xml" />
@@ -112,6 +113,7 @@
         <exclude domain="sharedpref" path="vortx_track_priorities.xml" />
         <exclude domain="sharedpref" path="vortx_auto_skip_kinds.xml" />
         <exclude domain="sharedpref" path="vortx_trailer_autoplay.xml" />
+        <exclude domain="sharedpref" path="vortx_browsing_effects.xml" />
         <exclude domain="sharedpref" path="vortx_torrent_order.xml" />
         <exclude domain="sharedpref" path="vortx_network_shares.xml" />
         <exclude domain="sharedpref" path="vortx_network_shares_plain.xml" />

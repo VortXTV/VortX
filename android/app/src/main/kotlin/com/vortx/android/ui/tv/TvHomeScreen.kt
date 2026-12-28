@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
+import com.vortx.android.ui.components.BrowseMotion
 import com.vortx.android.ui.components.TraktHomeBadges
 import com.vortx.android.ui.components.showEmptyCatalogContinuation
 import androidx.compose.runtime.Composable
@@ -317,6 +318,7 @@ private fun TvHomeContent(
     var focusState by remember(contentOwnerGeneration, catalogLayout) {
         mutableStateOf(initialTvHomeFocusState(visibleCatalogs))
     }
+    val previewFocus = remember(contentOwnerGeneration, catalogLayout) { TvPreviewFocus() }
     var focusGeneration by remember(contentOwnerGeneration, catalogLayout) { mutableStateOf(0L) }
     var focusRecovery by remember(contentOwnerGeneration, catalogLayout) {
         mutableStateOf<TvHomeFocusRecoveryLease?>(null)
@@ -421,13 +423,18 @@ private fun TvHomeContent(
         // Hook site: the living-backdrop cinematic hero (backdrop crossfade + Ken Burns + ambient trailer +
         // metadata overlay) lives in TvAmbientHero.kt. It follows the enriched focus-driven hero item.
         TvAmbientHero(enrichedHeroItem, modifier = Modifier.fillMaxWidth().height(heroHeight),
-            trailerVisible = !releaseHero && browseCatalogId == null)
+            previewFocus = previewFocus,
+            trailerVisible = !releaseHero && browseCatalogId == null && heroFocus == focusState.focused &&
+                !columnState.isScrollInProgress && !wallState.isScrollInProgress &&
+                rowStates[heroFocus?.rowId]?.isScrollInProgress != true)
         // Outside the lazy rail list: existing row indices and D-pad focus recovery stay unchanged.
         TvHomeQuickActions(partyRoom, onAddons, onImportedCollections, onItem,
             onLayoutFocused = { hasReceivedFocus = true }, groupAction = { groupAction(rows) }, onSurprise = onSurprise)
+        BrowseMotion(if (catalogLayout == HomeCatalogLayout.WALL) wallState else columnState) {
         if (catalogLayout == HomeCatalogLayout.WALL) {
             TvCatalogWall(
                 liveRow = liveRow,
+                previewFocus = previewFocus,
                 rows = rows,
                 genres = genres,
                 state = wallState,
@@ -469,6 +476,7 @@ private fun TvHomeContent(
                             if (row.releases == null) genres.Load(catalog)
                             if (index == pagingIndex) LaunchedEffect(allCatalogs.size, row.key) { onLoadMoreRows() }
                             TvCatalogRow(
+                                previewFocus = previewFocus,
                                 row = row,
                                 onItem = onItem,
                                 onClickItem = if (tvUsesLocalContinueWatchingResume(catalog)) onLocalResume
@@ -495,6 +503,7 @@ private fun TvHomeContent(
                     }
                 }
             }
+        }
         }
     }
     browseCatalogId?.let { id ->
@@ -553,6 +562,7 @@ private fun TvHomeContent(
 /// left/right within the row and up/down between rows; the focused tile drives the hero via [onFocused].
 @Composable
 private fun TvCatalogRow(
+    previewFocus: TvPreviewFocus,
     row: HomeRowItem.CatalogRow,
     onItem: (MetaItem) -> Unit,
     onClickItem: (MetaItem) -> Unit,
@@ -611,6 +621,7 @@ private fun TvCatalogRow(
         }
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val viewportWidth = maxWidth.value
+            BrowseMotion(rowState) {
             LazyRow(
                 state = rowState,
                 contentPadding = PaddingValues(horizontal = TvDimens.edge),
@@ -634,6 +645,7 @@ private fun TvCatalogRow(
                     if (usesContinueWatchingCard) {
                         TvCinemaCard(
                             item = item,
+                            modifier = Modifier.previewFocus(previewFocus, item),
                             onClick = { onClickItem(item) },
                             onDetails = { onItem(item) },
                             onFocused = { onFocused(item); if (isContinueWatchingRow) focus.focus(item) },
@@ -648,7 +660,7 @@ private fun TvCatalogRow(
                         TvPosterCard(
                             item = item,
                             homeCatalog = catalog,
-                            modifier = movieFocus?.modifier ?: Modifier,
+                            modifier = (movieFocus?.modifier ?: Modifier).previewFocus(previewFocus, item),
                             showTraktHistory = !tvIsContinueWatchingCatalog(catalog),
                             onClick = { movieFocus?.open(); onClickItem(item) },
                             onFocused = { onFocused(item) },
@@ -664,6 +676,7 @@ private fun TvCatalogRow(
                     }
                 }
             }
+            }
         }
     }
 }
@@ -678,6 +691,7 @@ internal fun tvFolderWallIndex(rows: List<HomeRowItem>, index: Int): Int = rows.
 @Composable
 private fun TvCatalogWall(
     liveRow: (@Composable () -> Unit)?,
+    previewFocus: TvPreviewFocus,
     rows: List<HomeRowItem>,
     genres: HomeGenreBoard,
     state: androidx.compose.foundation.lazy.grid.LazyGridState,
@@ -734,6 +748,7 @@ private fun TvCatalogWall(
                     }
                     if (row.releases == null) genres.Load(catalog)
                     TvCatalogRow(
+                        previewFocus = previewFocus,
                         row = row,
                         onItem = onItem,
                         onClickItem = if (tvUsesLocalContinueWatchingResume(catalog)) onLocalResume
@@ -788,7 +803,7 @@ private fun TvCatalogWall(
                         TvPosterCard(
                             item = item,
                             homeCatalog = catalog,
-                            modifier = movieFocus?.modifier ?: Modifier,
+                            modifier = (movieFocus?.modifier ?: Modifier).previewFocus(previewFocus, item),
                             showTraktHistory = !tvIsContinueWatchingCatalog(catalog),
                             onClick = {
                                 if (tvUsesLocalContinueWatchingResume(catalog)) onLocalResume(item)

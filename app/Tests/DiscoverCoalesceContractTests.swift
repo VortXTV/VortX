@@ -5,6 +5,15 @@ import Foundation
 
 // PRODUCTION_MODELS
 
+// This harness exercises publication identity with no station restrictions.
+private enum LiveStationPrivacy { static let membership = false }
+private extension CoreDiscover {
+    func excludingUnboundLive(_ restricted: Bool) -> Self {
+        precondition(!restricted)
+        return self
+    }
+}
+
 private func member(_ source: String, _ signature: String) -> String {
     guard let start = source.range(of: signature),
           let end = source.range(of: "\n    }", range: start.upperBound..<source.endIndex) else { return "" }

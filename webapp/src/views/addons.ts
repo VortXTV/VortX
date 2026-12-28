@@ -1,4 +1,5 @@
 import type { Addon } from "../lib/types";
+import { LIVE_LOCKS_KEY } from "../lib/liveLocks";
 import { mountAddonOrder } from "./addonOrderControls";
 import { CINEMETA_URL, communityListings, type CommunityListing } from "../lib/addon";
 import {
@@ -15,6 +16,19 @@ import { canDisplaySavedPosters, captureSessionOwnership, onSessionAuthority, se
 type AddonsView = { health?: AbortController; transports: WeakMap<Element, string>; ownerRevision: number; profileId: string; editorKey: string | null; currentRemoval: (url: string) => boolean; onChanged: (checked?: Addon) => void };
 const views = new WeakMap<HTMLElement, AddonsView>();
 const delegatedHosts = new WeakSet<HTMLElement>();
+
+// A Configure link is a real anchor. Withdraw it and the editable form even
+// when the tab was left open before the owner protected the playlist.
+if (typeof window !== "undefined") window.addEventListener?.("storage", ({ key }) => {
+  if (key !== LIVE_LOCKS_KEY && key !== null) return;
+  const panel = globalThis.document?.querySelector?.<HTMLElement>("#addon-form")?.closest(".addons");
+  const notice = panel && addonEditNotice();
+  if (!panel || !notice) return;
+  panel.querySelectorAll("[data-configure-addon], [data-action=remove-addon], #addon-order, #community-addons").forEach(node => node.remove());
+  panel.querySelectorAll("button, input").forEach(node => node.setAttribute("disabled", ""));
+  const message = panel.querySelector<HTMLElement>("#addon-error");
+  if (message) { message.textContent = notice; message.hidden = false; }
+});
 
 /** The add-on's configuration page (Stremio convention): strip the trailing /manifest.json from the
  *  transport URL and point at /configure. Shown only when the manifest declares behaviorHints.configurable. */
@@ -113,7 +127,7 @@ function addonRow(addon: Addon, editable: boolean): string {
   // opens it in a new tab. Stremio signals this with manifest.behaviorHints.configurable.
   const configurable = (manifest as { behaviorHints?: { configurable?: boolean } }).behaviorHints?.configurable === true;
   const configureBtn = editable && configurable && !hosted
-    ? `<a class="chip" href="${escapeHtml(configureUrl(transportUrl))}" target="_blank" rel="noopener noreferrer">Configure</a>`
+    ? `<a class="chip" data-configure-addon href="${escapeHtml(configureUrl(transportUrl))}" target="_blank" rel="noopener noreferrer">Configure</a>`
     : "";
   return `
     <div class="addon-card">
@@ -275,6 +289,10 @@ export function wireAddons(host: HTMLElement): void {
   if (delegatedHosts.has(host)) return;
   delegatedHosts.add(host);
   host.addEventListener("click", (ev) => {
+    if ((ev.target as Element | null)?.closest?.("[data-configure-addon]") && addonMembershipNotice()) {
+      ev.preventDefault();
+      return;
+    }
     const hit = actionOf(ev.target);
     if (!hit) return;
     const live = views.get(host);

@@ -29,6 +29,7 @@ struct TrailerAutoplayView: View {
     var height: CGFloat = 0
     /// tvOS Home fetches its add-on metadata only after focus settles and only for Any.
     var fetchDefault: (@MainActor () async -> TrailerRequest?)?
+    var stillFocused: @MainActor () -> Bool = { true }
 
     #if os(tvOS)
     @AppStorage("stremiox.trailerAutoplaySound") private var sound = true
@@ -37,6 +38,9 @@ struct TrailerAutoplayView: View {
     #endif
     @AppStorage("stremiox.trailerAutoplayOrder") private var order = "any"
     @AppStorage("stremiox.trailerAutoplayTeasersOnly") private var teasersOnly = false
+    @AppStorage(BrowseRendering.delayKey) private var delay = "auto"
+    @EnvironmentObject private var profiles: ProfileStore
+    @EnvironmentObject private var account: StremioAccount
     @AppStorage("stremiox.playerVolume") private var playerVolume = 100.0
     @AppStorage("stremiox.playerMuted") private var playerMuted = false
     @Environment(\.isEnabled) private var isEnabled
@@ -47,10 +51,15 @@ struct TrailerAutoplayView: View {
     @ObservedObject private var playbackGate = FullscreenPlaybackGate.shared
     @State private var appeared = false
     @State private var onScreen = false
+    @State private var owner: PlaybackMutationTarget?
+    @State private var accountGeneration: UInt64?
+    @State private var initialProfile: UUID?
 
     private struct Request: Hashable {
         let metaID: String
         let type: String
+        let owner: PlaybackMutationTarget
+        let timing: TrailerTiming
         let selection: TrailerAutoplay
         let volume: Double?
         let defaultURL: URL?
@@ -61,20 +70,35 @@ struct TrailerAutoplayView: View {
         guard appeared, onScreen, isEnabled, !covered,
               scenePhase == .active, routeVisible, !ambientShowing,
               !playbackGate.playerActive, !LiveTypes.contains(type),
-              RemoteConfig.snapshot.isFeatureOn("trailers", default: true) else { return nil }
+              let owner, owner.stillOwnsCurrentContext(core: .shared), stillFocused(),
+              accountGeneration == account.credentialBoundaryGeneration,
+              PosterTrailerSession.permitted(profiles) else { return nil }
         let selection = TrailerAutoplay(order: .init(rawValue: order) ?? .any, teasersOnly: teasersOnly, sound: sound)
         guard selection.requiresSelection || defaultURL != nil || fetchDefault != nil else { return nil }
-        return Request(metaID: metaID, type: type, selection: selection,
+        return Request(metaID: metaID, type: type, owner: owner, timing: TrailerTiming(delay), selection: selection,
                        volume: selection.audioVolume(playerVolume, visible: onScreen, muted: playerMuted),
                        defaultURL: selection.requiresSelection ? nil : defaultURL,
                        defaultYouTubeID: selection.requiresSelection ? nil : defaultYouTubeID)
     }
 
+    // iOS 16 has no scroll-view bounds reader. At least exclude a whole hero that is
+    // below or beside the window, including a horizontally paged-off screen.
+    private var fallbackViewport: CGRect? {
+        #if os(iOS)
+        if #unavailable(iOS 17) {
+            return UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                .first(where: { $0.activationState == .foregroundActive })?.keyWindow?.bounds
+        }
+        #endif
+        return nil
+    }
+
     var body: some View {
+        let viewportFallback = fallbackViewport
         ZStack {
             Color.clear
             if let request {
-                Preview(request: request, height: height, fetchDefault: fetchDefault)
+                Preview(request: request, height: height, fetchDefault: fetchDefault, stillFocused: stillFocused)
                     .id(request)
                     .transition(.identity)
             }
@@ -82,12 +106,26 @@ struct TrailerAutoplayView: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onAppear { appeared = true }
+        .task(id: [metaID, type]) {
+            guard !Task.isCancelled else { return }
+            initialProfile = profiles.activeID
+            owner = .capture(core: .shared)
+            accountGeneration = account.credentialBoundaryGeneration
+        }
+        .onReceive(CoreBridge.shared.homeProfilePublished.receive(on: DispatchQueue.main)) { published in
+            // A cold launch may create the hero before its first acknowledged profile. Never
+            // substitute a later viewer for a valid owner, including a switch away and back.
+            guard owner == .native(nil), let initialProfile, initialProfile == profiles.activeID,
+                  accountGeneration == account.credentialBoundaryGeneration,
+                  published.stillOwnsCurrentContext(core: .shared) else { return }
+            owner = published
+        }
         .onDisappear { appeared = false }
         .onGeometryChange(for: Bool.self) { proxy in
             let frame = proxy.frame(in: .global)
-            guard !frame.isEmpty, frame.maxY > 0, frame.maxX > 0 else { return false }
+            guard TrailerVisibility.includes(frame, in: viewportFallback) else { return false }
             if #available(iOS 17, macOS 14, tvOS 17, *), let viewport = proxy.bounds(of: .scrollView) {
-                return viewport.intersects(CGRect(origin: .zero, size: proxy.size))
+                return !viewport.intersection(CGRect(origin: .zero, size: proxy.size)).isEmpty
             }
             return true
         } action: { visible in onScreen = visible }
@@ -98,6 +136,7 @@ struct TrailerAutoplayView: View {
         let request: Request
         let height: CGFloat
         let fetchDefault: (@MainActor () async -> TrailerRequest?)?
+        let stillFocused: @MainActor () -> Bool
         @State private var source: (url: URL, audio: URL?)?
 
         var body: some View {
@@ -106,22 +145,34 @@ struct TrailerAutoplayView: View {
                 if let source {
                     #if os(tvOS)
                     TVInHeroTrailerView(url: source.url, audioSidecar: source.audio, volume: request.volume,
-                                        allowSound: receded)
+                                        allowSound: receded, timing: request.timing, isCurrent: isCurrent)
                     #else
-                    InHeroTrailerView(url: source.url, height: height, audioSidecar: source.audio, volume: request.volume)
+                    InHeroTrailerView(url: source.url, height: height, audioSidecar: source.audio, volume: request.volume,
+                                      timing: request.timing, isCurrent: isCurrent)
                     #endif
                 }
             }
             .task { await resolve() }
         }
 
+        private func isCurrent() -> Bool {
+            stillFocused() && request.owner.stillOwnsCurrentContext(core: .shared)
+                && PosterTrailerSession.permitted(.shared)
+        }
+
         private func resolve() async {
-            guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }
+            guard !Task.isCancelled, isCurrent(), !FullscreenPlaybackGate.shared.playerActive else { return }
+            // TV Home already paid the same delay while its exact poster held focus.
+            let wait = request.timing.beforeRequest(homeTV: false)
+            if fetchDefault == nil, wait > .zero {
+                do { try await Task.sleep(for: wait) } catch { return }
+                guard !Task.isCancelled, isCurrent(), !FullscreenPlaybackGate.shared.playerActive else { return }
+            }
             var fallback = request.defaultURL
             var yt = request.defaultYouTubeID
             if request.selection.requiresSelection {
                 let videos = await TMDBClient.titleVideos(metaID: request.metaID, type: request.type, limit: .max)
-                guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive,
+                guard !Task.isCancelled, isCurrent(), !FullscreenPlaybackGate.shared.playerActive,
                       let selected = request.selection.selectedID(from: videos) else { return }
                 yt = selected
                 fallback = TrailerRequest(title: "", youTubeID: selected, directURL: nil)
@@ -131,6 +182,7 @@ struct TrailerAutoplayView: View {
                 fallback = trailer?.playableURL
                 yt = trailer?.directURL == nil ? trailer?.youTubeID : nil
             }
+            guard isCurrent() else { return }
             guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive, let fallback else { return }
             let resolved: YouTubeDirectResolver.Resolved?
             if let id = TrailerRequest.videoID(yt) {
@@ -138,6 +190,7 @@ struct TrailerAutoplayView: View {
             } else {
                 resolved = nil
             }
+            guard isCurrent() else { return }
             guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }
             source = (resolved?.videoURL ?? fallback, request.volume == nil ? nil : resolved?.audioURL)
         }

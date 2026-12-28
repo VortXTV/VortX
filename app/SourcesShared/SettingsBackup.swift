@@ -79,6 +79,11 @@ enum SettingsBackup {
         "vortx.effects.glass",
         "vortx.effects.motion",
         "vortx.effects.artwork",
+        "vortx.effects.lightweight",
+        "vortx.effects.ambient",
+        "vortx.effects.trailerDelay",
+        "vortx.effects.trailerFraming",
+        "vortx.effects.trailerFocal",
         // Infuse launches waiting for Infuse's callback on this device; meaningless anywhere else.
         "vortx.infuse.handoffs",
         // Which account this device's last streams, prepared picks and pending handoffs belong to. It
@@ -223,7 +228,7 @@ enum SettingsBackup {
         "vortx.streams.sourceLimits.",
         // Explicitly saved sound preset for a profile on this device only.
         "vortx.audio.savedPreset.",
-        "vortx.preferAddonSDH.",
+        "vortx.preferAddonSDH.", "vortx.local.trackOptions.v1.",
         "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
         "vortx.local.episodeEnd.v1.",
         // Per-profile Live TV favourites, recent channels and reminders (LiveTVPreferences), `<list>.<profile id>`.

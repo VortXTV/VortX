@@ -37,6 +37,11 @@ enum TVGridMetrics {
 /// first (above-the-fold) rails blank on device; a `.task`-driven load re-runs on the next appear and
 /// hits the cache instantly.
 struct PosterArt: View {
+    @Environment(\.browseRendering) private var rendering
+    private struct Request: Equatable {
+        let poster: String?
+        let pixels: Int
+    }
     let poster: String?
     var width: CGFloat = kPosterWidth
     /// Poster corner radius, defaulting to the system card radius. `PosterCard` passes the user's
@@ -52,7 +57,7 @@ struct PosterArt: View {
     /// iOS `CachedPosterImage`. The `.task` still runs to load a cold poster; on a warm one it returns at once.
     private var synchronousCache: UIImage? {
         guard let raw = poster, let u = URL(string: raw) else { return nil }
-        return PosterImageLoader.cached(u)
+        return PosterImageLoader.cached(u, maxPixel: CGFloat(rendering.posterPixels))
     }
 
     var body: some View {
@@ -69,7 +74,7 @@ struct PosterArt: View {
         }
         .frame(width: width, height: width * 1.5)
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .task(id: poster) { await load() }
+        .task(id: Request(poster: poster, pixels: rendering.posterPixels)) { await load() }
     }
 
     private func load() async {
@@ -81,7 +86,9 @@ struct PosterArt: View {
         guard let raw = poster, !raw.isEmpty else { failed = true; return }   // no poster → film placeholder
         // Shared loader: dedicated large URLCache, bounded concurrency, OFF-MAIN ImageIO decode. Same fix as
         // iOS/Mac (posters were re-fetching through a tiny shared cache and decoding on the main thread).
-        if let img = await PosterImageLoader.load(raw) {
+        if let cached = synchronousCache { image = cached; return }
+        guard await rendering.readyForArtwork() else { return }
+        if let img = await PosterImageLoader.load(raw, maxPixel: CGFloat(rendering.posterPixels)), !Task.isCancelled {
             image = img
             return
         }
@@ -91,7 +98,7 @@ struct PosterArt: View {
         // permanently blank. Still bounded (a single retry) so a genuinely dead URL settles fast.
         try? await Task.sleep(nanoseconds: 400_000_000)
         if Task.isCancelled { return }
-        if let img = await PosterImageLoader.load(raw) {
+        if let img = await PosterImageLoader.load(raw, maxPixel: CGFloat(rendering.posterPixels)), !Task.isCancelled {
             image = img
         } else if !Task.isCancelled {
             failed = true   // a real failure shows the film placeholder; a scroll-away cancel retries next appear
@@ -102,13 +109,14 @@ struct PosterArt: View {
 /// Privacy-preserving poster for account-private remote rows. It may reuse an image already decoded by
 /// a local surface, but never starts a request or writes the shared artwork caches from a private row.
 struct WarmPosterArt: View {
+    @Environment(\.browseRendering) private var rendering
     let poster: String?
     var width: CGFloat = kPosterWidth
     var radius: CGFloat = Theme.Radius.card
 
     private var image: UIImage? {
         guard let poster, let url = URL(string: poster) else { return nil }
-        return PosterImageLoader.cached(url)
+        return PosterImageLoader.cached(url, maxPixel: CGFloat(rendering.posterPixels))
     }
 
     var body: some View {
@@ -207,6 +215,7 @@ extension CoreCWItem {
     private let profile: UserProfile
     private let inheritedVisibility: Visibility?
     private let target: CoreBridge.NativeAcceptedNavigationTarget
+    private let stationRevision = LiveStationPrivacy.shared.revision
 
     private struct Visibility: Equatable {
         let id: UUID?
@@ -241,7 +250,7 @@ extension CoreCWItem {
 
     var isCurrent: Bool {
         let profiles = ProfileStore.shared
-        return !profiles.needsPicker && profiles.activeID == profile.id && matches(profiles.profiles)
+        return stationRevision == LiveStationPrivacy.shared.revision && !profiles.needsPicker && profiles.activeID == profile.id && matches(profiles.profiles)
             && CoreBridge.shared.nativeAcceptedNavigationTargetIsCurrent(target)
     }
 }
@@ -259,7 +268,7 @@ extension CoreCWItem {
                 artworkID = UUID()
             }
         }
-        didSet { if oldValue?.id != hero?.id { onHeroIDChange?(hero) } }
+        didSet { if oldValue?.id != hero?.id || oldValue?.type != hero?.type { onHeroIDChange?(hero) } }
     }
     private(set) var artworkAccess: TVArtworkAccess?
     private(set) var artworkID = UUID()
@@ -539,7 +548,9 @@ extension CoreCWItem {
                 request.timeoutInterval = 6
                 request.cachePolicy = .reloadIgnoringLocalCacheData
                 guard let (data, response) = try? await URLSession.shared.data(for: request),
-                      (response as? HTTPURLResponse)?.statusCode == 200,
+                      response.url == url, (response as? HTTPURLResponse)?.statusCode == 200,
+                      await LiveStationPrivacy.permitsArtwork(data, id: hero.id, type: hero.type, endpoint: url),
+                      access.isCurrent, !Task.isCancelled,
                       let decoded = try? JSONDecoder().decode(AddonMetaResponse.self, from: data),
                       let meta = decoded.meta,
                       meta.id == nil || meta.id == hero.id,
@@ -628,8 +639,9 @@ extension CoreCWItem {
             metaProviders = rows.compactMap(\.provider).filter { !ProfileStore.shared.isAddonDisabledForActive(base: $0.transportUrl) }
         }
         guard access.isCurrent else { return [] }
+        let membership = LiveStationPrivacy.membership
         return (metaProviders ?? []).compactMap { provider in
-            guard provider.supports(hero) else { return nil }
+            guard provider.supports(hero), !membership.withholds(hero.id, from: provider.transportUrl) else { return nil }
             let url = provider.transportUrl
             let base = url.hasSuffix("manifest.json") ? String(url.dropLast("manifest.json".count)) : url
             return URL(string: "\(base)meta/\(hero.type)/\(hero.id).json")
@@ -680,6 +692,9 @@ struct FocusReporter: View {
     let onFocus: () -> Void
     var lookup: (() -> UUID?)? = nil
     @Environment(\.sourceFocusVisible) private var visible
+    @Environment(\.homeTrailerFocus) private var trailerFocus
+    var trailerTitle: TrailerFocus.Title? = nil
+    @State private var trailerTicket: UUID?
     @State private var ticket: UUID?
     var body: some View {
         Color.clear
@@ -690,10 +705,20 @@ struct FocusReporter: View {
                 } else { leave() }
             }
             .onChange(of: visible) { if !visible { leave() } }
+            .onChange(of: isFocused && visible ? trailerTitle : nil, initial: true) { _, title in
+                if let title {
+                    trailerTicket = trailerFocus?.enter(title)
+                } else {
+                    trailerFocus?.leave(trailerTicket)
+                    trailerTicket = nil
+                }
+            }
             .onDisappear(perform: leave)
     }
 
     private func leave() {
+        trailerFocus?.leave(trailerTicket)
+        trailerTicket = nil
         SourceFocus.shared.leave(ticket)
         ticket = nil
     }
@@ -736,6 +761,8 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
     @Environment(\.ambientShowing) private var ambientShowing
     @Environment(\.scenePhase) private var scenePhase
     @ReducedMotion private var reduceMotion
+    @Environment(\.browseRendering) private var rendering
+    @Environment(\.browseDecorations) private var decorations
     /// Settings > Effects and performance: animated, still or no focus art.
     @AppStorage(VisualEffects.backdropKey) private var backdropChoice = VisualEffects.auto
     private var backdropMode: VisualEffects.Backdrop {
@@ -761,7 +788,7 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
         let visible = routeVisible && !ambientShowing && scenePhase == .active
         let focus = model.artworkID
         let visibleID = visible && model.permitsArtwork(focus) ? focus : nil
-        let animated = backdropMode == .animated && !reduceMotion
+        let animated = backdropMode == .animated && !reduceMotion && decorations
         ZStack(alignment: .topLeading) {
             Theme.Palette.canvas.ignoresSafeArea()
             if let hero = model.hero, let access = model.artworkAccess, visibleID != nil {
@@ -790,7 +817,7 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: model.detailsVisible)
         // Resolve the focused title's clearlogo by id (TMDB, same source as the landscape cards) so the
         // hero shows the logo in place of the serif title text, matching the iOS/Mac hero. Re-runs per hero.
-        .task(id: visibleID) { await loadHeroLogo(visibleID) }
+        .task(id: rendering.lightweight ? nil : visibleID) { await loadHeroLogo(visibleID) }
         .onDisappear { model.suspendArtwork(); heroLogo = nil }
         .onAppear { if visible { model.resumeArtwork() } }
         .onChange(of: visible) {
@@ -807,6 +834,7 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
         }
         .onChange(of: profiles.needsPicker) { if profiles.needsPicker { model.resetFocus() } }
         .onReceive(CoreBridge.shared.$addons) { _ in retireInvalidFocus() }
+        .onReceive(LiveStationPrivacy.shared.$revision.dropFirst()) { _ in model.resetFocus() }
         .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)
             .receive(on: DispatchQueue.main)) { _ in retireInvalidFocus() }
         // No ignoresSafeArea here: the image layer handles its own full-bleed, and keeping this
@@ -871,7 +899,7 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
     private func loadHeroLogo(_ focus: UUID?) async {
         guard !Task.isCancelled else { return }
         heroLogo = nil
-        guard let focus, model.permitsArtwork(focus), let hero = model.hero else { return }
+        guard !rendering.lightweight, let focus, model.permitsArtwork(focus), let hero = model.hero else { return }
         // fanart.tv clearlogo first (when enabled), else the ERDB-aware add-on/metahub logo. Both fail-soft.
         let resolved = await Fanart.logo(id: hero.id, type: hero.type)
             ?? PosterArtwork.logo(id: hero.id, fallback: hero.logo ?? metahubLogo(for: hero.id))
@@ -889,6 +917,8 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
 /// intentional. The add-on `meta.background` is deliberately NOT used (it is frequently a 2:3 poster URL, the
 /// source of the cropped art that got the first landscape attempt reverted). Same cached loader as `PosterArt`.
 struct LandscapeArt: View {
+    @Environment(\.browseRendering) private var rendering
+    @Environment(\.browseDecorations) private var decorations
     let id: String?
     let type: String
     let title: String
@@ -901,10 +931,12 @@ struct LandscapeArt: View {
         let id: String?
         let type: String
         let posters: [String]
+        let pixels: Int
     }
 
     private var request: Request {
-        .init(id: id, type: type, posters: PosterArtwork.landscapePosters(id: id, originals: [poster]).urls)
+        .init(id: id, type: type, posters: PosterArtwork.landscapePosters(id: id, originals: [poster]).urls,
+              pixels: rendering.landscapePixels)
     }
 
     @State private var image: UIImage?
@@ -922,7 +954,7 @@ struct LandscapeArt: View {
                         Image(uiImage: image).resizable().scaledToFill()
                     } else {
                         LandscapePosterFallback(image: Image(uiImage: image), background: Theme.Palette.surface2,
-                                                blurRadius: VisualEffects.glassEnabled ? 26 : nil)
+                                                blurRadius: decorations && VisualEffects.glassEnabled ? 26 : nil)
                     }
                 } else if failed {
                     Image(systemName: "film").font(.system(size: 40)).foregroundStyle(Theme.Palette.textTertiary)
@@ -966,12 +998,15 @@ struct LandscapeArt: View {
 
     private func load(_ request: Request) async {
         image = nil; logo = nil; usedBackdrop = false; failed = false
+        guard await rendering.readyForArtwork() else { return }
         // Clean TMDB textless 16:9 backdrop (cached by id). Only a real backdrop fills the cell.
-        if let id = request.id, let bd = await LandscapeBackdropCache.backdrop(id: id, type: request.type), let img = await fetch(bd) {
+        if let id = request.id, let bd = await LandscapeBackdropCache.backdrop(id: id, type: request.type),
+           !Task.isCancelled, let img = await fetch(bd) {
             guard !Task.isCancelled else { return }
             image = img; usedBackdrop = true
             // Title overlay: prefer the clearlogo (PNG); titleLayer falls back to text when nil.
-            if let lg = await LandscapeBackdropCache.logo(id: id, type: request.type) {
+            if !rendering.lightweight, let lg = await LandscapeBackdropCache.logo(id: id, type: request.type),
+               !Task.isCancelled {
                 let loadedLogo = await fetch(lg)
                 guard !Task.isCancelled else { return }
                 logo = loadedLogo
@@ -989,7 +1024,7 @@ struct LandscapeArt: View {
         // Shared loader: dedicated large URLCache, bounded concurrency, off-main ImageIO decode, retry. 16:9
         // backdrops are wider than portrait posters, so allow a larger downsample ceiling to keep the art crisp.
         // Returns nil (without latching a failure) on a scroll-away cancel so the card retries on the next appear.
-        return await PosterImageLoader.load(raw, maxPixel: 1280)
+        return await PosterImageLoader.load(raw, maxPixel: CGFloat(rendering.landscapePixels))
     }
 }
 
@@ -1188,7 +1223,7 @@ struct PosterCard: View {
                     FocusReporter(onFocus: onFocus, lookup: {
                         guard !privateArtwork, !serverTitleOnly else { return nil }
                         return SourceFocus.shared.begin(.navigation, type: type, id: id, videoID: focusedVideoID)
-                    })
+                    }, trailerTitle: privateArtwork || serverTitleOnly ? nil : .init(id: id, type: type))
                     .id([type, id, focusedVideoID ?? ""])
                 }
             }

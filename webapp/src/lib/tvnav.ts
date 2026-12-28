@@ -86,6 +86,8 @@ function scopeRoots(): HTMLElement[] {
   if (chooser) return [chooser];
   const preview = el("discover-preview");
   if (preview) return [preview];
+  const trailer = el("featured-expanded");
+  if (trailer) return [trailer];
   const multiview = el("live-multiview");
   if (multiview) return [multiview];
   const detail = el("detail-host");
@@ -271,6 +273,8 @@ function back(canExit = true): boolean {
   if (keep) { keep.click(); return true; }
   const previewBack = el("discover-preview")?.querySelector<HTMLElement>('[data-preview="back"]');
   if (previewBack) { previewBack.click(); return true; }
+  const trailerBack = el("featured-expanded")?.querySelector<HTMLElement>("[data-trailer-back]");
+  if (trailerBack) { trailerBack.click(); return true; }
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) {
     const cancelMarks = detail.querySelector<HTMLButtonElement>("[data-cancel-prefix]");

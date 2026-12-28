@@ -87,14 +87,18 @@ internal suspend fun VortXLinkGate.admit(
     event: VortXDeepLinkEvent,
     profiles: ProfileStore?,
     repo: CatalogRepository,
-): VortXDeepLinks.Admission = admit(event, isKids = { profiles?.activeIsKids == true }) { link ->
-    readKidsContinueWatching(
-        link,
-        activeProfileId = { profiles?.active?.id },
-        needsPicker = { profiles?.needsPicker != false },
-        currentOwner = repo::continueWatchingOwner,
-        snapshot = repo::continueWatchingSnapshot,
-    )
+): VortXDeepLinks.Admission {
+    if (repo is com.vortx.android.engine.NativeCatalogRepository &&
+        !repo.generalTitleAllowed(event.target.type, event.target.id)) return VortXDeepLinks.Admission.DROP
+    return admit(event, isKids = { profiles?.activeIsKids == true }) { link ->
+        readKidsContinueWatching(
+            link,
+            activeProfileId = { profiles?.active?.id },
+            needsPicker = { profiles?.needsPicker != false },
+            currentOwner = repo::continueWatchingOwner,
+            snapshot = repo::continueWatchingSnapshot,
+        )
+    }
 }
 
 /**

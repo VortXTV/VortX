@@ -663,6 +663,27 @@ async fn mpv_set_scene_ranges(
     .map_err(|_| "scene controls unavailable".to_owned())?
 }
 
+#[tauri::command]
+async fn mpv_tracks(session_id: String) -> Result<Vec<player::replay::tracks::Row>, String> {
+    tauri::async_runtime::spawn_blocking(move || player::replay::tracks::list(&session_id))
+        .await
+        .map_err(|_| "tracks unavailable".to_owned())?
+}
+
+#[tauri::command]
+async fn mpv_choose_track(
+    session_id: String,
+    expected: Vec<player::replay::tracks::Row>,
+    kind: player::replay::tracks::Kind,
+    id: u32,
+) -> Result<Vec<player::replay::tracks::Row>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        player::replay::tracks::choose(&session_id, &expected, kind, id)
+    })
+    .await
+    .map_err(|_| "tracks unavailable".to_owned())?
+}
+
 /// Stop playback and close the parked supervisor pipe; its direct mpv target is killed and reaped.
 #[tauri::command]
 fn mpv_stop() {
@@ -771,7 +792,9 @@ pub fn run() {
             mpv_set_replay_range,
             mpv_step_frame,
             mpv_replay_position,
-            mpv_set_scene_ranges
+            mpv_set_scene_ranges,
+            mpv_tracks,
+            mpv_choose_track
         ])
         .build(tauri::generate_context!())
         .expect("error while running the VortX desktop app")

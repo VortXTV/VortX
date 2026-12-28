@@ -208,7 +208,7 @@ extension LiveStationAccess {
     }
 
     func save(_ keys: [String]) -> Bool {
-        guard isCurrent, list.permitsEdit(keys) else { return false }
+        guard !LiveStationPrivacy.settingsLocked, isCurrent, list.permitsEdit(keys) else { return false }
         return LiveTVPreferences.shared.saveAlternatives(keys, replacing: record, for: list.primary.channel,
                                                           scope: scope, current: { isCurrent })
     }
@@ -322,7 +322,7 @@ struct LiveAlternativeEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            if !request.isCurrent {
+            if !request.isCurrent || (editing && LiveStationPrivacy.settingsLocked) {
                 Text("The channel list has changed. Open Live TV to choose a channel.")
                 Button("Done") { dismiss() }
             } else {
@@ -334,7 +334,7 @@ struct LiveAlternativeEditor: View {
                             if request.save(draft) { dismiss() } else { failed = true }
                         }
                         .buttonStyle(ChipButtonStyle(selected: true))
-                    } else if request.list.primary == request.list.current {
+                    } else if !LiveStationPrivacy.settingsLocked && request.list.primary == request.list.current {
                         Button("Edit links") { editing = true; query = ""; refresh() }
                     }
                 }

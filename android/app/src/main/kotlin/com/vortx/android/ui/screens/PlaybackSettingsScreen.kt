@@ -75,6 +75,9 @@ import com.vortx.android.player.savedCaptionActions
 import com.vortx.android.player.SubtitleStyle
 import com.vortx.android.skip.SkipConfig
 import com.vortx.android.sources.TrackViewer
+import com.vortx.android.trailer.PreviewDelay
+import com.vortx.android.trailer.PreviewFocal
+import com.vortx.android.trailer.PreviewFraming
 import com.vortx.android.trailer.TrailerAutoplay
 import com.vortx.android.trailer.TrailerAutoplayOrder
 import com.vortx.android.trickplay.CommunityTrickplay
@@ -201,9 +204,12 @@ fun PlaybackSettingsScreen(
         captions.apply(next) { SubtitleStyle.save(appContext, next) }
     }
 
-    fun updateTracks(next: TrackPreferences) {
+    fun updateTracks(next: TrackPreferences, localOnly: Boolean = false) {
+        if (localOnly) {
+            if (!trackStore.canEditPriorities) return
+            trackStore.savePriorities(next)
+        } else trackStore.save(next)
         trackPrefs = next
-        trackStore.save(next)
     }
 
     val controlStore = rememberPlayerControlStore(captions.viewer)
@@ -576,6 +582,12 @@ fun PlaybackSettingsScreen(
                 )
             }
 
+            if (trackStore.canEditPriorities) key(trackStore) {
+                RegionalTrackSettings(trackPrefs.regional, matchAudioSub) {
+                    updateTracks(trackPrefs.copy(regional = it), localOnly = true)
+                }
+            }
+
             if (trackStore.canEditPriorities) SettingsSection(
                 title = stringResource(R.string.track_priority_title),
                 footer = stringResource(R.string.track_priority_detail),
@@ -593,10 +605,15 @@ fun PlaybackSettingsScreen(
                     detail = stringResource(R.string.track_default_audio_detail),
                     checked = trackPrefs.preferDefaultAudio,
                     onCheckedChange = { updateTracks(trackPrefs.copy(preferDefaultAudio = it)) })
-                ToggleRow(label = stringResource(R.string.track_prefer_sdh),
-                    detail = stringResource(R.string.track_prefer_sdh_detail),
-                    checked = trackPrefs.preferSdh,
-                    onCheckedChange = { updateTracks(trackPrefs.copy(preferSdh = it)) })
+                fun setSdh(prefer: Boolean, avoid: Boolean) {
+                    updateTracks(trackPrefs.copy(preferSdh = prefer, regional = trackPrefs.regional.copy(avoidSdh = avoid)), localOnly = true)
+                }
+                OptionRow(stringResource(R.string.track_region_sdh_auto), stringResource(R.string.track_region_sdh_auto_detail),
+                    !trackPrefs.preferSdh && !trackPrefs.regional.avoidSdh) { setSdh(false, false) }
+                OptionRow(stringResource(R.string.track_prefer_sdh), stringResource(R.string.track_prefer_sdh_detail),
+                    trackPrefs.preferSdh) { setSdh(true, false) }
+                OptionRow(stringResource(R.string.track_region_sdh_avoid), stringResource(R.string.track_region_sdh_avoid_detail),
+                    trackPrefs.regional.avoidSdh) { setSdh(false, true) }
             }
 
             SettingsSection(
@@ -737,10 +754,31 @@ fun PlaybackSettingsScreen(
                 if (trackStore.canEditPriorities) {
                     ToggleRow(
                         label = "Autoplay with sound",
-                        detail = "Allow sound after five seconds of inactivity, while the preview fills the screen.",
+                        detail = stringResource(R.string.preview_sound_detail),
                         checked = autoplay.sound,
                         onCheckedChange = { updateAutoplay(autoplay.copy(sound = it)) },
                     )
+                    BrowseChoice(
+                        tv, stringResource(R.string.preview_delay), autoplay.delay,
+                        PreviewDelay.entries.map { option ->
+                            option to if (option == PreviewDelay.AUTO) stringResource(R.string.preview_delay_auto)
+                            else stringResource(R.string.preview_delay_seconds, option.millis / 1_000)
+                        },
+                    ) { updateAutoplay(autoplay.copy(delay = it)) }
+                    BrowseChoice(
+                        tv, stringResource(R.string.preview_framing), autoplay.framing,
+                        listOf(PreviewFraming.FIT to stringResource(R.string.preview_fit),
+                            PreviewFraming.FILL to stringResource(R.string.preview_fill),
+                            PreviewFraming.ZOOM to stringResource(R.string.preview_zoom)),
+                    ) { updateAutoplay(autoplay.copy(framing = it)) }
+                    if (autoplay.framing != PreviewFraming.FIT) BrowseChoice(
+                        tv, stringResource(R.string.preview_focal), autoplay.focal,
+                        listOf(PreviewFocal.CENTER to stringResource(R.string.preview_center),
+                            PreviewFocal.TOP to stringResource(R.string.preview_top),
+                            PreviewFocal.BOTTOM to stringResource(R.string.preview_bottom),
+                            PreviewFocal.LEFT to stringResource(R.string.preview_left),
+                            PreviewFocal.RIGHT to stringResource(R.string.preview_right)),
+                    ) { updateAutoplay(autoplay.copy(focal = it)) }
                     PickerRow(
                         label = "Which trailer to autoplay",
                         options = TrailerAutoplayOrder.entries.map { it.storageValue to it.label },

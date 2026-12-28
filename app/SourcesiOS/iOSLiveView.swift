@@ -28,6 +28,7 @@ struct iOSLiveView: View {
             ScrollView {
                 Color.clear.frame(height: 0).scrollToTopAnchor()   // re-tap Live tab -> scroll here
                 if core.liveBoardRows.isEmpty {
+                    if LiveStationPrivacy.current?.restrictsListings == true { LiveStationLockButton() }
                     emptyState
                 } else if let board = LiveStationAccess().catalogue?.visible {
                     LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
@@ -35,7 +36,9 @@ struct iOSLiveView: View {
                             .padding(.horizontal, Theme.Space.md)
                         chips(board)
                         if board.channels.isEmpty {
-                            Text("All channels are hidden. Use Manage channels to show them again.")
+                            Text(LiveStationPrivacy.restrictsListings || LiveStationPrivacy.settingsLocked
+                                    ? String(localized: "No channels are available. Main can review channel locks and playlist settings.")
+                                    : String(localized: "All channels are hidden. Use Manage channels to show them again."))
                                 .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                                 .padding(.horizontal, Theme.Space.md)
                         }

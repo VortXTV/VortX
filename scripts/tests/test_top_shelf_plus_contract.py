@@ -4204,7 +4204,8 @@ def sync_refresh_contract(writer: str, bridge: str, facade: str) -> None:
             "!CoreBridge.shared.hasUnappliedTopShelfProfile", "publishCurrent()")
     ordered(writer, PUBLISH_CURRENT, "guard snapshot.intent.isCurrent()", "needsProfileRefresh = false",
             "guard gate.continueWatching", "publicationRows(for: snapshot, acknowledged: CoreBridge.shared.acknowledgedShelfItems(for:))",
-            "publishEmpty(.historyUnavailable)", "shelfCandidates(from: rows, source: selection.source)")
+            "publishEmpty(.historyUnavailable)", "let permitted = rows.excludingUnboundLive(LiveStationPrivacy.membership, always: true)",
+            "shelfCandidates(from: permitted, source: selection.source)")
     ordered(writer, "func publicationRows(", "guard !snapshot.awaitsProducer", "snapshot.selection.source == .local",
             "snapshot.intent.isCurrent()", "let items = acknowledged(target)", "localItemsOverride: items",
             "!current.awaitsProducer", "current.intent == snapshot.intent", "current.intent.isCurrent()")

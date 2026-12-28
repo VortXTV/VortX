@@ -96,6 +96,11 @@ struct SettingsView: View {
     @AppStorage(PlaybackSettings.Key.customMpvOptions) private var customMpvOptions = ""
     @AppStorage(VXProbe.defaultsKey) private var probeLogging = false   // gated diagnostic logging + heartbeat
     @AppStorage(PerformanceMode.overrideKey) private var perfMode = "auto"
+    @AppStorage(BrowseRendering.lightKey) private var lightweightBrowsing = false
+    @AppStorage(BrowseRendering.ambientKey) private var ambientEffects = "auto"
+    @AppStorage(BrowseRendering.delayKey) private var trailerDelay = "auto"
+    @AppStorage(BrowseRendering.framingKey) private var trailerFraming = "fill"
+    @AppStorage(BrowseRendering.focalKey) private var trailerFocal = "center"
     @AppStorage(VisualEffects.backdropKey) private var effectsBackdrop = VisualEffects.auto
     @AppStorage(VisualEffects.glassKey) private var effectsGlass = VisualEffects.auto
     @AppStorage(VisualEffects.motionKey) private var effectsMotion = VisualEffects.auto
@@ -784,6 +789,21 @@ struct SettingsView: View {
                           selection: $trailerAutoplayOrder)
                 choiceRow(String(localized: "Teasers only"), [("0", "Off"), ("1", "On")],
                           selection: Binding(get: { trailerAutoplayTeasersOnly ? "1" : "0" }, set: { trailerAutoplayTeasersOnly = $0 == "1" }))
+                choiceRow(String(localized: "Trailer delay"), [
+                    ("auto", String(localized: "Auto")), ("1", String(localized: "1 second")),
+                    ("3", String(localized: "3 seconds")), ("5", String(localized: "5 seconds")),
+                    ("10", String(localized: "10 seconds"))], selection: $trailerDelay)
+                choiceRow(String(localized: "Preview framing"), [
+                    ("fit", String(localized: "Fit")), ("fill", String(localized: "Fill")),
+                    ("zoom", String(localized: "Zoom"))], selection: $trailerFraming)
+                if trailerFraming != "fit" {
+                    choiceRow(String(localized: "Focal point"), [
+                        ("center", String(localized: "Center")), ("top", String(localized: "Top")),
+                        ("bottom", String(localized: "Bottom")), ("left", String(localized: "Left")),
+                        ("right", String(localized: "Right"))], selection: $trailerFocal)
+                }
+                Text("Press Play/Pause on a moving preview to expand it. Press Back to return.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 Text("Oldest and Latest use the trailer's publication date. If no trailer matches, the artwork stays visible. You can still play trailers manually.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
@@ -1255,6 +1275,18 @@ struct SettingsView: View {
             Text("Auto keeps the full experience on capable Apple TVs and switches to a lighter one on older models like the Apple TV HD. Reduced shrinks playback buffers and sets the effects below to their light options so the remote stays responsive on weak hardware. Restart the app after changing this.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
 
+            choiceRow(String(localized: "Lightweight browsing"), [("0", String(localized: "Off")), ("1", String(localized: "On"))],
+                      selection: Binding(get: { lightweightBrowsing ? "1" : "0" }, set: { lightweightBrowsing = $0 == "1" }))
+            Text("Uses smaller artwork, waits for cards to settle and turns off ambient effects on this device.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            if !lightweightBrowsing {
+                choiceRow(String(localized: "Ambient effects"), [
+                    ("auto", String(localized: "Auto")), ("always", String(localized: "Always")),
+                    ("off", String(localized: "Off"))], selection: $ambientEffects)
+                Text("Auto reduces decorative fades and blur in Low Power Mode. Trailer and player settings stay the same.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            }
+
             // Effects and performance: each one Auto (follows Performance) or an explicit choice. Applies
             // as you move around; nothing here needs a restart. Kept on this Apple TV only.
             choiceRow(String(localized: "Focus backdrop"), [("auto", "Auto"), ("animated", "Animated"), ("still", "Still"), ("off", "Off")],
@@ -1569,12 +1601,10 @@ struct SettingsView: View {
             .toggleStyle(.switch).tint(Theme.Palette.accent)
             Text("Use a matching add-on subtitle when available. Keep the built-in track if loading fails.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-            if let preference = AddonSubtitleHearingToggle(core: core) {
+            if let preference = ProfileTrackSettings(core: core) {
                 preference.id(profiles.activeID)
                     .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
                     .toggleStyle(.switch).tint(Theme.Palette.accent)
-                Text("When full subtitles are on, prefer files marked SDH or CC for this profile on this device.")
-                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
             // Subtitle timing design S1 and 5.10: the contract's name and description, nothing else. VortX and
             // VortX Lite share this screen.

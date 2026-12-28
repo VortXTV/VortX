@@ -149,8 +149,15 @@ enum MultiAudioPolicyTests {
             MultiAudioPolicy.initialSourceTrack(
                 from: inventory,
                 requestedSourceIndex: nil,
-                preferredLanguages: ["ja-JP", "en-US"],
+                preferredLanguages: ["ja", "en-US"],
                 rejectTerms: ["commentary", "sdh"]) == japaneseAtmos)
+        check(
+            "initial selection: an explicit language variant precedes mix quality within its tier",
+            MultiAudioPolicy.initialSourceTrack(
+                from: inventory,
+                requestedSourceIndex: nil,
+                preferredLanguages: ["ja-JP", "en-US"],
+                rejectTerms: ["commentary", "sdh"]) == japaneseEightChannel)
         let ukrainian = Track(
             index: 7, codecID: eac3, channels: 6, language: "ukr",
             title: "Ukrainian", codecRank: 0)

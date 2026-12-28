@@ -144,7 +144,8 @@ async function hero(t, config, play = async () => {}, readOnlyVolume = false) {
     for (const { fn, ms } of [...intervals.values()]) if (duration === ms) fn();
   };
   const host = document.getElementById("featured");
-  return { open, board, starts, settings, observers, host, tickFor, video: () => host.querySelector("video") };
+  return { open, board, starts, settings, observers, host, tickFor, video: () => host.querySelector("video"),
+    scheduled: duration => [...timers.values()].filter(job => job.ms === duration).map(job => job.fn) };
 }
 
 test("fresh installs and disabled autoplay create no media and make no preview requests", async t => {
@@ -222,7 +223,7 @@ test("muting a playing preview leaves the full player's saved volume alone", asy
   assert.equal(f.video().volume, 0.2);
   f.video().currentTime = 5; f.tickFor(5000);
   assert.equal(f.video().muted, false);
-  document.getElementById("featured").querySelector(".featured-actions button").click();
+  document.getElementById("featured").querySelector("[data-mute-previews]").click();
   assert.equal(f.video().muted, true);
   assert.equal(f.settings.getSettings().trailerAutoplaySound, false);
   assert.deepEqual(JSON.parse(localStorage.getItem(key)), { volume: 0.2, muted: false });
@@ -293,7 +294,7 @@ test("an audible preview follows another tab's lower volume and mute without rai
   localStorage.setItem(key, JSON.stringify({ volume: 0.8, muted: false }));
   await f.open();
   const clip = f.video();
-  const muteButton = () => document.getElementById("featured").querySelector(".featured-actions button");
+  const muteButton = () => document.getElementById("featured").querySelector("[data-mute-previews]");
   assert.equal(clip.muted, true);
   clip.currentTime = 5; f.tickFor(5000);
   assert.equal(clip.muted, false);
@@ -618,5 +619,350 @@ test("a controller press with no focus movement wakes the catalogue and silences
   assert.equal(f.host.classList.contains("preview-idle"), true);
   window.dispatchEvent(new Event("vortx:controller-input"));
   assert.equal(f.host.classList.contains("preview-idle"), false);
+  assert.equal(clip.muted, true);
+});
+
+test("preview presentation is device-only, defaults to the existing timing and rejects malformed preferences", async t => {
+  const { settings } = await hero(t, {});
+  const defaults = { lightweightBrowsing: false, ambientEffects: "system", trailerDelay: 0, trailerFraming: "fill", trailerFocus: "center" };
+  const chosen = { lightweightBrowsing: true, ambientEffects: "off", trailerDelay: 10, trailerFraming: "fit", trailerFocus: "left" };
+  const { hostSettingField } = await import("./nativeHostEdits.ts");
+  const { mergeWebappSettingsIntoProfile } = await import("./syncSettings.ts");
+  const next = settings.updateSettings(chosen);
+  for (const [key, value] of Object.entries(defaults)) {
+    assert.equal(settings.canonicalizeSettings({ ...next, [key]: undefined })[key], value);
+    for (const bad of [null, {}, "true", "10", 6, -1, "<unsafe>"]) {
+      assert.equal(settings.canonicalizeSettings({ ...next, [key]: bad })[key], value, key);
+    }
+    assert.equal(hostSettingField(key), null);
+    assert.equal(JSON.stringify(mergeWebappSettingsIntoProfile({}, next)).includes(key), false);
+    assert.equal(settings.applySettingsSnapshot(defaults)[key], chosen[key]);
+  }
+  assert.equal(next.trailerAutoplayAllowed, false);
+  assert.equal(next.trailerAutoplaySound, false);
+});
+
+test("a long delay holds rotation, frames the actual video and never restarts on focus", async t => {
+  const f = await hero(t, { ...prefs, trailerDelay: 10, trailerFraming: "zoom", trailerFocus: "top" });
+  f.board.mountFeatured([movie, { ...movie, name: "Another", id: "tt7654321" }]);
+  f.observers.at(-1)(true);
+  f.tickFor(500); f.tickFor(6000); f.tickFor(280);
+  await flush();
+  assert.deepEqual(f.starts, []);
+  assert.equal(f.host.querySelector(".featured-title").textContent, "Film");
+  f.tickFor(10000);
+  await flush();
+  const clip = f.video();
+  assert.equal(clip.getAttribute("data-framing"), "zoom");
+  assert.equal(clip.style.objectPosition, "center top");
+  assert.equal(clip.style.transformOrigin, "center top");
+  f.host.querySelector("a").focus();
+  document.dispatchEvent(new FakeEvent("focusin"));
+  f.tickFor(500);
+  assert.deepEqual(f.starts, [true]);
+  assert.equal(document.fullscreenElement, null);
+});
+
+test("coverage, focus loss and revoked ownership cancel delayed work before a resolver or video starts", async t => {
+  const f = await hero(t, { ...prefs, trailerDelay: 3, tmdbKey: "fixture", trailerAutoplayOrder: "latest" });
+  const calls = [];
+  globalThis.fetch = async url => { calls.push(url); return Response.json({}); };
+  const detail = document.body.appendChild(document.createElement("section"));
+  detail.id = "detail-host";
+  for (const condition of ["covered", "background", "stale"]) {
+    let current = true;
+    f.board.mountFeatured([movie], () => current);
+    f.observers.at(-1)(true);
+    if (condition === "covered") detail.classList.add("active");
+    if (condition === "background") document.hasFocus = () => false;
+    if (condition === "stale") current = false;
+    f.tickFor(500); f.tickFor(3000);
+    await flush();
+    assert.deepEqual(calls, [], condition);
+    detail.classList.remove("active");
+    document.hasFocus = () => true;
+  }
+  assert.deepEqual(f.starts, []);
+});
+
+test("Expand uses the same live source and clock, yields to remote Back and releases on profile change", async t => {
+  const f = await hero(t, { ...prefs, trailerFraming: "fit", trailerFocus: "right", trailerDelay: 1 });
+  await f.open([movie, { ...movie, name: "Another", id: "tt7654321" }]);
+  const clip = f.video(), url = clip.src;
+  clip.duration = 90;
+  clip.currentTime = 19.75;
+  assert.equal(clip.getAttribute("data-framing"), "fit");
+  const expand = f.host.querySelector("[data-expand-trailer]");
+  assert.ok(expand);
+  expand.focus();
+  expand.click();
+  const dialog = document.getElementById("featured-expanded");
+  assert.equal(dialog.getAttribute("role"), "dialog");
+  assert.equal(dialog.getAttribute("aria-modal"), "true");
+  assert.equal(dialog.querySelector("video"), clip);
+  assert.equal(document.activeElement, dialog.querySelector("[data-trailer-back]"));
+  assert.equal(clip.currentTime, 19.75);
+  assert.equal(clip.src, url);
+  assert.equal(clip.muted, true);
+  assert.equal(f.host.classList.contains("preview-idle"), false);
+  f.tickFor(5000); f.tickFor(6000); f.tickFor(280);
+  assert.deepEqual(f.starts, [true]);
+  assert.equal(document.fullscreenElement, null);
+  assert.equal(f.video(), clip);
+  dialog.querySelector("[data-trailer-pause]").click();
+  assert.equal(clip.paused, true);
+  f.tickFor(10000);
+  assert.equal(f.video(), clip, "explicitly paused playback is not a frozen preview");
+  dialog.querySelector("[data-trailer-pause]").click();
+  await flush();
+  assert.equal(clip.paused, false);
+  dialog.querySelector("[data-trailer-back]").click();
+  assert.equal(document.activeElement, expand);
+  assert.equal(document.getElementById("featured-expanded"), null);
+  assert.equal(f.video(), clip);
+  assert.equal(clip.currentTime, 19.75);
+  expand.click();
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  assert.equal(f.video(), null);
+  assert.equal(clip.paused, true);
+  assert.equal(document.getElementById("featured-expanded"), null);
+  expand.click();
+  assert.equal(f.video(), null);
+});
+
+test("Expand keeps temporary sound under the same permissions and never writes player volume", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
+  const key = "vortx.web.player.volume.v2";
+  localStorage.setItem(key, JSON.stringify({ muted: false, volume: 0.25 }));
+  await f.open();
+  const clip = f.video();
+  clip.currentTime = 5;
+  f.tickFor(5000);
+  assert.equal(clip.muted, false);
+  document.dispatchEvent(new FakeEvent("keydown", { key: "ArrowRight" }));
+  assert.equal(clip.muted, true);
+  f.host.querySelector("[data-expand-trailer]").click();
+  assert.equal(clip.muted, true);
+  const sound = f.host.querySelector("[data-trailer-sound]");
+  sound.click();
+  assert.equal(clip.muted, false);
+  assert.equal(clip.volume, 0.25);
+  f.settings.updateSettings({ trailerAutoplaySound: false });
+  assert.equal(clip.muted, true);
+  sound.click();
+  assert.equal(clip.muted, true);
+  assert.deepEqual(JSON.parse(localStorage.getItem(key)), { muted: false, volume: 0.25 });
+  const back = new FakeEvent("keydown", { key: "Escape", bubbles: true });
+  document.activeElement.dispatchEvent(back);
+  assert.equal(back.defaultPrevented, true);
+  assert.equal(document.getElementById("featured-expanded"), null);
+});
+
+test("an ended, replaced or hidden clip cannot be promoted by a stale button", async t => {
+  const f = await hero(t, prefs);
+  for (const reason of ["ended", "replaced", "hidden"]) {
+    await f.open();
+    const clip = f.video(), expand = f.host.querySelector("[data-expand-trailer]");
+    assert.ok(expand);
+    if (reason === "ended") clip.ended = true;
+    if (reason === "replaced") clip.src = "https://fixture.invalid/other";
+    if (reason === "hidden") f.host.hidden = true;
+    expand.click();
+    assert.equal(document.getElementById("featured-expanded"), null, reason);
+    assert.equal(clip.paused, true);
+  }
+  assert.deepEqual(f.starts, [true, true, true]);
+});
+
+test("ambient effects follow charging without raising motion, opting into media or retaining stale listeners", async t => {
+  const f = await hero(t, {});
+  const battery = Object.assign(new EventTarget(), { charging: false });
+  const { observeBrowsePower } = await import("./browsePresentation.ts");
+  const root = document.documentElement;
+  const dispose = observeBrowsePower(root, async () => battery);
+  await flush();
+  assert.equal(root.getAttribute("data-discharging"), "true");
+  battery.charging = true;
+  battery.dispatchEvent(new Event("chargingchange"));
+  assert.equal(root.getAttribute("data-discharging"), null);
+  dispose();
+  battery.charging = false;
+  battery.dispatchEvent(new Event("chargingchange"));
+  assert.equal(root.getAttribute("data-discharging"), null);
+  const pending = deferred();
+  observeBrowsePower(root, () => pending.promise)();
+  pending.resolve(battery);
+  await flush();
+  assert.equal(root.getAttribute("data-discharging"), null);
+  const unavailable = observeBrowsePower(root, async () => { throw new Error("unsupported"); });
+  await flush();
+  unavailable();
+  f.settings.updateSettings({ lightweightBrowsing: true, ambientEffects: "always", performance: "reduced" });
+  await f.open();
+  assert.deepEqual(f.starts, []);
+});
+
+test("an old inline watchdog and idle callback cannot take over the expanded trailer", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
+  await f.open();
+  const [watchdog] = f.scheduled(10000);
+  const [idle] = f.scheduled(5000);
+  const clip = f.video();
+  f.host.querySelector("[data-expand-trailer]").click();
+  clip.currentTime = 6;
+  idle();
+  assert.equal(clip.muted, true);
+  assert.equal(f.host.classList.contains("preview-idle"), false);
+  f.host.querySelector("[data-trailer-pause]").click();
+  watchdog();
+  watchdog();
+  assert.equal(f.video(), clip);
+  assert.equal(f.scheduled(10000).length, 0);
+});
+
+test("a late resume after a change of profile cannot leave a detached trailer playing", async t => {
+  const pending = deferred();
+  let calls = 0;
+  const f = await hero(t, prefs, async () => { if (++calls === 2) await pending.promise; });
+  await f.open();
+  const clip = f.video();
+  f.host.querySelector("[data-expand-trailer]").click();
+  const pause = f.host.querySelector("[data-trailer-pause]");
+  pause.click();
+  pause.click();
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  pending.resolve();
+  await flush();
+  assert.equal(clip.paused, true);
+  assert.equal(clip.muted, true);
+  assert.equal(clip.isConnected, false);
+  assert.equal(f.video(), null);
+});
+
+test("a cancelled start stays silent and paused if play resolves after a background transition", async t => {
+  const pending = deferred();
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true }, () => pending.promise);
+  await f.open();
+  const clip = f.video();
+  document.hidden = true;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  pending.resolve();
+  await flush();
+  assert.equal(clip.paused, true);
+  assert.equal(clip.muted, true);
+  assert.equal(clip.isConnected, false);
+  assert.equal(f.video(), null);
+  assert.equal(f.scheduled(5000).length, 0);
+});
+
+test("full controls cannot expose unavailable sound or retain a replaced media source", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true }, clip => {
+    clip.audioTracks = { length: 0 };
+    clip.currentSrc = clip.src;
+  });
+  await f.open();
+  const clip = f.video();
+  f.host.querySelector("[data-expand-trailer]").click();
+  assert.equal(f.host.querySelector("[data-trailer-sound]").hidden, true);
+  clip.currentSrc = "https://fixture.invalid/third";
+  clip.dispatchEvent(new FakeEvent("playing"));
+  assert.equal(clip.paused, true);
+  assert.equal(f.video(), null);
+});
+
+test("a failed expanded trailer returns focus with a clear message and no automatic retry", async t => {
+  const f = await hero(t, prefs);
+  await f.open();
+  const clip = f.video();
+  f.host.querySelector("[data-expand-trailer]").click();
+  clip.dispatchEvent(new FakeEvent("error"));
+  assert.equal(f.video(), null);
+  assert.equal(document.activeElement, f.host.querySelector(".featured-actions a"));
+  assert.equal(f.host.querySelector('[role="status"]')?.textContent, "Trailer unavailable.");
+  assert.deepEqual(f.starts, [true]);
+  assert.equal(document.documentElement.classList.contains("trailer-open"), false);
+});
+
+test("on battery and with ambient effects off, artwork changes without a blank fade", async t => {
+  const f = await hero(t, { ambientEffects: "off" });
+  const items = [movie, { ...movie, id: "tt7654321", name: "Second" }];
+  const check = async () => {
+    await f.open(items);
+    f.tickFor(6000);
+    assert.equal(f.host.classList.contains("is-swapping"), false);
+    assert.equal(f.host.querySelector(".featured-title").textContent, "Second");
+  };
+  await check();
+  f.settings.updateSettings({ ambientEffects: "system" });
+  document.documentElement.setAttribute("data-discharging", "true");
+  await check();
+  f.settings.updateSettings({ ambientEffects: "always" });
+  await f.open(items);
+  f.tickFor(6000);
+  assert.equal(f.host.classList.contains("is-swapping"), true);
+  assert.deepEqual(f.starts, []);
+});
+
+test("lightweight TV browsing keeps an explicit spotlight step with the same remote seat", async t => {
+  const f = await hero(t, { lightweightBrowsing: true });
+  document.documentElement.classList.add("tv");
+  await f.open([movie, { ...movie, id: "tt7654321", name: "Second" }]);
+  const next = () => f.host.querySelector('[data-feature-step="1"]');
+  const previous = () => f.host.querySelector('[data-feature-step="-1"]');
+  const title = () => f.host.querySelector(".featured-title").textContent;
+  const stale = next();
+  assert.ok(stale);
+  stale.focus();
+  stale.click();
+  assert.equal(title(), "Second");
+  assert.equal(document.activeElement, next());
+  stale.click();
+  assert.equal(title(), "Second");
+  previous().focus();
+  previous().click();
+  assert.equal(title(), "Film");
+  assert.equal(document.activeElement, previous());
+  f.tickFor(6000);
+  f.tickFor(280);
+  assert.equal(title(), "Film");
+  assert.deepEqual(f.starts, []);
+});
+
+test("expanded playback keeps a withdrawn mute even if the browser emits an unmute event", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
+  await f.open();
+  const clip = f.video();
+  f.host.querySelector("[data-expand-trailer]").click();
+  const sound = f.host.querySelector("[data-trailer-sound]");
+  sound.focus();
+  sound.click();
+  assert.equal(clip.muted, false);
+  f.settings.updateSettings({ trailerAutoplaySound: false });
+  assert.equal(document.activeElement, f.host.querySelector("[data-trailer-back]"));
+  clip.muted = false;
+  clip.dispatchEvent(new FakeEvent("volumechange"));
+  assert.equal(clip.muted, true);
+  assert.equal(sound.hidden, true);
+  assert.deepEqual(f.starts, [true]);
+});
+
+test("a resume that settles after Back cannot pause the live inline trailer", async t => {
+  const pending = deferred();
+  let calls = 0;
+  const f = await hero(t, prefs, async clip => {
+    if (++calls === 2) { clip.paused = false; await pending.promise; }
+  });
+  await f.open();
+  const clip = f.video();
+  f.host.querySelector("[data-expand-trailer]").click();
+  const pause = f.host.querySelector("[data-trailer-pause]");
+  pause.click();
+  pause.click();
+  f.host.querySelector("[data-trailer-back]").click();
+  pending.resolve();
+  await flush();
+  assert.equal(document.getElementById("featured-expanded"), null);
+  assert.equal(f.video(), clip);
+  assert.equal(clip.paused, false);
   assert.equal(clip.muted, true);
 });

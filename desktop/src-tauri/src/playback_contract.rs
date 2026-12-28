@@ -12,7 +12,8 @@ pub(crate) fn reply(
             "base": base,
             "methods": [
                 "mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative", "mpv_status",
-                "mpv_set_replay_range", "mpv_step_frame", "mpv_replay_position", "mpv_set_scene_ranges"
+                "mpv_set_replay_range", "mpv_step_frame", "mpv_replay_position", "mpv_set_scene_ranges",
+                "mpv_tracks", "mpv_choose_track"
             ]
         })),
         Some(1) => Err("native playback is unavailable".into()),
@@ -76,7 +77,9 @@ mod tests {
                 "mpv_set_replay_range",
                 "mpv_step_frame",
                 "mpv_replay_position",
-                "mpv_set_scene_ranges"
+                "mpv_set_scene_ranges",
+                "mpv_tracks",
+                "mpv_choose_track"
             ])
         );
         assert!(reply(Some(1), base, false).is_err());
@@ -104,6 +107,8 @@ mod tests {
             "mpv_step_frame",
             "mpv_replay_position",
             "mpv_set_scene_ranges",
+            "mpv_tracks",
+            "mpv_choose_track",
         ];
         let mut permissions = vec!["core:default".to_owned()];
         permissions.extend(expected.map(|name| format!("allow-{}", name.replace('_', "-"))));

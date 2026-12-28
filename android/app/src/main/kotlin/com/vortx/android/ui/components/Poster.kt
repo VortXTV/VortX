@@ -259,7 +259,10 @@ fun PosterRail(
                 cardKind = cardKind,
                 landscape = posterStyle.landscape || cardKind == PosterViewportGeometryPolicy.CardKind.CONTINUE_WATCHING,
             )
+            val rowState = androidx.compose.foundation.lazy.rememberLazyListState()
+            BrowseMotion(rowState) {
             LazyRow(
+                state = rowState,
                 contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
                 horizontalArrangement = Arrangement.spacedBy(geometry.cardGap.dp),
             ) {
@@ -314,6 +317,7 @@ fun PosterRail(
                         )
                     }
                 }
+            }
             }
         }
     }

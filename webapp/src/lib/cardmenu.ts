@@ -6,6 +6,7 @@ import type { MetaItem } from "./types";
 import { onProfilesChange } from "./profiles";
 import { onSessionAuthority, sessionOwner } from "./vault";
 import { viewerStorageChanged } from "./viewerLocal";
+import { liveLocks, LIVE_LOCKS_KEY } from "./liveLocks";
 import { resolveBackendTrailer, trailerTitle, userTrailerLang } from "./trailer";
 import { getSettings } from "./settings";
 import { nativePlaybackOwned } from "./desktop";
@@ -35,7 +36,7 @@ function readCard(poster: HTMLElement): CardRef | null {
   // Recheck at action time too. A storage change can precede its notification.
   const current = () => {
     const detail = document.getElementById("detail-host");
-    return owns() && location.hash === route && !document.hidden &&
+    return owns() && liveLocks().allowsTitle({ type, id }) && location.hash === route && !document.hidden &&
       !poster.closest('[hidden], [inert], [aria-hidden="true"]') &&
       (!detail?.classList.contains("active") || detail.contains(poster)) &&
       document.getElementById("player")?.getAttribute("aria-hidden") !== "false" &&
@@ -43,7 +44,9 @@ function readCard(poster: HTMLElement): CardRef | null {
       poster.isConnected && posterCurrent(poster) && poster.getAttribute("href") === href;
   };
   const name = poster.getAttribute("title") ?? "";
-  const art = poster.querySelector<HTMLImageElement>(".poster-art")?.getAttribute("src") ?? undefined;
+  const image = poster.querySelector<HTMLImageElement>(".poster-art");
+  const art = image?.getAttribute("data-poster-original") ?? image?.getAttribute("src") ??
+    image?.getAttribute("data-poster-src") ?? undefined;
   return { href, poster, current, item: { id, type, name, poster: art } };
 }
 
@@ -292,7 +295,7 @@ export function initCardMenu(): void {
   onProfilesChange(retire);
   document.addEventListener("visibilitychange", retire);
   window.addEventListener("storage", event => {
-    if (viewerStorageChanged(event) || event.key?.startsWith("vortx.web.addons.")) retire();
+    if (event.key === LIVE_LOCKS_KEY || viewerStorageChanged(event) || event.key?.startsWith("vortx.web.addons.")) retire();
   });
   for (const event of ["blur", "pagehide", "hashchange", "popstate", "vortx:profile-changed", "vortx:addons-changed"]) {
     window.addEventListener(event, retire);

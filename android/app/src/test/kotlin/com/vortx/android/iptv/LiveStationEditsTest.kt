@@ -27,7 +27,7 @@ class LiveStationEditsTest {
     private val manual = LiveCustomGroup(custom, "Evening", members = listOf(c, a, b))
     private val linked = LiveCustomGroup(follow, "Around the clock", follow = first)
     private fun board(layout: LiveChannelLayout, catalogs: List<Catalog> = rows, choices: LiveStationChoices = LiveStationChoices()) =
-        LiveStationBoard(catalogs, mapOf(source to layout), false, choices)
+        LiveStationBoard(catalogs, mapOf(source to layout), false, choices = choices)
 
     @Test fun aliasesApplyToSearchRecentsAndRemindersWithoutChangingStationIdentityOrSports() {
         val layout = LiveChannelLayout(channelNames = mapOf(a to "Local football", c to "News desk"),

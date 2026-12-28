@@ -128,20 +128,49 @@ enum PlayerAutomaticCaptionChoice {
         }
     }
 
+    static func dialogue(in offers: [AddonSubtitle], languages: [String], preferences: TrackPreferences,
+                         target: PlaybackMutationTarget, core: CoreBridge) -> AddonSubtitle? {
+        var hearing = preferences.hearing
+        if hearing == .auto, enabled, let profile = preferenceProfile(target, core: core),
+           TrackPreferences.prefersAddonSDH(for: profile) { hearing = .prefer }
+        return TrackSelector.dialogue(in: offers, languages: languages, reject: preferences.rejectTerms,
+            hearing: hearing, metadata: { ($0.lang, $0.releaseName, $0.forced) })
+    }
+
     static func begin(offers: [AddonSubtitle], request: Request, languages: [String],
                       preferences: TrackPreferences, target: PlaybackMutationTarget, core: CoreBridge,
+                      currentPreferences: @escaping @MainActor () -> TrackPreferences,
                       completion: @escaping @MainActor (AddonSubtitle) -> Void) -> Bool {
         guard enabled, currentViewer(target, core: core) else { return false }
-        guard !offers.isEmpty, preferences == TrackPreferences.current else { return true }
+        guard !offers.isEmpty, preferences == currentPreferences() else { return true }
         let preferAddon = TrackPreferences.prefersAddonSubtitles
         func hearingPreference() -> Bool? {
-            preferenceProfile(target, core: core).map { TrackPreferences.prefersAddonSDH(for: $0) }
+            preferenceProfile(target, core: core).map { profile in
+                switch preferences.hearing {
+                case .auto: return TrackPreferences.prefersAddonSDH(for: profile)
+                case .prefer: return true
+                case .avoid: return false
+                }
+            }
         }
         let preferSDH = hearingPreference()
         let rejected = preferences.rejectTerms
         let makeQuery: @Sendable () -> AutomaticCaptionChoice? = {
-            AutomaticCaptionChoice(languages: languages, count: offers.count, rejected: rejected, preferSDH: preferSDH == true,
-                label: { (offers[$0].lang, offers[$0].releaseName, offers[$0].forced) }, canonical: TrackSelector.canonical)
+            guard !languages.isEmpty, let selected = request.fallback,
+                  let variant = TrackLanguage.resolve(selected.lang, title: selected.releaseName) else { return nil }
+            // Bind the native tie-break to the local variant and role. No release names or URLs
+            // are sent to the chooser, and all indices still address the original inventory.
+            let role = TrackHearingPreference.isMarked(selected.releaseName ?? "")
+            let mode = preferences.hearing
+            let terms = mode == .auto ? rejected : rejected.filter { $0.lowercased() != "sdh" }
+            return AutomaticCaptionChoice(languages: [variant.code], count: offers.count, rejected: terms,
+                preferSDH: preferSDH == true, label: { index in
+                    let row = offers[index]
+                    guard TrackLanguage.resolve(row.lang, title: row.releaseName) == variant,
+                          mode == .auto || role == TrackHearingPreference.isMarked(row.releaseName ?? "")
+                    else { return ("", nil, false) }
+                    return (variant.code, row.releaseName, row.forced)
+                }, canonical: TrackSelector.canonical)
         }
         // A rejected single offer cannot become a base-language fallback. Keep all larger scans
         // and native work off the main actor, with the installed inventory fixed for this request.
@@ -158,7 +187,7 @@ enum PlayerAutomaticCaptionChoice {
                       let query = makeQuery() else { return (nil, nil) }
                 return (query.resolveIndex(), query.eligibleFallback(fallbackIndex))
             }.value
-            guard !Task.isCancelled, currentViewer(target, core: core), preferences == TrackPreferences.current,
+            guard !Task.isCancelled, currentViewer(target, core: core), preferences == currentPreferences(),
                   preferAddon == TrackPreferences.prefersAddonSubtitles,
                   preferSDH == hearingPreference() else { return }
             if let selected = enabled ? (index ?? safeFallback) : safeFallback { completion(offers[selected]) }

@@ -147,7 +147,7 @@ let meta = guardedMetadata ? member(bridge, "private func scheduleOwnedMetadata(
     : section(bridge, from: "private func scheduleMetaDetailsRepublish()", until: "private static func appleCWMetaRefreshIsSettled")
 let board = guardedMetadata ? member(bridge, "private func scheduleNativeLegacyBoard(")
     : section(bridge, from: "private func scheduleBoardRebuild()", until: "private func buildBoardRows()")
-let rebuild = section(bridge, from: "func rebuildBoardRows()", until: "/// The Home board rows")
+let rebuild = member(bridge, "func rebuildBoardRows()")
 let repair = section(bridge, from: "private func scheduleSessionRepair()", until: "/// Refresh the library")
 let settlement = section(bridge, from: "private func settleAccountBindingIfProven()", until: "private func finishSettledAccountBinding()")
 let finishSettlement = section(bridge, from: "private func finishSettledAccountBinding()", until: "/// Dispatch an `Action::Ctx")

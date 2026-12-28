@@ -295,7 +295,9 @@ internal fun mergeDiscoverPreviews(items: Iterable<MetaItem>, byIdOnly: Boolean 
         val evidence = first.groupPreview?.let { original -> item.groupPreview?.let(original::intersect) }
         val facts = if (first.type == item.type && evidence != null && first.discoverFacts != null && item.discoverFacts != null)
             first.discoverFacts.intersect(item.discoverFacts, first, item) else DiscoverFacts(eligibleType = false)
-        merged[key] = first.copy(groupPreview = evidence, discoverFacts = facts)
+        merged[key] = first.copy(groupPreview = evidence, discoverFacts = facts,
+            liveEvidence = first.liveEvidence || item.liveEvidence,
+            liveAliases = if (item.liveAliases.isEmpty()) first.liveAliases else first.liveAliases + item.liveAliases)
     }
     return merged.values.toList()
 }

@@ -13,7 +13,7 @@ registerHooks({ resolve(name, context, next) {
   };
   if (name === "./desktop" && /\/nativePlayer\.ts/.test(context.parentURL ?? "")) {
     const source = "export const playTorrent=async()=>true,stopTorrent=async()=>{},setNativePaused=async()=>{}," +
-      "captureNativePlayback=()=>()=>true,captureNativeReplay=()=>globalThis.clock,torrentFile=s=>s," +
+      "captureNativePlayback=()=>()=>true,captureNativeTracks = () => undefined, captureNativeReplay=()=>globalThis.clock,torrentFile=s=>s," +
       "onNativeProgress=async()=>()=>{},nativePlaybackOwned=()=>true,nativeStatus=async()=>({state:'playing'}),seekNative=async()=>globalThis.clock?.seek?.();";
     return { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true };
   }

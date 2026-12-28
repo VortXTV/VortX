@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import com.vortx.android.R
+import com.vortx.android.model.RegionalTrackPreferences
 import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferences.AudioRole
 import com.vortx.android.player.audio.AudioRoute
@@ -44,19 +45,21 @@ object TrackSelector {
         // language chain, so a viewer who set a subtitle language also gets audio in that language. Default
         // OFF keeps the independent audio chain and every existing call site unchanged.
         val audioChain = if (matchAudioSub) preferences.subtitleLanguages else preferences.audioLanguages
-        val candidates = audioCandidates(audio, preferences)
-        val chainPick = firstMatch(candidates, audioChain, preferences.rejectTerms)
-        val first = chainPick ?: firstMatch(candidates, listOf("en"), preferences.rejectTerms)
+        val candidates = audioCandidates(audio, preferences).filterNot { isRejected(it, preferences.rejectTerms) }
+        val matches = candidates.bestLanguage(audioChain)
+        val preferred = if (!matchAudioSub && preferences.regional.audio == RegionalTrackPreferences.ORIGINAL)
+            matches.filter { it.markedOriginal }.ifEmpty { matches } else matches
+        val chainPick = preferred.firstOrNull()
+        var eligible = preferred.ifEmpty { candidates.bestLanguage(listOf("en")) }
+        val first = eligible.firstOrNull()
         var audioReason = when {
             first == null -> R.string.track_reason_player
             chainPick == null -> R.string.track_reason_english
             matchAudioSub -> R.string.track_reason_linked
             else -> R.string.track_reason_language
         }
-        var eligible = candidates
         var picked = first
         if (first != null && (preferences.audioRole != AudioRole.ANY || preferences.preferDefaultAudio)) {
-            eligible = candidates.filter { matches(it.lang, first.lang) && !isRejected(it, preferences.rejectTerms) }
             val role = when (preferences.audioRole) {
                 AudioRole.ANY -> emptyList()
                 AudioRole.DESCRIPTION -> eligible.filter { it.disposition.described }
@@ -88,7 +91,7 @@ object TrackSelector {
             usePreferredPolicy && preferences.forcedPolicy == TrackPreferences.ForcedPolicy.FORCED ->
                 if (sameLanguage == true) R.string.track_reason_same_audio else R.string.track_reason_forced
             subtitle == SUBTITLE_OFF -> R.string.track_reason_unmatched
-            preferences.preferSdh && subtitles.any { it.id == subtitle && it.disposition.sdh && !it.forced } ->
+            preferences.preferSdh && subtitles.any { it.id == subtitle && it.accessibleCaption && !it.forced } ->
                 R.string.track_reason_sdh
             sameLanguage == false -> R.string.track_reason_foreign
             else -> R.string.track_reason_language
@@ -159,43 +162,42 @@ object TrackSelector {
             subtitles.firstOrNull { it.id == primarySubtitleId }
         }
         val selectable = subtitles.filterNot { it.id == secondarySubtitleId }
-        for (language in preferences.subtitleLanguages) {
-            if (matches(primary?.lang, language)) return SUBTITLE_OFF
-            preferredCaption(selectable, preferences, listOf(language))?.let { return it.id }
-        }
-        return null
+        val desired = preferences.subtitleLanguages.mapNotNull(RegionalTrackLanguage::parse)
+        val best = preferredCaption(selectable, preferences)
+        val current = desired.priority(primary?.regionalLanguage())
+        if (current != RegionalTrackLanguage.NO_MATCH && current <= desired.priority(best?.regionalLanguage())) return SUBTITLE_OFF
+        return best?.id
     }
 
-    /** First track whose language matches the priority list and whose title isn't rejected. */
-    private fun firstMatch(tracks: List<PlayerTrack>, languages: List<String>, reject: List<String>): PlayerTrack? {
-        for (lang in languages) {
-            tracks.firstOrNull { matches(it.lang, lang) && !isRejected(it, reject) }?.let { return it }
-        }
-        return null
-    }
+    private fun firstMatch(tracks: List<PlayerTrack>, languages: List<String>, reject: List<String>) =
+        tracks.filterNot { isRejected(it, reject) }.bestLanguage(languages).firstOrNull()
 
     internal fun preferredCaption(
         tracks: List<PlayerTrack>, preferences: TrackPreferences,
         languages: List<String> = preferences.subtitleLanguages,
         allowForcedFallback: Boolean = true,
     ): PlayerTrack? {
-        if (!preferences.preferSdh && !preferences.followsAudio) {
-            return firstMatch(tracks, languages, preferences.rejectTerms)
+        val prefer = preferences.preferSdh
+        val avoid = preferences.regional.avoidSdh
+        val available = tracks.filterNot { it.disposition.commentary }
+        val withoutSdh = preferences.rejectTerms.filterNot { it.equals("sdh", ignoreCase = true) }
+        val best = available.filterNot {
+            it.forced || forcedLabel.containsMatchIn(it.title) ||
+                isRejected(it, if ((prefer || avoid) && it.accessibleCaption) withoutSdh else preferences.rejectTerms)
+        }.bestLanguage(languages)
+        best.firstOrNull()?.let { first ->
+            if (prefer || avoid) {
+                val variant = first.regionalLanguage()
+                return best.firstOrNull { it.accessibleCaption == prefer && it.regionalLanguage() == variant } ?: first
+            }
+            return first
         }
-        val sdhReject = preferences.rejectTerms.filterNot { it.equals("sdh", ignoreCase = true) }
-        val full = tracks.filterNot { it.disposition.commentary || it.forced || it.title.contains("forced", ignoreCase = true) }
-        for (language in languages) {
-            if (preferences.preferSdh) full.firstOrNull {
-                it.disposition.sdh && matches(it.lang, language) && !isRejected(it, sdhReject)
-            }?.let { return it }
-            full.firstOrNull {
-                matches(it.lang, language) && !isRejected(it, preferences.rejectTerms)
-            }?.let { return it }
-        }
-        // Keep foreign-dialogue cues on screen while waiting for a full external caption.
-        if (!allowForcedFallback) return null
-        return firstMatch(tracks.filterNot { it.disposition.commentary }, languages, preferences.rejectTerms)
+        // A signs-only track is still useful. Keep the existing external lookup policy for automatic mode.
+        if (!allowForcedFallback && (prefer || avoid || preferences.followsAudio)) return null
+        return firstMatch(available, languages, preferences.rejectTerms)
     }
+
+    private val forcedLabel = Regex("""(?:^|[^\p{L}\p{N}])forced(?:$|[^\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
 
     /** The subtitle track id to select, or `-1` for "off". Mirrors Apple `selectSubtitle`. */
     private fun selectSubtitle(
@@ -225,30 +227,31 @@ object TrackSelector {
      * only labels forced in its title. Off if nothing qualifies. Mirrors Apple's `.forced` branch.
      */
     private fun selectForcedSubtitle(subs: List<PlayerTrack>, preferences: TrackPreferences): Int {
-        for (lang in preferences.subtitleLanguages) {
-            subs.firstOrNull { it.forced && matches(it.lang, lang) && !isRejected(it, preferences.rejectTerms) }
-                ?.let { return it.id }
-        }
-        subs.firstOrNull { it.forced && !isRejected(it, preferences.rejectTerms) }?.let { return it.id }
-        for (lang in preferences.subtitleLanguages) {
-            subs.firstOrNull {
-                matches(it.lang, lang) &&
-                    it.title.lowercase().contains("forced") &&
-                    !isRejected(it, preferences.rejectTerms)
-            }?.let { return it.id }
-        }
+        val available = subs.filterNot { it.disposition.commentary || isRejected(it, preferences.rejectTerms) }
+        val forced = available.filter { it.forced }
+        forced.bestLanguage(preferences.subtitleLanguages).firstOrNull()?.let { return it.id }
+        // Unknown or foreign forced tracks keep their ordinary fallback. Never substitute a
+        // known incompatible script for the same language after its preference was checked.
+        val requested = preferences.subtitleLanguages.mapNotNull(RegionalTrackLanguage::parse)
+        forced.firstOrNull { row ->
+            val language = row.regionalLanguage()
+            language == null || requested.none { it.base == language.base }
+        }?.let { return it.id }
+        available.filter { forcedLabel.containsMatchIn(it.title) }.bestLanguage(preferences.subtitleLanguages)
+            .firstOrNull()?.let { return it.id }
         return SUBTITLE_OFF
     }
 
     internal fun isRejected(track: PlayerTrack, reject: List<String>): Boolean {
         val title = track.title.lowercase()
-        return reject.any { it.isNotEmpty() && title.contains(it.lowercase()) }
+        return reject.any { it.isNotEmpty() &&
+            (title.contains(it.lowercase()) || track.disposition.commentary && it.equals("commentary", true)) }
     }
 
     /** Language match, tolerant of 2- vs 3-letter ISO codes (en/eng) and region suffixes (en-US). */
     fun matches(a: String?, b: String?): Boolean {
-        val ca = canonical(a)
-        return ca.isNotEmpty() && ca == canonical(b)
+        val ca = RegionalTrackLanguage.parse(a) ?: return false
+        return ca.base == RegionalTrackLanguage.parse(b)?.base
     }
 
     /**

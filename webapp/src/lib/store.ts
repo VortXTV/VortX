@@ -1,4 +1,5 @@
 import type { Addon, MetaItem } from "./types";
+import { liveLocks, type LiveLocks } from "./liveLocks";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { canDisplaySavedPosters, sessionOwner } from "./vault";
 import { CINEMETA_URL, loadAddon, type CommunityReview } from "./addon";
@@ -62,8 +63,10 @@ export function nativeLibraryItems(): MetaItem[] {
     ? nativeLibraryRows(nativeProjection!, profile.id) : [];
 }
 function nativeLibraryRows(view: NativeSyncProjection, profileId: string): MetaItem[] {
+  const locks = liveLocks();
   return (view.libraryByProfile[profileId] ?? []).filter((row) =>
-    row.type !== "native_magnet" && row.type !== "torrent_playlist" && libraryText(row.id) && libraryText(row.type)) as MetaItem[];
+    row.type !== "native_magnet" && row.type !== "torrent_playlist" && libraryText(row.id) && libraryText(row.type) &&
+    locks.allowsTitle(row)) as MetaItem[];
 }
 export function nativeWatchlistItems(): MetaItem[] {
   if (nativeBlockedScope) return [];
@@ -77,7 +80,8 @@ export function nativeWatchlistItems(): MetaItem[] {
     else rows.set(key, { id: edit.id, type: edit.type, name: typeof edit.value.name === "string" ? edit.value.name : edit.id,
       poster: typeof edit.value.poster === "string" ? edit.value.poster : undefined, source: "vortx", addedAt: edit.value.addedAt } as MetaItem);
   }
-  return [...rows.values()].sort((a, b) => Number((b as any).addedAt ?? 0) - Number((a as any).addedAt ?? 0) || a.id.localeCompare(b.id));
+  const locks = liveLocks();
+  return [...rows.values()].filter(row => locks.allowsTitle(row)).sort((a, b) => Number((b as any).addedAt ?? 0) - Number((a as any).addedAt ?? 0) || a.id.localeCompare(b.id));
 }
 export function hasNativeAccountProjection(): boolean { return nativeProjection !== null || !!nativeBlockedScope; }
 let watchlistPusher: (item: MetaItem, added: boolean) => boolean = () => false;
@@ -125,6 +129,15 @@ export function sourcePreferenceProfile(accountId?: string) {
   const profile = matches[0];
   return matches.length === 1 && profile.binding && profile.binding === selected.binding &&
     !profile.pending && !profile.kids && !profile.locked ? selected : null;
+}
+
+/** A navigation fallback to Main is insufficient to change device restrictions. */
+export function liveLockOwner(account: string, id: string): boolean {
+  const viewer = sourcePreferenceProfile(account);
+  if (!viewer || viewer.id !== id || !viewer.owner || profileStore.movieCountSlot(id) === null) return false;
+  if (viewer.nativeScope && nativeProfile()?.main !== true) return false;
+  const key = "vortx.web.activeProfile.v1" + (viewer.nativeScope ? "." + viewer.nativeScope : "");
+  try { return localStorage.getItem(key) === id; } catch { return false; }
 }
 
 // The installed-add-on store. The web client has no account engine (that is the native app's job), so
@@ -256,6 +269,9 @@ export function registerAddonsSyncPusher(fn: ((hint?: AddonSyncHint) => void) | 
 export class AddonEditUnavailable extends Error {}
 
 export function addonEditNotice(): string | null {
+  const protection = liveLocks();
+  if (protection.protectedSettings && (!protection.available || installedUrls().some(protection.protects)))
+    return "Live source edits are locked on this device. The signed-in owner can change this in Live.";
   if (nativeBlockedScope) return "Your add-ons are unavailable. Open Settings and select Sync now to retry.";
   if (!nativeProjection) return null;
   const profile = nativeProfile();
@@ -470,7 +486,11 @@ function browserBookmark(value: unknown): MetaItem | null {
 }
 function browserLibraryRows(key: string | null): MetaItem[] {
   const current = key && readLibrary(key);
-  return current ? current.rows.map(browserBookmark).filter(item => item !== null) : [];
+  const locks = liveLocks();
+  return current ? current.rows.flatMap(row => {
+    const item = browserBookmark(row);
+    return item && locks.allowsTitle(row) ? [item] : [];
+  }) : [];
 }
 
 /** Capture one exact profile for a whole Home read. Never look the viewer up again
@@ -509,14 +529,17 @@ export function homeProfile(accountId?: string) {
     },
     libraryTimes() {
       const older: CWEntry[] = [];
-      const progress = profile ? foldContinueWatching(rawCW(target, undefined, older), cwIdentity).concat(older) : this.history();
+      const locks = liveLocks();
+      const progress = profile ? foldContinueWatching(rawCW(target, undefined, older, locks), cwIdentity).concat(older)
+        .filter(locks.allowsTitle) : this.history();
       return { progress, time: libraryTiming(progress, profile ? nativeWatchHistory(profile) : null) };
     },
     history(): CWEntry[] {
       const known = profile ? undefined : viewerProgress(key(CW_KEY));
-      const rows = profile ? rawCW(target) : readCWKey(key(CW_KEY), key(CW_TOMBSTONE_KEY))
+      const locks = liveLocks();
+      const rows = profile ? rawCW(target, undefined, undefined, locks) : readCWKey(key(CW_KEY), key(CW_TOMBSTONE_KEY))
         .filter(row => known?.get(row.resumeId) === progressProof(row));
-      return foldContinueWatching(rows, cwIdentity);
+      return foldContinueWatching(rows, cwIdentity).filter(locks.allowsTitle);
     },
   };
 }
@@ -842,7 +865,7 @@ export function completedMovieIds(): ReadonlySet<string> | null {
 }
 
 /** Every stored progress entry (one per played id), most-recently-watched first. */
-function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>, libraryMovies?: CWEntry[]): CWEntry[] {
+function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>, libraryMovies?: CWEntry[], locks?: LiveLocks): CWEntry[] {
   if (nativeBlockedScope || !target) return [];
   const { profile, key: keyFor } = target;
   if (profile) {
@@ -859,14 +882,14 @@ function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>, libr
     });
     const remote: CWEntry[] = [];
     for (const row of view.continueByProfile[profile.id] ?? []) {
-      if (typeof row.type !== "string") continue;
+      if (typeof row.type !== "string" || (locks && !locks.allowsTitle(row))) continue;
       const winner = fromNative(row);
       if (!isTombstoned(winner, finishes)) {
         remote.push(winner);
         continue;
       }
       for (const alternate of view.episodeAlternatesByProfile?.[profile.id]?.[row.id] ?? []) {
-        if (alternate.type !== row.type) continue;
+        if (alternate.type !== row.type || (locks && !locks.allowsTitle(alternate))) continue;
         // An opaque video ID is unique only within its original title. Check that
         // provider's marks before promoting the episode to the visible title.
         const original = fromNative(alternate);
@@ -896,7 +919,7 @@ function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>, libr
       })] : [];
     // Only a Library read includes movies beyond the Home cap. Run them through
     // the same dismissal, queued-edit and fresh local position checks as the rail.
-    const older = libraryMovies ? nativeLibraryMovieTail(profile).map(fromNative) : [];
+    const older = libraryMovies ? nativeLibraryMovieTail(profile).filter(row => !locks || locks.allowsTitle(row)).map(fromNative) : [];
     for (const row of [...remote, ...older, ...local, ...queued]) {
       const key = canonicalPlaybackIdentity(row.resumeId, row.type) ?? row.resumeId;
       const dirty = queued.includes(row);
@@ -931,7 +954,8 @@ function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>, libr
 /** In-progress titles for the rail, most-recent first, collapsed to ONE card per title (a series with
  *  several watched episodes shows once and links to its Detail). */
 export function continueWatching(): CWEntry[] {
-  return foldContinueWatching(rawCW(), cwIdentity);
+  const locks = liveLocks();
+  return foldContinueWatching(rawCW(mediaTarget(), undefined, undefined, locks), cwIdentity).filter(locks.allowsTitle);
 }
 
 /** The saved resume position (seconds) for a PLAYED id (episode id for a series), or 0 if none. */
@@ -1497,12 +1521,16 @@ function keepBrowserPermissions(settings: object, previous: string | null = null
  *  credential-bearing for the export UI to warn on. */
 export function exportBackup(): string {
   const data: Record<string, unknown> = {};
+  const locks = liveLocks();
   for (const key of BACKUP_KEYS) {
+    if (key === STORAGE_KEY && (locks.protectedSettings || locks.restricted)) continue;
     if (key === RECENT_KEY && recentTarget()?.key !== RECENT_KEY) continue;
     const raw = localStorage.getItem(key);
     if (raw == null) continue;
     try {
-      data[key] = JSON.parse(raw);
+      const value = JSON.parse(raw);
+      data[key] = locks.restricted && (key === LIBRARY_KEY || key === CW_KEY) && Array.isArray(value)
+        ? value.filter(row => libraryText(row?.type) && libraryText(row?.id) && locks.allowsTitle(row)) : value;
     } catch {
       // skip a corrupt key rather than fail the whole export
     }
@@ -1571,6 +1599,7 @@ export function importBackup(json: string): boolean {
     if (!data || typeof data !== "object" || Array.isArray(data)) return false;
     const keys = BACKUP_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(data, key));
     if (!keys.length || keys.some((key) => !validBackupValue(key, data[key]))) return false;
+    if (keys.includes(STORAGE_KEY) && liveLocks().protectedSettings) return false;
     const settings = data["vortx.web.settings.v1"];
     const writes: Record<string, string> = {};
     if (settings && typeof settings === "object") {

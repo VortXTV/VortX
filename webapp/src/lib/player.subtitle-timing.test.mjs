@@ -1563,3 +1563,43 @@ for (const mode of ["pending index", "language limit", "total limit"]) {
     if (mode !== "pending index") assert.ok(video.trackLabelled(rows.at(-1).label), "retain the previous visible choice");
   });
 }
+
+test("regional installed captions allow a neutral fallback, preserve SDH metadata and avoid an incompatible script", async t => {
+  const { updateSettings } = await import("./settings.ts");
+  const { keepSubtitleTracks } = await import("./addon.ts");
+  t.after(() => { player.close(); updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "", subtitlesMode: "always" }); });
+  updateSettings({ subtitleLang: "fr-CA", subtitleFallbackLang: "en", subtitlesMode: "always" });
+  const files = keepSubtitleTracks([
+    { lang: "fr-FR", url: "https://subs.test/paris.srt" },
+    { lang: "fra", url: "https://subs.test/neutral.srt", subtitleFileName: "Secret.Release.SDH.srt" },
+    { lang: "en", url: "https://subs.test/backup.srt" },
+  ]);
+  for (const { url } of files) serve(url, FILE_CUES);
+  await player.play("https://media.test/variant.mp4", "Variant", {
+    subtitleChoiceCurrent: () => true, subtitles: Promise.resolve(files),
+  });
+  const { video, ctx } = state.controls.at(-1);
+  await waitFor(() => video.children.length === 3, "installed captions attach");
+  assert.equal(video.textTracks.find(t => t.mode === "showing")?.language, "fra");
+  assert.match(video.textTracks[1].label, /SDH/);
+  assert.doesNotMatch(JSON.stringify(files), /Secret|Release/);
+  ctx.onSelectSubtitle(video.textTracks[0]);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(video.textTracks[0].mode, "showing");
+});
+
+test("a region can refine a browser default without overriding manual or forced selections", async t => {
+  const { updateSettings } = await import("./settings.ts");
+  t.after(() => { player.close(); updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "" }); });
+  updateSettings({ subtitleLang: "pt-BR", subtitleFallbackLang: "", subtitlesMode: "always" });
+  await player.play("https://media.test/regional.mp4", "Regional", { subtitleChoiceCurrent: () => true });
+  const { video, ctx } = state.controls.at(-1);
+  const neutral = Object.assign(new FakeTextTrack("subtitles", "por"), { mode: "showing" });
+  const exact = new FakeTextTrack("subtitles", "pob");
+  video.builtins.push(neutral, exact);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.deepEqual(video.textTracks.map(row => row.mode), ["disabled", "showing"]);
+  ctx.onSelectSubtitle(neutral);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.deepEqual(video.textTracks.map(row => row.mode), ["showing", "disabled"]);
+});

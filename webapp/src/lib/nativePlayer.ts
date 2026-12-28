@@ -21,6 +21,7 @@ import { captureProgressAdmission, cwPosition, recordProgress } from "./store";
 import {
   captureNativePlayback,
   captureNativeReplay,
+  captureNativeTracks,
   nativePlaybackOwned,
   nativeStatus,
   onNativeProgress,
@@ -33,6 +34,8 @@ import {
 } from "./desktop";
 import type { ControllerInputEvent } from "./gamepad";
 import type { Stream } from "./types";
+import { trackEditor, trackPlan, type TitleTracks } from "./trackPreferences";
+import { nativeTracks } from "./nativeTracks";
 import { setLabel, setText } from "./domText";
 import { editingKey, isTypingTarget, playerKey, playerShortcuts, sameKey, type PlayerKey } from "./playerSeek";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
@@ -62,6 +65,7 @@ interface NativeItem {
 }
 
 export interface NativePlayOptions {
+  titleTracks?: TitleTracks;
   advisory?: StartAdvisory;
   live?: boolean;
   /** Native torrent playback cannot offer a private session. */
@@ -110,6 +114,7 @@ let info: ReturnType<typeof openInfo> | undefined;
 let controlsMenu: ReturnType<typeof nativeControlsMenu> | undefined;
 let replay: ReturnType<typeof nativeReplay> | undefined;
 let seasonFiles: ReturnType<typeof nativeSeasonFiles> | undefined;
+let tracks: ReturnType<typeof nativeTracks> | undefined;
 let scenes: ReturnType<typeof nativeScenes>;
 let problem: ReturnType<typeof mountPlaybackProblem>;
 let dismissAdvisory: (() => boolean) | undefined;
@@ -201,6 +206,7 @@ function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
     if (!current()) return;
     menu.hidden = false;
     replay?.refresh();
+    void tracks?.refresh();
     scenes?.refresh();
     actions.more.setAttribute("aria-expanded", "true");
     revealChrome(host);
@@ -351,6 +357,8 @@ function teardown(keepProblem = false): void {
   if (!keepProblem) retireNativeProblem();
   replay?.dispose();
   replay = undefined;
+  tracks?.dispose();
+  tracks = undefined;
   seasonFiles?.dispose();
   seasonFiles = undefined;
   scenes?.dispose();
@@ -636,6 +644,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   setStatus(host, "Starting…");
   const admitted = captureProgressAdmission(options.live ? undefined : options.item);
   const replayViewer = viewerLocal("player-actions");
+  const trackViewer = trackEditor(viewerLocal("track-preferences"));
+  const preferences = () => trackPlan(getSettings(), trackViewer?.current() ? trackViewer.values : undefined, options.titleTracks);
   const mounted = captureMount(host);
   let playbackCurrent: ReturnType<typeof captureNativePlayback> | undefined;
   let retired = false;
@@ -659,6 +669,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     requestedNext = true;
     upcoming?.clear();
     seasonFiles?.dispose();
+    tracks?.dispose();
     replay?.dispose();
     scenes?.dispose();
     controlsMenu?.close(false);
@@ -794,6 +805,9 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const infoButton = host.querySelector<HTMLElement>('[data-native-action="info"]');
   if (infoButton) infoButton.hidden = false;
   controlsMenu.ready();
+  tracks = nativeTracks(host.querySelector<HTMLElement>(".pa-native")!, captureNativeTracks(),
+    () => canControl() && item === options.item && item?.id === replayId && item?.resumeId === replayEpisode &&
+      item?.type === replayType && (!trackViewer || trackViewer.current()), preferences);
   if (options.upNext && options.onNextEpisode && !options.live && item?.type === "series") {
     const prompt = options.upNext;
     upcoming = mountUpNext(host, prompt, {
@@ -836,7 +850,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   if (tools && scope && item && n !== undefined && browse?.episode?.season === scope.season &&
       browse.episode.id === item.resumeId && scope.matches(item, n)) {
     seasonFiles = nativeSeasonFiles(host, scope, n, tools, () => canControl() && !options.live &&
-      item === options.item && item.id === replayId && item.resumeId === replayEpisode && scope.matches(item, n));
+      item === options.item && item.id === replayId && item.resumeId === replayEpisode && scope.matches(item, n), preferences);
   }
   if (browse) browser = mountPlayerBrowser(host, {
     ...browse,
@@ -918,6 +932,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     upcoming = undefined;
     dismissAdvisory?.();
     seasonFiles?.dispose();
+    tracks?.dispose(false);
     replay?.dispose();
     scenes?.dispose();
     retireNativeProblem();
@@ -999,6 +1014,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       return;
     }
     if (status.state === "playing") {
+      void tracks?.refresh();
       if (misses >= 2) {
         setStatus(host, "");
         revealChrome(host);

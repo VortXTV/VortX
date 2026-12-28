@@ -1377,6 +1377,7 @@ private struct HomeCinemaAtmosphere: View {
 }
 
 struct iOSHomeView: View {
+    @Environment(\.browseDecorations) private var decorations
     /// True only when this is the visible tab; gates the macOS window-titlebar wordmark (#46).
     var isActive: Bool = true
     var onBrowse: (() -> Void)? = nil
@@ -1797,11 +1798,15 @@ struct iOSHomeView: View {
         }
     }
 
-    private var homeAmbientCanvas: some View {
-        HomeHeroBackdrop(model: hero, tint: heroOwner.tint,
-                         canvas: theme.canvas, fallbackAccent: theme.accent,
-                         reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased,
-                         reach: FeaturedHeroView.heroHeight + Self.homeHeroExtension + 180)
+    @ViewBuilder private var homeAmbientCanvas: some View {
+        if decorations {
+            HomeHeroBackdrop(model: hero, tint: heroOwner.tint,
+                             canvas: theme.canvas, fallbackAccent: theme.accent,
+                             reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased,
+                             reach: FeaturedHeroView.heroHeight + Self.homeHeroExtension + 180)
+        } else {
+            theme.canvas
+        }
     }
 
     #if os(macOS)
@@ -2192,7 +2197,6 @@ struct iOSHomeView: View {
             // so a signed-in session (board already loaded at bootstrap) isn't re-fetched.
             if !profiles.needsPicker && core.boardRows.isEmpty && !core.homeCatalogueAdmitted { core.loadBoard() }
             else { core.refreshHomeCatalogueDemand() }
-            FeaturedHeroModel.configureMetaSources(core.addons)
             if isActive, scenePhase == .active { HomeContinueWatchingSelection.refreshCurrent(core: core, profiles: profiles) }
             hero.seed(heroCandidates, reduceMotion: reduceMotion)
             refreshTopPicks()
@@ -2417,12 +2421,11 @@ struct iOSHomeView: View {
         // catalogs I can't remove from Home" report). The render + hero pool are gated on the same flag.
         .onValueChange(of: showCuratedRails) { show in if show { curated.load() } else { curated.clear() } }
         .onValueChange(of: showCollectionsHub) { show in if show { collectionsHub.load() } }   // no clear() on toggle-off: the render is already gated on showCollectionsHub, and clear() blanked the shared hub for the OTHER surface (Home vs Discover)
-        // Addons hydrate ASYNC, after onAppear, so configureMetaSources(core.addons) above often ran with
-        // an empty set, leaving tmdb:/tvdb:/kitsu: hero items un-enriched (no rating/logo/backdrop on Home,
-        // Discover, Library CW). Re-configure + re-seed once addons arrive so enrichment can reach the
-        // installed meta add-on, and rebuild Upcoming Episodes (its sweep also needs the meta add-ons).
-        // tvOS already does this (HomeView/LiveView .onChange(of: core.addons.count)).
-        .onValueChange(of: core.addons.count) { _ in FeaturedHeroModel.configureMetaSources(core.addons); if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }; refreshReleaseCalendar() }
+        // A replacement provider registry may have the same count. Read it after publication.
+        .onValueChange(of: core.addons.count) { _ in refreshReleaseCalendar() }
+        .onReceive(core.$addons.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }
+        }
         // Trakt disconnect: drop the watchlist rail immediately rather than waiting for the refresh window.
         .onReceive(NotificationCenter.default.publisher(for: TraktRailsModel.disconnectedNote)) { _ in traktRails.clear() }
         // SIMKL disconnect: same contract as Trakt above, drop the plan-to-watch rail now.
@@ -3723,7 +3726,6 @@ struct iOSLibraryView: View {
             }
             #endif
             let refreshed = refreshOverlayHeroCandidates()
-            FeaturedHeroModel.configureMetaSources(core.addons)
             hero.seed(usesOverlayLibrary ? refreshed : heroCandidates, reduceMotion: reduceMotion)
         }
         .onValueChange(of: heroCandidateSignature) { _ in
@@ -3739,11 +3741,10 @@ struct iOSLibraryView: View {
             let refreshed = refreshOverlayHeroCandidates()
             if isActive { hero.seed(usesOverlayLibrary ? refreshed : heroCandidates, reduceMotion: reduceMotion) }
         }
-        // Addons hydrate ASYNC, after onAppear, so configureMetaSources(core.addons) above often ran with
-        // an empty set, leaving tmdb:/tvdb:/kitsu: hero items un-enriched (no rating/logo/backdrop on Home,
-        // Discover, Library CW). Re-configure + re-seed once addons arrive so enrichment can reach the
-        // installed meta add-on. tvOS already does this (HomeView/LiveView .onChange(of: core.addons.count)).
-        .onValueChange(of: core.addons.count) { _ in FeaturedHeroModel.configureMetaSources(core.addons); if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) } }
+        // A replacement provider registry may have the same count. Read it after publication.
+        .onReceive(core.$addons.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }
+        }
         .onDisappear {
             #if !os(tvOS)
             continueWatchingRequestID = nil
@@ -5394,7 +5395,6 @@ struct iOSDiscoverView: View {
             if active { hero.seed(heroCandidates, reduceMotion: reduceMotion) } else { hero.stop() }
         }
         .onAppear {
-            FeaturedHeroModel.configureMetaSources(core.addons)
             hero.seed(heroCandidates, reduceMotion: reduceMotion)
             if showCollectionsHub { collectionsHub.load() }
         }
@@ -5404,11 +5404,10 @@ struct iOSDiscoverView: View {
         .onValueChange(of: heroCandidateSignature) { _ in
             if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }
         }
-        // Addons hydrate ASYNC, after onAppear, so configureMetaSources(core.addons) above often ran with
-        // an empty set, leaving tmdb:/tvdb:/kitsu: hero items un-enriched (no rating/logo/backdrop on Home,
-        // Discover, Library CW). Re-configure + re-seed once addons arrive so enrichment can reach the
-        // installed meta add-on. tvOS already does this (HomeView/LiveView .onChange(of: core.addons.count)).
-        .onValueChange(of: core.addons.count) { _ in FeaturedHeroModel.configureMetaSources(core.addons); if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) } }
+        // A replacement provider registry may have the same count. Read it after publication.
+        .onReceive(core.$addons.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }
+        }
         #if os(macOS)
         // Merged Discover+Search mode: the Search tab is dropped, so the persistent top bar's submit
         // routes here. Consume the pending query into the inline merged search (same engine contract).
@@ -7489,27 +7488,36 @@ private typealias PlatformPosterImage = NSImage
 /// treats a cancel as not-a-failure so the next appear retries, and shows a film placeholder only on a real
 /// failure. The caller keeps its own frame / crop / clip so the fill-crop framing (F37) is unchanged.
 struct CachedPosterImage: View {
+    @Environment(\.browseRendering) private var rendering
     let url: String?
     var fallbackURLs: [String?] = []
     @State private var result: LoadResult?
     @Environment(\.cinemaFixtureDisablesArtworkLoading) private var disablesArtworkLoading
 
-    private struct LoadResult {
+    private struct Request: Equatable {
         let candidates: [String]
+        let pixels: Int
+    }
+
+    private struct LoadResult {
+        let request: Request
         let image: VXPosterImage?
     }
 
     /// Paint instantly (no task hop, no blank frame) when the decoded image is already in memory. The
     /// `.task` still runs to load a cold poster; on a warm one it returns immediately.
     private func synchronousCache(_ candidates: [String]) -> VXPosterImage? {
-        candidates.lazy.compactMap(URL.init(string:)).compactMap { PosterImageLoader.cached($0) }.first
+        candidates.lazy.compactMap(URL.init(string:)).compactMap {
+            PosterImageLoader.cached($0, maxPixel: CGFloat(rendering.posterPixels))
+        }.first
     }
 
     var body: some View {
         let candidates = fallbackURLs.isEmpty
             ? [url].compactMap { $0 }.filter { !$0.isEmpty }
             : ArtworkFallbackPolicy.candidates([url] + fallbackURLs)
-        let current = result.flatMap { $0.candidates == candidates ? $0 : nil }
+        let request = Request(candidates: candidates, pixels: rendering.posterPixels)
+        let current = result.flatMap { $0.request == request ? $0 : nil }
         let renderedImage = Group {
             if let image = current?.image ?? synchronousCache(candidates) {
                 imageView(image).resizable().scaledToFill()
@@ -7523,7 +7531,7 @@ struct CachedPosterImage: View {
         if disablesArtworkLoading {
             renderedImage
         } else {
-            renderedImage.task(id: candidates) { await load(candidates) }
+            renderedImage.task(id: request) { await load(request) }
         }
     }
 
@@ -7535,29 +7543,41 @@ struct CachedPosterImage: View {
         #endif
     }
 
-    private func load(_ candidates: [String]) async {
-        var image = await ArtworkFallbackPolicy.firstAvailable(candidates) { await PosterImageLoader.load($0) }
+    private func load(_ request: Request) async {
+        let candidates = request.candidates
+        if let cached = synchronousCache(candidates) {
+            result = .init(request: request, image: cached)
+            return
+        }
+        guard !candidates.isEmpty, await rendering.readyForArtwork() else { return }
+        var image = await ArtworkFallbackPolicy.firstAvailable(candidates) {
+            await PosterImageLoader.load($0, maxPixel: CGFloat(request.pixels))
+        }
         guard !Task.isCancelled else { return }
         if image == nil, !candidates.isEmpty {
             // Keep one bounded retry for a card that stays visible after a short network interruption.
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled else { return }
-            image = await ArtworkFallbackPolicy.firstAvailable(candidates) { await PosterImageLoader.load($0) }
+            image = await ArtworkFallbackPolicy.firstAvailable(candidates) {
+                await PosterImageLoader.load($0, maxPixel: CGFloat(request.pixels))
+            }
         }
         guard !Task.isCancelled else { return }
-        result = .init(candidates: candidates, image: image)
+        result = .init(request: request, image: image)
     }
 }
 
 /// Privacy-preserving image for account-private remote rows. It paints only an already-decoded local
 /// poster and never starts a request or writes the shared artwork caches.
 private struct WarmCachedPosterImage: View {
+    @Environment(\.browseRendering) private var rendering
+    @Environment(\.browseDecorations) private var decorations
     let url: String?
     var landscape = false
 
     private var image: VXPosterImage? {
         guard let url, let parsed = URL(string: url) else { return nil }
-        return PosterImageLoader.cached(parsed)
+        return PosterImageLoader.cached(parsed, maxPixel: CGFloat(rendering.posterPixels))
     }
 
     var body: some View {
@@ -7569,7 +7589,8 @@ private struct WarmCachedPosterImage: View {
                 let poster = Image(nsImage: image)
                 #endif
                 if landscape {
-                    LandscapePosterFallback(image: poster, background: Theme.Palette.surface1, posterInset: 6)
+                    LandscapePosterFallback(image: poster, background: Theme.Palette.surface1,
+                                            blurRadius: decorations ? 18 : nil, posterInset: 6)
                 } else {
                     poster.resizable().scaledToFill()
                 }
@@ -7588,6 +7609,8 @@ private struct WarmCachedPosterImage: View {
 /// TEXTLESS TMDB backdrop resolved by id via `LandscapeBackdropCache`. The card can paint its supplied
 /// art while the backdrop lookup is pending or unavailable, using a blurred fill behind a fit copy.
 private struct LandscapeArtiOS: View {
+    @Environment(\.browseRendering) private var rendering
+    @Environment(\.browseDecorations) private var decorations
     let id: String
     let type: String
     let title: String
@@ -7602,6 +7625,7 @@ private struct LandscapeArtiOS: View {
         let type: String
         let posters: [String]
         let ratedPoster: String?
+        let pixels: Int
     }
 
     private struct ArtworkResult {
@@ -7610,11 +7634,10 @@ private struct LandscapeArtiOS: View {
         var url: String? = nil
     }
 
-    private static let maxPixel: CGFloat = 1280
-
     private var request: Request {
         let candidates = PosterArtwork.landscapePosters(id: id, originals: posters)
-        return .init(id: id, type: type, posters: candidates.urls, ratedPoster: candidates.ratedPoster)
+        return .init(id: id, type: type, posters: candidates.urls, ratedPoster: candidates.ratedPoster,
+                     pixels: rendering.landscapePixels)
     }
 
     var body: some View {
@@ -7624,7 +7647,7 @@ private struct LandscapeArtiOS: View {
         let logo = titleLogo.flatMap { $0.request == request ? $0.image : nil }
         let cached = request.posters.lazy.compactMap { raw -> ArtworkResult? in
             guard let url = URL(string: raw),
-                  let image = PosterImageLoader.cached(url, maxPixel: Self.maxPixel) else { return nil }
+                  let image = PosterImageLoader.cached(url, maxPixel: CGFloat(request.pixels)) else { return nil }
             return ArtworkResult(request: request, image: image, url: raw)
         }.first
         let visiblePoster = poster?.image == nil ? cached : poster
@@ -7635,7 +7658,8 @@ private struct LandscapeArtiOS: View {
                 if let image = backdrop?.image {
                     imageView(image).resizable().scaledToFill()
                 } else if let image = visiblePoster?.image {
-                    LandscapePosterFallback(image: imageView(image), background: Theme.Palette.surface1)
+                    LandscapePosterFallback(image: imageView(image), background: Theme.Palette.surface1,
+                                            blurRadius: decorations ? 18 : nil)
                 } else if backdrop != nil, poster != nil {
                     Image(systemName: "film").font(.system(size: 24)).foregroundStyle(Theme.Palette.textTertiary)
                 }
@@ -7648,8 +7672,15 @@ private struct LandscapeArtiOS: View {
                                 textSize: 10, reservedTrailing: 28, fallbackIMDb: fallbackIMDb)
                     .padding(6)
             }
-            .task(id: request) { await loadPoster(request) }
-            .task(id: request) { await loadBackdrop(request) }
+            .task(id: request) {
+                if !rendering.lightweight { await loadPoster(request) }
+            }
+            .task(id: request) {
+                guard await rendering.readyForArtwork() else { return }
+                await loadBackdrop(request)
+                // Only fetch fallback art after a real miss in lightweight mode.
+                if rendering.lightweight, !Task.isCancelled { await loadPoster(request) }
+            }
     }
 
     /// The title ON the backdrop: the clean TMDB clearlogo when one resolves, else styled text, over a
@@ -7684,7 +7715,7 @@ private struct LandscapeArtiOS: View {
         if backdropResult?.request == request, backdropResult?.image != nil { return }
         if posterResult?.request == request, posterResult?.image != nil { return }
         let loaded: ArtworkResult? = await ArtworkFallbackPolicy.firstAvailable(request.posters) { url in
-            guard let image = await PosterImageLoader.load(url, maxPixel: Self.maxPixel) else { return nil }
+            guard let image = await PosterImageLoader.load(url, maxPixel: CGFloat(request.pixels)) else { return nil }
             return ArtworkResult(request: request, image: image, url: url)
         }
         guard !Task.isCancelled else { return }
@@ -7696,7 +7727,7 @@ private struct LandscapeArtiOS: View {
             let backdrop = await LandscapeBackdropCache.backdrop(id: request.id, type: request.type)
             guard !Task.isCancelled else { return }
             let image: PlatformPosterImage? = if let backdrop {
-                await PosterImageLoader.load(backdrop, maxPixel: Self.maxPixel)
+                await PosterImageLoader.load(backdrop, maxPixel: CGFloat(request.pixels))
             } else {
                 nil
             }
@@ -7704,11 +7735,12 @@ private struct LandscapeArtiOS: View {
             backdropResult = .init(request: request, image: image)
         }
         // A scroll-away may have cancelled the logo after the backdrop was already painted.
+        guard !rendering.lightweight else { return }
         if titleLogo?.request == request, titleLogo?.image != nil { return }
         guard backdropResult?.request == request, backdropResult?.image != nil, !Task.isCancelled,
               let logo = await LandscapeBackdropCache.logo(id: request.id, type: request.type),
               !Task.isCancelled else { return }
-        let loadedLogo = await PosterImageLoader.load(logo, maxPixel: Self.maxPixel)
+        let loadedLogo = await PosterImageLoader.load(logo, maxPixel: CGFloat(request.pixels))
         guard !Task.isCancelled else { return }
         titleLogo = .init(request: request, image: loadedLogo)
     }

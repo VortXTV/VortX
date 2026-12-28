@@ -88,6 +88,8 @@ function httpSourcePlayer(played) {
   let linkPosition = 37;
   return productionFunction("../views/detail.ts", "async function playStream(", "/** The episode that follows", {
     state: null,
+    titleTracks: () => undefined,
+    liveLocks: () => ({ restricted: false }),
     hasArchive,
     isPlayerOpen: () => false,
     playNative: (...args) => played.push(args),

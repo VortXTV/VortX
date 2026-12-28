@@ -36,6 +36,7 @@ data class TrackPreferences(
     val preferDefaultAudio: Boolean = false,
     val preferSdh: Boolean = false,
     val followPlayingAudio: Boolean = false,
+    val regional: RegionalTrackPreferences = RegionalTrackPreferences(),
 ) {
     enum class AudioRole { ANY, DESCRIPTION, HEARING_IMPAIRED }
 
@@ -170,6 +171,7 @@ class TrackPreferencesStore internal constructor(
                 preferDefaultAudio = "defaultAudio" in saved,
                 preferSdh = "sdh" in saved,
                 followPlayingAudio = "followAudio" in saved,
+                regional = RegionalTrackPreferences.read(saved),
             )
         }
 
@@ -181,12 +183,17 @@ class TrackPreferencesStore internal constructor(
             .putString(KEY_FORCED, p.forcedPolicy.storageValue)
             .putString(KEY_REJECT, p.rejectTerms.joinToString(","))
             .apply()
+        savePriorities(p)
+    }
+
+    internal fun savePriorities(p: TrackPreferences) {
         if (viewer == null || viewer != currentViewer()) return
         val saved = buildSet {
             if (p.audioRole != TrackPreferences.AudioRole.ANY) add(p.audioRole.name)
             if (p.preferDefaultAudio) add("defaultAudio")
             if (p.preferSdh) add("sdh")
             if (p.followPlayingAudio) add("followAudio")
+            p.regional.store(this)
         }
         priorities.edit().putStringSet(viewer.key, saved.takeIf { it.isNotEmpty() }).apply()
     }

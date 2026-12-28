@@ -131,3 +131,16 @@ test("Playback shows a labelled Trailer language choice with Automatic first and
   assert.equal((select.match(/ selected>/g) ?? []).length, 1);
   assert.match(markup, /<span>Trailer language<\/span>/);
 });
+
+test("trailer preview controls expose the selected delay, framing and focal position to a remote", () => {
+  const render = Function("row", "segmented", viewSource([
+    viewPart("function trailerPresentationRows(", "function trailerLanguageRow("),
+  ]) + ";return trailerPresentationRows;")((_, content) => content,
+    (items, action, key, label) => JSON.stringify([action, key, label, items.filter(item => item.on).map(item => item.value)]) + "\n");
+  const groups = render({ trailerDelay: 3, trailerFraming: "zoom", trailerFocus: "bottom" }).trim().split("\n").map(JSON.parse);
+  assert.deepEqual(groups, [
+    ["set-trailer-delay", "delay", "Trailer delay", ["3"]],
+    ["set-trailer-framing", "framing", "Trailer framing", ["zoom"]],
+    ["set-trailer-focus", "focus", "Trailer focal point", ["bottom"]],
+  ]);
+});

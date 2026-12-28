@@ -171,6 +171,7 @@ struct VortXTVApp: App {
                 }
             }
             .modifier(EpisodeReminderLifecycle())
+            .modifier(BrowseAppearanceRoot())
             .environmentObject(account)
             .environmentObject(core)
             .environmentObject(presenter)

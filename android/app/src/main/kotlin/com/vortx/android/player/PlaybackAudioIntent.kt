@@ -9,17 +9,21 @@ internal fun playbackAudioLanguage(value: String?): String? {
 }
 
 /** User intent across files; engine-local track identifiers are deliberately not retained. */
-data class PlaybackAudioIntent(val language: String?, val role: Role) {
+data class PlaybackAudioIntent(val language: String?, val role: Role, val variant: String? = null) {
     enum class Role { MAIN, COMMENTARY, DESCRIPTION, HEARING_IMPAIRED }
 
     fun matchingTracks(tracks: List<PlayerTrack>): List<PlayerTrack> {
         val preferred = playbackAudioLanguage(language) ?: return emptyList()
         return tracks.filter { playbackAudioLanguage(it.lang) == preferred && roleOf(it) == role }
+            .bestLanguage(listOf(variant ?: language ?: preferred))
     }
 
     companion object {
-        fun fromTrack(track: PlayerTrack): PlaybackAudioIntent =
-            PlaybackAudioIntent(playbackAudioLanguage(track.lang), roleOf(track))
+        fun fromTrack(track: PlayerTrack): PlaybackAudioIntent {
+            val base = playbackAudioLanguage(track.lang)
+            val variant = track.regionalLanguage()?.takeIf { it.base == base && it.tag != base }?.tag
+            return PlaybackAudioIntent(base, roleOf(track), variant)
+        }
 
         private fun roleOf(track: PlayerTrack): Role {
             val title = track.title.lowercase()

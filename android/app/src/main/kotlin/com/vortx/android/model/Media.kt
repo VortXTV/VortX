@@ -221,6 +221,9 @@ data class MetaItem(
     @Transient internal val groupPreview: com.vortx.android.home.GroupPreview? = null,
     @Transient internal val discoverFacts: DiscoverFacts? = null,
     @Transient internal val continueTiming: ContinueTiming? = null,
+    @Transient internal val liveEvidence: Boolean = LiveTypes.contains(type.id),
+    @Transient internal val liveAliases: Set<String> = emptySet(),
+    @Transient internal val liveSource: String? = null,
 ) {
     /// The formatted "resume 1:03" affordance for a Continue Watching card, or null when there is
     /// nothing to resume (mirrors Apple `CoreCWItem.resumeSeconds` -> `resumeTimecode`).
@@ -361,6 +364,10 @@ data class MetaDetail(
     /** Positive evidence from this exact catalogue response. Absence of a successor proves nothing. */
     @Transient internal val seriesFinaleId: String? = null,
     @Transient internal val continueSchedule: ContinueSchedule? = null,
+    @Transient internal val trackFacts: TrackTitleFacts? = null,
+    @Transient internal val liveEvidence: Boolean = LiveTypes.contains(type.id),
+    @Transient internal val liveAliases: Set<String> = emptySet(),
+    @Transient internal val liveSource: String? = null,
 ) {
     // Keep a role-bearing cast intact when a separate TMDB lookup finishes later.
     internal fun displayCast(enriched: List<CastMember>): List<CastMember> = when {
@@ -643,6 +650,8 @@ data class StreamSource(
     @Transient internal val communityJsAdmission: ((StreamSource) -> Boolean)? = null,
     @Transient internal val streamSubtitles: List<StreamSubtitle> = emptyList(),
     @Transient val archive: Archive? = null,
+    @Transient internal val liveEvidence: Boolean = false,
+    @Transient internal val liveAliases: Set<String> = emptySet(),
 ) {
     /** Refusal only. No volume handles, playback metadata or add-on filters. */
     data class Archive(val ordinal: Int, val member: Int?, val lengths: List<Long?>)
@@ -934,6 +943,7 @@ data class Playable(
     /** Timing reads only. Never persisted or used for progress, tracking or contributions. */
     @Transient val skipIdentity: com.vortx.android.skip.MountedSkipIdentity? = null,
     @Transient internal val contentAdvisories: com.vortx.android.advisories.ContentAdvisories? = null,
+    @Transient internal val trackFacts: TrackTitleFacts? = null,
     @Transient val torrentObservation: com.vortx.android.engine.LocalTorrentObservation? = null,
     @Transient val liveProgramme: com.vortx.android.iptv.LiveProgrammeAccess? = null,
     /** Bound once before launch and retained across decoder changes. Never serialized or restored. */
