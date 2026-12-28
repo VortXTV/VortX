@@ -75,6 +75,9 @@ function memoryDatabase() {
 
 async function fixture() {
   const { query, local, vault } = await fresh();
+  // Model browser object URLs instead of Node's originless blob:nodedata handles.
+  location.origin = "https://watch.example.org";
+  URL.createObjectURL = () => "blob:" + location.origin + "/" + crypto.randomUUID();
   globalThis.HTMLElement = class extends EventTarget { pause() {} load() {} };
   const dom = createFakeDom({ Base: HTMLElement, createElement(name) {
     if (name === "video") return Object.assign(new EventTarget(), {
@@ -114,6 +117,20 @@ async function fixture() {
   remember();
   return { query, inventory, launch, data, local, row, remember };
 }
+
+test("the preview rejects nonlocal handles and releases each rejected URL", async t => {
+  const { inventory } = await fixture();
+  const released = [];
+  t.mock.method(URL, "revokeObjectURL", url => released.push(url));
+  const invalid = ["https://watch.example.org/test.mp4", "blob:https://watch.example.org.invalid/id",
+    "blob:https://watch.example.org/id?query", "blob:https://watch.example.org/id#part"];
+  const create = t.mock.method(URL, "createObjectURL");
+  for (const url of invalid) {
+    create.mock.mockImplementation(() => url);
+    await assert.rejects(inventory.save(copy(), "Rejected", 0, signal), /unsupported/);
+  }
+  assert.deepEqual(released, invalid);
+});
 
 test("manual targets are current saved movies and checked individual aired episodes only", async () => {
   const { local, query, remember } = await fixture();

@@ -437,7 +437,7 @@ test("clearing unreadable entries needs a confirmed, unchanged and positively at
     assert.doesNotMatch(f.host.textContent, /invalid\/label|Local title/);
   }
   for (const value of ["{", " ".repeat(65537), JSON.stringify({ owner: "other", entries: [] }),
-    JSON.stringify({ ...record, schema: 2 }), bad.replace("{", '{"owner":"different",')]) {
+    JSON.stringify({ ...record, schema: 2 }), `{"owner":"different",${bad.slice(1)}`]) {
     reopen(value);
     assert.equal(f.button("clear"), undefined);
     assert.equal(f.local.getItem(key), value);

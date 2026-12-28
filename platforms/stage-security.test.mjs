@@ -13,7 +13,8 @@ test('packaged TV inherits the actual Pages CSP before script/resource parsing',
   const stage = secureHtml(html, policy);
   const position = stage.indexOf('http-equiv="Content-Security-Policy"');
   assert(position > stage.indexOf('<head>') && position < stage.indexOf('<meta charset='));
-  assert(position < stage.indexOf('<script') && position < stage.indexOf('<link'));
+  assert(position < stage.search(/<script\b/i), 'CSP must precede the first script');
+  assert(position < stage.search(/<link\b/i), 'CSP must precede the first link');
   assert(stage.includes('media-src &#39;') === false, 'single quotes need no HTML attribute escaping');
   assert(policy.includes('connect-src') && policy.includes('https:') && policy.includes('worker-src') && policy.includes('blob:'));
   assert(policy.includes('frame-src https://www.youtube-nocookie.com'));

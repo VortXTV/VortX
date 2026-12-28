@@ -24,8 +24,18 @@ test("a clean browser imports, restarts, resumes, retires and removes real Index
     }
     if (path === "/first" || path === "/second") {
       res.setHeader("Content-Type", "text/html");
-      res.end('<!DOCTYPE html><main id="main"></main><script type="module">(' + browser.toString() +
-        ')("' + sample + '","' + path.slice(1) + '")</script>');
+      res.setHeader("Content-Security-Policy", "script-src 'self'; object-src 'none'");
+      res.end('<!DOCTYPE html><main id="main"></main><script type="module" src="/test.mjs"></script>');
+      return;
+    }
+    if (path === "/test.mjs") {
+      res.setHeader("Content-Type", "text/javascript");
+      res.end(browser.toString() + '\nawait browser(await (await fetch("/sample")).text(), location.pathname.slice(1));');
+      return;
+    }
+    if (path === "/sample") {
+      res.setHeader("Content-Type", "text/plain");
+      res.end(sample);
       return;
     }
     if (/^\/lib\/[a-zA-Z0-9-]+\.json$/.test(path)) {
@@ -280,7 +290,8 @@ async function browser(sample, stage) {
       await replace(new Blob([changed], {type:"video/mp4"}));
       await next.open(rows[0].id, new AbortController().signal)
         .then(() => { throw Error("same-size corruption opened"); }, () => {});
-      ok((await next.inspect(rows[0], new AbortController().signal)).state === "Partial", "same-size corruption confirmed");
+      const corruptionReport = await next.inspect(rows[0], new AbortController().signal);
+      ok(corruptionReport.state === "Changed" && corruptionReport.verified === 0, "same-size change was not identified");
       await replace(null);
       const [missing] = await next.list();
       ok((await next.inspect(missing, new AbortController().signal)).state === "Missing", "missing blob undetected");

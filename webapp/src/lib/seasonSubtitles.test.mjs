@@ -128,7 +128,10 @@ test("quota, conflicting writes, an ended play and untrusted device data never o
   assert.equal(scope.read(2), undefined);
   assert.equal(pending.save([1]), false);
   assert.deepEqual(entries(), before);
-  localStorage.setItem(before[0][0], before[0][1].replace("line 0", "<script>x</script>"));
+  const unsafeCue = "<script>x</script>";
+  const corrupt = before[0][1].replace("line 0", unsafeCue);
+  assert.notEqual(corrupt, before[0][1]);
+  localStorage.setItem(before[0][0], corrupt);
   assert.equal(open().read(2), undefined);
   assert.ok(open().remove("all"));
   assert.deepEqual(entries(), []);

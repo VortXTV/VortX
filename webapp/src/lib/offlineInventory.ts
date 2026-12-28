@@ -178,7 +178,11 @@ async function playable(file: Blob, signal: AbortSignal, observed?: Picture) {
             Number.isFinite(video.duration) && video.duration > 0) resolve(video.duration);
         else stop();
       };
-      video.src = url;
+      // The probe can only load the local object created for this copy.
+      const local = new URL(url);
+      if (local.protocol !== "blob:" || !local.href.startsWith("blob:" + location.origin + "/") ||
+          local.search || local.hash) return stop();
+      video.src = local.href;
     });
   } finally {
     clearTimeout(timer);

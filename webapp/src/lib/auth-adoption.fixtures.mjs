@@ -79,8 +79,16 @@ export class Node {
 let realm = 0;
 export const session = (id = "synthetic-a", byte = 3) => ({ token: "synthetic-token-" + id, account: { id, username: id, email: id + "@example.invalid", unknown: { keep: [1, { future: true }] } }, dataKey: new Uint8Array(32).fill(byte) });
 export function seedOwned(s) {
-  localStorage.setItem("vortx.session.v1", JSON.stringify({ token: s.token, account: s.account }));
-  sessionStorage.setItem("vortx.dk.v2", JSON.stringify({ schemaVersion: 2, accountId: s.account.id, token: s.token, dataKey: Buffer.from(s.dataKey).toString("base64") }));
+  const local = globalThis.localStorage, tab = globalThis.sessionStorage;
+  // Some isolated account tests provide their own map-backed storage adapters.
+  for (const store of [local, tab]) {
+    if (!store || Object.prototype.toString.call(store) === "[object Storage]" ||
+        (typeof globalThis.Storage === "function" && store instanceof globalThis.Storage)) {
+      throw Error("Fixture storage required");
+    }
+  }
+  local.setItem("vortx.session.v1", JSON.stringify({ token: s.token, account: s.account }));
+  tab.setItem("vortx.dk.v2", JSON.stringify({ schemaVersion: 2, accountId: s.account.id, token: s.token, dataKey: Buffer.from(s.dataKey).toString("base64") }));
 }
 export function storageEvent() { window.dispatchEvent(Object.assign(new Event("storage"), { key: "vortx.session.v1" })); }
 export async function fresh({ account = false } = {}) {
