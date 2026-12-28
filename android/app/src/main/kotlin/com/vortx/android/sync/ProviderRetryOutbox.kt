@@ -2,6 +2,7 @@ package com.vortx.android.sync
 
 import android.content.Context
 import android.system.Os
+import com.vortx.android.engine.FirstFileInstall
 import com.vortx.android.security.AccountFileProviderWriters
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -471,8 +472,7 @@ internal class ProviderRetryOutbox private constructor(
         requireCurrent()
         check(node(names.stage, directory = false) == stage)
         if (old == null) {
-            Files.createLink(names.record, names.stage)
-            Files.delete(names.stage)
+            FirstFileInstall.move(names.stage, names.record)
         } else {
             Files.move(names.stage, names.record, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         }

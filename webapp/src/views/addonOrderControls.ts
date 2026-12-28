@@ -1,4 +1,4 @@
-import { catalogRefs, searchableRefs, supportsResource } from "../lib/addon";
+import { catalogRefs, supportsResource } from "../lib/addon";
 import { addonOrder, type AddonTask } from "../lib/addonOrder";
 import { escapeHtml } from "../lib/dom";
 import { discoverTypes } from "./discover";
@@ -14,7 +14,7 @@ const descriptions = {
 function supports(addon: Addon, task: AddonTask, types: string[]): boolean {
   if (task === "stream") return supportsResource(addon, "stream");
   if (task === "catalog") return catalogRefs([addon]).length > 0;
-  return searchableRefs([addon], types.length ? types : ["movie", "series"]).length > 0;
+  return catalogRefs([addon], "search").some(ref => types.includes(ref.def.type));
 }
 
 /** Mounted once per Add-ons render. An edit repaints this section only, preserving the form and probes. */
@@ -30,7 +30,7 @@ export function mountAddonOrder(root: HTMLElement, addons: Addon[]): void {
   function paint(message = "") {
     const tabs = (Object.keys(tasks) as AddonTask[]).map(id =>
       `<button class="chip${task === id ? " selected" : ""}" type="button" data-order-task="${id}" aria-pressed="${task === id}"${view.bound ? "" : " disabled"}>${tasks[id]}</button>`).join("");
-    const types = task === "search" ? discoverTypes(view.addons) : [];
+    const types = task === "search" ? discoverTypes(view.addons, "search") : [];
     rows = view.editable ? view.addons.filter(addon => supports(addon, task, types)) : [];
     const roles = view.backups;
     const primaryCount = rows.filter(row => !roles?.selected.has(row)).length;

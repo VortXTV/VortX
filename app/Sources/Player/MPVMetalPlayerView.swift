@@ -35,6 +35,7 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
         mpv.contentIsDolbyVision = coordinator.contentIsDolbyVision
         mpv.dolbyVisionFallbackInfo = coordinator.dolbyVisionFallbackInfo
         mpv.startMuted = coordinator.muted
+        mpv.previewAudio = coordinator.previewAudio
         mpv.startPaused = startsPaused
         mpv.playStartOrigin = startOriginSeconds
         mpv.loopPlayback = coordinator.loops
@@ -94,8 +95,9 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
 
     /// Hero-preview only (#44): mount this libmpv instance muted and looping for an ambient background
     /// trailer clip. The main player never calls this, so its audio + auto-next behaviour is unchanged.
-    func muted(_ muted: Bool, loop: Bool = false) -> Self {
+    func muted(_ muted: Bool, loop: Bool = false, previewAudio: Bool = false) -> Self {
         coordinator.muted = muted
+        coordinator.previewAudio = muted && previewAudio
         coordinator.loops = loop
         return self
     }
@@ -163,6 +165,7 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
         var dolbyVisionFallbackInfo = DVPlaybackPolicy.DolbyVisionFallbackInfo.unknown
         /// Hero-preview only (#44): start the libmpv instance muted / looping for an ambient background clip.
         var muted = false
+        var previewAudio = false
         var loops = false
         /// Ambient hero clip only (#44): crop-to-fill so the clip fills the whole hero band, never letterboxed.
         var forceFill = false

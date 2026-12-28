@@ -1,14 +1,24 @@
 package com.vortx.android.ui.tv
 
+import android.os.Build
 import android.view.KeyEvent
+import android.view.WindowManager
+import android.view.inspector.WindowInspector
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -90,6 +100,19 @@ class TvWhosWatchingPickerRouteTest {
         androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
             .sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
         compose.waitForIdle()
+    }
+
+    private fun waitForKeypadWindow(open: Boolean) {
+        if (Build.VERSION.SDK_INT < 29) return
+        compose.waitUntil(timeoutMillis = 3_000) {
+            compose.runOnUiThread {
+                WindowInspector.getGlobalWindowViews().any { view ->
+                    val params = view.layoutParams as? WindowManager.LayoutParams
+                    view.hasWindowFocus() && params != null &&
+                        ((params.flags and WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM) != 0) == open
+                }
+            }
+        }
     }
 
     @Test
@@ -177,6 +200,38 @@ class TvWhosWatchingPickerRouteTest {
     }
 
     @Test
+    fun failedSelectionKeepsTheFirstTileVisibleAndClearsOnTheNextPinAttempt() {
+        val first = owner.copy(pin = null)
+        val others = (1..14).map { n -> owner.copy(id = "guest-$n", name = "Guest $n", isOwner = false) }
+        val gateway = PickerGateway(first, others)
+        show(gateway)
+
+        enter("tv-picker-${first.id}")
+        val message = compose.onNodeWithText("Couldn't open this profile. Try again.")
+        message.assertIsDisplayed()
+        compose.onNodeWithTag("tv-picker-${first.id}").assertIsFocused().assertIsDisplayed()
+        message.assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+
+        enter("tv-picker-guest-1")
+        compose.onNodeWithText("Enter PIN for Guest 1").assertIsDisplayed()
+        // The PIN keypad opens in a separate window. Wait for its first focused key before
+        // sending a single system Back, then for focus to return to the underlying window.
+        compose.waitUntil(timeoutMillis = 3_000) {
+            compose.onAllNodes(hasText("1") and isFocused()).fetchSemanticsNodes().size == 1
+        }
+        compose.onNodeWithText("1").assertIsFocused().assertIsDisplayed()
+        waitForKeypadWindow(open = true)
+        back()
+        waitForKeypadWindow(open = false)
+        compose.waitUntil(timeoutMillis = 3_000) {
+            compose.onAllNodes(hasTestTag("tv-picker-guest-1") and isFocused()).fetchSemanticsNodes().size == 1
+        }
+        message.assertDoesNotExist()
+        compose.onNodeWithTag("tv-picker-guest-1").assertIsFocused().assertIsDisplayed()
+        assertEquals(listOf(first.id), gateway.selectedIDs)
+    }
+
+    @Test
     fun pickerUsesOneCoherentSnapshotForRosterAndActiveMarker() {
         val gateway = PickerGateway(owner)
         show(gateway)
@@ -187,8 +242,8 @@ class TvWhosWatchingPickerRouteTest {
         assertEquals(1, gateway.readCalls)
     }
 
-    private class PickerGateway(initial: UserProfile) : TvProfileGateway {
-        private var profiles = listOf(initial)
+    private class PickerGateway(initial: UserProfile, others: List<UserProfile> = emptyList()) : TvProfileGateway {
+        private var profiles = listOf(initial) + others
         private var active = initial.id
         private var admissionGeneration = 0
         var readCalls = 0

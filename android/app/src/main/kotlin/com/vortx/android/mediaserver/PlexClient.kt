@@ -2,11 +2,18 @@ package com.vortx.android.mediaserver
 
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.StringReader
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import javax.xml.parsers.DocumentBuilderFactory
+import org.xml.sax.InputSource
 import java.util.UUID
 
 /// Plex AUTH (PIN link against plex.tv) plus the Plex resolver ([PlexProvider]). Kotlin port of the Plex
@@ -85,38 +92,64 @@ object PlexClient {
     /// connections (local -> remote -> relay). Mirrors the Apple `plexDiscoverServers`.
     internal suspend fun discoverServers(accountToken: String, clientId: String, current: () -> Boolean,
                                          http: MediaServerHttp = MediaServerHttp(signInCurrent = current)): List<PlexServerCandidate> {
-        if (!current()) throw kotlinx.coroutines.CancellationException("Sign-in retired")
-        val resp = http.request(
-            method = "GET",
-            urlString = "$RESOURCES_URL?includeHttps=1&includeRelay=1",
-            headers = headers(clientId) + ("X-Plex-Token" to accountToken),
-        )
-        if (!current()) throw kotlinx.coroutines.CancellationException("Sign-in retired")
-        if (resp.status == 0) throw MediaServerAuthException.Network("Could not reach plex.tv.")
-        if (!resp.isSuccess) throw MediaServerAuthException.Http(resp.status)
-        val arr = runCatching { JSONArray(resp.body) }.getOrNull() ?: throw MediaServerAuthException.Decode
-        val out = mutableListOf<PlexServerCandidate>()
-        for (i in 0 until arr.length()) {
-            val r = arr.optJSONObject(i) ?: continue
-            val provides = r.optString("provides").split(",").map { it.trim() }
-            if (!provides.contains("server")) continue
-            val token = (r.opt("accessToken") as? String)?.takeIf(::validServerField) ?: continue
-            fun safeLabel(value: String) = value.isNotBlank() && token !in value && accountToken !in value
-            val machineId = (r.opt("clientIdentifier") as? String)?.takeIf(::safeLabel) ?: continue
-            val conns = r.optJSONArray("connections")
-            val ordered = orderedConnections(conns).filter(::safeLabel)
-            if (ordered.isEmpty()) continue
-            val reachable = probeReachable(ordered, token, current, http)
+        val candidates = mutableListOf<PlexServerCandidate>()
+        val verified = ConcurrentHashMap.newKeySet<Endpoint>()
+        suspend fun checkViewer() {
+            currentCoroutineContext().ensureActive()
             if (!current()) throw kotlinx.coroutines.CancellationException("Sign-in retired")
-            val urls = reachable.ifEmpty { ordered }
-            out += PlexServerCandidate(
-                machineId = machineId,
-                name = (r.opt("name") as? String)?.takeIf(::safeLabel) ?: "Plex",
-                accessToken = token,
-                urls = urls,
-            )
         }
-        return out
+        checkViewer()
+        withTimeoutOrNull(4_000L) {
+            val resp = http.request(
+                method = "GET",
+                urlString = "$RESOURCES_URL?includeHttps=1&includeRelay=1",
+                headers = headers(clientId) + ("X-Plex-Token" to accountToken),
+                plexDiscoveryLimit = 1_048_576L,
+            )
+            checkViewer()
+            if (resp.status == 0) throw MediaServerAuthException.Network("Could not reach plex.tv.")
+            if (!resp.isSuccess) throw MediaServerAuthException.Http(resp.status)
+            val arr = runCatching { JSONArray(resp.body) }.getOrNull() ?: throw MediaServerAuthException.Decode
+            for (i in 0 until arr.length()) {
+                checkViewer()
+                val r = arr.optJSONObject(i) ?: continue
+                if ("server" !in r.optString("provides").split(",").map { it.trim() }) continue
+                val token = (r.opt("accessToken") as? String)?.takeIf(::validServerField) ?: continue
+                fun safeLabel(value: String) = value.isNotBlank() && token !in value && accountToken !in value
+                val machineId = (r.opt("clientIdentifier") as? String)?.takeIf(::safeLabel) ?: continue
+                val ordered = orderedConnections(r.optJSONArray("connections")).filter { base ->
+                    val path = java.net.URI(base).path.orEmpty()
+                    safeLabel(base) && token !in path && accountToken !in path
+                }.distinct()
+                if (ordered.isEmpty()) continue
+                candidates += PlexServerCandidate(machineId, (r.opt("name") as? String)?.takeIf(::safeLabel) ?: "Plex", token, ordered)
+            }
+            // Share four workers across servers. A slow server cannot occupy every slot with
+            // its fallback addresses before the preferred addresses of other servers get a turn.
+            val probes = candidates.flatMap { server ->
+                server.urls.mapIndexed { rank, url -> rank to Endpoint(server.machineId, url) }
+            }.sortedBy { it.first }.map { it.second }
+            val next = AtomicInteger()
+            List(minOf(4, probes.size)) {
+                async {
+                    while (true) {
+                        checkViewer()
+                        val probe = probes.getOrNull(next.getAndIncrement()) ?: break
+                        val response = withTimeoutOrNull(1_500L) {
+                            http.request("GET", "${probe.base}/identity", mapOf("Accept" to "application/json"),
+                                plexDiscoveryLimit = 65_536L)
+                        } ?: continue
+                        checkViewer()
+                        if (response.isSuccess && machineId(response.body) == probe.machine) verified.add(probe)
+                    }
+                }
+            }.awaitAll()
+        }
+        checkViewer()
+        return candidates.mapNotNull { server ->
+            val urls = server.urls.filter { Endpoint(server.machineId, it) in verified }
+            if (urls.isEmpty()) null else server.copy(urls = urls)
+        }
     }
 
     /// Order connections local first, then non-relay remote, then relay (matching the Apple sort).
@@ -136,23 +169,22 @@ object PlexClient {
         return list.sortedBy { it.rank }.map { it.uri }
     }
 
-    /// Probe each `{uri}/identity` concurrently with a short read; keep the reachable ones in input order.
-    /// Fail-soft: an all-unreachable list yields empty and the caller keeps the unprobed order.
-    private suspend fun probeReachable(uris: List<String>, token: String, current: () -> Boolean,
-                                       http: MediaServerHttp): List<String> = coroutineScope {
-        uris.map { uri ->
-            async {
-                if (!current()) throw kotlinx.coroutines.CancellationException("Sign-in retired")
-                val resp = http.request(
-                    method = "GET",
-                    urlString = "$uri/identity",
-                    headers = mapOf("X-Plex-Token" to token, "Accept" to "application/json"),
-                )
-                if (!current()) throw kotlinx.coroutines.CancellationException("Sign-in retired")
-                uri to resp.isSuccess
-            }
-        }.awaitAll().filter { it.second }.map { it.first }
-    }
+    private data class Endpoint(val machine: String, val base: String)
+
+    private fun machineId(body: String): String? = runCatching {
+        if (!body.trimStart().startsWith("<")) {
+            return@runCatching JSONObject(body).optJSONObject("MediaContainer")?.opt("machineIdentifier") as? String
+        }
+        // Some servers still return XML for /identity. Only the root can identify the machine.
+        if ('\u0000' in body || body.contains("<!DOCTYPE", true) || body.contains("<!ENTITY", true)) return@runCatching null
+        val factory = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+            isExpandEntityReferences = false
+        }
+        val root = factory.newDocumentBuilder().parse(InputSource(StringReader(body))).documentElement
+        if (root.localName == "MediaContainer" && root.namespaceURI.isNullOrEmpty()) root.getAttribute("machineIdentifier")
+        else null
+    }.getOrNull()
 
     private fun nowSeconds(): Long = System.currentTimeMillis() / 1000L
 }

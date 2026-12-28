@@ -9,7 +9,7 @@ import androidx.media3.extractor.text.subrip.SubripParser
 import java.util.Collections
 
 /**
- * Ordinary, uncorrected sidecar rendering through the real Media3 1.11.1 parser. This creates no
+ * Ordinary, uncorrected sidecar rendering through the real Media3 1.11.2 parser. This creates no
  * alignment job/correction and no media source/track; the existing SubtitleView can show these cues
  * before an independently prepared correction is available, without reloading the playing video.
  */

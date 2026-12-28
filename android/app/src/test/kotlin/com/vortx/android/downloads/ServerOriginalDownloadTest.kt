@@ -4,6 +4,7 @@ import com.vortx.android.mediaserver.MediaServerConfig
 import com.vortx.android.mediaserver.MediaServerKind
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
+import com.vortx.android.model.Episode
 import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamGroup
@@ -33,9 +34,44 @@ class ServerOriginalDownloadTest {
         localFilename = "00000000-0000-0000-0000-000000000000.mkv", id = "00000000-0000-0000-0000-000000000000",
         state = DownloadState.PAUSED)
 
+    @Test fun recoveredCopiesRetainTheSelectedEpisodesReleaseWithoutTheRawLabel() {
+        val now = java.time.Instant.parse("2027-02-03T00:00:00Z").toEpochMilli()
+        val current = row.copy(videoId = "tt1:1:1", episode = 1).playbackContext(PlaybackContext.Owner("viewer", true))
+        for (date in listOf("2027-02-03", "TBA", null)) {
+            val episode = Episode("tt1:1:2", "Two", 1, 2, released = date)
+            val recovered = recoveredDownloadRecord("Fixture", row.contentId, episode, owner,
+                row.id, "mkv", 16, "a".repeat(64))
+            assertTrue(ServerDownloads.recovered(recovered))
+            val encoded = DownloadStore.recordToJson(recovered)
+            if (date != null) assertFalse(encoded.toString().contains(date))
+            val restored = requireNotNull(DownloadStore.recordFromJson(encoded))
+            assertEquals(episode.id, restored.videoId)
+            assertEquals(episode.automaticReleaseAtMs, restored.episodeReleaseAtMs)
+            if (date != null) assertNull(immediateDownloadedSuccessor(current, listOf(restored), nowMs = now - 1))
+            if (date != "TBA") assertEquals(restored, immediateDownloadedSuccessor(current, listOf(restored), nowMs = now))
+        }
+        assertEquals(500L, row.copy(episodeReleaseAtMs = 500).retainingRelease(null).episodeReleaseAtMs)
+        assertEquals(500L, row.copy(episodeReleaseAtMs = 500).retainingRelease(200).episodeReleaseAtMs)
+        assertEquals(500L, row.retainingRelease(500).episodeReleaseAtMs)
+    }
+
     private fun fresh() = JSONObject().put("Id", item).put("CanDownload", true).put("Type", "Episode")
         .put("Etag", "version1").put("IndexNumber", 2).put("ParentIndexNumber", 1).put("PartCount", 1)
         .put("MediaSources", JSONArray().put(JSONObject().put("Id", item).put("Size", 8).put("Container", "mkv")))
+
+    @Test fun unknownLengthCannotBypassServerOriginalVerification() {
+        val media = java.nio.file.Files.createTempFile("download-server", ".mkv").toFile()
+        try {
+            val complete = row.copy(state = DownloadState.COMPLETED, bytesDone = 8)
+            media.writeBytes(ByteArray(8))
+            assertTrue(DownloadStore.matchesCompletedMedia(complete, media))
+            assertFalse(DownloadStore.matchesCompletedMedia(complete.copy(bytesTotal = 0), media))
+            media.writeBytes(ByteArray(7))
+            assertFalse(DownloadStore.matchesCompletedMedia(complete, media))
+        } finally {
+            media.delete()
+        }
+    }
 
     @Test fun recoveryOnlyInitialisesATrustworthyEmptyDownloadDirectory() {
         val root = java.nio.file.Files.createTempDirectory("recovery-index").toFile()
@@ -290,7 +326,49 @@ class ServerOriginalDownloadTest {
         assertFalse(DownloadStore.recordToJson(fromDisk).toString().contains("fixture-secret"))
         assertEquals(old.id, fromDisk.id)
         val legacy = old.copy(remoteURL = "https://other.invalid/file.mkv", headers = mapOf("Referer" to "test"))
-        assertEquals(legacy, DownloadStore.recordFromJson(DownloadStore.recordToJson(legacy)))
+        val clean = DownloadStore.recordFromJson(DownloadStore.recordToJson(legacy))!!
+        assertFalse(ServerDownloads.scoped(clean))
+        assertEquals(legacy.copy(remoteURL = "vortx-local:completed", headers = null), clean)
+    }
+
+    @Test fun onlyFinishedOrdinaryRequestsAreForgottenIncludingOldIndexRows() {
+        val source = row.copy(serverOriginal = null, remoteURL = "https://file.invalid/clip.mkv?sample=private-url",
+            headers = mapOf("Referer" to "private-header"), representationETag = "private-tag",
+            debridOwnerIdentity = "fixture", debridOwnerGeneration = 2L, isAtmos = true, isDolbyVision = false)
+        for (state in DownloadState.entries.filterNot { it == DownloadState.COMPLETED }) {
+            val unfinished = source.copy(state = state)
+            val wire = DownloadStore.recordToJson(unfinished)
+            assertEquals(unfinished, DownloadStore.decodeIndexRecords(JSONArray().put(wire).toString()).single())
+        }
+        val finished = source.copy(state = DownloadState.COMPLETED, bytesDone = source.bytesTotal)
+        val expected = finished.copy(remoteURL = "vortx-local:completed", headers = null, representationETag = null)
+        val encoded = DownloadStore.recordToJson(finished)
+        assertFalse(encoded.toString().contains("private-"))
+        assertEquals(expected, DownloadStore.decodeIndexRecords(JSONArray().put(encoded).toString()).single())
+        val legacy = DownloadStore.recordToJson(source).put("state", "completed").put("bytesDone", source.bytesTotal)
+        assertEquals(expected, DownloadStore.decodeIndexRecords(JSONArray().put(legacy).toString()).single())
+        assertEquals(PeerDownload.MARKER, DownloadStore.recordFromJson(
+            DownloadStore.recordToJson(finished.copy(remoteURL = PeerDownload.MARKER)))!!.remoteURL)
+    }
+
+    @Test fun libraryRequiresCurrentAdultBeforeGroupingAndChecksServerOwnerSeparately() {
+        val shared = row.copy(serverOriginal = null, remoteURL = "vortx-local:completed", state = DownloadState.COMPLETED)
+        val all = listOf(shared, row)
+        var selected = true
+        var allowed = true
+        val policy = DownloadedPlaybackPolicy(false, emptySet(), DownloadedPolicyWitness { allowed })
+        val adult = policy.readyViewer { selected }
+        val restricted = policy.copy(restricted = true).readyViewer { selected }
+        assertTrue(downloadLibraryRows(all, null, owner).isEmpty())
+        assertTrue(downloadLibraryRows(all, restricted, owner).isEmpty())
+        assertEquals(all, downloadLibraryRows(all, adult, owner))
+        assertEquals(listOf(shared), downloadLibraryRows(all, adult, null))
+        assertEquals(listOf(shared), downloadLibraryRows(all, adult, ServerDownloads.owner("fixture", "other")))
+        selected = false
+        assertTrue(downloadLibraryRows(all, adult, owner).isEmpty())
+        selected = true
+        allowed = false
+        assertTrue(downloadLibraryRows(all, adult, owner).isEmpty())
     }
 
     private fun response(status: Int, tag: String?, bytes: String, range: String? = null): Response {

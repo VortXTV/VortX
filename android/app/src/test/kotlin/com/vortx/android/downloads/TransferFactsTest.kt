@@ -9,6 +9,8 @@ import com.vortx.android.engine.TorrentTransferFacts
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
 import com.vortx.android.player.PlaybackOwnerToken
+import com.vortx.android.ui.components.ReadRevision
+import com.vortx.android.ui.components.ReadWindowHistory
 import com.vortx.android.ui.components.TransferSample
 import com.vortx.android.ui.components.display
 import com.vortx.android.ui.components.waitReason
@@ -77,6 +79,83 @@ class TransferFactsTest {
     private fun body(fields: String) = """{"infoHash":"$hash",$fields}"""
     private fun decode(fields: String) = TorrentTransferFacts.decode(body(fields).toByteArray(), hash)
     private val v1 = """"transferVersion":1,"""
+
+    @Test fun readWindowIsScopedToTheSelectedFileAndExpiresIndependentlyOfItsPrefix() {
+        val fields = """"transferVersion":2,"peers":1,"downloaded":9000000,"fileIdx":1,"fileLength":6000000,"fileDownloaded":4000000,"contiguous":0"""
+        val window = """{"version":1,"generation":9007199254740991,"offset":5000000,"length":2048,"contiguous":512,"ageMs":9800,"missingCurrentPiece":false}"""
+        fun read(value: String, index: Int = 1) = TorrentTransferFacts.decode(
+            body(fields + ""","readWindow":$value""").toByteArray(), hash, index)
+        val prefix = checkNotNull(TorrentTransferFacts.decode(body(fields).toByteArray(), hash, 1))
+        val facts = checkNotNull(read(window))
+        val label = facts.display { "$it B" }
+        assertTrue(label, label.contains("0 B from start\nCurrent read · 512 B of 2048 B cached"))
+        assertFalse(label.contains("5000000"))
+        assertEquals(prefix.waitReason(), facts.waitReason())
+        assertNull(read(window, 2))
+        val sample = TransferSample(facts, 10_000L)
+        assertEquals(facts, sample.fresh(10_199L))
+        assertEquals(prefix, sample.fresh(10_200L))
+        val missing = window.replace(":512", ":0").replace("false", "true")
+        assertTrue(checkNotNull(read(missing)).display { "$it B" }.contains("Current read · Waiting for a piece"))
+        val next = checkNotNull(read(missing.replace("9007199254740991", "1").replace("9800", "0")))
+        val initial = ReadRevision(3L, 7L)
+        for (changed in listOf(ReadRevision(4L, 7L), ReadRevision(3L, 8L))) {
+            val history = ReadWindowHistory()
+            val first = checkNotNull(history.accept(facts, 100L, initial, initial))
+            assertEquals(facts, first.fresh(101L, initial))
+            assertEquals(prefix, first.fresh(101L, null))
+            assertEquals(prefix, first.fresh(101L, changed))
+            assertEquals(prefix, history.accept(next, 102L, initial, changed)?.fresh(102L))
+            assertEquals(prefix, history.accept(facts, 103L, changed, changed)?.fresh(103L))
+            assertEquals(next, history.accept(next, 104L, changed, changed)?.fresh(104L))
+            assertEquals(prefix, history.accept(prefix, 105L, changed, changed)?.fresh(105L))
+            assertNull(history.accept(null, 106L, changed, changed))
+            assertEquals(prefix, history.accept(next, 107L, null, null)?.fresh(107L))
+        }
+        for (bad in listOf("null", "true", "[]", "{}", """{"generation":1}""") + listOf(
+            """"version":1""" to """"version":2""", "9007199254740991" to "9007199254740992",
+            "9007199254740991" to "0", "9007199254740991" to "1.0", "5000000" to "-0",
+            "5000000" to "6000000", "5000000" to "5999999", "2048" to "0", "512" to "2049",
+            "512" to "0", "512" to "\"512\"", "9800" to "10000", "9800" to "1e0",
+            "false" to "true", "false" to "0", "false" to "\"false\"",
+            """"version":1""" to """"version":1,"fileIdx":2""",
+        ).map { (old, new) -> window.replace(old, new) }) {
+            assertEquals(bad, prefix, read(bad))
+        }
+    }
+
+    @Test fun readWindowHistorySurvivesBufferingDismissalAndFencesTheFirstPostSeekPoll() {
+        val file = TorrentTransferFacts.SelectedFile(80_000L, 15_000L, 120L)
+        val prefix = TorrentTransferFacts(1L, 0L, 15_000L, 1.0, file)
+        fun sample(generation: Long, age: Long) = prefix.copy(selectedFile = file.copy(
+            readWindow = TorrentTransferFacts.ReadWindow(generation, 4096L, 1024L, age)))
+        val before = ReadRevision(0L, 1L)
+        for (after in listOf(ReadRevision(1L, 1L), ReadRevision(0L, 2L))) {
+            for (firstStall in listOf(false, true)) {
+                val history = ReadWindowHistory()
+                val first = if (firstStall) sample(7L, 50L) else null
+                assertEquals(first, history.accept(first, 10_000L, before, before)?.fresh(10_000L))
+                // No visible poll during playback. The viewer seeks with the overlay gone.
+                assertNull(history.accept(null, 11_000L, after, after))
+                fun remount(generation: Long, age: Long) =
+                    history.accept(sample(generation, age), 11_100L, after, after)?.fresh(11_100L)
+                assertEquals("A previously unseen old range must also be hidden", prefix, remount(8L, 8500L))
+                if (firstStall) assertEquals("The old generation is retired", prefix, remount(7L, 10L))
+                assertEquals(sample(8L, 20L), remount(8L, 20L))
+            }
+        }
+        val root = File("src/main/kotlin/com/vortx/android")
+        val screen = root.resolve("player/PlayerScreen.kt").readText()
+        val beforeBuffering = screen.substringBefore("torrentStatus = if (")
+        assertTrue(beforeBuffering.contains("remember(engine, currentPlayable.torrentObservation)"))
+        assertTrue(beforeBuffering.contains("readWindowHistory.observe("))
+        assertTrue(screen.substringAfter("torrentStatus = if (").substringBefore("} else null")
+            .contains("torrentWaitLine(currentPlayable, readWindowHistory,"))
+        val component = root.resolve("ui/components/TransferStatus.kt").readText()
+        val live = component.substringAfter("private fun liveFacts(").substringBefore("internal fun TorrentTransferFacts.display")
+        assertFalse("Visible polling must reuse the mounted reader's history", live.contains("ReadWindowHistory()"))
+        assertTrue(live.contains("history.accept(") && live.contains("grant.sample("))
+    }
 
     @Test fun onlyTheAdmittedFileCanExplainProgressWhenEpisodeStatsAreEnabled() = runBlocking {
         val snapshot = RemoteConfig::class.java.getDeclaredField("snapshot").apply { isAccessible = true }

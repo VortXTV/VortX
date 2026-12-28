@@ -9,6 +9,7 @@ import CryptoKit
     actor FetchCounter {
         private var value = 0
         func next() -> Int { value += 1; return value }
+        func total() -> Int { value }
     }
     static let owner = UUID(uuidString: "90000000-0000-0000-0000-000000000009")!
     static let scope = VortxAccountScope(account: "archive.fixture", ownerProfileID: owner.uuidString)
@@ -61,6 +62,87 @@ import CryptoKit
         let result = try encode(value)
         check(result.count == bytes, "exact large source size")
         return result
+    }
+    /// Reopening a pooled source must check each receipt, including when two accounts
+    /// or locators would address a different row of the same byte length.
+    static func largeSharedPool(directory: URL) async throws {
+        var account = try object(source(bytes: 8_192, count: 20))
+        var root = account["vortx"] as! Object
+        var library = root["library"] as! [Object]
+        let poster = "https://art.invalid/" + String(repeating: "x", count: 240)
+        for index in 0..<5_900 {
+            library.append(["type": "movie", "id": "tt\(8_000_000 + index)", "name": "A saved film \(index)",
+                            "poster": "\(poster)/\(index)", "year": 2025])
+        }
+        root["library"] = library
+        account["vortx"] = root
+        account["padding"] = String(repeating: "x", count: 128 * 1_024)
+        let document = try encode(account)
+        check(document.count > 2 * 1_024 * 1_024 && document.count < 3 * 1_024 * 1_024, "shared account fixture size")
+        let receipts = try await prepare(document).archives
+        check(receipts.count == 20, "twenty distinct shared series witnesses")
+        let empty = try VortxNativeBootstrapArchive.encode(document: encode(["ownAccountSources": Object()]))
+        let worker = VortxNativeWatchedArchive.RecoveryWorker(scope: scope, isCurrent: { true })
+        let stream = try await worker.stream(archive: empty)
+        let start = DispatchTime.now().uptimeNanoseconds
+        for receipt in receipts { try await stream.append(receipt, pending: false) }
+        let appended = DispatchTime.now().uptimeNanoseconds
+        let archive = try await stream.finish()
+        let validating = DispatchTime.now().uptimeNanoseconds
+        try await worker.validate(archive)
+        let workerDone = DispatchTime.now().uptimeNanoseconds
+        try VortxNativeWatchedArchive.validate(archive, scope: scope)
+        let done = DispatchTime.now().uptimeNanoseconds
+        let host = try object(archive)["hostDocument"] as! Object
+        check(host[VortxNativeWatchedArchive.sourcesKey] as? [String: String] == [digest(document): document.base64EncodedString()],
+              "the original pooled account stays byte exact")
+        check(Set(try VortxNativeWatchedArchive.entries(archive, key: VortxNativeWatchedArchive.evidenceKey)) == Set(receipts),
+              "all twenty series receipts restore byte for byte")
+        print("Shared account timing bytes=\(document.count) rows=\(receipts.count) append_ms=\((appended-start)/1_000_000) worker_ms=\((workerDone-validating)/1_000_000) sync_ms=\((done-workerDone)/1_000_000)")
+
+        let offline = try await prepare(document, available: false).pendingArchives
+        check(offline.count == receipts.count, "every series is retained separately when metadata is unavailable")
+        let unresolved = try await worker.stream(archive: empty)
+        let pendingStart = DispatchTime.now().uptimeNanoseconds
+        for receipt in offline { try await unresolved.append(receipt, pending: true) }
+        let pendingEnd = DispatchTime.now().uptimeNanoseconds
+
+        // A warm source must never validate another row, profile or same-sized document.
+        var wrongRow = try object(receipts[0])
+        wrongRow["row"] = ["kind": "owner_library", "index": 20]
+        var wrongScope = try object(offline[0])
+        wrongScope["profileId"] = "90000000-0000-0000-0000-000000000008"
+        var wrongSource = try object(offline[0])
+        let changed = Data(String(decoding: document, as: UTF8.self).replacingOccurrences(of: "\"watched\"", with: "\"ignored\"").utf8)
+        check(changed.count == document.count && changed != document, "changed source has the original length")
+        wrongSource["sourceDocumentBase64"] = changed.base64EncodedString()
+        wrongSource["sourceDocumentSha256"] = digest(changed)
+        for (invalid, pending) in [(wrongRow, false), (wrongScope, true), (wrongSource, true)] {
+            let bytes = try encode(invalid)
+            do { try await unresolved.append(bytes, pending: pending); preconditionFailure("Accepted a stale pooled receipt") }
+            catch {}
+        }
+        let draft = try await unresolved.finish()
+        let store = try VortxEncryptedCheckpointStore(directory: directory.appendingPathComponent(UUID().uuidString),
+            key: SymmetricKey(data: Data(repeating: 0x75, count: 32)))
+        let projectionStart = DispatchTime.now().uptimeNanoseconds
+        let projection = try await worker.externalCWDenials(draft, store: store, profileID: owner.uuidString,
+            candidates: ["tt2934286", "tt2934305", "unrelated"].map { VortxNativeExternalCWHostTests.candidate($0) })
+        let retryStart = DispatchTime.now().uptimeNanoseconds
+        let fetched = FetchCounter()
+        let retried = try await VortxNativeWatchedArchive.retryHistorical(draft, scope: scope, isCurrent: { true }, fetch: { _ in
+            _ = await fetched.next()
+            throw URLError(.notConnectedToInternet)
+        })
+        let retryEnd = DispatchTime.now().uptimeNanoseconds
+        check(projection.denials.reason(for: "tt2934286") == "host_pending_watched"
+              && projection.denials.reason(for: "tt2934305") == "host_pending_watched"
+              && projection.denials.reason(for: "unrelated") == nil, "pending projection checks each original title")
+        check(await fetched.total() == 20, "one retry per original series")
+        check(retried == draft, "offline retry conserves the entire pooled draft")
+        check(Set(try VortxNativeWatchedArchive.entries(draft, key: VortxNativeWatchedArchive.pendingKey)) == Set(offline),
+              "invalid receipts cannot change the retained originals")
+        print("Pending pool timing rows=\(offline.count) append_ms=\((pendingEnd-pendingStart)/1_000_000) projection_ms=\((retryStart-projectionStart)/1_000_000) retry_ms=\((retryEnd-retryStart)/1_000_000)")
     }
     static func main() async throws {
         if CommandLine.arguments.contains("--external-cw-host") {
@@ -331,6 +413,7 @@ import CryptoKit
               "original pending journal remains readable after fresh result rejection")
         print("Watched streamed capture: \(pendingCount) duplicate pending entries, two unique large metadata results retained")
         try await VortxNativeWatchedStreamTests.run()
+        try await largeSharedPool(directory: URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true))
 
         // Distinct exact sources still consume space: deduplication is not a cap exemption.
         // Full HostPreferences retention, not only helper appenders, conserves opaque host

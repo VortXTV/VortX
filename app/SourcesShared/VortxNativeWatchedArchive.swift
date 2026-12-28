@@ -387,6 +387,7 @@ enum VortxNativeWatchedArchive {
         let indexed = try await worker.index(journal)
         var stream: Stream?
         var seen = Set<Data>()
+        let reader = LegacyWatchedBitfieldMigrationEvidence.SharedAccountReader()
         for record in pending {
             try await cooperation.boundary()
             let bytes = try journal.expanded(record)
@@ -400,7 +401,7 @@ enum VortxNativeWatchedArchive {
             // captured result is compacted immediately; old pending bytes stay in the journal.
             let retried = try await VortxLegacyWatchedMigration.retryArchivedPending([bytes],
                 accountID: scope.account, ownerProfileID: owner,
-                archivedEvidence: matching.map(journal.expanded), isCurrent: isCurrent, fetch: fetch)
+                archivedEvidence: matching.map(journal.expanded), reader: reader, isCurrent: isCurrent, fetch: fetch)
             if matching.isEmpty {
                 for receipt in retried.archives {
                     // Old pending observations may already be resolved, or still be
@@ -492,15 +493,16 @@ enum VortxNativeWatchedArchive {
     static func validate(_ archive: Data?, scope: VortxAccountScope) throws {
         guard let owner = UUID(uuidString: scope.ownerProfileID) else { throw Failure.malformed }
         let journal = try Journal(archive)
+        let reader = LegacyWatchedBitfieldMigrationEvidence.SharedAccountReader()
         // Expand one receipt at a time during checkpoint validation. A compact on-disk journal
         // must not require allocating its entire source-per-row representation just to open it.
         for entry in try journal.records(evidenceKey) {
             try Task.checkCancellation()
-            try VortxLegacyWatchedMigration.validateArchivedEvidence(journal.expanded(entry), accountID: scope.account, ownerProfileID: owner)
+            try VortxLegacyWatchedMigration.validateArchivedEvidence(journal.expanded(entry), accountID: scope.account, ownerProfileID: owner, reader: reader)
         }
         for entry in try journal.records(pendingKey) {
             try Task.checkCancellation()
-            try VortxLegacyWatchedMigration.validateArchivedPending(journal.expanded(entry), accountID: scope.account, ownerProfileID: owner)
+            try VortxLegacyWatchedMigration.validateArchivedPending(journal.expanded(entry), accountID: scope.account, ownerProfileID: owner, reader: reader)
         }
     }
     static func retaining(_ archive: Data, prior: Data? = nil, evidence: [Data] = [], pending: [Data] = [],
@@ -553,12 +555,13 @@ enum VortxNativeWatchedArchive {
             try await cooperation.boundary()
             guard let owner = UUID(uuidString: scope.ownerProfileID) else { throw Failure.malformed }
             let journal = try await Journal.load(archive, cooperation: cooperation, on: self)
+            let reader = LegacyWatchedBitfieldMigrationEvidence.SharedAccountReader()
             for (key, pending) in [(evidenceKey, false), (pendingKey, true)] {
                 for entry in try journal.records(key) {
                     try await cooperation.boundary()
                     let bytes = try journal.expanded(entry)
-                    if pending { try VortxLegacyWatchedMigration.validateArchivedPending(bytes, accountID: scope.account, ownerProfileID: owner) }
-                    else { try VortxLegacyWatchedMigration.validateArchivedEvidence(bytes, accountID: scope.account, ownerProfileID: owner) }
+                    if pending { try VortxLegacyWatchedMigration.validateArchivedPending(bytes, accountID: scope.account, ownerProfileID: owner, reader: reader) }
+                    else { try VortxLegacyWatchedMigration.validateArchivedEvidence(bytes, accountID: scope.account, ownerProfileID: owner, reader: reader) }
                 }
             }
             try await cooperation.boundary()
@@ -653,13 +656,14 @@ enum VortxNativeWatchedArchive {
                 }
             }
             let completed = Set(indexed.filter { $0.value.count == 1 }.keys)
+            let reader = LegacyWatchedBitfieldMigrationEvidence.SharedAccountReader()
             guard let owner = UUID(uuidString: scope.ownerProfileID) else { throw Failure.malformed }
             for journal in journals {
             for entry in try journal.records(pendingKey) {
                 try await cooperation.boundary()
                 guard !completed.contains(try identity(journal.fields(entry))) else { continue }
                 let attribution = try VortxLegacyWatchedMigration.pendingAttribution(journal.expanded(entry),
-                    accountID: scope.account, ownerProfileID: owner)
+                    accountID: scope.account, ownerProfileID: owner, reader: reader)
                 if attribution.profileID.uuidString == profileID {
                     result.denyTitle(attribution.metaID, reason: "host_pending_watched")
                 }
@@ -826,6 +830,9 @@ enum VortxNativeWatchedArchive {
         private var operationActive = false
         private var ready = false
         private var initialSnapshot: ValidatedJournalSnapshot?
+        // This stream alone reuses the last exact large shared source. Every tuple
+        // still goes through the same decoder and is checked against its own row.
+        private var reader = LegacyWatchedBitfieldMigrationEvidence.SharedAccountReader()
         private let cooperation: Cooperation
         private static let maximumBatchCount = 64
 
@@ -890,8 +897,8 @@ enum VortxNativeWatchedArchive {
             let digest = sha256(receipt)
             if (isPending ? pending[digest] : evidence[digest]) != nil { return }
             guard let owner = UUID(uuidString: scope.ownerProfileID) else { throw Failure.malformed }
-            if isPending { try VortxLegacyWatchedMigration.validateArchivedPending(receipt, accountID: scope.account, ownerProfileID: owner) }
-            else { try VortxLegacyWatchedMigration.validateArchivedEvidence(receipt, accountID: scope.account, ownerProfileID: owner) }
+            if isPending { try VortxLegacyWatchedMigration.validateArchivedPending(receipt, accountID: scope.account, ownerProfileID: owner, reader: reader) }
+            else { try VortxLegacyWatchedMigration.validateArchivedEvidence(receipt, accountID: scope.account, ownerProfileID: owner, reader: reader) }
             if receipt.count > maximumExpandedJournalBytes - batchBytes { try await flush() }
             var pool = sources
             let record = try compact(receipt, sources: &pool)
@@ -915,7 +922,7 @@ enum VortxNativeWatchedArchive {
         func finish() async throws -> Data {
             guard !operationActive else { throw Failure.malformed }
             operationActive = true
-            defer { operationActive = false }
+            defer { reader = .init(); operationActive = false }
             try await loadIfNeeded()
             try await flush()
             return archive

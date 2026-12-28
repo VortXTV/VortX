@@ -1,11 +1,20 @@
 <resources>
     <string name="cast_ineligible_source">This source needs local playback or a private connection. Choose another source to cast.</string>
     <string name="cast_connection_failed">Could not connect to the receiver. Check that both devices are on the same network and try again.</string>
-    <string name="cast_audio_only_receiver">This device only supports audio. Choose a TV or another video receiver.</string>
-    <string name="cast_media_failed">The receiver could not play this source. Try another source or cast without captions.</string>
+    <string name="cast_permission_denied">Android blocked access to Cast devices. Check the app permissions in Settings and try again.</string>
+    <string name="cast_wait_for_seek">Wait for the seek to finish, then choose the TV again.</string>
+    <string name="cast_paused_start_failed">The TV started playing a paused video. The transfer was cancelled.</string>
+    <string name="cast_audio_only_receiver">Only audio is available. Choose a TV and try an H.264 MP4 with AAC audio.</string>
+    <string name="cast_media_failed">The receiver could not play this video. Try an SDR MP4 with H.264 video and AAC audio, or cast without captions.</string>
+    <string name="cast_source_timeout">The video source took too long to respond. Try again or choose another source.</string>
     <string name="cast_receiver_timeout">The receiver did not respond in time. Check the connection and try again.</string>
     <string name="cast_session_lost">Lost the connection to the receiver. Select it again to reconnect.</string>
     <string name="cast_share_caption">Share the selected WebVTT caption link with this receiver</string>
     <string name="cast_caption_local_only">This caption cannot be shared. Only compatible public WebVTT links can be sent. The video will cast without it.</string>
     <string name="cast_caption_changed">The selected caption changed. Choose the receiver again to confirm what to share.</string>
+    <string name="cast_video_handoff">Choose a TV to play this video. The TV chooses its own audio track and can keep playing this item if you leave the player.</string>
+    <string name="cast_format_warning">Some receivers cannot play this format. If you hear sound without a picture, try an H.264 MP4 with AAC audio.</string>
+    <string name="cast_speaker">%1$s · Audio only</string>
+    <string name="cast_unreported_video">The receiver has not reported a video size. If you hear sound without a picture, try an SDR MP4 with H.264 video and AAC audio.</string>
+    <string name="cast_other_sources">Stop casting and choose another source</string>
 </resources>

@@ -469,11 +469,11 @@ private fun ProfileRow(profile: UserProfile, isActive: Boolean, onClick: () -> U
             FlowRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                 Text(
                     profile.name.ifBlank { "Profile" },
-                    style = VortXTheme.type.cardTitle.copy(color = action.ink, fontWeight = FontWeight.SemiBold),
+                    style = VortXTheme.type.cardTitle.copy(color = action.ink, shadow = VortXGlass.shadowForInk(action.ink), fontWeight = FontWeight.SemiBold),
                 )
                 if (profile.isKids) KidsBadge()
             }
-            Text(subtitle, style = VortXTheme.type.label.copy(color = action.ink))
+            Text(subtitle, style = VortXTheme.type.label.copy(color = action.ink, shadow = VortXGlass.shadowForInk(action.ink)))
         }
         when {
             isActive -> Icon(VortXIcons.checkmarkCircle, contentDescription = "Active profile", tint = action.ink)
@@ -528,7 +528,7 @@ private fun KidsBadge() {
             .background(action.fill)
             .padding(horizontal = VortXTheme.spacing.xs, vertical = 2.dp),
     ) {
-        Text("Kids", style = VortXTheme.type.eyebrow.copy(color = action.ink))
+        Text("Kids", style = VortXTheme.type.eyebrow.copy(color = action.ink, shadow = VortXGlass.shadowForInk(action.ink)))
     }
 }
 
@@ -553,7 +553,7 @@ private fun AddProfileRow(onClick: () -> Unit) {
         ) {
             Icon(VortXIcons.add, contentDescription = null, tint = VortXTheme.colors.textPrimary)
         }
-        Text("Add profile", style = VortXTheme.type.cardTitle.copy(color = action.ink))
+        Text("Add profile", style = VortXTheme.type.cardTitle.copy(color = action.ink, shadow = VortXGlass.shadowForInk(action.ink)))
     }
 }
 
@@ -828,7 +828,7 @@ internal fun EditorButton(
             .padding(horizontal = VortXTheme.spacing.md, vertical = VortXTheme.spacing.sm),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, style = VortXTheme.type.body.copy(color = action.ink, fontWeight = FontWeight.SemiBold))
+        Text(label, style = VortXTheme.type.body.copy(color = action.ink, shadow = VortXGlass.shadowForInk(action.ink), fontWeight = FontWeight.SemiBold))
     }
 }
 

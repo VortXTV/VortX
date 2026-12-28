@@ -17,13 +17,13 @@
 # discarded. That is why libplacebo must be built FROM SOURCE at >= 370 and why this script exists.
 #
 # WHAT IS PINNED (exact SHAs, never a moving master, so builds are reproducible)
-#   mpv        8c67647b50059406c5c0444903597281b81516cf  master, 2026-07-24
+#   mpv        b0841e8c4d156b8403dc1876c4cbd9011eb583f3  v0.42.0
 #   libplacebo 275f7dea27924cdd34ab2e6c20e448b6bc4fab65  v7.387.0 stable, PL_API_VER 387
-#   LittleCMS  1315434113566bcf3eb46c2485fcc1c0a56ab806  lcms2.20rc1 PRERELEASE TEST CANDIDATE
-#   dav1d      54706fc6bc0cdecab7e9593974a4039cc038fca7  1.5.4 source candidate
+#   LittleCMS  7717fce0d85447ef3b2df0cca2e99207c15eeecd  lcms2.20 stable source candidate
+#   dav1d      6c7bee685677fd997a431302be4fea8ea4017606  1.5.5 source candidate
 #   Shaderc    2026.1.0 wrapper; paired published all-ZIP/XCFramework identities checked
-#   OpenSSL    2f4e3a5fec05394068cfa7379890ab552483a8a6 4.1.0 latest-stable source candidate
-#   FFmpeg     946fcce07b6dcd0331c8cc609192aeff5e1924f8  n9.0.2 maintenance
+#   OpenSSL    e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39 4.1.1 latest-stable source candidate
+#   FFmpeg     74e4393595cf2b5857f0da925c4e0dd74ea306e5  n9.1 release
 #
 # FFmpeg MOVED, and this paragraph is the record of why and of what it cost. The pin was n8.1.2
 # (libavcodec 62.28.102, libavformat 62.12.102). At that version the `dovi_split` bitstream filter
@@ -52,14 +52,12 @@
 # with no trust anchors and every open fails with EIO. SecureTransport uses the Apple trust store
 # while retaining certificate and hostname verification.
 #
-# The original release/9.0 pin was 6e85193417f898868f04f8f6fc30db92a874a8cf. n9.0.2 is its
-# descendant (169 commits ahead / none behind), retaining the DV/FEL APIs while adding maintenance
-# fixes. BuildFFMPEG.beforeBuild now clones the exact n9.0.2 tag and detaches at 946fcce07b6d.
-# The versioned FFmpeg-9.0.2-946fcce0 source/output directory cannot reuse the old 9.0 source cache.
+# FFmpeg 9.1 and mpv 0.42.0 each use the release tag and its exact commit.
+# The versioned directories separate these builds from the earlier 9.0 caches.
 #
 # WHAT THE ORIGINAL REBASE COST. Upstream MPVKit shipped no FFmpeg patches, so that version
 # move initially needed only configure changes. Our later response-witness patch is separate,
-# based on the exact n9.0.2 http.c, and does not activate a remote subtitle reader.
+# based on the exact n9.1 http.c, and does not activate a remote subtitle reader.
 # Exactly one original configure option died: `--enable-libshaderc`, removed upstream
 # by 062de19095 "configure: remove libshaderc and libglslang support", which release/9.0 contains.
 # The flag appears 7 times in n8.1.2's configure and 0 times in release/9.0's, and FFmpeg's configure
@@ -138,9 +136,9 @@ run_with_subtitle_sources_readonly() (
   case "$1" in /*) ;; *) echo 'subtitle readonly: absolute executable required' >&2; exit 1 ;; esac
   [ -f "$1" ] && [ -x "$1" ] || exit 1
   for subtitle_source in \
-    "$subtitle_work/dist/libunibreak-8.0-9c4fad6e" \
-    "$subtitle_work/dist/libfribidi-1.0.17-6949dcde" \
-    "$subtitle_work/dist/libharfbuzz-15.0.0-968536e9" \
+    "$subtitle_work/dist/libunibreak-8.0.1-ac0dcc96" \
+    "$subtitle_work/dist/libfribidi-1.0.18-1de5e807" \
+    "$subtitle_work/dist/libharfbuzz-15.2.0-e2ec4909" \
     "$subtitle_work/dist/libbluray-1.5.0-f676408e" \
     "$subtitle_work/dist/libfreetype-2.15.0-37515cf5"; do
     [ -d "$subtitle_source" ] && [ ! -L "$subtitle_source" ] &&
@@ -155,9 +153,9 @@ run_with_subtitle_sources_readonly() (
   (subpath (param "SRC_BLURAY"))
   (subpath (param "SRC_FREETYPE")))'
   PYTHONDONTWRITEBYTECODE=1 /usr/bin/sandbox-exec \
-    -D "SRC_UNIBREAK=$subtitle_work/dist/libunibreak-8.0-9c4fad6e" \
-    -D "SRC_FRIBIDI=$subtitle_work/dist/libfribidi-1.0.17-6949dcde" \
-    -D "SRC_HARFBUZZ=$subtitle_work/dist/libharfbuzz-15.0.0-968536e9" \
+    -D "SRC_UNIBREAK=$subtitle_work/dist/libunibreak-8.0.1-ac0dcc96" \
+    -D "SRC_FRIBIDI=$subtitle_work/dist/libfribidi-1.0.18-1de5e807" \
+    -D "SRC_HARFBUZZ=$subtitle_work/dist/libharfbuzz-15.2.0-e2ec4909" \
     -D "SRC_BLURAY=$subtitle_work/dist/libbluray-1.5.0-f676408e" \
     -D "SRC_FREETYPE=$subtitle_work/dist/libfreetype-2.15.0-37515cf5" \
     -p "$subtitle_policy" "$@"
@@ -218,7 +216,7 @@ done
 # source/patch admission above has succeeded.
 prepare_crypto_sources() {
   local helper="$MPVKIT_DIR/Sources/BuildScripts/crypto-release-sources.py"
-  local stage="$WORK/dist/crypto-source-download"
+  local stage="$WORK/dist/crypto-source-download-v2"
   [ -f "$helper" ] && [ ! -L "$helper" ] || fail "crypto source helper is missing or linked"
   [ ! -e "$stage" ] && [ ! -L "$stage" ] || fail "crypto source staging directory must be fresh"
   mkdir -p "$stage"
@@ -236,15 +234,15 @@ PY
     https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --retry 3 --max-time 600 --max-filesize 8388608 --output "$stage/nettle-4.0.tar.gz" \
     https://ftp.gnu.org/gnu/nettle/nettle-4.0.tar.gz
-  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --retry 3 --max-time 600 --max-filesize 8388608 --output "$stage/gnutls-3.8.13.tar.xz" \
-    https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.13.tar.xz
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --retry 3 --max-time 600 --max-filesize 8388608 --output "$stage/gnutls-3.8.14.tar.xz" \
+    https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz
   [ "$(wc -c <"$stage/gmp-6.3.0.tar.xz" | tr -d ' ')" = 2094196 ] || fail "GMP release size differs"
-  [ "$(wc -c <"$stage/gnutls-3.8.13.tar.xz" | tr -d ' ')" = 7275324 ] || fail "GnuTLS release size differs"
+  [ "$(wc -c <"$stage/gnutls-3.8.14.tar.xz" | tr -d ' ')" = 7375044 ] || fail "GnuTLS release size differs"
   [ "$(wc -c <"$stage/nettle-4.0.tar.gz" | tr -d ' ')" -le 8388608 ] || fail "Nettle release exceeds bound"
   printf '%s  %s\n' \
     a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898 "$stage/gmp-6.3.0.tar.xz" \
     3addbc00da01846b232fb3bc453538ea5468da43033f21bb345cb1e9073f5094 "$stage/nettle-4.0.tar.gz" \
-    ffed8ec1bf09c2426d4f14aae377de4753b53e537d685e604e99a8b16ca9c97e "$stage/gnutls-3.8.13.tar.xz" | shasum -a 256 -c - ||
+    7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a "$stage/gnutls-3.8.14.tar.xz" | shasum -a 256 -c - ||
     fail "crypto release body digest differs"
   "$python_bin" "$helper" prepare "$WORK" "$stage"
   "$python_bin" "$helper" verify "$WORK"
@@ -254,7 +252,7 @@ PY
 # deliberately fresh and outside every Git source root; no caller-supplied URL, archive, hash or
 # cache is accepted. This function runs before SwiftPM so source selectors and receipts cannot
 # drift after the native build begins.
-prepare_subtitle_sources_v3() {
+prepare_subtitle_sources() {
   local helper="$MPVKIT_DIR/Sources/BuildScripts/subtitle-release-sources.py"
   [ -f "$helper" ] && [ ! -L "$helper" ] || fail "subtitle source helper is missing or linked"
   local python_bin="$(command -v python3)"
@@ -267,18 +265,12 @@ if sys.version_info < (3, 10):
 if not hasattr(zipfile, "ZipFile"):
     raise SystemExit("strict archive reader is unavailable")
 PY
-  # v6 never reinterprets or overwrites the legacy schema2/three-source state.
-  # A complete current state is reusable only after the helper's strict recheck.
-  if [ -e "$WORK/dist/subtitle-sources-v3" ] || [ -L "$WORK/dist/subtitle-sources-v3" ]; then
-    "$python_bin" "$helper" verify-v3 "$WORK"
+  if [ -e "$WORK/dist/subtitle-sources-v5" ] || [ -L "$WORK/dist/subtitle-sources-v5" ]; then
+    "$python_bin" "$helper" verify-freetype "$WORK"
     return
   fi
-  local source_mode=prepare-v3
-  local stage="$WORK/dist/subtitle-source-download-v3"
-  if [ -e "$WORK/dist/subtitle-sources" ] || [ -L "$WORK/dist/subtitle-sources" ]; then
-    source_mode=extend-bluray
-    stage="$WORK/dist/subtitle-bluray-download"
-  fi
+  # Older receipts retain their own profiles. A new source family needs fresh roots.
+  local stage="$WORK/dist/subtitle-source-download-v5"
   [ ! -e "$stage" ] && [ ! -L "$stage" ] || fail "subtitle source staging directory must be fresh"
   mkdir -p "$stage"
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --retry 3 --max-time 600 --max-filesize 8388608 --output "$stage/libbluray-1.5.0.tar.xz" \
@@ -287,42 +279,20 @@ PY
   printf '%s  %s\n' \
     f676408e91a5d321abf8b8d4dfdae36205c297dab5c54c3ec519639025f474a2 "$stage/libbluray-1.5.0.tar.xz" | shasum -a 256 -c - ||
     fail "libbluray release body digest differs"
-  if [ "$source_mode" = extend-bluray ]; then
-    # The fixed helper requires exact old receipt35c plus all old raw/member/source
-    # identities before publishing only fresh bluray/v3 destinations.
-    "$python_bin" "$helper" extend-bluray "$WORK" "$stage"
-    "$python_bin" "$helper" verify-v3 "$WORK"
-    return
-  fi
-  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --retry 3 --max-time 600 --max-filesize 8388608 --output "$stage/libunibreak-8.0.tar.gz" \
-    https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0/libunibreak-8.0.tar.gz
-  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --retry 3 --max-time 600 --max-filesize 8388608 --output "$stage/fribidi-1.0.17.tar.xz" \
-    https://github.com/fribidi/fribidi/releases/download/v1.0.17/fribidi-1.0.17.tar.xz
-  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --retry 3 --max-time 600 --max-filesize 33554432 --output "$stage/harfbuzz-15.0.0.tar.xz" \
-    https://github.com/harfbuzz/harfbuzz/releases/download/15.0.0/harfbuzz-15.0.0.tar.xz
-  [ "$(wc -c <"$stage/libunibreak-8.0.tar.gz" | tr -d ' ')" = 1088508 ] || fail "libunibreak release size differs"
-  [ "$(wc -c <"$stage/fribidi-1.0.17.tar.xz" | tr -d ' ')" = 1203284 ] || fail "FriBidi release size differs"
-  [ "$(wc -c <"$stage/harfbuzz-15.0.0.tar.xz" | tr -d ' ')" = 20396372 ] || fail "HarfBuzz release size differs"
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --retry 3 --max-time 600 --max-filesize 8388608 --output "$stage/libunibreak-8.0.1.tar.gz" \
+    https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0_1/libunibreak-8.0.1.tar.gz
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --retry 3 --max-time 600 --max-filesize 8388608 --output "$stage/fribidi-1.0.18.tar.xz" \
+    https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --retry 3 --max-time 600 --max-filesize 33554432 --output "$stage/harfbuzz-15.2.0.tar.xz" \
+    https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz
+  [ "$(wc -c <"$stage/libunibreak-8.0.1.tar.gz" | tr -d ' ')" = 1110719 ] || fail "libunibreak release size differs"
+  [ "$(wc -c <"$stage/fribidi-1.0.18.tar.xz" | tr -d ' ')" = 1222656 ] || fail "FriBidi release size differs"
+  [ "$(wc -c <"$stage/harfbuzz-15.2.0.tar.xz" | tr -d ' ')" = 20761992 ] || fail "HarfBuzz release size differs"
   printf '%s  %s\n' \
-    9c4fad6e517338a098373acc9f35579ae2c325e6446666fb9ac2666ba15ceba4 "$stage/libunibreak-8.0.tar.gz" \
-    6949dcde27d41cebad1fd741fcafc36d55a1020d2d872d4a6eb3914caabbada2 "$stage/fribidi-1.0.17.tar.xz" \
-    968536e9abd782f07f7954044c0c4020199fcdd39b41d221ec42d2a3be4a44df "$stage/harfbuzz-15.0.0.tar.xz" | shasum -a 256 -c - ||
+    ac0dcc96c395bc86ff7f86f6b91d8b45bc8c39db775f3f1e73f947a11520737b "$stage/libunibreak-8.0.1.tar.gz" \
+    1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f "$stage/fribidi-1.0.18.tar.xz" \
+    e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb "$stage/harfbuzz-15.2.0.tar.xz" | shasum -a 256 -c - ||
     fail "subtitle release body digest differs"
-  "$python_bin" "$helper" prepare-v3 "$WORK" "$stage"
-  "$python_bin" "$helper" verify-v3 "$WORK"
-}
-
-prepare_subtitle_sources() {
-  local helper="$MPVKIT_DIR/Sources/BuildScripts/subtitle-release-sources.py"
-  local python_bin="$(command -v python3)"
-  if [ -e "$WORK/dist/subtitle-sources-v4" ] || [ -L "$WORK/dist/subtitle-sources-v4" ]; then
-    "$python_bin" "$helper" verify-freetype "$WORK"
-    return
-  fi
-  prepare_subtitle_sources_v3
-  local stage="$WORK/dist/subtitle-freetype-download-v4"
-  [ ! -e "$stage" ] && [ ! -L "$stage" ] || fail "FreeType source stage must be fresh"
-  mkdir -p "$stage"
   # Fixed immutable official source GET; redirects are not followed. Source
   # preparation authenticates every Git body/mode before publishing a tree.
   curl --proto '=https' --tlsv1.2 --fail --max-time 600 --max-filesize 2594500 \
@@ -330,7 +300,7 @@ prepare_subtitle_sources() {
     'https://gitlab.freedesktop.org/freetype/freetype/-/archive/37515cf56ba3349656049edbed89ffc6f6466f2d/freetype-37515cf56ba3349656049edbed89ffc6f6466f2d.tar.gz'
   [ "$(wc -c <"$stage/freetype-37515cf56ba3349656049edbed89ffc6f6466f2d.tar.gz" | tr -d ' ')" = 2594500 ] || fail "FreeType raw source size differs"
   printf '%s  %s\n' 9efee8b0508e142f38d1c7e2e192d3e5041aa4bbf6c2ab1a901518211f76a914 "$stage/freetype-37515cf56ba3349656049edbed89ffc6f6466f2d.tar.gz" | shasum -a 256 -c - || fail "FreeType raw source SHA256 differs"
-  "$python_bin" "$helper" extend-freetype "$WORK" "$stage"
+  "$python_bin" "$helper" prepare "$WORK" "$stage"
   "$python_bin" "$helper" verify-freetype "$WORK"
 }
 
@@ -362,13 +332,13 @@ else
   while IFS= read -r line; do
     [ -z "$line" ] && continue
     case "$line" in
-      '?? Sources/BuildScripts/patch/FFmpeg/0005-finite-reference-reader.patch'|'?? Sources/BuildScripts/patch/libmpv/0019-finite-reference-reader.patch'|'?? Sources/BuildScripts/patch/libmpv/0020-avfoundation-feed-backoff.patch') ;;
+      '?? Sources/BuildScripts/patch/FFmpeg/0005-finite-reference-reader.patch'|'?? Sources/BuildScripts/patch/FFmpeg/0006-http-completeness.patch'|'?? Sources/BuildScripts/patch/libmpv/0019-finite-reference-reader.patch'|'?? Sources/BuildScripts/patch/libmpv/0020-avfoundation-feed-backoff.patch') ;;
       '?? Sources/BuildScripts/crypto-release-sources.py'|'?? Sources/BuildScripts/crypto-chain-gate.py'|'?? Sources/BuildScripts/subtitle-release-sources.py'|'?? Sources/BuildScripts/dovi-source-build.py'|'?? Sources/BuildScripts/dovi-source-map.json'|'?? Sources/BuildScripts/dovi-source-policy.json')
         helper_path="${line#?? }"
         [ -f "$MPVKIT_DIR/$helper_path" ] && [ ! -L "$MPVKIT_DIR/$helper_path" ] ||
           fail "native source helper must be a regular file: $MPVKIT_DIR/$helper_path" ;;
       ' M Package.swift'|'M Package.swift'|' M Sources/BuildScripts/XCFrameworkBuild/main.swift'|'M Sources/BuildScripts/XCFrameworkBuild/main.swift'|' M Sources/BuildScripts/XCFrameworkBuild/base.swift'|'M Sources/BuildScripts/XCFrameworkBuild/base.swift'|' M Sources/BuildScripts/patch/libmpv/0002-revert-build-static.patch'|'M Sources/BuildScripts/patch/libmpv/0002-revert-build-static.patch') ;;
-      '?? .build/'*|'?? dist/'*|'?? Sources/BuildScripts/patch/libmpv/0004-moltenvk-context-check-events-resize.patch'|'?? Sources/BuildScripts/patch/libmpv/0005-coreaudio-hotplug-lifecycle.patch'|'?? Sources/BuildScripts/patch/libmpv/0006-http-seek-interrupt.patch'|'?? Sources/BuildScripts/patch/libmpv/0007-upstream-audio-layout-bounds.patch'|'?? Sources/BuildScripts/patch/libmpv/0008-upstream-gpu-next-seek-reset.patch'|'?? Sources/BuildScripts/patch/libmpv/0009-original-local-file-witness.patch'|'?? Sources/BuildScripts/patch/libmpv/0010-upstream-edition-title-lifetime.patch'|'?? Sources/BuildScripts/patch/libmpv/0011-owned-subtitle-constructor.patch'|'?? Sources/BuildScripts/patch/libmpv/0012-owned-subtitle-publication.patch'|'?? Sources/BuildScripts/patch/libmpv/0013-original-http-reference-recipe.patch'|'?? Sources/BuildScripts/patch/libmpv/0014-original-http-cancel-lifetime.patch'|'?? Sources/BuildScripts/patch/FFmpeg/0001-response-witness.patch'|'?? Sources/BuildScripts/patch/FFmpeg/0002-response-generation.patch'|'?? Sources/BuildScripts/patch/libmpv/0015-completed-response-observation.patch'|'?? Sources/BuildScripts/patch/FFmpeg/0003-sent-request-evidence.patch'|'?? Sources/BuildScripts/patch/libmpv/0016-sent-request-evidence.patch'|'?? Sources/BuildScripts/patch/libmpv/0017-bounded-prefix-request.patch'|'?? Sources/BuildScripts/patch/FFmpeg/0004-original-transport-evidence.patch'|'?? Sources/BuildScripts/patch/libmpv/0018-original-transport-evidence.patch') ;;
+      '?? .build/'*|'?? dist/'*|'?? Sources/BuildScripts/patch/libmpv/0004-moltenvk-context-check-events-resize.patch'|'?? Sources/BuildScripts/patch/libmpv/0005-coreaudio-hotplug-lifecycle.patch'|'?? Sources/BuildScripts/patch/libmpv/0006-http-seek-interrupt.patch'|'?? Sources/BuildScripts/patch/libmpv/0009-original-local-file-witness.patch'|'?? Sources/BuildScripts/patch/libmpv/0011-owned-subtitle-constructor.patch'|'?? Sources/BuildScripts/patch/libmpv/0012-owned-subtitle-publication.patch'|'?? Sources/BuildScripts/patch/libmpv/0013-original-http-reference-recipe.patch'|'?? Sources/BuildScripts/patch/libmpv/0014-original-http-cancel-lifetime.patch'|'?? Sources/BuildScripts/patch/FFmpeg/0001-response-witness.patch'|'?? Sources/BuildScripts/patch/FFmpeg/0002-response-generation.patch'|'?? Sources/BuildScripts/patch/libmpv/0015-completed-response-observation.patch'|'?? Sources/BuildScripts/patch/FFmpeg/0003-sent-request-evidence.patch'|'?? Sources/BuildScripts/patch/libmpv/0016-sent-request-evidence.patch'|'?? Sources/BuildScripts/patch/libmpv/0017-bounded-prefix-request.patch'|'?? Sources/BuildScripts/patch/FFmpeg/0004-original-transport-evidence.patch'|'?? Sources/BuildScripts/patch/libmpv/0018-original-transport-evidence.patch') ;;
       *) fail "existing MPVKit checkout has unexpected dirty state: $line" ;;
     esac
   done <<< "$STATUS"
@@ -390,8 +360,8 @@ fi
 # Future producer metadata only; keep the exact canonical patch and retry copy bound.
 RESPONSE_PATCH="$REPO/scripts/ffmpeg-response-witness.patch"
 RESPONSE_PATCH_HASH="$(shasum -a 256 "$RESPONSE_PATCH")"
-[ "${RESPONSE_PATCH_HASH%% *}" = "6a2bf6d0feff31280470ac46e9c56b2e0a4522513959784dcb04aaf196334b9b" ] ||
-  fail "FFmpeg response-witness patch differs from the reviewed n9.0.2 delta"
+[ "${RESPONSE_PATCH_HASH%% *}" = "c92c5107957c9c57eb1f665e294c76026803a4860ff96c6efd8875d6c73dca37" ] ||
+  fail "FFmpeg response-witness patch differs from the reviewed n9.1 delta"
 GENERATED_RESPONSE_PATCH="$MPVKIT_DIR/Sources/BuildScripts/patch/FFmpeg/0001-response-witness.patch"
 [ ! -L "$GENERATED_RESPONSE_PATCH" ] || fail "generated response-witness patch must not be a symlink"
 if [ -e "$GENERATED_RESPONSE_PATCH" ]; then
@@ -427,7 +397,7 @@ SENT_FFMPEG_PATCH="$REPO/scripts/ffmpeg-sent-request-evidence.patch"
 SENT_MPV_PATCH="$REPO/scripts/mpv-sent-request-evidence.patch"
 SENT_FFMPEG_HASH="$(shasum -a 256 "$SENT_FFMPEG_PATCH")"
 SENT_MPV_HASH="$(shasum -a 256 "$SENT_MPV_PATCH")"
-[ "${SENT_FFMPEG_HASH%% *}" = "085b66cb5623ed8087481d3217b65da587b2970cd345a45896e7e87823dec9c9" ] || fail "FFmpeg sent-request evidence patch differs"
+[ "${SENT_FFMPEG_HASH%% *}" = "a46d2fdf098ec499f7fe8f12d66d6b159c1d49e68b81e3c876ff2c737f73f10c" ] || fail "FFmpeg sent-request evidence patch differs"
 [ "${SENT_MPV_HASH%% *}" = "e3840084725be1f4948fb90c6fec87c35d55665f8310854713ebff496e1358bf" ] || fail "MPV sent-request evidence patch differs"
 GENERATED_SENT_FFMPEG_PATCH="$MPVKIT_DIR/Sources/BuildScripts/patch/FFmpeg/0003-sent-request-evidence.patch"
 GENERATED_SENT_MPV_PATCH="$MPVKIT_DIR/Sources/BuildScripts/patch/libmpv/0016-sent-request-evidence.patch"
@@ -455,7 +425,7 @@ TRANSPORT_FFMPEG_PATCH="$REPO/scripts/ffmpeg-original-transport-evidence.patch"
 TRANSPORT_MPV_PATCH="$REPO/scripts/mpv-original-transport-evidence.patch"
 TRANSPORT_FFMPEG_HASH="$(shasum -a 256 "$TRANSPORT_FFMPEG_PATCH")"
 TRANSPORT_MPV_HASH="$(shasum -a 256 "$TRANSPORT_MPV_PATCH")"
-[ "${TRANSPORT_FFMPEG_HASH%% *}" = "480302686b9fff135cd0665e7af76d635fc21d83f54ee0096578ddd6bd6d83e5" ] || fail "FFmpeg original-transport evidence patch differs"
+[ "${TRANSPORT_FFMPEG_HASH%% *}" = "15c5231c606ef4f7d4367e38db1e087cb364c3699b138af2c6cb5cb06eaa2e10" ] || fail "FFmpeg original-transport evidence patch differs"
 [ "${TRANSPORT_MPV_HASH%% *}" = "dad7f2d20ea14eb4661ef853978be78806e1b01fce67653e3ffec9b57d4a0e82" ] || fail "MPV original-transport evidence patch differs"
 GENERATED_TRANSPORT_FFMPEG_PATCH="$MPVKIT_DIR/Sources/BuildScripts/patch/FFmpeg/0004-original-transport-evidence.patch"
 GENERATED_TRANSPORT_MPV_PATCH="$MPVKIT_DIR/Sources/BuildScripts/patch/libmpv/0018-original-transport-evidence.patch"
@@ -469,12 +439,23 @@ done
 
 # The coherent finite-reader source wave follows the original-transport patches.
 # Copy validation is source admission only; the matching native/artifact gates still apply.
+# Reject premature EOF on declared or chunked HTTP responses, including a
+# missing terminating chunk. Preserve close-delimited responses.
+COMPLETENESS_PATCH="$REPO/scripts/ffmpeg-http-completeness.patch"
+GENERATED_COMPLETENESS_PATCH="$MPVKIT_DIR/Sources/BuildScripts/patch/FFmpeg/0006-http-completeness.patch"
+COMPLETENESS_HASH="$(shasum -a 256 "$COMPLETENESS_PATCH")"
+[ "${COMPLETENESS_HASH%% *}" = "96857ca067657e4619ad836ca41014e3b947ee82b13aee081fd823c9f5120dcc" ] || fail "FFmpeg HTTP completeness patch differs"
+[ ! -L "$GENERATED_COMPLETENESS_PATCH" ] || fail "generated HTTP completeness patch must not be a symlink"
+if [ -e "$GENERATED_COMPLETENESS_PATCH" ]; then
+  cmp -s "$COMPLETENESS_PATCH" "$GENERATED_COMPLETENESS_PATCH" || fail "existing generated HTTP completeness patch differs"
+fi
+
 READER_FFMPEG_PATCH="$REPO/scripts/ffmpeg-finite-reference-reader.patch"
 READER_MPV_PATCH="$REPO/scripts/mpv-finite-reference-reader.patch"
 READER_FFMPEG_HASH="$(shasum -a 256 "$READER_FFMPEG_PATCH")"
 READER_MPV_HASH="$(shasum -a 256 "$READER_MPV_PATCH")"
-[ "${READER_FFMPEG_HASH%% *}" = "a06f4b8b9eadc12eace93b1b340e0555116061188d0674f063698ea75d953abd" ] || fail "FFmpeg finite-reference reader patch differs"
-[ "${READER_MPV_HASH%% *}" = "42c020f9f6550af5072a8eff1b5860249bb9df5f9418855cb4636cd15854f7f2" ] || fail "MPV finite-reference reader patch differs"
+[ "${READER_FFMPEG_HASH%% *}" = "3aa3f61998bba077e956938e4a9443d3725a1e9ea73c95d7d87f7ebd2a6e95cc" ] || fail "FFmpeg finite-reference reader patch differs"
+[ "${READER_MPV_HASH%% *}" = "1c61080c31c219b261912930a18950fb231bf4ccbac0a712e594b8034dbd0da2" ] || fail "MPV finite-reference reader patch differs"
 GENERATED_READER_FFMPEG_PATCH="$MPVKIT_DIR/Sources/BuildScripts/patch/FFmpeg/0005-finite-reference-reader.patch"
 GENERATED_READER_MPV_PATCH="$MPVKIT_DIR/Sources/BuildScripts/patch/libmpv/0019-finite-reference-reader.patch"
 for generated in "$GENERATED_READER_FFMPEG_PATCH" "$GENERATED_READER_MPV_PATCH"; do
@@ -489,7 +470,7 @@ done
 # data request while mpv has no samples instead of letting the renderer re-enter feed() at once.
 FEED_BACKOFF_PATCH="$REPO/scripts/mpv-avfoundation-feed-backoff.patch"
 FEED_BACKOFF_HASH="$(shasum -a 256 "$FEED_BACKOFF_PATCH")"
-[ "${FEED_BACKOFF_HASH%% *}" = "0b75d155c046e83ebed37e056aee3b4f6d4a1c4e0e21c398251439b88de36784" ] || fail "MPV AVFoundation feed-backoff patch differs"
+[ "${FEED_BACKOFF_HASH%% *}" = "0a004d7dcba076987eebec2d3b72c2e208870e80f56252a536153640aa2de776" ] || fail "MPV AVFoundation feed-backoff patch differs"
 GENERATED_FEED_BACKOFF_PATCH="$MPVKIT_DIR/Sources/BuildScripts/patch/libmpv/0020-avfoundation-feed-backoff.patch"
 [ ! -L "$GENERATED_FEED_BACKOFF_PATCH" ] || fail "generated avfoundation feed-backoff patch must not be a symlink"
 if [ -e "$GENERATED_FEED_BACKOFF_PATCH" ]; then
@@ -504,10 +485,10 @@ fi
 
 CRYPTO_SOURCE_HELPER="$MPVKIT_DIR/Sources/BuildScripts/crypto-release-sources.py"
 CRYPTO_GATE_HELPER="$MPVKIT_DIR/Sources/BuildScripts/crypto-chain-gate.py"
-CRYPTO_SOURCE_HELPER_SHA256="3c310499d446eed72eb16521b27c16f718f23e7ab1472dec1fad79cc40ed1537"
-CRYPTO_GATE_HELPER_SHA256="69a180d417c8295d723ec3eb904d93414d668e55e15d9902f93718bdcfbe0485"
+CRYPTO_SOURCE_HELPER_SHA256="c2d16a1d6380e3bf0d2bf41acded9b4a22b2ae03bd9cff75f68a4d3c1396adba"
+CRYPTO_GATE_HELPER_SHA256="05c1861adfe66038f17589bc6cb593569d29f56daa80cccb10943987aaf6f0b4"
 SUBTITLE_SOURCE_HELPER="$MPVKIT_DIR/Sources/BuildScripts/subtitle-release-sources.py"
-SUBTITLE_SOURCE_HELPER_SHA256="d09496535e49241575093692846de60b9e5948819d6540c4002047d12b5d37f3"
+SUBTITLE_SOURCE_HELPER_SHA256="ecf02d851bcfbdc464cd8bb27b419a654e6ee80a84465c7e0ddab2615d5fe348"
 [ -f "$CRYPTO_SOURCE_HELPER" ] && [ ! -L "$CRYPTO_SOURCE_HELPER" ] || fail "crypto release-source helper missing"
 [ -f "$CRYPTO_GATE_HELPER" ] && [ ! -L "$CRYPTO_GATE_HELPER" ] || fail "crypto chain gate helper missing"
 [ -f "$SUBTITLE_SOURCE_HELPER" ] && [ ! -L "$SUBTITLE_SOURCE_HELPER" ] || fail "subtitle release-source helper missing"
@@ -544,15 +525,9 @@ copy_exact "$REPO/scripts/mpv-coreaudio-hotplug-lifecycle.patch" \
   "$MPVKIT_DIR/Sources/BuildScripts/patch/libmpv/0005-coreaudio-hotplug-lifecycle.patch"
 copy_exact "$REPO/scripts/mpv-http-seek-interrupt.patch" \
   "$MPVKIT_DIR/Sources/BuildScripts/patch/libmpv/0006-http-seek-interrupt.patch"
-copy_exact "$REPO/scripts/mpv-upstream-audio-layout-bounds.patch" \
-  "$MPVKIT_DIR/Sources/BuildScripts/patch/libmpv/0007-upstream-audio-layout-bounds.patch"
-copy_exact "$REPO/scripts/mpv-upstream-gpu-next-seek-reset.patch" \
-  "$MPVKIT_DIR/Sources/BuildScripts/patch/libmpv/0008-upstream-gpu-next-seek-reset.patch"
 # Read-only original-source evidence; this does not enable subtitle alignment or change the C ABI.
 copy_exact "$REPO/scripts/mpv-original-local-file-witness.patch" \
   "$MPVKIT_DIR/Sources/BuildScripts/patch/libmpv/0009-original-local-file-witness.patch"
-copy_exact "$REPO/scripts/mpv-upstream-edition-title-lifetime.patch" \
-  "$MPVKIT_DIR/Sources/BuildScripts/patch/libmpv/0010-upstream-edition-title-lifetime.patch"
 # Bounded decoder foundation only; renderer commands and host activation remain separate.
 copy_exact "$REPO/scripts/mpv-owned-subtitle-constructor.patch" \
   "$MPVKIT_DIR/Sources/BuildScripts/patch/libmpv/0011-owned-subtitle-constructor.patch"
@@ -583,6 +558,7 @@ copy_exact "$RESPONSE_GENERATION_PATCH" "$GENERATED_RESPONSE_GENERATION_PATCH"
 copy_exact "$SENT_FFMPEG_PATCH" "$GENERATED_SENT_FFMPEG_PATCH"
 copy_exact "$TRANSPORT_FFMPEG_PATCH" "$GENERATED_TRANSPORT_FFMPEG_PATCH"
 copy_exact "$READER_FFMPEG_PATCH" "$GENERATED_READER_FFMPEG_PATCH"
+copy_exact "$COMPLETENESS_PATCH" "$GENERATED_COMPLETENESS_PATCH"
 
 # A prior interrupted experiment installed this retired VortX-only FFmpeg patch as an untracked
 # file. Do not delete or overwrite it implicitly; fail with an actionable path instead.
@@ -597,60 +573,60 @@ run_with_subtitle_sources_readonly "$(cd "$WORK" && pwd -P)" /usr/bin/env swift 
 
 # Post-build source composition gate before artifact/package acceptance. The native
 # producer applies these patches inside its build; this is not a precompiler gate.
-FFMPEG_RESPONSE_SOURCE="$WORK/dist/FFmpeg-9.0.2-946fcce0"
-[ "$(git -C "$FFMPEG_RESPONSE_SOURCE" rev-parse HEAD)" = "946fcce07b6dcd0331c8cc609192aeff5e1924f8" ] ||
+FFMPEG_RESPONSE_SOURCE="$WORK/dist/FFmpeg-9.1-74e43935"
+[ "$(git -C "$FFMPEG_RESPONSE_SOURCE" rev-parse HEAD)" = "74e4393595cf2b5857f0da925c4e0dd74ea306e5" ] ||
   fail "FFmpeg response-witness source has a different upstream pin"
-printf '%s  %s\n' d1301474b4389256f9862565a399a8888366a68d2e3630338848289fe8a9c831 \
+printf '%s  %s\n' 86b00312739e8cde6de4e59b98fc4f881d07e868305da02ac1f30f946a6d3dc1 \
   "$FFMPEG_RESPONSE_SOURCE/libavformat/http.c" | shasum -a 256 -c - ||
-  fail "FFmpeg finite-reader source differs from the reviewed n9.0.2 composition"
+  fail "FFmpeg finite-reader source differs from the reviewed n9.1 composition"
 # Every affected transport/layout source must come from the same freshly built
 # component family. Checking HTTP alone cannot establish this private ABI pair.
 printf '%s  %s\n' \
-  14e3acc5a6715d48edb3dadb2f5248deaa38c36b30ff763e9be4b89edf2b1a0c "$FFMPEG_RESPONSE_SOURCE/libavformat/url.h" \
-  16bf38abc7a5b5586268c71723041df2b90b7b99a8fbaeb06c8b20926534fe7a "$FFMPEG_RESPONSE_SOURCE/libavformat/avio.c" \
+  d6550a6eed6f0737f3d5eb30a35172fd16ad3b60131105c0aba185ca103e8d13 "$FFMPEG_RESPONSE_SOURCE/libavformat/url.h" \
+  08afc970c1bc636c6a1e3997349fb8b182106398cf1202f07fa034686466f70c "$FFMPEG_RESPONSE_SOURCE/libavformat/avio.c" \
   cc9c11534ff5017d5931bb06788f95f10e9809953e5ec1cc03114a3a877cdcce "$FFMPEG_RESPONSE_SOURCE/libavformat/tcp.c" \
   0f07be92b62cefb53c6db5552951c658c756fac36ce22b03ccca8a044f1911f2 "$FFMPEG_RESPONSE_SOURCE/libavformat/tls.c" \
-  257c76932de48ed84bf849a44ca9ea6fe85adb93a26bb4f7112b19000084ff19 "$FFMPEG_RESPONSE_SOURCE/libavformat/tls.h" \
-  b04fb28df85f1ef3883b4927d0bfab4477f400128c122f794ff13b4b9c85bebc "$FFMPEG_RESPONSE_SOURCE/libavformat/tls_securetransport.c" \
-  77d72cb88fc662b984f051335b356abc3e76e97ce39302dde6961ecdbba7a332 "$FFMPEG_RESPONSE_SOURCE/libavformat/tls_mbedtls.c" \
+  bbde2968fa89c0fc5933ba8e366ac67783767eff80bc1038d1858a0c2d409255 "$FFMPEG_RESPONSE_SOURCE/libavformat/tls.h" \
+  3df90e29c83d353a302014ba08969e80b621273412a9e059a7a9d03cd5b046ae "$FFMPEG_RESPONSE_SOURCE/libavformat/tls_securetransport.c" \
+  98cf5fa43b0c4e3aab366c0927d1220fc199abd80af84d54e4264b2d4ff4c76f "$FFMPEG_RESPONSE_SOURCE/libavformat/tls_mbedtls.c" \
   a8c74f929942423550dba65f738fd4d2ad2d63d975665f64e6da1b00f5001645 "$FFMPEG_RESPONSE_SOURCE/libavformat/vortx_reference_reader.inc" \
   e0ccea8466e28169d0882fd664081baa09d3a39626d5351a31804b6dc4bb4e94 "$FFMPEG_RESPONSE_SOURCE/libavformat/vortx_reference_pin.h" \
   adaeb9d58c20ba3305bce4784205c20d6276ba67a758a9ec7207c850c7ba8d87 "$FFMPEG_RESPONSE_SOURCE/libavformat/vortx_reference_reader_stream.h" \
   fa5f8e163d9368b30db6a9c7f0c69ed36e91d6a23ca409b7ba468c7d2282751c "$FFMPEG_RESPONSE_SOURCE/libavformat/vortx_reference_sparse.h" \
   0e3201c26657765a1e6e7a15fe9db1bcac5cf96a8cb7e9d691533e0f4bf3f15f "$FFMPEG_RESPONSE_SOURCE/libavformat/vortx_reference_sparse.inc" | shasum -a 256 -c - ||
   fail "FFmpeg finite-reader source family differs from the reviewed composition"
-MPV_OBSERVATION_SOURCE="$WORK/dist/libmpv-master-8c67647b"
-[ "$(git -C "$MPV_OBSERVATION_SOURCE" rev-parse HEAD)" = "8c67647b50059406c5c0444903597281b81516cf" ] ||
+MPV_OBSERVATION_SOURCE="$WORK/dist/libmpv-0.42.0-b0841e8c"
+[ "$(git -C "$MPV_OBSERVATION_SOURCE" rev-parse HEAD)" = "b0841e8c4d156b8403dc1876c4cbd9011eb583f3" ] ||
   fail "MPV response observation source has a different upstream pin"
 printf '%s  %s\n' \
-  f5a4cd7bf4e29902ef965e43027755c19ded1423129a3fbe9808ad89e64c0e1c "$MPV_OBSERVATION_SOURCE/demux/demux.c" \
-  bee52b38477ce7c8efd9a50e778f720ea8c9eec577afab29998682c26ffe75e2 "$MPV_OBSERVATION_SOURCE/demux/demux.h" \
-  d945ae1699d383c3d645d2ab963abb166fd0c19f10a4ab144505e7fbfb0408fb "$MPV_OBSERVATION_SOURCE/demux/demux_lavf.c" \
+  c9fa0d57ff5aef513cea5b1037398624888b9ef13d65c2380d2a8ab845aba849 "$MPV_OBSERVATION_SOURCE/demux/demux.c" \
+  110c9aa0f898d126a5dceeb803fcd2c8b7d29c6f23017f571a1d7663822898be "$MPV_OBSERVATION_SOURCE/demux/demux.h" \
+  df6861e43945f5228e09fa4389f5db00b10c5adfef31d060e418bab90440e655 "$MPV_OBSERVATION_SOURCE/demux/demux_lavf.c" \
   222ec8920d38971d386470d8172e45a89a52350eb352124ddf954be9409b792b "$MPV_OBSERVATION_SOURCE/demux/reference_reader.c" \
   59d669fb370bc12f01856031b8f9d908eb1d50a927d955ecb1fe0b4484c2407d "$MPV_OBSERVATION_SOURCE/demux/reference_reader.h" \
   ded5dc02785e98934a966de87df4337e4c6aed0275bce26da2017883917f4c8d "$MPV_OBSERVATION_SOURCE/demux/reference_reader_internal.h" \
-  650bf7b94771e70a6b934b21e362bc77f66ceb1d23ee684d2b169c6e694544a5 "$MPV_OBSERVATION_SOURCE/stream/stream_lavf.c" \
+  becaef445d66e7944fdcd4b5f58a3b362af042aae591b01be0b67699d2283be1 "$MPV_OBSERVATION_SOURCE/stream/stream_lavf.c" \
   1f606a977b55f18fdb9f9fc7f5e4549b5774bef10a06c33b06ab945531909b29 "$MPV_OBSERVATION_SOURCE/stream/reference_source.h" \
   adaeb9d58c20ba3305bce4784205c20d6276ba67a758a9ec7207c850c7ba8d87 "$MPV_OBSERVATION_SOURCE/stream/vortx_reference_reader_stream.h" \
-  c2abd8f89a772717fdd4bcdbb4a2236d9fb28eca029acfe84bf12f7333df5a55 "$MPV_OBSERVATION_SOURCE/meson.build" \
+  7755216e0da88e9cb209ba113746d872cd155822a05a4cb54bb076e93ccca42d "$MPV_OBSERVATION_SOURCE/meson.build" \
   014b93845488ef873a4d29c4c8dd4ada69d244626e7a7b38bac82809989c6b29 "$MPV_OBSERVATION_SOURCE/player/owned_subtitle.c" \
   8d2f0ee5c972d1da69213cd80fbe249bcf3f19d9de8a2ef87e241d2f08f06284 "$MPV_OBSERVATION_SOURCE/player/owned_subtitle.h" \
-  e7a19f392bb69e9d208382f157234ac3c908d22a0d4afee5f372ee8f9d33dade "$MPV_OBSERVATION_SOURCE/player/command.c" \
+  50f21728b79f4a2ee1a9a7248271b6b493a7505fe8aae967897152aec66a3020 "$MPV_OBSERVATION_SOURCE/player/command.c" \
   23ac96bfedefcab2234afa2a6f329a36fac6735effca6798b4043d777b060217 "$MPV_OBSERVATION_SOURCE/player/reference_owned.inc" \
   63c498dd4bdc9fa9c6d128f1be8f37d7cdf377c853888342897f6639601662f6 "$MPV_OBSERVATION_SOURCE/sub/owned_text_slot.h" \
-  9b57ccd08e5777e2bc644cbf8001df0301552edf5cf24e36185a54f4cd667195 "$MPV_OBSERVATION_SOURCE/sub/osd.c" \
+  92fb7a7d7d5d8497dad82b5b091e9765b43c405ce7b94022add92d85ecb61fff "$MPV_OBSERVATION_SOURCE/sub/osd.c" \
   6e2137b90fe7f2915a528bdd83426448afbd099229f65342dbfd85d1ba1d347b "$MPV_OBSERVATION_SOURCE/sub/dec_sub.c" \
-  cb9b5af7c3f87a8dda584617c1f20a90a9331182d54a50c7e5fb8e64e74b384f "$MPV_OBSERVATION_SOURCE/sub/dec_sub.h" \
-  1b7cc4d40efa0620bd10669dc44a7d6b32d0236e2ae2be3510a3bac0829e39c2 "$MPV_OBSERVATION_SOURCE/demux/demux_mkv.c" \
+  6606f2627f28b934a385be54bbf1f6a1b8a8fc8ecd903b6784ed705b61edb6c5 "$MPV_OBSERVATION_SOURCE/sub/dec_sub.h" \
+  092ebb86c000764be223526b31fd461bdc922fce934191f70bad1e188934220b "$MPV_OBSERVATION_SOURCE/demux/demux_mkv.c" \
   38df7814efc3aa7434e5afe269406a989ab6a5fa22a200aa28149a3ab68e46d9 "$MPV_OBSERVATION_SOURCE/demux/reference_mkv.h" \
-  3ac442e8ff489d11f4a5df6b86f8d964457753f66ce5f3eb530d7db3746b6f7c "$MPV_OBSERVATION_SOURCE/demux/reference_mkv_reader.c" \
+  8059cd92571f6d4ee0a0bb141c2b5c610573c4447123b0e1d59da11e9bd6db02 "$MPV_OBSERVATION_SOURCE/demux/reference_mkv_reader.c" \
   4b013b6e794257a576bc01f6becb9d120cb878e0851b2e0bdd2225dcf7b18df2 "$MPV_OBSERVATION_SOURCE/demux/reference_mkv_sparse.h" \
   e36c6a879138b26e125f647c9254b41674b22b338ab12838376fe8d38bdae056 "$MPV_OBSERVATION_SOURCE/demux/reference_mkv_sparse_planner.c" \
   c88597a42186ceb81f45f1f44b3734469cf06889ea3bf91e4853b861943e84fe "$MPV_OBSERVATION_SOURCE/demux/reference_mkv_sparse_planner.h" \
   5deae68bf3c680aa4898ca6c8e0c0e76aa4628bffa693d0ae2d6dd287d9a5e64 "$MPV_OBSERVATION_SOURCE/demux/reference_mkv_sparse_worker.c" \
   fa5f8e163d9368b30db6a9c7f0c69ed36e91d6a23ca409b7ba468c7d2282751c "$MPV_OBSERVATION_SOURCE/stream/vortx_reference_sparse.h" | shasum -a 256 -c - ||
   fail "MPV finite-reader source family differs from the reviewed composition"
-printf '%s  %s\n' 67ccb0aea7796085396afd56bf611df9859fb1a65f90221e2ab950fd6e33fb2d \
+printf '%s  %s\n' 1c8d8b7de183861b0a67830a1a38825cce973ea08fdc446e236ab0955754e67d \
   "$MPV_OBSERVATION_SOURCE/audio/out/ao_avfoundation.m" | shasum -a 256 -c - ||
   fail "MPV AVFoundation audio output differs from the reviewed feed-backoff composition"
 for private_header in "$FFMPEG_RESPONSE_SOURCE/libavformat/vortx_http_request.h" "$MPV_OBSERVATION_SOURCE/stream/vortx_http_request.h"; do
@@ -669,7 +645,7 @@ cmp -s "$FFMPEG_RESPONSE_SOURCE/libavformat/vortx_reference_sparse.h" "$MPV_OBSE
 # shipping and v1/v2 verifier APIs retain their contracts. The unshipped v3/v4/v5
 # cuts remain archival-readable through their own frozen historical verifiers;
 # the current verifier explicitly retires those profiles.
-# This caller selects the explicit five-source FreeType v7 contract below.
+# This caller selects the explicit five-source FreeType v8 contract below.
 # Refuse to package a stale ZIP after an interrupted or incorrectly cached run.
 # Libmpv must be fresh too: a rebuilt FFmpeg archive alone cannot carry the
 # CoreAudio lifetime fix. Never silently repackage the old vulnerable player.
@@ -714,9 +690,9 @@ python3 "$HERE/native-media-hosted/evidence.py" apple-subtitle-receipt \
 "$HERE/assemble-mpvkit-dvfel.sh" "$WORK" "$STAGED_DEST"
 "$(command -v python3)" "$CRYPTO_SOURCE_HELPER" verify "$WORK"
 "$(command -v python3)" "$CRYPTO_GATE_HELPER" capture "$WORK" "$STAGED_DEST" \
-  --dependency-profile native-upgrades-crypto-chain-v1
+  --dependency-profile native-upgrades-crypto-chain-v2
 "$HERE/verify-mpvkit-dvfel-artifacts.sh" "$STAGED_DEST" \
-  --dependency-profile native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7 \
+  --dependency-profile native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8 \
   --shaderc-inputs "$WORK/dist/libshaderc-2026.1.0" \
   --openssl-builds "$WORK/dist/openssl/vortx-openssl-builds.json" \
   --crypto-work "$WORK"

@@ -39,6 +39,7 @@ class DiagnosticExportTest {
         val recovery = DiagnosticsLog.accountRecoveryExportBody("device and build", always)
         assertEquals(
             "Account recovery diagnostics\ndevice and build\n" +
+                "This limited report excludes detailed activity even when diagnostic logging is on.\n" +
                 "Legacy profile restore failed during preparation\n" +
                 "The local account checkpoint could not be opened\n",
             recovery,
@@ -48,13 +49,14 @@ class DiagnosticExportTest {
     @Test fun `failed native sync stages map to constants without their exception class`() {
         val always = "t [native-account] sync result=failed stage=account_apply error=IllegalStateException\n" +
             "t [native-account] sync result=failed stage=sync_up error=IllegalArgumentException\n" +
-            "t [native-account] sync result=failed stage=sync_down error=MetadataRequired\n" +
+            "t [native-account] sync result=failed stage=sync_down error=IllegalStateException\n" +
             "t [native-account] restore result=failed stage=backup_admission\n" +
             "t [native-account] restore result=failed stage=account_create\n" +
             "t [native-account] sync result=failed stage=unknown_stage error=IllegalStateException\n"
         val recovery = DiagnosticsLog.accountRecoveryExportBody("H", always)
         assertEquals(
             "Account recovery diagnostics\nH\n" +
+                "This limited report excludes detailed activity even when diagnostic logging is on.\n" +
                 "Synced account data could not be applied on this device\n" +
                 "Account sync upload stopped on an error\n" +
                 "Account sync download stopped on an error\n" +
@@ -63,6 +65,30 @@ class DiagnosticExportTest {
             recovery,
         )
         assertFalse(recovery.contains("Exception") || recovery.contains("MetadataRequired"))
+    }
+
+    @Test fun `recovery distinguishes account limits without exposing retained details`() {
+        val event = "private timestamp [native-account] sync result=failed stage="
+        val cases = listOf(
+            "account_apply error=NativeAccountLimitExceeded" to "The account backup exceeded this device's restore limits",
+            "sync_up error=NativeAccountLimitExceeded" to "The account backup exceeded this device's restore limits",
+            "sync_down error=NativeAccountLimitExceeded" to "The account backup exceeded this device's restore limits",
+            "account_apply error=NativeAccountDocumentRejected" to "The backup did not provide a usable profile roster",
+            "account_apply error=UnreadablePreference" to "A saved preference could not be read",
+            "account_apply error=LegacyReconciliationRequired" to "Some older account data needs reconciliation",
+            "sync_up error=MetadataRequired" to "The original episode information is required to restore watch history",
+            "sync_down error=MetadataRequired" to "The original episode information is required to restore watch history",
+            "account_apply error=JSONException" to "The backup contains an unreadable account field",
+            "account_apply error=IllegalArgumentException" to "The backup failed account data validation",
+            "account_apply error=NativeAccountLimitExceeded secret=value" to "Synced account data could not be applied on this device",
+        )
+        for (logging in listOf("on", "off")) {
+            val header = "Diagnostic logging: $logging"
+            val recovery = DiagnosticsLog.accountRecoveryExportBody(header, cases.joinToString("\n") { event + it.first })
+            assertEquals("Account recovery diagnostics\n$header\n" +
+                "This limited report excludes detailed activity even when diagnostic logging is on.\n" +
+                cases.joinToString("\n", postfix = "\n") { it.second }, recovery)
+        }
     }
 
     @Test fun `stored crash reports become readable scrubbed lines`() {

@@ -1,7 +1,7 @@
 VortX original local-file witness prerequisite.
 
-Base: 8c67647b50059406c5c0444903597281b81516cf.
-Apply after the retained platform patches and HTTP/audio/gpu-next backports.
+Base: b0841e8c4d156b8403dc1876c4cbd9011eb583f3.
+Apply after the retained platform patches and HTTP seek interruption.
 
 Freeze regular-file identity and a non-reused source generation at the original
 native open. The read-only vortx-original-local-file property returns stored
@@ -22,8 +22,8 @@ the property or logging.
 diff --git a/stream/stream.h b/stream/stream.h
 --- a/stream/stream.h
 +++ b/stream/stream.h
-@@ -157,6 +157,10 @@
-     char *mime_type; // when HTTP streaming is used
+@@ -319,6 +319,10 @@ typedef struct stream {
+     char *server_filename; // file name reported by the server, if any
      char *demuxer; // request demuxer to be used
      char *lavf_type; // name of expected demuxer type for lavf
 +    // Immutable regular-file evidence frozen by stream_file at the ORIGINAL open.
@@ -45,7 +45,7 @@ diff --git a/stream/stream_file.c b/stream/stream_file.c
  #include <sys/types.h>
  #include <sys/stat.h>
  #include <fcntl.h>
-@@ -96,6 +98,23 @@
+@@ -96,6 +98,23 @@ struct priv {
  };
 
  // Total timeout = RETRY_TIMEOUT * MAX_RETRIES
@@ -69,7 +69,7 @@ diff --git a/stream/stream_file.c b/stream/stream_file.c
  #define RETRY_TIMEOUT 0.2
  #define MAX_RETRIES 10
 
-@@ -355,6 +374,29 @@
+@@ -355,6 +374,29 @@ static int open_f(stream_t *stream, const struct stream_open_args *args)
          } else if (S_ISREG(st.st_mode)) {
              p->regular_file = true;
              stream->is_regular = true;
@@ -102,10 +102,10 @@ diff --git a/stream/stream_file.c b/stream/stream_file.c
 diff --git a/demux/demux.h b/demux/demux.h
 --- a/demux/demux.h
 +++ b/demux/demux.h
-@@ -227,6 +227,10 @@
-     int64_t filepos;  // input stream current pos.
+@@ -232,6 +232,10 @@ typedef struct demuxer {
      int64_t filesize;
      char *filename;  // same as stream->url
+     char *server_filename; // same as stream->server_filename
 +    // Owned immutable copy made before starting the demux thread. It remains the
 +    // original-open identity even if a fully-read demuxer replaces its stream.
 +    char *original_local_file_identity;
@@ -116,10 +116,10 @@ diff --git a/demux/demux.h b/demux/demux.h
 diff --git a/demux/demux.c b/demux/demux.c
 --- a/demux/demux.c
 +++ b/demux/demux.c
-@@ -3400,6 +3400,9 @@
-         .packet_pool = demux_packet_pool_get(global),
+@@ -3573,6 +3573,9 @@ static struct demuxer *open_given_type(struct mpv_global *global,
          .glog = log,
          .filename = talloc_strdup(demuxer, sinfo->filename),
+         .server_filename = talloc_strdup(demuxer, sinfo->server_filename),
 +        .original_local_file_identity = stream && stream->original_local_file_identity
 +            ? talloc_strdup(demuxer, stream->original_local_file_identity) : NULL,
 +        .original_local_file_generation = stream ? stream->original_local_file_generation : 0,
@@ -129,7 +129,7 @@ diff --git a/demux/demux.c b/demux/demux.c
 diff --git a/player/command.c b/player/command.c
 --- a/player/command.c
 +++ b/player/command.c
-@@ -646,6 +646,41 @@
+@@ -660,6 +660,41 @@ static int mp_property_demuxer(void *ctx, struct m_property *prop,
      return m_property_strdup_ro(action, arg, demuxer->desc->name);
  }
 
@@ -171,7 +171,7 @@ diff --git a/player/command.c b/player/command.c
  static int mp_property_file_format(void *ctx, struct m_property *prop,
                                     int action, void *arg)
  {
-@@ -4614,6 +4649,7 @@
+@@ -4697,6 +4732,7 @@ static const struct m_property mp_properties_base[] = {
      {"filename", mp_property_filename},
      {"env", mp_property_env},
      {"stream-open-filename", mp_property_stream_open_filename},

@@ -14,6 +14,42 @@ enum SubtitleFileBudget {
     nonisolated static let maximumScalars = maximumBytes
 }
 
+/// The guarded add-on receipt and the renderer must agree on the text. UTF-16
+/// without a mark needs evidence of byte order, not just an even byte count.
+enum SubtitleTextDecoder {
+    enum Encoding: Sendable, Equatable { case utf8, utf16, isoLatin1 }
+
+    static func decode(_ data: Data) -> (text: String, encoding: Encoding)? {
+        guard !data.isEmpty, data.count <= SubtitleFileBudget.maximumBytes else { return nil }
+        if data.starts(with: [0xef, 0xbb, 0xbf]) {
+            return String(data: data.dropFirst(3), encoding: .utf8).map { ($0, .utf8) }
+        }
+        if data.starts(with: [0xff, 0xfe]) || data.starts(with: [0xfe, 0xff]) {
+            guard data.count.isMultiple(of: 2) else { return nil }
+            return String(data: data, encoding: .utf16).map { ($0, .utf16) }
+        }
+        if let order = unmarkedUTF16(data) {
+            return String(data: data, encoding: order).map { ($0, .utf16) }
+        }
+        guard !data.contains(0) else { return nil }
+        if let text = String(data: data, encoding: .utf8) { return (text, .utf8) }
+        return String(data: data, encoding: .isoLatin1).map { ($0, .isoLatin1) }
+    }
+
+    /// UTF-16 without a mark: subtitle text is mostly digits, punctuation and line breaks, so one byte of nearly
+    /// every pair is zero, always on the same side.
+    static func unmarkedUTF16(_ data: Data) -> String.Encoding? {
+        let sample = [UInt8](data.prefix(1024))
+        let pairs = sample.count / 2
+        guard data.count % 2 == 0, pairs >= 2 else { return nil }
+        let evenZeros = stride(from: 0, to: pairs * 2, by: 2).filter { sample[$0] == 0 }.count
+        let oddZeros = stride(from: 1, to: pairs * 2, by: 2).filter { sample[$0] == 0 }.count
+        if oddZeros * 2 >= pairs, evenZeros * 10 < pairs { return .utf16LittleEndian }
+        if evenZeros * 2 >= pairs, oddZeros * 10 < pairs { return .utf16BigEndian }
+        return nil
+    }
+}
+
 /// One timed subtitle cue: the [start, end] window (media seconds) plus the already-cleaned display text.
 struct SubtitleCue: Sendable {
     let start: TimeInterval
@@ -112,8 +148,8 @@ final class SubtitleCueRenderer {
     /// Parse SRT or WebVTT bytes into cues. Format is detected from content (a leading `WEBVTT` header ⇒ VTT),
     /// but the timestamp grammar is unified so a mislabeled file still parses. Returns [] on undecodable data.
     nonisolated static func parse(data: Data) -> [SubtitleCue] {
-        guard !data.isEmpty, data.count <= maximumInputBytes, let text = decodeText(data) else { return [] }
-        return parse(text: text)
+        guard data.count <= maximumInputBytes, let decoded = SubtitleTextDecoder.decode(data) else { return [] }
+        return parse(text: decoded.text)
     }
 
     /// Parse subtitle TEXT (already decoded) into cues. Robust to CRLF/CR, BOM, WEBVTT headers, NOTE/STYLE/REGION
@@ -129,10 +165,22 @@ final class SubtitleCueRenderer {
         // lane (its grammar has no "-->" timing lines, so the SRT/VTT parser returned []). libmpv renders ASS
         // via libass; the VortX overlay is not libass, so parse the `[Events]` Dialogue lines into plain text
         // cues (override tags flattened). This is TEXT parity (the subtitle now shows), not full styled parity.
-        let lower = text.lowercased()
-        if lower.contains("[script info]") || (lower.contains("[events]") && lower.contains("dialogue:")) {
-            let assCues = parseASS(text: text)
-            if !assCues.isEmpty { return assCues }
+        // An existing timed cue may itself quote [Events] and a complete Dialogue row.
+        if text.range(of: "[events]", options: .caseInsensitive) != nil {
+            var script = false
+            text.enumerateLines { rawLine, stop in
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                if line.caseInsensitiveCompare("[events]") == .orderedSame {
+                    script = true
+                    stop = true
+                } else if line.hasPrefix("WEBVTT") || parseTiming(line) != nil {
+                    stop = true
+                }
+            }
+            if script {
+                let assCues = parseASS(text: text)
+                if !assCues.isEmpty { return assCues }
+            }
         }
 
         var cues: [SubtitleCue] = []
@@ -379,15 +427,6 @@ final class SubtitleCueRenderer {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         return trimmedLines.joined(separator: "\n")
-    }
-
-    /// Decode subtitle bytes to a String. Tries UTF-8, then UTF-16, then Latin-1 (common for older SRT files),
-    /// so a non-UTF-8 provider file still renders instead of failing silently.
-    nonisolated private static func decodeText(_ data: Data) -> String? {
-        if let s = String(data: data, encoding: .utf8) { return s }
-        if let s = String(data: data, encoding: .utf16) { return s }
-        if let s = String(data: data, encoding: .isoLatin1) { return s }
-        return nil
     }
 }
 

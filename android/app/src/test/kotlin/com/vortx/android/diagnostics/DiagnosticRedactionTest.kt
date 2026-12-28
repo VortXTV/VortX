@@ -10,6 +10,20 @@ import org.junit.Test
 class DiagnosticRedactionTest {
     private fun scrub(text: String) = DiagnosticRedaction.scrub(text)
 
+    @Test fun `hosted playlist links and credential slots omit the same management identifier`() {
+        val marker = "Hosted_Feed-42"
+        for (value in listOf(
+            "https://iptv.vortx.tv/c/$marker/revoke",
+            "https://IPTV.VORTX.TV/c/$marker/manifest.json",
+            "https://iptv.vortx.tv/c/$marker",
+            "vortx.iptv.cred.$marker",
+        )) {
+            val line = DiagnosticRedaction.durableLine("12:00", "live", "Source $value")
+            assertFalse(line.contains(marker))
+            assertTrue(line.contains("Source"))
+        }
+    }
+
     @Test fun `catalog ids leave while episode coordinates and counts stay readable`() {
         val episode = scrub("resume tt0903747:3:5 seen=4")
         assertFalse(episode.contains("0903747"))

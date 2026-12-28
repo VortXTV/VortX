@@ -162,18 +162,37 @@ final class SourcePinStore: ObservableObject {
     /// The pin that applies to a title, most-specific first: an `entry` pin for this meta id wins over the
     /// `global` one. `nil` when nothing is pinned for this context.
     func effectivePin(_ context: SourcePinContext?) -> ResolvedPin? {
-        guard loadedProfile == Self.activeProfileKey else { return nil }
-        let scoped = context.flatMap { entry[$0.metaId] }
-        guard var pin = scoped ?? global else { return nil }
+        resolution(context).pin
+    }
+
+    /// A missing or retired installation is not a choice between two current add-ons.
+    func repinAction(_ context: SourcePinContext, offersPinAt: (String) -> Bool = { _ in true }) -> String? {
+        guard let scope = resolution(context, offersPinAt: offersPinAt).ambiguous else { return nil }
+        return scope == .entry ? "Pin for this \(context.entryNoun)" : "Pin everywhere"
+    }
+
+    private func resolution(_ context: SourcePinContext?, offersPinAt: (String) -> Bool = { _ in false })
+        -> (pin: ResolvedPin?, ambiguous: SourcePinScope?) {
         let profile = Self.activeProfileKey
+        guard loadedProfile == profile else { return (nil, nil) }
+        let scoped = context.flatMap { entry[$0.metaId] }
+        guard var pin = scoped ?? global else { return (nil, nil) }
+        let scope: SourcePinScope = scoped == nil ? .global : .entry
         if pin.installation == nil {
             let owner = EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true })
             let matches = owner.installed.filter { $0.name.caseInsensitiveCompare(pin.addon) == .orderedSame }
-            guard owner.isCurrent, matches.count == 1, let match = matches.first,
-                  let token = PlaybackInstallation.pinToken(for: match.base, profile: profile) else { return nil }
+            guard owner.isCurrent else { return (nil, nil) }
+            guard matches.count <= 1 else {
+                let available = matches.contains { match in
+                    offersPinAt(match.base) && canPin(SourceOrigin(id: match.base, addon: match.name))
+                }
+                return (nil, available ? scope : nil)
+            }
+            guard let match = matches.first,
+                  let token = PlaybackInstallation.pinToken(for: match.base, profile: profile) else { return (nil, nil) }
             pin.installation = token
         }
-        return ResolvedPin(pin: pin, scope: scoped == nil ? .global : .entry, profile: profile)
+        return (ResolvedPin(pin: pin, scope: scope, profile: profile), nil)
     }
 
     func entryPin(_ context: SourcePinContext) -> SourcePin? { entry[context.metaId] }

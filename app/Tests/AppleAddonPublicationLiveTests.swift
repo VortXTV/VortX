@@ -364,7 +364,10 @@ private final class AddonCheckpointGate: VortxCheckpointStore, @unchecked Sendab
             "old": protectedInput, "new": .object(["transportUrl": .string(updatedURL), "manifest": .object(refusedManifest)])])])])
         _ = protectedFacade.dispatch(data: try JSONEncoder().encode(protectedReplacement), field: "ctx")
         await protectedFacade.settled()
-        try check(try await protectedSession.addonSnapshot() == protectedBefore && protectedFacade.lastFailure != nil,
+        let protectedAfter = try await protectedSession.addonSnapshot()
+        try check(protectedAfter.state == protectedBefore.state && protectedAfter.inventories == protectedBefore.inventories
+                  && protectedBefore.ownerHistoryLibrary == nil && protectedAfter.ownerHistoryLibrary == nil
+                  && protectedFacade.lastFailure != nil,
                   "same-URL native update changed a protected member")
         await protectedFacade.shutdown()
         print("Protected native member refresh fails closed without changing authoritative descriptor")

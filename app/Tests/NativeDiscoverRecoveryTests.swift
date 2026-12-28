@@ -323,6 +323,60 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
         try check(try snapshot(legacy).selectable.nextPage == nil, "a source without skip never offers a continuation")
         await legacy.shutdown()
 
+        let cases = try JSONDecoder().decode(VortxJSON.self, from:
+            Data(contentsOf: URL(fileURLWithPath: "tests/fixtures/catalog-required-search.json")))
+        let searchTransport = DiscoverRecoveryTransport()
+        let required = try await make(searchTransport, registry: [
+            VortxResourceAddon(id: "fixture", transportUrl: registry[0].transportUrl, manifest: cases)
+        ])
+        func plannedIDs() throws -> [VortxJSON] {
+            let state = try JSONDecoder().decode(VortxJSON.self, from: required.stateData("search")!)
+            return state["catalogs"]!.array!.compactMap { $0.array?.first?["request"]?["path"]?["id"] }
+        }
+        check(required.dispatch(data: search, field: "search"), "required-only Search plan accepted")
+        try check(try plannedIDs() == cases["search"]?.array, "Search admits exactly the declarations satisfied by the query")
+        searchTransport.queue(.failed)
+        check(required.dispatch(data: hydrate, field: "search"), "required-only Search executes")
+        await required.settled()
+        check(searchTransport.lastRequest?.id == "required-only" && searchTransport.lastRequest?.extra == [["search", "bird"]],
+              "only the requested query reaches the provider")
+        searchTransport.queue(.ready("retried"))
+        check(required.dispatchCatalogPage(field: "search", index: 0) == .started(itemCount: 0, pageCount: 0),
+              "required-only Search retries a failed first page")
+        await required.settled()
+        check(searchTransport.lastRequest?.extra == [["search", "bird"]] &&
+              required.dispatchCatalogPage(field: "search", index: 0) == .exhausted, "no invented offset")
+        searchTransport.queue(.ready("first"))
+        check(required.dispatch(data: second, field: "search"), "required Search with declared paging executes")
+        await required.settled()
+        searchTransport.queue(.empty)
+        check(required.dispatchCatalogPage(field: "search", index: 1) == .started(itemCount: 1, pageCount: 1),
+              "declared paging is still admitted")
+        await required.settled()
+        check(searchTransport.lastRequest?.id == "required-paged" &&
+              searchTransport.lastRequest?.extra == [["search", "bird"], ["skip", "1"]], "paging retains the exact query")
+        for id in ["bounded", "wrong-offset", "empty-offset-options"] {
+            let index = try plannedIDs().firstIndex(of: .string(id))!
+            let range = Data(#"{"action":"CatalogsWithExtra","args":{"action":"LoadRange","args":{"start":\#(index),"end":\#(index)}}}"#.utf8)
+            searchTransport.queue(.titles([("a", "movie"), ("b", "movie")]))
+            check(required.dispatch(data: range, field: "search"), "constrained Search row executes")
+            await required.settled()
+            check(searchTransport.lastRequest?.id == id, "the requested row owns the first page")
+            if cases["pageable"]?.array?.contains(.string(id)) == true {
+                searchTransport.queue(.ready("c"))
+                check(required.dispatchCatalogPage(field: "search", index: index) == .started(itemCount: 2, pageCount: 1),
+                      "an allowed raw offset can advance")
+                await required.settled()
+                check(searchTransport.lastRequest?.id == id &&
+                      searchTransport.lastRequest?.extra == [["search", "bird"], ["skip", "2"]], "the same catalogue owns the continuation")
+            }
+            check(required.dispatchCatalogPage(field: "search", index: index) == .exhausted, "stop before a disallowed offset")
+        }
+        let blank = Data(#"{"action":"Load","args":{"model":"CatalogsWithExtra","args":{"extra":[["search","  "]]}}}"#.utf8)
+        check(required.dispatch(data: blank, field: "search"), "blank query clears the plan")
+        try check(try plannedIDs().isEmpty, "blank query cannot reach a Search provider")
+        await required.shutdown()
+
         let noCatalogs = try await make(DiscoverRecoveryTransport(), registry: [])
         try load(noCatalogs)
         let noCatalog = try snapshot(noCatalogs)

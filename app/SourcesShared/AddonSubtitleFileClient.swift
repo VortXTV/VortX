@@ -7,7 +7,7 @@ enum AddonSubtitleFileClient {
     private static let maximumBytes = SubtitleFileBudget.maximumBytes
 
     enum Format: Sendable, Equatable { case srt, vtt, ass }
-    enum TextEncoding: Sendable, Equatable { case utf8, utf16, isoLatin1 }
+    typealias TextEncoding = SubtitleTextDecoder.Encoding
     enum Failure: Error, Sendable, Equatable {
         case staleSelection, invalidSource, unsupportedFormat, invalidText, tooLarge, unavailable
     }
@@ -109,12 +109,13 @@ enum AddonSubtitleFileClient {
         try Task.checkCancellation()
         guard permit.matches(subtitle), permit.isCurrent else { throw Failure.staleSelection }
         guard response.data.count <= maximumBytes else { throw Failure.tooLarge }
-        guard let encoding = rawTextEncoding(response.data) else { throw Failure.invalidText }
-        guard let format = format(for: requestURL, mimeType: response.mimeType, data: response.data) else {
+        guard !isKnownArchive(response.data), let decoded = SubtitleTextDecoder.decode(response.data),
+              containsOnlyTextScalars(decoded.text) else { throw Failure.invalidText }
+        guard let format = format(for: requestURL, mimeType: response.mimeType, text: decoded.text) else {
             throw Failure.unsupportedFormat
         }
         guard permit.matches(subtitle), permit.isCurrent else { throw Failure.staleSelection }
-        return GuardedFile(format: format, textEncoding: encoding, requestURL: requestURL,
+        return GuardedFile(format: format, textEncoding: decoded.encoding, requestURL: requestURL,
                            installedOrigin: subtitle.installedBaseURL, bytes: response.data, permit: permit)
     }
 
@@ -123,18 +124,6 @@ enum AddonSubtitleFileClient {
               let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
               url.fragment == nil else { return false }
         return Data(url.absoluteString.utf8).count <= AddonURLGuard.ResponseContext.subtitleFile.maximumURLBytes
-    }
-
-    /// Mirrors existing player decoder encodings while preserving bytes. This filters empty, known archive,
-    /// and control-heavy data only; it does not validate SRT/VTT/ASS grammar or prove all payloads are text.
-    private static func rawTextEncoding(_ data: Data) -> TextEncoding? {
-        guard !data.isEmpty, !isKnownArchive(data) else { return nil }
-        let hasUTF16BOM = data.starts(with: [0xff, 0xfe]) || data.starts(with: [0xfe, 0xff])
-        if hasUTF16BOM, let text = String(data: data, encoding: .utf16), containsOnlyTextScalars(text) { return .utf16 }
-        if let text = String(data: data, encoding: .utf8), containsOnlyTextScalars(text) { return .utf8 }
-        if let text = String(data: data, encoding: .utf16), containsOnlyTextScalars(text) { return .utf16 }
-        if let text = String(data: data, encoding: .isoLatin1), containsOnlyTextScalars(text) { return .isoLatin1 }
-        return nil
     }
 
     private static func isKnownArchive(_ data: Data) -> Bool {
@@ -153,7 +142,7 @@ enum AddonSubtitleFileClient {
         }
     }
 
-    private static func format(for url: URL, mimeType: String?, data: Data) -> Format? {
+    private static func format(for url: URL, mimeType: String?, text: String) -> Format? {
         let ext = url.pathExtension.lowercased()
         switch ext {
         case "srt": return .srt
@@ -172,23 +161,11 @@ enum AddonSubtitleFileClient {
              "application/x-7z-compressed", "application/gzip": return nil
         default: break
         }
-        if let text = decodedText(data) {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("WEBVTT") { return .vtt }
-            if trimmed.hasPrefix("[Script Info]") { return .ass }
-            // Match the bounded SRT fallback used by the existing mpv path. This is only a format
-            // hint; the actual cue parser must still accept the bytes before any mount/publication.
-            return .srt
-        }
-        return nil
-    }
-
-    private static func decodedText(_ data: Data) -> String? {
-        if data.starts(with: [0xff, 0xfe]) || data.starts(with: [0xfe, 0xff]) {
-            return String(data: data, encoding: .utf16)
-        }
-        return String(data: data, encoding: .utf8)
-            ?? String(data: data, encoding: .utf16)
-            ?? String(data: data, encoding: .isoLatin1)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("WEBVTT") { return .vtt }
+        if trimmed.hasPrefix("[Script Info]") { return .ass }
+        // Opaque provider paths retain the SRT hint. The cue parser still has to
+        // accept the original bytes before any mount or publication.
+        return .srt
     }
 }

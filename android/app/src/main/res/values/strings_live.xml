@@ -2,6 +2,7 @@
 <resources>
     <!-- Live TV favourites, recent channels, the previous channel, typed channel numbers and in-app reminders. -->
     <string name="live_favourites">Favourites</string>
+    <string name="live_number_conflict">Conflicting channel numbers use local shortcuts.</string>
     <string name="live_recent_channels">Recent channels</string>
     <string name="live_previous">Previous: %1$s</string>
     <string name="live_previous_description">Previous channel, %1$s</string>

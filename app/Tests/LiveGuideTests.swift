@@ -36,6 +36,28 @@ enum LiveGuideTests {
         check("on-air is start-inclusive, end-exclusive",
               programmes[0].isOn(at: base) && !programmes[0].isOn(at: base.addingTimeInterval(3600)))
 
+        let tiedCount = 2048
+        var tiedInputs: [LiveGuidePolicy.VideoInput] = []
+        for i in 0..<tiedCount {
+            tiedInputs.append(.init(id: "end\(i)", title: "End", name: nil,
+                                    released: "2027-01-15T08:45:00Z", overview: nil))
+            let raw = i.isMultiple(of: 2) ? "2027-01-15T08:00:00Z" : "2027-01-15T13:30:00+05:30"
+            tiedInputs.append(.init(id: "start\(i)", title: "Start", name: nil, released: raw, overview: nil))
+        }
+        let tied = LiveGuidePolicy.programmes(from: tiedInputs)
+        let boundary = base.addingTimeInterval(45 * 60)
+        let closing = boundary.addingTimeInterval(LiveGuidePolicy.defaultLength)
+        check("large tied listings share the next distinct start in stable provider order",
+              tied.count == 2 * tiedCount && tied.enumerated().allSatisfy { index, row in
+                  if index < tiedCount { return row.id == "start\(index)" && row.start == base && row.end == boundary }
+                  return row.id == "end\(index - tiedCount)" && row.start == boundary && row.end == closing
+              })
+        check("a tied start or estimated last slot cannot grant restart",
+              LiveGuidePolicy.restartProgramme(in: tied, channelID: "station", at: base) == nil &&
+              LiveGuidePolicy.restartProgramme(in: tied, channelID: "station", at: boundary) == nil)
+        check("a guide without dated slots is empty", LiveGuidePolicy.programmes(from: []).isEmpty &&
+              LiveGuidePolicy.programmes(from: [.init(id: "bad", title: nil, name: nil, released: nil, overview: nil)]).isEmpty)
+
         let showing = programmes[0]
         let now = base.addingTimeInterval(600)
         let from = base.addingTimeInterval(-60)
@@ -107,6 +129,16 @@ enum LiveGuideTests {
 
         let channel = LiveGuideChannel(id: "vortx-iptv:ab/c d", type: "tv", name: "One", logo: nil,
                                        addonBase: "https://iptv.vortx.tv/c/slug/manifest.json")
+        check("channel descriptions and preview keys omit the converter link",
+              !String(reflecting: channel).contains("/c/slug") && !String(describing: channel).contains("/c/slug")
+              && !channel.presentationID.contains("slug"))
+        let relabelled = LiveGuideChannel(id: channel.id, type: channel.type, name: "Updated", logo: nil, addonBase: channel.addonBase)
+        let newLogo = LiveGuideChannel(id: channel.id, type: channel.type, name: channel.name, logo: "logo", addonBase: channel.addonBase)
+        let newProvider = LiveGuideChannel(id: channel.id, type: channel.type, name: channel.name, logo: nil,
+                                           addonBase: "https://iptv.vortx.tv/c/other/manifest.json")
+        check("a change to the provider, label or logo retires old preview actions without moving favourites",
+              channel.stationKey == relabelled.stationKey && channel.stationKey == newLogo.stationKey &&
+              Set([channel.presentationID, relabelled.presentationID, newLogo.presentationID, newProvider.presentationID]).count == 4)
         check("the meta URL sits beside the manifest with the id escaped",
               LiveGuidePolicy.metaURL(for: channel)?.absoluteString == "https://iptv.vortx.tv/c/slug/meta/tv/vortx-iptv:ab%2Fc%20d.json")
         check("a non-manifest add-on address has no guide",
@@ -122,6 +154,11 @@ enum LiveGuideTests {
         check("each provider keeps its own station and its first listing wins",
               channels.map(\.name) == ["One", "Two", "One again", "Other type"] && channels[0].addonBase == "https://a/manifest.json")
 
+        let singleProvider = LiveGuideChannel(id: "1", type: "tv", name: "One", logo: nil, addonBase: "https://a/manifest.json")
+        check("a newly ambiguous legacy match retires the preview of the same station",
+              singleProvider.stationKey == channels[0].stationKey && singleProvider.presentationID != channels[0].presentationID)
+        let unchanged = LiveGuideChannel(id: "2", type: "tv", name: "Two", logo: nil, addonBase: "https://a/manifest.json")
+        check("an unchanged listing keeps its preview", unchanged.presentationID == channels[1].presentationID)
         let third = LiveGuideChannel(id: "3", type: "channel", name: "Three", logo: nil, addonBase: "provider")
         check("a station id reused under another type is not a safe launch or destination",
               LiveGuidePolicy.channelSteps(in: channels, type: "tv", id: "1") == nil &&
@@ -158,6 +195,25 @@ enum LiveGuideTests {
         check("replacing the current provider invalidates an existing channel action",
               steps?.permits(channels[0], in: [channels[0], replaced, third]) == false)
 
+        let origin = URL(string: "https://one.invalid/meta/tv/news.json")!
+        let next = URL(string: "https://two.invalid/listing.json")!
+        let terminal = HTTPURLResponse(url: origin, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let chain = LiveGuideRedirects(), separate = LiveGuideRedirects()
+        var proposed = URLRequest(url: next)
+        proposed.setValue("fixture", forHTTPHeaderField: "X-VX-Sig")
+        proposed.setValue("fixture", forHTTPHeaderField: "Authorization")
+        let forwarded = chain.follow(proposed)
+        check("a redirected guide remains readable without forwarding the provider's signed request",
+              forwarded?.url == next && forwarded?.httpMethod == "GET" &&
+              forwarded?.value(forHTTPHeaderField: "X-VX-Sig") == nil &&
+              forwarded?.value(forHTTPHeaderField: "Authorization") == nil)
+        proposed.url = origin
+        check("returning to the requested URL remains display-only for that read alone",
+              chain.follow(proposed)?.url == origin && !chain.matches(terminal, original: origin) &&
+              separate.matches(terminal, original: origin) && !separate.matches(terminal, original: next))
+        check("a redirect cannot change the guide GET to a local file read",
+              chain.follow(URLRequest(url: URL(fileURLWithPath: "/fixture"))) == nil)
+
         await exerciseLoader(base: base, channels: channels)
         if failures > 0 { print("\n\(failures) check(s) failed"); exit(1) }
         print("\nAll TV guide checks passed")
@@ -167,12 +223,32 @@ enum LiveGuideTests {
         // Every response is in memory. Give the main actor's queued loader tasks a bounded turn.
         func drain() async { for _ in 0..<20 { await Task.yield() } }
         let a = channels[0], b = channels[2]
+        let partial = LiveGuideModel(current: { true }, clock: { base }, read: { request in
+            let json = """
+                {"meta":{"id":"\(a.id)","type":"\(a.type)","videos":[
+                    {"id":"next","title":"Later","released":"2027-01-15T08:45:00Z"},
+                    null, 4, {"id":"invalid","released":"not a date"}, {"released":false},
+                    {"id":"first","title":"Earlier","released":"2027-01-15T08:00:00Z"}]}}
+                """
+            return (Data(json.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+        partial.request(a)
+        await drain()
+        if case let .loaded(rows) = partial.schedules[a] {
+            check("one malformed guide entry does not discard other listings",
+                  rows.map(\.id) == ["first", "next"] && rows.first?.end == base.addingTimeInterval(45 * 60))
+        } else { check("one malformed guide entry does not discard other listings", false) }
+
+        var accepted: [String] = []
         var now = base, active = true, requests: [String] = []
         var reject = Set(["a"]), id = "1"
         var listed: Set<LiveGuideChannel>?, year = "2027"
         var wait = false, held: [CheckedContinuation<Void, Never>] = []
         func model() -> LiveGuideModel {
-            LiveGuideModel(current: { active }, listed: { listed?.contains($0) ?? true }, clock: { now }) { request in
+            LiveGuideModel(current: { active }, listed: { listed?.contains($0) ?? true }, clock: { now },
+                           onLoaded: { channel, rows, _ in
+                if rows.last?.occurrence?.stationKey == channel.stationKey { accepted.append(channel.stationKey) }
+            }) { request in
                 let url = request.url!, host = url.host!
                 requests.append(host)
                 if wait { await withCheckedContinuation { held.append($0) } }
@@ -194,6 +270,7 @@ enum LiveGuideTests {
         await drain()
         check("same station id on two providers loads independently, duplicate presses coalesce",
               requests.sorted() == ["a", "b"] && guide.schedules[a] == .unavailable && titles(b) == ["Earlier", "b"])
+        check("only a successful attributed guide publishes event identities", accepted == [b.stationKey])
         now = base.addingTimeInterval(29)
         reject = []
         guide.request(a)
@@ -218,6 +295,7 @@ enum LiveGuideTests {
         await drain()
         check("kept rows do not make the failed refresh count as fresh",
               requests.filter { $0 == "b" }.count == 3 && titles(b) == ["b"])
+        check("retained and expired listings never move a reminder", accepted == [b.stationKey, a.stationKey])
         now = now.addingTimeInterval(30)
         year = "2027"
         guide.request(b)

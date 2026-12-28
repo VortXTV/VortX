@@ -1,16 +1,9 @@
 import SwiftUI
 import CryptoKit
 
-/// Local record of the IPTV playlists the user has added (M3U URLs and Xtream Codes logins), each converted
-/// by the hosted `iptv.vortx.tv` worker into a first-party Stremio add-on that flows through VortX's existing
-/// Live tab. This store keeps ONLY the non-secret management metadata (display name, kind, the worker slug,
-/// and the installed manifest transportUrl) in UserDefaults. The credential-bearing bits (Xtream host / user /
-/// password, and any credential-carrying M3U or XMLTV URL) live in the Keychain under `vortx.iptv.cred.<slug>`,
-/// mirroring the `ApiKeys` didSet pattern, so they are never written into a settings backup (which serializes
-/// only the UserDefaults domain) and never leave the device except to the worker over the signed edge.
-///
-/// The worker slug is treated like a key: it is an opaque capability, and removing a playlist calls the
-/// worker's /revoke so the slug is destroyed server-side, not just forgotten locally.
+/// The converter keeps the source details. Locally, UserDefaults stores the installed link and
+/// Keychain holds the login or source URLs. The link grants access and may follow account add-ons.
+/// An encrypted account restore may also contain the source credentials.
 enum IPTVKind: String, Codable, Equatable {
     case m3u
     case xtream
@@ -23,15 +16,46 @@ enum IPTVKind: String, Codable, Equatable {
     }
 }
 
-/// The non-secret, syncable metadata for one installed IPTV playlist. `id` is the worker slug.
-struct IPTVPlaylist: Codable, Identifiable, Equatable {
+/// Keep the converter slug as the stored ID and use a separate key for SwiftUI.
+struct IPTVPlaylist: Codable, Identifiable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+    var description: String { "IPTV playlist" }
+    var debugDescription: String { description }
+
     let id: String            // the opaque worker slug (also the /c/<slug>/ path capability)
     var name: String
     let kind: IPTVKind
     let transportUrl: String  // the installed https://iptv.vortx.tv/c/<slug>/manifest.json
     let createdAt: Date
+    var presentationID: Data { Data(SHA256.hash(data: Data(id.utf8))) }
 
     enum RemovalPhase: String { case requested, uninstalled, revoked }
+
+    /// Local rollback authority for one response, independent of installed/synced metadata.
+    /// Never include source details or the original account identifier in this receipt.
+    struct Registration: Codable, Equatable, Identifiable, CustomStringConvertible, CustomDebugStringConvertible {
+        var description: String { "IPTV registration" }
+        var debugDescription: String { description }
+
+        let id: UUID
+        let slug: String
+        private let ownerTag: Data
+
+        init?(slug: String, owner: Data) {
+            guard Self.validSlug(slug), !owner.isEmpty else { return nil }
+            id = UUID()
+            self.slug = slug
+            ownerTag = Data(SHA256.hash(data: owner))
+        }
+
+        static func validSlug(_ slug: String) -> Bool {
+            !slug.isEmpty && slug != "." && slug != ".."
+                && slug.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.~".contains($0)) }
+        }
+        var valid: Bool { Self.validSlug(slug) && ownerTag.count == 32 }
+        func belongs(to owner: Data) -> Bool {
+            !owner.isEmpty && ownerTag == Data(SHA256.hash(data: owner))
+        }
+    }
 
     // A retry is local to this exact account, installation and playlist revision. Neither the
     // account nor the playlist capability belongs in the name or contents of the receipt.
@@ -44,10 +68,13 @@ struct IPTVPlaylist: Codable, Identifiable, Equatable {
     }
 }
 
-/// The credential-bearing fields for one playlist. Kept in the Keychain only. Optional throughout: an M3U
+/// The credential-bearing fields for one playlist. Stored locally in Keychain. Optional throughout: an M3U
 /// playlist has only `m3uURL` (+ optional `xmltvURL`); an Xtream login has host / user / pass (+ optional
 /// `xmltvURL`). Retained after registration so a future refresh can re-register without re-prompting.
-struct IPTVCredentials: Codable, Equatable {
+struct IPTVCredentials: Codable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+    var description: String { "IPTV credentials" }
+    var debugDescription: String { description }
+
     var m3uURL: String?
     var xtreamHost: String?
     var xtreamUser: String?
@@ -84,10 +111,10 @@ final class IPTVPlaylistStore: ObservableObject {
     /// Re-read the persisted playlists. The singleton loads them ONLY at init, so an account settings pull or
     /// a backup restore (which write `UserDefaults` directly, and whose dotted key does not fire `UserDefaults`
     /// KVO) leaves this object holding the pre-restore list. As with the other init-once stores that is also a
-    /// write-back hazard, not just a stale view: `save()` re-encodes the WHOLE in-memory array, so adding or
+    /// write-back hazard, not just a stale view: `persistList()` re-encodes the WHOLE in-memory array, so adding or
     /// renaming one playlist after a restore would flush the stale array back over the restored one and drop
-    /// every playlist the restore brought back. Re-reading first means a later `save()` can only build on the
-    /// restored list. Does not `save()` (a read must never write) and does not nudge sync.
+    /// every playlist the restore brought back. Re-reading first means a later write can only build on the
+    /// restored list. A read never writes or nudges sync.
     func reloadFromDefaults() {
         load()
     }
@@ -98,23 +125,99 @@ final class IPTVPlaylistStore: ObservableObject {
         }
     }
 
-    private func save() {
-        persistList()
-        VortXSyncManager.shared.requestSyncSoon()
+    // MARK: Registration recovery
+
+    private static let registrationKey = "vortx.iptv.pending-registrations.v1"
+
+    private func registrations(_ result: CredentialDurableReadResult) -> [IPTVPlaylist.Registration]? {
+        switch result {
+        case .missing: return []
+        case .failure: return nil
+        case .value(let raw):
+            guard let rows = try? JSONDecoder().decode([IPTVPlaylist.Registration].self, from: Data(raw.utf8)),
+                  rows.allSatisfy(\.valid), Set(rows.map(\.id)).count == rows.count,
+                  Set(rows.map(\.slug)).count == rows.count else { return nil }
+            return rows
+        }
     }
 
-    // MARK: Mutations
+    func pendingRegistrations(owner: Data) -> [IPTVPlaylist.Registration]? {
+        guard !owner.isEmpty else { return nil }
+        return registrations(receivedSettlementIO().credential(Self.registrationKey))?.filter { $0.belongs(to: owner) }
+    }
 
-    /// Record a freshly-registered playlist: stash its credentials in the Keychain and prepend its metadata.
-    /// Idempotent by slug (a re-add of the same slug replaces the existing entry).
-    func add(_ playlist: IPTVPlaylist, credentials: IPTVCredentials) {
-        if let data = try? JSONEncoder().encode(credentials) {
-            Keychain.set(String(data: data, encoding: .utf8), for: credAccount(playlist.id))
+    /// Compare the same observed journal on write. A stale retry cannot clear a newer response.
+    private func changeRegistrations(isCurrent: () -> Bool,
+                                     edit: (inout [IPTVPlaylist.Registration]) -> Bool) -> Bool {
+        let io = receivedSettlementIO(), key = Self.registrationKey
+        guard let before = io.confirmedRead(key, isCurrent),
+              var rows = registrations(before.result), edit(&rows),
+              let data = try? JSONEncoder().encode(rows) else { return false }
+        let replacement = rows.isEmpty ? nil : String(decoding: data, as: UTF8.self)
+        return io.compare(before, replacement, key, isCurrent) == .success && isCurrent()
+            && registrations(io.credential(key)) == rows
+    }
+
+    /// A restore, tombstone or credential without a visible playlist can represent a prior use.
+    func registrationSlotAvailable(_ slug: String) -> Bool {
+        let io = receivedSettlementIO()
+        guard IPTVPlaylist.Registration.validSlug(slug), io.synchronize(),
+              !playlists.contains(where: { $0.id == slug }),
+              io.credential(credAccount(slug)) == .missing else { return false }
+        do {
+            let stored = try io.list().map { try JSONDecoder().decode([IPTVPlaylist].self, from: $0) } ?? []
+            return try stored == playlists && io.removed()[slug] == nil
+        } catch { return false }
+    }
+
+    /// A response may arrive after a viewer switch or cancellation. Record only its captured
+    /// owner here. No installation, revocation or credential write is allowed by staging alone.
+    func stageRegistration(_ receipt: IPTVPlaylist.Registration) -> Bool {
+        guard receipt.valid, registrationSlotAvailable(receipt.slug) else { return false }
+        return changeRegistrations(isCurrent: { true }) { rows in
+            guard !rows.contains(where: { $0.slug == receipt.slug || $0.id == receipt.id }) else { return false }
+            rows.append(receipt)
+            return true
         }
-        clearRemovedTombstone(playlist.id)
-        playlists.removeAll { $0.id == playlist.id }
-        playlists.insert(playlist, at: 0)
-        save()
+    }
+
+    func finishRegistration(_ receipt: IPTVPlaylist.Registration, owner: Data, isCurrent: () -> Bool) -> Bool {
+        guard receipt.belongs(to: owner) else { return false }
+        return changeRegistrations(isCurrent: isCurrent) { rows in
+            guard let index = rows.firstIndex(of: receipt) else { return false }
+            rows.remove(at: index)
+            return true
+        }
+    }
+
+    /// Confirm both halves of the local install before retiring rollback authority. An uncertain
+    /// or partial write keeps the receipt and a populated slot prevents a later destructive retry.
+    func saveRegistration(_ receipt: IPTVPlaylist.Registration, playlist: IPTVPlaylist,
+                          credentials: IPTVCredentials, owner: Data, isCurrent: () -> Bool) -> Bool {
+        guard isCurrent(), receipt.belongs(to: owner), playlist.id == receipt.slug,
+              playlist.transportUrl == "https://iptv.vortx.tv/c/\(receipt.slug)/manifest.json",
+              AccountProviderSyncBlob.validDate(playlist.createdAt),
+              CredentialPublicationOutbox.acquireBoundary() == .acquired else { return false }
+        defer { CredentialPublicationOutbox.endBoundary() }
+        let io = receivedSettlementIO(), slot = credAccount(receipt.slug)
+        let previous = playlists, updated = [playlist] + previous
+        do {
+            let data = try JSONEncoder().encode(updated)
+            let value = String(decoding: try JSONEncoder().encode(credentials), as: UTF8.self)
+            guard registrationSlotAvailable(receipt.slug), pendingRegistrations(owner: owner)?.contains(receipt) == true,
+                  let observed = io.confirmedRead(slot, isCurrent), observed.result == .missing else { return false }
+            let original = try io.list(), removed = try io.removed()
+            guard try original.map({ try JSONDecoder().decode([IPTVPlaylist].self, from: $0) }) ?? [] == previous,
+                  removed[receipt.slug] == nil, isCurrent(), playlists == previous,
+                  io.compare(observed, value, slot, isCurrent) == .success,
+                  io.confirmedRead(slot, isCurrent)?.result == .value(value),
+                  try io.list() == original, try io.removed() == removed, isCurrent(), playlists == previous,
+                  io.persist(data, removed, isCurrent), try io.list() == data, try io.removed() == removed,
+                  io.confirmedRead(slot, isCurrent)?.result == .value(value), isCurrent(), playlists == previous,
+                  finishRegistration(receipt, owner: owner, isCurrent: isCurrent) else { return false }
+            playlists = updated
+            return true
+        } catch { return false }
     }
 
     func removalPhase(_ playlist: IPTVPlaylist, owner: Data) -> IPTVPlaylist.RemovalPhase? {
@@ -188,13 +291,6 @@ final class IPTVPlaylistStore: ObservableObject {
     /// blob exists to fix). Mirrors `MediaServerStore`'s removal map exactly.
     private static func loadRemoved() -> [String: Double] {
         (UserDefaults.standard.dictionary(forKey: removedKey) as? [String: Double]) ?? [:]
-    }
-
-    private func clearRemovedTombstone(_ slug: String) {
-        var map = Self.loadRemoved()
-        guard map[slug] != nil else { return }
-        map.removeValue(forKey: slug)
-        UserDefaults.standard.set(map, forKey: Self.removedKey)
     }
 
     /// The stored credentials for a slug, or nil when absent.

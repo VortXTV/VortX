@@ -1,10 +1,10 @@
 // Harness preparation: retain exact production declarations used by policy.
 const fs = require('node:fs');
 const source = fs.readFileSync(process.argv[2] + '/app/SourcesShared/CoreModels.swift', 'utf8');
-function prefix(start, end) {
+function prefix(start, end, nested = '') {
   const first = source.indexOf(start), last = source.indexOf(end, first);
   if (first < 0 || last <= first) throw Error('production extraction anchor missing: ' + start);
-  return source.slice(first, last) + '}\n';
+  return source.slice(first, last) + nested + '}\n';
 }
 function full(start, text = source) {
   const first = text.indexOf(start), open = text.indexOf('{', first);
@@ -25,7 +25,8 @@ process.stdout.write('import Foundation\n' +
   full('enum CoreLoadable<T: Decodable>: Decodable {') +
   full('extension CoreLoadable: Sendable where T: Sendable {') + full('struct CoreMetaSelection: Decodable, Sendable {') +
   full('struct CoreMetaDetails: Decodable, Sendable {') + full('struct CoreMetaEntry: Decodable, Sendable {') +
-  prefix('struct CoreMetaItem: Decodable, Sendable {', '    /// A title ID is not a version of its metadata.') +
+  prefix('struct CoreMetaItem: Decodable, Sendable {', '    /// A title ID is not a version of its metadata.',
+    full('    struct Credit: Equatable, Sendable {') + full('    private struct CreditRows: Decodable, Equatable, Sendable {')) +
   full('struct CoreLink: Decodable, Equatable, Sendable {') + full('struct CoreMetaBehaviorHints: Decodable, Equatable, Sendable {') +
   full('struct CoreStreamGroup: Decodable, Sendable {') +
   fs.readFileSync(process.argv[2] + '/app/SourcesShared/DetailMetaRecoveryPolicy.swift', 'utf8') + '\n' +

@@ -33,6 +33,10 @@ class LocalBuild(unittest.TestCase):
             override = patch.object(app, field, value)
             override.start()
             self.addCleanup(override.stop)
+        for name in app.PROVIDER_ASSETS:
+            asset = self.repo / "app/Resources" / name
+            asset.parent.mkdir(parents=True, exist_ok=True)
+            asset.write_bytes(name.encode())
         self.pins = {abi: hashlib.sha256(abi.encode()).hexdigest() for abi in app.ABIS}
 
     def test_workspace_must_be_external_empty_owner_only_and_physical(self):
@@ -131,6 +135,7 @@ class LocalBuild(unittest.TestCase):
 
     def test_writable_descriptors_keep_source_and_old_outputs_separate(self):
         aar = self.android_fixture()
+        (self.repo / "app/Resources/jsproviders/runtime-preamble.js").write_bytes(b"Apple only")
         (app.ANDROID / "app/src/main/jniLibs").mkdir()
         (app.ANDROID / "app/build").mkdir()
         project = app.prepare_project(self.work)
@@ -146,6 +151,22 @@ class LocalBuild(unittest.TestCase):
         self.assertEqual(staged.read_bytes(), aar.read_bytes())
         self.assertEqual((project.parent / "CHANGELOG.md").resolve(), self.repo / "CHANGELOG.md")
         self.assertIn(str(project), app.gradle_command(self.work))
+        resources = self.work / "app/Resources"
+        self.assertEqual({str(p.relative_to(resources)) for p in resources.rglob("*") if p.is_file()},
+                         set(app.PROVIDER_ASSETS))
+        for name in app.PROVIDER_ASSETS:
+            staged = resources / name
+            self.assertFalse(staged.is_symlink())
+            self.assertEqual(staged.read_bytes(), name.encode())
+            self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o400)
+
+    def test_provider_bundle_cannot_link_to_a_different_file(self):
+        self.android_fixture()
+        target = self.repo / "app/Resources/jsproviders/cheerio.bundle.js"
+        target.unlink()
+        target.symlink_to(self.repo / "CHANGELOG.md")
+        with self.assertRaises(ValueError):
+            app.prepare_project(self.work)
 
     def test_project_rejects_transitive_source_link(self):
         self.android_fixture()
@@ -254,10 +275,12 @@ class LocalBuild(unittest.TestCase):
         path = app_dir / "outputs/apk" / flavor / "debug/local.apk"
         path.parent.mkdir(parents=True, exist_ok=True)
         files = {n: b"fixture" for n in ("AndroidManifest.xml", "resources.arsc", "classes.dex")}
+        files.update({"assets/" + name: name.encode() for name in app.PROVIDER_ASSETS})
         for abi in app.ABIS:
             folder = "lib/" + abi + "/"
             files[folder + app.ENGINE] = abi.encode()
             files[folder + "libvortx_community_js.so"] = b"runtime"
+            files[folder + "libvortx_storage.so"] = b"storage"
             if flavor == "full":
                 for native in ("libmpv.so", "libavcodec.so", "libvortx_mpv_seam.so"):
                     files[folder + native] = b"full"
@@ -267,6 +290,16 @@ class LocalBuild(unittest.TestCase):
             for name, data in files.items():
                 out.writestr(name, data)
         return path
+
+    def test_reject_missing_changed_or_extra_provider_assets_in_apk(self):
+        for change in (
+            lambda files: files.pop("assets/jsproviders/crypto-js.min.js"),
+            lambda files: files.pop("assets/licenses/jsproviders/cheerio-dependencies.txt"),
+            lambda files: files.update({"assets/jsproviders/cheerio.bundle.js": b"stub"}),
+            lambda files: files.update({"assets/jsproviders/runtime-preamble.js": b"unexpected"}),
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                app.check_apk(self.make_apk("play", change), "play", self.pins)
 
     def test_verify_both_flavors_and_development_id(self):
         for flavor in ("full", "play"):
@@ -287,7 +320,8 @@ class LocalBuild(unittest.TestCase):
             with self.subTest(entry=entry), self.assertRaises(ValueError):
                 path = self.make_apk("play", lambda files: files.update({entry: b"unexpected"}))
                 app.check_apk(path, "play", self.pins)
-        for entry in ("lib/x86_64/libvortx_ffi.so", "lib/arm64-v8a/libvortx_mpv_seam.so", "classes.dex"):
+        for entry in ("lib/x86_64/libvortx_ffi.so", "lib/arm64-v8a/libvortx_mpv_seam.so",
+                      "lib/armeabi-v7a/libvortx_storage.so", "classes.dex"):
             with self.subTest(entry=entry), self.assertRaises((ValueError, KeyError)):
                 path = self.make_apk("full", lambda files: files.pop(entry))
                 app.check_apk(path, "full", self.pins)

@@ -18,6 +18,9 @@ facade="$shared/VortxNativeCoreFacade.swift"
                 CoreResourceRequest CoreResourcePath; do
         sed -n "/^struct $type:/,/^}$/p" "$models"
     done
+    echo 'enum CoreMetaItem {'
+    sed -n '/^    struct Credit: Equatable, Sendable {$/,/^    }$/p' "$models"
+    echo '}'
     sed -n '/^enum CoreLoadable</,/^}$/p; /^extension CoreLoadable: Sendable/p' "$models"
     sed -n '/^struct CoreDescriptor:/,/^    var isProtected:/p' "$models"
     echo '}'

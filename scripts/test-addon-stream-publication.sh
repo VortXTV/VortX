@@ -143,12 +143,20 @@ extension VortXSyncManager {
 // diagnostic collaborators are inert: no native engine, user state, stream or account mutation is used.
 const originLoader = block(core, 'func loadEnginePlayer(for stream: CoreStream, sourceGroupID:');
 const originMatcher = block(core, 'private func streamMatches(');
-fs.appendFileSync(`${out}/Collaborators.swift`, `
-@MainActor final class SourceOriginBindingProbe {
-  let metadata: Data
+// Keep historical source checks on their original byte-oriented reader.
+const originStorage = originLoader.includes('playerBindingDetails()') ? `let metadata: VortxJSON
+  var dispatched: [[String: Any]] = []
+  init(_ object: [String: Any]) throws {
+    metadata = try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: object))
+  }
+  init(snapshot: VortxJSON) { metadata = snapshot }
+  func playerBindingDetails() -> VortxJSON? { metadata }` : `let metadata: Data
   var dispatched: [[String: Any]] = []
   init(_ object: [String: Any]) throws { metadata = try JSONSerialization.data(withJSONObject: object) }
-  func stateData(_ field: String) -> Data? { field == "meta_details" ? metadata : nil }
+  func stateData(_ field: String) -> Data? { field == "meta_details" ? metadata : nil }`;
+fs.appendFileSync(`${out}/Collaborators.swift`, `
+@MainActor final class SourceOriginBindingProbe {
+  ${originStorage}
   func dispatch(action: [String: Any], field: String) -> Bool {
     guard field == "player" else { return false }; dispatched.append(action); return true
   }
@@ -182,8 +190,10 @@ if (guarded) {
   const contractHelper = {exports:{}};
   Function('module', 'exports', read('test/metadata-frame-source-contracts.cjs'))(contractHelper, contractHelper.exports);
   const sourceContract = contractHelper.exports.frameSourceContracts(core,
-    read('app/SourcesShared/VortxNativeCoreFacade.swift'), helper.exports.exact, slices);
+    read('app/SourcesShared/VortxNativeCoreFacade.swift'), helper.exports.exact, slices, ref !== 'working-tree');
   if (sourceContract.ok !== true) throw Error('Current frame source contract failed: ' + JSON.stringify(sourceContract));
+  if (ref === 'working-tree' || core.includes('static func emptyInlineMovieID('))
+    declarations.push('extension CoreBridge {\n' + block(core, 'static func emptyInlineMovieID(') + '\n}');
   fs.writeFileSync(out + '/ProductionPublication.swift',
     'import Foundation\nimport CoreFoundation\nimport Combine\nimport os\n'
     + declarations.join('\n') + '\n' + extracted.source);

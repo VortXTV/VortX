@@ -99,6 +99,20 @@ private enum TraktOAuthBrokerContractTests {
                 && !settings.contains("pollForToken(deviceCode:")
                 && settings.contains("revokeAndSignOut"),
               "Trakt settings use broker-session polling and broker revoke")
+        let rails = read(app, "SourcesShared/TraktRailsModel.swift")
+        check(settings.contains("TraktAuth.connectionSetupError")
+                && !settings.contains("if TraktAuth.isConfigured || SIMKLAuth.isConfigured")
+                && auth.contains("VortXEdgeAuth.canSignOAuthV2"),
+              "Trakt explains missing setup and does not offer a sign-in the build cannot start")
+        check(auth.contains("NotificationCenter.default.post(name: Self.sessionDidSettle")
+                && settings.contains("TraktAuth.sessionDidSettle")
+                && rails.contains("TraktAuth.sessionDidSettle")
+                && rails.contains("TraktSyncEngine.shared.refreshIfStale()")
+                && settings.contains("TraktSyncEngine.shared.refreshNow()"),
+              "settled credential changes refresh mounted Trakt controls and signed-in Home data")
+        check(auth.contains("guard Date() < deadline else { break }")
+                && auth.contains("guard error.canRetryDevicePoll else { throw error }"),
+              "Trakt polling stops on provider refusal and checks expiry again after sleeping")
         check(service.contains("session: code.session")
                 && !service.contains("deviceCode: code.deviceCode")
                 && service.contains("revokeAndSignOut")
@@ -122,6 +136,36 @@ private enum TraktOAuthBrokerContractTests {
                 && !auth.contains("/oauth/device/token")
                 && !auth.contains("/oauth/token"),
               "Trakt OAuth never falls back to direct provider endpoints")
+        let playback = read(app, "SourcesShared/TraktPlaybackShadow.swift")
+        check(service.components(separatedBy: "signOut(ifCurrent: expectedSession, rejectedToken:").count == 3
+                && playback.contains("signOut(ifCurrent: sessionID, rejectedToken: token)")
+                && auth.contains("let token = self.currentToken(ownerNamespace: capture.namespace)")
+                && auth.contains("token.accessToken == rejectedToken, !token.isExpired(leeway: 0)"),
+              "a late Trakt 401 cannot sign out a rotated or expired credential in the same session")
+        check(!service.contains("Your Trakt session has expired. Please reconnect.")
+                && service.contains("Try again, or reconnect if you're signed out."),
+              "a Trakt 401 allows a refresh retry without claiming the account was disconnected")
+        let picker = read(app, "SourcesShared/TraktMyListsView.swift")
+        let lists = read(app, "SourcesShared/TraktMyListsClient.swift")
+        let listImport = read(app, "SourcesShared/LetterboxdImportClient.swift")
+            .components(separatedBy: "enum TraktListImportClient {").last ?? ""
+        check(picker.contains("TraktAuth.sessionDidSettle")
+                && picker.contains(".id(sessionID)")
+                && picker.contains("TraktMyListsClient.allLists(expectedSession: sessionID)")
+                && picker.contains("lists = fetched") && !picker.contains("!fetched.isEmpty")
+                && !picker.contains("connected = signedIn"),
+              "the mounted list picker discards private rows and messages on rotation and accepts an empty reload")
+        check(picker.contains("TraktMyListsClient.importList(list, expectedSession: sessionID)")
+                && picker.components(separatedBy: "TraktAuth.storedSessionID == sessionID").count >= 5
+                && lists.contains("allLists(expectedSession sessionID: TraktSessionID)")
+                && lists.contains("importList(_ list: MyList, expectedSession sessionID: TraktSessionID)"),
+              "list reads, add, remove and publication stay bound to the session that presented the row")
+        check(lists.contains("response.statusCode == 401")
+                && lists.contains("signOut(ifCurrent: expectedSession, rejectedToken: token)")
+                && listImport.contains("authorized: Bool = false")
+                && listImport.contains("response.statusCode == 401, let expectedSession, let sentToken")
+                && listImport.contains("signOut(ifCurrent: expectedSession, rejectedToken: sentToken)"),
+              "list 401s reject only the exact bearer sent and public paste imports have no bearer to reject")
         check(auth.contains("signOAuthV2")
                 && auth.contains("VortXEdgeAuth.canSignOAuthV2")
                 && edge.contains("signOAuthV2")
@@ -153,6 +197,11 @@ private enum TraktOAuthBrokerContractTests {
                 && auth.contains("currentSessionID(ownerNamespace: capture.namespace) == expectedSession")
                 && auth.contains("storeRefreshedToken(token, ownerCapture: capture)"),
               "broker awaits retain owner, login-generation, session, and durable refresh fences")
+        let sync = read(app, "SourcesShared/TraktSyncEngine.swift")
+        check(sync.contains("if state.refreshing, let sessionID, sessionID != state.stateSessionID {")
+                && sync.contains("state.refreshAgain = true")
+                && sync.contains("if force { self.refreshNow() }"),
+              "an earlier account's active refresh cannot swallow the next session's first pull")
         check(simkl.contains("static let clientID")
                 && simkl.contains("requestPin")
                 && !containsClientSecret([simkl]),

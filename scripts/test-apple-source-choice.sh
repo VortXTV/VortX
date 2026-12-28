@@ -16,6 +16,8 @@ echo "Source choice fixture $out"
   echo 'import Foundation'
   sed -n '/^private typealias SourceRow =/,/^private final class CoreBridge {/p' "$out/Current.swift" | sed '$d'
   sed '/^ *\/\/ PRODUCTION_LIFECYCLE/,$d' app/Tests/AppleSourceChoiceTests.swift
+  sed -n '/^    private var qualityWork:/,/^    }$/p' app/SourcesShared/SourceListModel.swift
+  sed -n '/^    private func prepareQualityMenu(/,/^    }$/p' app/SourcesShared/SourceListModel.swift
   sed -n '/^    func beginRefresh() {/,/^    }/p' app/SourcesShared/SourceListModel.swift
   sed -n '/^    @Published private var quickFilterSession =/,/^    var groups: \[CoreStreamSourceGroup\]/p' app/SourcesShared/SourceListModel.swift | sed '$d'
   sed '1,/^ *\/\/ PRODUCTION_LIFECYCLE/d; /^ *\/\/ PRODUCTION_CAPTURE/,$d' app/Tests/AppleSourceChoiceTests.swift

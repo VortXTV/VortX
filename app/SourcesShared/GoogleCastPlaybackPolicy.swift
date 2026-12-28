@@ -34,12 +34,35 @@ struct GoogleCastPlaybackPolicy {
     private var acknowledgedPauseGeneration: UInt64?
     private(set) var suspended = false
     private(set) var reconnectDeadline: TimeInterval?
-    private(set) var initialCaptionDeadline: TimeInterval?
-    private(set) var initialCaptionPaused: Bool?
+    private(set) var initialTransferDeadline: TimeInterval?
+    private(set) var requiresSharedCaption = false
+    private(set) var initialTransferPaused: Bool?
     private var resumedSession: AnyObject?
     private var resumedClient: AnyObject?
+    private var seekGeneration: UInt64 = 0
+    private var rebound: (binding: UUID, sequence: UInt64, pause: UInt64, seek: UInt64)?
+    var awaitingReboundStatus: Bool { rebound != nil }
+
+    func statusInterval(owned: Bool, paused: Bool, at uptime: TimeInterval) -> TimeInterval? {
+        guard owner != nil, !suspended, !reconnectExpired(at: uptime) else { return nil }
+        if awaitingReboundStatus || !owned || pendingSeek != nil || pendingPaused != nil { return 2 }
+        return paused ? nil : 5
+    }
 
     var resumePosition: Double { pendingSeek ?? confirmedPosition }
+
+    enum RouteAction { case proceed, retire, handBack }
+
+    /// A new AirPlay output changes the destination, never the account or media identity.
+    static func routeAction(current: Bool, airPlay: Bool, owned: Bool) -> RouteAction {
+        guard current else { return .retire }
+        guard airPlay else { return .proceed }
+        return owned ? .handBack : .retire
+    }
+
+    func localReturn(paused: Bool) -> (position: Double, play: Bool) {
+        (resumePosition, !(pendingPaused ?? paused))
+    }
 
     /// A previously owned status does not authorize a later command. The SDK adapter supplies
     /// the current session/client identities and the receiver's current opaque load receipt.
@@ -57,36 +80,43 @@ struct GoogleCastPlaybackPolicy {
         pendingPaused = nil
         pauseGeneration = 0
         acknowledgedPauseGeneration = nil
-        initialCaptionDeadline = sharingCaption ? uptime + GoogleCastStartPolicy.loadTimeout : nil
-        initialCaptionPaused = nil
+        requiresSharedCaption = sharingCaption
+        initialTransferDeadline = uptime + GoogleCastStartPolicy.loadTimeout
+        initialTransferPaused = nil
         resume()
     }
-    enum InitialCaptionStep: Equatable {
-        case wait, align(position: Double, paused: Bool), transfer, reject
+    enum InitialTransferStep: Equatable {
+        case wait, align(position: Double, paused: Bool), play, transfer, restricted, reject
     }
-    /// The receiver loads shared text paused. Once it confirms the track, align once with the
-    /// moving local playhead. A request ACK alone cannot retire local playback.
-    mutating func initialCaptionStep(_ action: GoogleCastCaptionPolicy.Action, localPosition: Double,
-                                     localPaused: Bool, receiverPosition: Double, receiverPaused: Bool,
-                                     at uptime: TimeInterval) -> InitialCaptionStep {
+    /// Stage every load paused. Align once with the latest local intent, then wait for a
+    /// matching receiver report. A request acknowledgement cannot retire local playback.
+    mutating func initialTransferStep(_ action: GoogleCastCaptionPolicy.Action, localPosition: Double,
+                                      localPaused: Bool, receiverPosition: Double, receiverPaused: Bool,
+                                      canSeek: Bool, at uptime: TimeInterval) -> InitialTransferStep {
         guard owner != nil, !suspended else { return .reject }
-        guard let deadline = initialCaptionDeadline else { return .transfer }
-        guard uptime < deadline, (0...604800).contains(localPosition) else { return .reject }
-        initialCaptionDeadline = min(deadline, uptime + 10)
-        let aligned = (0...604800).contains(receiverPosition) && abs(localPosition - receiverPosition) <= 1
-        if let initialCaptionPaused {
-            guard initialCaptionPaused == localPaused, action == .active else { return .reject }
+        guard let deadline = initialTransferDeadline else { return .transfer }
+        guard uptime < deadline, (0...604800).contains(localPosition),
+              (0...604800).contains(receiverPosition) else { return .reject }
+        initialTransferDeadline = min(deadline, uptime + 10)
+        let captionReady = !requiresSharedCaption || action == .active
+        // A stationary playhead only needs rounding tolerance. Playing clocks can differ by
+        // the status delivery interval, so keep the existing one-second moving tolerance.
+        let aligned = abs(localPosition - receiverPosition) <= (localPaused ? 0.05 : 1)
+        if let initialTransferPaused {
+            guard initialTransferPaused == localPaused, captionReady else { return .reject }
             guard receiverPaused == localPaused, aligned else { return receiverPaused ? .wait : .reject }
         } else {
             guard receiverPaused else { return .reject }
-            guard action == .active else { return .wait }
+            guard captionReady else { return .wait }
             if !localPaused || !aligned {
-                initialCaptionPaused = localPaused
-                return .align(position: localPosition, paused: localPaused)
+                guard canSeek || aligned else { return .restricted }
+                initialTransferPaused = localPaused
+                return canSeek ? .align(position: localPosition, paused: localPaused) : .play
             }
         }
-        initialCaptionDeadline = nil
-        initialCaptionPaused = nil
+        confirmedPosition = receiverPosition
+        initialTransferDeadline = nil
+        initialTransferPaused = nil
         return .transfer
     }
     @discardableResult mutating func requestPaused(_ paused: Bool) -> UInt64 {
@@ -111,15 +141,31 @@ struct GoogleCastPlaybackPolicy {
     }
     mutating func seek(_ target: Double) -> Bool {
         guard owner != nil, target.isFinite, target >= 0, target <= 604800 else { return false }
+        seekGeneration &+= 1
         pendingSeek = duration > 0 ? min(target, duration) : target
         return true
     }
-    mutating func sample(owner: UUID?, position: Double, duration: Double) -> Bool {
-        guard let owner, self.owner == owner, !suspended,
+    mutating func sample(owner: UUID?, position: Double, duration: Double, binding: UUID? = nil,
+                         statusSequence: UInt64 = 0, at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard let owner, self.owner == owner, !suspended, !reconnectExpired(at: uptime),
               position.isFinite, position >= 0, position <= 604800, duration.isFinite, duration >= 0, duration <= 604800 else { return false }
+        if let rebound {
+            guard binding == rebound.binding, statusSequence > rebound.sequence else { return false }
+        }
         if let target = pendingSeek {
-            guard abs(position - target) <= 2 else { return false }
+            // A command from the previous binding may never be acknowledged. Its first fresh
+            // replacement report is authoritative. A new seek must still land at its target.
+            guard rebound?.seek == seekGeneration || abs(position - target) <= 2 else { return false }
             pendingSeek = nil
+        }
+        if let rebound {
+            if pendingPaused != nil, pauseGeneration == rebound.pause {
+                pauseGeneration &+= 1
+                pendingPaused = nil
+                acknowledgedPauseGeneration = nil
+            }
+            self.rebound = nil
+            reconnectDeadline = nil
         }
         confirmedPosition = position
         if duration > 0 { self.duration = duration }
@@ -140,6 +186,7 @@ struct GoogleCastPlaybackPolicy {
         resumedSession = session; resumedClient = client
     }
     private mutating func armReconnect(at uptime: TimeInterval) {
+        rebound = nil
         suspended = true
         if reconnectDeadline == nil { reconnectDeadline = uptime + 15 }
     }
@@ -152,14 +199,23 @@ struct GoogleCastPlaybackPolicy {
         return resumedSession === session && resumedClient === client &&
             onCurrentSession && onCurrentClient && echoedOwner == owner.uuidString
     }
-    mutating func resume() {
-        suspended = false; reconnectDeadline = nil
+    mutating func resume(binding: UUID? = nil, after sequence: UInt64 = 0) {
+        // A matching cached load receipt permits readback. Keep the original reconnect
+        // deadline until a fresh, playable report establishes the new binding's clock.
+        if suspended, let binding, reconnectDeadline != nil {
+            rebound = (binding, sequence, pauseGeneration, seekGeneration)
+        } else {
+            rebound = nil
+            reconnectDeadline = nil
+        }
+        suspended = false
         resumedSession = nil; resumedClient = nil
     }
     mutating func retire() {
         owner = nil; pendingSeek = nil; pendingPaused = nil; acknowledgedPauseGeneration = nil
-        initialCaptionDeadline = nil
-        initialCaptionPaused = nil
+        initialTransferDeadline = nil
+        initialTransferPaused = nil
+        requiresSharedCaption = false
         resume()
     }
 }
@@ -173,11 +229,26 @@ enum GoogleCastStartPolicy {
         currentReceipt && (playing || paused)
     }
 
+    enum Failure {
+        case cancelled, permission, timeout, connection, ended, playback, control
+        var message: String? {
+            switch self {
+            case .cancelled: return nil
+            case .permission: return "Cast access was denied. Check receiver permissions and Local Network access for VortX in Settings."
+            case .timeout: return "The Cast receiver did not respond in time. Check Wi-Fi and try again."
+            case .ended: return "The Cast connection ended unexpectedly. Playback stays on this device."
+            case .connection: return "Google Cast could not connect. Check that both devices use the same Wi-Fi."
+            case .playback: return "The receiver could not play this source. Try an SDR MP4 or HLS source."
+            case .control: return "The receiver did not accept the playback control. Check the Cast connection."
+            }
+        }
+    }
+
     static func timeout(attemptedConnection: Bool, loadIssued: Bool) -> String? {
         if loadIssued {
             return "The receiver did not start this source. Try an SDR MP4 or HLS source. Playback stays on this device."
         }
-        return attemptedConnection ? "Google Cast could not connect. Check that both devices use the same Wi-Fi." : nil
+        return attemptedConnection ? Failure.timeout.message : nil
     }
 }
 
@@ -244,12 +315,34 @@ enum GoogleCastCaptionPolicy {
     }
 }
 
+/// The receiver may omit dimensions even when it can play video. A playlist can also
+/// carry a legacy audio MIME type, so neither observation proves audio-only playback.
+enum GoogleCastVideoOutput: Equatable {
+    case audioOnly, unreported, video
+
+    static func read(canSendVideo: Bool, contentType: String?, width: Int, height: Int) -> Self {
+        guard canSendVideo else { return .audioOnly }
+        let mime = contentType?.components(separatedBy: ";").first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let mime, mime.hasPrefix("audio/"), mime != "audio/x-mpegurl", mime != "audio/mpegurl" {
+            return .audioOnly
+        }
+        return width > 0 && height > 0 ? .video : .unreported
+    }
+}
+
 enum GoogleCastFormatPolicy {
     // A receiver with no flags still has to acknowledge our load. A speaker cannot show the video.
     static func canSendVideo(audioOut: Bool, videoOut: Bool) -> Bool { videoOut || !audioOut }
 
-    static func contentType(responseType: String?, url: URL) -> String? {
+    static func contentType(responseType: String?, url: URL, observedVideo: Bool = false) -> String? {
         let type = responseType?.split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        if type == "video/x-m4v" || type == "video/m4v" { return "video/mp4" }
+        if type == "application/mpegurl" { return "application/x-mpegurl" }
+        // A legacy HLS type can describe radio as well as video. Require the playing video's own evidence.
+        if type == "audio/x-mpegurl" || type == "audio/mpegurl" {
+            guard observedVideo, ["", "m3u8"].contains(url.pathExtension.lowercased()) else { return nil }
+            return "application/x-mpegurl"
+        }
         if let type, ["video/mp4", "video/webm", "application/x-mpegurl", "application/vnd.apple.mpegurl", "application/dash+xml"].contains(type) { return type }
         // An explicit unsupported response wins over a suggestive filename.
         if let type, type != "application/octet-stream" { return nil }
@@ -262,10 +355,11 @@ enum GoogleCastFormatPolicy {
         }
     }
 
-    static func unsupportedReason(dynamicRange: PlaybackMetadataFacts.DynamicRange, audioCodec: String) -> String? {
-        if [.dolbyVision, .pq, .hlg].contains(dynamicRange) {
-            return "This HDR source needs receiver-specific format support. Choose an SDR MP4 or HLS source for Google Cast."
-        }
+    static func needsHDRSupport(_ range: PlaybackMetadataFacts.DynamicRange) -> Bool {
+        [.dolbyVision, .pq, .hlg].contains(range)
+    }
+
+    static func unsupportedAudioReason(_ audioCodec: String) -> String? {
         if ["truehd", "audio/true-hd", "dts", "dts-hd", "dca", "audio/vnd.dts", "audio/vnd.dts.hd"].contains(audioCodec.lowercased()) {
             return "This source uses audio that the standard Cast receiver cannot play. Choose an AAC or compatible Dolby source."
         }

@@ -91,6 +91,13 @@ data class InstalledAddon(
     val isDisabled: Boolean = false,
     val rawDescriptorJson: String,
 ) {
+    override fun toString(): String = "InstalledAddon"
+
+    // Keep personal add-on links out of saved UI keys and focus diagnostics.
+    internal val presentationKey: String
+        get() = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(transportUrl.toByteArray(Charsets.UTF_8)).toHexString()
+
     /// The transport URL's host, for a short, stable second line under the name (mirrors Apple
     /// `CoreDescriptor.host`).
     val host: String

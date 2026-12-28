@@ -1,4 +1,6 @@
 #include <jni.h>
+#include <android/asset_manager.h>
+#include <android/asset_manager_jni.h>
 #include <android/log.h>
 #include <quickjs.h>
 #include <stdint.h>
@@ -17,6 +19,9 @@
 typedef struct {
   JavaVM *vm;
   jobject host;
+  AAssetManager *assets;
+  JSValue crypto;
+  JSValue cheerio;
   jmethodID fetch;
   jmethodID is_cancelled;
   int64_t deadline_ms;
@@ -118,6 +123,69 @@ static int interrupt_handler(JSRuntime *runtime, void *opaque) {
   return cancelled == JNI_TRUE;
 }
 
+/* Only fixed application assets may be required. Compile on first use in this invocation's
+ * bounded QuickJS context. No library code, credentials or asset handles cross Binder. */
+static JSValue bundled_module(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+  (void) this_val;
+  RunState *state = JS_GetContextOpaque(ctx);
+  if (state == NULL || argc < 1 || !JS_IsString(argv[0])) return JS_ThrowTypeError(ctx, "Module not allowed");
+  size_t name_length;
+  const char *name = JS_ToCStringLen(ctx, &name_length, argv[0]);
+  if (name == NULL) return JS_EXCEPTION;
+  int exact = strlen(name) == name_length;
+  int crypto = exact && !strcmp(name, "crypto-js");
+  int cheerio = exact && (!strcmp(name, "cheerio") || !strcmp(name, "cheerio-without-node-native") ||
+                          !strcmp(name, "react-native-cheerio"));
+  JS_FreeCString(ctx, name);
+  if (!crypto && !cheerio) return JS_ThrowTypeError(ctx, "Module not allowed");
+
+  JSValue *cached = crypto ? &state->crypto : &state->cheerio;
+  if (!JS_IsUndefined(*cached)) return JS_DupValue(ctx, *cached);
+  if (interrupt_handler(JS_GetRuntime(ctx), state)) return JS_ThrowInternalError(ctx, "Provider cancelled");
+
+  const char *path = crypto ? "jsproviders/crypto-js.min.js" : "jsproviders/cheerio.bundle.js";
+  AAsset *asset = AAssetManager_open(state->assets, path, AASSET_MODE_STREAMING);
+  if (!asset) return JS_ThrowInternalError(ctx, "Bundled module unavailable");
+  static const char prefix[] = "(function(){var m={exports:{}};(function(module,exports){\n";
+  static const char suffix[] = "\n})(m,m.exports);return m.exports;})()";
+  int64_t length = AAsset_getLength64(asset);
+  const size_t extra = sizeof(prefix) - 1 + sizeof(suffix);
+  if (length <= 0 || (uint64_t)length > SIZE_MAX - extra) {
+    AAsset_close(asset);
+    return JS_ThrowInternalError(ctx, "Invalid bundled module");
+  }
+  size_t size = (size_t)length + extra;
+  char *source = js_malloc(ctx, size);
+  if (!source) { AAsset_close(asset); return JS_EXCEPTION; }
+  memcpy(source, prefix, sizeof(prefix) - 1);
+  char *body = source + sizeof(prefix) - 1;
+  size_t read = 0;
+  while (read < (size_t)length) {
+    int count = AAsset_read(asset, body + read, (size_t)length - read);
+    if (count <= 0) break;
+    read += (size_t)count;
+  }
+  AAsset_close(asset);
+  if (read != (size_t)length) {
+    js_free(ctx, source);
+    return JS_ThrowInternalError(ctx, "Incomplete bundled module");
+  }
+  memcpy(body + read, suffix, sizeof(suffix));
+  JSValue module = JS_Eval(ctx, source, size - 1, path, JS_EVAL_TYPE_GLOBAL);
+  js_free(ctx, source);
+  if (JS_IsException(module)) return JS_EXCEPTION;
+  JSValue method = JS_GetPropertyStr(ctx, module, crypto ? "SHA256" : "load");
+  int valid = JS_IsFunction(ctx, method);
+  int failed = JS_IsException(method);
+  JS_FreeValue(ctx, method);
+  if (!valid) {
+    JS_FreeValue(ctx, module);
+    return failed ? JS_EXCEPTION : JS_ThrowInternalError(ctx, "Invalid bundled module");
+  }
+  *cached = module;
+  return JS_DupValue(ctx, module);
+}
+
 static JSValue host_fetch(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
   (void) this_val;
   RunState *state = JS_GetContextOpaque(ctx);
@@ -217,7 +285,7 @@ static char *exception_text(JSContext *ctx) {
 JNIEXPORT jstring JNICALL
 Java_com_vortx_android_communityjs_CommunityJsNative_evaluate(
     JNIEnv *env, jclass clazz, jobject host, jstring code, jstring tmdb_id, jstring media_type,
-    jstring settings_json, jint season, jint episode, jlong timeout_ms, jlong memory_limit) {
+    jstring settings_json, jint season, jint episode, jlong timeout_ms, jlong memory_limit, jobject assets) {
   (void) clazz;
   size_t source_length = 0, tmdb_length = 0, media_length = 0, settings_length = 0;
   char *source = utf8_from_java(env, code, &source_length);
@@ -225,7 +293,7 @@ Java_com_vortx_android_communityjs_CommunityJsNative_evaluate(
   char *media = utf8_from_java(env, media_type, &media_length);
   char *settings = utf8_from_java(env, settings_json, &settings_length);
   if (source == NULL || tmdb == NULL || media == NULL || settings == NULL) { const char *failure = "{\"ok\":false,\"error\":\"Invalid input\"}"; free(source); free(tmdb); free(media); free(settings); return java_from_utf8(env, failure, strlen(failure)); }
-  RunState state = {0};
+  RunState state = { .crypto = JS_UNDEFINED, .cheerio = JS_UNDEFINED };
   if ((*env)->GetJavaVM(env, &state.vm) != JNI_OK) {
     free(source); free(tmdb); free(media); free(settings);
     { const char *failure = "{\"ok\":false,\"error\":\"Runtime unavailable\"}"; return java_from_utf8(env, failure, strlen(failure)); }
@@ -239,9 +307,11 @@ Java_com_vortx_android_communityjs_CommunityJsNative_evaluate(
   if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
   if (host_class != NULL) (*env)->DeleteLocalRef(env, host_class);
   state.deadline_ms = now_ms() + timeout_ms;
+  // The local Java reference keeps the asset manager alive for this synchronous call.
+  state.assets = AAssetManager_fromJava(env, assets);
   JSRuntime *runtime = JS_NewRuntime();
   JSContext *context = runtime ? JS_NewContext(runtime) : NULL;
-  if (runtime == NULL || context == NULL || state.fetch == NULL || state.is_cancelled == NULL) {
+  if (!runtime || !context || !state.fetch || !state.is_cancelled || !state.assets) {
     if (context) JS_FreeContext(context); if (runtime) JS_FreeRuntime(runtime);
     if (state.host != NULL) (*env)->DeleteGlobalRef(env, state.host);
     free(source); free(tmdb); free(media); free(settings);
@@ -271,10 +341,17 @@ Java_com_vortx_android_communityjs_CommunityJsNative_evaluate(
     { const char *failure = "{\"ok\":false,\"error\":\"Runtime unavailable\"}"; return java_from_utf8(env, failure, strlen(failure)); }
   }
   snprintf(wrapper, wrapper_size,
-    "(function(){'use strict';const __response=(r)=>{const h=r.headers||{},lower={};Object.keys(h).forEach(k=>lower[k.toLowerCase()]=String(h[k]));const headers={get:(k)=>lower[String(k).toLowerCase()]||null,has:(k)=>Object.prototype.hasOwnProperty.call(lower,String(k).toLowerCase()),forEach:(f)=>Object.keys(h).forEach(k=>f(h[k],k))};const text=String(r.body||'');return {ok:r.status>=200&&r.status<300,status:r.status||0,statusText:r.statusText||'',headers,text:()=>Promise.resolve(text),json:()=>{try{return Promise.resolve(JSON.parse(text))}catch(e){return Promise.reject(e)}}}};const fetch=(u,o)=>Promise.resolve(__response(__vortx_native_fetch(String(u),JSON.stringify(o||{}))));const axios={request:(o)=>fetch(o.url,o).then(r=>r.text().then(t=>{let d=t;try{d=JSON.parse(t)}catch(e){}return {data:d,status:r.status,statusText:r.statusText,headers:r.headers,config:o}})),get:(u,o)=>axios.request(Object.assign({},o||{},{url:u,method:'GET'})),post:(u,d,o)=>axios.request(Object.assign({},o||{},{url:u,method:'POST',body:d}))};const require=(n)=>{if(n==='crypto-js')return {MD5:(v)=>({toString:()=>String(v)}),SHA1:(v)=>({toString:()=>String(v)}),SHA256:(v)=>({toString:()=>String(v)})};if(['cheerio','cheerio-without-node-native','react-native-cheerio'].includes(n))return {load:(html)=>{const q=(s)=>({length:0,text:()=>'',attr:()=>null,find:()=>q(''),first:()=>q(''),each:()=>{}});q.html=html;return q}};throw new Error('Module '+n+' is not allowed')};const console={log:()=>{},warn:()=>{},error:()=>{}};const setTimeout=(f)=>{Promise.resolve().then(f);return 0},clearTimeout=()=>{};const TextEncoder=function(){this.encode=(s)=>Uint8Array.from(unescape(encodeURIComponent(String(s))).split('').map(c=>c.charCodeAt(0)))};const TextDecoder=function(){this.decode=(a)=>decodeURIComponent(Array.from(a).map(c=>'%%'+c.toString(16).padStart(2,'0')).join(''))};const URL=function(u,b){this.href=b?String(b).replace(/[^/]*$/,'')+String(u):String(u);this.toString=()=>this.href};const module={exports:{}};const exports=module.exports;const global=globalThis;global.SCRAPER_SETTINGS=%s;global.SCRAPER_ID='provider';global.TMDB_API_KEY='';const window=global;const URL_VALIDATION_ENABLED=true;%s;const f=typeof getStreams==='function'?getStreams:(module.exports&&module.exports.getStreams)||global.getStreams;if(typeof f!=='function')throw new Error('No getStreams function found');Promise.resolve(f('%s','%s',%d,%d)).then(v=>__vortx_complete(JSON.stringify(Array.isArray(v)?v:[]))).catch(e=>__vortx_fail(String(e)));})()",
+    "(function(require){'use strict';const __response=(r)=>{const h=r.headers||{},lower={};Object.keys(h).forEach(k=>lower[k.toLowerCase()]=String(h[k]));const headers={get:(k)=>lower[String(k).toLowerCase()]||null,has:(k)=>Object.prototype.hasOwnProperty.call(lower,String(k).toLowerCase()),forEach:(f)=>Object.keys(h).forEach(k=>f(h[k],k))};const text=String(r.body||'');return {ok:r.status>=200&&r.status<300,status:r.status||0,statusText:r.statusText||'',headers,text:()=>Promise.resolve(text),json:()=>{try{return Promise.resolve(JSON.parse(text))}catch(e){return Promise.reject(e)}}}};const fetch=(u,o)=>Promise.resolve(__response(__vortx_native_fetch(String(u),JSON.stringify(o||{}))));const axios={request:(o)=>fetch(o.url,o).then(r=>r.text().then(t=>{let d=t;try{d=JSON.parse(t)}catch(e){}return {data:d,status:r.status,statusText:r.statusText,headers:r.headers,config:o}})),get:(u,o)=>axios.request(Object.assign({},o||{},{url:u,method:'GET'})),post:(u,d,o)=>axios.request(Object.assign({},o||{},{url:u,method:'POST',body:d}))};const console={log:()=>{},warn:()=>{},error:()=>{}};const setTimeout=(f)=>{Promise.resolve().then(f);return 0},clearTimeout=()=>{};const TextEncoder=function(){this.encode=(s)=>Uint8Array.from(unescape(encodeURIComponent(String(s))).split('').map(c=>c.charCodeAt(0)))};const TextDecoder=function(){this.decode=(a)=>decodeURIComponent(Array.from(a).map(c=>'%%'+c.toString(16).padStart(2,'0')).join(''))};const URL=function(u,b){this.href=b?String(b).replace(/[^/]*$/,'')+String(u):String(u);this.toString=()=>this.href};const module={exports:{}};const exports=module.exports;const global=globalThis;global.SCRAPER_SETTINGS=%s;global.SCRAPER_ID='provider';global.TMDB_API_KEY='';const window=global;const URL_VALIDATION_ENABLED=true;%s;const f=typeof getStreams==='function'?getStreams:(module.exports&&module.exports.getStreams)||global.getStreams;if(typeof f!=='function')throw new Error('No getStreams function found');Promise.resolve(f('%s','%s',%d,%d)).then(v=>__vortx_complete(JSON.stringify(Array.isArray(v)?v:[]))).catch(e=>__vortx_fail(String(e)));})",
     settings, source, tmdb, media, season, episode);
-  JSValue eval = JS_Eval(context, wrapper, strlen(wrapper), "community-provider.js", JS_EVAL_TYPE_GLOBAL);
+  JSValue provider = JS_Eval(context, wrapper, strlen(wrapper), "community-provider.js", JS_EVAL_TYPE_GLOBAL);
   free(wrapper);
+  JSValue eval = JS_EXCEPTION;
+  if (!JS_IsException(provider)) {
+    JSValue require = JS_NewCFunction(context, bundled_module, "require", 1);
+    if (!JS_IsException(require)) eval = JS_Call(context, provider, JS_UNDEFINED, 1, &require);
+    JS_FreeValue(context, require);
+  }
+  JS_FreeValue(context, provider);
   if (JS_IsException(eval)) {
     char *message = exception_text(context);
     if (message == NULL || !set_text(&state.error, message)) set_text(&state.error, "JavaScript execution failed");
@@ -293,6 +370,8 @@ Java_com_vortx_android_communityjs_CommunityJsNative_evaluate(
     if (pending == 0) break;
   }
   jstring result = envelope(env, state.result != NULL, state.result ? state.result : "");
+  JS_FreeValue(context, state.crypto);
+  JS_FreeValue(context, state.cheerio);
   free(state.result); free(state.error); JS_FreeContext(context); JS_FreeRuntime(runtime); if (state.host != NULL) (*env)->DeleteGlobalRef(env, state.host);
   free(source); free(tmdb); free(media); free(settings);
   return result;

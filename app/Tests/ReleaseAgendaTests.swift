@@ -10,6 +10,17 @@ enum ReleaseAgendaTests {
         }
         func at(_ text: String) -> Date { ISO8601DateFormatter().date(from: text)! }
         typealias Stamp = ReleaseAgenda.Stamp
+        let midnightUTC = at("2027-02-03T00:00:00Z")
+        check(ReleaseAgenda.automaticEpisodeDate(nil) == nil &&
+              ReleaseAgenda.automaticEpisodeDate("  ") == nil, "missing release metadata stays eligible")
+        check(ReleaseAgenda.automaticEpisodeDate("2027-02-03") == midnightUTC &&
+              ReleaseAgenda.automaticEpisodeDate("2027-02-02T19:00:00-05:00") == midnightUTC &&
+              ReleaseAgenda.automaticEpisodeDate("2027-02-03T05:30:00.500+05:30") == midnightUTC.addingTimeInterval(0.5),
+              "a bare date is UTC midnight, timestamps include their offset and fractions")
+        for raw in ["TBA", "2026-02-29", "2027-02-03T00:00:00", "2027-02-03T00:00:00Z trailing"] {
+            check(ReleaseAgenda.automaticEpisodeDate(raw) == .distantFuture,
+                  "uncertain dates cannot become undated through persistence")
+        }
         var local = Calendar(identifier: .gregorian)
         local.timeZone = TimeZone(identifier: "America/New_York")!
         local.firstWeekday = 2

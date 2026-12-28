@@ -782,6 +782,7 @@ struct CredentialCompositionGreenHarness {
         }
 
         enum AddonTombstones {
+            static func defersImport(includeAmbiguous: Bool = true) -> (String) -> Bool { { _ in false } }
             static func normalize(_ value: String) -> String { value }
             static func all() -> Set<String> { [] }
             static func preservingLocalSyncStamps<T>(_ restore: () throws -> T) rethrows -> T {

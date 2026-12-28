@@ -53,7 +53,10 @@ const methods=markers.map(m=>block(source,m)).join('\n');
 if(!source.includes('.onValueChange(of: controlsAutoHideEligible) { _ in refreshControlsAutoHide() }'))throw Error('Eligibility observer disconnected');
 if(!source.includes('if case .active = phase { macPointerMoved() }'))throw Error('Pointer input disconnected');
 if(!source.includes('onEditingChanged: setVolumeEditing'))throw Error('Volume hold disconnected');
-for(const line of source.split('\n'))if(line.includes('hideTask?.cancel()')&&!line.includes('hideTask = nil'))throw Error('Cancelled timer handle retained');
+// Clear immediately, whether the two statements share a line or not.
+for(const after of source.split('hideTask?.cancel()').slice(1)){
+ if(!/^(?:[ \t]*;[ \t]*|[ \t]*\r?\n[ \t]*)hideTask = nil\b/.test(after))throw Error('Cancelled timer handle retained');
+}
 const controlled=methods.replaceAll('ProcessInfo.processInfo.systemUptime','clock.uptime')
  .replaceAll('Date().addingTimeInterval(4)','clock.now.addingTimeInterval(4)')
  .replaceAll('let now = Date()','let now = clock.now')

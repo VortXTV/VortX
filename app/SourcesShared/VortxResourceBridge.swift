@@ -33,6 +33,7 @@ indirect enum VortxJSON: Codable, Equatable, Sendable {
         guard case .object(let v) = self else { return nil }; return v[key]
     }
     var array: [VortxJSON]? { guard case .array(let v) = self else { return nil }; return v }
+    var stringValue: String? { guard case .string(let v) = self else { return nil }; return v }
     // History and library projections read several counters per row under the
     // facade lock. Keep the original Codable conversion for all non-integer cases.
     var projectedUInt64: UInt64? {
@@ -92,6 +93,7 @@ struct VortxResourceGroup: Decodable, Sendable {
                 if let status { return status == 429 ? "Add-on rate limited (HTTP 429). Try again later." : "Add-on returned HTTP \(status)." }
                 return "Add-on returned an HTTP error."
             case "network": return "Add-on network request failed."
+            case "unavailable": return "Add-on unavailable for this request. Try again."
             case "timeout": return "Add-on request timed out. Try again."
             case "malformed", "invalid_response": return "Could not read the add-on response."
             case "invalid_request", "invalid_source": return "Add-on configuration could not be used."

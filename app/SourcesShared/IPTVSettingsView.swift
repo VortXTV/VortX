@@ -4,8 +4,7 @@ import SwiftUI
 /// installed playlists, and remove them. Adding registers the source with the hosted converter worker, which
 /// returns a slug; the app then installs `https://iptv.vortx.tv/c/<slug>/manifest.json` as a normal Stremio
 /// add-on, so its channels appear in the existing Live tab with NO new playback code. Removing uninstalls the
-/// add-on and revokes the slug server-side. Credentials stay in the Keychain (via `IPTVPlaylistStore`); only
-/// the non-secret metadata is kept locally. Cross-platform (iOS / iPadOS / macOS / tvOS).
+/// add-on and asks the converter to revoke the link. Signing out does not revoke it.
 struct IPTVSettingsView: View {
     @ObservedObject private var store = IPTVPlaylistStore.shared
     @VisibleCore private var core
@@ -35,18 +34,20 @@ struct IPTVSettingsView: View {
     @State private var errorMessage: String?
     @State private var removingSlug: String?
     @State private var pendingRemovalIDs = Set<String>()
+    @State private var pendingRegistrations: [IPTVPlaylist.Registration]? = []
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Live TV (IPTV)").screenTitleStyle()
-                Text("Add an M3U playlist or an Xtream Codes login and its channels appear in your Live tab. Your details stay on this device and go only to VortX's converter over an encrypted connection. An optional XMLTV URL adds the now / next guide.")
+                Text("VortX’s converter keeps your M3U link or Xtream login and optional XMLTV guide link to provide channels. This device also saves a copy.\n\nProfiles and devices that share your add-ons can use the playlist link. An encrypted account restore may include login details. Signing out does not revoke the link. Remove the playlist here in Main to request revocation.")
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
 
                 if profiles.active?.isOwner == true, profiles.active?.isKids == false, !profiles.needsPicker {
                     if !store.playlists.isEmpty { installedSection }
-                    addSection
+                    registrationRecovery
+                    addSection.disabled(isWorking)
                 } else {
                     Text("Switch to Main to manage IPTV playlists.").font(Theme.Typography.body)
                 }
@@ -56,6 +57,44 @@ struct IPTVSettingsView: View {
             .frame(maxWidth: 720, alignment: .leading)
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
+        .task(id: core.captureNativeAddonEditTarget()?.generation) {
+            refreshRemovals(core.captureNativeAddonEditTarget())
+        }
+    }
+
+    @ViewBuilder private var registrationRecovery: some View {
+        if let target = core.captureNativeAddonEditTarget(), let owner = core.nativePlaylistRemovalOwner(target) {
+            if let pendingRegistrations {
+                let mine = pendingRegistrations.filter { $0.belongs(to: owner) }
+                if !mine.isEmpty {
+                    Text("A playlist did not finish installing. Retry cleanup to revoke unused hosted links. Installed add-ons will be kept.")
+                        .font(Theme.Typography.body)
+                    Button("Retry cleanup", role: .destructive) {
+                        retryRegistrations(mine, target: target)
+                    }
+                    .disabled(isWorking || removingSlug != nil)
+                }
+            } else {
+                Text("Couldn’t check pending playlist cleanup. Unlock this device and reopen Main.")
+                    .font(Theme.Typography.body)
+            }
+        }
+    }
+
+    private func retryRegistrations(_ pending: [IPTVPlaylist.Registration], target: CoreBridge.NativeAddonEditTarget) {
+        guard !isWorking, removingSlug == nil, let first = pending.first else { return }
+        removingSlug = first.slug
+        errorMessage = nil
+        Task { @MainActor in
+            defer {
+                removingSlug = nil
+                refreshRemovals(core.captureNativeAddonEditTarget())
+            }
+            let complete = await IPTVPlaylistAdmission.retryRegistrations(pending, target: target, core: core, store: store)
+            if !complete, !Task.isCancelled, core.nativeAddonEditTargetIsCurrent(target) {
+                errorMessage = "Some links still need review. Check your connection and installed add-ons before retrying."
+            }
+        }
     }
 
     // MARK: Installed playlists
@@ -64,7 +103,7 @@ struct IPTVSettingsView: View {
         let target = core.captureNativeAddonEditTarget()
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Text("Your playlists").font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
-            ForEach(store.playlists) { playlist in
+            ForEach(store.playlists, id: \.presentationID) { playlist in
                 let pending = pendingRemovalIDs.contains(playlist.id)
                 HStack(spacing: Theme.Space.md) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -92,14 +131,16 @@ struct IPTVSettingsView: View {
                 .vortxSettingsCard()
             }
         }
-        .task(id: target?.generation) {
-            refreshRemovals(target)
-        }
     }
 
     private func refreshRemovals(_ target: CoreBridge.NativeAddonEditTarget?) {
         guard let target, let owner = core.nativePlaylistRemovalOwner(target),
-              core.nativeAddonEditTargetIsCurrent(target) else { pendingRemovalIDs = []; return }
+              core.nativeAddonEditTargetIsCurrent(target) else {
+            pendingRemovalIDs = []
+            pendingRegistrations = []
+            return
+        }
+        pendingRegistrations = store.pendingRegistrations(owner: owner)
         pendingRemovalIDs = Set(store.playlists.compactMap { item in
             guard IPTVPlaylistAdmission.isAbsent(item, core: core) else { return nil }
             switch store.removalPhase(item, owner: owner) {
@@ -194,7 +235,7 @@ struct IPTVSettingsView: View {
 
     private func submit() {
         guard !isWorking, removingSlug == nil, profiles.active?.isOwner == true,
-              let target = core.captureNativeAddonEditTarget(requirePublishedOrder: false) else {
+              let context = IPTVPlaylistAdmission.captureRegistration(core: core, store: store) else {
             errorMessage = "Open Main and wait for your add-ons to load."
             return
         }
@@ -204,9 +245,13 @@ struct IPTVSettingsView: View {
         let trimmedEPG = xmltvURL.trimmingCharacters(in: .whitespaces)
         let chosen = kind
 
-        Task { @MainActor in
-            defer { isWorking = false }
-            guard core.nativeAddonEditorIsCurrent(target) else { return }
+        Task { @MainActor [m3uURL, xtreamHost, xtreamUser, xtreamPass] in
+            defer {
+                isWorking = false
+                refreshRemovals(core.captureNativeAddonEditTarget())
+            }
+            guard core.nativePlaylistRemovalOwner(context.target) == context.owner,
+                  core.nativeAddonEditTargetIsCurrent(context.target) else { return }
             let result: Result<IPTVConverterClient.Registration, IPTVConverterClient.ClientError>
             let credentials: IPTVCredentials
             switch chosen {
@@ -222,29 +267,24 @@ struct IPTVSettingsView: View {
                 credentials = IPTVCredentials(xtreamHost: host, xtreamUser: user, xtreamPass: password, xmltvURL: trimmedEPG.isEmpty ? nil : trimmedEPG)
             }
 
-            guard core.nativeAddonEditorIsCurrent(target) else {
-                errorMessage = "The profile changed. Reopen Main to add this playlist."
-                return
-            }
             switch result {
             case .failure(let err):
+                guard core.nativePlaylistRemovalOwner(context.target) == context.owner else { clearForm(); return }
                 errorMessage = err.errorDescription
             case .success(let reg):
-                if let installError = await IPTVPlaylistAdmission.install(slug: reg.slug, url: reg.manifestURL,
-                                                                          core: core, store: store) {
-                    errorMessage = installError
-                    return
+                let message = await IPTVPlaylistAdmission.install(slug: reg.slug, url: reg.manifestURL,
+                                                                    context: context, core: core, store: store) { receipt in
+                    let displayName = trimmedName.isEmpty ? defaultName(for: chosen) : trimmedName
+                    let playlist = IPTVPlaylist(id: reg.slug, name: displayName, kind: chosen == .m3u ? .m3u : .xtream,
+                                                transportUrl: reg.manifestURL, createdAt: Date())
+                    return store.saveRegistration(receipt, playlist: playlist, credentials: credentials,
+                                                  owner: context.owner) {
+                        !Task.isCancelled && core.nativePlaylistRemovalOwner(context.target) == context.owner
+                    }
                 }
-                guard core.nativeAddonEditorIsCurrent(target), !store.playlists.contains(where: { $0.id == reg.slug }) else {
-                    errorMessage = "Your playlists changed. Open Main to review the installed add-ons."
-                    return
-                }
-                let displayName = trimmedName.isEmpty ? defaultName(for: chosen) : trimmedName
-                store.add(
-                    IPTVPlaylist(id: reg.slug, name: displayName, kind: chosen == .m3u ? .m3u : .xtream,
-                                 transportUrl: reg.manifestURL, createdAt: Date()),
-                    credentials: credentials
-                )
+                guard core.nativePlaylistRemovalOwner(context.target) == context.owner else { clearForm(); return }
+                if let message { errorMessage = message; return }
+                VortXSyncManager.shared.requestSyncSoon()
                 clearForm()
             }
         }
@@ -279,27 +319,30 @@ struct IPTVSettingsView: View {
 /// The playlist store is shared across profiles. A local row cannot authorise a worker
 /// revocation by itself. Require the installed descriptor and Main's committed removal.
 @MainActor private enum IPTVPlaylistAdmission {
-    static func install(slug: String, url: String, core: CoreBridge, store: IPTVPlaylistStore) async -> String? {
-        guard matches(slug: slug, url: url), !store.playlists.contains(where: { $0.id == slug }) else {
-            return "This playlist could not be matched to a new registration."
-        }
-        switch await core.installAddonConfirmed(urlString: url, requireExactIdentity: true) {
-        case .installed: return nil
-        case .alreadyInstalled: return "This add-on is already installed. Its existing settings were kept."
-        case .failed(_, let message): return message
-        }
-    }
-
-    static func matches(slug: String, url: String) -> Bool {
-        guard !slug.isEmpty, slug != ".", slug != "..",
-              slug.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.~".contains($0)) }) else { return false }
-        return url == "https://iptv.vortx.tv/c/\(slug)/manifest.json"
+    struct RegistrationContext {
+        let target: CoreBridge.NativeAddonEditTarget
+        let owner: Data
+        fileprivate let occupied: Set<String>
     }
 
     private static var removalsInFlight = Set<String>()
 
-    /// Different add-on identities (including a port, query or fragment) can still use
-    /// the same converter capability. Never revoke a slug another installation needs.
+    static func matches(slug: String, url: String) -> Bool {
+        IPTVPlaylist.Registration.validSlug(slug) && url == "https://iptv.vortx.tv/c/\(slug)/manifest.json"
+    }
+
+    /// Nil means ambiguous. A different add-on identity can still share a converter capability.
+    private static func converterSlug(_ raw: String) -> String? {
+        guard let key = VortxNativeWebsiteAddonEdits.memberKey(raw),
+              let url = URL(string: key), let host = url.host else { return nil }
+        guard host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) == "iptv.vortx.tv"
+        else { return "" }
+        let parts = url.standardized.path(percentEncoded: false).split(separator: "/")
+        guard !parts.contains(where: { $0 == "." || $0 == ".." || $0.contains("\\") }) else { return nil }
+        guard parts.count >= 2, parts[0] == "c" else { return "" }
+        return String(parts[1])
+    }
+
     static func isAbsent(_ playlist: IPTVPlaylist, core: CoreBridge, exceptExact: Bool = false) -> Bool {
         var skipped = false
         for row in core.addonsForManagement {
@@ -307,15 +350,101 @@ struct IPTVSettingsView: View {
                 skipped = true
                 continue
             }
-            guard let key = VortxNativeWebsiteAddonEdits.memberKey(row.transportUrl),
-                  let url = URL(string: key), let host = url.host else { return false }
-            if host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) == "iptv.vortx.tv" {
-                let parts = url.standardized.path(percentEncoded: false).split(separator: "/")
-                if parts.contains(where: { $0 == "." || $0 == ".." || $0.contains("\\") }) { return false }
-                if parts.count >= 2, parts[0] == "c", parts[1] == playlist.id { return false }
-            }
+            guard let used = converterSlug(row.transportUrl), used != playlist.id else { return false }
         }
         return !exceptExact || skipped
+    }
+
+    /// Check both the pre-registration inventory and the current one. A response cannot turn
+    /// a known slug into fresh rollback authority just because the old viewer disappeared.
+    static func captureRegistration(core: CoreBridge, store: IPTVPlaylistStore) -> RegistrationContext? {
+        guard let target = core.captureNativeAddonEditTarget(),
+              let owner = core.nativePlaylistRemovalOwner(target),
+              store.pendingRegistrations(owner: owner) != nil else { return nil }
+        var occupied = Set(store.playlists.map(\.id))
+        func observe(_ url: String) -> Bool {
+            guard let slug = converterSlug(url) else { return false }
+            if !slug.isEmpty { occupied.insert(slug) }
+            return true
+        }
+        guard store.playlists.allSatisfy({ observe($0.transportUrl) }),
+              core.nativePlaylistInventoriesMatch(target, observe) else { return nil }
+        return RegistrationContext(target: target, owner: owner, occupied: occupied)
+    }
+
+    private static func unused(_ receipt: IPTVPlaylist.Registration, owner: Data,
+                               target: CoreBridge.NativeAddonEditTarget, core: CoreBridge, store: IPTVPlaylistStore) -> Bool {
+        guard !Task.isCancelled, receipt.valid, receipt.belongs(to: owner),
+              core.nativePlaylistRemovalOwner(target) == owner, core.nativeAddonEditTargetIsCurrent(target),
+              store.pendingRegistrations(owner: owner)?.contains(receipt) == true,
+              store.registrationSlotAvailable(receipt.slug) else { return false }
+        func safe(_ url: String) -> Bool {
+            guard let slug = converterSlug(url) else { return false }
+            return slug != receipt.slug
+        }
+        return store.playlists.allSatisfy { safe($0.transportUrl) } && core.nativePlaylistInventoriesMatch(target, safe)
+    }
+
+    static func install(slug: String, url: String, context: RegistrationContext, core: CoreBridge,
+                        store: IPTVPlaylistStore, save: (IPTVPlaylist.Registration) -> Bool) async -> String? {
+        guard matches(slug: slug, url: url), !context.occupied.contains(slug),
+              let receipt = IPTVPlaylist.Registration(slug: slug, owner: context.owner),
+              removalsInFlight.insert(slug).inserted else {
+            return "This playlist could not be matched to a new registration."
+        }
+        defer { removalsInFlight.remove(slug) }
+        guard store.stageRegistration(receipt) else {
+            return "Couldn’t safely record this registration. Nothing was installed or revoked."
+        }
+        let pending = "Review pending playlist cleanup in Main."
+        guard unused(receipt, owner: context.owner, target: context.target, core: core, store: store) else { return pending }
+        let outcome = await core.installAddonConfirmed(urlString: url, presented: context.target, requireExactIdentity: true)
+        func stillOwned() -> Bool {
+            !Task.isCancelled && core.nativePlaylistRemovalOwner(context.target) == context.owner
+        }
+        guard stillOwned(), store.pendingRegistrations(owner: context.owner)?.contains(receipt) == true else { return pending }
+        switch outcome {
+        case .installed:
+            guard store.registrationSlotAvailable(slug), save(receipt) else { return pending }
+            return nil
+        case .alreadyInstalled:
+            // This capability was in use. Discard only our local intent, never the installed add-on.
+            _ = store.finishRegistration(receipt, owner: context.owner, isCurrent: stillOwned)
+            return "This add-on is already installed. Its existing settings were kept."
+        case .failed:
+            return "Could not install this playlist. " + pending
+        }
+    }
+
+    /// Explicit retry only. A late install, replacement, unknown inventory or other owner
+    /// blocks rollback. Never infer permission to uninstall an add-on from a pending receipt.
+    static func retryRegistrations(_ pending: [IPTVPlaylist.Registration], target: CoreBridge.NativeAddonEditTarget,
+                                   core: CoreBridge, store: IPTVPlaylistStore) async -> Bool {
+        guard let owner = core.nativePlaylistRemovalOwner(target) else { return false }
+        var complete = true
+        for receipt in pending {
+            guard !Task.isCancelled, core.nativeAddonEditTargetIsCurrent(target),
+                  core.nativePlaylistRemovalOwner(target) == owner else { return false }
+            // A protected link must remain intact without blocking cleanup of later, unrelated links.
+            if !(await retryRegistration(receipt, target: target, core: core, store: store)) {
+                complete = false
+            }
+        }
+        return complete
+    }
+
+    static func retryRegistration(_ receipt: IPTVPlaylist.Registration, target: CoreBridge.NativeAddonEditTarget,
+                                  core: CoreBridge, store: IPTVPlaylistStore) async -> Bool {
+        guard let owner = core.nativePlaylistRemovalOwner(target), receipt.belongs(to: owner),
+              removalsInFlight.insert(receipt.slug).inserted else { return false }
+        defer { removalsInFlight.remove(receipt.slug) }
+        guard await core.nativePlaylistCleanupIsReady(target),
+              unused(receipt, owner: owner, target: target, core: core, store: store),
+              await IPTVConverterClient.revoke(slug: receipt.slug),
+              unused(receipt, owner: owner, target: target, core: core, store: store) else { return false }
+        return store.finishRegistration(receipt, owner: owner) {
+            !Task.isCancelled && core.nativePlaylistRemovalOwner(target) == owner && core.nativeAddonEditTargetIsCurrent(target)
+        }
     }
 
     static func remove(_ playlist: IPTVPlaylist, target: CoreBridge.NativeAddonEditTarget,

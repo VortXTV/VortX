@@ -120,9 +120,12 @@ static int capture_library(JSContext *ctx, const char *source, const char *globa
 char *VortXQuickJSRun(const char *crypto_source, const char *cheerio_source, const char *preamble_source,
                       const char *provider_source, const char *params_json, const char *settings_json,
                       const char *provider_id, void *host, volatile int32_t *cancelled,
-                      int64_t deadline_millis, int *result_code) {
+                      int64_t timeout_millis, int *result_code) {
     *result_code = VORTX_QJS_FAILED;
-    VortXQuickJSState state = { .host = host, .cancelled = cancelled, .deadline_millis = deadline_millis };
+    // Use the interrupt handler's clock. Swift systemUptime excludes sleep on Apple devices.
+    int64_t start = now_millis();
+    if (timeout_millis <= 0 || timeout_millis > INT64_MAX - start) return NULL;
+    VortXQuickJSState state = { .host = host, .cancelled = cancelled, .deadline_millis = start + timeout_millis };
     JSRuntime *runtime = JS_NewRuntime();
     if (!runtime) return NULL;
     JS_SetMemoryLimit(runtime, 24 * 1024 * 1024);

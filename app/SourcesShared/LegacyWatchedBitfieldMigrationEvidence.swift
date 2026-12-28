@@ -85,6 +85,22 @@ enum LegacyWatchedBitfieldMigrationEvidence {
         }
     }
 
+    /// One sequential migration or retry owns this reader. Only the last large, exact
+    /// account is retained. Scope, locator and original descriptor are checked per row.
+    final class SharedAccountReader {
+        private var last: (bytes: Data, tree: StrictJSON.Value)?
+
+        fileprivate func read(_ source: Data, locator: SourceRowLocator) throws -> StrictJSON.Value {
+            guard !locator.isOwnAccount, !locator.isOwnerAccount,
+                  source.count > StrictJSON.maximumDocumentBytes else { return try StrictJSON.value(source) }
+            if let last, last.bytes == source { return last.tree }
+            last = nil
+            let tree = try StrictJSON.sharedAccount(source)
+            last = (source, tree)
+            return tree
+        }
+    }
+
     /// The raw manifest body is retained only as an identity witness. The source document must
     /// contain the same descriptor; a current registry/cache cannot substitute for it.
     struct AuthorizedAddon: Equatable, Sendable {
@@ -139,25 +155,28 @@ enum LegacyWatchedBitfieldMigrationEvidence {
     }
 
     static func capture(scope: Scope, source: Data, rowLocator: SourceRowLocator,
-                        addon: AuthorizedAddon, isCurrent: @escaping @Sendable () -> Bool,
-                        fetch: MetadataFetcher) async throws -> Evidence {
+                        reader: SharedAccountReader? = nil, addon: AuthorizedAddon,
+                        isCurrent: @escaping @Sendable () -> Bool, fetch: MetadataFetcher) async throws -> Evidence {
         try requireAdmission(isCurrent)
-        let (sourceTree, row) = try checkedSource(scope: scope, source: source, rowLocator: rowLocator)
+        let (sourceTree, row) = try checkedSource(scope: scope, source: source, rowLocator: rowLocator, reader: reader)
         try requireOriginalAddon(sourceTree, locator: rowLocator, expected: addon)
 
         let request = MetadataRequest(scope: scope, addon: addon, type: "series", metaID: row.metaID)
+        try requireAdmission(isCurrent)
         let response = try await fetch(request)
         try requireAdmission(isCurrent)
         guard sameRequest(response.request, request) else { throw Failure.malformed("Metadata response belongs to another request") }
-        return try replay(scope: scope, source: source, rowLocator: rowLocator, addon: addon, metadata: response.raw, isCurrent: isCurrent)
+        return try replay(scope: scope, source: source, rowLocator: rowLocator, reader: reader,
+                          addon: addon, metadata: response.raw, isCurrent: isCurrent)
     }
 
     /// Replays the same strict validator over exact archived bytes. No stored decoded IDs, clocks,
     /// projected inventory or caller-constructed Evidence can bypass source/descriptor validation.
-    static func replay(scope: Scope, source: Data, rowLocator: SourceRowLocator, addon: AuthorizedAddon,
-                       metadata: Data, isCurrent: @escaping @Sendable () -> Bool) throws -> Evidence {
+    static func replay(scope: Scope, source: Data, rowLocator: SourceRowLocator,
+                       reader: SharedAccountReader? = nil, addon: AuthorizedAddon, metadata: Data,
+                       isCurrent: @escaping @Sendable () -> Bool) throws -> Evidence {
         try requireAdmission(isCurrent)
-        let (sourceTree, row) = try checkedSource(scope: scope, source: source, rowLocator: rowLocator)
+        let (sourceTree, row) = try checkedSource(scope: scope, source: source, rowLocator: rowLocator, reader: reader)
         try requireOriginalAddon(sourceTree, locator: rowLocator, expected: addon)
         let inventory = try inventory(metadata, requestedID: row.metaID)
         let watched = try LegacyWatchedBitfieldDecoder.decode(serialized: row.watchedBitfield, inventory: inventory)
@@ -170,20 +189,23 @@ enum LegacyWatchedBitfieldMigrationEvidence {
 
     /// Pending evidence still proves which original bitmap was left unresolved, even when no
     /// original add-on can supply metadata. It grants no decoded watch facts.
-    static func validateSource(scope: Scope, source: Data, rowLocator: SourceRowLocator) throws {
-        _ = try checkedSource(scope: scope, source: source, rowLocator: rowLocator)
+    static func validateSource(scope: Scope, source: Data, rowLocator: SourceRowLocator,
+                               reader: SharedAccountReader? = nil) throws {
+        _ = try checkedSource(scope: scope, source: source, rowLocator: rowLocator, reader: reader)
     }
 
     /// Uses the same typed locator and strict source checks for an archived pending retry. The
     /// caller must not recover this identity from a current document or a projected row instead.
-    static func sourceMetaID(scope: Scope, source: Data, rowLocator: SourceRowLocator) throws -> String {
-        try checkedSource(scope: scope, source: source, rowLocator: rowLocator).1.metaID
+    static func sourceMetaID(scope: Scope, source: Data, rowLocator: SourceRowLocator,
+                             reader: SharedAccountReader? = nil) throws -> String {
+        try checkedSource(scope: scope, source: source, rowLocator: rowLocator, reader: reader).1.metaID
     }
 
-    private static func checkedSource(scope: Scope, source: Data, rowLocator: SourceRowLocator) throws -> (StrictJSON.Value, SourceRow) {
+    private static func checkedSource(scope: Scope, source: Data, rowLocator: SourceRowLocator,
+                                      reader: SharedAccountReader?) throws -> (StrictJSON.Value, SourceRow) {
         try Task.checkCancellation()
         guard (0..<maximumSourceRows).contains(rowLocator.sourceIndex) else { throw Failure.malformed("Invalid source row index") }
-        let sourceTree = try StrictJSON.value(source)
+        let sourceTree = try reader?.read(source, locator: rowLocator) ?? StrictJSON.value(source)
         if rowLocator.isOwnAccount {
             guard scope.verifiedStreamingUID != nil, scope.profileID != scope.ownerProfileID else { throw Failure.malformed("Own source requires verified secondary streaming identity") }
             try requireOwnEnvelope(sourceTree)
@@ -373,8 +395,9 @@ enum LegacyWatchedBitfieldMigrationEvidence {
 
     /// Preserve all scalar spelling from the strict tree, including manifest numeric lexemes.
     /// Foundation's dictionary projection is never a replacement descriptor identity witness.
-    static func originalAddons(source: Data, rowLocator: SourceRowLocator) throws -> [AuthorizedAddon] {
-        let root = try StrictJSON.value(source)
+    static func originalAddons(source: Data, rowLocator: SourceRowLocator,
+                               reader: SharedAccountReader? = nil) throws -> [AuthorizedAddon] {
+        let root = try reader?.read(source, locator: rowLocator) ?? StrictJSON.value(source)
         if rowLocator.isOwnAccount { try requireOwnEnvelope(root) }
         if rowLocator.isOwnerAccount { try requireOwnerEnvelope(root) }
         return try sourceDescriptors(root, locator: rowLocator).map { raw in
@@ -638,6 +661,22 @@ private enum StrictJSON {
         guard !data.isEmpty, data.count <= maximumDocumentBytes, String(data: data, encoding: .utf8) != nil else {
             throw LegacyWatchedBitfieldMigrationEvidence.Failure.malformed("JSON source is not bounded UTF-8")
         }
+        return try checkedValue(data)
+    }
+
+    static func sharedAccount(_ data: Data) throws -> Value {
+        // Use the sealed cloud byte ceiling as headroom for credential-free reserialisation.
+        // File, provider response, descriptor and metadata limits stay separate.
+        guard data.count <= 7 * 1024 * 1024 else {
+            throw LegacyWatchedBitfieldMigrationEvidence.Failure.malformed("Shared account exceeds the source limit")
+        }
+        try Task.checkCancellation()
+        _ = try VortxProfileOverlayWitness.decodeAccountObject(json: data)
+        try Task.checkCancellation()
+        return try checkedValue(data)
+    }
+
+    private static func checkedValue(_ data: Data) throws -> Value {
         var parser = Parser(Array(data)); let value = try parser.value(depth: 0); parser.whitespace()
         guard parser.atEnd else { throw LegacyWatchedBitfieldMigrationEvidence.Failure.malformed("Trailing JSON data") }
         guard parser.credentialKeys.isEmpty else { throw LegacyWatchedBitfieldMigrationEvidence.Failure.malformed("Raw source is credential-bearing") }

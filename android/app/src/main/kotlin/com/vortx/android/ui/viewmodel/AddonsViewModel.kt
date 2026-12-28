@@ -70,6 +70,10 @@ class AddonsViewModel(
         set(value) { _management.value = value }
     private var managementGeneration = 0L
     private var visibilityOperation: Any? = null
+    private val _savingOrder = MutableStateFlow(false)
+    val savingOrder = _savingOrder.asStateFlow()
+    private val _orderFailed = MutableStateFlow(false)
+    val orderFailed = _orderFailed.asStateFlow()
     private val _loadingManagement = MutableStateFlow(true)
     val loadingManagement: StateFlow<Boolean> = _loadingManagement.asStateFlow()
     private val _changingVisibility = MutableStateFlow<String?>(null)
@@ -113,6 +117,8 @@ class AddonsViewModel(
         // successor's busy flag, report an error against its same-URL row, or target its selected profile.
         managementSnapshot = null
         visibilityOperation = null
+        _savingOrder.value = false
+        _orderFailed.value = false
         _changingVisibility.value = null
         _visibilityMessages.value = emptyMap()
         _loadingManagement.value = true
@@ -248,6 +254,7 @@ class AddonsViewModel(
                 _installMessage.value = null
                 _changeUrlMessage.value = null
                 _changingUrl.value = false
+                _orderFailed.value = false
                 _viewer.value = next
             }
         }
@@ -365,7 +372,7 @@ class AddonsViewModel(
     /// queued IO and acknowledgment. Disabled add-ons remain in management and installed state;
     /// only the profile's active catalog/source registry excludes them.
     internal fun toggleAddon(addon: InstalledAddon, expected: AddonViewer? = viewer.value) {
-        if (expected == null || !retains(expected) || _loadingManagement.value || visibilityOperation != null) return
+        if (expected == null || !retains(expected) || _loadingManagement.value || visibilityOperation != null || _savingOrder.value) return
         val snapshot = managementSnapshot ?: return
         if (snapshot.viewerToken !== expected.token) return
         val generation = managementGeneration
@@ -418,13 +425,30 @@ class AddonsViewModel(
     /// Persist a new add-on PRIORITY order from the reorder list's drop (Apple
     /// `AddonsView.swift:476 .onMove` -> `applyInAppAddonOrder`): each drop applies immediately, so
     /// leaving reorder mode needs no separate save step.
-    internal fun applyOrder(transportUrls: List<String>, expected: AddonViewer? = viewer.value) {
-        if (expected == null || !retains(expected) || managementSnapshot?.viewerToken !== expected.token) return
+    internal fun applyOrder(transportUrls: List<String>, expected: AddonViewer?, rendered: AddonManagementSnapshot?): Boolean {
+        if (expected == null || !retains(expected) || rendered == null || visibilityOperation != null ||
+            managementSnapshot !== rendered || rendered.viewerToken !== expected.token || _savingOrder.value) return false
+        // Reserve on Main before the IO hop. A second gesture must use the acknowledged list.
+        _savingOrder.value = true
+        _orderFailed.value = false
         viewModelScope.launch {
-            if (!retains(expected)) return@launch
-            expected.repo.applyAddonOrder(transportUrls)
-            if (retains(expected)) load(showLoading = false)
+            try {
+                if (!retains(expected) || managementSnapshot !== rendered) return@launch
+                val native = repo as? com.vortx.android.engine.NativeCatalogRepository
+                val saved = when {
+                    native != null -> native.reorderInstalledAddons(rendered, transportUrls).isSuccess
+                    rendered.publishIfCurrent {} -> expected.repo.applyAddonOrder(transportUrls).isSuccess
+                    else -> false
+                }
+                if (retains(expected) && managementSnapshot === rendered) {
+                    load(showLoading = false)
+                    _orderFailed.value = !saved
+                }
+            } finally {
+                if (managementSnapshot === rendered) _savingOrder.value = false
+            }
         }
+        return true
     }
 }
 

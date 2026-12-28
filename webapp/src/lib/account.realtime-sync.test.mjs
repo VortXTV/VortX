@@ -66,6 +66,17 @@ class FakeSocket {
 }
 globalThis.WebSocket = FakeSocket;
 
+// Only the synchronous retry decision sees the test sample.
+function disconnectWithSample(socket, sample) {
+  const original = Math.random;
+  try {
+    Math.random = () => sample;
+    socket.disconnect();
+  } finally {
+    Math.random = original;
+  }
+}
+
 // Older TV browsers expose secure random bytes/WebCrypto but not randomUUID.
 const nativeRandomUUID = Object.getOwnPropertyDescriptor(crypto, "randomUUID");
 Object.defineProperty(crypto, "randomUUID", { configurable: true, value: undefined });
@@ -243,11 +254,35 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     await server.remote(legacyDoc("ocean")); await advance(3_000);
     navigator.onLine = true; window.dispatchEvent(new Event("online"));
     await until(() => settings.getSettings().accentID === "ocean", "online catch-up");
-    const old = FakeSocket.instances.at(-1); old.disconnect(); const before = FakeSocket.instances.length;
+    const old = FakeSocket.instances.at(-1); disconnectWithSample(old, 0); const before = FakeSocket.instances.length;
     await advance(999); assert.equal(FakeSocket.instances.length, before);
     await advance(1); assert.equal(FakeSocket.instances.length, before + 1, "socket reconnect uses backoff");
     server.conditional(false); await advance(3_000);
     assert.equal(settings.getSettings().accentID, "ocean", "older 200-only server fallback works");
+  });
+
+  await t.test("socket retries jitter independently through the cap, reset on open and cancel on stop", async () => {
+    await clean(); const s = makeSession(); await serverFor(s);
+    await admit(vault, s, account); stop = account.startAccountSync();
+    await until(() => account.accountSyncStatus().receivedVersion === 20, "initial account pull");
+    const retry = async (sample, expected) => {
+      const before = FakeSocket.instances.length;
+      disconnectWithSample(FakeSocket.instances.at(-1), sample);
+      await advance(expected - 1);
+      assert.equal(FakeSocket.instances.length, before, "retry ran early");
+      await advance(1);
+      assert.equal(FakeSocket.instances.length, before + 1, "retry missed its sampled deadline");
+    };
+    const high = 1 - Number.EPSILON;
+    for (const [sample, wait] of [[0.5, 1125], [0, 1500], [high, 5000], [0.25, 7000],
+      [0.75, 18000], [0, 22500], [high, 30000], [0.5, 26250]]) await retry(sample, wait);
+    FakeSocket.instances.at(-1).open();
+    await retry(high, 1250);
+    const count = FakeSocket.instances.length;
+    disconnectWithSample(FakeSocket.instances.at(-1), 0.5);
+    stop(); stop = undefined;
+    await advance(30_001);
+    assert.equal(FakeSocket.instances.length, count);
   });
 
   await t.test("local settings survive an initial delayed GET and a PUT in flight, and retry without another edit", async () => {
@@ -299,6 +334,65 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     assert.equal(account.accountSyncStatus().upgradeRequired, undefined);
     settings.updateSettings({ accentID: "royal" }); await advance(800);
     assert.equal(nextServer.puts.length, 1); assert.ok(journalsFor(s).length, "old account's retained intent remains separate");
+  });
+
+  await t.test("a legacy removal ACK survives a later revision with only a stale descriptor", async () => {
+    await clean();
+    const s = makeSession(), url = "https://removed-on-web.test/manifest.json";
+    const old = { ...legacyDoc(), addons: [{ transportUrl: url, manifest: { id: "removed-on-web" } }] };
+    const server = await serverFor(s, old);
+    await admit(vault, s, account); await account.hydrateFromAccount(s);
+    assert.ok(store.installedUrls().includes(url));
+    const slot = "vortx.sync.addonImportBoundary.v1." + canonicalJSONHashSync(s.account.id);
+    server.fail();
+    assert.ok(store.removeAddon(url)); await advance(350);
+    await until(() => server.puts.length === 1, "failed remove candidate");
+    assert.ok(journalsFor(s).length > 0);
+    assert.equal(local.has(slot), false, "a failed candidate must not create an ACK history");
+    await advance(1_000);
+    await until(() => server.puts.length === 2 && !journalsFor(s).length, "acknowledged removal");
+    assert.equal(server.requests.at(-1).method, "PUT", "no readback before the next revision");
+    const accepted = server.version;
+    await server.remote(old); assert.ok(server.version > accepted);
+    await account.hydrateFromAccount(s);
+    assert.ok(!store.installedUrls().includes(url), "an acknowledged removal cannot be undone by a stale descriptor");
+    const other = makeSession();
+    await serverFor(other, old); await admit(vault, other, account); await account.hydrateFromAccount(other);
+    assert.ok(store.installedUrls().includes(url), "the previous owner's ACK must not filter another account");
+  });
+
+  await t.test("a legacy install ACK survives a later stale flat removal without a readback", async () => {
+    await clean();
+    const s = makeSession(), url = "https://reinstalled-on-web.test/manifest.json";
+    const stale = { ...legacyDoc(), webAddonRemovals: [url] };
+    const server = await serverFor(s, stale);
+    await admit(vault, s, account); await account.hydrateFromAccount(s);
+    await store.addAddon(url); await advance(350);
+    await until(() => server.puts.length === 1 && !journalsFor(s).length, "acknowledged reinstall");
+    assert.equal(server.requests.at(-1).method, "PUT");
+    assert.ok(store.installedUrls().includes(url));
+    const accepted = server.version;
+    await server.remote(stale); assert.ok(server.version > accepted);
+    await account.hydrateFromAccount(s);
+    assert.ok(store.installedUrls().includes(url), "a flat receipt cannot prune the acknowledged reinstall");
+  });
+
+  await t.test("a conflicted legacy candidate records only the accepted winner, not the attempted action", async () => {
+    await clean();
+    const s = makeSession(), url = "https://resolved-on-web.test/manifest.json";
+    const old = { ...legacyDoc(), addons: [{ transportUrl: url, manifest: { id: "resolved-on-web" } }] };
+    const server = await serverFor(s, old);
+    await admit(vault, s, account); await account.hydrateFromAccount(s);
+    const release = server.holdPut();
+    assert.ok(store.removeAddon(url)); await advance(350);
+    await until(() => server.puts.length === 1, "held removal");
+    const newer = structuredClone(old);
+    newer.vortx.deletedAddonsTs = { [url]: { addedAt: now + 5000 } };
+    await server.remote(newer); release();
+    await until(() => server.puts.length === 2 && !journalsFor(s).length, "retry accepted");
+    assert.equal(server.requests.at(-1).method, "PUT");
+    await server.remote({ ...old, webAddonRemovals: [url] }); await account.hydrateFromAccount(s);
+    assert.ok(store.installedUrls().includes(url), "the newer remote install won the accepted candidate");
   });
 
   await t.test("add-on failure retries exact descriptor/removal intent and retains edits arriving during PUT", async () => {

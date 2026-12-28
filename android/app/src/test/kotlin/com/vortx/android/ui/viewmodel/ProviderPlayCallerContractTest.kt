@@ -12,11 +12,13 @@ class ProviderPlayCallerContractTest {
     @Test fun onlyTheChosenRowGetsPlayAuthorityAndTheSavedProviderFallbackIsNarrower() {
         val vm = source("ui/viewmodel/DetailViewModel")
         val row = vm.substringAfter("private fun play(\n").substringBefore("suspend fun resolveSourceSwitch(")
+        assertTrue(row.contains("selectedProviderPlay(source.takeIf { manualPick && repo is NativeCatalogRepository && !isLivePlayback() }) {"))
         assertTrue(row.contains("providerPlayAdmission(manualPick, actionOwner) { canPublishPlaybackResolve(resolveLease) }"))
         assertTrue(row.contains("resolvePlaybackChoice(playAdmission.takeIf { candidate === source })"))
         assertTrue(row.contains("if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick,"))
         assertTrue(row.contains("serverStartMs = requestedServerStart(manualPick, false, startPositionOverrideMs)"))
         val hero = vm.substringAfter("private fun playBest(").substringBefore("private suspend fun resolveBestViaFailover(")
+        assertTrue(hero.contains("selectedProviderPlay(best.takeIf { (userPlay || delayedPlay != null) && repo is NativeCatalogRepository && !isLivePlayback() }) {"))
         assertTrue(hero.contains("userPlay: Boolean = false"))
         assertTrue(hero.contains("providerPlayAdmission(userPlay || delayedPlay != null, actionOwner)"))
         assertTrue(hero.contains("canPublishPlaybackResolve(resolveLease) && (userPlay || delayedPlay?.invoke() == true)"))

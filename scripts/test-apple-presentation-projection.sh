@@ -39,8 +39,11 @@ if (assigned < 0 || publication.indexOf('homeProfilePublished.send(projection)')
 // RailItem exposes the offline download target; this fixture never opens a download, so a
 // runner-local inert stand-in keeps the shared models and downloads store out of the compile.
 const offlineTargetStub = 'struct DownloadedContinueWatchingTarget { init?(libraryID: String, type: String, cardVideoID: String?, resumeSeconds: Double?, progress: Double, isUpNext: Bool) { return nil } }';
+// CoreLink uses the production credit decoder. Only the Home cache fixture already defines CoreMetaItem.
+const credit = block(models, 'struct Credit: Equatable, Sendable {');
 const declarations = ['struct CoreCWItem:', 'struct CoreLibState:', 'struct CoreMeta:', 'struct CoreLink:']
   .map(start => block(models, start));
+declarations.push(`enum CoreMetaItem { ${credit} }`);
 declarations.push(block(read('app/SourcesShared/ProfileSync.swift'), 'struct WatchEntry:'));
 declarations.push(block(root, 'struct RailItem:'));
 declarations.push(block(core, 'final class CoreSearchPublicationFence:'));
@@ -67,6 +70,7 @@ struct ProductionHomeProjection {
 }
 `);
 const cacheDeclarations = ['struct CoreMeta:', 'struct CoreLink:'].map(start => block(models, start));
+cacheDeclarations.push(`extension CoreMetaItem { ${credit} }`);
 cacheDeclarations.push(block(read('app/SourcesShared/ProfileSync.swift'), 'struct WatchEntry:'));
 cacheDeclarations.push(block(root, 'struct RailItem:'));
 for (const start of ['private struct iOSCWProducerProvenance:', 'private struct iOSCWRenderSnapshot',

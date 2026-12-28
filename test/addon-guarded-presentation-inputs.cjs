@@ -76,8 +76,9 @@ function guardedPublication(core,cases,receipts=[]) {
         .replace(finalVeto,'// NEGATIVE CONTROL ONLY: post-willChange final-store veto removed.');
     const types=['struct StreamAddonState:','private struct StreamAddonStatusRow:',
         'private struct StreamAddonStatusProjection:'].map(get);
+    const historical=core.includes('private static func streamAddonStatusProjection(data: Data,');
     const members=['private static func metaDetailsNeedsRepublish(','private static func metaDetailsStreamsChanged(',
-        'private static func currentReadyStreamCount(','private static func libraryMetaDetailsUpdate(',
+        ...(historical?['private static func currentReadyStreamCount(']:[]),'private static func libraryMetaDetailsUpdate(',
         'private static func nativeMetadataNavigationIsValid(',
         'private static func streamAddonStatusProjection(','private static func describeResourceError(',
         core.includes('private static func streamSetsEqual(')?'private static func streamSetsEqual(':'private static func streamSetSignature(',
@@ -108,7 +109,13 @@ function guardedPublication(core,cases,receipts=[]) {
     // receipt/Facade/Session/task/phase admission, decoder scheduling or indexer.
     func needs(_ next:CoreMetaDetails?)->Bool { Self.metaDetailsNeedsRepublish(current:metaDetails,next:next) }
     func streamsChange(_ next:CoreMetaDetails?)->Bool { Self.metaDetailsStreamsChanged(current:metaDetails,next:next) }
-    func readyCount(_ group:[String:Any])->Int? { Self.currentReadyStreamCount(group) }
+    func readyCount(_ group:[String:Any])->Int? {
+        let probe=AddonPublicationProbe()
+        guard let data=try? JSONSerialization.data(withJSONObject:["metaItems":[], "streams":[group]]),
+              (try? probe.acceptData(data)) != nil, let row=probe.streamAddonStates().first,
+              !row.loading, row.error == nil else { return nil }
+        return row.ready
+    }
     func groups(streamID:String?=nil)->[CoreStreamSourceGroup] {
         guard let metaDetails else { return [] }
         return assembleStreamGroups(metaDetails,streamId:streamID)
@@ -127,7 +134,7 @@ function guardedPublication(core,cases,receipts=[]) {
     }
     func acceptData(_ data:Data) throws {
         let details=try JSONDecoder().decode(CoreMetaDetails?.self,from:data)
-        let status=try Self.streamAddonStatusProjection(data:data,details:details)
+        let status=try Self.streamAddonStatusProjection(${historical?'data:data':'value:try JSONDecoder().decode(VortxJSON.self,from:data)'},details:details)
         let changed=Self.metaDetailsNeedsRepublish(current:metaDetails,next:details)
         guard metadataPresentation.commitFrame(details:details,status:status,
             expectedProposal:metadataPresentation.proposal.metadata,isCurrent:{true},

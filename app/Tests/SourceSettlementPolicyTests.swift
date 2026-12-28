@@ -9,7 +9,23 @@ import Foundation
 
 @main
 enum SourceSettlementPolicyTests {
-    static func main() {
+    @MainActor static func main() async {
+        // The store can retain just a renewable service/hash after expiring a link,
+        // without an offset or a release hint. Only a matching episode can renew it.
+        func savedSourcePreempts(_ episode: String? = nil, service: String? = "torbox",
+                                 hash: String? = "abc", url: String = "", blockedTorrent: Bool = false) -> Bool {
+            SourceSettlementPolicy.savedSourceMayOverrideWatch(
+                service: service, infoHash: hash, url: url, blockedTorrent: blockedTorrent,
+                savedVideoID: "s:1:1", episodeID: episode)
+        }
+        expect(savedSourcePreempts(), "a movie's saved service and hash preempt a partial Watch result")
+        expect(savedSourcePreempts("s:1:1"), "a renewable source can override this episode's displayed row")
+        expect(!savedSourcePreempts("s:1:2"), "a different episode cannot renew the saved source")
+        expect(!savedSourcePreempts(service: nil) && !savedSourcePreempts(hash: ""),
+               "a direct source without a saved service or hash leaves Watch available")
+        expect(!savedSourcePreempts(url: "file:///example.mkv") && !savedSourcePreempts(blockedTorrent: true),
+               "a local download and a disabled torrent cannot trigger the saved-source resolver")
+        expect(savedSourcePreempts(service: ""), "even an empty service slot enters the tvOS renewal branch")
         var queries = 0
         let wait: (Bool, Bool) -> String? = { _, _ in queries += 1; return "wait" }
         expect(SourceSettlementPolicy.decide(raw: .pending, auxiliary: [], deadlineExpired: false,
@@ -120,7 +136,53 @@ enum SourceSettlementPolicyTests {
         )
         undispatchedLoadTests()
         redispatchBudgetTests()
+        await selectionUpdateTests()
         print("ALL PASS")
+    }
+
+    @MainActor private static func selectionUpdateTests() async {
+        let updates = SourceSelectionUpdates()
+        let observer = updates.observe()
+        var iterator = observer.makeAsyncIterator()
+        let initial: Void? = await iterator.next()
+        expect(initial != nil, "an already-ready selection is checked immediately")
+        updates.published()
+        updates.published()
+        let latest: Void? = await iterator.next()
+        expect(latest != nil, "updates during a selection check retain the latest rank")
+
+        // The first provider is playable. A second, preferred provider has not yet returned.
+        // Release it only after the automatic consumer has seen the partial generation.
+        var evaluations = 0
+        var peer: SourceContributorSettlement = .pending
+        let automatic = Task { @MainActor in
+            for await _ in updates.observe() {
+                evaluations += 1
+                let decision = SourceSettlementPolicy.decide(raw: .terminal, auxiliary: [peer], deadlineExpired: false)
+                if decision.isSettled { return peer == .terminal ? "preferred" : "fast" }
+            }
+            return "timed out"
+        }
+        while evaluations == 0 { await Task.yield() }
+        expect(evaluations == 1, "partial publication keeps the preferred peer in contention")
+        peer = .terminal
+        updates.published()
+        let chosen = await automatic.value
+        expect(chosen == "preferred" && evaluations == 2, "one final publication wakes automatic selection without polling")
+
+        let waiting = updates.observe()
+        let cancelled = Task { @MainActor in
+            for await _ in waiting where !Task.isCancelled { return true }
+            return false
+        }
+        cancelled.cancel()
+        updates.published()
+        let fired = await cancelled.value
+        expect(!fired, "cancellation stops an outstanding Watch before a late reply")
+        let expired = updates.observe(timeout: .zero)
+        var count = 0
+        for await _ in expired { count += 1 }
+        expect(count == 1, "a timeout ends observation without granting another selection")
     }
 
     /// The 13:07 episode page: the page asked for this episode, native admission never accepted the Load,

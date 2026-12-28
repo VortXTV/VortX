@@ -79,6 +79,7 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
     private var listener: NWListener?
     private(set) var port: UInt16 = 0
     private let stateLock = NSLock()
+    private var masterWaiters: [ObjectIdentifier: DispatchSemaphore] = [:]
     private var invalidated = false
     private var listenerRetired = false
     private var connections: [ObjectIdentifier: NWConnection] = [:]
@@ -884,6 +885,14 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
 
     private func producerDidPublish(_ segment: VortXHLSSegment) {
         refreshProducerLeadGate(producedReceipt: segment)
+        wakeMasterWaiters()
+    }
+
+    private func wakeMasterWaiters() {
+        stateLock.lock(); defer { stateLock.unlock() }
+        guard !masterWaiters.isEmpty else { return }
+        for waiter in masterWaiters.values { waiter.signal() }
+        masterWaiters.removeAll()
     }
 
     /// Stop everything: the remux thread, the listener, and every open connection. Idempotent.
@@ -895,6 +904,7 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
         connections.removeAll()
         stateLock.unlock()
         guard !already else { return }
+        wakeMasterWaiters()
         deadlineLock.lock()
         mountDeadline.cancel()
         let deadlineWork = mountDeadlineWorkItem
@@ -1152,13 +1162,21 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
     /// but no stage can reset or extend the absolute 30-second deadline. The hard edge never performs a final
     /// probe after expiry, so playlist publication cannot race a timeout that already won.
     private func waitForMount<T>(maximumStageSeconds: TimeInterval? = nil,
+                                 wakeOnSegment: Bool = false,
                                  _ probe: () -> T?) -> T? {
         let started = ProcessInfo.processInfo.systemUptime
         let stageDeadline = maximumStageSeconds.flatMap { maximum -> TimeInterval? in
             guard maximum.isFinite, maximum > 0 else { return nil }
             return started + maximum
         }
+        let waiter = wakeOnSegment && !retainsFullTimeline ? DispatchSemaphore(value: 0) : nil
+        var retry: DispatchTime?
+        defer {
+            if let waiter { stateLock.withLock { masterWaiters[ObjectIdentifier(waiter)] = nil } }
+        }
         while true {
+            // Arm before probing. A publication during the probe leaves one wake credit for this request.
+            if let waiter { stateLock.withLock { masterWaiters[ObjectIdentifier(waiter)] = waiter } }
             let now = ProcessInfo.processInfo.systemUptime
             let remaining = remainingMountBudget(now: now)
             guard remaining > 0, !isInvalidated else { return nil }
@@ -1169,7 +1187,15 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
                 return gateMountProbe(value)
             }
             let stageRemaining = stageDeadline.map { max(0, $0 - now) } ?? .infinity
-            Thread.sleep(forTimeInterval: min(0.1, remaining, stageRemaining))
+            if let waiter {
+                // Audio may register after the video callback. An early wake must keep the original retry.
+                let elapsed = ProcessInfo.processInfo.systemUptime - now
+                let delay = min(0.1, max(0, min(remaining, stageRemaining) - elapsed))
+                let due = retry ?? .now() + delay
+                retry = waiter.wait(timeout: due) == .success ? due : nil
+            } else {
+                Thread.sleep(forTimeInterval: min(0.1, remaining, stageRemaining))
+            }
         }
     }
 
@@ -1394,7 +1420,7 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
                 featureSnapshot = stream.hlsWindowSnapshot()
             }
         }
-        guard let publication = waitForMount({
+        guard let publication = waitForMount(wakeOnSegment: true, {
             self.prepareMasterPublication()
         }) else {
             // Root-cause report section 3: distinguish a producer that has already given up (410, typed) from

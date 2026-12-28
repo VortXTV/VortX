@@ -1,9 +1,7 @@
 import Foundation
 
-/// The exact stream each title last played, per profile, so Continue Watching can
-/// resume the same link directly instead of routing through the detail page and
-/// re-resolving sources. Links can expire (debrid URLs are time-limited); the
-/// player's existing load-failure overlay is the fallback when one has.
+/// Per-profile release hints and a short, process-only window for exact continuation.
+/// Playback offsets belong to watch history and survive a lost or expired request.
 @MainActor
 enum LastStreamStore {
     struct Entry: Codable, Equatable {
@@ -22,26 +20,85 @@ enum LastStreamStore {
         var bingeGroup: String? = nil
         var torrent: Bool? = nil
         var savedAt: Date
-        /// HTTP headers the stream's add-on requires; without them a direct resume of a
-        /// header-gated stream is rejected by its CDN. Optional, so old entries decode.
+        /// Live only. A native renewal uses the current account and the same file reference.
         var headers: [String: String]? = nil
-        /// Debrid provenance of a NATIVELY-resolved link (via the user's own key), so a Continue-Watching
-        /// resume can regenerate a FRESH link straight from the provider when the stored one has expired,
-        /// skipping the slow full add-on re-resolve. All optional so old entries decode and a non-debrid
-        /// (torrent / plain-direct) resume path is unchanged. Same privacy class as `url`: a device-local,
-        /// per-profile playback hint. NEVER written into `libraryItem` or any account-parsed doc.
         var debridService: String? = nil
         var debridOrigin: String? = nil
         var infoHash: String? = nil
         var debridFileId: Int? = nil
         var debridTorrentId: Int? = nil
         var fileIdx: Int? = nil
-        /// When the stored `url` was minted, so a resume can decide it's likely fresh vs. worth reresolving.
         var linkSavedAt: Date? = nil
+        /// True is verified direct media. A present, rejected row records false in memory.
+        /// A missing row (nil) can only retain an exact approval at presentation time.
+        var approvedPublicFile: Bool? = nil
+
+        var canRenew: Bool { debridService?.isEmpty == false && infoHash?.isEmpty == false }
     }
 
-    /// Every saved value of this store sits under this prefix: `<prefix><profile id>`, plus the kept-aside
-    /// copy of an undecodable blob under the same key with a suffix. `DevicePlaybackMemory` purges by it.
+    /// A malformed entry must not discard the other episodes in an otherwise readable dictionary.
+    private struct SavedEntry: Decodable {
+        let value: Entry?
+        init(from decoder: Decoder) { value = try? Entry(from: decoder) }
+    }
+
+    /// Keep human release/language hints, never an embedded request or a header value.
+    private static func hint(_ raw: String?) -> String? {
+        guard let raw, raw.utf8.count <= 2048,
+              raw.range(of: #"(?i)://|%3a%2f|(?:bearer|basic)\s+|(?:token|auth(?:orization)?|key|cookie|signature|password|credential)\s*[:=]"#,
+                        options: .regularExpression) == nil else { return nil }
+        return raw
+    }
+
+    /// The caller must also prove a public direct file from the actual source row.
+    /// Reject opaque paths, query authentication and expiring redirects even with that proof.
+    private static func plainMediaFile(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", url.port == nil || url.port == 443,
+              let host = url.host?.lowercased(), host.contains("."), !host.hasSuffix(".lan"),
+              !host.hasSuffix(".home.arpa"), host != "home.arpa", ReceiverURLPolicy.permits(url),
+              url.query == nil, !url.absoluteString.contains("%") else { return false }
+        return url.path.range(
+            of: #"(?i)^/(?:videos?/|media/|movies?/|public/)?[a-z0-9][a-z0-9_.-]{0,95}\.(mp4|m4v|mov|mkv|webm)$"#,
+            options: .regularExpression) != nil &&
+            url.path.range(of: #"(?i)token|sign(?:ed|ature)|secret|credential|[a-z0-9]{24,}"#,
+                           options: .regularExpression) == nil
+    }
+
+    private static func durable(_ input: Entry) -> Entry {
+        var value = input
+        value.url = ""
+        value.headers = nil
+        value.linkSavedAt = nil
+        value.approvedPublicFile = nil
+        if input.headers?.isEmpty != false, input.debridService == nil, input.debridOrigin == nil,
+           input.torrent != true, input.infoHash == nil, let url = URL(string: input.url) {
+            if url.isFileURL, (url.host ?? "").isEmpty, url.user == nil, url.password == nil,
+               url.query == nil, url.fragment == nil {
+                // The downloads index still checks the exact managed copy and its owner on every play.
+                value.url = input.url
+            } else if input.approvedPublicFile == true, input.debridFileId == nil, input.debridTorrentId == nil,
+                      input.fileIdx == nil, input.linkSavedAt == nil, plainMediaFile(url) {
+                value.url = input.url
+                value.approvedPublicFile = true
+            }
+        }
+        value.title = hint(input.title) ?? hint(input.name) ?? ""
+        value.name = hint(input.name) ?? ""
+        value.poster = hint(input.poster)
+        value.qualityText = hint(input.qualityText)
+        value.bingeGroup = hint(input.bingeGroup)
+        value.type = hint(input.type) ?? ""
+        value.debridService = hint(input.debridService)
+        // Never promote an invalid installed-service slot to the standalone, unrestricted nil case.
+        if let slot = input.debridOrigin, slot.range(of: #"^vortx\.addonServices\.[a-f0-9]{64}$"#,
+                                                  options: .regularExpression) == nil { value.debridOrigin = "" }
+        if let hash = input.infoHash, hash.range(of: #"(?i)^[a-f0-9]{40}$"#, options: .regularExpression) == nil {
+            value.infoHash = nil
+        }
+        return value
+    }
+
+    /// The profile blob and its one-time, request-free failure marker share this deletion boundary.
     static let keyPrefix = "stremiox.lastStream."
     private static func key(_ profileID: UUID) -> String { keyPrefix + profileID.uuidString }
 
@@ -49,62 +106,88 @@ enum LastStreamStore {
     /// Watching cards' render path, and decoding the JSON dict per card per render
     /// was measurable jank on device.
     private static var cache: [UUID: [String: Entry]] = [:]
+    private static var currentRequests: [UUID: [String: @MainActor () -> Bool]] = [:]
+
+    private static func persist(_ entries: [String: Entry], profileID: UUID) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        guard let clean = try? encoder.encode(entries) else { return }
+        let defaults = UserDefaults.standard
+        if clean != defaults.data(forKey: key(profileID)) {
+            defaults.set(clean, forKey: key(profileID))
+        }
+    }
 
     private static func load(_ profileID: UUID) -> [String: Entry] {
         if let cached = cache[profileID] { return cached }
+        let defaults = UserDefaults.standard
+        let markerKey = key(profileID) + ".undecodable"
+        let marker = Data("decode-failure".utf8)
+        if let previous = defaults.data(forKey: markerKey), previous != marker {
+            defaults.set(marker, forKey: markerKey)
+        }
         var dict: [String: Entry] = [:]
-        if let data = UserDefaults.standard.data(forKey: key(profileID)) {
-            if let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) {
-                dict = decoded
-            } else {
-                quarantineUndecodableBlob(data, profileID: profileID)
+        if let data = defaults.data(forKey: key(profileID)) {
+            let decoded = try? JSONDecoder().decode([String: SavedEntry].self, from: data)
+            for (id, saved) in decoded ?? [:] {
+                guard let entry = saved.value, hint(id) != nil, hint(entry.videoId) != nil else { continue }
+                dict[id] = durable(entry)
             }
+            if decoded?.count != dict.count, defaults.data(forKey: markerKey) == nil {
+                defaults.set(marker, forKey: markerKey)
+                DiagnosticsLog.log("app", "last stream store did not decode completely")
+            }
+            // Rewrite legacy fields and raw quarantine data before any subsequent playback or write.
+            persist(dict, profileID: profileID)
         }
         cache[profileID] = dict
         return dict
     }
 
-    /// A blob that does not decode leaves the in-memory view empty, and the very next `record()` ENCODES
-    /// that empty dictionary straight back over it: one unreadable byte silently discards every remembered
-    /// resume stream (up to the per-profile cap) with nothing left to recover from. Copy the raw bytes aside
-    /// ONCE, before any write can land, so a later migration or a support export still has them.
-    ///
-    /// Fail-open by construction: the session still runs on the empty view (a missing entry costs the slow
-    /// re-resolve resume the player already falls back to, never playback), and a copy that cannot be
-    /// written changes nothing. One-time per profile - a second failure must not overwrite the first,
-    /// still-original copy with post-wipe bytes. The log line carries no library id, url, or profile id,
-    /// only that it happened and how big it was.
-    private static func quarantineUndecodableBlob(_ data: Data, profileID: UUID) {
-        let quarantineKey = key(profileID) + ".undecodable"
-        guard UserDefaults.standard.data(forKey: quarantineKey) == nil else { return }
-        UserDefaults.standard.set(data, forKey: quarantineKey)
-        DiagnosticsLog.log("app", "last stream store did not decode; \(data.count) raw bytes kept aside before rewrite")
-    }
-
     static func entry(for libraryId: String, profileID: UUID?) -> Entry? {
-        guard let profileID else { return nil }
-        return load(profileID)[libraryId]
+        guard let profileID, let entry = load(profileID)[libraryId] else { return nil }
+        guard let isCurrent = currentRequests[profileID]?[libraryId] else { return entry }
+        let age = Date().timeIntervalSince(entry.linkSavedAt ?? entry.savedAt)
+        if age < 0 || age >= 20 * 60 || !isCurrent() {
+            currentRequests[profileID]?[libraryId] = nil
+            let checked = durable(entry)
+            cache[profileID]?[libraryId] = checked
+            return checked
+        }
+        return entry
     }
 
-    static func record(libraryId: String, entry: Entry, profileID: UUID?) {
-        guard let profileID else { return }
+    static func record(libraryId: String, entry: Entry, profileID: UUID?,
+                       isCurrent: @escaping @MainActor () -> Bool = { true }) {
+        guard let profileID, hint(libraryId) != nil, hint(entry.videoId) != nil else { return }
         var dict = load(profileID)
+        var entry = entry
+        // A resumed movie can present before the source list loads. Only the same durable file
+        // in this profile and library slot can supply missing proof. Recheck both transports.
+        if entry.approvedPublicFile == nil, let prior = dict[libraryId], prior.approvedPublicFile == true,
+           prior.savedAt <= entry.savedAt, prior.videoId == entry.videoId, prior.type == entry.type,
+           prior.title == entry.title, prior.name == entry.name, prior.season == entry.season,
+           prior.episode == entry.episode, prior.url == entry.url, durable(prior).approvedPublicFile == true {
+            var candidate = entry
+            candidate.approvedPublicFile = true
+            entry.approvedPublicFile = durable(candidate).approvedPublicFile
+        }
         dict[libraryId] = entry
         if dict.count > 60 {   // cap per profile, oldest out
             dict = Dictionary(uniqueKeysWithValues:
                 dict.sorted { $0.value.savedAt > $1.value.savedAt }.prefix(50).map { ($0.key, $0.value) })
         }
+        currentRequests[profileID, default: [:]][libraryId] = isCurrent
+        currentRequests[profileID] = currentRequests[profileID]?.filter { dict[$0.key] != nil }
         cache[profileID] = dict
-        if let data = try? JSONEncoder().encode(dict) {
-            UserDefaults.standard.set(data, forKey: key(profileID))
-        }
+        persist(dict.mapValues(durable), profileID: profileID)
     }
 
-    /// Drop the in-memory cache so the next `entry()`/`load()` re-reads UserDefaults. A VortX-account
-    /// sync writes the restored streams straight into UserDefaults behind this cache (SettingsBackup.restore),
-    /// so without this a synced Continue-Watching link stays invisible until relaunch and the resume falls
-    /// back to re-resolving (and could grab the wrong source). Called from VortXSyncManager.syncDown.
-    static func invalidateCache() { cache.removeAll() }
+    /// Account transitions and profile deletion also retire any in-memory requests.
+    static func invalidateCache() {
+        currentRequests.removeAll()
+        cache.removeAll()
+    }
 
     private static var loggedResume: Set<String> = []
     /// Trace one Continue-Watching direct-resume decision per (title, outcome) per launch into the
@@ -115,6 +198,7 @@ enum LastStreamStore {
     /// Deduped because tvOS computes directResume in the card render path (per card, per render),
     /// which would otherwise flood the 512KB log and rotate the useful lines away.
     static func logResume(_ outcome: String, libraryId: String, profileID: UUID?) {
+        let outcome = String(outcome.prefix { $0.isLetter })
         guard loggedResume.insert("\(outcome):\(libraryId)").inserted else { return }
         var detail = ""
         if outcome == "noEntry", let profileID {

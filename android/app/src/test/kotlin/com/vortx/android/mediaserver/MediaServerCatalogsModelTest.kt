@@ -383,6 +383,43 @@ class MediaServerCatalogsModelTest {
             }.build()
     }
 
+    @Test fun recentPagesBoundDecodedBytesWithoutLosingAHealthySiblingOrBorrowingStaleRows() = runBlocking {
+        for (kind in MediaServerKind.entries) {
+            val fixture = HomeFixture(kind)
+            val calls = MediaServerHttp.client.newBuilder().addInterceptor { chain ->
+                fixture.opens.incrementAndGet()
+                val movie = chain.request().url.query?.contains("IncludeItemTypes=Movie") == true
+                val type = if (movie) "Movie" else "Series"
+                val card = if (kind == MediaServerKind.PLEX)
+                    """{"MediaContainer":{"Metadata":[{"type":"movie","guid":"imdb://tt1"}]}}"""
+                else """[{"Type":"$type","ProviderIds":{"Imdb":"tt1"}}]"""
+                val size = if (movie || kind == MediaServerKind.PLEX) 1_048_577 else 1_048_576
+                val data = okio.Buffer().writeUtf8(card.padEnd(size))
+                val body = object : okhttp3.ResponseBody() {
+                    override fun contentType(): okhttp3.MediaType? = null
+                    override fun contentLength() = -1L
+                    override fun source() = data
+                }
+                Response.Builder().code(200).message("fixture").request(chain.request())
+                    .protocol(Protocol.HTTP_1_1).body(body).build()
+            }.build()
+            if (kind == MediaServerKind.PLEX) {
+                val result = RepositoryMediaServerCatalogSource.fetchPlex(
+                    fixture.config, MediaType.MOVIE, fixture.grant.http(calls), "fixture")
+                assertTrue(result.isFailure)
+                assertEquals(1, fixture.opens.get())
+            } else {
+                val result = RepositoryMediaServerCatalogSource.fetchServer(
+                    fixture.grant, calls, postersAllowed = { false })
+                assertFalse(result.complete)
+                assertTrue(result.transientIds.isEmpty())
+                assertEquals(MediaType.SERIES, result.rails.single().items.single().type)
+                assertEquals(2, fixture.opens.get())
+            }
+            assertFalse(fixture.refusal.isCompleted)
+        }
+    }
+
     @Test fun refusalRetiresHomeBeforeSiblingCompletesEvenIfRefreshIsCancelled() = runBlocking {
         for (status in listOf(401, 403)) {
             val fixture = HomeFixture()

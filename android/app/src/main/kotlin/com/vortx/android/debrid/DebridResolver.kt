@@ -268,7 +268,8 @@ internal class DebridResolver(
         object WaitStopped : DebridException("stopped waiting for TorBox; the job carries on")
         /** The viewer stopped waiting before the wait reached TorBox, so nothing is said about a TorBox job. */
         object WaitStoppedBeforeJob : DebridException("stopped waiting before TorBox was asked")
-        class Provider(val detail: String, cause: Throwable? = null) : DebridException("provider error: $detail", cause)
+        class Provider(val detail: String, cause: Throwable? = null, val retryAfterMs: Long? = null) :
+            DebridException("provider error: $detail", cause)
     }
 
     /// One file inside a debrid torrent. [id] is the provider's file id used to request the stream link.
@@ -1445,7 +1446,9 @@ internal class DebridResolver(
                 throw cancel
             } catch (error: Exception) {
                 looks++
-                if (!isBlip(error)) throw error
+                // A provider-specified pause applies even while we are waiting on an existing job.
+                // Let the owner record it without discarding the job or polling through the pause.
+                if ((error as? DebridException.Provider)?.retryAfterMs != null || !isBlip(error)) throw error
                 // However many looks go unanswered, the wait rides them out for its offline grace, then stops looking
                 // and keeps the job: the next play continues it.
                 val since = offlineSince ?: System.nanoTime().also { offlineSince = it }
@@ -2018,7 +2021,10 @@ internal class DebridResolver(
             throw cancel
         } catch (error: Exception) {
             if (error !== DebridException.OwnerChanged && !isHealthyWork(error)) {
-                ProviderCircuitBreaker.shared.recordFailure(provider, sourceId, phase, breakerReason(error))
+                ProviderCircuitBreaker.shared.recordFailure(
+                    provider, sourceId, phase, breakerReason(error),
+                    retryAfterMs = (error as? DebridException.Provider)?.retryAfterMs,
+                )
             }
             throw error
         }
@@ -2118,7 +2124,7 @@ internal class DebridResolver(
             return sendCancellable(conn::disconnect, beforeDispatch) {
                 if (bytes != null) conn.outputStream.use { it.write(bytes) }
                 if (!empty) execute(conn) else try {
-                    requireSuccess(conn.responseCodeSafe())
+                    requireSuccess(conn.responseCodeSafe()) { conn.getHeaderField("Retry-After") }
                     JSONObject()
                 } finally { conn.disconnect() }
             }
@@ -2130,7 +2136,7 @@ internal class DebridResolver(
         return sendCancellable(call::cancel, beforeDispatch) {
             try {
                 call.execute().use { response ->
-                    requireSuccess(response.code)
+                    requireSuccess(response.code) { response.header("Retry-After") }
                     if (empty) JSONObject() else JSONObject(
                         ProviderInventory.body(response.body.contentLength()) { response.body.byteStream() })
                 }
@@ -2142,9 +2148,12 @@ internal class DebridResolver(
         }
     }
 
-    private fun requireSuccess(code: Int) {
+    private inline fun requireSuccess(code: Int, retryAfter: () -> String?) {
         if (code == 401 || code == 403) throw DebridException.InvalidKey
-        if (code !in 200..299) throw DebridException.Provider("HTTP $code")
+        if (code !in 200..299) {
+            val delay = if (code == 429 || code == 503) ProviderCircuitBreaker.retryAfterMillis(retryAfter()) else null
+            throw DebridException.Provider("HTTP $code", retryAfterMs = delay)
+        }
     }
 
     private suspend fun postForm(urlString: String, bearer: String, fields: Map<String, String>) =
@@ -2191,7 +2200,7 @@ internal class DebridResolver(
     /// Decode only a bounded success response. The finally block closes failed connections too.
     private fun execute(conn: HttpURLConnection): JSONObject {
         try {
-            requireSuccess(conn.responseCodeSafe())
+            requireSuccess(conn.responseCodeSafe()) { conn.getHeaderField("Retry-After") }
             val text = ProviderInventory.body(conn.contentLengthLong) { conn.inputStream }
             return runCatching { JSONObject(text) }.getOrElse {
                 throw DebridException.Provider("decode: ${it.message}")
@@ -2214,7 +2223,7 @@ internal class DebridResolver(
     private fun executeArray(conn: HttpURLConnection): Pair<JSONArray, Int?> {
         try {
             val code = conn.responseCodeSafe()
-            requireSuccess(code)
+            requireSuccess(code) { conn.getHeaderField("Retry-After") }
             val total = conn.getHeaderField("X-Total-Count")?.trim()?.toIntOrNull()
             if (code == 204) return JSONArray() to total
             val text = ProviderInventory.body(conn.contentLengthLong) { conn.inputStream }

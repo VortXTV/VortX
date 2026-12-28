@@ -1,12 +1,6 @@
 // Fixture-driven executable proof for the community JavaScript add-on contract.
 //
-//   xcrun swiftc -framework JavaScriptCore -strict-concurrency=complete -warnings-as-errors \
-//     -o /tmp/community-js-provider-proof \
-//     app/SourcesShared/JSProviders/JSProviderURLPolicy.swift \
-//     app/SourcesShared/JSProviders/JSProviderManifest.swift \
-//     app/SourcesShared/JSProviders/JSProviderStreamMapping.swift \
-//     app/SourcesShared/JSProviders/JSProviderRuntime.swift \
-//     app/Tests/CommunityJSProviderFunctionalProofTests.swift && /tmp/community-js-provider-proof
+//   bash scripts/test-community-js-providers.sh
 //
 // This uses a local, non-network fixture manifest and CommonJS provider. It proves that a strict manifest
 // entry can produce a provider result, preserve required playback headers, map into the app's source shape,
@@ -89,6 +83,11 @@ struct CommunityJSProviderFunctionalProofTests {
         module.exports = {
           getStreams: function (tmdbId, mediaType, season, episode) {
             if (tmdbId !== '42' || mediaType !== 'movie' || season !== null || episode !== null) { return []; }
+            const parser = require('cheerio');
+            if (parser !== require('react-native-cheerio') || parser !== require('cheerio-without-node-native')) return [];
+            const doc = parser.load('<section><b>M&aacute;laga</b><i>Other</i></section>');
+            if (doc('section > b').text() !== 'Málaga') return [];
+            if (require('crypto-js').enc.Utf8.parse('abc').toString() !== '616263') return [];
             return [{
               name: 'Fixture', title: 'Fixture Movie 1080p', quality: '1080p',
               url: 'https://media.example.test/movie.m3u8',
@@ -98,32 +97,23 @@ struct CommunityJSProviderFunctionalProofTests {
           }
         };
         """
-        let testBootstrap = JSProviderRuntime.Bootstrap(cryptoJS: "", cheerio: "", preamble: """
-        globalThis.__vortx_run = function(code, paramsJSON) {
-          var params = JSON.parse(paramsJSON);
-          var module = { exports: {} }; var exports = module.exports;
-          (new Function('module', 'exports', 'params', code))(module, exports, params);
-          var result = (typeof module.exports.getStreams === 'function') ? module.exports.getStreams(params.tmdbId, params.mediaType, params.season, params.episode) : [];
-          Promise.resolve(result).then(function(value) { __vortx_native_complete(JSON.stringify(value)); });
-        };
-        """)
         let invocation = JSProviderRuntime.Invocation(providerID: entry.id, code: providerCode, tmdbId: "42",
                                                       mediaType: "movie", season: nil, episode: nil, settingsJSON: "{}")
-        let runtimeResult = await JSProviderRuntime.shared.getStreams(invocation, timeout: 1, bootstrapOverride: testBootstrap)
+        let runtimeResult = await JSProviderRuntime.shared.getStreams(invocation, timeout: 1)
         let raw: [[String: Any]]
         if case let .success(value) = runtimeResult { raw = value } else { raw = [] }
         expect(raw.count == 1, "bounded native runtime executes the CommonJS fixture")
 
         let loop = JSProviderRuntime.Invocation(providerID: "loop", code: "module.exports.getStreams=function(){ while(true){} };",
                                                 tmdbId: "42", mediaType: "movie", season: nil, episode: nil, settingsJSON: "{}")
-        let loopResult = await JSProviderRuntime.shared.getStreams(loop, timeout: 0.05, bootstrapOverride: testBootstrap)
+        let loopResult = await JSProviderRuntime.shared.getStreams(loop, timeout: 0.05)
         if case .failure(.timedOut) = loopResult {} else { failures.append("native interrupt terminates a synchronous loop") }
         let heap = JSProviderRuntime.Invocation(providerID: "heap", code: "module.exports.getStreams=function(){ var x=[]; while(true){ x.push(new Array(10000).fill('x')); } };",
                                                 tmdbId: "42", mediaType: "movie", season: nil, episode: nil, settingsJSON: "{}")
-        let heapResult = await JSProviderRuntime.shared.getStreams(heap, timeout: 1, bootstrapOverride: testBootstrap)
+        let heapResult = await JSProviderRuntime.shared.getStreams(heap, timeout: 1)
         if case .success = heapResult { failures.append("native heap limit rejects unbounded allocation") }
         let cancellable = Task<Bool, Never> { @MainActor in
-            let result = await JSProviderRuntime.shared.getStreams(loop, timeout: 5, bootstrapOverride: testBootstrap)
+            let result = await JSProviderRuntime.shared.getStreams(loop, timeout: 5)
             if case .failure(.cancelled) = result { return true }
             return false
         }
@@ -136,7 +126,7 @@ struct CommunityJSProviderFunctionalProofTests {
           return [];
         };
         """, tmdbId: "42", mediaType: "movie", season: nil, episode: nil, settingsJSON: "{}")
-        let privateFetchResult = await JSProviderRuntime.shared.getStreams(privateFetch, timeout: 1, bootstrapOverride: testBootstrap)
+        let privateFetchResult = await JSProviderRuntime.shared.getStreams(privateFetch, timeout: 1)
         if case .success = privateFetchResult { failures.append("native fetch refuses private-network targets") }
 
         let installed = JSInstalledProvider(id: entry.id, name: entry.displayName, version: nil,

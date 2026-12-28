@@ -677,6 +677,8 @@ test("missing and mismatched listings cannot imply availability or borrow anothe
   await liveGrid([station("one"), station("two")]);
   const responses = [
     new Response(null, { status: 503 }),
+    Response.json({ meta: { ...channel, videos: [video(0, 12, "Wrong listing")] } },
+      { headers: { "content-range": "bytes 0-99/200" } }),
     ...[{ ...channel, id: "wrong" }, { ...channel, type: "channel" }, channel,
       { ...channel, videos: [{ released: "invalid" }] }, { ...channel, videos: [video(0, 18, "Real listing")] }]
       .map(meta => Response.json({ meta: { videos: [video(0, 12, "Wrong listing")], ...meta,
@@ -686,7 +688,7 @@ test("missing and mismatched listings cannot imply availability or borrow anothe
   const button = guides()[0];
   assert.ok(button);
   button.click();
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 6; i++) {
     await settle();
     assert.equal(requests.length, i + 2);
     assert.doesNotMatch(modal().textContent, /Wrong listing|Watch|Play|Real listing/);

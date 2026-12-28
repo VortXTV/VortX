@@ -160,9 +160,11 @@ struct PGSOCRQueueState: Sendable {
 
     mutating func enqueue(_ item: PGSOCRWorkItem) -> PGSOCRSubmission {
         var dropped: [UInt64] = []
-        guard itemLimit > 0,
+        // In-flight recognition cannot be evicted. Reject impossible work before shedding
+        // any queued subtitle, even when the active request has already timed out.
+        guard itemLimit > (inFlight == nil ? 0 : 1),
               item.byteCount >= 0,
-              item.byteCount <= byteLimit else {
+              item.byteCount <= byteLimit - (inFlight?.byteCount ?? 0) else {
             return PGSOCRSubmission(accepted: false, droppedTokens: [])
         }
         while !queued.isEmpty && !canFit(item) {

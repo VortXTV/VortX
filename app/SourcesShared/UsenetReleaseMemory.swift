@@ -399,7 +399,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
             return
         }
         #endif
-        mutate { state in
+        mutate(now: now) { state in
             guard scoped, let admission = frameAdmissions.removeValue(forKey: mount),
                   admission.key == Self.frameKey(keys: keys, fileIdx: fileIdx),
                   admission.bindings == frameBindings(keys, in: state) else { return }
@@ -427,7 +427,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     /// The release opened: tie its links to the post, and a dead verdict for it no longer holds.
     func recordOpened(nzbURLs: [String], postHash: String?, now: Date = Date(), generation: Int? = nil) {
         learnPost(nzbURLs: nzbURLs, postHash: postHash, generation: generation)
-        mutate(generation: generation) { state in
+        mutate(generation: generation, now: now) { state in
             if scoped && Set(nzbURLs).count != 1 { return }
             let keys = Self.attach(&state, links: nzbURLs.map(Self.linkKey), postHash: postHash, now: now)
             guard !scoped else { return }
@@ -438,7 +438,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     /// Tie the links to the post the engine read, without an outcome of their own.
     func link(nzbURLs: [String], postHash: String, now: Date = Date(), generation: Int? = nil) {
         learnPost(nzbURLs: nzbURLs, postHash: postHash, generation: generation)
-        mutate(generation: generation) { state in
+        mutate(generation: generation, now: now) { state in
             guard !scoped || Set(nzbURLs).count == 1 else { return }
             _ = Self.attach(&state, links: nzbURLs.map(Self.linkKey), postHash: postHash, now: now)
         }
@@ -763,15 +763,17 @@ final class UsenetReleaseMemory: @unchecked Sendable {
 
     private final class DigestCache: @unchecked Sendable {
         private let lock = NSLock()
-        private var keys: [String: String] = [:]
+        // Cache the same bytes we digest. Two canonically equivalent URL paths may be different files.
+        private var keys: [Data: String] = [:]
 
         func key(_ url: String) -> String {
-            if let known = lock.withLock({ keys[url] }) { return known }
-            let digest = SHA256.hash(data: Data(url.utf8))
+            let bytes = Data(url.utf8)
+            if let known = lock.withLock({ keys[bytes] }) { return known }
+            let digest = SHA256.hash(data: bytes)
             let key = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
             lock.withLock {
                 if keys.count >= 4_096 { keys.removeAll(keepingCapacity: true) }
-                keys[url] = key
+                keys[bytes] = key
             }
             return key
         }
@@ -795,7 +797,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     // MARK: Internals
 
     private func record(_ verdict: Verdict, nzbURLs: [String], postHash: String?, now: Date) {
-        mutate { state in
+        mutate(now: now) { state in
             guard !scoped || verdict != .played else { return }
             let keys = Self.attach(&state, links: nzbURLs.map(Self.linkKey), postHash: postHash, now: now)
             for key in keys { state.releases[key] = Record(verdict: verdict, at: now.timeIntervalSince1970) }
@@ -904,12 +906,12 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         return now - record.at < lifetime
     }
 
-    private func mutate(generation: Int? = nil, _ change: (inout State) -> Void) {
+    private func mutate(generation: Int? = nil, now: Date, _ change: (inout State) -> Void) {
         let changed: Bool = lock.withLock {
             if let generation, engine.generation != generation || engine.forgetOwed != nil { return false }
             var next = state
             change(&next)
-            next = Self.pruned(next, now: Date().timeIntervalSince1970)
+            next = Self.pruned(next, now: now.timeIntervalSince1970)
             guard next != state else { return false }
             state = next
             changes &+= 1

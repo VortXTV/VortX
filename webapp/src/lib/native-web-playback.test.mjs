@@ -20,7 +20,7 @@ const mocks = {
     export const streamLookup=(...args)=>{const lookup=real(...args); if(f.backup)lookup.more=f.backup;return lookup;};`,
   "../lib/store": `export const installedUrls=()=>f.providers.map(addon=>addon.transportUrl);
     export const captureProgressAdmission=()=>{const a=f.account;return ()=>a===f.account};
-    export const cwPosition=()=>f.resume; export const cwProgress=()=>0;export const cwResumeId=()=>null;
+    export const cwPosition=()=>f.resume; export const cwProgressForEpisodes=ids=>ids.map(()=>0);export const cwResumeId=()=>null;
     export const inLibrary=()=>false;export const toggleLibrary=()=>{};export const hasNativeAccountProjection=()=>false;
     export const canEditAccountWatchlist=()=>false;export const inAccountWatchlist=()=>false;export const setAccountWatchlist=()=>false;`,
   "../lib/settings": `export const getSettings=()=>({useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en",preferredQuality:0});

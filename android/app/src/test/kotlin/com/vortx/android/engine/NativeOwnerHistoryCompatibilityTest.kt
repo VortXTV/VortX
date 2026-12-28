@@ -246,6 +246,12 @@ class NativeOwnerHistoryCompatibilityTest {
         val watch = OHJson.Obj(OHJson.array(evidence.raw("watches")).single())
         assertEquals("opaque", watch.text("metaId")); assertEquals(1234L, OHJson.integer(watch.raw("positionMs")))
         assertEquals("true", OHJson.utf8(watch.raw("watched"))); assertTrue(authority.checks > 2)
+        for (title in listOf("Interstellar", "[REC] 2")) {
+            val named = source("""[{"_id":"opaque","type":"movie","name":"$title"}]""")
+            val replayed = OHJson.Obj(NativeOwnerHistorySources.replay(archive(named), scope, scope.ownerProfileID, "owner-uid", Authority()))
+            assertEquals(OHJson.sha(named), replayed.text("sourceDocumentSha256"))
+            assertEquals(title, OHJson.Obj(OHJson.array(replayed.obj("library").raw("items")).single()).text("name"))
+        }
     }
     @Test fun removedSourceDoesNotInventMembershipTombstone() {
         val evidence = OHJson.Obj(NativeOwnerHistorySources.replay(archive(source("[{\"_id\":\"saved\",\"type\":\"movie\",\"removed\":true}]")), scope, scope.ownerProfileID, "owner-uid", Authority()))
@@ -258,6 +264,17 @@ class NativeOwnerHistoryCompatibilityTest {
         }
         val authority = Authority().also { it.active = false }
         fails { NativeOwnerHistorySources.replay(archive(source("[]")), scope, scope.ownerProfileID, "owner-uid", authority) }
+        val fixture = Fixture()
+        val candidate = fixture.owner.candidate(fixture.owner.capture(target, fixture.authority), fixture.transaction)
+        try {
+            val host = b("""{"vortx":{"roster":[{"id":"${scope.ownerProfileID}","name":"Independent","isOwner":true}],"library":[{"id":"tt0816692","type":"movie","name":"Interstellar"}]}}""")
+            candidate.replaceHostArchive(mapOf("hostDocument" to host, "excludedCredentialPaths" to b("[]")))
+            candidate.replaceHostArchive(mapOf("hostDocument" to host, "excludedCredentialPaths" to b("""["/token","held:/settings/key"]""")))
+            fails { candidate.replaceHostArchive(mapOf("excludedCredentialPaths" to b("""[{"token":"fixture"}]"""))) }
+            fails { candidate.replaceHostArchive(mapOf("excludedCredentialPaths" to b("""["token"]"""))) }
+            fails { candidate.replaceHostArchive(mapOf("hostDocument" to b("""{"token":"fixture"}"""))) }
+            fails { candidate.replaceHostArchive(mapOf("hostDocument" to host, "legacyImportMaterial" to b("""{"token":"fixture"}"""))) }
+        } finally { assertTrue(candidate.close()); assertTrue(fixture.owner.close()) }
     }
     @Test fun pendingRecordCannotAcquireNewBindingOnUnion() {
         fun local(binding: Int): ByteArray {

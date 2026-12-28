@@ -6,13 +6,17 @@ import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from ".
 
 export type AddonTask = "catalog" | "search" | "stream";
 
+export function affectsAddonOrder(key: string | null): boolean {
+  return !key || key.startsWith("vortx.web.activeProfile.v1") || key === "vortx.web.profiles.v1" ||
+    key.startsWith("vortx.web.addons.v1");
+}
+
 let generation = 0;
 if (typeof window !== "undefined") {
   window.addEventListener?.("vortx:profile-changed", () => generation++);
   window.addEventListener?.("vortx:addons-changed", () => generation++);
   window.addEventListener?.("storage", ({ key }) => {
-    if (!key || key.startsWith("vortx.web.activeProfile.v1") || key === "vortx.web.profiles.v1" ||
-        key.startsWith("vortx.web.addons.v1")) generation++;
+    if (affectsAddonOrder(key)) generation++;
   });
 }
 

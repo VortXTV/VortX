@@ -43,6 +43,86 @@ enum VortxLegacyBootstrapMaterialTests {
         check(!projected.material.isEmpty && retained.isEmpty, "Cold bootstrap accepts a large whole account")
 
         let profile = child.id.uuidString
+        // A played title contributes to the log, context and retained import, in addition
+        // to its library entry. The authenticated baseline is also parsed on its own at boot.
+        let ownerKey = owner.id.uuidString
+        let watches = (0..<9_300).map { i in
+            #"{"metaId":"tt\#(i)","videoId":"tt\#(i)","type":"movie","name":"Movie","poster":null,"positionMs":60000,"durationMs":300000,"lastPlayedAtMs":123,"timesWatched":null,"watched":null,"markedAtMs":null,"resetAtMs":null,"removedAtMs":null}"#
+        }.joined(separator: ",")
+        let baseline = #"{"schemaVersion":1,"roster":[{"id":"\#(ownerKey)","owner":true,"account":{"kind":"local_only"},"addons":"own"}],"addons":{},"libraries":{},"identityLinks":{},"watches":{"\#(ownerKey)":[\#(watches)]}}"#
+        let native = #"{"nativeSync":{"legacyImport":{"baseline":\#(baseline)}}}"#
+        let account = try VortxProfileOverlayWitness.decodeAccountObject(json: Data(native.utf8))
+        check(account["nativeSync"] != nil, "Large typed history is charged to its bounded account allowance")
+        let origins = try VortxLegacyBootstrapMaterial.accountOrigins(Data(baseline.utf8))
+        check(origins.isEmpty, "The detached retained baseline can be read on next launch")
+        let padding = nulls(250_000)
+        let nearLimit = nulls(249_995) // root, two keys and two arrays leave exactly this many ordinary values
+        let withTitle = #"{"library":[{"id":"tt1","type":"movie"}],"future":\#(nearLimit)}"#
+        let admitted = try VortxProfileOverlayWitness.decodeAccountObject(json: Data(withTitle.utf8))
+        check((admitted["library"] as? [Object])?.count == 1, "A real title can coexist with the full ordinary budget")
+        // The native carrier keys episode contexts by video, and movies without a
+        // video ID by title. The envelope and future array consume the ordinary budget.
+        let contextPadding = nulls(249_988)
+        func context(_ key: String, _ row: String) -> String {
+            #"{"nativeSync":{"watches":{"\#(ownerKey)":{"contexts":{"\#(key)":\#(row)}}}},"future":\#(contextPadding)}"#
+        }
+        let movie = #"{"type":"movie","metaId":"tt1","name":"It","durationMs":0,"updatedAt":123}"#
+        let episode = #"{"type":"series","metaId":"tt2","videoId":"tt2:1:2","name":"Interstellar","durationMs":100,"updatedAt":123}"#
+        let explicitMovie = #"{"type":"movie","metaId":"tt1","videoId":"tt3"}"#
+        for (key, row) in [("tt2:1:2", episode), ("tt3", explicitMovie), ("tt1", movie)] {
+            let json = Data(context(key, row).utf8)
+            let account = try? VortxProfileOverlayWitness.decodeAccountObject(json: json)
+            guard let native = account?["nativeSync"] as? Object else {
+                preconditionFailure("Native context did not match its playback key \(key)")
+            }
+            let clean = try VortxNativeBootstrapArchive.credentialFreeDocument(["nativeSync": native])
+            let preserved = try JSONSerialization.jsonObject(with: clean) as? NSDictionary
+            check(preserved?.isEqual(to: ["nativeSync": native]) == true, "Preserve context display names")
+        }
+        let generated = try material(doc(["library": [Self.movie("tt1", position: 12)]]), roster: [owner])
+        guard let history = (generated["watches"] as? [String: [Object]])?[ownerKey]?.first,
+              history["metaId"] as? String == "tt1", history["videoId"] == nil else {
+            preconditionFailure("A played movie can omit its video ID")
+        }
+        let encoded = try JSONSerialization.data(withJSONObject: history)
+        let retainedPadding = nulls(99_993)
+        func retainedWatch(_ row: String) -> Data {
+            Data(#"{"watches":{"\#(ownerKey)":[\#(row)]},"future":\#(retainedPadding)}"#.utf8)
+        }
+        let played = try? VortxProfileOverlayWitness.decodeRetainedBaseline(json: retainedWatch(String(decoding: encoded, as: UTF8.self)))
+        check(played != nil, "The detached baseline recognises a movie with only a title ID")
+        for row in [#"{"type":"series","metaId":"tt1"}"#, #"{"type":"movie","metaId":"tt1","videoId":null}"#] {
+            do {
+                _ = try VortxProfileOverlayWitness.decodeRetainedBaseline(json: retainedWatch(row))
+                preconditionFailure("Only a movie may omit the video ID")
+            } catch VortxProfileOverlayWitness.Failure.malformed {}
+        }
+        let shapeConfusion = [
+            context("tt2", episode),
+            context("tt3", movie),
+            context("tt1", movie.replacingOccurrences(of: "movie", with: "series")),
+            context("tt1", movie.replacingOccurrences(of: "movie", with: "other")),
+            context("tt1", explicitMovie),
+            context("tt1", #"{"type":"movie","metaId":"tt1","videoId":""}"#),
+            context("tt1", #"{"type":"movie","metaId":"tt1","videoId":null}"#),
+            context("tt1", #"{"type":"movie","metaId":"tt1","videoId":" "}"#),
+            context("tt1", #"{"type":"movie","metaId":"tt1","videoId":1}"#),
+            withTitle.replacingOccurrences(of: "movie", with: "unknown"),
+            withTitle.replacingOccurrences(of: "tt1", with: "   "),
+            withTitle.replacingOccurrences(of: "tt1", with: #"tt\u0000"#),
+            withTitle.replacingOccurrences(of: #""movie""#, with: #""movie","foreign":1"#),
+            #"{"library":\#(padding)}"#,
+            #"{"vortx":{"library":[{"id":"tt1","type":"movie","extra":\#(padding)}]}}"#,
+            #"{"nativeSync":{"watches":{"\#(ownerKey)":{"log":{"tt1":{"resume_ms":1,"extra":\#(padding)}}}}}}"#,
+            #"{"nativeSync":{"legacyImport":{"baseline":{"watches":{"wrong":[\#(watches)]}}}}}"#,
+            #"{"unrelated":{"library":[\#(watches)]}}"#
+        ]
+        for json in shapeConfusion {
+            do {
+                _ = try VortxProfileOverlayWitness.decodeAccountObject(json: Data(json.utf8))
+                preconditionFailure("An unrecognised path or untyped data consumed library/history capacity")
+            } catch VortxProfileOverlayWitness.Failure.malformed {}
+        }
         let splitOverlay = "{\"vortx\":{\"byProfile\":{\"\(profile)\":{\"fixture\":\(nulls(60_000))}}},"
             + "\"webProgress\":{\"removed\":{\"byProfile\":{\"\(profile)\":\(nulls(40_000))}}}}"
         for json in [splitOverlay, "{\"foreign\":\(nulls(250_000))}", "{\"x\":9007199254740992}", "{\"x\":1,\"x\":2}"] {

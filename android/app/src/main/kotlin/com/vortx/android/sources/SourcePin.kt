@@ -172,6 +172,16 @@ class SourcePinStore internal constructor(
 
         internal fun preferenceKey(profile: String): String = "$PREFS_KEY_PREFIX$profile"
 
+        // The installed snapshot establishes ambiguity. Visible rows determine whether a fresh pin is possible.
+        internal fun repinAction(pin: ResolvedPin?, groups: List<StreamGroup>, entryNoun: String): String? {
+            if (pin == null || pin.pin.installation != null) return null
+            val offered = groups.any { group ->
+                group.pinOrigin?.hasLegacyCollision(pin) == true && group.streams.any { it.archive == null }
+            }
+            if (!offered) return null
+            return if (pin.scope == SourcePinScope.ENTRY) "Pin for this $entryNoun" else "Pin everywhere"
+        }
+
         /// Both ranking and the row badge require the same group provenance.
         fun matches(stream: StreamSource, origin: SourcePinOrigin?, pin: ResolvedPin): Boolean {
             if (stream.archive != null) return false

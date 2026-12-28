@@ -15,14 +15,37 @@ import SwiftUI
 /// Integrations screen that BOTH the iOS and tvOS settings screens push, so both surfaces get this by
 /// construction rather than by two copies kept in step by hand (settings parity).
 struct TraktMyListsView: View {
+    @State private var sessionID: TraktSessionID?
+    @State private var boundaryKey = "trakt-lists-\(UUID().uuidString)"
+
+    var body: some View {
+        TraktMyListsContent(sessionID: sessionID)
+            .id(sessionID)
+            .onAppear {
+                TraktAuthBoundary.observe(key: boundaryKey) { _ in
+                    Task { @MainActor in
+                        // Discard private rows immediately. A delayed callback must not
+                        // clear a newer session that has already settled.
+                        if sessionID != TraktAuth.storedSessionID { sessionID = nil }
+                    }
+                }
+                sessionID = TraktAuth.storedSessionID
+            }
+            .onReceive(NotificationCenter.default.publisher(for: TraktAuth.sessionDidSettle)) { _ in
+                sessionID = TraktAuth.storedSessionID
+            }
+            .onDisappear { TraktAuthBoundary.removeObserver(key: boundaryKey) }
+    }
+}
+
+/// Rows, in-flight actions and messages all belong to one immutable picker identity.
+private struct TraktMyListsContent: View {
+    let sessionID: TraktSessionID?
     @ObservedObject private var imported = ImportedCatalogs.shared
 
     @State private var lists: [TraktMyListsClient.MyList] = []
-    @State private var loading = false
     @State private var loaded = false
-    @State private var connected = false
-    /// Row id currently being fetched/resolved, so only that row shows a spinner.
-    @State private var busyID: String?
+    @State private var adding = Set<String>()
     @State private var message: String?
     @State private var messageIsError = false
 
@@ -34,13 +57,18 @@ struct TraktMyListsView: View {
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
 
-                if let message {
-                    Text(message)
-                        .font(Theme.Typography.label)
-                        .foregroundStyle(messageIsError ? Theme.Palette.warn : Theme.Palette.textSecondary)
+                if !TraktAuth.isConfigured {
+                    notice("Trakt is not available in this build.")
+                } else if let sessionID, TraktAuth.storedSessionID == sessionID {
+                    if let message {
+                        Text(message)
+                            .font(Theme.Typography.label)
+                            .foregroundStyle(messageIsError ? Theme.Palette.warn : Theme.Palette.textSecondary)
+                    }
+                    content
+                } else {
+                    notice("Connect Trakt from Integrations to see your lists here.")
                 }
-
-                content
             }
             .padding(.horizontal, Theme.Space.screenInset)
             .padding(.vertical, Theme.Space.xl)
@@ -51,13 +79,9 @@ struct TraktMyListsView: View {
     }
 
     @ViewBuilder private var content: some View {
-        if !TraktAuth.isConfigured {
-            notice("Trakt is not available in this build.")
-        } else if !connected && loaded {
-            notice("Connect Trakt from Integrations to see your lists here.")
-        } else if loading && lists.isEmpty {
+        if !loaded {
             notice("Loading your lists…")
-        } else if loaded && lists.isEmpty {
+        } else if lists.isEmpty {
             notice("No lists found on your Trakt account yet. Lists you make or like on Trakt show up here.")
         } else {
             ForEach(TraktMyListsClient.Kind.allCasesInOrder, id: \.self) { kind in
@@ -80,7 +104,7 @@ struct TraktMyListsView: View {
     /// live from `ImportedCatalogs`, so a row removed on the manager screen reflects here immediately.
     @ViewBuilder private func row(for list: TraktMyListsClient.MyList) -> some View {
         let isAdded = imported.catalog(withID: list.id) != nil
-        let isBusy = busyID == list.id
+        let isBusy = adding.contains(list.id)
 
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Text(list.name)
@@ -95,13 +119,16 @@ struct TraktMyListsView: View {
             }
 
             Button {
-                isAdded ? removeRow(list) : addRow(list)
+                if isAdded { removeRow(list) } else { adding.insert(list.id) }
             } label: {
                 Label(buttonTitle(isAdded: isAdded, isBusy: isBusy),
                       systemImage: isAdded ? "minus.circle" : "plus.circle")
             }
             .buttonStyle(PrimaryActionStyle())
             .disabled(isBusy)
+            .task(id: isBusy) {
+                if isBusy { await addRow(list) }
+            }
 
             if isAdded {
                 Text("Showing on Home. Removing takes the row out of VortX; your list on Trakt is not changed.")
@@ -139,43 +166,38 @@ struct TraktMyListsView: View {
 
     // MARK: - Actions
 
-    /// Load the picker. Never blanks a populated screen on a flaky refresh. MainActor-isolated because every
-    /// line below writes view state; the awaits inside are the network legs, which hop off on their own.
     @MainActor
     private func load() async {
-        guard TraktAuth.isConfigured else { loaded = true; return }
-        loading = true
-        let signedIn = await TraktAuth.shared.isSignedIn
-        let fetched = signedIn ? await TraktMyListsClient.allLists() : []
-        connected = signedIn
-        if !fetched.isEmpty || !signedIn { lists = fetched }
-        loading = false
+        guard TraktAuth.isConfigured, let sessionID, TraktAuth.storedSessionID == sessionID else { return }
+        let fetched = await TraktMyListsClient.allLists(expectedSession: sessionID)
+        guard !Task.isCancelled, TraktAuth.storedSessionID == sessionID else { return }
+        lists = fetched
         loaded = true
     }
 
-    /// Fetch + resolve the list and register it as a Home row. Fail-soft: the typed error's copy is shown
-    /// verbatim and nothing is registered, so a partial fetch never paints a half row.
-    private func addRow(_ list: TraktMyListsClient.MyList) {
-        busyID = list.id
+    /// The row's task is cancelled when the picker changes identity or disappears.
+    @MainActor
+    private func addRow(_ list: TraktMyListsClient.MyList) async {
+        defer { adding.remove(list.id) }
+        guard !Task.isCancelled, let sessionID, TraktAuth.storedSessionID == sessionID else { return }
         message = nil
-        Task { @MainActor in
-            let result = await TraktMyListsClient.importList(list)
-            busyID = nil
-            switch result {
-            case .success(let catalog):
-                ImportedCatalogs.shared.register(catalog)
-                messageIsError = false
-                message = "Added \"\(catalog.title)\" as a Home row with \(catalog.items.count) title\(catalog.items.count == 1 ? "" : "s")."
-            case .failure(let error):
-                messageIsError = true
-                message = error.localizedDescription
-            }
+        let result = await TraktMyListsClient.importList(list, expectedSession: sessionID)
+        guard !Task.isCancelled, TraktAuth.storedSessionID == sessionID else { return }
+        switch result {
+        case .success(let catalog):
+            guard ImportedCatalogs.shared.register(catalog) else { return }
+            messageIsError = false
+            message = "Added \"\(catalog.title)\" as a Home row with \(catalog.items.count) title\(catalog.items.count == 1 ? "" : "s")."
+        case .failure(let error):
+            messageIsError = true
+            message = error.localizedDescription
         }
     }
 
     /// Remove the ROW only. `ImportedCatalogs.remove` touches this app's preferences and nothing else, so the
     /// list on Trakt is untouched by construction, not just by intent.
     private func removeRow(_ list: TraktMyListsClient.MyList) {
+        guard let sessionID, TraktAuth.storedSessionID == sessionID else { return }
         ImportedCatalogs.shared.remove(id: list.id)
         messageIsError = false
         message = "Removed \"\(list.name)\" from Home. Your list on Trakt is unchanged."

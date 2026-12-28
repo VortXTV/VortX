@@ -58,6 +58,8 @@ typealias PlayerLoadToken = Int
     }
     var nextVideoRemuxInput: BufferedInput?
     var mountedNextVideo: BufferedInput?
+    var publicVideo = true
+    func permitsAirPlayVideo(for item: AVPlayerItem) -> Bool { publicVideo }
     var coldLocalRemuxPreparation: Int?
     var remuxHLSServer: Int?
     var isRemuxMounted: Bool { remuxHLSServer != nil }
@@ -208,6 +210,22 @@ typealias PlayerLoadToken = Int
         movie.attachPreparedItem(AVPlayerItem(), output: AVPlayerItemVideoOutput(), loadToken: 1, generation: 1)
         check("AirPlay is restored only after replacing the local item",
               movie.player.externalOnReplace == [false, false] && movie.player.allowsExternalPlayback)
+
+        movie.publicVideo = false
+        movie.attachPreparedItem(AVPlayerItem(), output: AVPlayerItemVideoOutput(), loadToken: 1, generation: 1)
+        check("a private replacement closes external delivery before it attaches",
+              movie.player.externalOnReplace.last == false && !movie.player.allowsExternalPlayback)
+        movie.publicVideo = true
+        movie.remuxHLSServer = 1
+        movie.attachPreparedItem(AVPlayerItem(), output: AVPlayerItemVideoOutput(), loadToken: 1, generation: 1)
+        check("a remux stays local even if the upstream movie is public",
+              movie.player.externalOnReplace.last == false && !movie.player.allowsExternalPlayback)
+        movie.remuxHLSServer = nil
+        movie.attachPreparedItem(AVPlayerItem(), output: AVPlayerItemVideoOutput(), loadToken: 2, generation: 1)
+        check("an old load cannot reopen a private route", !movie.player.allowsExternalPlayback)
+        movie.attachPreparedItem(AVPlayerItem(), output: AVPlayerItemVideoOutput(), loadToken: 1, generation: 1)
+        check("the next eligible movie restores AirPlay only after replacing the remux",
+              movie.player.externalOnReplace.last == false && movie.player.allowsExternalPlayback)
 
         let opening = PreflightFixtureEngine(), reading = PreflightFixtureEngine()
         let preparing = PreflightFixtureEngine.BufferedInput(), active = PreflightFixtureEngine.BufferedInput()

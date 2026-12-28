@@ -24,7 +24,26 @@ internal data class TorrentTransferFacts(
     val bytesPerSecond: Double?,
     val selectedFile: SelectedFile? = null,
 ) {
-    data class SelectedFile(val length: Long, val downloaded: Long, val contiguous: Long) {
+    data class ReadWindow(val generation: Long, val length: Long, val contiguous: Long, val ageMs: Long) {
+        companion object {
+            fun decode(bytes: ByteArray, fileLength: Long, downloaded: Long): ReadWindow? = runCatching {
+                val fields = OHJson.Obj(bytes)
+                fun count(name: String) = fields[name]?.takeIf { it.size in 1..19 }
+                    ?.let(OHJson::utf8)?.takeIf { it.all { c -> c in '0'..'9' } }?.toLongOrNull()
+                if (fields.keys.size != 7 || count("version") != 1L) return null
+                val generation = count("generation")?.takeIf { it in 1..9_007_199_254_740_991L } ?: return null
+                val offset = count("offset")?.takeIf { it < fileLength } ?: return null
+                val length = count("length")?.takeIf { it in 1..minOf(8_388_608L, fileLength - offset) } ?: return null
+                val available = count("contiguous")?.takeIf { it <= minOf(length, downloaded) } ?: return null
+                val age = count("ageMs")?.takeIf { it < 10_000L } ?: return null
+                if (OHJson.utf8(fields.raw("missingCurrentPiece")) != (available == 0L).toString()) return null
+                ReadWindow(generation, length, available, age)
+            }.getOrNull()
+        }
+    }
+
+    data class SelectedFile(val length: Long, val downloaded: Long, val contiguous: Long,
+                            val readWindow: ReadWindow? = null) {
         val complete get() = downloaded == length
         val startCached get() = contiguous >= minOf(length, 3_000_001L)
     }
@@ -65,7 +84,9 @@ internal data class TorrentTransferFacts(
                     if (length == 0L || downloaded > length || total == null || downloaded > total ||
                         contiguous > minOf(downloaded, 8_388_608L) ||
                         downloaded == length && contiguous != minOf(length, 8_388_608L)) return null
-                    SelectedFile(length, downloaded, contiguous)
+                    SelectedFile(length, downloaded, contiguous, fields["readWindow"]?.let {
+                        ReadWindow.decode(it, length, downloaded)
+                    })
                 } else null
                 TorrentTransferFacts(peers, connecting, total, speed, file)
                     .takeIf { peers != null || connecting != null || it.residentBytes != null || speed != null }

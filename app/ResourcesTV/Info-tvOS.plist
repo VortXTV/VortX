@@ -75,6 +75,7 @@
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>infuse</string>
+		<string>nativeplayer</string>
 		<string>vlc-x-callback</string>
 		<string>vlc</string>
 		<string>senplayer</string>

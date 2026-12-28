@@ -6,6 +6,14 @@ enum class PlaybackStartupEvidence {
     MPV_CONFIGURED_SETTLED_CLOCK, AUDIO_ONLY,
 }
 
+/** A cover timeout alone must never start work while the first frame is pending. */
+internal val PlaybackStartupEvidence.canPrepareQualityMenu: Boolean
+    get() = when (this) {
+        PlaybackStartupEvidence.UNAVAILABLE, PlaybackStartupEvidence.AWAITING -> false
+        PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME, PlaybackStartupEvidence.SAME_MEDIA_REMOUNT,
+        PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK, PlaybackStartupEvidence.AUDIO_ONLY -> true
+    }
+
 /** Once dismissed, a healthy rebuffer/seek cannot rearm the same load. Only an explicit load resets it. */
 internal fun settledStartupEvidence(
     current: PlaybackStartupEvidence, accepted: PlaybackStartupEvidence,

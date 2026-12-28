@@ -15,10 +15,12 @@ enum SubtitleReferenceNativeQuery {
     /// Estimate from the COMPLETE external 0...900-second scoring window. The
     /// embedded reference's 0...1080-second envelope retains the original prefix
     /// denominator and covers the native offset/drift search margin; it is not
-    /// a replacement scoring window or a crop of the external sidecar.
+    /// a replacement scoring window or a crop of the external sidecar. Require
+    /// the engine to confirm later cues before applying the opening correction to them.
     static let scoringWindowStartMs: UInt64 = 0
     static let scoringWindowEndMs: UInt64 = 900_000
     static let referenceWindowEndMs: UInt64 = 1_080_000
+    private static let verifiedCoverage = "verified_windows_v1"
 
     struct Timing: Codable, Sendable, Equatable {
         let startMs: UInt64
@@ -40,6 +42,19 @@ enum SubtitleReferenceNativeQuery {
         let offsetMs: Int64
         let driftPpm: Int32
         let confidence: UInt16
+        /// The query starts at zero. Cues after this prefix retain their original timing.
+        let correctedCueCount: Int
+
+        init(originalJob: UUID, srt: Data, cues: [RetimedCue], offsetMs: Int64, driftPpm: Int32,
+             confidence: UInt16, correctedCueCount: Int? = nil) {
+            self.originalJob = originalJob
+            self.srt = srt
+            self.cues = cues
+            self.offsetMs = offsetMs
+            self.driftPpm = driftPpm
+            self.confidence = confidence
+            self.correctedCueCount = correctedCueCount ?? cues.count
+        }
     }
 
     /// The four adapter outcomes (design 5.5). Only `rejected` says the engine looked and found that the pair
@@ -81,6 +96,7 @@ enum SubtitleReferenceNativeQuery {
         let windowStartMs = SubtitleReferenceNativeQuery.scoringWindowStartMs
         let windowEndMs = SubtitleReferenceNativeQuery.scoringWindowEndMs
         let allowDrift = true
+        let coveragePolicy = SubtitleReferenceNativeQuery.verifiedCoverage
     }
     private struct Query: Encodable, Sendable {
         let kind = "subtitle_reference"
@@ -97,6 +113,8 @@ enum SubtitleReferenceNativeQuery {
         let version: Int
         let status: String
         let originalJob: String
+        let coveragePolicy: String
+        let correctedCueCount: Int
         let correction: Correction
         let medianResidualMs: UInt64
         let workUsed: UInt32
@@ -164,7 +182,8 @@ enum SubtitleReferenceNativeQuery {
             return .engineUnavailable
         }
         guard let reply = try? JSONDecoder().decode(Reply.self, from: replyData),
-              reply.result.originalJob == originalJob.uuidString else { return .engineUnavailable }
+              reply.result.originalJob == originalJob.uuidString,
+              reply.result.coveragePolicy == verifiedCoverage else { return .engineUnavailable }
         let correction = reply.result.correction
         guard correction.offsetMs >= -120_000, correction.offsetMs <= 120_000,
               correction.driftPpm >= -50_000, correction.driftPpm <= 50_000,
@@ -175,9 +194,11 @@ enum SubtitleReferenceNativeQuery {
               (1...40_000_000).contains(reply.result.workUsed),
               (1...12_000).contains(reply.result.cues.count) else { return .rejected(facts) }
         // A returned cue list the app cannot write back is a broken reply, not evidence about the subtitle.
-        guard let srt = serialize(reply.result.cues) else { return .engineUnavailable }
+        guard (1...reply.result.cues.count).contains(reply.result.correctedCueCount),
+              let srt = serialize(reply.result.cues) else { return .engineUnavailable }
         return .aligned(RetimedFile(originalJob: originalJob, srt: srt, cues: reply.result.cues,
-            offsetMs: correction.offsetMs, driftPpm: correction.driftPpm, confidence: correction.confidence), facts)
+            offsetMs: correction.offsetMs, driftPpm: correction.driftPpm, confidence: correction.confidence,
+            correctedCueCount: reply.result.correctedCueCount), facts)
     }
 
     /// Empty in-memory runtime only; no hydration, disk checkpoint, migration, account binding or

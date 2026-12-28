@@ -273,6 +273,80 @@ enum SkipDBCompatibleTests {
         }
     }
 
+    static func largeCache() async throws {
+        let fm = Foundation.FileManager.default
+        let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("skip-timestamps.json")
+        let parts = file.appendingPathExtension("parts")
+        let pending = file.appendingPathExtension("pending")
+        defer {
+            try? fm.removeItem(at: parts)
+            try? fm.removeItem(at: pending)
+            try? fm.removeItem(at: file)
+        }
+        func key(_ index: Int) -> String { "skipdb:v3:tt\(1_000_000 + index):1:1:100:100000" }
+        let now = Date()
+        let scene = StoredSpan(kind: "post_credit", startMs: 88_521, endMs: nil, confidence: 0.6, releaseMatched: true)
+        let hit = SkipTimestampStore.Entry(fetchedAt: now, spans: [scene], introEstimateMs: 13_000)
+        var rows = Dictionary(uniqueKeysWithValues: (0..<10_000).map { (key($0), hit) })
+        rows[key(1)] = .init(fetchedAt: now, spans: [], storyAware: nil)
+        rows[key(2)] = .init(fetchedAt: now, spans: [])
+        let legacy = try JSONEncoder().encode(rows)
+        try legacy.write(to: file, options: .atomic)
+        // A process killed before publishing a migration must leave the original readable.
+        try fm.createDirectory(at: pending, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: pending.appendingPathComponent("0.json"))
+        let first = SkipTimestampStore()
+        expect(await first.entry(for: key(0)) == hit, "old file survives an interrupted split")
+        func pages() throws -> [URL] {
+            if fm.fileExists(atPath: file.path) { return [file] }
+            return try fm.contentsOfDirectory(at: parts, includingPropertiesForKeys: nil)
+        }
+        let files = try pages()
+        let baseline = Date(timeIntervalSince1970: 1_000_000_000)
+        func mark() throws {
+            for url in files { try fm.setAttributes([.modificationDate: baseline], ofItemAtPath: url.path) }
+        }
+        func measured(_ name: String) throws {
+            let changed = try pages().filter { url in
+                let attrs = try fm.attributesOfItem(atPath: url.path)
+                return (attrs[.modificationDate] as? Date) != baseline
+            }
+            let bytes = try changed.map { try Data(contentsOf: $0).count }.reduce(0, +)
+            print("Apple skip cache \(name) 10000 rows, \(changed.count) files, \(bytes) bytes, legacy \(legacy.count)")
+            expect(changed.count == 1 && bytes > 0 && bytes < legacy.count / 16, "\(name) writes one small page")
+        }
+        var count = 0
+        for url in files {
+            count += try JSONDecoder().decode([String: SkipTimestampStore.Entry].self, from: Data(contentsOf: url)).count
+        }
+        expect(count == 10_000 && files.count <= 64, "all live rows migrated intact")
+        try mark()
+        let replacement = SkipTimestampStore.Entry(fetchedAt: now, spans: [scene], introEstimateMs: 99_999)
+        await first.store(replacement, for: key(8_125))
+        try measured("update")
+        let second = SkipTimestampStore()
+        expect(await second.entry(for: key(8_125)) == replacement, "updated scene and release evidence reopen")
+        expect(await second.entry(for: key(1))?.storyAware == nil, "old scene coverage stays unknown")
+        expect(await second.entry(for: key(1))?.spans.isEmpty == true, "legacy negative row survives")
+        expect(await second.entry(for: key(2))?.storyAware == true, "current negative row survives")
+        try mark()
+        let revision = await second.revision(for: key(8_125))
+        await second.invalidate(for: key(8_125))
+        expect(await second.store(hit, for: key(8_125), ifUnchanged: revision) == false, "late result cannot undo an edit")
+        try measured("invalidation")
+        await second.store(.init(fetchedAt: now.addingTimeInterval(-86_401), spans: []), for: key(3))
+        await second.store(.init(fetchedAt: now.addingTimeInterval(-14 * 86_400 - 1), spans: [scene]), for: key(4))
+        let third = SkipTimestampStore()
+        for index in [3, 4, 8_125] {
+            expect(await third.entry(for: key(index)) == nil, "stale or invalidated key remains absent \(index)")
+        }
+        expect(await third.entry(for: key(9_999)) == hit, "unrelated scene survives mutation")
+        try fm.removeItem(at: parts)
+        await third.store(replacement, for: key(10_000))
+        expect(await SkipTimestampStore().entry(for: key(10_000)) == replacement, "new edit survives cache eviction")
+    }
+
     static func damagedCache() async throws {
         let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("skip-timestamps.json")
@@ -391,6 +465,7 @@ enum SkipDBCompatibleTests {
 
     static func main() async throws {
         if CommandLine.arguments.last != "reload" {
+            try await largeCache()
             try await upgradeCache()
             await malformedStories()
         }

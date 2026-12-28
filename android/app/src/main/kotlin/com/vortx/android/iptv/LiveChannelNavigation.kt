@@ -55,7 +55,7 @@ class LivePlayerChannels internal constructor(
 ) {
     internal fun confirmPlayback(playable: Playable, state: PlayerState) {
         if (visit.recorded || !state.hasPlaybackReceipt() || !playable.isGuideChannel(visit.item, visit.owner) ||
-            original.profileId != visit.owner.profileId || !live.isCurrent(original) || !mounted() ||
+            !live.isCurrent(original, visit.owner) || !mounted() ||
             !visit.vm.admitsChannel(visit, visit.item) || !mounted() || !visit.current()) return
         val channel = visit.station.channel
         visit.recorded = live.recordOpened(original, channel.key, channel.legacyKey)

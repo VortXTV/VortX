@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
 import com.vortx.android.data.CatalogRepository
+import com.vortx.android.data.HomeUpdate
 import com.vortx.android.data.PreviewCatalogRepository
 import com.vortx.android.data.PagedCatalogSearch
 import com.vortx.android.data.SearchAdmission
@@ -23,6 +24,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -159,6 +161,67 @@ class SearchViewModelBehaviorTest {
             model.submitQuery()
             advanceUntilIdle()
             assertEquals(listOf("bird"), repo.queries)
+        } finally {
+            scope.cancel()
+            runCurrent()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun hiddenSearchReleasesSuggestionsAndKeepsOneBackWindow() = runTest {
+        val main = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(SupervisorJob() + main)
+        Dispatchers.setMain(main)
+        try {
+            var lookups = 0
+            var searching = false
+            var observingHome = false
+            val repo = object : CatalogRepository by PreviewCatalogRepository(latencyMs = 0L), PagedCatalogSearch {
+                override fun homeUpdates() = flow<HomeUpdate> {
+                    observingHome = true
+                    try { awaitCancellation() } finally { observingHome = false }
+                }
+
+                override fun searchPages(query: String, requests: Flow<SearchPageAction>, admits: SearchAdmission?) = flow {
+                    if (query.isBlank()) return@flow
+                    lookups++
+                    searching = true
+                    try {
+                        emit(SearchPageSnapshot(listOf(MetaItem("early", MediaType.MOVIE, query)), true))
+                        awaitCancellation()
+                    } finally { searching = false }
+                }
+            }
+            val model = SearchViewModel(repo, SearchHistoryStore(SearchTestContext()) { "local" }, scope)
+            fun watch() = scope.launch {
+                launch { model.screenState.collect() }
+                launch { model.suggestions.collect() }
+                launch { model.state.collect() }
+            }
+
+            model.onQueryChange("bird")
+            val initial = watch()
+            advanceUntilIdle()
+            assertTrue(searching && observingHome)
+            initial.cancel()
+            runCurrent()
+            val hiddenHome = observingHome
+            advanceTimeBy(1_000)
+            val back = watch()
+            runCurrent()
+            assertTrue(searching && observingHome)
+            assertEquals(1, lookups)
+            assertEquals("bird", model.screenState.value.query)
+            back.cancel()
+            runCurrent()
+            advanceTimeBy(4_999)
+            assertTrue(searching)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals("Home after leaving and active query after five seconds", false to false, hiddenHome to searching)
+            assertEquals("", model.screenState.value.query)
+            assertEquals("bird", model.query.value)
         } finally {
             scope.cancel()
             runCurrent()

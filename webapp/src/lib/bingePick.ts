@@ -1,4 +1,4 @@
-import type { Stream } from "./types";
+import type { Stream, Video } from "./types";
 import type { StreamGroup } from "./addon";
 import { continuityFacts, pickPreferred, resolutionOf, type RankedGroup } from "./streamRanking";
 import type { ReleaseSnapshot } from "./usenetReleaseMemory";
@@ -18,12 +18,12 @@ export interface WatchedSource {
 
 /** The exact selected row must belong to one installation. Its advertised picture only
  *  pre-filters this episode's alternatives. Only a played frame can anchor the next episode. */
-export function sourceAnchor(groups: readonly StreamGroup[], stream: Stream, preference: string): WatchedSource | null {
+export function sourceAnchor(groups: readonly StreamGroup[], stream: Stream, preference: string, episode?: Video | null): WatchedSource | null {
   const rows = groups.filter(group => group.streams.includes(stream));
   const base = rows[0]?.transportUrl;
   if (!base?.trim() || rows.length !== 1 || groups.filter(group => group.transportUrl === base).length !== 1) return null;
   const release = stream.behaviorHints?.bingeGroup;
-  const facts = continuityFacts(stream);
+  const facts = continuityFacts(stream, episode);
   const floor = resolutionOf(stream);
   if (!facts || !floor || typeof release !== "string" || !release.trim()) return null;
   const preferred = preference.trim().toLowerCase().split(/[-_]/)[0];
@@ -57,7 +57,7 @@ function sameFile(selected: Stream, candidate: Stream): boolean {
 /** Check every row before ranking or deduplicating URLs. Only a same-episode
  *  retry requires the identical file. An episode transition uses the next listing. */
 export function admittedGroups(groups: readonly RankedGroup[], watched: WatchedSource | null,
-  releases: ReleaseSnapshot, retry?: Stream): RankedGroup[] {
+  releases: ReleaseSnapshot, retry?: Stream, episode?: Video | null): RankedGroup[] {
   if (!watched || (!retry && !watched.height)) return [];
   const installed = groups.filter(group => watched.installedAt(group.base));
   if (installed.length !== 1) return [];
@@ -65,7 +65,7 @@ export function admittedGroups(groups: readonly RankedGroup[], watched: WatchedS
   const streams = group.streams.filter(stream => {
     if (stream.behaviorHints?.bingeGroup !== watched.release || releases.verdict(stream) === "dead") return false;
     if (retry ? !sameFile(retry, stream) : watched.sameMedia(stream)) return false;
-    const facts = continuityFacts(stream);
+    const facts = continuityFacts(stream, episode);
     return facts?.language === watched.language && facts.tier === watched.tier &&
       lines(resolutionOf(stream)) >= watched.floor;
   });
@@ -79,9 +79,10 @@ export function bingePick(
   sourceOrder: readonly unknown[] | undefined,
   releases: ReleaseSnapshot,
   preferKeywords: string,
+  episode?: Video | null,
 ): Stream | undefined {
   if (!watched) return undefined;
-  const pool = admittedGroups(groups, watched, releases);
+  const pool = admittedGroups(groups, watched, releases, undefined, episode);
   const cap = maxRes > 0 ? Math.max(lines(maxRes), watched.floor) : 0;
   return pickPreferred(pool, cap, sourceOrder, releases, preferKeywords);
 }

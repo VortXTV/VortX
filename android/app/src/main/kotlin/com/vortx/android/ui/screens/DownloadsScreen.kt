@@ -41,6 +41,7 @@ import com.vortx.android.downloads.DownloadStore
 import com.vortx.android.downloads.DownloadedPolicyWitness
 import com.vortx.android.downloads.PeerDownload
 import com.vortx.android.downloads.PeerReselection
+import com.vortx.android.downloads.captureDownloadedSelection
 import com.vortx.android.downloads.openDownloadedPlayback
 import com.vortx.android.downloads.readyDownloadsAccess
 import com.vortx.android.model.DownloadRecord
@@ -83,7 +84,8 @@ fun DownloadsScreen(
     readyViewerIsCurrent: () -> Boolean = { false },
     onChooseSource: ((MetaItem) -> Unit)? = null,
 ) {
-    val records = com.vortx.android.downloads.visibleDownloads()
+    val library = com.vortx.android.downloads.visibleDownloads()
+    val records = library.orEmpty()
     // A local capability probe can update the index and replace the row that started it.
     // Keep this explicit launch alive for the screen, never past a viewer change or departure.
     val readyScope = rememberCoroutineScope()
@@ -91,9 +93,10 @@ fun DownloadsScreen(
     var readyLaunch by remember { mutableStateOf<Job?>(null) }
     val openReady: ((DownloadRecord) -> Unit)? = if (!readyOnly) null else ({ record ->
         readyLaunch?.cancel()
+        val selection = captureDownloadedSelection()
         readyLaunch = readyScope.launch {
-            if (!readyViewerIsCurrent() || DownloadStore.record(record.id) != record) return@launch
-            openDownloadedPlayback(context, record)?.takeIf { readyViewerIsCurrent() }?.let(onPlay)
+            if (selection == null || !readyViewerIsCurrent() || DownloadStore.record(record.id) != record) return@launch
+            openDownloadedPlayback(context, record, selection)?.takeIf { readyViewerIsCurrent() }?.let(onPlay)
         }
     })
     val groups = if (readyOnly) {
@@ -109,7 +112,7 @@ fun DownloadsScreen(
     } else {
         remember(records) { DownloadStore.groupedDownloads(records) }
     }
-    val totalSize = remember(records) { DownloadStore.formattedTotalSize() }
+    val totalSize = remember(records) { DownloadStore.formattedTotalSize(records) }
     val colors = VortXTheme.colors
 
     Scaffold(
@@ -134,7 +137,7 @@ fun DownloadsScreen(
                     // Manage queue: reorder pending downloads, pause / retry, and cap how many run at once
                     // (the DownloadQueueScreen). Always available so the concurrency + storage controls stay
                     // reachable even with an empty list.
-                    IconButton(onClick = onManageQueue) {
+                    if (library != null) IconButton(onClick = onManageQueue) {
                         Icon(VortXIcons.chevronUpDown, contentDescription = "Manage download queue")
                     }
                 },
@@ -146,6 +149,11 @@ fun DownloadsScreen(
             )
         },
     ) { padding ->
+        if (library == null) {
+            Text(com.vortx.android.downloads.DOWNLOADS_PROFILE_NOTICE,
+                modifier = Modifier.padding(padding).padding(VortXTheme.spacing.edge), color = colors.textSecondary)
+            return@Scaffold
+        }
         if (groups == null) {
             LinearProgressIndicator(modifier = Modifier.padding(padding).fillMaxWidth())
             return@Scaffold
@@ -437,7 +445,10 @@ private fun DownloadRowActions(record: DownloadRecord, retry: DownloadRetryButto
                 label = "Play",
                 selected = false,
                 leadingIcon = VortXIcons.playFill,
-                onClick = { scope.launch { openDownloadedPlayback(context, record)?.let(onPlay) } },
+                onClick = play@{
+                    val selection = captureDownloadedSelection() ?: return@play
+                    scope.launch { openDownloadedPlayback(context, record, selection)?.let(onPlay) }
+                },
             )
             DownloadState.DOWNLOADING -> Chip(
                 label = "Pause",

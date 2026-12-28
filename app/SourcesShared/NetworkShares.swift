@@ -744,7 +744,7 @@ enum NetworkSharePolicy {
     }
 }
 
-/// Collects `<response>` elements from a WebDAV multistatus body, by local name so any namespace prefix works.
+/// Keep each property's status with its own block. A DAV status can follow the properties it governs.
 private final class WebDAVReader: NSObject, XMLParserDelegate {
     struct Response {
         var href = ""
@@ -770,33 +770,85 @@ private final class WebDAVReader: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, foundNotationDeclarationWithName name: String, publicID: String?, systemID: String?) { refuse(parser) }
     func parser(_ parser: XMLParser, foundAttributeDeclarationWithName attributeName: String, forElement elementName: String,
                 type: String?, defaultValue: String?) { refuse(parser) }
-    private var current: Response?
-    private var text = ""
+    private struct PropertyBlock {
+        var success: Bool?
+        var values: Response?
+    }
+
+    private var namespace = ""
+    private var path: [String] = []
+    private var href = ""
+    private var legacyCollection = false
+    private var success: Bool?
+    private var blocks: [PropertyBlock] = []
+    private var block = PropertyBlock()
+    private var text: String?
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
                 qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
-        switch elementName.lowercased() {
-        case "multistatus": sawMultistatus = true
-        case "response": current = Response()
-        case "collection": current?.isFolder = true
+        let uri = namespaceURI ?? ""
+        if path.isEmpty {
+            guard elementName == "multistatus", uri == "DAV:" || uri.isEmpty else {
+                parser.abortParsing()
+                return
+            }
+            namespace = uri
+            sawMultistatus = true
+        }
+        // A namespace-free legacy listing stays namespace-free throughout. A foreign wrapper
+        // must also hide its descendants, even if a child switches back to DAV.
+        path.append(uri == namespace ? elementName : "")
+        text = ""
+        switch path {
+        case ["multistatus", "response"]:
+            href = ""
+            legacyCollection = false
+            success = nil
+            blocks.removeAll(keepingCapacity: true)
+        case ["multistatus", "response", "collection"]: legacyCollection = true
+        case ["multistatus", "response", "propstat"]: block = PropertyBlock()
+        case ["multistatus", "response", "propstat", "prop"]: block.values = Response()
+        case ["multistatus", "response", "propstat", "prop", "resourcetype", "collection"]:
+            block.values?.isFolder = true
         default: break
         }
-        text = ""
     }
 
-    func parser(_ parser: XMLParser, foundCharacters string: String) { text += string }
+    func parser(_ parser: XMLParser, foundCharacters string: String) { text?.append(string) }
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) { text?.append(String(decoding: CDATABlock, as: UTF8.self)) }
+
+    private static func successful(_ value: String) -> Bool {
+        value.range(of: #"\AHTTP/[0-9]+(?:\.[0-9]+)?[ \t]+2[0-9]{2}(?:[ \t]+[^\r\n]*)?\z"#,
+                    options: .regularExpression) != nil
+    }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch elementName.lowercased() {
-        case "href": if current?.href.isEmpty == true { current?.href = value }
-        case "displayname": current?.displayName = value
-        case "getcontentlength": current?.length = Int64(value)
-        case "response":
-            if let response = current, !response.href.isEmpty { responses.append(response) }
-            current = nil
+        let value = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // Only plain text is a scalar value. An element with children cannot supply one.
+        defer { path.removeLast(); text = nil }
+        switch path {
+        case ["multistatus", "response", "href"]: if href.isEmpty { href = value }
+        case ["multistatus", "response", "status"]: success = success == nil && Self.successful(value)
+        case ["multistatus", "response", "propstat", "status"]:
+            block.success = block.success == nil && Self.successful(value)
+        case ["multistatus", "response", "propstat", "prop", "displayname"]:
+            if !value.isEmpty { block.values?.displayName = value }
+        case ["multistatus", "response", "propstat", "prop", "getcontentlength"]:
+            if let length = Int64(value), length >= 0 { block.values?.length = length }
+        case ["multistatus", "response", "propstat"]: blocks.append(block)
+        case ["multistatus", "response"]:
+            guard !href.isEmpty, success != false else { return }
+            // Some NAS listings omit every propstat status. Once one is present, require an
+            // explicit successful status on each contributing block.
+            let legacy = blocks.allSatisfy { $0.success == nil }
+            let accepted = blocks.compactMap { ($0.success ?? legacy) ? $0.values : nil }
+            guard blocks.isEmpty || !accepted.isEmpty else { return }
+            // A legacy Nextcloud folder has a trailing slash and a direct collection marker.
+            let bareFolder = blocks.isEmpty && success == nil && href.hasSuffix("/") && legacyCollection
+            responses.append(Response(href: href, displayName: accepted.lazy.compactMap(\.displayName).first,
+                                      isFolder: bareFolder || accepted.contains(where: \.isFolder),
+                                      length: accepted.lazy.compactMap(\.length).first))
         default: break
         }
-        text = ""
     }
 }

@@ -10,9 +10,12 @@ trap 'rm -rf "$dir"' EXIT
   sed -n '/^indirect enum VortxJSON/,/^}/p' app/SourcesShared/VortxResourceBridge.swift
   sed -n '/^enum VortxNativeError/,/^}/p' app/SourcesShared/VortxNativeRuntime.swift
   printf '%s\n' 'enum VortxNativeHostPreferences {'
-  sed -n '/^    static let forYouPrefix = /,/^    }$/p' app/SourcesShared/VortxNativeHostPreferences.swift
+  # Include the collection helper and the validator, as in test-for-you-model.sh.
+  awk '/^    static let forYouPrefix = /{on=1} on{print} on&&/^    static func validateForYouField/{tail=1} tail&&/^    }$/{exit}' \
+    app/SourcesShared/VortxNativeHostPreferences.swift
   printf '%s\n' '}'
 } > "$dir/support.swift"
+grep -q 'static func validateForYouField' "$dir/support.swift"
 xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -num-threads 1 \
   -module-cache-path "$dir/module-cache" "$dir/support.swift" app/SourcesShared/ForYouInterests.swift \
   app/SourcesShared/ForYouInterestsEdit.swift app/Tests/ForYouInterestsEditTests.swift -o "$dir/interests-edit"

@@ -43,6 +43,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.vortx.android.R
+import com.vortx.android.ui.requireDocumentPicker
 import com.vortx.android.ui.theme.ProfilePalette
 import com.vortx.android.ui.theme.ProfileTheme
 import com.vortx.android.ui.theme.ThemeFile
@@ -113,7 +114,8 @@ internal fun ThemeImportControls(viewer: ProfileTheme?, isTv: Boolean) = key(vie
 @Composable
 private fun ThemePicker(viewer: ProfileTheme, isTv: Boolean) {
     val registry = LocalActivityResultRegistryOwner.current?.activityResultRegistry
-    val resolver = LocalContext.current.contentResolver
+    val context = LocalContext.current
+    val resolver = context.contentResolver
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
     var pending by remember { mutableStateOf<String?>(null) }
@@ -177,7 +179,7 @@ private fun ThemePicker(viewer: ProfileTheme, isTv: Boolean) {
                         addCategory(Intent.CATEGORY_OPENABLE)
                         putExtra(Intent.EXTRA_LOCAL_ONLY, true)
                         type = "*/*"
-                    })
+                    }.requireDocumentPicker(context))
                 } catch (_: RuntimeException) {
                     pending = null
                     error = noPicker

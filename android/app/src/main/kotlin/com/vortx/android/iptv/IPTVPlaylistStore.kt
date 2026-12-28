@@ -12,12 +12,8 @@ import org.json.JSONObject
 /// pipeline. Kotlin port of the Apple `app/SourcesShared/IPTVPlaylistStore.swift`, keeping the same storage
 /// split, the same removal-tombstone map, and the same account sync blob shape so the two platforms converge.
 ///
-/// STORAGE (the Apple UserDefaults / Keychain split, and the exact split
-/// [com.vortx.android.mediaserver.MediaServerRepository] uses on Android): the non-secret record metadata
-/// (display name, kind, worker slug, installed transport URL, createdAt) lives in plain SharedPreferences;
-/// the credential-bearing bits (Xtream host / user / pass, and any credential-carrying M3U or XMLTV URL) live
-/// in the encrypted [SecureTokenStore] under `vortx.iptv.cred.<slug>`, so they never enter a settings backup
-/// and never leave the device except to the worker over the signed edge.
+/// SharedPreferences holds installed links, including the converter capability. Local source
+/// details live in [SecureTokenStore]. An encrypted account payload can also contain credentials.
 ///
 /// TESTABILITY: all merge / tombstone / round-trip logic sits on the [IPTVPersistence] seam so it is
 /// unit-testable with an in-memory fake (the Android module has no Robolectric harness). Production binds
@@ -483,7 +479,9 @@ internal data class IPTVMetadataSnapshot(
     val playlistsJson: String?,
     val removedJson: String?,
     val pendingCleanupJson: String?,
-)
+) {
+    override fun toString(): String = "IPTVMetadataSnapshot"
+}
 
 internal sealed interface IPTVMetadataRead {
     data class Available(val snapshot: IPTVMetadataSnapshot) : IPTVMetadataRead
@@ -642,7 +640,9 @@ object IPTVPlaylists {
 }
 
 internal sealed interface IPTVCredentialRead {
-    data class Present(val value: String) : IPTVCredentialRead
+    data class Present(val value: String) : IPTVCredentialRead {
+        override fun toString(): String = "Present"
+    }
     data object Absent : IPTVCredentialRead
     data object Unavailable : IPTVCredentialRead
 }
@@ -681,7 +681,9 @@ internal data class IPTVPendingCleanup(
     val workerRevoked: Boolean = false,
     // Only Main may edit the account-wide playlist store. Older ownerless rows remain held.
     val ownerDigest: String? = null,
-)
+) {
+    override fun toString(): String = "IPTVPendingCleanup"
+}
 
 internal sealed interface IPTVPendingCleanupRead {
     data class Available(val cleanups: List<IPTVPendingCleanup>) : IPTVPendingCleanupRead

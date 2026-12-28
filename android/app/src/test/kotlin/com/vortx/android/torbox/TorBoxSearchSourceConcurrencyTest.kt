@@ -1,6 +1,9 @@
 package com.vortx.android.torbox
 
 import com.vortx.android.model.StreamSource
+import com.vortx.android.debrid.DebridService
+import com.vortx.android.debrid.ProviderCircuitBreaker
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -13,15 +16,111 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TorBoxSearchSourceConcurrencyTest {
+    @Test
+    fun searchRespectsBothPrimaryAndFallbackCooldowns() = runBlocking {
+        suspend fun refused(usenet: Int?, torrent: Int?, fallback: Int?, expectedCalls: Int, waitMs: Long) {
+            val count = AtomicInteger()
+            val calls = OkHttpClient.Builder().addInterceptor { chain ->
+                count.incrementAndGet()
+                val request = chain.request()
+                val path = request.url.encodedPath
+                val status = when {
+                    path.startsWith("/usenet/imdb_id:") -> usenet
+                    path.startsWith("/torrents/imdb_id:") -> torrent
+                    else -> fallback
+                } ?: throw IOException("offline fixture")
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(status)
+                    .message("Refused").header("Retry-After", if (status == 503) "23" else "12")
+                    .body("{}".toResponseBody()).build()
+            }.build()
+            val result = withTimeout(5_000) {
+                TorBoxSearch.search(calls, "tt1234567", 1, 2, "fixture") { issue -> issue(); true }
+            }
+            assertEquals(expectedCalls, count.get())
+            assertTrue(result.rateLimited && result.streams.isEmpty())
+            assertEquals(waitMs, result.retryAfterMs)
+        }
+        refused(503, 429, null, 2, 23_000L)
+        refused(429, null, 503, 2, 12_000L)
+        refused(null, null, 429, 3, 12_000L)
+        refused(null, null, 503, 3, 23_000L)
+    }
+
+    @Test
+    fun `healthy results survive a refused sibling without caching an incomplete search`() = runBlocking {
+        val fetchDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val provider = DebridService.TOR_BOX.id
+        try {
+            for ((index, status) in listOf(429, 503, 503).withIndex()) {
+                val imdb = "tt992310$index"
+                val content = "$imdb:1:2"
+                val hash = "a".repeat(40)
+                val calls = OkHttpClient.Builder().addInterceptor { chain ->
+                    val request = chain.request()
+                    val valid = request.url.encodedPath.startsWith("/torrents/imdb_id:")
+                    val body = if (valid) {
+                        """{"data":{"torrents":[{"hash":"$hash","type":"torrent","raw_title":"1080p","cached":false,"last_known_seeders":4}]}}"""
+                    } else "{}"
+                    Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("Fixture")
+                        .code(if (valid) 200 else status)
+                        .apply { if (!valid && index < 2) header("Retry-After", "60") }
+                        .body(body.toResponseBody()).build()
+                }.build()
+                val searches = AtomicInteger()
+                val source = TorBoxSearchSource(
+                    scope = CoroutineScope(SupervisorJob() + fetchDispatcher),
+                    fetchStreams = { id, season, episode, key ->
+                        searches.incrementAndGet()
+                        TorBoxSearch.search(calls, id, season, episode, key) { issue -> issue(); true }
+                    },
+                )
+                suspend fun search(generation: Long) {
+                    source.refresh(imdb, 1, 2, generation)
+                    withTimeout(5_000) { source.settlement.first { it.settled && it.requestGeneration == generation } }
+                }
+                try {
+                    search(1)
+                    assertEquals(hash, source.streamsFor(content).singleOrNull()?.infoHash)
+                    val first = source.snapshotFor(content)
+                    assertTrue(first.streams.single().measurement != null)
+                    if (index == 0) {
+                        source.retireWaitingEvidence(content, 1L, 0L, setOf(hash))
+                    } else {
+                        source.expireWaitingEvidence(content, 1L, first.epoch, Long.MAX_VALUE)
+                    }
+                    assertTrue(source.streamsFor(content).single().measurement == null)
+                    if (index < 2) {
+                        search(2)
+                        assertEquals(1, searches.get())
+                    }
+                    ProviderCircuitBreaker.shared.recordSuccess(provider, content)
+                    search(3)
+                    assertEquals(2, searches.get())
+                    assertEquals(hash, source.streamsFor(content).singleOrNull()?.infoHash)
+                } finally {
+                    source.close()
+                    ProviderCircuitBreaker.shared.recordSuccess(provider, content)
+                }
+            }
+        } finally {
+            fetchDispatcher.close()
+        }
+    }
+
     @Test
     fun `credential replaced before queued fetch cannot be spent on the network`() = runBlocking {
         val executor = Executors.newSingleThreadExecutor()

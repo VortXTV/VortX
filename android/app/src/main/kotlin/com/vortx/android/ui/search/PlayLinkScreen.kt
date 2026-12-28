@@ -42,6 +42,7 @@ import com.vortx.android.search.PlayLinkTarget
 import com.vortx.android.search.SavedLinksStore
 import com.vortx.android.search.classifyPlayLink
 import com.vortx.android.search.parseMagnet
+import com.vortx.android.search.playLinkPreview
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.NavigationBackIcon
@@ -217,6 +218,11 @@ fun PlayLinkScreen(
                 ),
                 modifier = Modifier.fillMaxWidth(),
             )
+            if (!working) {
+                remember(input, directLinksOnly) { playLinkPreview(input, directLinksOnly) }?.let { preview ->
+                    Text(preview, style = VortXTheme.type.label.copy(color = colors.textSecondary))
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                 PrimaryButton(
                     text = "Play",

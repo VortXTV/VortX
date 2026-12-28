@@ -71,17 +71,20 @@ private struct AlignedShape {
     var medianResidualMs = 40
     var workUsed = 1_000
     var cueCount = 10
+    var correctedCueCount: Int?
+    var measuredShift = 2_000
     var job: String = "6F1C2E8A-3B4D-4E5F-8A9B-0C1D2E3F4A5B"
 
     var reply: String {
         let confidence = confidence ?? matched * 1000 / max(total, 1)
         var cues: [String] = []
+        let count = correctedCueCount ?? cueCount
         for index in 0..<cueCount {
-            let start = 12_000 + index * 4_000
+            let start = index < count ? 10_000 + index * 4_000 + measuredShift : 3_600_000 + (index - count) * 4_000
             cues.append(#"{"startMs":\#(start),"endMs":\#(start + 2_000),"text":"Line \#(index + 1)"}"#)
         }
-        return #"{"kind":"subtitle_reference","result":{"version":1,"status":"aligned","originalJob":"\#(job)","#
-            + #""correction":{"offsetMs":\#(offsetMs),"driftPpm":\#(driftPpm),"confidence":\#(confidence),"#
+        return #"{"kind":"subtitle_reference","result":{"version":1,"status":"aligned","coveragePolicy":"verified_windows_v1","originalJob":"\#(job)","#
+            + #""correctedCueCount":\#(count),"correction":{"offsetMs":\#(offsetMs),"driftPpm":\#(driftPpm),"confidence":\#(confidence),"#
             + #""matched":\#(matched),"total":\#(total)},"medianResidualMs":\#(medianResidualMs),"#
             + #""workUsed":\#(workUsed),"cues":[\#(cues.joined(separator: ","))]}}"#
     }
@@ -218,6 +221,47 @@ private func startsAttempt(_ effects: [SubtitleTimingEffect]) -> Bool {
             }
         }
 
+        group("a legacy or different projection cannot replace the original file") {
+            let shape = AlignedShape().reply
+            let legacy = shape.replacingOccurrences(of: #""coveragePolicy":"verified_windows_v1","#, with: "")
+            let other = shape.replacingOccurrences(of: "verified_windows_v1", with: "whole_file")
+            let count = #""correctedCueCount":10,"#
+            let missing = shape.replacingOccurrences(of: count, with: "")
+            let empty = shape.replacingOccurrences(of: count, with: #""correctedCueCount":0,"#)
+            let tooMany = shape.replacingOccurrences(of: count, with: #""correctedCueCount":11,"#)
+            for reply in [legacy, other, missing, empty, tooMany] {
+                let outcome = align(srt, full) { _ in reply }
+                check("missing or unexpected coverage is unavailable", isEngineUnavailable(outcome))
+            }
+        }
+
+        group("unmodified later cues cannot dilute a large opening shift or turn it into drift") {
+            let sent = sentCues(24) + sentCues(30, startMs: 3_600_000)
+            let data = SubtitleTimingMath.srt(sent) ?? Data()
+            for shift in [8_000, -8_000, 5_000, 25, 0] {
+                var shape = AlignedShape()
+                shape.cueCount = sent.count
+                shape.correctedCueCount = 24
+                shape.measuredShift = shift  // deliberately different from the engine's offset
+                let reply = shape.reply
+                let outcome = align(data, reference(24)) { _ in reply }
+                let verdict = SubtitleTimingVerdict(outcome, sent: sent)
+                guard case .corrected(let summary, _, _) = verdict else {
+                    check("partial reply decoded", false); continue
+                }
+                check("measured \(shift) ms from the covered cues", summary.shiftMs == Int64(shift)
+                      && summary.ratePpm == 0 && !summary.foldable)
+                let run = throughMachine(verdict)
+                if abs(shift) > 5_000 {
+                    check("thin evidence restores the original", run.state == .original(.noReference)
+                          && run.effects == [.reselect(SubtitleMountID(subtitleKey: "addon:seam", base: .original))])
+                } else {
+                    check("a small partial correction keeps its own file", run.state == .corrected(
+                        source: .reference, shiftMs: Int64(shift), foldable: false))
+                }
+            }
+        }
+
         group("a good aligned reply gives aligned with the returned cues") {
             let reply = AlignedShape().reply
             let outcome = align(srt, full, language: "de", forced: true) { _ in reply }
@@ -313,6 +357,7 @@ private func startsAttempt(_ effects: [SubtitleTimingEffect]) -> Bool {
             _ = align(srt, full, language: "fr", forced: true) { query in recorder.record(query); return recordedRejection }
             let sent = recorder.all
             check("one query", sent.count == 1)
+            check("request opts into verified windows", sent.first?.contains("verified_windows_v1") == true)
             check("no language or forced field on the wire",
                   sent.allSatisfy { !$0.contains("fr") && !$0.contains("forced") && !$0.contains("language") })
         }

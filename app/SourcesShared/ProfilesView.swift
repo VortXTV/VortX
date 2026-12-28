@@ -1397,7 +1397,8 @@ struct ProfileEditorView: View {
                         }
                     }
                     HStack(spacing: Theme.Space.md) {
-                        VortXDialogField(title: "Or type your own: any emoji or a letter", text: $customAvatar)
+                        VortXDialogField(title: "Emoji or letter", text: $customAvatar)
+                            .accessibilityLabel("Custom avatar, emoji or letter")
                             .font(Theme.Typography.body)
                             .profileEditorField()
                             .onValueChange(of: customAvatar) { _ in

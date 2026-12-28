@@ -10,7 +10,7 @@
  * An object with an equivalent .extract callback is also accepted. A missing
  * callback, source, marker, owner, or final method fails closed.
  */
-function frameSourceContracts(core, facade, exact, receipts = []) {
+function frameSourceContracts(core, facade, exact, receipts = [], historical = false) {
     const failures = [];
     const checks = [];
     const slices = Object.create(null);
@@ -432,6 +432,21 @@ function frameSourceContracts(core, facade, exact, receipts = []) {
             'scheduleOwnedMetadata(value, intent: intent, selection: selection, source: change'
         ]
     );
+    const oldProjection = historical && core.includes('private static func streamAddonStatusProjection(data: Data,');
+    const statusCall = oldProjection
+        ? 'let status = try Self.streamAddonStatusProjection(data: data, details: details)'
+        : 'let status = try Self.streamAddonStatusProjection(value: value, details: details)';
+    if (!oldProjection) {
+        evaluate(
+            'status reads the captured tags and typed ready counts without reparsing all streams',
+            extract('core.streamAddonStatusProjection', core,
+                'private static func streamAddonStatusProjection(value: VortxJSON,', CORE_OWNER),
+            ['value["streams"]?.array', 'groups.count == details.streams.count', 'zip(groups, details.streams)',
+                'decoded.content?.ready?.count', 'request: decoded.request', 'selected: details.selected'],
+            ['JSONEncoder().encode(value)', 'jsonObject(with: data', 'stateData(', 'metadataSnapshot('],
+            []
+        );
+    }
     evaluate(
         'scheduled worker carries operation receipt through publish',
         schedule,
@@ -446,7 +461,7 @@ function frameSourceContracts(core, facade, exact, receipts = []) {
             'let task = Task.detached',
             'let data = try JSONEncoder().encode(value)',
             'let details = try JSONDecoder().decode(CoreMetaDetails?.self, from: data)',
-            'let status = try Self.streamAddonStatusProjection(data: data, details: details)',
+            statusCall,
             'await receiver.publish(.init(details: details, status: status), operation: operation)'
         ],
         ['metadataSnapshot(', 'stateData', 'captureMetadataSelection'],
@@ -458,7 +473,7 @@ function frameSourceContracts(core, facade, exact, receipts = []) {
             'let task = Task.detached',
             'let data = try JSONEncoder().encode(value)',
             'let details = try JSONDecoder().decode(CoreMetaDetails?.self, from: data)',
-            'let status = try Self.streamAddonStatusProjection(data: data, details: details)',
+            statusCall,
             'await receiver.publish'
         ]
     );

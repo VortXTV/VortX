@@ -273,5 +273,5 @@ fun main() {
     playlistScopeTransitionClassifierUsesOnlyAdmittedScopeEvidence()
     runBootstrapBoundaryCases()
     runForYouReloadBoundaryCases()
-    println("PASS projection_boundary_packet_complete prior_cases=15 bootstrap_schedules=6 foryou_schedule=1")
+    println("PASS projection_boundary_packet_complete prior_cases=15 bootstrap_schedules=7 foryou_schedule=1")
 }

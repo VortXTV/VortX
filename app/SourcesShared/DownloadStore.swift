@@ -139,7 +139,8 @@ final class DownloadStore: ObservableObject {
     private func load() {
         guard let data = try? Data(contentsOf: indexURL),
               let decoded = try? JSONDecoder.downloads.decode([DownloadRecord].self, from: data) else { return }
-        records = decoded.map { record in
+        let clean = decoded.map(\.forLocalIndex)
+        records = clean.map { record in
             guard record.isHLSPackage else { return record }
             var migrated = record
             migrated.setHLSProgress(record.fractionComplete)
@@ -154,6 +155,7 @@ final class DownloadStore: ObservableObject {
             #endif
             return migrated
         }.sorted { $0.addedAt > $1.addedAt }
+        if clean != decoded { persist() }
         for record in records where record.isHLSOffline { measureInstalledPackage(record) }
     }
 
@@ -165,19 +167,19 @@ final class DownloadStore: ObservableObject {
         try JSONEncoder.downloads.encode(snapshot).write(to: indexURL, options: .atomic)
     }
 
-    #if os(macOS)
-    /// The Mac external writer must have a durable attempt before it creates any file on the chosen volume.
-    func updateMacTransfer(id: UUID, _ change: (inout DownloadRecord) -> Void) throws {
+    /// Commit the full index before exposing an installed file or starting an external-volume attempt.
+    func commitTransfer(id: UUID, _ change: (inout DownloadRecord) -> Void) throws {
         guard let index = records.firstIndex(where: { $0.id == id }) else {
             throw CocoaError(.fileNoSuchFile)
         }
         var next = records
+        if let pending = pendingProgressRecords[id] { next[index] = pending }
         change(&next[index])
+        next[index] = next[index].forLocalIndex
         try writeIndex(next)
         pendingProgressRecords.removeValue(forKey: id)
         records = next
     }
-    #endif
 
     // MARK: CRUD
 
@@ -188,7 +190,17 @@ final class DownloadStore: ObservableObject {
         pendingProgressRecords[id] ?? record(id: id)
     }
 
+    var permitsLibrary: Bool {
+        let profiles = ProfileStore.shared
+        return DownloadLibraryAccess.permits(isKids: profiles.active?.isKids, needsPicker: profiles.needsPicker)
+    }
+
+    func detailStatus(libraryID: String, videoID: String) -> DownloadLibraryAccess.Detail {
+        DownloadLibraryAccess.detail(permitted: permitsLibrary, libraryID: libraryID, videoID: videoID) { records }
+    }
+
     func playableDownload(id: UUID, expected: PlaybackMeta) -> AppleDownloadedPlayback? {
+        guard permitsLibrary else { return nil }
         guard let current = record(id: id) else {
             return ServerOriginalStore.shared.playback(id: id, expected: expected)
         }
@@ -199,7 +211,7 @@ final class DownloadStore: ObservableObject {
 
     // The index cannot reconstruct the source facts required by the Kids stream filters.
     func playableDownload(for target: PlaybackMeta) -> AppleDownloadedPlayback? {
-        guard ProfileStore.shared.active?.isKids != true else { return nil }
+        guard permitsLibrary else { return nil }
         return DownloadRecord.playableCopy(of: target, in: records, fileExists: hasValidPlaybackFile)
             .flatMap { playableDownload(id: $0.id, expected: $0.playbackMeta) }
     }
@@ -207,7 +219,7 @@ final class DownloadStore: ObservableObject {
     func rememberedPlayableDownload(
         for target: PlaybackMeta, cardVideoID: String?, file: URL
     ) -> AppleDownloadedPlayback? {
-        guard ProfileStore.shared.active?.isKids != true else { return nil }
+        guard permitsLibrary else { return nil }
         let episode = EpisodePlaybackIdentity.isEpisodicContext(
             type: target.type, season: target.season, episode: target.episode, videoID: target.videoId
         )
@@ -221,13 +233,13 @@ final class DownloadStore: ObservableObject {
     }
 
     func offlineContinueWatchingDownload(for target: DownloadedContinueWatchingTarget) -> AppleDownloadedPlayback? {
-        guard ProfileStore.shared.active?.isKids != true else { return nil }
+        guard permitsLibrary else { return nil }
         return DownloadRecord.offlineContinueWatchingCopy(for: target, in: records, fileExists: hasValidPlaybackFile)
             .flatMap { playableDownload(id: $0.id, expected: $0.playbackMeta) }
     }
 
     func playableDownloads(libraryID: String, type: String) -> [AppleDownloadedPlayback] {
-        guard ProfileStore.shared.active?.isKids != true else { return [] }
+        guard permitsLibrary else { return [] }
         var seen = Set<String>()
         return records.filter {
             $0.contentId == libraryID && $0.type == type && $0.state == .completed
@@ -239,7 +251,7 @@ final class DownloadStore: ObservableObject {
 
     func nextPlayableDownload(after current: DownloadRecord) -> AppleDownloadedPlayback? {
         guard current.remoteURL != "vortx-offline://server" else { return nil }
-        guard ProfileStore.shared.active?.isKids != true else { return nil }
+        guard permitsLibrary else { return nil }
         let saved = record(id: current.id)
         let boundary = saved.flatMap {
             $0.state == .completed && $0.playbackMeta == current.playbackMeta ? $0.seasonBoundary : nil
@@ -344,6 +356,8 @@ final class DownloadStore: ObservableObject {
     }
 
     private func validatedPlaybackURL(for record: DownloadRecord) -> URL? {
+        // A misplaced archive marker cannot confer ordinary device-wide file access.
+        guard record.remoteURL != "vortx-offline://server" else { return nil }
         if let relative = record.hlsRelativePath {
             guard record.macDownloadLocationID == nil else { return nil }
             #if os(iOS)
@@ -364,7 +378,7 @@ final class DownloadStore: ObservableObject {
               resolved.lastPathComponent == candidate.lastPathComponent,
               let attributes = try? candidate.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
               attributes.isRegularFile == true, attributes.isSymbolicLink == false,
-              let size = attributes.fileSize, size > 0,
+              let size = attributes.fileSize, record.acceptsProgressivePlaybackSize(size),
               fileManager.isReadableFile(atPath: resolved.path) else { return nil }
         #if os(macOS)
         if record.macDownloadLocationID != nil, !hasInstalledMacTransfer(record) { return nil }
@@ -390,6 +404,7 @@ final class DownloadStore: ObservableObject {
     }
 
     func upsert(_ record: DownloadRecord) {
+        let record = record.forLocalIndex
         pendingProgressRecords.removeValue(forKey: record.id)
         var next = records
         if let idx = next.firstIndex(where: { $0.id == record.id }) {
@@ -414,13 +429,13 @@ final class DownloadStore: ObservableObject {
         if !persistIndex {
             var copy = pendingProgressRecords[id] ?? records[idx]
             mutate(&copy)
-            pendingProgressRecords[id] = copy
+            pendingProgressRecords[id] = copy.forLocalIndex
             scheduleProgressPublish()
             return
         }
         var copy = pendingProgressRecords.removeValue(forKey: id) ?? records[idx]
         mutate(&copy)
-        records[idx] = copy
+        records[idx] = copy.forLocalIndex
         persist()
     }
 
@@ -433,7 +448,7 @@ final class DownloadStore: ObservableObject {
             guard let idx = next.firstIndex(where: { $0.id == id }) else { continue }
             var copy = pendingProgressRecords.removeValue(forKey: id) ?? next[idx]
             mutate(&copy)
-            next[idx] = copy
+            next[idx] = copy.forLocalIndex
             changed = true
         }
         guard changed else { return }
@@ -593,6 +608,7 @@ final class DownloadStore: ObservableObject {
     }
 
     func readyDownloads() async -> [DownloadGroup] {
+        guard permitsLibrary else { return [] }
         let completed = records.filter { $0.state == .completed }
         var ready = Set<UUID>()
         for record in completed {
@@ -619,10 +635,12 @@ final class DownloadStore: ObservableObject {
     /// single-item group and renders as a plain row. Exposed on the store so BOTH the Apple TV downloads
     /// screen and the iOS downloads screen can render the same folders from one source of truth.
     func groupedDownloads(readyIDs: Set<UUID>? = nil) -> [DownloadGroup] {
+        guard permitsLibrary else { return [] }
         var order: [String] = []                       // group keys in newest-first encounter order
         var byKey: [String: [DownloadRecord]] = [:]
         for record in records {
             if let readyIDs, !readyIDs.contains(record.id) { continue }
+            if record.remoteURL == "vortx-offline://server" { continue }
             let key = record.groupingKey
             if byKey[key] == nil { order.append(key) }
             byKey[key, default: []].append(record)
@@ -659,7 +677,7 @@ struct AppleDownloadedPlayback {
     }
 
     @MainActor func ownsCurrentContext(core: CoreBridge) -> Bool {
-        profileID == ProfileStore.shared.activeID
+        DownloadStore.shared.permitsLibrary && profileID == ProfileStore.shared.activeID
             && isKids == (ProfileStore.shared.active?.isKids == true)
             && owner.stillOwnsCurrentContext(core: core)
     }

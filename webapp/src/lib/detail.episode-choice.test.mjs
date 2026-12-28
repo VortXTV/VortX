@@ -32,7 +32,7 @@ globalThis.history = { replaceState(_s, _t, url) { location.hash = url; } };
 const saved = new Map();
 globalThis.localStorage = { getItem: k => saved.get(k) ?? null, setItem: (k, v) => saved.set(k, v), removeItem: k => saved.delete(k) };
 const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
-const { fetchTopPicks } = await import("./addon.ts");
+const { fetchTopPicks, detailMeta } = await import("./addon.ts");
 const { isDesktop } = await import("./desktop.ts");
 const store = await import("./store.ts");
 const { activeProfile } = await import("./profiles.ts");
@@ -112,7 +112,7 @@ test("Detail with real account admission handles a guest quota failure and an un
       assert.match(host.textContent, /Approved description/);
       assert.deepEqual(f.requests, ["first/meta/series/tt9.json"]);
       assert.equal(store.cwPosition("tt9"), 0);
-      assert.equal(store.cwProgress("tt9"), 0);
+      assert.deepEqual(store.cwProgressForEpisodes(["tt9"]), [0]);
       assert.equal(store.toggleLibrary(title), false);
       store.recordProgress(title, 20, 120, first);
       assert.deepEqual([...saved], before);
@@ -201,6 +201,44 @@ for (const desktop of [false, true]) {
     } finally { delete globalThis.__TAURI__; }
   });
 }
+
+test("a delayed episode supplier cannot replace the selected title's roles and writer", async () => {
+  const f = setup();
+  f.answers.first = { ...title, cast: [{ name: " Ada ", character: "Captain", url: "https://hidden.invalid" },
+    "Ben", null, 7, { name: "Cy", roles: [{ character: "Pilot" }] }, "https://hidden.invalid", "x".repeat(161)],
+    director: "Director", writer: [{ name: "Author" }],
+    links: [{ category: "Actor", name: "Dana", role: "Doctor" }, { category: "Writer", name: "Author" }] };
+  const pending = Promise.withResolvers();
+  f.answers.second = pending.promise;
+  const check = () => {
+    for (const text of ["Ada", "Captain", "Ben", "Cy", "Pilot", "Dana", "Doctor", "Author"]) assert.ok(host.textContent.includes(text), text);
+    assert.doesNotMatch(host.innerHTML, /hidden\.invalid|Replacement|Other writer/);
+    assert.deepEqual(plays, []);
+  };
+  await f.open("#/detail/series/tt9");
+  check();
+  const request = press(choice());
+  await tick();
+  check();
+  pending.resolve({ ...donor, cast: ["Replacement"], writers: ["Other writer"] });
+  await request;
+  check();
+  assert.ok(control("open-episode"));
+});
+
+test("a failed first provider falls back as one page and legacy credits stay bounded", async () => {
+  const f = setup();
+  f.answers.first = new Error("unavailable");
+  f.answers.second = { ...title, cast: ["Old name"], writer: "Old writer" };
+  await f.open("#/detail/series/tt9");
+  assert.match(host.textContent, /Old name/);
+  assert.match(host.textContent, /Old writer/);
+  const meta = detailMeta({ ...title, cast: Array.from({ length: 200 }, (_, i) => "Actor " + i),
+    writers: [false, {}, "https://hidden.invalid", "Author"], director: 7 }, "series", "tt9");
+  assert.equal(meta.detailCredits.cast.length, 64);
+  assert.deepEqual(meta.detailCredits.writers, ["Author"]);
+  assert.equal(JSON.stringify(meta).includes("hidden.invalid"), false);
+});
 
 test("the remote can reach a real button and follow it to the episode list without a stream lookup", async () => {
   const f = setup();
@@ -748,4 +786,60 @@ test("a changed add-on order retires an expanded alternative before playback and
     assert.equal(plays[0].url, sameFile("other").url);
     assert.deepEqual(f.requests, requested);
   } finally { addonOrder(f.list, "stream").save(null); }
+});
+
+test("episode bars share one read per season render and follow the current profile", async () => {
+  const f = setup();
+  const key = "vortx.web.cw.v1";
+  const { getItem } = localStorage;
+  const { addProfile, setActiveProfile, deleteProfile } = await import("./profiles.ts");
+  const root = document.documentElement;
+  const style = root.style;
+  const owner = activeProfile().id;
+  const before = saved.get(key);
+  const row = { ...title, resumeId: "imdb:tt9:1:2", position: 30, duration: 120, updatedAt: 8 };
+  let other, reads = 0;
+  localStorage.getItem = k => {
+    if (k === key) ++reads;
+    return getItem(k);
+  };
+  async function render(count) {
+    closeDetail();
+    f.answers.first = { ...title, videos: Array.from({ length: count }, (_, i) => ({
+      ...episode, id: "tt9:1:" + (i + 1), episode: i + 1,
+    })) };
+    reads = 0;
+    await f.open("#/detail/series/tt9");
+    const buttons = host.querySelectorAll(".episode");
+    assert.equal(buttons.length, count);
+    return Array.from(buttons, button => button.querySelector(".cw-progress")?.innerHTML ?? "");
+  }
+  try {
+    saved.set(key, JSON.stringify([row]));
+    const short = await render(2);
+    assert.match(short[1], /width:25%/);
+    const shortReads = reads;
+    saved.set(key, JSON.stringify([{ ...row, position: 90 }]));
+    const long = await render(24);
+    assert.equal(reads, shortReads);
+    assert.equal(long.filter(Boolean).length, 1);
+    assert.match(long[1], /width:75%/);
+    root.style = { setProperty() {}, removeProperty() {} };
+    other = addProfile("Viewer", "B").id;
+    assert.equal(activeProfile().id, other);
+    assert.deepEqual(await render(2), ["", ""]);
+    setActiveProfile(owner);
+    assert.match((await render(2))[1], /width:75%/);
+    saved.delete(key);
+    assert.deepEqual(await render(2), ["", ""]);
+  } finally {
+    localStorage.getItem = getItem;
+    if (other) {
+      setActiveProfile(owner);
+      deleteProfile(other);
+    }
+    root.style = style;
+    if (before === undefined) saved.delete(key);
+    else saved.set(key, before);
+  }
 });

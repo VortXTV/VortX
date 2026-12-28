@@ -4,9 +4,11 @@ import com.vortx.android.home.CollectionsHubHttpTransport
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
@@ -23,7 +25,8 @@ internal object ForYouTmdb {
     private const val IMAGE_BASE = "https://image.tmdb.org/t/p"
     private val transport = CollectionsHubHttpTransport()
     /** At most six external-id lookups in flight, so several rows never burst TMDB into rate limiting. */
-    private val lookups = Semaphore(6)
+    private const val MAX_LOOKUPS = 6
+    private val lookups = Semaphore(MAX_LOOKUPS)
     private val imdbId = Regex("tt[0-9]{6,12}")
     private val appearanceGenres = setOf(10763, 10764, 10767)
 
@@ -89,23 +92,43 @@ internal object ForYouTmdb {
             date.take(4).takeIf { it.length == 4 })
     }
 
-    /** Over-fetch two candidates per slot (some have no IMDb id), keep order, de-duplicate, cap. */
+    /** Keep six requests moving, reserving a slot for every unresolved candidate. Only a miss,
+     * failure or duplicate can make another lookup necessary once all open slots are covered. */
     private suspend fun resolve(rows: List<Row>, limit: Int,
                                 read: suspend (String) -> JSONObject): List<Result<MetaItem?>> = coroutineScope {
-        rows.filter { it.poster != null }.take(limit * 2).map { row ->
-            async {
-                lookups.withPermit {
-                    attempt {
-                        val ids = read("/${if (row.series) "tv" else "movie"}/${row.tmdbId}/external_ids")
-                        if (ids.get("imdb_id") == JSONObject.NULL) return@attempt null
-                        val imdb = ids.getString("imdb_id")
-                        check(imdb.matches(imdbId) && imdb.any { it in '1'..'9' })
-                        MetaItem(id = imdb, type = if (row.series) MediaType.SERIES else MediaType.MOVIE, name = row.name,
-                            poster = row.poster, year = row.year, background = row.background)
-                    }
-                }
+        val candidates = rows.filter { it.poster != null }.take(limit * 2)
+        val pending = mutableMapOf<Int, Deferred<Result<MetaItem?>>>()
+        val ordered = arrayOfNulls<Result<MetaItem?>>(candidates.size)
+        val distinct = mutableSetOf<String>()
+        var next = 0
+        while (true) {
+            while (next < candidates.size && pending.size < MAX_LOOKUPS && distinct.size + pending.size < limit) {
+                val slot = next++
+                pending[slot] = async { lookups.withPermit { lookup(candidates[slot], read) } }
             }
-        }.awaitAll()
+            if (pending.isEmpty()) break
+            val (slot, result) = select<Pair<Int, Result<MetaItem?>>> {
+                pending.forEach { (index, lookup) -> lookup.onAwait { index to it } }
+            }
+            pending.remove(slot)
+            ordered[slot] = result
+            result.getOrNull()?.let { distinct.add(it.id) }
+        }
+        ordered.filterNotNull()
+    }
+
+    private suspend fun lookup(row: Row, read: suspend (String) -> JSONObject): Result<MetaItem?> = attempt {
+        val ids = read("/${if (row.series) "tv" else "movie"}/${row.tmdbId}/external_ids")
+        // Older catalogue replies omit the numeric ID. Never coerce or ignore an explicit mismatch.
+        if (ids.has("id")) {
+            val returned = ids.get("id")
+            check(returned == row.tmdbId || returned == row.tmdbId.toLong())
+        }
+        if (ids.get("imdb_id") == JSONObject.NULL) return@attempt null
+        val imdb = ids.getString("imdb_id")
+        check(imdb.matches(imdbId) && imdb.any { it in '1'..'9' })
+        MetaItem(id = imdb, type = if (row.series) MediaType.SERIES else MediaType.MOVIE, name = row.name,
+            poster = row.poster, year = row.year, background = row.background)
     }
 
     private fun List<Result<MetaItem?>>.cards(limit: Int) =

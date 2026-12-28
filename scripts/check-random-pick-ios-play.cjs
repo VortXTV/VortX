@@ -77,7 +77,9 @@ function contract(text) {
     episode.includes('.onReceive(core.metaDetailsPublisher) { randomPickPlayIntent?.invalidateMetadata($0) }'), 'raw metadata A-B-A revokes pending intent on both surfaces');
   need(episode.includes('!intent.bind(meta: meta, video: shownVideo, core: core, profiles: profiles)'), 'episode child conserves bound exact metadata and coordinates');
   need(episode.includes('var suppressPreferenceAutoPlay: Bool = false') &&
-    episode.includes('(autoPlayOnAppear || (!suppressPreferenceAutoPlay && SourcePreferences.shared.autoPickBest))'), 'ordinary preferences retained but navigation-only Open suppresses auto-pick');
+    episode.includes('autoPlayOnAppear || (!suppressPreferenceAutoPlay && SourcePreferences.shared.autoPickBest\n            && !WatchPartyLobby.shared.isPartyPage(watchPartyPage))') &&
+    episode.includes('if initialTraktNextEpisodeOffer == nil, shouldAutoPickEpisode, !didAutoPick {'),
+    'ordinary preferences retained but navigation-only Open and party pages suppress preference auto-pick');
   need(movie.includes('randomPickPlayIntent: route.intent, suppressPreferenceAutoPlay: true') &&
     forward.includes('suppressPreferenceAutoPlay: randomPickPlayIntent != nil'), 'Random episode and Library-series routes suppress unintended preference replay');
   for (const name of ['selectRandomEpisode', 'playTrailer', 'playExtra']) need(method(movie, name).includes('cancelPendingQuickWatch()'), name + ': manual action retires Library autoplay');
@@ -106,7 +108,7 @@ function contract(text) {
   }
   need((playMovie.match(/guard admitRandomPickPlayback\(quickWatchScope: quickWatchScope, ref: /g) || []).length === 3,
     'movie fast resume, race and fallback all admit');
-  need(playMovie.includes('if stream.mediaServerPlaybackURL == nil {\n            if prime && movieAttempt == nil { primePlayback(stream); attemptPrime = torrentPrime } else { core.loadEnginePlayer(for: stream) }'),
+  need(playMovie.includes('if stream.mediaServerPlaybackURL == nil {\n            if prime && movieAttempt == nil { primePlayback(stream, origin: earlyOrigin); attemptPrime = torrentPrime } else { core.loadEnginePlayer(for: stream) }'),
     'a server movie cannot bind the player before position admission');
   need(playMovie.includes('guard let resumeProposal else {') &&
     playMovie.includes('guard admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: ref, meta: pm) else { return }\n        if stream.mediaServerPlaybackURL != nil { primePlayback(stream) }'),
@@ -142,9 +144,21 @@ function contract(text) {
   }
   need(playMovie.includes('if !didTransferPlayback { ref?.nativeUsenetLease?.close(); attemptPrime?.cancel() }') &&
     method(episode, 'play').includes('if !didTransferPlayback { ref?.nativeUsenetLease?.close(); attemptPrime?.cancel() }'), 'rejected attempt closes its own lease and prime');
-  need(playMovie.includes('primePlayback(stream); attemptPrime = torrentPrime') && method(episode, 'play').includes('attemptPrime = torrentPrime'), 'cleanup captures only its own prime, never a newer manual task');
+  need(playMovie.includes('primePlayback(stream, origin: earlyOrigin); attemptPrime = torrentPrime') && method(episode, 'play').includes('attemptPrime = torrentPrime'), 'cleanup captures only its own prime, never a newer manual task');
+  need(movie.includes('await playMovie(explicitSourceChoice: true, earlyOrigin: origin, earlyStream: displayedBest)') &&
+    playMovie.includes('SourceOrigin.current(for: stream, clicked: earlyOrigin, groups: sourceList.groups)') &&
+    playMovie.includes('guard earlyOrigin == nil || (movieOrigin != nil && stream == earlyStream) else') &&
+    playMovie.includes('guard earlyOrigin == nil else { return }\n            let (url, refreshed, verifiedTorrentId, verifiedFileId) = await CWResume.resolvedURL(for: entry)'),
+    'early Watch retains the displayed origin and cannot renew a different request');
+  const fallback = playMovie.slice(playMovie.indexOf('let prime = ref == nil'));
+  const revalidate = 'guard await playbackOwner.isCurrent(), !Task.isCancelled, movieCurrent() else { return }';
+  before(fallback, revalidate, 'primePlayback(stream, origin: earlyOrigin)', 'early movie revalidates before binding');
+  before(fallback.slice(fallback.indexOf('let resumeProposal = await proposedResume(')), revalidate,
+    'initialResumeGate.admit(', 'early movie revalidates owner, page and origin after resume');
   const autoEpisode = method(episode, 'autoPickAndPlayEpisode');
-  need(autoEpisode.includes('randomPickPlayIntent == nil || sourceList.playbackReceipt(pin: sourcePin) != nil { break }'), 'episode waits for authoritative source receipt');
+  need(autoEpisode.includes('if sourceList.playbackReceipt(pin: sourcePin) != nil { break }') &&
+    autoEpisode.includes('let receipt = sourceList.playbackReceipt(pin: sourcePin), let best = sourceList.best,') &&
+    autoEpisode.includes('!preparing, shouldAutoPickEpisode,'), 'every episode auto-pick waits for a current receipt and preference');
   before(autoEpisode, 'randomPickSourceReceipt = receipt', 'StreamRanking.rankedCandidates(', 'episode receipt predates candidate capture');
 }
 contract(source);
@@ -190,7 +204,13 @@ const mutations = [
   ['randomPickSourceReceipt = nil', '// old receipt retained', 'manual cancellation keeps old source receipt'],
   ['randomPickSourceReceipt = receipt', '// receipt omitted', 'movie receipt not captured'],
   ['attemptPrime?.cancel()', '// rejected prime retained', 'obsolete prime keeps retrying'],
-  ['primePlayback(stream); attemptPrime = torrentPrime', 'primePlayback(stream)', 'cleanup cannot identify its own prime'],
+  ['primePlayback(stream, origin: earlyOrigin); attemptPrime = torrentPrime', 'primePlayback(stream, origin: earlyOrigin)', 'cleanup cannot identify its own prime'],
+  ['primePlayback(stream, origin: earlyOrigin)', 'primePlayback(stream)', 'early movie drops the displayed provider at engine bind'],
+  ['playMovie(explicitSourceChoice: true, earlyOrigin: origin, earlyStream: displayedBest)', 'playMovie(explicitSourceChoice: true)', 'early movie forgets the tapped origin'],
+  ['movieOrigin != nil && stream == earlyStream', 'movieOrigin != nil', 'early movie swaps the displayed stream'],
+  ['if sourceList.playbackReceipt(pin: sourcePin) != nil { break }', 'if randomPickPlayIntent == nil || sourceList.playbackReceipt(pin: sourcePin) != nil { break }', 'ordinary episode auto-pick accepts stale settlement'],
+  ['let receipt = sourceList.playbackReceipt(pin: sourcePin), let best = sourceList.best,', 'sourceList.isSettled, let best = sourceList.best,', 'episode timeout accepts stale settlement'],
+  ['guard await playbackOwner.isCurrent(), !Task.isCancelled, movieCurrent() else { return }\n        }\n        guard !Task.isCancelled else', 'guard movieCurrent() else { return }\n        }\n        guard !Task.isCancelled else', 'early movie misses account change during resume'],
   ['preparation.finish(preparingAttempt)', 'preparation.cancel()', 'old automatic callback clears manual spinner'],
   ['!intent.bind(meta: m, video: primary.video, core: core, profiles: profiles)', 'false', 'Library series drops authoritative coordinates'],
   ['!intent.bind(meta: meta, video: shownVideo, core: core, profiles: profiles)', 'false', 'episode child loses metadata admission'],

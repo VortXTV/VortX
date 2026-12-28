@@ -475,6 +475,37 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         }
     }
 
+    static func boundedRecentlyAdded(_ record: MediaServerRecord) async {
+        let original = store.showHomePosters
+        store.showHomePosters = false
+        defer { store.showHomePosters = original }
+        for kind in [MediaServerKind.jellyfin, .emby, .plex] {
+            var server = record
+            server.kind = kind
+            store.add(server, token: token)
+            let shelf = MediaServerCatalogsModel()
+            let card = kind == .plex
+                ? #"{"MediaContainer":{"Metadata":[{"type":"movie","Guid":[{"id":"imdb://tt1234567"}]}]}}"#
+                : #"[{"Type":"Movie","ProviderIds":{"Imdb":"tt1234567"}}]"#
+            let page = card + String(repeating: " ", count: 1_048_576 - card.utf8.count)
+            ServerFixture.reset()
+            ServerFixture.edit { $0.pages = [(200, page)] }
+            shelf.refresh()
+            await shelf.fixtureRefresh?.value
+            check(shelf.rails.flatMap(\.items).map(\.id) == ["tt1234567"],
+                  "\(kind) admits a complete recent page at the decoded byte limit")
+
+            ServerFixture.reset()
+            ServerFixture.edit { $0.pages = [(200, page + " ")] }
+            shelf.expireFixtureCache()
+            shelf.refresh()
+            await shelf.fixtureRefresh?.value
+            check(shelf.rails.isEmpty && shelf.notices.first?.state == .unavailable &&
+                  !store.servers[0].needsReauth && ServerFixture.edit { $0.requests.count == 1 },
+                  "\(kind) rejects one excess byte without a length, stale card, retry or refusal")
+        }
+    }
+
     static func posterAdmission(_ record: MediaServerRecord) async throws {
         store.add(record, token: token)
         ServerFixture.reset()
@@ -1453,6 +1484,7 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         let record = MediaServerRecord(name: "Fixture", kind: .jellyfin, urls: [base], userId: "user1")
         try await link()
         try await catalogue(record)
+        await boundedRecentlyAdded(record)
         try await posterAdmission(record)
         try await cachedRefusals(record)
         try await concurrent(record)

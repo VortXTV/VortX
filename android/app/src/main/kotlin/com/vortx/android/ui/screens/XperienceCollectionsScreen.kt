@@ -8,7 +8,6 @@ import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.result.ActivityResultRegistry
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
@@ -63,6 +62,7 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import com.vortx.android.R
 import com.vortx.android.engine.NativeXperienceCatalogGateway.SourceStatus
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.CheckedOpenDocument
 import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -180,6 +180,19 @@ private fun XperienceCollectionsScreen(
         if (tv && originalBrowser == null) { withFrameNanos { }; backFocus.requestFocus() }
     }
     val usable = state.phase == Phase.READY || state.phase == Phase.LOCAL_ACCEPTED
+    var pickerMessage by remember(originalRoute, originalPreview, originalBrowser, confirmation, state.phase, pasteVisible) {
+        mutableStateOf<Int?>(null)
+    }
+    fun requestFile(replacing: Preview? = null) {
+        // Starting a replacement retires its preview. Keep it if this device can only paste.
+        if (canChooseCollectionFile(activity)) {
+            pickerMessage = null
+            viewModel.beginFileImport(originalRoute, replacing)
+        } else {
+            pickerMessage = if (replacing == null) R.string.xperience_missing_picker
+                else R.string.xperience_paste_replacement
+        }
+    }
     val back: () -> Unit = {
         when {
             confirmation != null -> viewModel.cancelConfirmation(confirmation)
@@ -199,6 +212,7 @@ private fun XperienceCollectionsScreen(
         }
         if (state.busy) CircularProgressIndicator(modifier = Modifier.padding(12.dp))
         state.failure?.let { XperienceMessage(failureLabel(it)) }
+        pickerMessage?.let { XperienceMessage(stringResource(it)) }
         if (state.phase == Phase.LOCAL_ACCEPTED) XperienceMessage(stringResource(R.string.xperience_local_accepted))
         if (state.phase in setOf(Phase.IDLE, Phase.RETIRED, Phase.ERROR, Phase.CLOSED)) {
             // IDLE after process death never silently reopens under the new process/account.
@@ -208,12 +222,12 @@ private fun XperienceCollectionsScreen(
             XperienceBrowser(viewModel, originalBrowser, tv, onItem, Modifier.weight(1f), backFocus)
         } else if (originalPreview != null) {
             XperiencePreview(viewModel, originalPreview, tv, !state.busy, Modifier.weight(1f), onReplaceFile = {
-                viewModel.beginFileImport(originalRoute, originalPreview)
+                requestFile(originalPreview)
             }, onReplacePaste = { pasteTarget = originalPreview; pasteVisible = true })
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 XperienceAction(stringResource(R.string.xperience_import_file), tv, usable) {
-                    viewModel.beginFileImport(originalRoute)
+                    requestFile()
                 }
                 XperienceAction(stringResource(R.string.xperience_paste), tv, usable) { pasteTarget = null; pasteVisible = true }
             }
@@ -244,7 +258,10 @@ private fun XperienceCollectionsScreen(
         }
     }
     originalFileTicket?.let { originalTicket -> key(originalTicket.id) {
-        XperienceFilePresenter(viewModel, originalTicket, activity)
+        XperienceFilePresenter(viewModel, originalTicket, activity) {
+            pickerMessage = if (originalTicket.replacing == null) R.string.xperience_missing_picker
+                else R.string.xperience_reopen_replacement
+        }
     } }
     if (pasteVisible) XperiencePasteDialog(tv, onDismiss = { pasteVisible = false; pasteTarget = null }, onSubmit = { text ->
         viewModel.previewPaste(originalRoute, text, originalPasteTarget)
@@ -276,15 +293,20 @@ internal class XperienceDocumentRegistration(
     private var closed = false
     private var resultDelivered = false // Platform receiver state only; never a ticket/command target.
     // Register first: Android may synchronously deliver an already-pending original result here.
-    private val launcher = registry.register(launcherKey, ActivityResultContracts.OpenDocument()) { uri ->
+    private val launcher = registry.register(launcherKey, CheckedOpenDocument()) { uri ->
         resultDelivered = true
         onOriginalResult(uri)
     }
 
-    fun launchIfUnclaimed() {
-        if (closed || !claimOriginalLaunch()) return
-        try { launcher.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }
-        catch (_: ActivityNotFoundException) { dispose(changingConfigurations = false) }
+    fun launchIfUnclaimed(onUnavailable: () -> Unit = {}) {
+        if (closed || !claimOriginalLaunch() || resultDelivered) return
+        try {
+            launcher.launch(collectionFileTypes())
+        } catch (failure: RuntimeException) {
+            if (failure !is ActivityNotFoundException && failure !is SecurityException) throw failure
+            dispose(changingConfigurations = false)
+            if (!resultDelivered) onUnavailable()
+        }
     }
 
     fun dispose(changingConfigurations: Boolean) {
@@ -295,6 +317,17 @@ internal class XperienceDocumentRegistration(
     }
 }
 
+private fun collectionFileTypes() = arrayOf("application/json", "text/plain", "application/octet-stream")
+
+private fun canChooseCollectionFile(activity: ComponentActivity): Boolean = try {
+    CheckedOpenDocument().createIntent(activity, collectionFileTypes())
+    true
+} catch (_: ActivityNotFoundException) {
+    false
+} catch (_: SecurityException) {
+    false
+}
+
 /** Recreate only the platform receiver on configuration change. The controller retains the SAME
  * original ticket/key and launch claim. Process death has no ticket to re-register or permission to recapture. */
 @Composable
@@ -302,6 +335,7 @@ private fun XperienceFilePresenter(
     viewModel: XperienceCollectionsViewModel,
     originalTicket: XperienceCollectionsViewModel.FileTicket,
     activity: ComponentActivity,
+    onUnavailable: () -> Unit,
 ) {
     DisposableEffect(originalTicket, activity) {
         val originalRegistration = XperienceDocumentRegistration(activity.activityResultRegistry, originalTicket.launcherKey,
@@ -309,7 +343,7 @@ private fun XperienceFilePresenter(
             onOriginalResult = { uri -> viewModel.fileResult(originalTicket,
                 uri?.let { originalUri -> { activity.contentResolver.openInputStream(originalUri) } }) },
             cancelOriginal = { viewModel.cancelFileImport(originalTicket) })
-        originalRegistration.launchIfUnclaimed()
+        originalRegistration.launchIfUnclaimed(onUnavailable)
         onDispose { originalRegistration.dispose(changingConfigurations = activity.isChangingConfigurations) }
     }
 }

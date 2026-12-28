@@ -1,5 +1,6 @@
 package com.vortx.android.cast
 
+import com.vortx.android.player.PlayerState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -8,6 +9,54 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CastSessionCoordinatorTest {
+    @Test fun receiverVideoEvidenceIsIndependentOfTheAdvertisedContainer() {
+        fun read(mime: String?, width: Int, height: Int, capable: Boolean = true) =
+            CastVideoOutput.read(capable, mime, width, height)
+        assertEquals(CastVideoOutput.AUDIO_ONLY, read(" Audio/MP4; codecs=aac", 1920, 1080))
+        assertEquals(CastVideoOutput.AUDIO_ONLY, read("video/mp4", 1920, 1080, false))
+        assertEquals(CastVideoOutput.UNREPORTED, read("video/mp4", 0, 0))
+        assertEquals(CastVideoOutput.UNREPORTED, read(null, 1920, -1))
+        assertEquals(CastVideoOutput.UNREPORTED, read("audio/x-mpegurl", 0, 0))
+        assertEquals(CastVideoOutput.VIDEO, read("application/x-mpegURL", 1920, 1080))
+    }
+
+    @Test fun onlyAMatchingAudioOnlyReceiptCanRejectOurLoad() {
+        val f = Fixture().pending()
+        val sender = f.coordinator
+        val binding = checkNotNull(sender.binding)
+        val audio = status("load-A", 20_000L).copy(output = CastVideoOutput.AUDIO_ONLY)
+        assertNull(sender.freshStatus(binding, audio.copy(receipt = "other"), 4L))
+        assertTrue(f.failures.isEmpty())
+        val stop = checkNotNull(sender.freshStatus(binding, audio, 5L))
+        assertFalse(sender.isOwned)
+        assertTrue(f.events.isEmpty())
+        assertEquals(listOf("owner" to CastFailure.AUDIO_ONLY), f.failures)
+        assertFalse(stop.claim(binding, "other", "https://receiver.invalid/file", null, false))
+        assertTrue(stop.claim(binding, "load-A", "https://receiver.invalid/file", null, false))
+        assertNull(sender.freshStatus(binding, audio, 6L))
+        assertEquals(1, f.failures.size)
+    }
+
+    @Test fun lostVideoRestoresTheLastVideoPositionAndPauseExactlyOnce() {
+        val f = Fixture().pending()
+        val sender = f.coordinator
+        val binding = checkNotNull(sender.binding)
+        val paused = status("load-A", 40_000L).copy(playing = false, paused = true)
+        sender.freshStatus(binding, paused, 4L)
+        assertTrue(sender.isOwned)
+        assertFalse(sender.videoReported)
+        sender.freshStatus(binding, paused.copy(output = CastVideoOutput.VIDEO), 5L)
+        assertTrue(sender.videoReported)
+        assertNotNull(sender.freshStatus(binding, status("load-A", 900_000L).copy(output = CastVideoOutput.AUDIO_ONLY), 6L))
+        assertFalse(sender.isOwned)
+        assertFalse(sender.videoReported)
+        val back = checkNotNull(sender.takeResume("owner"))
+        assertEquals(40_000L, back.positionMs)
+        assertFalse(back.wantsPlay)
+        assertNull(sender.takeResume("owner"))
+        assertEquals(listOf("owner" to CastFailure.AUDIO_ONLY), f.failures)
+    }
+
     @Test fun refusingANewSelectionWithdrawsUnsentChoicesButKeepsAcceptedVideo() {
         for (started in listOf(false, true)) {
             val f = Fixture()
@@ -673,6 +722,120 @@ class CastSessionCoordinatorTest {
         assertNull(f.coordinator.takeResume("owner"))
     }
 
+    @Test fun deniedRouteIsDistinctFromUnavailableOrAlreadyDismissed() {
+        val f = Fixture()
+        val c = f.coordinator
+        c.routeFailed("owner", "A", SecurityException())
+        assertTrue(f.failures.isEmpty())
+        assertTrue(c.chooseRoute("owner", "A", 1L))
+        c.routeFailed("owner", "A", SecurityException())
+        assertTrue(c.chooseRoute("owner", "B", 2L))
+        c.routeFailed("owner", "B", IllegalStateException())
+        assertNull(c.tick(true, 90_000L))
+        assertEquals(listOf(CastFailure.PERMISSION, CastFailure.CONNECTION), f.failures.map { it.second })
+    }
+
+    @Test fun settledPictureInPictureSeekBeforeFirstEchoStillSupersedesLoad() {
+        for (viaTick in listOf(false, true)) {
+            var state = PlayerState(positionMs = 300_000L, seekRevision = 7L)
+            val start = checkNotNull(state.castSeekStamp(3L))
+            val f = Fixture().pending(localStart = CastLocalStart(true) { state.castSeekStamp(3L) == start })
+            val c = f.coordinator
+            val binding = c.binding!!
+            val echo = status("load-A", 301_000L)
+            assertNull(c.freshStatus(binding, echo.copy(playing = false, buffering = true), 4L))
+
+            // PiP calls engine.seekBy directly. Both native callbacks can finish between Cast reads.
+            state = state.copy(seekPending = true, seekRevision = 8L)
+            assertNull(state.castSeekStamp(3L))
+            state = state.copy(seekPending = false, positionMs = 310_000L, seekLandingMs = 310_000L)
+            val stop = checkNotNull(if (viaTick) c.tick(true, 5L) else c.freshStatus(binding, echo, 5L))
+            assertTrue(stop.claim(binding, "load-A", "https://receiver.invalid/file", null, false))
+            assertNull(c.freshStatus(binding, echo, 6L))
+            assertFalse(c.isOwned)
+            assertNull(c.takeResume("owner"))
+            assertTrue(f.events.isEmpty())
+            assertTrue(f.failures.isEmpty())
+        }
+    }
+
+    @Test fun ordinaryLocalClockMovementCannotInvalidateTheCastStart() {
+        var state = PlayerState(positionMs = 300_000L, seekRevision = 7L)
+        val stamp = checkNotNull(state.castSeekStamp(3L))
+        assertFalse(stamp == state.castSeekStamp(4L))
+        val f = Fixture().pending(localStart = CastLocalStart(true) { state.castSeekStamp(3L) == stamp })
+        state = state.copy(positionMs = 301_000L)
+        val c = f.coordinator
+        assertNull(c.tick(true, 4L))
+        assertNull(c.freshStatus(c.binding!!, status("load-A", 300_000L), 5L))
+        assertTrue(c.isOwned)
+        assertEquals(300_000L, c.point?.positionMs)
+    }
+
+    @Test fun localPauseOrSeekWinsWhileTheReceiverIsPreparing() {
+        for (pause in listOf(false, true)) for (viaTick in listOf(false, true)) {
+            val initial = Any()
+            var intent = initial
+            var seekRevision = 3L
+            val start = CastLocalStart(autoplay = true) { intent === initial && seekRevision == 3L }
+            val f = Fixture().pending(localStart = start)
+            val c = f.coordinator
+            val binding = c.binding!!
+            val echo = status("load-A", 300_000L)
+            assertNull(c.freshStatus(binding, echo.copy(playing = false, buffering = true), 4L))
+            if (pause) intent = Any() else seekRevision++
+            val stop = checkNotNull(if (viaTick) c.tick(true, 5L) else c.freshStatus(binding, echo, 5L))
+            assertFalse(stop.claim(binding, "unrelated", "https://receiver.invalid/file", null, false))
+            assertTrue(stop.claim(binding, "load-A", "https://receiver.invalid/file", null, false))
+            assertNull(c.freshStatus(binding, echo, 6L))
+            assertFalse(c.isOwned)
+            assertNull(c.takeResume("owner"))
+            assertTrue(f.events.isEmpty())
+            assertTrue(f.failures.isEmpty())
+        }
+    }
+
+    @Test fun receiverMustHonourAPausedLoadButCanResumeAfterAcceptance() {
+        var unchanged = true
+        val start = CastLocalStart(autoplay = false) { unchanged }
+        val echo = status("load-A", 300_000L)
+        val rejected = Fixture().pending(localStart = start)
+        val r = rejected.coordinator
+        assertNotNull(r.freshStatus(r.binding!!, echo, 4L))
+        assertFalse(r.isOwned)
+        assertNull(r.takeResume("owner"))
+        assertTrue(rejected.events.isEmpty())
+        assertEquals(CastFailure.PAUSED_START, rejected.failures.single().second)
+
+        val accepted = Fixture().pending(localStart = start)
+        val c = accepted.coordinator
+        assertNull(c.freshStatus(c.binding!!, echo.copy(playing = false, paused = true), 4L))
+        assertTrue(c.isOwned)
+        unchanged = false
+        assertNull(c.tick(true, 5L))
+        assertNull(c.freshStatus(c.binding!!, echo.copy(positionMs = 301_000L), 6L))
+        assertTrue(c.isPlaying)
+        assertTrue(accepted.failures.isEmpty())
+    }
+
+    @Test fun restrictedCommandsStayIndependentAndNeverArmASeekTimeout() {
+        val f = Fixture().active()
+        val c = f.coordinator
+        val echo = status("load-A", 300_000L)
+        c.freshStatus(c.binding!!, echo.copy(supportsPause = false), 5L)
+        assertFalse(c.canTogglePlayback)
+        assertEquals(310_000L, c.relativeTarget(10_000L))
+        c.freshStatus(c.binding!!, echo.copy(supportsSeek = false), 6L)
+        assertTrue(c.canTogglePlayback)
+        assertNull(c.relativeTarget(10_000L))
+        assertNull(c.seek(310_000L, 7L))
+        assertNull(c.tick(true, 60_000L))
+        assertTrue(c.isOwned)
+        assertTrue(f.failures.isEmpty())
+        c.freshStatus(c.binding!!, echo, 60_001L)
+        assertEquals(310_000L, c.seek(310_000L, 60_002L))
+    }
+
     private class Fixture {
         val events = mutableListOf<CastTimelineUpdate>()
         val failures = mutableListOf<Pair<String, CastFailure>>()
@@ -681,11 +844,11 @@ class CastSessionCoordinatorTest {
         }
         val a = Any(); val ca = Any(); val b = Any(); val cb = Any()
         init { coordinator.select("owner") }
-        fun pending(isLive: Boolean = false): Fixture {
+        fun pending(isLive: Boolean = false, localStart: CastLocalStart? = null): Fixture {
             check(coordinator.chooseRoute("owner", "A", 0L))
             coordinator.starting(a, "A", 1L)
             check(coordinator.begin(coordinator.started(a, ca, "A", 2L, a)!!, "load-A", 3L,
-                "https://receiver.invalid/file", isLive = isLive))
+                "https://receiver.invalid/file", isLive = isLive, localStart = localStart))
             return this
         }
         fun active(): Fixture {
@@ -699,6 +862,6 @@ class CastSessionCoordinatorTest {
     }
     companion object {
         private fun status(id: String, position: Long) = CastSessionCoordinator.Status(id, position, 2_000_000L,
-            playing = true, paused = false, buffering = false)
+            playing = true, paused = false, buffering = false, supportsPause = true, supportsSeek = true)
     }
 }

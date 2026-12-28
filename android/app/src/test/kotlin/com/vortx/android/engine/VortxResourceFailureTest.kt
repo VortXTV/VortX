@@ -88,6 +88,10 @@ class VortxResourceFailureTest {
 
     @Test fun timeoutsDoNotImplyAnHttpFailureOrAProviderRetryInterval() {
         assertEquals("Add-on request timed out.", listOf(failure("timeout", "timeout")).resourceFailureMessage())
+        assertEquals("Add-on unavailable for this request. Try again.",
+            listOf(failure("error", "unavailable")).resourceFailureMessage())
+        assertEquals("Try another source", listOf(failure("error", "unavailable"), failure("timeout", "timeout"))
+            .resourceFailureMessage("Try another source"))
         assertEquals("Add-on network request failed.", listOf(failure("error", "network")).resourceFailureMessage())
         assertEquals("Could not read the add-on response.", listOf(failure("error", "malformed")).resourceFailureMessage())
         assertEquals("Reached the data limit for add-on results.",

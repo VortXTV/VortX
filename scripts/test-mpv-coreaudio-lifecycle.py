@@ -17,12 +17,15 @@ import subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILD = ROOT / "app/build/coreaudio-lifecycle"
-PIN = "8c67647b50059406c5c0444903597281b81516cf"
+PIN = "b0841e8c4d156b8403dc1876c4cbd9011eb583f3"
 HASHES = {
-    "ao_coreaudio.c": "ea11a0cf81cd479479faf4534e63f01d4d49c89b9f8b388e5732f4417d2a4b27",
+    "ao_coreaudio.c": "cef78a42c26d4f4b9fd56198eb0d675592148baadc8fc8e433746b67b15649bc",
     "ao.c": "5fd091c800dbeb0d6f2c236ce9b1d88852266994c652f0c5317346ddc1d344e3",
-    "buffer.c": "e053296cdfe58a07b6bd2aa5554774ff5c54ca57c622a56636fb6fe8f0fed105",
+    "buffer.c": "d0f2d8c1cc991d558d1a7667e0ca98c7d915e07a137766ad775e8548d40a7531",
 }
+PATCH_SHA = "6793cd0a34fce03f52aa0919672c0a529e7ce3ce6fb7ce123dd22f2d6376bd16"
+# No other MPVKit patch changes ao_coreaudio.c, so this is also the assembled digest.
+PATCHED_SOURCE_SHA = "7655570e00300778f6e7ba79e4388956a0870ef9316b926f76fde5764497e9c6"
 UPSTREAM_HOST = "raw.githubusercontent.com"
 MAX_SOURCE_BYTES = 1024 * 1024
 # The build refuses every release ZIP that predates its own start marker. The CoreAudio lifetime fix
@@ -128,7 +131,7 @@ def verify_archive_gate(build_script):
 
 
 def main():
-    upstream = BUILD / "upstream/audio/out"
+    upstream = BUILD / "upstream" / PIN / "audio/out"
     upstream.mkdir(parents=True, exist_ok=True)
     sources = {}
     for name in HASHES:
@@ -160,19 +163,32 @@ def main():
     assert 'cmp -s "$source" "$destination" || fail' in copy_helper
     assert 'cp "$source" "$destination"' in copy_helper
     verify_archive_gate(build_script)
-    if patch.exists():
-        patched_root = BUILD / "patched"
-        patched = patched_root / "audio/out/ao_coreaudio.c"
-        patched.parent.mkdir(parents=True, exist_ok=True)
-        patched.write_text(variants["original"])
-        subprocess.run(["git", "apply", "--check", str(patch)], cwd=patched_root, check=True)
-        subprocess.run(["git", "apply", str(patch)], cwd=patched_root, check=True)
-        variants["patched"] = patched.read_text()
+    assert hashlib.sha256(patch.read_bytes()).hexdigest() == PATCH_SHA, "CoreAudio patch drift"
+    patched_root = BUILD / "patched"
+    patched = patched_root / "audio/out/ao_coreaudio.c"
+    patched.parent.mkdir(parents=True, exist_ok=True)
+    patched.write_text(variants["original"])
+    # Run relative to this isolated fixture even when app/build is inside a Git checkout.
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(BUILD))
+    subprocess.run(["git", "apply", "--check", str(patch)], cwd=patched_root, env=env, check=True)
+    subprocess.run(["git", "apply", str(patch)], cwd=patched_root, env=env, check=True)
+    data = patched.read_bytes()
+    assert hashlib.sha256(data).hexdigest() == PATCHED_SOURCE_SHA, "CoreAudio postimage drift"
+    variants["patched"] = data.decode()
 
     fixture = (ROOT / "scripts/fixtures/mpv-coreaudio-lifecycle.c").read_text()
     names = ["reinit_device", "init", "init_audiounit", "cancel_and_release_idle_work",
              "uninit", "hotplug_cb", "hotplug_init", "hotplug_uninit",
              "register_hotplug_cb", "unregister_hotplug_cb"]
+    # mpv 0.42 checks chmap before listener registration. It logs the default map
+    # instead of setting it and requests a reload when the output device changes.
+    upstream_red = ("unit-property", "hotplug-partial")
+    failures = ("device", "chmap", "component", "unit-new", "unit-init", "unit-property",
+                "unit-device", "unit-callback", "listener-first", "listener-second",
+                "hotplug-partial", "hotplug-first", "retry-registration", "exclusive",
+                "physical-format-failure")
+    successes = ("success", "hotplug-success", "changed-device", "refcount", "physical-format",
+                 "idle-work", "repeated-cleanup")
     for variant, source in variants.items():
         private = re.search(r"struct priv \{.*?\n\};", source, re.S).group()
         properties = re.search(r"static uint32_t hotplug_properties\[\] = \{.*?\n\};", source, re.S).group()
@@ -188,22 +204,21 @@ def main():
                         str(c_path), "-o", str(binary)], check=True)
         linked = subprocess.check_output(["otool", "-L", str(binary)], text=True)
         assert "CoreAudio.framework" not in linked and "AudioToolbox.framework" not in linked
-        cases = ["chmap", "unit-property", "hotplug-partial"] if variant == "original" else [
-            "device", "chmap", "component", "unit-new", "unit-init", "unit-property",
-            "unit-device", "unit-map", "unit-callback", "listener-first", "listener-second",
-            "hotplug-partial", "hotplug-first", "success", "hotplug-success", "refcount",
-            "retry-registration", "exclusive", "physical-format", "physical-format-failure",
-            "idle-work", "repeated-cleanup"]
+        cases = ("chmap", *upstream_red) if variant == "original" else failures + successes
         for case in cases:
-            result = subprocess.run([str(binary), case, variant], capture_output=True, text=True)
+            expected = "failure" if case in failures else "success"
+            result = subprocess.run([str(binary), case, variant, expected], capture_output=True,
+                                    text=True, timeout=60)
             (BUILD / f"{variant}-{case}.log").write_text(result.stdout + result.stderr)
-            if variant == "original":
+            if variant == "original" and case in upstream_red:
                 assert result.returncode != 0 and "heap-use-after-free" in result.stderr, (case, result.stderr)
                 print(f"EXPECTED RED original {case}: ASan heap-use-after-free")
             else:
-                assert result.returncode == 0, (case, result.stdout, result.stderr)
-                print(f"PASS patched {case}")
-    print("PASS: exact build patch, 3 native red controls + 22 patched lifecycle cases; no HAL/audio calls")
+                assert result.returncode == 0 and "runtime error:" not in result.stderr, (
+                    variant, case, result.stdout, result.stderr)
+                print(f"PASS {variant} {case}")
+    print(f"PASS: upstream chmap safe, {len(upstream_red)} native red controls, "
+          f"{len(failures + successes)} patched lifecycle cases; no HAL/audio calls")
 
 
 if __name__ == "__main__":

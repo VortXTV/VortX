@@ -133,7 +133,11 @@ private final class StartupFixture: @unchecked Sendable {
             byteLength: bytes, start: old.last?.end ?? 0, duration: duration)
         stream.snapshot.window = VortXHLSWindow(segments: old + [segment])
         stream.resources.insert(.video(segmentID: segment.id))
+        #if STARTUP_RESERVATION
+        producerDidPublish(segment)
+        #else
         refreshProducerLeadGate(producedReceipt: segment)
+        #endif
         return true
     }
     func alignSiblings(audioDuration: Double = 4) {
@@ -145,12 +149,37 @@ private final class StartupFixture: @unchecked Sendable {
         for segment in video.segments { stream.resources.insert(.audio(renditionID: 1, segmentID: segment.id)) }
     }
     func master() -> Bool { prepareMasterPublication() != nil }
+    #if STARTUP_RESERVATION
+    private let stateLock = NSLock()
+    var waitingMasters: Int { stateLock.withLock { masterWaiters.count } }
+    private(set) var timeouts = 0
+    private func handleMountTimeout() { timeouts += 1 }
+    func waitForMaster(budget: TimeInterval = 1, afterProbe: (Int) -> Void)
+        -> (ready: Bool, probes: Int, milliseconds: Double) {
+        let start = ProcessInfo.processInfo.systemUptime
+        precondition(mountDeadline.start(now: start, duration: budget) != nil)
+        var probes = 0
+        let master = waitForMount(wakeOnSegment: true) { () -> MasterPublication? in
+            let result = prepareMasterPublication()
+            probes += 1
+            afterProbe(probes)
+            return result
+        }
+        return (master != nil, probes, (ProcessInfo.processInfo.systemUptime - start) * 1_000)
+    }
+    #endif
     func poll() { pollPreparedReadiness() }
     func clock(_ seconds: Double, epoch: UInt64? = nil) {
         reportPlaybackPosition(playerSeconds: seconds, receiptEpoch: epoch ?? seekAnchorState.playbackReceiptEpoch)
     }
     func end() { stream.snapshot.ended = true; producerTerminated = true }
-    func cancel() { isInvalidated = true; stream.cancel() }
+    func cancel() {
+        isInvalidated = true
+        #if STARTUP_RESERVATION
+        wakeMasterWaiters()
+        #endif
+        stream.cancel()
+    }
     func adopt() -> Bool { adoptPrepared(onStartupTimeout: { _ in }) }
     func waitForPreparation() {
         let deadline = Date(timeIntervalSinceNow: 1)
@@ -193,6 +222,47 @@ enum HLSStartupReservationTests {
         let normal = StartupFixture()
         for _ in 0..<3 { normal.publish(bytes: 8 * mib) }
         check(normal.master() && !normal.paused, "ordinary bitrate retains coherent startup without unnecessary park")
+        #if STARTUP_RESERVATION
+        // Close the third fragment after an unsuccessful probe, just before the request actually waits.
+        for budget in [1.0, 0.06] {
+            let edge = StartupFixture()
+            for _ in 0..<2 { edge.publish(bytes: 8 * mib) }
+            let result = edge.waitForMaster(budget: budget) { probe in
+                if probe == 1 { edge.publish(bytes: 8 * mib) }
+            }
+            print("RECEIPT publication budgetMs=\(budget * 1_000) probes=\(result.probes) elapsedMs=\(result.milliseconds) ready=\(result.ready)")
+            check(result.ready && result.probes == 2 && edge.cohortCount == 3 && edge.timeouts == 0 && edge.waitingMasters == 0,
+                  "publication between probe and wait admits the complete cohort within \(budget)s")
+        }
+        let siblings = StartupFixture(siblings: true), other = StartupFixture()
+        for _ in 0..<2 { siblings.publish(bytes: 8 * mib) }
+        let alignedResult = siblings.waitForMaster { probe in
+            if probe == 1 {
+                other.publish(bytes: 8 * mib)
+                check(siblings.waitingMasters == 1 && other.waitingMasters == 0, "another mount cannot wake this request")
+                siblings.publish(bytes: 8 * mib)
+                check(siblings.waitingMasters == 0, "publication consumes one registration")
+            } else if probe == 2 {
+                check(siblings.cohortCount == 0, "video wake cannot advertise missing audio and subtitles")
+                siblings.alignSiblings() // No further video callback.
+            }
+        }
+        print("RECEIPT late siblings probes=\(alignedResult.probes) elapsedMs=\(alignedResult.milliseconds)")
+        check(alignedResult.ready && alignedResult.probes == 3 && siblings.stream.receipts.count == 4
+              && siblings.waitingMasters == 0, "timed retry still publishes aligned siblings without another segment")
+        let interrupted = StartupFixture()
+        let stopped = interrupted.waitForMaster(budget: 0.06) { _ in interrupted.cancel() }
+        check(!stopped.ready && stopped.probes == 1 && interrupted.waitingMasters == 0 && interrupted.timeouts == 0,
+              "cancellation between probe and wait releases the registration without a timeout")
+        let expired = StartupFixture()
+        for _ in 0..<2 { expired.publish(bytes: 8 * mib) }
+        let late = expired.waitForMaster(budget: 0.04) { probe in
+            if probe == 1 { expired.publish(bytes: 8 * mib) }
+            if probe == 2 { Thread.sleep(forTimeInterval: 0.05) }
+        }
+        check(!late.ready && late.probes == 2 && expired.timeouts == 1 && expired.waitingMasters == 0,
+              "a woken successful probe completing past the original deadline is rejected once")
+        #endif
         let clock = StartupFixture()
         clock.clock(0)
         check(clock.budget == 288 * mib, "initial zero clock is not consumption proof")

@@ -2,6 +2,7 @@ package com.vortx.android.sync
 
 import android.content.Context
 import android.system.Os
+import com.vortx.android.engine.FirstFileInstall
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.FileAlreadyExistsException
@@ -421,8 +422,7 @@ internal class AccountFileRestoreJournal private constructor(
         if (replace) {
             Files.move(paths.stage, paths.record, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } else {
-            Files.createLink(paths.record, paths.stage)
-            Files.delete(paths.stage)
+            FirstFileInstall.move(paths.stage, paths.record)
         }
         syncDirectory(directory)
         check(sealedDigest(paths.record) == expectedDigest)

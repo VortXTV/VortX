@@ -143,3 +143,15 @@ test("every other choice group on the screen marks the choice that is on for a s
     assert.equal(states.filter((value) => value === "true").length, group.querySelectorAll(".seg.selected").length);
   }
 });
+
+
+test("Trakt tells web and desktop users where to connect without offering an unsupported web login", () => {
+  const label = find('[data-setting-label="Trakt"]');
+  assert.ok(label);
+  assert.match(label.textContent, /Settings.*Integrations/);
+  assert.match(label.textContent, /Apple.*Android/);
+  assert.match(label.textContent, /Android TV.*Trakt & SIMKL/);
+  assert.match(label.textContent, /read-only.*badges/i);
+  assert.equal(label.parentNode.querySelector("button"), null);
+  assert.equal(label.parentNode.querySelector("input"), null);
+});

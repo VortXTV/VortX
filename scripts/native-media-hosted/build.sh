@@ -63,7 +63,7 @@ if [[ $lane == apple ]]; then
         bash scripts/build-mpvkit-dvfel.sh
     # Existing builder already runs these; explicit retained log identifies candidate acceptance only.
     bash scripts/verify-mpvkit-dvfel-artifacts.sh "$out/MPVKit-DVFEL" \
-        --dependency-profile native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7 \
+        --dependency-profile native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8 \
         --shaderc-inputs "$upstream/dist/libshaderc-2026.1.0" \
         --openssl-builds "$upstream/dist/openssl/vortx-openssl-builds.json" \
         --crypto-work "$upstream" > "$out/apple-artifact-gate.txt" 2>&1
@@ -89,7 +89,7 @@ if [[ $lane == apple ]]; then
     [ -f "$crypto_chain" ] || exit 1
     cp "$crypto_capture/archives/gmp-6.3.0.tar.xz" "$out/apple-crypto-source-gmp.tar.xz"
     cp "$crypto_capture/archives/nettle-4.0.tar.gz" "$out/apple-crypto-source-nettle.tar.gz"
-    cp "$crypto_capture/archives/gnutls-3.8.13.tar.xz" "$out/apple-crypto-source-gnutls.tar.xz"
+    cp "$crypto_capture/archives/gnutls-3.8.14.tar.xz" "$out/apple-crypto-source-gnutls.tar.xz"
     cp "$crypto_capture/crypto-release-sources.tar" "$out/apple-crypto-release-sources.tar"
     cp "$crypto_capture/crypto-release-sources.json" "$out/apple-crypto-release-sources.json"
     cp "$crypto_chain" "$out/apple-crypto-chain.json"
@@ -98,9 +98,9 @@ if [[ $lane == apple ]]; then
     [ -d "$subtitle_capture/archives" ] && [ -f "$subtitle_capture/subtitle-release-sources.tar" ] &&
         [ -f "$subtitle_capture/subtitle-release-sources.json" ] || exit 1
     [ -f "$subtitle_builds" ] || exit 1
-    cp "$subtitle_capture/archives/libunibreak-8.0.tar.gz" "$out/apple-subtitle-source-unibreak.tar.gz"
-    cp "$subtitle_capture/archives/fribidi-1.0.17.tar.xz" "$out/apple-subtitle-source-fribidi.tar.xz"
-    cp "$subtitle_capture/archives/harfbuzz-15.0.0.tar.xz" "$out/apple-subtitle-source-harfbuzz.tar.xz"
+    cp "$subtitle_capture/archives/libunibreak-8.0.1.tar.gz" "$out/apple-subtitle-source-unibreak.tar.gz"
+    cp "$subtitle_capture/archives/fribidi-1.0.18.tar.xz" "$out/apple-subtitle-source-fribidi.tar.xz"
+    cp "$subtitle_capture/archives/harfbuzz-15.2.0.tar.xz" "$out/apple-subtitle-source-harfbuzz.tar.xz"
     cp "$subtitle_capture/archives/libbluray-1.5.0.tar.xz" "$out/apple-bluray-source.tar.xz"
     cp "$subtitle_capture/archives/freetype-37515cf56ba3349656049edbed89ffc6f6466f2d.tar.gz" "$out/apple-freetype-source.tar.gz"
     cp "$subtitle_capture/subtitle-release-sources.tar" "$out/apple-subtitle-release-sources.tar"
@@ -135,7 +135,7 @@ if config.get("include-system-site-packages") != "false":
     raise SystemExit("System site packages are not permitted")
 packages = {}
 for distribution, module_name, expected_version in [
-        ("meson", "mesonbuild", "1.12.1"), ("Jinja2", "jinja2", "3.1.6"),
+        ("meson", "mesonbuild", "1.13.0"), ("Jinja2", "jinja2", "3.1.6"),
         ("MarkupSafe", "markupsafe", "3.0.4"), ("jsonschema", "jsonschema", "4.26.0"),
         ("attrs", "attrs", "26.1.0"),
         ("jsonschema-specifications", "jsonschema_specifications", "2025.9.1"),
@@ -170,15 +170,12 @@ PYTHON_TOOLCHAIN
         mkdir -p "$upstream/$(dirname "$relative")"
         cp "$overlay/$relative" "$upstream/$relative"
     done
-    # Keep the selected producer's HTTP interruption fix and use the same new
-    # upstream audio/seek backports as Apple. All patch bytes are input-hash bound.
+    # The release includes the previous audio, seek and edition fixes.
+    # Keep the same HTTP interruption and local observation patches as Apple.
     mkdir -p "$upstream/buildscripts/patches/mpv"
     cp "$root/scripts/mpv-http-seek-interrupt.patch" "$upstream/buildscripts/patches/mpv/0001-http-seek-interrupt.patch"
-    cp "$root/scripts/mpv-upstream-audio-layout-bounds.patch" "$upstream/buildscripts/patches/mpv/0002-upstream-audio-layout-bounds.patch"
-    cp "$root/scripts/mpv-upstream-gpu-next-seek-reset.patch" "$upstream/buildscripts/patches/mpv/0003-upstream-gpu-next-seek-reset.patch"
     # Same original-source witness prerequisite as Apple; no renderer/consumer activation.
     cp "$root/scripts/mpv-original-local-file-witness.patch" "$upstream/buildscripts/patches/mpv/0004-original-local-file-witness.patch"
-    cp "$root/scripts/mpv-upstream-edition-title-lifetime.patch" "$upstream/buildscripts/patches/mpv/0005-upstream-edition-title-lifetime.patch"
     # Same bounded decoder foundation as Apple; no renderer/host activation.
     cp "$root/scripts/mpv-owned-subtitle-constructor.patch" "$upstream/buildscripts/patches/mpv/0006-owned-subtitle-constructor.patch"
     # Same first-drain publication lifecycle as Apple; app caller ownership remains separate.
@@ -196,6 +193,7 @@ PYTHON_TOOLCHAIN
     cp "$root/scripts/mpv-original-transport-evidence.patch" "$upstream/buildscripts/patches/mpv/0013-original-transport-evidence.patch"
     # Coherent finite reader and native owned publication follow the route prerequisite.
     cp "$root/scripts/mpv-finite-reference-reader.patch" "$upstream/buildscripts/patches/mpv/0014-finite-reference-reader.patch"
+    cp "$root/scripts/mpv-android-build-rpath.patch" "$upstream/buildscripts/patches/mpv/0015-android-build-rpath.patch"
     # FFmpeg's sorted sequence keeps the existing TLS distrust patch first.
     # The same source bytes as Apple add optional paired response metadata only.
     cp "$root/scripts/ffmpeg-response-witness.patch" "$upstream/buildscripts/patches/ffmpeg/0002-response-witness.patch"
@@ -203,6 +201,7 @@ PYTHON_TOOLCHAIN
     cp "$root/scripts/ffmpeg-sent-request-evidence.patch" "$upstream/buildscripts/patches/ffmpeg/0004-sent-request-evidence.patch"
     cp "$root/scripts/ffmpeg-original-transport-evidence.patch" "$upstream/buildscripts/patches/ffmpeg/0005-original-transport-evidence.patch"
     cp "$root/scripts/ffmpeg-finite-reference-reader.patch" "$upstream/buildscripts/patches/ffmpeg/0006-finite-reference-reader.patch"
+    cp "$root/scripts/ffmpeg-http-completeness.patch" "$upstream/buildscripts/patches/ffmpeg/0007-http-completeness.patch"
     git -C "$upstream" apply --check "$root/scripts/native-media-hosted/android-assembly.patch"
     git -C "$upstream" apply "$root/scripts/native-media-hosted/android-assembly.patch"
     # Use the hosted SDK; bypass upstream download-sdk.sh's moving gas-preprocessor/master fetch.
@@ -212,7 +211,7 @@ PYTHON_TOOLCHAIN
     sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
     [[ -x $sdkmanager ]] || exit 1
     printf 'y\n' | "$sdkmanager" --sdk_root="$ANDROID_HOME" \
-        'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;30.0.16248370' 'cmake;4.1.2'
+        'platforms;android-37.2' 'build-tools;37.0.0' 'ndk;30.0.16248370' 'cmake;4.4.5'
     gas="$upstream/buildscripts/sdk/bin/gas-preprocessor.pl"
     curl --fail --location --proto '=https' --proto-redir '=https' --max-time 120 \
         'https://raw.githubusercontent.com/FFmpeg/gas-preprocessor/ac1836309c2e77023c228b7184485597286289d3/gas-preprocessor.pl' -o "$gas"
@@ -230,46 +229,46 @@ PYTHON_TOOLCHAIN
     bash -e include/download-deps.sh
     bash patch.sh
     # Require the exact reviewed HTTP afterimage before any native compilation.
-    [[ $(git -C deps/ffmpeg rev-parse HEAD) == 946fcce07b6dcd0331c8cc609192aeff5e1924f8 ]] || exit 1
-    printf '%s  %s\n' d1301474b4389256f9862565a399a8888366a68d2e3630338848289fe8a9c831 \
+    [[ $(git -C deps/ffmpeg rev-parse HEAD) == 74e4393595cf2b5857f0da925c4e0dd74ea306e5 ]] || exit 1
+    printf '%s  %s\n' 86b00312739e8cde6de4e59b98fc4f881d07e868305da02ac1f30f946a6d3dc1 \
         deps/ffmpeg/libavformat/http.c | shasum -a 256 -c -
     # Layout and actual TLS producer changes must come from the same full source build.
     printf '%s  %s\n' \
-        14e3acc5a6715d48edb3dadb2f5248deaa38c36b30ff763e9be4b89edf2b1a0c deps/ffmpeg/libavformat/url.h \
-        16bf38abc7a5b5586268c71723041df2b90b7b99a8fbaeb06c8b20926534fe7a deps/ffmpeg/libavformat/avio.c \
+        d6550a6eed6f0737f3d5eb30a35172fd16ad3b60131105c0aba185ca103e8d13 deps/ffmpeg/libavformat/url.h \
+        08afc970c1bc636c6a1e3997349fb8b182106398cf1202f07fa034686466f70c deps/ffmpeg/libavformat/avio.c \
         cc9c11534ff5017d5931bb06788f95f10e9809953e5ec1cc03114a3a877cdcce deps/ffmpeg/libavformat/tcp.c \
         0f07be92b62cefb53c6db5552951c658c756fac36ce22b03ccca8a044f1911f2 deps/ffmpeg/libavformat/tls.c \
-        257c76932de48ed84bf849a44ca9ea6fe85adb93a26bb4f7112b19000084ff19 deps/ffmpeg/libavformat/tls.h \
-        b04fb28df85f1ef3883b4927d0bfab4477f400128c122f794ff13b4b9c85bebc deps/ffmpeg/libavformat/tls_securetransport.c \
-        7099664b2c15a784db38a0db7956f718862201ef6c02d27779b2fc654b44aeac deps/ffmpeg/libavformat/tls_mbedtls.c \
+        bbde2968fa89c0fc5933ba8e366ac67783767eff80bc1038d1858a0c2d409255 deps/ffmpeg/libavformat/tls.h \
+        3df90e29c83d353a302014ba08969e80b621273412a9e059a7a9d03cd5b046ae deps/ffmpeg/libavformat/tls_securetransport.c \
+        8ba2b789fd04c7e2771a82908d310d0049426831197f43dc94af96db3b993fe3 deps/ffmpeg/libavformat/tls_mbedtls.c \
         a8c74f929942423550dba65f738fd4d2ad2d63d975665f64e6da1b00f5001645 deps/ffmpeg/libavformat/vortx_reference_reader.inc \
         e0ccea8466e28169d0882fd664081baa09d3a39626d5351a31804b6dc4bb4e94 deps/ffmpeg/libavformat/vortx_reference_pin.h \
         adaeb9d58c20ba3305bce4784205c20d6276ba67a758a9ec7207c850c7ba8d87 deps/ffmpeg/libavformat/vortx_reference_reader_stream.h \
         fa5f8e163d9368b30db6a9c7f0c69ed36e91d6a23ca409b7ba468c7d2282751c deps/ffmpeg/libavformat/vortx_reference_sparse.h \
         0e3201c26657765a1e6e7a15fe9db1bcac5cf96a8cb7e9d691533e0f4bf3f15f deps/ffmpeg/libavformat/vortx_reference_sparse.inc | shasum -a 256 -c -
-    [[ $(git -C deps/mpv rev-parse HEAD) == 8c67647b50059406c5c0444903597281b81516cf ]] || exit 1
+    [[ $(git -C deps/mpv rev-parse HEAD) == b0841e8c4d156b8403dc1876c4cbd9011eb583f3 ]] || exit 1
     printf '%s  %s\n' \
-        f5a4cd7bf4e29902ef965e43027755c19ded1423129a3fbe9808ad89e64c0e1c deps/mpv/demux/demux.c \
-        bee52b38477ce7c8efd9a50e778f720ea8c9eec577afab29998682c26ffe75e2 deps/mpv/demux/demux.h \
-        d945ae1699d383c3d645d2ab963abb166fd0c19f10a4ab144505e7fbfb0408fb deps/mpv/demux/demux_lavf.c \
+        c9fa0d57ff5aef513cea5b1037398624888b9ef13d65c2380d2a8ab845aba849 deps/mpv/demux/demux.c \
+        110c9aa0f898d126a5dceeb803fcd2c8b7d29c6f23017f571a1d7663822898be deps/mpv/demux/demux.h \
+        df6861e43945f5228e09fa4389f5db00b10c5adfef31d060e418bab90440e655 deps/mpv/demux/demux_lavf.c \
         222ec8920d38971d386470d8172e45a89a52350eb352124ddf954be9409b792b deps/mpv/demux/reference_reader.c \
         59d669fb370bc12f01856031b8f9d908eb1d50a927d955ecb1fe0b4484c2407d deps/mpv/demux/reference_reader.h \
         ded5dc02785e98934a966de87df4337e4c6aed0275bce26da2017883917f4c8d deps/mpv/demux/reference_reader_internal.h \
-        650bf7b94771e70a6b934b21e362bc77f66ceb1d23ee684d2b169c6e694544a5 deps/mpv/stream/stream_lavf.c \
+        becaef445d66e7944fdcd4b5f58a3b362af042aae591b01be0b67699d2283be1 deps/mpv/stream/stream_lavf.c \
         1f606a977b55f18fdb9f9fc7f5e4549b5774bef10a06c33b06ab945531909b29 deps/mpv/stream/reference_source.h \
         adaeb9d58c20ba3305bce4784205c20d6276ba67a758a9ec7207c850c7ba8d87 deps/mpv/stream/vortx_reference_reader_stream.h \
-        32c9a1321883f6a980652173061c9c01727ef83b7a0dfe6e8e3a22364b753d47 deps/mpv/meson.build \
+        0718687edaa9004652b7dcbb361d92c7e0116fed4f18b710dddb1ff92915955c deps/mpv/meson.build \
         014b93845488ef873a4d29c4c8dd4ada69d244626e7a7b38bac82809989c6b29 deps/mpv/player/owned_subtitle.c \
         8d2f0ee5c972d1da69213cd80fbe249bcf3f19d9de8a2ef87e241d2f08f06284 deps/mpv/player/owned_subtitle.h \
-        e7a19f392bb69e9d208382f157234ac3c908d22a0d4afee5f372ee8f9d33dade deps/mpv/player/command.c \
+        50f21728b79f4a2ee1a9a7248271b6b493a7505fe8aae967897152aec66a3020 deps/mpv/player/command.c \
         23ac96bfedefcab2234afa2a6f329a36fac6735effca6798b4043d777b060217 deps/mpv/player/reference_owned.inc \
         63c498dd4bdc9fa9c6d128f1be8f37d7cdf377c853888342897f6639601662f6 deps/mpv/sub/owned_text_slot.h \
-        9b57ccd08e5777e2bc644cbf8001df0301552edf5cf24e36185a54f4cd667195 deps/mpv/sub/osd.c \
+        92fb7a7d7d5d8497dad82b5b091e9765b43c405ce7b94022add92d85ecb61fff deps/mpv/sub/osd.c \
         6e2137b90fe7f2915a528bdd83426448afbd099229f65342dbfd85d1ba1d347b deps/mpv/sub/dec_sub.c \
-        cb9b5af7c3f87a8dda584617c1f20a90a9331182d54a50c7e5fb8e64e74b384f deps/mpv/sub/dec_sub.h \
-        1b7cc4d40efa0620bd10669dc44a7d6b32d0236e2ae2be3510a3bac0829e39c2 deps/mpv/demux/demux_mkv.c \
+        6606f2627f28b934a385be54bbf1f6a1b8a8fc8ecd903b6784ed705b61edb6c5 deps/mpv/sub/dec_sub.h \
+        092ebb86c000764be223526b31fd461bdc922fce934191f70bad1e188934220b deps/mpv/demux/demux_mkv.c \
         38df7814efc3aa7434e5afe269406a989ab6a5fa22a200aa28149a3ab68e46d9 deps/mpv/demux/reference_mkv.h \
-        3ac442e8ff489d11f4a5df6b86f8d964457753f66ce5f3eb530d7db3746b6f7c deps/mpv/demux/reference_mkv_reader.c \
+        8059cd92571f6d4ee0a0bb141c2b5c610573c4447123b0e1d59da11e9bd6db02 deps/mpv/demux/reference_mkv_reader.c \
         4b013b6e794257a576bc01f6becb9d120cb878e0851b2e0bdd2225dcf7b18df2 deps/mpv/demux/reference_mkv_sparse.h \
         e36c6a879138b26e125f647c9254b41674b22b338ab12838376fe8d38bdae056 deps/mpv/demux/reference_mkv_sparse_planner.c \
         c88597a42186ceb81f45f1f44b3734469cf06889ea3bf91e4853b861943e84fe deps/mpv/demux/reference_mkv_sparse_planner.h \
@@ -291,6 +290,8 @@ PYTHON_TOOLCHAIN
     cp deps/ffmpeg/libavformat/tls_mbedtls_vortx_distrust.h "$out/tls_mbedtls_vortx_distrust.h"
     # Includes non-Git Lua/libunibreak and submodule contents; captured before generated build files.
     tar -czf "$out/android-corresponding-sources.tar.gz" --exclude=.git -C "$upstream/buildscripts" deps
+    # Autoconf and FFmpeg outputs live outside their Git roots. The final
+    # capture can still reject every unapproved source, including new files.
     export cores=2 CMAKE_BUILD_PARALLEL_LEVEL=2
     for arch in armv7l arm64 x86_64; do bash -e build.sh --arch "$arch" mpv; done
     cd "$upstream"
@@ -299,7 +300,7 @@ PYTHON_TOOLCHAIN
     cp libmpv/build/outputs/aar/libmpv-release.aar "$out/libmpv-release-candidate.aar"
     python3 "$root/scripts/native-media-hosted/evidence.py" android "$out" "$upstream" "$ANDROID_HOME"
     # Source manifests are not a substitute for corresponding-source packaging at public distribution.
-    tar -czf "$out/android-build-configs.tar.gz" -C buildscripts/deps/ffmpeg \
+    tar -czf "$out/android-build-configs.tar.gz" -C buildscripts/deps/.vortx-outputs/ffmpeg \
         _build/ffbuild/config.mak _build/config.h \
         _build-arm64/ffbuild/config.mak _build-arm64/config.h \
         _build-x64/ffbuild/config.mak _build-x64/config.h

@@ -142,6 +142,17 @@ test("binary data is refused", () => {
 
 const cue = (startMs, endMs, text) => ({ startMs, endMs, text });
 
+test("dialogue, script headings and arrows inside a timed cue are literal text", () => {
+  const body = "Dialogue: left --> right\n[Events]\nDialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,quoted";
+  const text = "1\n00:00:01.000 --> 00:00:02.000\n" + body;
+  assert.equal(cues.subtitleFormat(text), "srt");
+  for (const [prefix, format] of [["", "srt"], ["WEBVTT\n\n", "vtt"]]) {
+    assert.deepEqual(cues.parseSubtitle(prefix + text), { format, cues: [cue(1000, 2000, body)] });
+  }
+  assert.equal(cues.subtitleFormat("Dialogue: left --> right"), null);
+  assert.equal(cues.decodeSubtitleBytes(bytes(Buffer.from("Café", "latin1"))), "Café");
+});
+
 test("SRT: indices, CRLF, short fractions, markup removed, entities decoded, broken cues skipped, sorted", () => {
   const srt = [
     "1", "00:00:01,000 --> 00:00:02,500", '<i>Hello</i> <font color="#ff0">there</font>', "",

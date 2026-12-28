@@ -242,6 +242,24 @@ test("unknown and live durations and a finite HLS live window never inherit save
   controller.dispose();
 });
 
+test("Quality follows the requested HLS setting while the current rendition changes", async t => {
+  const ui = await fixture(t);
+  const video = document.createElement("video");
+  ui.host.appendChild(video);
+  const controller = ui.mountControls(ui.host, video, { title: "Film", skipStep: 10, onSelectSubtitle() {} });
+  try {
+    const hls = { levels: [{ height: 720 }, { height: 1080 }], currentLevel: 0, manualLevel: -1 };
+    controller.setHls(hls);
+    const checked = () => [...ui.open().querySelectorAll('[data-action="player-quality"]')]
+      .filter(row => row.getAttribute("aria-checked") === "true").map(row => row.getAttribute("data-value"));
+    assert.deepEqual(checked(), ["-1"]);
+    ui.closeMenu();
+    hls.manualLevel = 1;
+    assert.deepEqual(checked(), ["1"]);
+    assert.equal(hls.currentLevel, 0);
+  } finally { controller.dispose(); }
+});
+
 for (const kind of ["throw", "ignore", "clamp"]) {
   test("an unsupported rate must report the actual speed and leave saved settings intact on " + kind, async t => {
     const ui = await fixture(t);

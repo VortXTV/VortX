@@ -1,9 +1,9 @@
 package com.vortx.android.ui.screens
 
+import android.content.ActivityNotFoundException
 import android.content.ContentResolver
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -42,6 +42,8 @@ import com.vortx.android.backup.makeLocalSettingsBackup
 import com.vortx.android.backup.readSettingsDocument
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.sync.NativeSettingsFence
+import com.vortx.android.ui.CheckedCreateDocument
+import com.vortx.android.ui.CheckedOpenDocument
 import com.vortx.android.ui.badges.rememberBadgeSession
 import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
@@ -80,7 +82,7 @@ fun BackupRestoreScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     var busy by remember { mutableStateOf(false) }
 
     val exportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json"),
+        CheckedCreateDocument("application/json"),
     ) { uri ->
         val payload = pending
         pending = null
@@ -111,7 +113,7 @@ fun BackupRestoreScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     }
 
     val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
+        CheckedOpenDocument(),
     ) { uri ->
         val request = choosing ?: return@rememberLauncherForActivityResult
         choosing = null
@@ -239,6 +241,10 @@ fun BackupRestoreScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                                 }
                                 pending = PendingExport(bytes, badges.isCurrent)
                                 exportLauncher.launch(backupFileName())
+                            } catch (_: ActivityNotFoundException) {
+                                pending = null
+                                busy = false
+                                status = "No file picker is available. Install a compatible file manager or use another device."
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (_: Exception) {
@@ -277,7 +283,7 @@ fun BackupRestoreScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                         } catch (_: Exception) {
                             choosing = null
                             busy = false
-                            status = "Could not open the file picker."
+                            status = "Could not open the file picker. Install a compatible file manager or use another device."
                         }
                     },
                 )

@@ -14,6 +14,21 @@ import org.junit.Test
 class TrickplayPublicationTest {
     private fun identity(id: String) = TrickplayPublication.SourceIdentity(false, id, null, null, null)
 
+    @Test fun `withdrawal removes the community sheet and invalidates old crops but retains the local key`() {
+        val state = TrickplayPublication<String>()
+        val request = requireNotNull(state.configure(identity("tt1"), 0L, 10))
+        assertTrue(state.bind(request, "key-1"))
+        assertTrue(state.publish(request, "key-1", "remote"))
+        val remote = requireNotNull(state.snapshot())
+        state.discardSheet()
+        assertFalse(state.isCurrent(remote))
+        val local = requireNotNull(state.snapshot())
+        assertNull(local.sheet)
+        assertEquals("key-1", local.key)
+        assertSame(request.source, state.captureSource())
+        assertTrue(state.isCurrent(local))
+    }
+
     @Test fun `late old fetch cannot replace a newer key`() {
         val state = TrickplayPublication<String>()
         val first = requireNotNull(state.configure(identity("tt1"), 0L, 10))

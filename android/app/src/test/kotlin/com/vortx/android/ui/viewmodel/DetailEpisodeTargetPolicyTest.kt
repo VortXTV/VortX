@@ -182,6 +182,21 @@ class DetailEpisodeTargetPolicyTest {
         assertEquals("new-id", target?.id)
     }
 
+    @Test fun upNextDoesNotSkipAnUnairedEpisodeOrBlockAnExplicitTap() {
+        val first = Episode("1", "A", 1, 1)
+        val second = Episode("2", "B", 1, 2, released = "2027-02-03")
+        val rows = listOf(first, second, Episode("3", "C", 1, 3))
+        val hint = PreferredEpisode(1, 1, "1", upNext = true)
+        val now = java.time.Instant.parse("2027-02-02T23:59:59Z").toEpochMilli()
+        assertEquals(first, detailEpisodeTargetForRoute(rows, hint, null, setOf("1"), nowMs = now))
+        assertEquals(first, detailEpisodeTargetForRoute(rows, hint, null, setOf("1", "2"), nowMs = now))
+        assertEquals(second, detailEpisodeTargetForRoute(rows, hint, "2", setOf("1"), nowMs = now))
+        assertEquals(second, detailEpisodeTargetForRoute(rows, hint, null, setOf("1"), nowMs = now + 1_000))
+        val imported = MetaDetail("show", MediaType.SERIES, "Show", videos = rows, watchedVideoIds = setOf("1", "2"))
+        assertEquals(null, detailPrimaryEpisode(imported, nowMs = now))
+        assertEquals(rows[2] to false, detailPrimaryEpisode(imported, nowMs = now + 1_000))
+    }
+
     @Test
     fun `an up-next hint opens the next unwatched episode and never replays the finished one`() {
         val episodes = listOf(

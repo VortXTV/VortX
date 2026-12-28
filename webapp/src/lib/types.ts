@@ -15,10 +15,19 @@ export interface MetaItem {
   logo?: string;
   description?: string;
   releaseInfo?: string;
+  channelNumber?: string | number;
+  "tvg-chno"?: string | number;
   imdbRating?: string;
   runtime?: string;
   genres?: string[];
   links?: MetaLink[];
+  /** Rebuilt from the selected page by detailMeta, never accepted directly from an add-on. */
+  detailCredits?: {
+    cast: { name: string; character?: string }[];
+    directors: string[];
+    writers: string[];
+  };
+  behaviorHints?: { defaultVideoId?: string; hasScheduledVideos?: boolean; isLive?: boolean };
   videos?: Video[];
   trailerStreams?: Stream[];
 }

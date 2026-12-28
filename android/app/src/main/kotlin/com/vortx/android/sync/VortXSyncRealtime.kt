@@ -30,6 +30,7 @@ internal class VortXSyncRealtime(
     private val wssUrl: String,
     /** Monotonic milliseconds for the fallback poll's spacing; tests pass virtual time. */
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val reconnectRandom: () -> Double = { kotlin.random.Random.nextDouble() },
     private val socketFactory: ((Request, WebSocketListener) -> WebSocket)? = null,
 ) {
     private val client by lazy {
@@ -156,7 +157,12 @@ internal class VortXSyncRealtime(
     private fun scheduleReconnectLocked(expected: Channel) {
         expected.heardAtMs = null
         expected.keepAlive?.cancel(); expected.keepAlive = null
-        val waitMs = expected.backoffSeconds * 1_000
+        // Sample the clipped window anew, even at the cap. Only the nominal delay doubles.
+        val baseMs = expected.backoffSeconds * 1_000
+        val lower = maxOf(1_000L, baseMs * 3 / 4)
+        val upper = minOf(30_000L, baseMs * 5 / 4)
+        val sample = reconnectRandom().coerceIn(0.0, Math.nextDown(1.0))
+        val waitMs = lower + (sample * (upper - lower + 1)).toLong()
         expected.backoffSeconds = minOf(expected.backoffSeconds * 2, 30)
         expected.reconnect?.cancel()
         expected.reconnect = scope.launch {

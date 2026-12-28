@@ -113,18 +113,37 @@ internal fun TvAddonsScreen(
     val health by viewModel.health.collectAsStateWithLifecycle()
     val installed = (state as? UiState.Success)?.data.orEmpty()
     val latestInstalled by rememberUpdatedState(installed)
+    val latestManagement by rememberUpdatedState(management)
+    val savingOrder by viewModel.savingOrder.collectAsStateWithLifecycle()
+    val orderFailed by viewModel.orderFailed.collectAsStateWithLifecycle()
+    val changingVisibility by viewModel.changingVisibility.collectAsStateWithLifecycle()
     val backFocus = remember { FocusRequester() }
     var moveFocus by remember(viewer) { mutableStateOf<TvAddonMoveFocus?>(null) }
     var moveFocusSequence by remember { mutableStateOf(0) }
+    var pendingMove by remember(viewer) { mutableStateOf<Pair<List<String>, TvAddonMoveFocus>?>(null) }
 
-    fun moveAddon(transportUrl: String, direction: TvAddonMoveDirection) {
+    LaunchedEffect(management, savingOrder, orderFailed, pendingMove) {
+        val (target, focus) = pendingMove ?: return@LaunchedEffect
+        if (savingOrder || management == null) return@LaunchedEffect
+        pendingMove = null
+        if (!orderFailed && viewerCurrent && installed.map(InstalledAddon::presentationKey) == target) {
+            moveFocusSequence += 1
+            moveFocus = focus
+        }
+    }
+
+    fun moveAddon(addon: InstalledAddon, direction: TvAddonMoveDirection) {
+        val transportUrl = addon.transportUrl
         // Re-read the latest observed set on every press: a stale row callback must not resurrect an
         // add-on removed since composition, and newly installed rows participate in the move order.
         val latestUrls = latestInstalled.map(InstalledAddon::transportUrl)
         val result = tvAddonMove(latestUrls, transportUrl, direction) ?: return
-        viewModel.applyOrder(result.order, viewer)
-        moveFocusSequence += 1
-        moveFocus = TvAddonMoveFocus(transportUrl, result.focusDirection)
+        val keys = latestInstalled.associate { it.transportUrl to it.presentationKey }
+        val target = result.order.map { keys[it] ?: return }
+        if (viewModel.applyOrder(result.order, viewer, latestManagement)) {
+            moveFocus = null
+            pendingMove = target to TvAddonMoveFocus(addon.presentationKey, result.focusDirection)
+        }
     }
 
     // Per-add-on Configure QR (Apple `ConfigureAddonView` tvOS path): TV has no browser, so it shows the
@@ -182,6 +201,9 @@ internal fun TvAddonsScreen(
                 item { TvAddonAction(label = "Open VortX Account", onClick = onOpenAccount) }
             }
         }
+        if (viewerCurrent && orderFailed) item {
+            Text(stringResource(R.string.addon_order_failed), style = VortXTheme.type.body)
+        }
         if (canManageAddons && viewerCurrent && !canEdit) item {
             Text(stringResource(R.string.addon_shared_profile), style = VortXTheme.type.body)
         }
@@ -233,7 +255,7 @@ internal fun TvAddonsScreen(
                 if (current.data.isEmpty()) {
                     item { Text(stringResource(R.string.addon_health_empty), style = VortXTheme.type.body) }
                 } else {
-                    items(current.data, key = InstalledAddon::transportUrl) { addon ->
+                    items(current.data, key = InstalledAddon::presentationKey) { addon ->
                         TvAddonRow(
                             addon = addon,
                             health = health[AddonHealthStore.normalizeUrl(addon.transportUrl)]
@@ -245,10 +267,10 @@ internal fun TvAddonsScreen(
                             } else {
                                 null
                             },
-                            onMoveUp = { moveAddon(addon.transportUrl, TvAddonMoveDirection.UP) },
-                            onMoveDown = { moveAddon(addon.transportUrl, TvAddonMoveDirection.DOWN) },
-                            canMoveUp = current.data.indexOfFirst { it.transportUrl == addon.transportUrl } > 0,
-                            canMoveDown = current.data.indexOfFirst { it.transportUrl == addon.transportUrl } < current.data.lastIndex,
+                            onMoveUp = { moveAddon(addon, TvAddonMoveDirection.UP) },
+                            onMoveDown = { moveAddon(addon, TvAddonMoveDirection.DOWN) },
+                            canMoveUp = !savingOrder && changingVisibility == null && current.data.indexOfFirst { it.transportUrl == addon.transportUrl } > 0,
+                            canMoveDown = !savingOrder && changingVisibility == null && current.data.indexOfFirst { it.transportUrl == addon.transportUrl } < current.data.lastIndex,
                             moveFocus = moveFocus,
                             moveFocusSequence = moveFocusSequence,
                         )
@@ -273,7 +295,7 @@ internal fun TvAddonsScreen(
 }
 
 private data class TvAddonMoveFocus(
-    val transportUrl: String,
+    val presentationKey: String,
     val direction: TvAddonMoveDirection,
 )
 
@@ -293,10 +315,10 @@ private fun TvAddonRow(
 ) {
     val colors = VortXTheme.colors
     val fill = colors.glassFill(VortXGlass.sourceFillAlpha)
-    val upFocus = remember(addon.transportUrl) { FocusRequester() }
-    val downFocus = remember(addon.transportUrl) { FocusRequester() }
+    val upFocus = remember(addon.presentationKey) { FocusRequester() }
+    val downFocus = remember(addon.presentationKey) { FocusRequester() }
     LaunchedEffect(moveFocusSequence, moveFocus) {
-        if (moveFocus?.transportUrl == addon.transportUrl) {
+        if (moveFocus?.presentationKey == addon.presentationKey) {
             withFrameNanos { }
             runCatching {
                 when (moveFocus.direction) {

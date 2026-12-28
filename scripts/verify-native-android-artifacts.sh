@@ -32,6 +32,7 @@ strip="${STRIP:-}"
 # Normal source must also prove the two server entry points. Historical beta2 interpretation
 # retains its real old surface; an arbitrary 40-character string is not an admitted mode.
 case "$source_sha" in
+    648d51c74fc6b92502f70e76185e319642e59447) abi_mode=protected-recovery ;;
     fcd724faaa237604e6309a83b09c471b0d847dc8) abi_mode=protected-recovery ;;
     e398eb352b9396ae02e86557a9edd191d51065e9) abi_mode=protected-server ;;
     4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac) abi_mode=owner-history ;;
@@ -97,6 +98,10 @@ verify_native_only() {
     fi
     if grep -Eq '(^|/)libstremiox_core\.so$' "$listing"; then
         echo "native-only artifact still contains legacy libstremiox_core.so: $artifact" >&2
+        return 1
+    fi
+    if grep -Eq '(^|/)libvortx_engine\.so$' "$listing"; then
+        echo "native-only artifact contains unexpected standalone libvortx_engine.so: $artifact" >&2
         return 1
     fi
 

@@ -51,6 +51,32 @@ class NativeProfileOverlayWitnessTest {
         assertTrue(runCatching { NativeProfileOverlayWitness.digestRaw(byteArrayOf(0xc3.toByte(), 0x28)) }.isFailure)
     }
 
+    @Test fun `snapshot only grants extra work to recognized library and watch fields`() {
+        fun read(json: String) = NativeProfileOverlayWitness.parseAccountSnapshot(json.toByteArray())
+        val rest = "null,".repeat(249_996) + "null"
+        assertEquals(249_997, read("""{"other":[$rest]}""").getJSONArray("other").length())
+        assertThrows(NativeAccountLimitExceeded::class.java) { read("""{"other":[$rest,null]}""") }
+        val title = """{"type":"movie","id":"tt1","name":"Film"}"""
+        val rows = "$title,".repeat(36_000) + title
+        assertEquals(36_001, read("""{"vortx":{"library":[$rows]}}""").getJSONObject("vortx").getJSONArray("library").length())
+        for (candidate in listOf(
+            """{"other":[$rows]}""",
+            """{"library":[${rows.replace("tt1", " ")}]}""",
+            """{"library":[${rows.replace("movie", "image")}]}""",
+            """{"library":[${title.dropLast(1)},"extra":[$rest]}]}""",
+        )) assertThrows(NativeAccountLimitExceeded::class.java) { read(candidate) }
+    }
+
+    @Test fun `a typed library still obeys the whole account bound`() {
+        // Each row costs one object, eight keys and eight values. The wrapper adds nine nodes.
+        val title = """{"id":"a","type":"movie","name":"A","kind":"movie","poster":null,"temp":false,"removed":false,"watched":true}"""
+        val rows = "$title,".repeat(58_822) + title
+        fun read(tail: String) = NativeProfileOverlayWitness.parseAccountSnapshot(
+            """{"library":[$rows],"a":null,"b":null,"tail":[$tail]}""".toByteArray())
+        assertEquals(58_823, read("").getJSONArray("library").length())
+        assertThrows(NativeAccountLimitExceeded::class.java) { read("null") }
+    }
+
     @Test fun `codec enforces node depth and byte limits without dropping values`() {
         val tooDeep = "[".repeat(65) + "0" + "]".repeat(65)
         assertTrue(runCatching { NativeProfileOverlayWitness.digestRaw(tooDeep.toByteArray()) }.isFailure)

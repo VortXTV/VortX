@@ -1,1 +1,2 @@
 engine-bundle/** text eol=lf
+tests/fixtures/portable-history/shared-valid.csv -text whitespace=cr-at-eol

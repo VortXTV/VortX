@@ -30,6 +30,7 @@ export TMPDIR="$run_dir/tmp"
 nice -n 15 xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
   -parse-as-library -j 1 -num-threads 1 -module-cache-path "$run_dir/module-cache" \
   app/SourcesShared/AddonPairingProtocol.swift \
+  app/SourcesShared/VortXEdgeAuth.swift \
   app/SourcesShared/SubtitleRequestMetadata.swift \
   app/SourcesShared/AddonURLGuard.swift \
   app/SourcesShared/SubtitleAddons.swift \

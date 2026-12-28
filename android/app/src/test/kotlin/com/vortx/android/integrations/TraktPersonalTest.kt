@@ -106,6 +106,44 @@ class TraktPersonalTest {
         assertTrue(wire.contains("response.peekBody("))
     }
 
+    @Test fun onlyAConfirmedUnauthorizedReplyRejectsTheSession() {
+        val request = TraktPersonal.lists()
+        assertSame(TraktPersonal.Rejected, TraktPersonal.failure(401))
+        // A raw parser cannot prove origin. Only the verified transport can report a rejection.
+        assertSame(TraktPersonal.Unavailable, request.read(401, ""))
+        assertSame(TraktPersonal.Unavailable, request.read(401, "not JSON"))
+        for (code in listOf(0, 302, 400, 403, 404, 429, 500, 503)) {
+            assertSame(TraktPersonal.Unavailable, TraktPersonal.failure(code))
+            assertSame(TraktPersonal.Unavailable, request.read(code, "[]"))
+        }
+        assertSame(TraktPersonal.Unavailable, request.read(200, "malformed"))
+        val root = java.io.File("src/main/kotlin/com/vortx/android")
+        fun source(name: String) = root.resolve("$name.kt").readText()
+        val transport = source("integrations/ProviderMirrorTransport")
+            .substringAfter("suspend fun personalTrakt(").substringBefore("suspend fun postDurable(")
+        val rejection = transport.indexOf("TraktPersonal.failure(response.code)")
+        assertTrue(rejection > 0)
+        for (proof in listOf("ticket.isClaimedAndCurrent()", "response.networkResponse == null",
+            "response.priorResponse != null", "response.request.url != wire.url")) {
+            assertTrue(proof, transport.indexOf(proof) in 0 until rejection)
+        }
+        val auth = source("integrations/TraktAuth")
+        for (entry in listOf("fun playbackPost(", "fun personalAction(", "fun sessionBoundRequest(")) {
+            val body = auth.substringAfter(entry).substringBefore("\n    }")
+            assertTrue(entry, body.contains("reconcileRejectedAccess("))
+        }
+        assertTrue(auth.substringAfter("fun sessionBoundRequest(").contains("followRedirects = false"))
+        val badges = source("ui/components/TraktHomeBadges")
+        assertTrue(badges.contains("TraktPersonal.Rejected"))
+        assertTrue(badges.substringAfter("if (rejected ||").substringBefore("delay(").contains("snapshot = null"))
+        val tv = source("ui/tv/TvSettingsScreen")
+        assertFalse(tv.contains("scrobble and sync watched history"))
+        assertTrue(tv.contains("read-only Trakt badges"))
+        val settings = source("ui/screens/IntegrationsScreen")
+        assertTrue(settings.contains("Local history stays unchanged."))
+        assertFalse(settings.contains("Show titles completed on SIMKL as watched here."))
+    }
+
     @Test fun onlyExactMovieAndShowIdsCanBeRated() {
         for (id in listOf("", "tt1", "tt0000000", "tt1234567:1:1", "tt1234567 ", "tmdb:0", "tmdb:tv:4",
             "tmdb:9999999999999", "tmdb:movie:1/suffix", "tmdb:+2", "tmdb:01")) {

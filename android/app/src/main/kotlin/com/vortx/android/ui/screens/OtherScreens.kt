@@ -713,11 +713,13 @@ fun SettingsScreen(
     // Live download count + size, recomputed when the index changes rather than sampled once, so the row tracks a
     // transfer that finishes while Settings is open.
     val downloadRecords = com.vortx.android.downloads.visibleDownloads()
-    val downloadsValue = if (downloadRecords.isEmpty()) {
+    val downloadsValue = if (downloadRecords == null) {
+        "Unavailable"
+    } else if (downloadRecords.isEmpty()) {
         "None"
     } else {
         val count = downloadRecords.size
-        "${if (count == 1) "1 title" else "$count titles"}  ·  ${DownloadStore.formattedTotalSize()}"
+        "${if (count == 1) "1 title" else "$count titles"}  ·  ${DownloadStore.formattedTotalSize(downloadRecords)}"
     }
     // The active profile name (with a Kids marker), read live rather than remembered so returning from the
     // profile switcher shows the profile just picked. Falls back to "Default" before ProfileStore is up.
@@ -807,7 +809,7 @@ fun SettingsScreen(
         // title count would have to come from an engine library read on every recomposition of Settings, and
         // the two things a viewer might do here (export, import) are the honest summary anyway. Same rule as
         // the Add-ons and Media servers rows.
-        SettingRow(VortXIcons.library, "Library", "Export, import", onClick = onLibraryClick)
+        SettingRow(VortXIcons.library, "Library", "Watch history, export and import", onClick = onLibraryClick)
         onImportedCollectionsClick?.let {
             SettingRow(VortXIcons.library, stringResource(R.string.xperience_title),
                 stringResource(R.string.xperience_settings_detail), onClick = it)

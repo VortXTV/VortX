@@ -112,6 +112,8 @@ internal class ExtractedBootstrapStore {
     val continueWatchingMigration = ContinueWatchingMigrationCheckpoint<SessionOwnerSnapshot.Account>()
     private var acknowledgedNativeAccount: SessionOwnerSnapshot.Account? = null
     private var acknowledgedNativeTraktEpoch: Long? = null
+    private var acceptedBadges: com.vortx.android.ui.badges.NativeBadgeRecord? = null
+    val publishedBadges get() = acceptedBadges
     private var nativeGateway: NativeProfileGateway? = null
     var applied = 0
     var onApply: () -> Unit = {}
@@ -302,6 +304,7 @@ internal class ExtractedBootstrapStore {
         }
         acknowledgedNativeAccount = effects.account; acknowledgedNativeTraktEpoch = effects.traktEpoch
         initialNativeMigrationProfile = null
+        acceptedBadges = value.badges
         publishPickerRoster(effects.account)
     }
     internal fun clearNativeProjection(retireLegacy: Boolean = true, retireMigration: Boolean = true) =
@@ -310,6 +313,7 @@ internal class ExtractedBootstrapStore {
     private fun clearNativeProjectionAsWriter(retireLegacy: Boolean, retireMigration: Boolean) = ContinueWatchingOwnerGate.serialized {
         nativeProjectionRequest++
         nativeProjectionMount = null
+        acceptedBadges = null
         ContinueWatchingOwnerGate.transition(::captureActiveProfileBinding) {
             if (retireMigration) {
                 continueWatchingMigration.retire()

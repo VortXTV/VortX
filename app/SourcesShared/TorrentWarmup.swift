@@ -7,14 +7,79 @@ struct TorrentWarmup: Sendable {
 
     struct Status {
         let id: UUID
-        let line: String
+        var line: String
+        private(set) var seekRevision: UInt64 = 0
+        private(set) var readWindow: ReadWindow?
+        private var generation: UInt64?
+        private var retiredGeneration: UInt64?
+        private var lastSeek: ContinuousClock.Instant?
+
+        init(id: UUID, line: String, lastSeek: ContinuousClock.Instant? = nil) {
+            self.id = id
+            self.line = line
+            self.lastSeek = lastSeek
+        }
+
+        mutating func sought(at time: ContinuousClock.Instant = .now) {
+            lastSeek = time
+            seekRevision &+= 1
+            retiredGeneration = generation
+            readWindow = nil
+        }
+
+        mutating func update(_ window: ReadWindow?, issuedAt revision: UInt64) {
+            readWindow = nil
+            // A request crossing a seek could already describe the new reader. Discard
+            // the response, but do not retire that new generation on its next fresh poll.
+            guard revision == seekRevision, let window else { return }
+            guard window.generation != retiredGeneration, window.expires > .now else { return }
+            if let lastSeek, window.observedAt < lastSeek { return }
+            generation = window.generation
+            readWindow = window
+        }
+
+        var displayLine: String { ReadWindow.display(line, readWindow) }
+    }
+
+    /// Reader demand describes one file range. Neither its offset nor its age is a playback clock.
+    struct ReadWindow: Equatable, Sendable {
+        let generation: UInt64
+        let observedAt: ContinuousClock.Instant
+        var expires: ContinuousClock.Instant { observedAt + .seconds(10) }
+        let label: String
+
+        static func display(_ summary: String, _ window: Self?) -> String {
+            guard let window, window.expires > .now else { return summary }
+            return summary + "\n" + window.label
+        }
+
+        static func decode(_ raw: Data?, size: UInt64, downloaded: UInt64,
+                           requestedAt: ContinuousClock.Instant) -> Self? {
+            guard let raw, let fields = try? OwnerHistoryExactJSON.Object(raw), fields.fields.count == 7 else { return nil }
+            func number(_ name: String) -> UInt64? { TorrentWarmup.integer(fields[name]) }
+            guard number("version") == 1,
+                  let generation = number("generation"), (1...9_007_199_254_740_991).contains(generation),
+                  let offset = number("offset"), offset < size,
+                  let length = number("length"), length > 0, length <= min(8_388_608, size - offset),
+                  let available = number("contiguous"), available <= min(length, downloaded),
+                  let age = number("ageMs"), age < 10_000,
+                  fields["missingCurrentPiece"] == Data((available == 0 ? "true" : "false").utf8) else { return nil }
+            // Use request start as the conservative bound on when the reader was observed.
+            let observedAt = requestedAt - .milliseconds(Int(age))
+            guard observedAt + .seconds(10) > .now else { return nil }
+            let detail = available == 0 ? "Waiting for a piece"
+                : "\(TorrentWarmup.quantity(Double(available))) of \(TorrentWarmup.quantity(Double(length))) cached"
+            return Self(generation: generation, observedAt: observedAt, label: "Current read · " + detail)
+        }
     }
 
     struct Sample: Equatable {
-        let line: String
+        let summary: String
         let warm: Bool
         var needsTimedRetry = false
-        static let waiting = Sample(line: "Waiting for torrent data…", warm: false)
+        var readWindow: ReadWindow?
+        var line: String { ReadWindow.display(summary, readWindow) }
+        static let waiting = Sample(summary: "Waiting for torrent data…", warm: false)
     }
 
     enum Outcome { case warm, retry, cold, retired }
@@ -75,6 +140,8 @@ struct TorrentWarmup: Sendable {
     func run(until deadline: Date = Date().addingTimeInterval(90),
              retryAfter: Date = Date().addingTimeInterval(24),
              selectedEnabled: () -> Bool = { false }, fromStart: () -> Bool = { true },
+             seekRevision: () -> UInt64 = { 0 },
+             publishWindow: (ReadWindow?, UInt64) -> Void = { _, _ in },
              current: () -> Bool, publish: (String) -> Void,
              read: (URLRequest) async -> Data? = fetch,
              pause: () async -> Void = { try? await Task.sleep(for: .seconds(2)) }) async -> Outcome {
@@ -82,13 +149,17 @@ struct TorrentWarmup: Sendable {
         while current(), !Task.isCancelled {
             guard Date() < deadline else { return .cold }
             let selected = !aggregateNext && selectedEnabled() ? selectedRequest : nil
+            let revision = seekRevision()
+            let requestedAt = ContinuousClock.now
             let data = await read(selected ?? request)
             guard current(), !Task.isCancelled else { return .retired }
             guard Date() < deadline else { return .cold }
-            let observation = sample(data, selected: selected != nil && selectedEnabled(), fromStart: fromStart())
+            let observation = sample(data, selected: selected != nil && selectedEnabled(),
+                                     fromStart: fromStart(), requestedAt: requestedAt)
             // A listener may have only torrent-wide counters. Keep the original poll budget.
             aggregateNext = selected != nil && observation == .waiting
-            publish(observation.line)
+            publish(observation.summary)
+            publishWindow(observation.readWindow, revision)
             guard current(), !Task.isCancelled else { return .retired }
             if observation.warm { return .warm }
             // Stats cannot drive piece demand after the original reader stops. A valid
@@ -99,13 +170,17 @@ struct TorrentWarmup: Sendable {
         return .retired
     }
 
-    func sample(_ data: Data?, selected: Bool = false, fromStart: Bool = true) -> Sample {
+    private static func integer(_ token: Data?) -> UInt64? {
+        guard let token, token.count <= 20, token.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return UInt64(String(decoding: token, as: UTF8.self))
+    }
+
+    func sample(_ data: Data?, selected: Bool = false, fromStart: Bool = true,
+                requestedAt: ContinuousClock.Instant = .now) -> Sample {
         guard let data, data.count <= Self.limit, let object = try? OwnerHistoryExactJSON.Object(data),
               (try? object.text("infoHash").lowercased()) == hash else { return .waiting }
-        func integer(_ name: String) -> UInt64? {
-            guard let token = object[name], token.count <= 20, token.allSatisfy({ (48...57).contains($0) }) else { return nil }
-            return UInt64(String(decoding: token, as: UTF8.self))
-        }
+        func integer(_ name: String) -> UInt64? { Self.integer(object[name]) }
+        var window: ReadWindow?
         let compact = object["transferVersion"] != nil
         let version = integer("transferVersion")
         var warm = false
@@ -121,6 +196,7 @@ struct TorrentWarmup: Sendable {
             warm = complete || (fromStart && prefix >= min(size, 3_000_001))
             transfer.append("\(Self.quantity(Double(bytes))) in selected file")
             transfer.append("\(Self.quantity(Double(prefix))) from start")
+            window = ReadWindow.decode(object["readWindow"], size: size, downloaded: bytes, requestedAt: requestedAt)
         } else {
             guard compact ? version == 1 : object["connecting"] == nil else { return .waiting }
             if let bytes = integer("downloaded"), compact || bytes > 0 {
@@ -140,7 +216,7 @@ struct TorrentWarmup: Sendable {
         guard !counts.isEmpty || !transfer.isEmpty else { return .waiting }
         let title = (["Torrent"] + counts).joined(separator: " · ")
         let line = title + (transfer.isEmpty ? "" : "\n" + transfer.joined(separator: " · "))
-        return Sample(line: line, warm: warm, needsTimedRetry: !warm)
+        return Sample(summary: line, warm: warm, needsTimedRetry: !warm, readWindow: window)
     }
 
     private static func quantity(_ bytes: Double) -> String {

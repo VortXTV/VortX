@@ -76,7 +76,7 @@ data class DownloadRecord(
     /** `behaviorHints.proxyHeaders.request` the source declared, applied to the download request (some CDNs 403 without them). */
     val headers: Map<String, String>? = null,
 
-    /** The resolved remote URL the download fetched. Kept for diagnostics; playback never uses it once completed. */
+    /** An unfinished request or a non-network source marker. Playback uses the local file. */
     val remoteURL: String,
 
     /**
@@ -117,6 +117,8 @@ data class DownloadRecord(
     val serverOriginal: ServerOriginalReference? = null,
     /** Device-local evidence for a stopped peer partial. Never a source or a background grant. */
     val peerCheckpoint: String? = null,
+    /** Optional UTC release time for unattended playback. Older index rows omit it. */
+    val episodeReleaseAtMs: Long? = null,
 ) {
     /** Display title, episode-aware (matches the streaming episode title format). */
     val displayTitle: String

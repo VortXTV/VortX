@@ -111,6 +111,8 @@ fun AddonsScreen(
     val pendingUpdate by viewModel.pendingUpdate.collectAsStateWithLifecycle()
     val loadingManagement by viewModel.loadingManagement.collectAsStateWithLifecycle()
     val changingVisibility by viewModel.changingVisibility.collectAsStateWithLifecycle()
+    val savingOrder by viewModel.savingOrder.collectAsStateWithLifecycle()
+    val orderFailed by viewModel.orderFailed.collectAsStateWithLifecycle()
     val visibilityMessages by viewModel.visibilityMessages.collectAsStateWithLifecycle()
     val colors = VortXTheme.colors
     val context = LocalContext.current
@@ -186,12 +188,20 @@ fun AddonsScreen(
                 }
             },
         )
-        if (canManageAddons && current && reorderMode) {
-            AddonReorderList(
-                addons = installed,
-                onApply = { viewModel.applyOrder(it, viewer) },
-                modifier = Modifier.fillMaxSize(),
-            )
+        if (current && orderFailed) {
+            Text(stringResource(R.string.addon_order_failed), color = colors.textPrimary, style = VortXTheme.type.body)
+        }
+        val rendered = management
+        if (canManageAddons && current && reorderMode && rendered != null && state is UiState.Success) {
+            // A registry refresh retires any gesture still holding the previous order.
+            key(rendered) {
+                AddonReorderList(
+                    addons = installed,
+                    enabled = !savingOrder && changingVisibility == null,
+                    onApply = { viewModel.applyOrder(it, viewer, rendered) },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
             return@Column
         }
         LazyColumn(
@@ -316,7 +326,7 @@ fun AddonsScreen(
                         item { EmptyState(if (canEdit) "No add-ons yet. Paste a manifest URL above to install one."
                             else stringResource(R.string.addon_health_empty)) }
                     } else {
-                        items(s.data, key = { it.transportUrl }) { addon ->
+                        items(s.data, key = { it.presentationKey }) { addon ->
                             AddonRow(
                                 addon = addon,
                                 health = health[AddonHealthStore.normalizeUrl(addon.transportUrl)] ?: AddonHealth.Unknown,
@@ -474,7 +484,7 @@ private fun ChangeAddonUrlDialog(
     var url by remember { mutableStateOf(addon.transportUrl) }
     var submittedToken by remember { mutableStateOf(doneToken) }
 
-    LaunchedEffect(addon.transportUrl) { viewModel.onChangeUrlOpen() }
+    LaunchedEffect(addon.presentationKey) { viewModel.onChangeUrlOpen() }
     // A successful swap bumps changeUrlDone; close the sheet once when that happens.
     LaunchedEffect(doneToken) {
         if (doneToken != submittedToken) {
@@ -561,13 +571,14 @@ internal fun AddonHealthIndicator(health: AddonHealth) {
 @Composable
 private fun AddonReorderList(
     addons: List<InstalledAddon>,
+    enabled: Boolean,
     onApply: (List<String>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = VortXTheme.colors
     // Local working order, re-seeded whenever the applied list itself changes shape/order (the
     // post-apply reload echoes back the order just dropped, so the re-seed is visually a no-op).
-    val order = remember(addons.map { it.transportUrl }) { addons.toMutableStateList() }
+    val order = remember(addons.map { it.presentationKey }) { addons.toMutableStateList() }
     var draggingUrl by remember { mutableStateOf<String?>(null) }
     var dragOffset by remember { mutableStateOf(0f) }
     val rowHeightPx = with(LocalDensity.current) { (REORDER_ROW_HEIGHT_DP + REORDER_ROW_GAP_DP).dp.toPx() }
@@ -584,7 +595,7 @@ private fun AddonReorderList(
             modifier = Modifier.padding(bottom = VortXTheme.spacing.sm),
         )
         order.forEach { addon ->
-            key(addon.transportUrl) {
+            key(addon.presentationKey) {
                 val dragging = draggingUrl == addon.transportUrl
                 SurfaceCard(
                     modifier = Modifier
@@ -615,7 +626,8 @@ private fun AddonReorderList(
                             tint = colors.textTertiary,
                             // The HANDLE owns the drag (immediate, no long-press), so the rest of the
                             // row stays free for the Column's scroll gesture.
-                            modifier = Modifier.pointerInput(addon.transportUrl) {
+                            modifier = Modifier.pointerInput(addon.presentationKey, enabled) {
+                                if (!enabled) return@pointerInput
                                 detectDragGestures(
                                     onDragStart = {
                                         draggingUrl = addon.transportUrl

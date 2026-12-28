@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pinned mpv AVFoundation audio feed: upstream busy loop and the carried backoff patch.
 
-Only one SHA-verified public source file is downloaded (once, into app/build). No app, media,
+The pinned mpv source and MPVKit tvOS patch are SHA-verified and cached in app/build. No app, media,
 audio device, AVFoundation renderer, provider or private engine is opened. The renderer and
 synchronizer are fakes that re-invoke the request block while ready, as AVFoundation does; the
 feed/start/stop/set_pause/uninit bodies and the patch's timer helpers are extracted unchanged from
@@ -23,12 +23,17 @@ import subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILD = ROOT / "app/build/avfoundation-feed"
-PIN = "8c67647b50059406c5c0444903597281b81516cf"
+PIN = "b0841e8c4d156b8403dc1876c4cbd9011eb583f3"
 SOURCE_NAME = "audio/out/ao_avfoundation.m"
 SOURCE_SHA = "ac889b4d41237c84e4a416043a96a6d80fcb0d556acc890d794173145c295193"
 PATCH = ROOT / "scripts/mpv-avfoundation-feed-backoff.patch"
-PATCH_SHA = "0b75d155c046e83ebed37e056aee3b4f6d4a1c4e0e21c398251439b88de36784"
+PATCH_SHA = "0a004d7dcba076987eebec2d3b72c2e208870e80f56252a536153640aa2de776"
 PATCHED_SOURCE_SHA = "67ccb0aea7796085396afd56bf611df9859fb1a65f90221e2ab950fd6e33fb2d"
+MPVKIT_PIN = "2103893078c5e339073b11737b86f7f22b9c4491"
+TVOS_PATCH = "Sources/BuildScripts/patch/libmpv/0003-enable-avfoundation-ao-tvos.patch"
+TVOS_PATCH_SHA = "693e8ace8057ac46c42195949777159c5aa37f9b7ce81f488758481973da9312"
+GUARDED_SOURCE_SHA = "6662a6a9b05857c81d4a7e4c98853fe86a8f49a81206b6f464b6bf5c58d3c5dc"
+ASSEMBLED_SOURCE_SHA = "1c8d8b7de183861b0a67830a1a38825cce973ea08fdc446e236ab0955754e67d"
 GENERATED = "Sources/BuildScripts/patch/libmpv/0020-avfoundation-feed-backoff.patch"
 FIXTURE = ROOT / "scripts/fixtures/mpv-avfoundation-feed.m"
 UPSTREAM_HOST = "raw.githubusercontent.com"
@@ -46,22 +51,23 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def verify_source(data):
+def verify_source(data, *, tvos_patch=False):
     if not data or len(data) > MAX_SOURCE_BYTES:
         raise ValueError("pinned source is empty or exceeds the byte limit")
-    if digest(data) != SOURCE_SHA:
-        raise ValueError(f"pinned source drift: {SOURCE_NAME}")
+    if digest(data) != (TVOS_PATCH_SHA if tvos_patch else SOURCE_SHA):
+        raise ValueError(f"pinned source drift: {TVOS_PATCH if tvos_patch else SOURCE_NAME}")
     return data
 
 
-def fetch_source():
+def fetch_source(*, tvos_patch=False):
     # HTTPSConnection accepts a host/path, never file:// or another caller-selected URL scheme.
     # Keep certificate/hostname verification and never follow a redirect to another destination.
     connection = http.client.HTTPSConnection(UPSTREAM_HOST, timeout=30,
                                              context=ssl.create_default_context())
     try:
-        connection.request("GET", f"/mpv-player/mpv/{PIN}/{SOURCE_NAME}",
-                           headers={"Accept-Encoding": "identity"})
+        path = (f"/mpvkit/MPVKit/{MPVKIT_PIN}/{TVOS_PATCH}" if tvos_patch
+                else f"/mpv-player/mpv/{PIN}/{SOURCE_NAME}")
+        connection.request("GET", path, headers={"Accept-Encoding": "identity"})
         response = connection.getresponse()
         if response.status != 200:
             raise ValueError(f"pinned source HTTP status is not 200: {response.status}")
@@ -74,21 +80,21 @@ def fetch_source():
         data = response.read(MAX_SOURCE_BYTES + 1)
         if declared is not None and len(data) != int(declared):
             raise ValueError("pinned source length differs from Content-Length")
-        return verify_source(data)
+        return verify_source(data, tvos_patch=tvos_patch)
     finally:
         connection.close()
 
 
-def upstream_source():
-    cache = BUILD / "upstream" / SOURCE_NAME
+def upstream_source(*, tvos_patch=False):
+    cache = BUILD / "upstream" / (MPVKIT_PIN if tvos_patch else PIN) / (TVOS_PATCH if tvos_patch else SOURCE_NAME)
     if cache.exists():
         with cache.open("rb") as cached:
             data = cached.read(MAX_SOURCE_BYTES + 1)
     else:
-        data = fetch_source()
+        data = fetch_source(tvos_patch=tvos_patch)
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_bytes(data)
-    return verify_source(data).decode()
+    return verify_source(data, tvos_patch=tvos_patch).decode()
 
 
 def function(source, name):
@@ -106,6 +112,9 @@ def function(source, name):
 
 def verify_build_wiring():
     build = (ROOT / "scripts/build-mpvkit-dvfel.sh").read_text()
+    assert f'MPVKIT_REF="{MPVKIT_PIN}"' in build
+    assert re.search(rf'{ASSEMBLED_SOURCE_SHA}\s*\\?\s*"\$MPV_OBSERVATION_SOURCE/{re.escape(SOURCE_NAME)}"', build), (
+        "build must verify the assembled tvOS source, not the standalone patch")
     assert 'FEED_BACKOFF_PATCH="$REPO/scripts/mpv-avfoundation-feed-backoff.patch"' in build
     pin = re.search(r'^\[ "\$\{FEED_BACKOFF_HASH%% \*\}" = "([0-9a-f]{64})" \]', build, re.M)
     assert pin and pin.group(1) == PATCH_SHA, "build script hash pin differs from the reviewed patch"
@@ -120,17 +129,25 @@ def verify_build_wiring():
     print("PASS build wiring: hash-pinned patch installed as libmpv 0020, preflight and re-run admitted")
 
 
-def patched_source(original):
+def patched_source(original, *, assembled=False):
     patch = PATCH.read_bytes()
     assert digest(patch) == PATCH_SHA, "patch differs from the reviewed delta"
-    root = BUILD / "patched"
+    root = BUILD / ("assembled" if assembled else "patched")
     target = root / SOURCE_NAME
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(original)
-    subprocess.run(["git", "apply", "--check", str(PATCH)], cwd=root, check=True)
-    subprocess.run(["git", "apply", str(PATCH)], cwd=root, check=True)
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(BUILD))
+    if assembled:
+        # Only this file from MPVKit 0003 overlaps the VortX 0020 patch.
+        guard = upstream_source(tvos_patch=True)
+        subprocess.run(["git", "apply", f"--include={SOURCE_NAME}", "-"], input=guard,
+                       cwd=root, env=env, text=True, check=True)
+        assert digest(target.read_bytes()) == GUARDED_SOURCE_SHA, "MPVKit tvOS source drift"
+    subprocess.run(["git", "apply", "--check", str(PATCH)], cwd=root, env=env, check=True)
+    subprocess.run(["git", "apply", str(PATCH)], cwd=root, env=env, check=True)
     data = target.read_bytes()
-    assert digest(data) == PATCHED_SOURCE_SHA, "patched source differs from the reviewed composition"
+    expected = ASSEMBLED_SOURCE_SHA if assembled else PATCHED_SOURCE_SHA
+    assert digest(data) == expected, "patched source differs from the reviewed composition"
     return data.decode()
 
 
@@ -148,10 +165,11 @@ def verify_patched_lifecycle(source):
 
 def generate(variant, source):
     private = re.search(r"struct priv \{.*?\n\};", source, re.S).group()
-    names = COMMON_FUNCTIONS + (PATCH_FUNCTIONS if variant == "patched" else [])
+    patched = variant != "original"
+    names = COMMON_FUNCTIONS + (PATCH_FUNCTIONS if patched else [])
     bodies = sorted(function(source, name) for name in names)
     macros = re.findall(r"^#define FEED_BACKOFF_\w+ .*$", source, re.M)
-    assert (len(macros) == 2) == (variant == "patched")
+    assert len(macros) == (2 if patched else 0)
     fixture = FIXTURE.read_text()
     generated = fixture.replace("/* PRODUCTION_PRIV */", private + "\n" + "\n".join(macros))
     generated = generated.replace("/* PRODUCTION_FUNCTIONS */", "\n\n".join(body for _, body in bodies))
@@ -162,7 +180,7 @@ def generate(variant, source):
                "-g", "-O1", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                "-Wall", "-Werror", "-Wno-unused-function", str(c_path), "-o", str(binary),
                "-framework", "Foundation", "-framework", "CoreMedia"]
-    if variant == "patched":
+    if patched:
         command.insert(2, "-DVORTX_FIXTURE_PATCHED=1")
     subprocess.run(command, check=True)
     linked = subprocess.check_output(["otool", "-L", str(binary)], text=True)
@@ -181,21 +199,25 @@ def main():
     assert "if (real_sample_count == 0) {\n        goto finish;\n    }" in upstream_feed
     _, upstream_start = function(original, "start")
     assert "requestMediaDataWhenReadyOnQueue" in upstream_start
-    variants = {"original": original, "patched": patched_source(original)}
-    verify_patched_lifecycle(variants["patched"])
+    variants = {"original": original, "patched": patched_source(original),
+                "assembled": patched_source(original, assembled=True)}
     for variant, source in variants.items():
+        if variant != "original":
+            verify_patched_lifecycle(source)
         binary = generate(variant, source)
-        for case in ORIGINAL_CASES if variant == "original" else PATCHED_CASES:
-            result = subprocess.run([str(binary), case, variant], capture_output=True, text=True,
+        mode = "original" if variant == "original" else "patched"
+        for case in ORIGINAL_CASES if mode == "original" else PATCHED_CASES:
+            result = subprocess.run([str(binary), case, mode], capture_output=True, text=True,
                                     timeout=60)
             (BUILD / f"{variant}-{case}.log").write_text(result.stdout + result.stderr)
-            assert result.returncode == 0, (variant, case, result.stdout, result.stderr)
+            assert result.returncode == 0 and "runtime error:" not in result.stderr, (
+                variant, case, result.stdout, result.stderr)
             if variant == "original":
                 print(f"EXPECTED RED original {case}: busy loop reproduced ({result.stdout.strip()})")
             else:
-                print(f"PASS patched {case}: {result.stdout.strip()}")
+                print(f"PASS {variant} {case}: {result.stdout.strip()}")
     print("PASS: exact build patch; upstream busy loop reproduced in 2 controls; "
-          f"{len(PATCHED_CASES)} patched feed cases bounded; no AVFoundation/audio device calls")
+          f"{len(PATCHED_CASES)} feed cases each standalone and assembled; no audio device calls")
 
 
 if __name__ == "__main__":

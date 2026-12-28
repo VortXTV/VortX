@@ -33,6 +33,26 @@ class AddonTombstoneSyncTest {
     }
 
     @Test
+    fun deferredOldDescriptorDoesNotEraseLocalDescriptorOrDegradedSnapshot() {
+        fun descriptor(id: String) = JSONObject().put("transportUrl", "https://example.com/$id/manifest.json")
+            .put("manifest", JSONObject().put("id", id).put("name", id))
+        val old = descriptor("old")
+        val other = descriptor("other")
+        val prior = JSONObject().put("addons", JSONArray().put(old).put(other))
+        val original = prior.toString()
+        val defer: (String) -> Boolean = { it == old.getString("transportUrl") }
+        VortXSyncDoc.mergeLocalAddons(prior, emptyList(), emptySet(), defer)
+        assertEquals(original, prior.toString())
+        val local = requireNotNull(VortXSyncDoc.addonDescriptor(descriptor("local")))
+        VortXSyncDoc.mergeLocalAddons(prior, listOf(local), emptySet(), defer)
+        assertEquals(2, prior.getJSONArray("addons").length())
+        assertEquals(other.getString("transportUrl"), prior.getJSONArray("addons").getJSONObject(0).getString("transportUrl"))
+        val existing = requireNotNull(VortXSyncDoc.addonDescriptor(old))
+        VortXSyncDoc.mergeLocalAddons(prior, listOf(existing), emptySet(), defer)
+        assertEquals(3, prior.getJSONArray("addons").length())
+    }
+
+    @Test
     fun `tombstones are isolated by account and survive switching back`() {
         var scope = "account-a"
         var now = 100.0

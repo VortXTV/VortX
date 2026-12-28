@@ -17,7 +17,7 @@ import UIKit
         #if os(iOS) || os(tvOS)
         AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
         #else
-        // macOS mirrors the display at system level without handing a receiver the asset URL.
+        // macOS routes a specific AVPlayer through its own picker, independent of system audio.
         false
         #endif
     }
@@ -718,7 +718,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
               renderedVideoFrame: hasProducedPlayableVideoFrame,
               settledNativeClockAdvanced: nativeStartupClock.hasAdvanced(generation: itemGeneration),
               positionSettled: recoveryPinnedSourceSeconds == nil && !seekEndBoundary.isPending
-                  && !nativeStartupClock.isSeekPending(generation: itemGeneration))
+                  && !nativeStartupClock.isSeekPending(generation: itemGeneration),
+              outputObscured: player.isOutputObscuredDueToInsufficientExternalProtection)
     }
 
     /// Diag-6 coupling ownership state, keyed by `itemGeneration` (branch review finding 2). The first frame
@@ -1010,6 +1011,32 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     // Configured immediately before loadFile and consumed even on rejection.
     var nextVideoRemuxInput: NextVideoInput?
     private var mountedNextVideo: NextVideoInput?
+
+    /// Check the physical asset too. A playlist produced locally or by a paired
+    /// host is private even if the original movie had a public address.
+    private func permitsAirPlayVideo(for item: AVPlayerItem) -> Bool {
+        guard let source = lastLoadURL, let asset = item.asset as? AVURLAsset,
+              asset.url == source, multipartPlayback == nil,
+              nativeMediaAdmission == nil else { return false }
+        return AirPlayVideoPolicy.permits(source, headers: lastLoadHeaders)
+    }
+
+    func canPrepareBufferedAirPlayVideo(_ source: URL, owner: PlayerLoadToken) -> Bool {
+        guard let item, let asset = item.asset as? AVURLAsset,
+              let mountedNextVideo, !isRemuxMounted, didStart, !fatalErrorEmitted, !terminalLatch.hasEmitted,
+              owns(item, loadToken: owner), lastLoadURL == source, nativeMediaAdmission == nil,
+              multipartPlayback == nil, !pipState.isActive, !pipState.isTransitioning,
+              mountedNextVideo.ownsDirectMovie(source: source, transport: asset.url) else { return false }
+        return AirPlayVideoPolicy.permits(source, headers: lastLoadHeaders)
+    }
+
+    /// The viewer explicitly asked to prepare video. Reuse the same-token
+    /// recovery path so pause, track choices and pending seeks survive.
+    func prepareBufferedAirPlayVideo(_ source: URL, owner: PlayerLoadToken) -> Bool {
+        guard canPrepareBufferedAirPlayVideo(source, owner: owner) else { return false }
+        return loadFile(source, headers: lastLoadHeaders, live: lastLoadLive,
+                        audioSidecar: nil, reusing: owner) == owner
+    }
 
     var canMountBufferedVideo: Bool {
         guard !player.isExternalPlaybackActive, case .onDevice = VortXExternalEngine.shared.mountPlan else {
@@ -1674,7 +1701,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         // system passes through Atmos (#78) and applies AirPods Spatial Audio (#88). Idempotent with the
         // libmpv path since only one engine is live at a time. macOS has no AVAudioSession (the system routes
         // audio automatically), so this is iOS/tvOS only.
-        #if os(iOS) || os(tvOS)
+        #if os(tvOS)
         AVPlayerAudioSession.activateForMovie()
         #endif
         #if os(iOS)
@@ -2045,13 +2072,14 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         videoOutput = output
         guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation) else { return }
         // During PiP the prior item can stay attached until replacement.
-        // Keep external delivery off until no local movie URL is mounted.
-        let localMovie = mountedNextVideo != nil && !isRemuxMounted
-        if localMovie { player.allowsExternalPlayback = false }
+        // Revoke access before a private item can replace the old one. Only
+        // reopen after the new public item owns the actual player.
+        let allowsVideo = mountedNextVideo == nil && !isRemuxMounted && permitsAirPlayVideo(for: newItem)
+        if !allowsVideo { player.allowsExternalPlayback = false }
         replaceContributionPlayerItem(with: newItem)
         guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation),
               player.currentItem === newItem else { return }
-        if !localMovie { player.allowsExternalPlayback = true }
+        if allowsVideo { player.allowsExternalPlayback = true }
         publishSubtitleContributionLoad(for: loadToken)
         nativePreflightState.didAttach(
             generation: generation, uptime: ProcessInfo.processInfo.systemUptime)
@@ -5536,8 +5564,14 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func observe(_ item: AVPlayerItem, loadToken: PlayerLoadToken) {
+        #if os(iOS)
+        // The mounted item, including any remux or local cache, decides its
+        // route policy before playback starts. A URL hint can be misleading.
+        AVPlayerAudioSession.activateForMovie(airPlayVideo: player.allowsExternalPlayback)
+        #endif
         #if os(iOS) || os(tvOS)
-        if mountedNextVideo != nil, !isRemuxMounted {
+        if mountedNextVideo != nil, !isRemuxMounted, let source = lastLoadURL,
+           AirPlayVideoPolicy.permits(source, headers: lastLoadHeaders) {
             movieRouteObservation = NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
                 .sink { [weak self, weak item] _ in
                     Task { @MainActor [weak self, weak item] in
@@ -6318,6 +6352,13 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     ///     Last because AVFoundation may suspend an unpolled output's delivery (a false NEGATIVE, never
     ///     a false positive) -- all three signals only ever err toward "keep waiting", not toward demoting.
     private func hasProducedPicture(atClock seconds: Double) -> Bool {
+        guard !player.isOutputObscuredDueToInsufficientExternalProtection else { return false }
+        // During video AirPlay the local layer may be blank by design. Require
+        // the exact ready item and a running external video clock.
+        if player.isExternalPlaybackActive, player.allowsExternalPlayback,
+           let item, player.currentItem === item, item.status == .readyToPlay,
+           player.timeControlStatus == .playing, seconds > 0,
+           nativeStartupClock.hasAdvanced(generation: itemGeneration) { return true }
         if playerLayer?.isReadyForDisplay == true { return true }
         if let tracks = item?.tracks, tracks.contains(where: { $0.currentVideoFrameRate > 0 }) { return true }
         if let output = videoOutput,

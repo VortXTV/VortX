@@ -1,6 +1,7 @@
 package com.vortx.android.network
 
 import android.content.Context
+import com.vortx.android.model.Playable
 import com.vortx.android.security.FailClosedCredentialStore
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,8 +78,8 @@ class NetworkShareStore private constructor(context: Context) {
      * What the player opens for a file from this share: the final address after the server's own redirects
      * (followed only within the share), and the login only when that address is inside it.
      */
-    suspend fun playbackTarget(share: NetworkShare, url: String, current: () -> Boolean,
-                               retained: () -> Boolean, openFile: () -> Boolean): Pair<String, Map<String, String>> {
+    suspend fun playbackTarget(share: NetworkShare, url: String, title: String, current: () -> Boolean,
+                               retained: () -> Boolean, openFile: () -> Boolean): Playable {
         if (!contains(share) || !current()) throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
         val login = login(share)
         if (share.kind == NetworkShareKind.SMB) {
@@ -87,12 +88,13 @@ class NetworkShareStore private constructor(context: Context) {
             val location = NetworkSharePolicy.smbLocation(url)?.takeIf { it.share != null && it.path.isNotEmpty() }
                 ?: throw NetworkShareException(NetworkShareException.Reason.INVALID_ADDRESS)
             if (!current()) throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
-            val address = relay.address(SmbTarget(location, login, location.path.substringAfterLast('\\'), retained, openFile))
+            val lease = relay.prepare(SmbTarget(location, login, location.path.substringAfterLast('\\'), retained, openFile))
                 ?: throw NetworkShareException(NetworkShareException.Reason.UNREACHABLE)
-            return address to emptyMap()
+            return Playable(url = lease.address, title = title, playbackLease = lease, providerAdmission = lease::isCurrent)
         }
         val final = client.resolveForPlayback(url, share.url, login) { contains(share) && current() }
-        return final to NetworkSharePolicy.headers(final, share.url, login.username, login.password)
+        return Playable(url = final, title = title, providerAdmission = retained,
+            headers = NetworkSharePolicy.headers(final, share.url, login.username, login.password))
     }
 
     private fun login(share: NetworkShare): NetworkShareClient.Login =

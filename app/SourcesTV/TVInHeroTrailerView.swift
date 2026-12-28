@@ -8,7 +8,7 @@ import SwiftUI
 /// owner directive); a resolve miss 404s into the `endFileError` -> still-backdrop fallback below. See
 /// TrailerRequest.swift.
 ///
-/// A muted, looping, chromeless libmpv layer fades in OVER the still backdrop a short beat after the hero
+/// A looping libmpv layer, silent by default, fades in over the still backdrop after the hero
 /// appears, the same ambient treatment iOS gives. The still art underneath is the permanent fallback, so a
 /// missing / slow / blocked clip never leaves the band black.
 ///
@@ -44,10 +44,12 @@ struct TVInHeroTrailerView: View {
     /// ambient snippet that loops. The detail hero uses this (owner: detail = short window). When nil,
     /// the whole trailer loops via mpv's own `loop-file=inf` (the HOME hero uses that, full muted trailer).
     var window: (start: Double, length: Double)? = nil
+    var audioSidecar: URL?
+    var volume: Double?
 
     @ReducedMotion private var reduceMotion
 
-    /// A muted, looping libmpv instance for the ambient clip. Owned here so it is created and torn down with
+    /// A dedicated looping libmpv instance for the ambient clip. Created and torn down with
     /// the view, never shared with the main player's coordinator.
     @StateObject private var coordinator = MPVMetalPlayerView.Coordinator()
 
@@ -87,15 +89,15 @@ struct TVInHeroTrailerView: View {
     var body: some View {
         ZStack {
             if serverReady, !failed {
-                // The muted, looping libmpv surface. Opacity-gated (not conditionally mounted) so the
+                // The looping libmpv surface. Opacity-gated (not conditionally mounted) so the
                 // player keeps decoding behind the scrim while we wait for the start-delay beat; revealing
                 // it is a pure cross-fade with no reload.
                 MPVMetalPlayerView(coordinator: coordinator)
-                    .play(url)
+                    .play(url, audioSidecar: audioSidecar)
                     // Windowed mode does its OWN re-seek loop in the property handler, so it must NOT
                     // hand mpv `loop-file=inf` (that would replay the whole trailer). Full mode keeps
-                    // mpv's built-in inf loop. Muted either way: a silent ambient clip.
-                    .muted(true, loop: window == nil)
+                    // Always start muted. Only the revealed, opted-in preview may play audio.
+                    .muted(true, loop: window == nil, previewAudio: volume != nil)
                     .videoFill(true)   // fill the WHOLE hero band, never a small letterboxed box (owner ask)
                     // Ambient, decorative clip: log under [trailer], never [player]. Its buffering /
                     // playing / endfile lines interleaved with the real player's in an exported device
@@ -112,7 +114,16 @@ struct TVInHeroTrailerView: View {
         // Rebuild the whole layer (new coordinator, restarted delay) when the trailer changes, so A's clip
         // never lingers over B's backdrop.
         .id(url)
+        .onValueChange(of: showClip) { visible in
+            guard visible, !failed, let volume, !FullscreenPlaybackGate.shared.playerActive else {
+                coordinator.player?.setMuted(true)
+                return
+            }
+            coordinator.player?.setVolume(volume)
+            coordinator.player?.setMuted(false)
+        }
         .onDisappear {
+            coordinator.player?.setMuted(true)
             // Cancel a still-sleeping reveal beat so it can't flip `showClip` after teardown. The
             // libmpv Coordinator itself is torn down by SwiftUI dismantling MPVMetalPlayerView (stop()).
             revealTask?.cancel()
@@ -135,16 +146,10 @@ struct TVInHeroTrailerView: View {
             // an offline streaming server. Mount remote URLs straight away and let libmpv's own fetch (and
             // its `endFileError` -> backdrop fallback) be the only gate; only loopback URLs wait on the
             // embedded server. (On the Lite build a YouTube resolver URL is remote, so Lite GAINS trailers.)
-            // H13 diagnostic: the owner reports tvOS hero clips DIM then stay on the still (the layer mounts
-            // + reveal attempts but no first frame decodes). Log the exact URL + how it will be gated so a
-            // terminal run of the app shows whether /clip 404s (never warmed), the /yt resolver is dead, or
-            // libmpv rejects the container. Paired with the [tvtrailer] first-frame / endFileError logs in
-            // handleProperty, this pins the failure to URL vs decode. Cheap NSLog, no behavior change.
-            NSLog("[tvtrailer] mount url=%@ loopback=%@ windowed=%@", url.absoluteString,
+            NSLog("[tvtrailer] mount loopback=%@ windowed=%@",
                   Self.isLoopback(url) ? "yes" : "no", window == nil ? "no" : "yes")
             if Self.isLoopback(url) {
-                if await StremioServer.isOnline() { serverReady = true }
-                else { NSLog("[tvtrailer] loopback server OFFLINE, clip suppressed url=%@", url.absoluteString) }
+                if await StremioServer.isOnline(), !Task.isCancelled { serverReady = true }
             } else {
                 serverReady = true
             }
@@ -184,7 +189,7 @@ struct TVInHeroTrailerView: View {
             // arm the reveal beat exactly once.
             if !didStart {
                 didStart = true
-                NSLog("[tvtrailer] FIRST FRAME decoded url=%@", url.absoluteString)   // H13: proves decode reached the band
+                NSLog("[tvtrailer] FIRST FRAME decoded")
                 if let window { engine.seek(to: window.start) }
                 armReveal()
             }
@@ -194,9 +199,9 @@ struct TVInHeroTrailerView: View {
                 engine.seek(to: window.start)
             }
         case MPVProperty.endFileError:
+            engine.setMuted(true)
             // ytdl extraction failed / dead link: hide the clip so the still backdrop shows.
-            let reason = (data as? String) ?? "(no detail)"   // H13: the exact mpv end-file reason (404, unknown-format, ...)
-            NSLog("[tvtrailer] endFileError url=%@ reason=%@", url.absoluteString, reason)
+            NSLog("[tvtrailer] endFileError")
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) { failed = true }
         default:
             break

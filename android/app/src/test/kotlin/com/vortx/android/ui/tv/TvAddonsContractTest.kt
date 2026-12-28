@@ -31,12 +31,16 @@ class TvAddonsContractTest {
     }
 
     @Test
-    fun `TV move controls use the shared reorder path and stable URL focus`() {
+    fun `TV move controls use the shared reorder path and keep manifest links out of focus keys`() {
         val addons = readProjectFile("src/main/kotlin/com/vortx/android/ui/tv/TvAddonsScreen.kt")
         assertTrue(addons.contains("latestInstalled.map(InstalledAddon::transportUrl)"))
         assertTrue(addons.contains("tvAddonMove(latestUrls, transportUrl, direction)"))
-        assertTrue(addons.contains("viewModel.applyOrder(result.order, viewer)"))
-        assertTrue(addons.contains("key = InstalledAddon::transportUrl"))
+        assertTrue(addons.contains("viewModel.applyOrder(result.order, viewer, latestManagement)"))
+        val phone = readProjectFile("src/main/kotlin/com/vortx/android/ui/screens/AddonsScreen.kt")
+        assertTrue(phone.contains("key(rendered)"))
+        assertTrue(phone.contains("viewModel.applyOrder(it, viewer, rendered)"))
+        assertTrue(addons.contains("key = InstalledAddon::presentationKey"))
+        assertTrue(addons.contains("moveFocus?.presentationKey == addon.presentationKey"))
         assertTrue(addons.contains("FocusRequester()"))
         assertTrue(addons.contains("enabled = canMoveUp"))
         assertTrue(addons.contains("enabled = canMoveDown"))

@@ -1,6 +1,28 @@
 import Foundation
 import CryptoKit
 
+/// Sample whole milliseconds inside the clipped window. Only the nominal delay doubles.
+struct RealtimeReconnectBackoff {
+    private var baseMs: UInt64 = 1_000
+
+    mutating func reset() { baseMs = 1_000 }
+
+    mutating func nextMilliseconds(random: () -> Double = { Double.random(in: 0..<1) }) -> UInt64 {
+        let lower = max(1_000, baseMs * 3 / 4)
+        let upper = min(30_000, baseMs * 5 / 4)
+        baseMs = min(30_000, baseMs * 2)
+        let sample = min(Double(1).nextDown, max(0, random()))
+        return lower + UInt64(sample * Double(upper - lower + 1))
+    }
+
+    static func wait(milliseconds: UInt64,
+                     sleep: @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }) async -> Bool {
+        do { try await sleep(milliseconds * 1_000_000) }
+        catch { return false }
+        return !Task.isCancelled
+    }
+}
+
 /// Foreground catch-up may merge a newer account document without replacing a certified
 /// resident session. A failed pull is not permission to retire its resource selections.
 enum NativeForegroundSyncPolicy {

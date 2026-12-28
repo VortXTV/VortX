@@ -13,6 +13,8 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.downloads.DownloadedTitleAvailability
 import com.vortx.android.downloads.downloadedTitleAvailability
 import com.vortx.android.player.PlaybackOwnerEpoch
@@ -31,11 +33,15 @@ internal fun rememberCompletedTitleDownloads(
 ): DownloadedTitleAvailability {
     val context = LocalContext.current
     val token = PlaybackOwnerEpoch.capture()
-    val index = com.vortx.android.downloads.visibleDownloads()
+    val index = com.vortx.android.downloads.downloadRowsForTitlePolicy()
     val candidates = remember(index, contentIds, type) {
         index.filter { it.state == DownloadState.COMPLETED && it.contentId in contentIds && it.type == type.id }
     }
-    return key(contentIds, type, candidates, token, metadataLoaded) {
+    // Kids and PIN edits can keep the same profile ID, owner token and physical files.
+    val profiles = ProfileStore.sharedOrNull() ?: return DownloadedTitleAvailability()
+    val selection by profiles.preparedPlaybackChanges.collectAsStateWithLifecycle()
+    if (profiles.preparedPlaybackAccess !== selection) return DownloadedTitleAvailability()
+    return key(contentIds, type, candidates, token, selection, metadataLoaded) {
         val available by produceState(DownloadedTitleAvailability()) {
             if (token != null) value = downloadedTitleAvailability(context, candidates, token)
         }

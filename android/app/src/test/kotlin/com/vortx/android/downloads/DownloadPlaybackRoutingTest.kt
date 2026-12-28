@@ -38,6 +38,27 @@ class DownloadPlaybackRoutingTest {
         state = DownloadState.COMPLETED,
     )
 
+    @Test fun completedProgressivePlaybackChecksTheActualFileAtEveryOpen() {
+        val movie = record().copy(bytesDone = 4096, bytesTotal = 4096)
+        val media = java.nio.file.Files.createTempFile("download-playback", ".mkv").toFile()
+        try {
+            media.writeBytes(ByteArray(4096))
+            assertTrue(DownloadStore.matchesCompletedMedia(movie, media))
+            media.writeBytes(ByteArray(128))
+            assertFalse(DownloadStore.matchesCompletedMedia(movie, media))
+            media.writeBytes(ByteArray(4097))
+            assertFalse(DownloadStore.matchesCompletedMedia(movie, media))
+            val legacy = movie.copy(bytesTotal = 0)
+            assertTrue(DownloadStore.matchesCompletedMedia(legacy, media))
+            media.writeBytes(ByteArray(0))
+            assertFalse(DownloadStore.matchesCompletedMedia(legacy, media))
+            assertTrue(media.delete())
+            assertFalse(DownloadStore.matchesCompletedMedia(legacy, media))
+        } finally {
+            media.delete()
+        }
+    }
+
     private fun authenticLegacyJson(): JSONObject = JSONObject()
         .put("id", "legacy")
         .put("contentId", "tt7654321")

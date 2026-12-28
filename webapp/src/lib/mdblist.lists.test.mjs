@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import "./auth-adoption.fixtures.mjs"; // Resolve extensionless imports from the provider client under Node.
 
 // Key-only MDBList lists on the web: the twin of MDBListUserLists.swift and MdbListUserLists.kt. Every case
 // comes from the shared test-fixtures/mdblist-user-lists.json, so the web, Apple and Android parse, page,
@@ -191,4 +192,38 @@ test("a request that never answers gives up after the timeout and reads as a net
   const deaf = mdblist.fetchListItems(101, KEY, 150, () => new Promise(() => {}));
   t.mock.timers.tick(mdblist.MDBLIST_REQUEST_TIMEOUT_MS);
   assert.equal((await deaf).failure, "network");
+});
+
+test("one oversized detail ratings answer cannot replace a later valid read", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  const root = { ratings: [{ source: "imdb", value: 8.5 }] };
+  globalThis.fetch = async () => Response.json(root, { headers: { "content-length": "99999999" } });
+  assert.equal(await mdblist.fetchRatings("tt1234567", "movie", KEY), null);
+  globalThis.fetch = async () => Response.json(root);
+  assert.deepEqual(await mdblist.fetchRatings("tt1234567", "movie", KEY), { imdb: 8.5 });
+});
+
+test("a list response with no finite complete body cannot be imported as a full selection", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  let whole = 0, cancelled = 0;
+  for (const headers of [{ "content-length": String(32 * 1024 * 1024) }, { "content-range": "bytes 0-1/320" }]) {
+    globalThis.fetch = async () => {
+      const answer = new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode("[]")); },
+        cancel() { cancelled++; },
+      }), { headers });
+      answer.text = async () => { whole++; return "[]"; };
+      return answer;
+    };
+    const result = await mdblist.fetchMyLists(KEY);
+    assert.deepEqual(result, { ok: false, failure: "badResponse" });
+  }
+  assert.equal(whole, 0);
+  assert.equal(cancelled, 2);
+  globalThis.fetch = async () => Response.json([]);
+  assert.equal((await mdblist.fetchMyLists(KEY)).ok, true);
+  globalThis.fetch = async () => new Response(null, { status: 401 });
+  assert.equal((await mdblist.fetchMyLists(KEY)).failure, "invalidKey");
 });

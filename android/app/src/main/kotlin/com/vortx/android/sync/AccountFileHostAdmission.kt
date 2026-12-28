@@ -2,6 +2,7 @@ package com.vortx.android.sync
 
 import com.vortx.android.backup.AccountFilePlist
 import com.vortx.android.engine.DetachedAccountFileKernel
+import com.vortx.android.engine.NativeAccountRows
 import com.vortx.android.engine.NativeOwnerHistoryAccount
 import com.vortx.android.engine.NativeProfileOverlayWitness
 import com.vortx.android.engine.OHJson
@@ -67,22 +68,26 @@ internal object AccountFileHostAdmission {
         if (plaintext.size > AccountFileLegacyAdmission.MAX_PLAINTEXT_BYTES) throw Failure(Reason.LIMIT)
         val original = plaintext.copyOf()
         try {
+            val (nodeLimit, limits) = checked(Reason.MALFORMED) {
+                requireJsonWorkBound(original, NativeAccountRows.TOTAL)
+                val document = NativeProfileOverlayWitness.parseAccountSnapshot(original)
+                val work = MAX_NODES + NativeAccountRows.allowance(document, NativeAccountRows.Scan.FILE, scope)
+                minOf(NativeAccountRows.TOTAL, work) to NativeAccountRows.FileLimits(document, scope)
+            }
             val root = checked(Reason.MALFORMED) {
-                requireJsonWorkBound(original)
-                val parsed = OHJson.Obj(original)
-                NativeProfileOverlayWitness.parseAccountDocument(original)
-                parsed
+                requireJsonWorkBound(original, nodeLimit)
+                OHJson.Obj(original)
             }
             val native = checked(Reason.MALFORMED) { root.raw("nativeSync") }
             val state = checked(Reason.UNSUPPORTED_NATIVE) {
                 DetachedAccountFileKernel.fileRestoreState(scope, native, bindings, checkCurrent)
             }
             checked(Reason.UNSUPPORTED_SOURCE) {
-                Inspector(checkCurrent).requireSharedSources(native, scope.ownerProfileID)
-                Inspector(checkCurrent).requireSharedSources(state, scope.ownerProfileID)
+                Inspector(checkCurrent, limits.native).requireSharedSources(native, scope.ownerProfileID)
+                Inspector(checkCurrent, limits.projected).requireSharedSources(state, scope.ownerProfileID)
             }
             checked(Reason.INVALID_HOST) {
-                Inspector(checkCurrent).requireHost(root)
+                Inspector(checkCurrent, nodeLimit).requireHost(root)
                 NativeOwnerHistoryAccount(original).validateBudget(writeV2 = true)
             }
             checkCurrent()
@@ -111,7 +116,7 @@ internal object AccountFileHostAdmission {
     private data class Context(val role: Role = Role.ORDINARY, val owner: String? = null)
     private data class JsonNumber(val text: String)
 
-    private class Inspector(private val checkCurrent: () -> Unit) {
+    private class Inspector(private val checkCurrent: () -> Unit, private val nodeLimit: Int) {
         private var nodes = 0
         private var decodedBytes = 0L
         private var scannedBytes = 0L
@@ -140,7 +145,7 @@ internal object AccountFileHostAdmission {
         }
 
         private fun visit(depth: Int) {
-            if (depth > MAX_DEPTH || ++nodes > MAX_NODES) throw Failure(Reason.LIMIT)
+            if (depth > MAX_DEPTH || ++nodes > nodeLimit) throw Failure(Reason.LIMIT)
             if (nodes % 128 == 1) checkCurrent()
         }
 
@@ -182,7 +187,7 @@ internal object AccountFileHostAdmission {
             integer(value)?.let { it >= BigDecimal.ONE && it <= BigDecimal.valueOf(max.toLong()) } == true
 
         fun requireSharedSources(bytes: ByteArray, owner: String) {
-            requireJsonWorkBound(bytes)
+            requireJsonWorkBound(bytes, nodeLimit)
             shared(Raw(bytes), owner, null, 0)
         }
 
@@ -606,7 +611,7 @@ internal object AccountFileHostAdmission {
     }
 
     /** Refuse extreme collection shapes before OHJson allocates their child slices. */
-    private fun requireJsonWorkBound(bytes: ByteArray) {
+    private fun requireJsonWorkBound(bytes: ByteArray, nodeLimit: Int = MAX_NODES) {
         var depth = 0
         var structure = 0
         var quoted = false
@@ -626,7 +631,7 @@ internal object AccountFileHostAdmission {
                 '}', ']' -> depth--
                 ',', ':' -> structure++
             }
-            if (structure > MAX_NODES * 2) throw Failure(Reason.LIMIT)
+            if (structure > nodeLimit * 2) throw Failure(Reason.LIMIT)
         }
     }
     private fun clean(text: String?): Boolean = text != null && text.isNotBlank() && text.codePoints().noneMatch(::control)

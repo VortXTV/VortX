@@ -129,7 +129,7 @@ export interface PlayOptions {
     current: () => boolean;
     automatic: () => boolean;
     measured: (width: number, height: number) => void;
-    choose: () => void;
+    choose: (reason?: "stall") => void;
     /** A confirmed source switch must resume here or return to choices. Never a link or saved place. */
     requiredStart?: number;
     /** A local preview only. Play requires a second, deliberate viewer action. */
@@ -1200,7 +1200,7 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
   const guard = sessionOptions.continuity;
   const choose = () => {
     if (!guard) return false;
-    if (sessionProgressAdmission() && guard.current()) guard.choose();
+    if (sessionProgressAdmission() && guard.current()) guard.choose(reason === "stall" ? "stall" : undefined);
     return true;
   };
   if (guard && (!sessionProgressAdmission() || !guard.current())) return false;
@@ -2064,7 +2064,7 @@ async function loadSubtitleFile(
       ? { signal: abortCtrl.signal, credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", cache: "no-store" }
       : { signal: abortCtrl.signal });
     if (!res.ok) return null;
-    const bytes = await readCappedBytes(res, VIEWER_FILE_MAX_BYTES);
+    const bytes = await readCappedBytes(res, VIEWER_FILE_MAX_BYTES, abortCtrl.signal);
     if (!bytes || abortCtrl.signal.aborted || !current()) return null;
     if (zipSignature(bytes)) return streamFile ? null : await archiveSubtitles(bytes, sub, index, episode, abortCtrl.signal, current);
     const text = decodeSubtitleBytes(bytes);

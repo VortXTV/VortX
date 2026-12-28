@@ -79,6 +79,45 @@ class TorBoxUsenetWaitTest {
         assertEquals(1, fixture.paths.count { it.startsWith("createusenetdownload?") })
     }
 
+    @Test fun providerCooldownUsesOnlyTheBoundedHintOnRateLimitedResponses() = runBlocking {
+        for ((status, hint, delay) in listOf(
+            Triple(429, "12", 12_000L),
+            Triple(429, Long.MAX_VALUE.toString(), ProviderCircuitBreaker.MAX_COOLDOWN_MS),
+            Triple(429, "unusable", null),
+            Triple(503, "18", 18_000L),
+            Triple(422, "44", null),
+        )) {
+            fixture.reset()
+            fixture.createStatus = status
+            fixture.createRetryAfter = hint
+            assertTrue(runCatching { fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash) }.isFailure)
+            val failure = ProviderCircuitBreaker.shared.status(DebridService.TOR_BOX.id, fixture.hash).lastFailure
+            assertEquals(ProviderCircuitBreaker.FailureReason.HttpStatus(status), failure?.reason)
+            assertEquals(delay, failure?.retryAfterMs)
+            assertEquals(1, fixture.paths.count { it.startsWith("createusenetdownload?") })
+        }
+    }
+
+    @Test fun anExplicitDelayOnAPollKeepsTheJobAndStopsEvenDuringOfflineGrace() = runBlocking {
+        for (status in listOf(429, 503)) {
+            fixture.reset()
+            fixture.readyAt = 3
+            fixture.blips = setOf(2)
+            fixture.blipStatus = status
+            fixture.pollRetryAfter = "14"
+            val updates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
+            val resolver = fixture.resolver()
+            suspend fun play() = resolver.resolveAsUser(fixture.nzb, fixture.hash, wait = quickWait(updates))
+            assertTrue(runCatching { play() }.isFailure)
+            val failure = ProviderCircuitBreaker.shared.status(DebridService.TOR_BOX.id, fixture.hash).lastFailure
+            assertEquals(ProviderCircuitBreaker.FailureReason.HttpStatus(status), failure?.reason)
+            assertEquals(14_000L, failure?.retryAfterMs)
+            assertTrue(runCatching { play() }.isFailure)
+            assertEquals(2, fixture.looks.get())
+            assertEquals(1, fixture.paths.count { it.startsWith("createusenetdownload?") })
+        }
+    }
+
     @Test fun redirectOrImmediateServiceRetryCannotReplayACreate() = runBlocking {
         for (status in listOf(302, 307, 308, 408, 503)) {
             fixture.reset()
@@ -834,6 +873,8 @@ class TorBoxUsenetWaitTest {
         @Volatile var blipStatus = 503
         /** The create's HTTP status; 0 drops the connection without a reply. */
         @Volatile var createStatus = 200
+        @Volatile var createRetryAfter: String? = null
+        @Volatile var pollRetryAfter: String? = null
         /** The look that signs the account out and back in, retiring the owner a resolve began under. */
         @Volatile var retireOwnerAtLook = Int.MAX_VALUE
         @Volatile private var ownerGeneration = 1L
@@ -862,6 +903,7 @@ class TorBoxUsenetWaitTest {
             hash = freshHash()
             readyAt = Int.MAX_VALUE; jobState = null; progress = null; eta = null; createSuccess = true
             listed = false; blips = emptySet(); blipStatus = 503; createStatus = 200; retireOwnerAtLook = Int.MAX_VALUE
+            createRetryAfter = null; pollRetryAfter = null
             looks.set(0); creates.set(0); paths.clear()
         }
 
@@ -880,7 +922,8 @@ class TorBoxUsenetWaitTest {
                     exchange.requestBody.readBytes()
                     if (createStatus == 0) return
                     if (createStatus in 300..399) exchange.responseHeaders.add("Location", "/unexpected")
-                    if (createStatus == 503) exchange.responseHeaders.add("Retry-After", "0")
+                    val retry = createRetryAfter ?: "0".takeIf { createStatus == 503 }
+                    retry?.let { exchange.responseHeaders.add("Retry-After", it) }
                     if (createStatus != 200) { reply(exchange, createStatus, JSONObject()); return }
                     if (!createSuccess) {
                         reply(exchange, 200, JSONObject().put("success", false).put("error", "fixture refusal").put("data", JSONObject.NULL))
@@ -898,6 +941,7 @@ class TorBoxUsenetWaitTest {
                     val look = looks.incrementAndGet()
                     if (look >= retireOwnerAtLook) ownerGeneration = 2
                     if (look in blips) {
+                        pollRetryAfter?.let { exchange.responseHeaders.add("Retry-After", it) }
                         if (blipStatus != 0) reply(exchange, blipStatus, JSONObject())
                         return
                     }

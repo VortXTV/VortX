@@ -62,6 +62,18 @@ beforeEach(() => {
   renderSettings(host);
 });
 
+test("online skip suggestions are a local opt-in independent of the chapter countdown", () => {
+  const key = "toggle-online-skip";
+  const before = getSettings().autoSkipDelaySeconds;
+  assert.equal(action(key)?.getAttribute("aria-checked"), "false");
+  assert.equal(scope('[data-action="toggle-online-skip"]'), "This browser");
+  action(key).click();
+  assert.equal(JSON.parse(values.get("vortx.web.settings.v1")).onlineSkipSuggestions, true);
+  assert.equal(getSettings().autoSkipDelaySeconds, before);
+  action(key).click();
+  assert.equal(getSettings().onlineSkipSuggestions, false);
+});
+
 for (const [query, expected] of [
   ["closed captions", "Audio & Subtitles"], ["SUBTÍTULOS", "Audio & Subtitles"], ["subtitles size", "Subtitle Style"],
   ["source order", "Streams"], ["source priority", "Streams"], ["backups", "Backup & Restore"],
@@ -166,6 +178,48 @@ test("saved source filters explain precedence, where they look and the active ma
       assert.match(need, /Any one required term is enough/);
     }
   }
+});
+
+test("manual intros and recaps are independent local profile choices and respect Off", async () => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const intro = () => action("toggle-auto-intros");
+  const recap = () => action("toggle-auto-recaps");
+  const first = profiles.activeProfileId();
+  const before = JSON.stringify(getSettings());
+  assert.equal(intro().getAttribute("aria-checked"), "true");
+  intro().click();
+  assert.equal(intro().getAttribute("aria-checked"), "false");
+  const firstKey = viewerLocal("auto-skip-kinds").key;
+  const firstChoice = localStorage.getItem(firstKey);
+  assert.ok(firstChoice);
+  assert.equal(recap().getAttribute("aria-checked"), "true");
+  assert.equal(JSON.stringify(getSettings()), before);
+  const stale = recap();
+  const second = profiles.addProfile("Manual recap viewer", "moon").id;
+  profiles.setActiveProfile(first);
+  handleSettingsClick(stale);
+  renderSettings(host);
+  assert.equal(recap().getAttribute("aria-checked"), "true");
+  profiles.setActiveProfile(second);
+  renderSettings(host);
+  assert.equal(intro().getAttribute("aria-checked"), "true");
+  recap().click();
+  assert.equal(recap().getAttribute("aria-checked"), "false");
+  const secondKey = viewerLocal("auto-skip-kinds").key;
+  assert.notEqual(secondKey, firstKey);
+  assert.ok(localStorage.getItem(secondKey));
+  profiles.setActiveProfile(first);
+  renderSettings(host);
+  assert.equal(intro().getAttribute("aria-checked"), "false");
+  assert.equal(recap().getAttribute("aria-checked"), "true");
+  host.querySelector('[data-action="set-auto-skip"][data-delay="0"]').click();
+  assert.ok(!intro() && !recap());
+  host.querySelector('[data-action="set-auto-skip"][data-delay="5"]').click();
+  assert.equal(intro().getAttribute("aria-checked"), "false");
+  profiles.deleteProfile(second);
+  assert.equal(localStorage.getItem(secondKey), null);
+  assert.equal(localStorage.getItem(firstKey), firstChoice);
+  intro().click();
 });
 
 test("failed-source retry starts on, stays local to this profile and retires old settings controls", async () => {
@@ -675,5 +729,78 @@ test("a protected sibling does not mask the selected adult's watch clock warning
     delete globalThis.syncStatus;
     setNativeAccountProjection(null);
     profiles.setNativeProfiles("", null);
+  }
+});
+
+test("Playback saves independent browser-only trailer sound, order and teaser choices", () => {
+  const sound = "toggle-trailer-sound", teasers = "toggle-trailer-teasers";
+  assert.equal(action("toggle-autoplay").getAttribute("aria-checked"), "false");
+  action("toggle-autoplay").click();
+  assert.equal(getSettings().autoplayTrailers, true);
+  assert.equal(getSettings().trailerAutoplayAllowed, true);
+  assert.equal(action("toggle-autoplay").getAttribute("aria-checked"), "true");
+  const order = value => get(`[data-action="set-trailer-order"][data-order="${value}"]`);
+  assert.equal(action(sound)?.getAttribute("aria-checked"), "false");
+  assert.equal(action(teasers)?.getAttribute("aria-checked"), "false");
+  assert.equal(order("any")?.getAttribute("aria-pressed"), "true");
+  for (const key of [sound, teasers, "set-trailer-order"]) {
+    assert.equal(scope(`[data-action="${key}"]`), "This browser");
+  }
+  action(sound).click();
+  action(teasers).click();
+  for (const value of ["latest", "oldest", "any"]) {
+    order(value).click();
+    assert.equal(order(value).getAttribute("aria-pressed"), "true");
+    const saved = JSON.parse(values.get("vortx.web.settings.v1"));
+    assert.equal(saved.trailerAutoplayOrder, value);
+    assert.equal(saved.trailerAutoplaySound, true);
+    assert.equal(saved.trailerAutoplayTeasersOnly, true);
+  }
+  action(teasers).click();
+  action(sound).click();
+});
+
+const browserSwitches = ["toggle-online-skip", "toggle-autoplay", "toggle-trailer-sound"];
+const grant = enabled => ({ onlineSkipSuggestions: enabled, trailerAutoplayAllowed: enabled, trailerAutoplaySound: enabled });
+
+test("other-tab permission changes and clear refresh three switches without rebuilding Settings", () => {
+  updateSettings({ autoplayTrailers: true, ...grant(true) });
+  renderSettings(host);
+  const controls = browserSwitches.map(action);
+  const draft = get("#prefer-words");
+  draft.value = "unsaved draft";
+  draft.focus();
+  for (const enabled of [false, true, null]) {
+    const key = enabled === null ? null : "vortx.web.settings.v1";
+    const newValue = key === null ? null : JSON.stringify({ ...getSettings(), ...grant(enabled) });
+    if (key === null) values.delete("vortx.web.settings.v1"); else values.set(key, newValue);
+    const before = new Map(values);
+    window.dispatchEvent(Object.assign(new Event("storage"), { storageArea: localStorage, key, newValue }));
+    for (const [index, name] of browserSwitches.entries()) {
+      assert.equal(action(name), controls[index]);
+      assert.equal(controls[index].getAttribute("aria-checked"), String(enabled === true), name);
+      assert.equal(controls[index].classList.contains("on"), enabled === true, name);
+    }
+    assert.equal(get("#prefer-words"), draft);
+    assert.equal(draft.value, "unsaved draft");
+    assert.equal(document.activeElement, draft);
+    assert.deepEqual(values, before);
+  }
+});
+
+test("a click on a stale checked switch cannot grant a permission withdrawn in another tab", () => {
+  const key = "vortx.web.settings.v1";
+  for (const name of browserSwitches) {
+    updateSettings({ autoplayTrailers: true, ...grant(true) });
+    renderSettings(host);
+    const oldControl = action(name);
+    assert.equal(oldControl.getAttribute("aria-checked"), "true");
+    renderSettings(host);
+    const newValue = JSON.stringify({ ...getSettings(), ...grant(false) });
+    values.set(key, newValue);
+    window.dispatchEvent(Object.assign(new Event("storage"), { storageArea: localStorage, key, newValue }));
+    assert.equal(handleSettingsClick(oldControl), true);
+    assert.equal(values.get(key), newValue);
+    assert.equal(action(name).getAttribute("aria-checked"), "false");
   }
 });

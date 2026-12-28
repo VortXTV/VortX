@@ -152,6 +152,50 @@ class StreamRankingUsenetVerdictTest {
     }
 
     @Test
+    fun addonOrderWithoutAPinStopsAtTheFirstUsableRow() {
+        val ordered = prefs.copy(useAddonOrder = true)
+        val releases = remembered()
+        val rows = object : AbstractList<StreamSource>() {
+            override val size = 800
+            override fun get(index: Int): StreamSource = when (index) {
+                0 -> dead
+                1 -> fine
+                else -> error("Read past the first live add-on result")
+            }
+        }
+        val list = listOf(StreamGroup("Usenet", rows))
+        assertEquals(fine, StreamRanking.best(list, ordered, releases = releases))
+        assertEquals(fine, StreamRanking.best(list, continuity = "4K", prefs = ordered, releases = releases))
+    }
+
+    @Test
+    fun firstAddonChoiceStillAppliesDiagnosticsRefusalsAndViewerFilters() {
+        fun row(label: String) = StreamSource(id = label, addon = "Test", title = label, url = "https://example.invalid/file")
+        val hidden = listOf(row("1080p No streams found"), row("1080p HDCAM"), row("1080p hide-me"),
+            row("720p"), row("1080p archive").copy(archive = StreamSource.Archive(0, null, emptyList())),
+            row("1080p trailer").copy(url = null, ytId = "example"))
+        val ordered = prefs.copy(useAddonOrder = true, isKids = true,
+            includeTerms = listOf("1080p"), excludeTerms = listOf("hide-me"))
+        val unavailable = listOf(StreamGroup("Test", hidden))
+        val empty = UsenetReleaseMemory.Snapshot.EMPTY
+        assertNull(StreamRanking.best(unavailable, ordered, releases = empty))
+        assertEquals(fine, StreamRanking.best(unavailable + groups, ordered, releases = empty))
+        assertEquals(fine, StreamRanking.best(unavailable + groups, continuity = null, prefs = ordered, releases = empty))
+    }
+
+    @Test
+    fun addonOrderRespectsALatePinAndFallsBackToTheFirstEligibleMissingRelease() {
+        val ordered = prefs.copy(useAddonOrder = true)
+        val releases = remembered()
+        val late = listOf(StreamGroup("Usenet", listOf(fine, dead), pinOrigin = origin))
+        assertEquals(dead, StreamRanking.best(late, ordered, pin = pin, releases = releases))
+        assertEquals(dead, StreamRanking.best(late, continuity = null, pin = pin, prefs = ordered, releases = releases))
+        assertEquals(fine, StreamRanking.best(late, ordered.copy(excludeTerms = listOf("remux")), pin = pin, releases = releases))
+        val filtered = ordered.copy(includeTerms = listOf("remux"))
+        assertEquals(dead, StreamRanking.best(late, continuity = null, prefs = filtered, releases = releases))
+    }
+
+    @Test
     fun aPinnedReleaseStillWinsBecauseTheViewerChoseIt() {
         val releases = remembered()
         assertEquals("dead", StreamRanking.best(groups, prefs, pin = pin, releases = releases)?.id)

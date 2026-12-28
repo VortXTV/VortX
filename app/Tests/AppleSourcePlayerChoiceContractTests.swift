@@ -232,6 +232,71 @@ private enum AppleSourcePlayerChoiceContractTests {
         check("iOS/macOS external choices reuse installed and eligibility APIs",
               iosMenu.contains("ExternalPlayer.canRouteExternally")
                 && iosMenu.contains("externalPlayerTargets"))
+        for (name, menu, button, launch) in [
+            ("iOS/macOS", iosMenu, "ForEach(externalPlayerTargets)", "ExternalPlayer.open("),
+            ("tvOS", tvMenu, "ForEach(players)", "ExternalPlayers.open(")
+        ] {
+            check("\(name) binds viewer and server before selection and rechecks through dispatch",
+                  ordered(["SourcePlayerChoicePolicy.canHandOffExternally(",
+                           "let viewer = InfuseReturnCoordinator.captureViewer()",
+                           "let eligible = SourcePlayerChoicePolicy.captureHandoff(",
+                           "StremioServer.movieSelectionID", "StremioServer.isCustom",
+                           "!PlaybackSettings.torrentsDisabled", "viewer()", button,
+                           "let current = sourceHandoff.activate(eligible",
+                           launch, "isCurrent: current", "guard !launched, current()"], in: menu))
+        }
+        check("delayed handoffs still require the exact movie, episode or live source",
+              iosMenu.contains("liveHandoffIsCurrent(stream, origin)") &&
+              iosMenu.contains("SourceOrigin.current(for: stream, clicked: origin, groups: libraryModel.groups)") &&
+              iosDetail.contains("liveHandoffIsCurrent: { stream, origin in") &&
+              tvMenu.contains("targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration)") &&
+              tvMenu.contains("admittedSourceOrigin(for: stream, clicked: origin)") &&
+              tvMenu.contains("liveChoiceIsCurrent(stream, origin: origin)"))
+        let iosList = section(iosDetail, from: "struct iOSSourceList: View", to: "extension iOSSourceList:")
+        let tvList = section(tvDetail, from: "struct CoreStreamList: View", to: "private func pinMenu")
+        for (name, list) in [("iOS/macOS", iosList), ("tvOS", tvList)] {
+            check("\(name) invalidates an external choice even if the row survives disappearance",
+                  list.contains("@State private var sourceHandoff = SourcePlayerChoicePolicy.Handoff()") &&
+                  list.contains("sourceHandoff.appear()") &&
+                  ordered([".onDisappear {", "sourceHandoff.disappear()"], in: list))
+        }
+        check("movie and live menus bind the detail visit and refuse local presentation",
+              iosDetail.components(separatedBy: "handoffRouteIsCurrent: detailHandoffIsCurrent,").count == 3 &&
+              ordered(["private func detailHandoffIsCurrent", "route.generation == quickWatchRouteGeneration",
+                       "presentation == nil", "initialContinueWatchingIntent?.isCurrent() != false"], in: iosDetail))
+        check("episode menus bind the rendered episode and its generation",
+              ordered(["progressStreamID: shownVideo.id", "handoffRoute: .init(generation: quickWatchRouteGeneration",
+                       "episodeGeneration: episodeTargetGeneration", "handoffRouteIsCurrent: { [shownVideo] route in",
+                       "route.episodeGeneration", "route.generation == quickWatchRouteGeneration", "presentation == nil",
+                       "episodeTargetIsCurrent(shownVideo, generation: generation)"], in: iosDetail))
+        check("the selected menu rechecks its route even if equatable source rows are unchanged",
+              iosDetail.contains("lhs.handoffRoute == rhs.handoffRoute") &&
+              ordered(["ForEach(externalPlayerTargets)", "let route = handoffRoute", "sourceHandoff.activate(eligible",
+                       "handoffRouteIsCurrent(route)", "ExternalPlayer.open("], in: iosMenu))
+        check("local source picks and tvOS playback supersede pending external choices",
+              ordered(["sourceHandoff.retire()", "playWithAddon(stream, url, origin, preference)"], in: iosDispatch) &&
+              ordered([".onChange(of: core.playerActive", "if active {", "sourceHandoff.retire()",
+                       "private func play(", "sourceHandoff.retire()", "private func playBest(",
+                       "sourceHandoff.retire()"], in: tvList))
+        check("unresolved row, engine and quality picks retire Infuse before queuing the local resolver",
+              ordered(["sourceHandoff.retire()", "guard let url else {", "playUnresolvedSource?(stream, origin, preference)",
+                       "return", "playWithAddon(stream, url, origin, preference)"], in: iosDispatch) &&
+              iosList.contains("playSourceRow(option.stream, nil, origin: SourceOrigin(id: option.groupID, addon: option.addon))") &&
+              iosList.contains("Button { playSourceRow(stream, nil, origin: origin) }") &&
+              iosList.contains("playSourceRow(stream, nil, origin: origin, preference: .mpv)") &&
+              iosList.contains("playSourceRow(stream, nil, origin: origin, preference: .avfoundation)"))
+        let pinHelp = source("app/SourcesShared/SourceQuickFilterControls.swift", root: root)
+        check("a repin notice requires a matching visible group with a non-archive row offering the menu",
+              ordered(["pinStore.repinAction(pinContext)", "item.group.id == base", "item.rows.contains",
+                       "$0.stream.archive == nil", "hasSourceMenu($0.stream)"], in: pinHelp))
+        check("inert iOS/macOS rows cannot promise a pin menu",
+              iosList.contains("groups: visibleGroups, hasSourceMenu:") &&
+              iosList.contains("stream.playableURL(isEpisode: isEpisode) != nil || canResolveWithoutURL(stream)"))
+        check("tvOS uses the same menu eligibility for the notice and the row",
+              tvList.contains("groups: visible, hasSourceMenu: hasSourceMenu") &&
+              tvList.contains("else if hasSourceMenu(stream) {") &&
+              ordered(["private func hasSourceMenu", "playableURL(for: stream) != nil",
+                       "canResolveNatively(stream)", "stream.isTorrent || stream.isUsenet"], in: tvList))
         check("iOS/macOS source menu never persists a default",
               !iosMenu.contains("UserDefaults") && !iosMenu.contains("defaultPlayerID"))
 
@@ -252,16 +317,25 @@ private enum AppleSourcePlayerChoiceContractTests {
                 "Row(label: \"Audio\", detail: \"›\"",
                 "Row(label: \"Sources\", isHeader: true)",
                 "TrackPreferences.$audioLanguagesOverride.withValue(sessionAudioLanguages)",
-                "switchStream(to: stream"
+                "pickSource(stream, origin: SourceOrigin(id: group.id, addon: group.addon))"
               ], in: playerSources))
         check("iOS/macOS source Audio drill-in is wired",
               player.contains("sourceAudio, episodes")
                 && player.contains("case .sourceAudio:")
                 && player.contains("return audioLanguageFilterRows()"))
+        let pick = section(player, from: "private func pickSource(", to: "private func sourceRows()")
         check("quality and source switches retain the current-position switch path",
-              player.contains("switchStream(to: opt.stream")
-                && playerSources.contains("switchStream(to: stream")
-                && player.contains("accessibilityHint: \"Switches at the current playback position\""))
+              ordered([
+                "accessibilityHint: \"Switches at the current playback position\"",
+                "pickSource(opt.stream, origin: nil)",
+                "case .sources:",
+                "return sourceRows()"
+              ], in: player)
+                && playerSources.contains("pickSource(stream, origin: SourceOrigin(")
+                && ordered([
+                  "if let url = playableURL(for: stream)",
+                  "switchStream(to: stream, url: url, userInitiated: true, explicitPick: true"
+                ], in: pick))
 
         let tvSourceRows = section(tvPlayer, from: "private func sourceRows()", to: "private func sourceLabel")
         let tvAudioRows = section(tvPlayer, from: "private func audioLanguageFilterRows()", to: "private func playerSettingsRows()")

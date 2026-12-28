@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// "Trakt Watchlist": a Home/Discover rail of the titles on the connected user's Trakt watchlist,
@@ -31,12 +32,25 @@ final class TraktRailsModel: ObservableObject {
 
     private var lastRefresh: Date?
     private var loadTask: Task<Void, Never>?
+    private var settledObserver: AnyCancellable?
+    private var settledSessionID: TraktSessionID?
     private let boundaryObserverKey = "trakt-rails-\(UUID().uuidString)"
 
     init() {
         stateSessionID = TraktAuth.storedSessionID
+        settledSessionID = stateSessionID
+        settledObserver = NotificationCenter.default.publisher(for: TraktAuth.sessionDidSettle)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                let current = TraktAuth.storedSessionID
+                guard current != self.settledSessionID else { return }
+                self.settledSessionID = current
+                self.refresh()
+            }
         TraktAuthBoundary.observe(key: boundaryObserverKey) { [weak self] sessionID in
             Task { @MainActor [weak self] in
+                // Never let a delayed invalidation cancel a newer session's first fetch.
+                guard self?.stateSessionID != sessionID, TraktAuth.storedSessionID == sessionID else { return }
                 self?.handleBoundary(sessionID)
             }
         }
@@ -59,6 +73,7 @@ final class TraktRailsModel: ObservableObject {
             return
         }
         if stateSessionID != sessionID { handleBoundary(sessionID) }
+        TraktSyncEngine.shared.refreshIfStale()
         // Sign-in and exact-session gates precede the throttle. An account switch can never inherit the
         // previous account's fresh timestamp and skip its first fetch.
         if let last = lastRefresh,
@@ -66,7 +81,7 @@ final class TraktRailsModel: ObservableObject {
            !storedItems.isEmpty { return }
         guard loadTask == nil else { return }
         loadTask = Task { [weak self] in
-            defer { self?.loadTask = nil }
+            defer { if !Task.isCancelled { self?.loadTask = nil } }
             let outcome = await Self.fetch(expectedSession: sessionID)
             guard let self, !Task.isCancelled,
                   self.stateSessionID == sessionID,

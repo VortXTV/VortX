@@ -55,6 +55,16 @@ class ArchiveSourceTest {
         }
     }
 
+    @Test fun qualityChipMatchesThePickerIncludingUnlabelledMovies() {
+        val archive = JSONObject().put("zipUrls", parts)
+        val trailer = JSONObject().put("ytId", "trailer")
+        for (rows in listOf(emptyList(), groups(archive), groups(trailer), groups(archive, trailer),
+            groups(movie("Mystery")), groups(archive, movie("Film.1080p"), trailer))) {
+            assertEquals(StreamRanking.tiers(rows).isNotEmpty(), StreamRanking.hasQualityOptions(rows))
+        }
+        assertEquals(listOf("Others"), StreamRanking.tiers(groups(movie("Mystery"))))
+    }
+
     @Test fun manualListRetainsRowsButWatchQualityAndTrailerIgnoreThem() {
         val declared = keys.map { JSONObject().put(it, parts) }
         val archive = groups(*declared.toTypedArray())

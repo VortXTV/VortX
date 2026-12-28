@@ -80,6 +80,7 @@ import com.vortx.android.sync.presentationKey
 import com.vortx.android.ui.prefs.TabBarPrefs
 import com.vortx.android.ui.prefs.VisualEffects
 import com.vortx.android.ui.screens.AccountContent
+import com.vortx.android.ui.screens.WatchHistoryTransferScreen
 import com.vortx.android.ui.screens.AppearanceScreen
 import com.vortx.android.ui.screens.HomeDiscoverSettingsScreen
 import com.vortx.android.ui.screens.IntegrationsScreen
@@ -200,7 +201,9 @@ fun TvSettingsScreen(
     var preferAddonSubtitles by remember { mutableStateOf(trackStore.prefersAddonSubtitles) }
     var autoSubtitleTiming by remember { mutableStateOf(trackStore.autoSubtitleTiming) }
     var videoUpscaling by remember { mutableStateOf(trackStore.videoUpscaling) }
-    var autoSkip by remember { mutableStateOf(PlaybackBehaviorSettings.autoSkip(appContext)) }
+    var autoSkip by remember(route) { mutableStateOf(PlaybackBehaviorSettings.autoSkip(appContext)) }
+    val skipStore = remember(captions.viewer, route) { TrackPreferencesStore(appContext) }
+    var autoSkipKinds by remember(skipStore) { mutableStateOf(skipStore.autoSkipKinds) }
     var directLinksOnly by remember {
         mutableStateOf(PlaybackBehaviorSettings.directLinksOnly(appContext))
     }
@@ -447,6 +450,12 @@ fun TvSettingsScreen(
         return
     }
 
+    if (route == TvSettingsRoute.WATCH_HISTORY) {
+        BackHandler { route = TvSettingsRoute.ROOT }
+        WatchHistoryTransferScreen(repo, modifier)
+        return
+    }
+
     if (route == TvSettingsRoute.BACKUP) {
         // Backup / restore IS the VortX account QR pairing on a TV (no D-pad file picker), mirroring Apple TV
         // BackupExportView / BackupImportView. Built from the SAME sync manager the Account route uses.
@@ -576,7 +585,7 @@ fun TvSettingsScreen(
                     )
                     TvSettingsNavigationRow(
                         label = "Trakt & SIMKL",
-                        detail = "Connect Trakt or SIMKL to scrobble and sync watched history.",
+                        detail = "Link either service with a code on your phone. Scrobble playback or show read-only Trakt badges on the owner’s Home posters.",
                         onClick = { route = TvSettingsRoute.INTEGRATIONS },
                     )
                     TvSettingsNavigationRow(
@@ -944,13 +953,33 @@ fun TvSettingsScreen(
                 TvSettingsSection("Skip segments") {
                     TvToggleRow(
                         label = "Skip automatically",
-                        detail = "Jump past each detected intro, recap, credits, or preview once.",
+                        detail = "Turn off automatic skipping to keep only the manual Skip button.",
                         checked = autoSkip,
                         onToggle = {
                             autoSkip = !autoSkip
                             PlaybackBehaviorSettings.setAutoSkip(appContext, autoSkip)
                         },
                     )
+                    if (autoSkip && skipStore.canEditPriorities) {
+                        TvToggleRow(
+                            label = "Auto-skip intros",
+                            detail = "For this profile on this device",
+                            checked = autoSkipKinds.intro,
+                            onToggle = {
+                                skipStore.autoSkipKinds = autoSkipKinds.copy(intro = !autoSkipKinds.intro)
+                                autoSkipKinds = skipStore.autoSkipKinds
+                            },
+                        )
+                        TvToggleRow(
+                            label = "Auto-skip recaps",
+                            detail = "For this profile on this device",
+                            checked = autoSkipKinds.recap,
+                            onToggle = {
+                                skipStore.autoSkipKinds = autoSkipKinds.copy(recap = !autoSkipKinds.recap)
+                                autoSkipKinds = skipStore.autoSkipKinds
+                            },
+                        )
+                    }
                 }
             }
 
@@ -1041,6 +1070,16 @@ fun TvSettingsScreen(
                         detail = "HD caps backdrops at 1080p on a 4K TV, so each one loads faster and uses less memory.",
                         key = VisualEffects.KEY_ARTWORK,
                         options = listOf("auto" to "Auto", "full" to "Full quality", "hd" to "HD"),
+                    )
+                }
+            }
+
+            if (show("watch history", "export", "import", "csv", "json", "progress")) item {
+                TvSettingsSection("Library") {
+                    TvSettingsNavigationRow(
+                        label = "Watch history",
+                        detail = "Export or import CSV and JSON files with a document picker.",
+                        onClick = { route = TvSettingsRoute.WATCH_HISTORY },
                     )
                 }
             }
@@ -1138,6 +1177,7 @@ internal enum class TvSettingsRoute {
     SOURCES,
     USENET_SERVERS,
     NZB_INDEXERS,
+    WATCH_HISTORY,
     BACKUP,
     DIAGNOSTICS;
 

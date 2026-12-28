@@ -52,6 +52,7 @@ final class ScrobbleCoordinator: Sendable {
         var playbackViewers: [String: TrackerViewer] = [:]
         var startSent = false
         var stopSent = false
+        var watchEventID = UUID()
         var traktCompleted = false
         var simklCompleted = false
     }
@@ -89,6 +90,7 @@ final class ScrobbleCoordinator: Sendable {
                 simklSessionID: currentSIMKLSessionID
             )
             if isFreshPlayback {
+                state.watchEventID = UUID()
                 state.viewer = viewer
                 state.playbackViewers = [
                     "trakt": viewer.scoped(to: ExternalSyncToggle.traktScrobble),
@@ -233,12 +235,12 @@ final class ScrobbleCoordinator: Sendable {
         providerSessions: PlaybackProviderSessionSnapshot<TraktSessionID, SIMKLSessionID>,
         sample: TrackerSample? = nil
     ) {
-        let (sendTrakt, sendSIMKL) = storage.withLock { state in
+        let (sendTrakt, sendSIMKL, watchEventID) = storage.withLock { state in
             let sendTrakt = !state.traktCompleted
             let sendSIMKL = !state.simklCompleted
             state.traktCompleted = true
             state.simklCompleted = true
-            return (sendTrakt, sendSIMKL)
+            return (sendTrakt, sendSIMKL, state.watchEventID)
         }
         guard sendTrakt || sendSIMKL else { return }
         dispatchLifecycle(
@@ -249,6 +251,8 @@ final class ScrobbleCoordinator: Sendable {
             guard provider.capabilities.history, provider.scrobbleEnabled else { return }
             if provider.id == "trakt", !sendTrakt { return }
             if provider.id == "simkl", !sendSIMKL { return }
+            var ref = ref
+            ref.watchEventID = watchEventID
             await provider.recordWatched(ref, session: session)
         }
     }

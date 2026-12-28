@@ -31,7 +31,7 @@ struct ao {
     struct ao_driver *driver;
 };
 static void uninit(struct ao *ao);
-static bool init_audiounit(struct ao *, AudioStreamBasicDescription, AudioChannelLayout *, size_t);
+static bool init_audiounit(struct ao *, AudioStreamBasicDescription);
 static bool register_hotplug_cb(struct ao *);
 static void unregister_hotplug_cb(struct ao *);
 static struct ao *owner;
@@ -77,8 +77,10 @@ static bool ca_init_chmap(struct ao *ao, AudioDeviceID id) {
 static void ca_fill_asbd(struct ao *ao, AudioStreamBasicDescription *asbd) {
     (void)ao; memset(asbd, 0, sizeof(*asbd));
 }
-static AudioChannelLayout *ca_get_acl(struct ao *ao, size_t *size) {
-    (void)ao; *size = sizeof(AudioChannelLayout); return calloc(1, *size);
+static int reloads, channel_map_logs;
+static void ao_request_reload(struct ao *ao) { log_touch(ao); reloads++; }
+static void log_default_channel_map(struct ao *ao) {
+    log_touch(ao); assert(initialized_units == 1); channel_map_logs++;
 }
 static void init_physical_format(struct ao *ao) { ao->priv->original_asbd.mFormatID = 1; }
 static OSStatus restore_format(AudioStreamID id, int property, void *asbd) {
@@ -126,7 +128,6 @@ OSStatus AudioUnitSetProperty(AudioUnit unit, AudioUnitPropertyID property,
     (void)scope; (void)element; (void)data; (void)size; assert(unit);
     if ((is_case("unit-property") && property == kAudioUnitProperty_StreamFormat) ||
         (is_case("unit-device") && property == kAudioOutputUnitProperty_CurrentDevice) ||
-        (is_case("unit-map") && property == kAudioOutputUnitProperty_ChannelMap) ||
         (is_case("unit-callback") && property == kAudioUnitProperty_SetRenderCallback)) return -50;
     return noErr;
 }
@@ -161,7 +162,7 @@ static void fire_device_change(void) {
 /* PRODUCTION_FUNCTIONS */
 
 int main(int argc, char **argv) {
-    assert(argc == 3);
+    assert(argc == 4);
     scenario = argv[1];
     bool baseline = strcmp(argv[2], "original") == 0;
     owner = calloc(1, sizeof(*owner));
@@ -174,6 +175,7 @@ int main(int argc, char **argv) {
         owner->priv->change_physical_format = true;
     bool hotplug = strncmp(scenario, "hotplug-", 8) == 0 || is_case("retry-registration");
     int result = hotplug ? hotplug_init(owner) : init(owner);
+    assert((result < 0) == (strcmp(argv[3], "failure") == 0));
     if (result < 0) {
         if (!baseline) {
             assert(added == removed);
@@ -190,7 +192,14 @@ int main(int argc, char **argv) {
         assert(added == 2 && removed == 0);
         owner->driver_initialized = !hotplug;
         fire_device_change(); assert(callbacks == 2);
+        assert(channel_map_logs == (hotplug ? 0 : 1));
+        assert(reloads == 0);
         if (!hotplug) assert(latency_calls == 3);
+        if (is_case("changed-device")) {
+            owner->priv->device = 999;
+            fire_device_change(); assert(callbacks == 4);
+            assert(reloads == 1 && latency_calls == 4);
+        }
         if (is_case("refcount")) {
             assert(register_hotplug_cb(owner)); assert(added == 2);
             unregister_hotplug_cb(owner); assert(removed == 0);

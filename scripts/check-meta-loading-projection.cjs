@@ -18,9 +18,10 @@ function contract(source) {
     'VortxMetaLoadingProjection.retainingReadyMetadata(previous: previous,',
     'let sameProvider = previous?["selected"]?["liveProvider"] == liveProvider',
     'incoming: incoming, ownerIsCurrent: current && sameProvider)', 'initial: project(loading)',
-    'expectedProfileID: profile, onUpdate: { value in publish(project(value)) }', 'return [field: project(result)]']) {
+    'expectedProfileID: profile, onUpdate: { value in publish(project(value)) }', '_ = try await session.loadMeta(', 'return [:]']) {
     need(load.includes(token), 'actual transition binding missing: ' + token);
   }
+  need(!load.includes('return [field: project('), 'final update must not be published twice');
   need(!load.includes('pendingProfileTransitions'), 'busy sync must not masquerade as a new owner');
   need(load.indexOf('let previous = values[field]') < load.indexOf('return enqueue(field'), 'capture before initial publication');
   const enqueueStart = source.indexOf('private func enqueue(_ field: String, initial: VortxJSON? = nil, replacingSelection: Bool = true,\n');
@@ -37,7 +38,7 @@ function contract(source) {
     source.includes('values = values.filter { ["native_state", "library"].contains($0.key) }; selections = [:]'), 'owner invalidation retires resource values/tickets');
 }
 contract(facade);
-for (const token of ['initial: project(loading)', 'publish(project(value))', 'return [field: project(result)]',
+for (const token of ['initial: project(loading)', 'publish(project(value))', '_ = try await session.loadMeta(', 'return [:]',
   'self.accountEpoch == account', 'self.watchlistProfileGeneration == profileGeneration',
   'self.registryGeneration == capturedRegistry', 'self.resourceRegistryValid',
   'ownerIsCurrent: current && sameProvider', 'previous?["selected"]?["liveProvider"] == liveProvider',
@@ -53,7 +54,8 @@ const metaEnd = session.indexOf('func ', metaStart + 5);
 need(metaStart >= 0 && metaEnd > metaStart, 'actual session metadata load missing');
 // The callback is intentionally fed by a nested publication function, including its first Loading value.
 const sessionLoad = session.slice(metaStart, session.indexOf('func load', metaStart + 5));
-need(sessionLoad.includes('onUpdate(value)') && sessionLoad.includes('_ = try publish(logStreams: true)') &&
-  sessionLoad.includes('_ = try publish(logStreams: job.1.resource == .stream)') &&
+need(sessionLoad.includes('onUpdate(value)') && sessionLoad.includes('var latest = try publish(logStreams: true)') &&
+  sessionLoad.includes('latest = try publish(logStreams: job.1.resource == .stream || completed == jobs.count)') &&
+  sessionLoad.includes('return latest') &&
   sessionLoad.includes('guard current(name, ticket, capturedEpoch) else'), 'session partial ownership checks retained');
 console.log('Meta loading projection source contracts PASS: initial/partial/final and acknowledged-owner fences');

@@ -13,6 +13,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DownloadIndexHydrationTest {
+    @Test
+    fun `only a fully decoded legacy index requests one cleanup write`() {
+        var writes = 0
+        val legacy = validRow().put("headers", JSONObject().put("Referer", "private-header"))
+        val valid = JSONArray().put(legacy)
+        val broken = JSONArray().put(legacy).put(validRow(ID_B).apply { remove("state") })
+        assertTrue(runCatching { DownloadStore.decodeIndexForLoad(broken.toString()) { writes++ } }.isFailure)
+        assertEquals(0, writes)
+        val rows = DownloadStore.decodeIndexForLoad(valid.toString()) { writes++ }
+        assertEquals(1, writes)
+        val cleaned = checkNotNull(DownloadStore.indexBytes(rows)).decodeToString()
+        assertFalse(cleaned.contains("private-header"))
+        assertFalse(cleaned.contains("example.invalid"))
+        assertEquals(rows, DownloadStore.decodeIndexForLoad(cleaned) { writes++ })
+        val paused = JSONArray().put(validRow().put("state", "paused")).toString()
+        assertTrue(DownloadStore.decodeIndexForLoad(paused) { writes++ }.single().remoteURL.startsWith("https:"))
+        assertEquals(1, writes)
+    }
+
 
     @Test
     fun `missing index is distinct from successfully loaded empty index`() = inTemporaryDirectory { directory ->

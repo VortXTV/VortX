@@ -18,12 +18,45 @@ export function isSchedule(item: { type?: unknown; isLive?: unknown; live?: unkn
     !!item.behaviorHints?.hasScheduledVideos || !!item.behaviorHints?.isLive;
 }
 
+/** A movie's add-on request may use an IMDb video ID while the catalog and progress keep their own ID. */
+export function movieVideoID(type: string, id: string, meta: MetaItem | null, episode: Video | null, live: boolean): string | undefined {
+  if (live || episode || type !== "movie" || meta?.type !== type || meta.id !== id || isSchedule(meta) ||
+      !/^(?:tmdb:(?:movie:)?|kitsu:|anilist:|anidb:|mal:)[1-9][0-9]{0,9}$/.test(id)) return;
+  const hint = meta.behaviorHints?.defaultVideoId;
+  if (typeof hint !== "string" || !/^tt(?!0+$)[0-9]{1,10}$/.test(hint)) return;
+  if (meta.videos != null) {
+    if (!Array.isArray(meta.videos) || meta.videos.length > 1) return;
+    const [video] = meta.videos;
+    if (meta.videos.length && (video?.id !== hint || video.season != null || video.episode != null || isSchedule({type, ...video}))) return;
+  }
+  return hint;
+}
+
 export function matchesSeries(original: MetaItem, other: MetaItem): boolean {
   if (other.type !== "series" || other.id !== original.id || isSchedule(other)) return false;
   const first = original.releaseInfo?.trim(), second = other.releaseInfo?.trim();
   if (!first || !second) return true;
   const year = (s: string) => Number(/^(\d{4})(?!\d)/.exec(s)?.[1]);
   return year(first) > 0 && year(first) === year(second);
+}
+
+// Preserve uncertainty on the projected row without copying an arbitrary provider object
+// into display metadata or preventing a viewer from opening this episode explicitly.
+const invalidReleaseDates = new WeakSet<Video>();
+
+/** Missing dates remain compatible with older catalogues. A supplied date must be unambiguous. */
+export function episodeHasAired(video: Video, now = Date.now()): boolean {
+  if (invalidReleaseDates.has(video)) return false;
+  if (video.released == null) return true;
+  if (typeof video.released !== "string") return false;
+  const raw = video.released.trim();
+  if (!raw) return true;
+  if (raw.length > 48 || !/^\d{4}-\d\d-\d\d(?:T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:(?:0\d|1[0-7]):[0-5]\d|18:00)))?$/.test(raw)) return false;
+  const day = raw.slice(0, 10);
+  const utc = Date.parse(day + "T00:00:00Z");
+  // Date.parse normalizes some impossible days into the following month.
+  if (!Number.isFinite(utc) || !new Date(utc).toISOString().startsWith(day)) return false;
+  return (raw.length === 10 ? utc : Date.parse(raw)) <= now;
 }
 
 /** Project just the episode identity and display fields. A second listing is never a source of streams. */
@@ -53,6 +86,7 @@ export function seriesEpisodes(seriesId: string, videos: unknown, source: "origi
       if (isSchedule(row) || (typeof row.released === "string" && Date.parse(row.released) > Date.now())) continue;
     }
     const video: Video = { id, season, episode };
+    if (row.released != null && typeof row.released !== "string") invalidReleaseDates.add(video);
     // Keep a live marker on this exact projected episode without adding fields to saved metadata.
     if (source === "original" && isSchedule(row)) liveEpisodes?.add(video);
     for (const key of ["title", "name", "released", "overview", "description"] as const) {

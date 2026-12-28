@@ -155,8 +155,10 @@ enum MediaServerAuth {
     }
 
     /// Step 3: discover the account's Plex Media Servers, each with its own access token and connections. The
-    /// connection URLs are reachability-probed (`/identity`) and ordered local -> remote -> relay.
+    /// Only addresses reporting the paired machine on an anonymous /identity request can be saved.
     static func plexDiscoverServers(accountToken: String) async throws -> [PlexServerCandidate] {
+        try Task.checkCancellation()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
         guard var comps = URLComponents(string: plexResourcesURL) else { throw MediaServerAuthError.badURL }
         comps.queryItems = [URLQueryItem(name: "includeHttps", value: "1"),
                             URLQueryItem(name: "includeRelay", value: "1")]
@@ -172,43 +174,137 @@ enum MediaServerAuth {
             let connections: [Conn]?
             struct Conn: Decodable { let uri: String?; let local: Bool?; let relay: Bool? }
         }
-        let (data, response) = try await run(req)
-        try ensureOK(response)
-        let resources = try decode([Resource].self, from: data)
-        var out: [PlexServerCandidate] = []
-        for r in resources {
-            guard (r.provides ?? "").split(separator: ",").map(String.init).contains("server"),
-                  let machineId = r.clientIdentifier, let token = r.accessToken, !token.isEmpty else { continue }
-            let conns = r.connections ?? []
-            // Order local first, then non-relay remote, then relay.
-            let ordered = conns.sorted { a, b in
-                func rank(_ c: Resource.Conn) -> Int { (c.local == true) ? 0 : ((c.relay == true) ? 2 : 1) }
-                return rank(a) < rank(b)
-            }.compactMap { $0.uri }.compactMap(MediaServerResolve.normalizedBase)
-            let reachable = await probeReachable(ordered, token: token)
-            let urls = (reachable.isEmpty ? ordered : reachable).compactMap(MediaServerResolve.normalizedBase)
-            guard !urls.isEmpty else { continue }
-            out.append(PlexServerCandidate(machineId: machineId, name: safeLabel(r.name, token: token) ?? "Plex", accessToken: token, urls: urls))
+        let data: Data
+        do {
+            data = try await plexRead(req, limit: 1_048_576, until: deadline)
+        } catch {
+            try Task.checkCancellation()
+            throw (error as? MediaServerAuthError) ?? MediaServerAuthError.network("Could not reach plex.tv.")
         }
-        return out
+        let resources = try decode([Resource].self, from: data)
+        var candidates: [PlexServerCandidate] = []
+        for r in resources {
+            try Task.checkCancellation()
+            guard (r.provides ?? "").split(separator: ",").contains("server"),
+                  let token = r.accessToken, !token.isEmpty else { continue }
+            func clean(_ value: String) -> Bool {
+                let decoded = value.removingPercentEncoding ?? value
+                return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                    !value.contains(accountToken) && !value.contains(token) &&
+                    !decoded.contains(accountToken) && !decoded.contains(token)
+            }
+            guard let machineId = r.clientIdentifier, clean(machineId) else { continue }
+            func rank(_ c: Resource.Conn) -> Int { c.local == true ? 0 : (c.relay == true ? 2 : 1) }
+            var seen = Set<String>()
+            let ordered = (r.connections ?? []).sorted { rank($0) < rank($1) }
+                .compactMap(\.uri).compactMap(MediaServerResolve.normalizedBase)
+                .filter { clean($0) && seen.insert($0).inserted }
+            guard !ordered.isEmpty else { continue }
+            let name = safeLabel(r.name, token: token).flatMap { clean($0) ? $0 : nil } ?? "Plex"
+            candidates.append(PlexServerCandidate(machineId: machineId, name: name, accessToken: token, urls: ordered))
+        }
+        // Try the first choice of each server before giving any one server a second turn.
+        let probes = candidates.flatMap { candidate in
+            candidate.urls.enumerated().map { ($0.offset, PlexEndpoint(machine: candidate.machineId, base: $0.element)) }
+        }.sorted { $0.0 < $1.0 }.map { $0.1 }
+        let verified = await verifiedEndpoints(probes, until: deadline)
+        try Task.checkCancellation()
+        return candidates.compactMap { candidate in
+            let urls = candidate.urls.filter { verified.contains(PlexEndpoint(machine: candidate.machineId, base: $0)) }
+            guard !urls.isEmpty else { return nil }
+            return PlexServerCandidate(machineId: candidate.machineId, name: candidate.name,
+                                       accessToken: candidate.accessToken, urls: urls)
+        }
     }
 
-    /// Probe each candidate `{uri}/identity` with a short timeout; return the reachable ones in the input
-    /// order (fail-soft: an all-unreachable list yields empty and the caller keeps the unprobed order).
-    private static func probeReachable(_ uris: [String], token: String) async -> [String] {
-        var reachable: [String] = []
-        for uri in uris {
-            guard let url = URL(string: "\(uri)/identity") else { continue }
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 4
-            req.setValue(token, forHTTPHeaderField: "X-Plex-Token")
-            req.setValue("application/json", forHTTPHeaderField: "Accept")
-            if let (_, response) = try? await client.data(for: req),
-               (response as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) == true {
-                reachable.append(uri)
+    private struct PlexEndpoint: Hashable, Sendable {
+        let machine: String
+        let base: String
+    }
+
+    private static func verifiedEndpoints(_ probes: [PlexEndpoint], until deadline: ContinuousClock.Instant) async -> Set<PlexEndpoint> {
+        await withTaskGroup(of: PlexEndpoint?.self) { group in
+            var verified = Set<PlexEndpoint>()
+            for (index, probe) in probes.enumerated() {
+                if index >= 4, let completed = await group.next() ?? nil { verified.insert(completed) }
+                guard !Task.isCancelled, .now < deadline else { break }
+                group.addTask {
+                    guard let url = URL(string: probe.base + "/identity") else { return nil }
+                    var request = URLRequest(url: url)
+                    request.setValue("application/json", forHTTPHeaderField: "Accept")
+                    let cutoff = min(deadline, ContinuousClock.now.advanced(by: .milliseconds(1500)))
+                    guard let data = try? await plexRead(request, limit: 65_536, until: cutoff),
+                          plexMachineID(data)?.utf8.elementsEqual(probe.machine.utf8) == true else { return nil }
+                    return probe
+                }
             }
+            for await completed in group { if let completed { verified.insert(completed) } }
+            return verified
         }
-        return reachable
+    }
+
+    /// The deadline covers slow response bodies as well as opening the connection. Cancel the
+    /// underlying URLSession task if the viewer leaves, or the shared discovery budget runs out.
+    private static func plexRead(_ request: URLRequest, limit: Int, until deadline: ContinuousClock.Instant) async throws -> Data {
+        try Task.checkCancellation()
+        guard .now < deadline else { throw MediaServerAuthError.timedOut }
+        return try await withThrowingTaskGroup(of: Data.self) { group in
+            defer { group.cancelAll() }
+            group.addTask {
+                try await Task.sleep(until: deadline, clock: .continuous)
+                throw MediaServerAuthError.timedOut
+            }
+            group.addTask {
+                let (stream, response) = try await client.bytes(for: request)
+                let task = stream.task
+                defer { task.cancel() }
+                try ensureOK(response)
+                guard response.url == request.url, response.expectedContentLength <= Int64(limit)
+                else { throw MediaServerAuthError.decode }
+                return try await withTaskCancellationHandler {
+                    var data = Data()
+                    for try await byte in stream {
+                        guard data.count < limit else { throw MediaServerAuthError.decode }
+                        data.append(byte)
+                    }
+                    return data
+                } onCancel: { task.cancel() }
+            }
+            guard let data = try await group.next() else { throw CancellationError() }
+            return data
+        }
+    }
+
+    private static func plexMachineID(_ data: Data) -> String? {
+        struct Identity: Decodable {
+            struct Container: Decodable { let machineIdentifier: String }
+            let MediaContainer: Container
+        }
+        if let value = try? JSONDecoder().decode(Identity.self, from: data) {
+            return value.MediaContainer.machineIdentifier
+        }
+        // Some servers answer /identity in XML even when asked for JSON.
+        guard !data.contains(0), let text = String(data: data, encoding: .utf8),
+              text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<"),
+              !text.localizedCaseInsensitiveContains("<!DOCTYPE"), !text.localizedCaseInsensitiveContains("<!ENTITY")
+        else { return nil }
+        let reader = PlexIdentityReader()
+        let parser = XMLParser(data: data)
+        parser.shouldResolveExternalEntities = false
+        parser.shouldProcessNamespaces = true
+        parser.delegate = reader
+        return parser.parse() ? reader.machine : nil
+    }
+
+    private final class PlexIdentityReader: NSObject, XMLParserDelegate {
+        var machine: String?
+        private var sawRoot = false
+        func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
+                    qualifiedName qName: String?, attributes fields: [String: String]) {
+            guard !sawRoot else { return }
+            sawRoot = true
+            if name == "MediaContainer", (namespaceURI ?? "").isEmpty { machine = fields["machineIdentifier"] }
+        }
     }
 
     // MARK: - Jellyfin (Quick Connect, username/password fallback)

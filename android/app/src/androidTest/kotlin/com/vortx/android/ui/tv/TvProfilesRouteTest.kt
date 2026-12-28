@@ -9,6 +9,7 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.hasTestTag
@@ -20,6 +21,7 @@ import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.unit.dp
@@ -42,7 +44,7 @@ class TvProfilesRouteTest {
     private val owner = UserProfile(id = UserProfile.OWNER_ID, name = "Main", avatar = "M", isOwner = true)
     private val other = UserProfile(name = "A very long profile name that must fit a short television viewport without hiding Save", avatar = "K", isKids = true)
 
-    private fun enter(tag: String) {
+    private fun focus(tag: String) {
         // Scroll the lazy parent before looking up an off-screen virtual child such as Save.
         val listTag = when {
             compose.onAllNodesWithTag("tv-profile-editor-list").fetchSemanticsNodes().isNotEmpty() -> "tv-profile-editor-list"
@@ -52,7 +54,12 @@ class TvProfilesRouteTest {
         if (listTag != null) compose.onNodeWithTag(listTag).performScrollToNode(hasTestTag(tag))
         else if (tag.startsWith("tv-picker-")) compose.onNodeWithTag(tag).performScrollTo()
         compose.onNodeWithTag(tag).performSemanticsAction(SemanticsActions.RequestFocus)
-            .performKeyInput { pressKey(Key.Enter) }
+        compose.waitForIdle()
+    }
+
+    private fun enter(tag: String) {
+        focus(tag)
+        compose.onNodeWithTag(tag).performKeyInput { pressKey(Key.Enter) }
         compose.waitForIdle()
     }
 
@@ -92,6 +99,27 @@ class TvProfilesRouteTest {
         assertEquals(other.id, gateway.active)
     }
 
+    @Test fun remoteMovesThroughBothFieldsWithoutRefocusingOrLosingTheDraft() {
+        val gateway = FixtureGateway(listOf(owner, other))
+        compose.setContent { VortXTheme { TvProfilePicker(gateway, onDone = {}, accountControl = com.vortx.android.ui.profilepicker.ProfilePickerAccountControl("Sign in") {}) } }
+        enter("tv-picker-add")
+        val name = compose.onNodeWithTag("tv-profile-name")
+        val avatar = compose.onNodeWithTag("tv-profile-avatar")
+        name.assertIsFocused().performTextReplacement("Viewer")
+        name.performKeyInput { pressKey(Key.DirectionDown) }
+        avatar.assertIsFocused().performTextReplacement("z")
+        avatar.performKeyInput { pressKey(Key.DirectionDown) }
+        val firstAccent = compose.onNodeWithText(com.vortx.android.ui.theme.VortXAccents.curated.first().label)
+        firstAccent.assertIsFocused().performKeyInput { pressKey(Key.DirectionUp) }
+        avatar.assertIsFocused().performTextInput("q")
+        avatar.performKeyInput { pressKey(Key.DirectionUp) }
+        name.assertIsFocused()
+        enter("tv-profile-save")
+        val saved = gateway.reload().profiles.last()
+        assertEquals("Viewer", saved.name)
+        assertEquals("Q", saved.avatar)
+    }
+
     @Test fun pickerAddPersistsReloadsAndBackReturnsFocusToAdd() {
         val gateway = FixtureGateway(listOf(owner, other))
         compose.setContent { VortXTheme { TvProfilePicker(gateway, onDone = {}, accountControl = com.vortx.android.ui.profilepicker.ProfilePickerAccountControl("Sign in") { accountRequests++ }) } }
@@ -102,6 +130,9 @@ class TvProfilesRouteTest {
         assertEquals("New viewer", gateway.reload().profiles.last().name)
         compose.onNodeWithTag("tv-picker-add").assertIsFocused()
         enter("tv-picker-add")
+        // Leave the text field before sending Back so the keyboard doesn't consume the event.
+        focus("tv-profile-cancel")
+        compose.onNodeWithTag("tv-profile-cancel").assertIsFocused()
         back()
         compose.onNodeWithTag("tv-picker-add").assertIsFocused()
         assertEquals(3, gateway.reload().profiles.size)
@@ -162,12 +193,21 @@ class TvProfilesRouteTest {
         compose.onNodeWithTag("tv-profile-${locked.id}").assertIsFocused()
         enter("tv-profile-${locked.id}")
         // Real D-pad movement from the focused first keypad key enters 1, 2, 3, then 4.
-        compose.onNodeWithText("1").performKeyInput {
-            pressKey(Key.Enter); pressKey(Key.DirectionRight); pressKey(Key.Enter)
-            pressKey(Key.DirectionRight); pressKey(Key.Enter)
-            pressKey(Key.DirectionLeft); pressKey(Key.DirectionLeft); pressKey(Key.DirectionDown); pressKey(Key.Enter)
+        fun keyOn(digit: String, key: Key) {
+            compose.onNodeWithText(digit).assertIsFocused().performKeyInput { pressKey(key) }
+            compose.waitForIdle()
         }
-        compose.onNodeWithText("Unlock").performSemanticsAction(SemanticsActions.RequestFocus).performKeyInput { pressKey(Key.Enter) }
+        keyOn("1", Key.Enter)
+        keyOn("1", Key.DirectionRight)
+        keyOn("2", Key.Enter)
+        keyOn("2", Key.DirectionRight)
+        keyOn("3", Key.Enter)
+        keyOn("3", Key.DirectionLeft)
+        keyOn("2", Key.DirectionLeft)
+        keyOn("1", Key.DirectionDown)
+        keyOn("4", Key.Enter)
+        compose.onNodeWithText("Unlock").assertIsEnabled().performSemanticsAction(SemanticsActions.RequestFocus)
+            .performKeyInput { pressKey(Key.Enter) }
         compose.waitForIdle()
         assertEquals(locked.id, gateway.active)
         enter("tv-profile-${locked.id}")

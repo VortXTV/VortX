@@ -74,14 +74,14 @@ internal class NativeStreamingAccountLink(
                     check(capturedOverlay == NativeProfileOverlayWitness.digest(nativeOwnAccountOverlay(currentDocument, profileID))) {
                         "Historical account overlay changed during sign-in"
                     }
-                    val archived = NativeProfileOverlayWitness.parseDocument(nativeWatchedDocumentSnapshot(currentDocument))
+                    val archived = nativeAccountCopy(currentDocument, owner.scope)
                     mergeNativeWatchedArchive(owner.scope, currentDocument, archived, watched.storage())
                     val candidates = archived.optJSONObject("nativeOwnAccountCandidates") ?: JSONObject().also { archived.put("nativeOwnAccountCandidates", it) }
                     if (!watched.isComplete) {
                         candidates.put(profileID, JSONObject().put("verifiedStreamingUid", source.verifiedUID)
                             .put("transactionId", transaction).put("sourceDocumentBase64", source.archiveBase64())
                             .put("expectedBinding", binding.json()).put("profile", profile.encode()).put("historicalOverlayDigest", capturedOverlay))
-                        session.dispatch(emptyList(), owner, hostArchive = NativeHostDocument.archive(archived),
+                        session.dispatch(emptyList(), owner, hostArchive = NativeHostDocument.archiveAccount(archived, owner.scope, holdUnreadableSettings = false),
                             beforeCommit = { operationJob?.ensureActive() })
                         return@admission true
                     }
@@ -92,7 +92,7 @@ internal class NativeStreamingAccountLink(
                     }
                     sources.put(profileID, JSONObject().put("verifiedStreamingUid", source.verifiedUID)
                         .put("sourceDocumentBase64", source.archiveBase64()))
-                    val archive = NativeHostDocument.archive(archived)
+                    val archive = NativeHostDocument.archiveAccount(archived, owner.scope, holdUnreadableSettings = false)
                     session.dispatch(listOf(action(owner.scope, profileID, binding, transaction,
                         JSONObject().put("kind", "own").put("carrier", carrier))), owner, hostArchive = archive,
                         beforeCommit = { operationJob?.ensureActive() }, verifyCandidate = { candidate ->

@@ -1,12 +1,13 @@
 package com.vortx.android.engine
 
+import com.vortx.android.profile.UserProfile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
 /** Sealed setup evidence, deliberately not a native runtime or a published account locator. */
 internal class NativeMigrationPreflight private constructor(val scope: VortxAccountScope, val raw: String) {
-    private val value get() = NativeProfileOverlayWitness.parseDocument(raw.toByteArray(Charsets.UTF_8))
+    private val value get() = NativeProfileOverlayWitness.parseAccountSnapshot(raw.toByteArray(Charsets.UTF_8), preflight = true, retainedScope = scope)
     val id: String get() = value.getString("id")
     val archive: JSONObject get() = value.getJSONObject("hostArchive")
     val candidates: JSONArray get() = value.getJSONArray("ownCandidates")
@@ -28,18 +29,19 @@ internal class NativeMigrationPreflight private constructor(val scope: VortxAcco
             val json = JSONObject().put("format", "vortx-native-preflight-v1").put("id", UUID.randomUUID().toString())
                 .put("scope", scope.accountID).put("ownerProfileId", scope.ownerProfileID)
                 .put("hostArchive", archive).put("ownCandidates", candidates)
-            return parse(scope, nativeWatchedDocumentSnapshot(json).toString(Charsets.UTF_8))
+            return parse(scope, nativeAccountSnapshot(json, preflight = true, retainedScope = scope).toString(Charsets.UTF_8))
         }
 
         fun parse(scope: VortxAccountScope, raw: String): NativeMigrationPreflight {
-            val json = NativeProfileOverlayWitness.parseDocument(raw.toByteArray(Charsets.UTF_8))
+            val json = NativeProfileOverlayWitness.parseAccountSnapshot(raw.toByteArray(Charsets.UTF_8), preflight = true, retainedScope = scope)
             require(json.keys().asSequence().toSet() == setOf("format", "id", "scope", "ownerProfileId", "hostArchive", "ownCandidates"))
             require(json.getString("format") == "vortx-native-preflight-v1" && json.getString("scope") == scope.accountID &&
                 json.getString("ownerProfileId") == scope.ownerProfileID)
             require(UUID.fromString(json.getString("id")).toString() == json.getString("id"))
             val archive = json.getJSONObject("hostArchive")
             require(archive.keys().asSequence().toSet() == setOf("document", "excludedCredentialPaths"))
-            NativeHostDocument.requireCredentialFree(archive.getJSONObject("document"))
+            NativeHostDocument.requireAccountCredentialFree(archive.getJSONObject("document"), scope)
+            nativeAccountSnapshot(archive.getJSONObject("document"), retainedScope = scope).fill(0)
             val excluded = archive.getJSONArray("excludedCredentialPaths")
             for (i in 0 until excluded.length()) require(excluded.get(i) is String)
             val candidates = json.getJSONArray("ownCandidates")
@@ -61,12 +63,44 @@ internal class NativeMigrationPreflight private constructor(val scope: VortxAcco
     }
 }
 
+/** A legacy upgrade can multiply the library in the first native PUT. Inspect the exact
+ * successor and its retained local fields before replacing the last readable backup. */
+internal fun requireGenericAccountFits(raw: ByteArray, scope: VortxAccountScope, roster: List<UserProfile>,
+                                       prior: JSONObject?) {
+    val host = run {
+        val document = NativeProfileOverlayWitness.parseAccountSnapshot(raw)
+        val native = document.getJSONObject("nativeSync")
+        require(native.opt("scope") == scope.accountID && native.opt("ownerProfileId") == scope.ownerProfileID)
+        nativeLegacySourceArchive(document, holdUnreadableSettings = true, scope = scope).getJSONObject("document")
+    }
+    if (prior != null) for (field in nativeMigrationSidecars) if (prior.has(field)) host.put(field, prior.get(field))
+    val bytes = nativeAccountSnapshot(nativeMigrationSourceView(host).also { it.remove("profileEdits") })
+    try {
+        // A changed source needs its own receipt even when the title did not change.
+        // Model an offline reopen without fetching metadata or publishing these rows.
+        val source = WatchedSource(scope, null, bytes, null)
+        val rows = source.rows(roster)
+        if (rows.isNotEmpty()) {
+            val retained = NativeWatchedMigrationStorage.read(prior)
+            retained.requireScope(scope)
+            val journal = NativeWatchedMigrationStorage.Builder()
+            journal.add(retained)
+            for (row in rows) journal.reservePending(row)
+            journal.build().writeTo(host)
+        }
+        if (prior != null || rows.isNotEmpty()) nativeAccountSnapshot(host, retainedScope = scope).fill(0)
+    } finally { bytes.fill(0) }
+}
+
 /** Sidecars are not part of the legacy source being hashed. Never recursively archive evidence
  * inside its next consumed source snapshot. The original cloud fields remain otherwise intact. */
 internal fun nativeMigrationSourceDocument(document: JSONObject): JSONObject =
+    nativeAccountCopy(nativeMigrationSourceView(document))
+
+internal fun nativeMigrationSourceView(document: JSONObject): JSONObject =
     JSONObject().also { source ->
         document.keys().asSequence().filterNot { it in nativeMigrationSidecars }.forEach { source.put(it, document.get(it)) }
-    }.let { NativeProfileOverlayWitness.parseDocument(nativeWatchedDocumentSnapshot(it)) }
+    }
 
 internal val nativeMigrationSidecars = setOf("authenticatedOwnAccountSources", "nativeOwnAccountPending", "nativeOwnAccountCandidates",
     "nativeWatchedMigrationEvidence", "nativeWatchedMigrationPending", "nativeWatchedMigrationSources", "nativeWatchlistMigrationPending", "nativeLegacyMembershipPending")

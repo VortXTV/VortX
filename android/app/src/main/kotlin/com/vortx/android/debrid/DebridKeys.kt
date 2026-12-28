@@ -1069,6 +1069,9 @@ class DebridKeys private constructor(
             }
         }
 
+        /** Read the current generation on every queue check without opening the credential file at launch. */
+        internal fun currentDownloadOwner(): DebridOwnerToken? = PROCESS_OWNER_BINDING.currentOwner()
+
         internal fun bindUsenetOwnerAdmission(admit: ((DebridOwnerToken, () -> Boolean) -> Boolean)?) {
             usenetOwnerAdmission = admit
         }

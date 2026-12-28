@@ -125,9 +125,12 @@ struct SettingsView: View {
     @AppStorage(MirrorSettings.continueWatchingKey) private var mirrorCW = false
     @ObservedObject private var sourcePrefs = SourcePreferences.shared
     @ObservedObject private var pinStore = SourcePinStore.shared
-    // Autoplay trailers (the "hero" master switch): the muted autoplay trailer in the featured hero /
+    // Autoplay trailers (the "hero" master switch): the autoplay trailer in the featured hero /
     // detail hero. Default ON. SAME key the iOS/Mac view binds. Read by the hero + trailer paths.
     @AppStorage("stremiox.autoplayTrailers") private var autoplayTrailers = true
+    @AppStorage("stremiox.trailerAutoplaySound") private var trailerAutoplaySound = false
+    @AppStorage("stremiox.trailerAutoplayOrder") private var trailerAutoplayOrder = "any"
+    @AppStorage("stremiox.trailerAutoplayTeasersOnly") private var trailerAutoplayTeasersOnly = false
     // Auto-add watched to Library (D8): a title is added to the Library once ~60s of it has played.
     // Default ON. SAME key iOS/Mac binds; read at the 60s progress tick in the player.
     @AppStorage("stremiox.autoAddLibrary") private var autoAddLibrary = true
@@ -222,7 +225,7 @@ struct SettingsView: View {
         // roster edit unless it genuinely materializes new values.
         .onChange(of: sourcePrefs.playbackSignature) { ProfileStore.shared.capturePlayback() }
         .onAppear {
-            refreshExternalPlayerChoices()   // six canOpenURL IPC probes, once per appearance
+            refreshExternalPlayerChoices()   // canOpenURL probes, once per appearance
         }
         // I-settings: ONE centralized hook records every preference write on the [settings] channel (see
         // SettingsChangeLog), only while this tab is on screen. This covers all the @AppStorage controls without
@@ -727,20 +730,33 @@ struct SettingsView: View {
                               AutoSkipSettings.setDelaySeconds(Double(seconds))
                           }
                       ))
-            Text("Waits for active playback before skipping each detected intro, recap, preview, or credits segment. Pause and buffering do not spend the countdown; Off keeps the manual Skip button.")
+            Text("The countdown runs only during playback. Off keeps the manual Skip button. Intro and recap choices apply to this profile on this device.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            if autoSkipDelaySeconds > 0, let choices = AutoSkipKindToggles(core: core) {
+                choices.id(profiles.activeID)
+                    .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
+                    .toggleStyle(.switch).tint(Theme.Palette.accent)
+            }
             choiceRow(String(localized: "Skip timestamps source"), [("theintrodb", "TheIntroDB"), ("skipdb", "SkipDB"), ("both", "Both")],
                       selection: $skipProvider)
             NavigationLink { SkipKeysView() } label: {
                 Label("Skip database key", systemImage: "checkmark.bubble")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
-            // Autoplay trailers: the master switch for the muted autoplay trailer in the featured hero /
+            // Autoplay trailers: the master switch for the autoplay trailer in the featured hero /
             // detail hero (the "hero" setting). Default ON. SAME key iOS/Mac binds.
             choiceRow(String(localized: "Autoplay trailers"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { autoplayTrailers ? "1" : "0" }, set: { autoplayTrailers = ($0 == "1") }))
-            Text("Play a muted trailer automatically in the featured hero and on a title's detail page.")
-                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            if autoplayTrailers {
+                choiceRow(String(localized: "Autoplay trailer sound"), [("0", "Off"), ("1", "On")],
+                          selection: Binding(get: { trailerAutoplaySound ? "1" : "0" }, set: { trailerAutoplaySound = $0 == "1" }))
+                choiceRow(String(localized: "Which trailer to play"), [("any", "Any"), ("oldest", "Oldest"), ("latest", "Latest")],
+                          selection: $trailerAutoplayOrder)
+                choiceRow(String(localized: "Teasers only"), [("0", "Off"), ("1", "On")],
+                          selection: Binding(get: { trailerAutoplayTeasersOnly ? "1" : "0" }, set: { trailerAutoplayTeasersOnly = $0 == "1" }))
+                Text("Oldest and Latest use the trailer's publication date. If no trailer matches, the artwork stays visible. You can still play trailers manually.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            }
             // Trailer language (D11): the language the trailer picker prefers when choosing the YouTube id.
             // "App language" (the empty tag, the default) follows the app UI language; a set value becomes the
             // highest-priority trailer language in TMDBClient.preferredTrailerLanguages. Mirrors iOS/Mac.
@@ -915,9 +931,9 @@ struct SettingsView: View {
     }
 
     /// Built-in plus every curated external player; picking one auto-hands eligible streams to it. Rebuilt
-    /// once per appearance rather than per body pass: `ExternalPlayers.menu()` probes six URL schemes through
+    /// once per appearance rather than per body pass: `ExternalPlayers.menu()` probes each URL scheme through
     /// `UIApplication.canOpenURL`, and each probe is a synchronous LaunchServices IPC round trip, so this row
-    /// alone cost six blocking IPC calls every time ANY setting on this screen changed. The installed set
+    /// alone cost multiple blocking IPC calls every time ANY setting on this screen changed. The installed set
     /// cannot change while Settings is on screen, so one resolve per appearance is the same answer.
     private func refreshExternalPlayerChoices() {
         externalPlayerChoices = [("", "Built-in player")] + ExternalPlayers.menu().map { ($0.id, $0.name) }
@@ -1793,7 +1809,7 @@ struct SettingsView: View {
                 Label("Restore", systemImage: "arrow.down.circle")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
-            Text("Export Library, which saves a profile's titles and watch progress to a file, lives on iPhone, iPad, and Mac (Apple TV has no file picker). On Apple TV your library and history follow you through your VortX account.")
+            Text("For CSV or JSON files, open Settings → Backup & Restore → Watch History on iPhone, iPad or Mac. You can also export your saved library there. Apple TV has no file picker. If you use VortX sync, choose the same profile on both devices.")
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textSecondary)
                 .padding(.top, Theme.Space.xs)

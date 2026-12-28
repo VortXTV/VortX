@@ -101,9 +101,11 @@ class ServerCopyFilterTest {
             assertTrue(detail.contains("selectedEpisodeId, streamsState)"))
             assertTrue(detail.contains("viewModel.play(source)"))
             assertTrue("Retry must remain a foreground-only source action", detail.contains("ServerLookupNotices("))
-            assertTrue("Quick Watch rechecks a completed server lookup even if the rows do not change",
-                detail.contains("resolving, serverProgress?.pending)"))
+            assertTrue(detail.contains("AutoWatchWhenReady(viewModel, metaState, streamsState, resolving, onAutoWatchConsumed)"))
         }
+        val watcher = phone.substringAfter("internal fun AutoWatchWhenReady(").substringBefore("internal data class ResolvedDetailPlayback")
+        assertTrue("Quick Watch rechecks a completed server lookup even if the rows do not change",
+            watcher.contains("resolving, serverProgress?.pending)"))
         assertTrue(phone.contains("state = pickerState"))
         assertTrue(tv.contains("streamsState = pickerState"))
         for (picker in listOf(phone, list)) {
@@ -133,7 +135,8 @@ class ServerCopyFilterTest {
         assertTrue(vm.contains("if (_serverProgress.value?.pending == true) return null"))
         assertTrue(vm.contains("sourceModel.setMediaServerGroups(result.groups)"))
         assertTrue(vm.contains("if (!providersChanged) sourcePublicationBridge.currentGroups(request)"))
-        assertTrue(vm.contains("SourceListModel.displayGroups(raw + servers, ctx)"))
+        assertTrue(vm.contains("val displayContext = lastCtx?.takeIf { it.requestGeneration == request.generation } ?: ctx"))
+        assertTrue(vm.contains("val visible = SourceListModel.displayGroups(raw + servers, displayContext)"))
         for (sideEffect in listOf(".resolve(", ".play(", ".selections(", ".refreshSources(", ".serverOriginal(")) {
             assertFalse(helper.contains(sideEffect))
         }

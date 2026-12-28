@@ -21,7 +21,7 @@ unzip -p "$cache_root"/androidx.compose.runtime/runtime-android/1.13.1/*/runtime
 unzip -p "$cache_root"/com.squareup.okhttp3/okhttp-android/5.5.1/*/okhttp.aar classes.jar > "$test_dir/okhttp.jar"
 cp "$app_classes" "$test_dir/retained-app.jar"
 zip -qd "$test_dir/retained-app.jar" 'com/vortx/android/engine/EngineState*.class'
-test_cp="$test_dir/runtime.jar:$test_dir/okhttp.jar:$test_dir/retained-app.jar:$stdlib:$annotations:$coroutines:$(jar com.squareup.okio okio-jvm 3.18.2):$(jar org.json json 20260814):$(jar junit junit 4.13.2):$(jar org.hamcrest hamcrest-core 1.3):$android_jar"
+test_cp="$test_dir/runtime.jar:$test_dir/okhttp.jar:$test_dir/retained-app.jar:$stdlib:$annotations:$coroutines:$(jar com.squareup.okio okio-jvm 3.18.2):$(jar org.json json 20261213):$(jar junit junit 4.13.2):$(jar org.hamcrest hamcrest-core 1.3):$android_jar"
 source_dir="$repo_root/android/app/src/main/kotlin/com/vortx/android"
 test_source="$repo_root/android/app/src/test/kotlin/com/vortx/android"
 "$java_bin" -Xmx768m -cp "$compiler_cp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \

@@ -67,6 +67,7 @@ import com.vortx.android.metadata.PosterArtwork
 import com.vortx.android.ui.components.PosterArt
 import com.vortx.android.ui.components.SavedPosterBadge
 import com.vortx.android.ui.components.PosterCardMenu
+import com.vortx.android.ui.components.TraktWatchedBadge
 import com.vortx.android.ui.components.PosterQuickActionMenu
 import com.vortx.android.ui.prefs.PosterStylePreferences
 import com.vortx.android.ui.search.SearchResultSection
@@ -107,6 +108,7 @@ fun TvPosterCard(
     menu: PosterCardMenu = PosterCardMenu.NONE,
     onDetails: (() -> Unit)? = null,
     onRemoveFromContinueWatching: (() -> Unit)? = null,
+    showTraktHistory: Boolean = false,
 ) {
     val colors = VortXTheme.colors
     val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
@@ -164,6 +166,7 @@ fun TvPosterCard(
             ),
         ) {
             TvPosterArt(item = item, landscape = posterStyle.landscape)
+            if (showTraktHistory) TraktWatchedBadge(item)
             if (item.watched) {
                 Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)))
                 Icon(

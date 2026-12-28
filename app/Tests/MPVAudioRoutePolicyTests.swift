@@ -147,13 +147,16 @@ private enum MPVAudioRoutePolicyTests {
               let route = section(source, from: "@objc private nonisolated func audioRouteChanged(_ note: Notification)", to: "#endif   // canImport(UIKit): audio-session + lifecycle observers are iOS/tvOS only"),
               let track = section(source, from: "func setAudioTrack(_ id: Int)", to: "func setSubtitleTrack(_ id: Int)") else { return false }
         return ordered(["for (key, value) in PlaybackSettings.parsedCustomMpvOptions",
-                        "if startMuted {", "let disabledAudio = mpv_set_option_string(mpv, \"aid\", \"no\")",
+                        "if startMuted {", "if previewAudio {", "setCategory(.ambient", "previewAudio = false",
+                        "if !previewAudio {", "let disabledAudio = mpv_set_option_string(mpv, \"aid\", \"no\")",
                         "guard disabledAudio >= 0 else {", "mpv = nil", "mpv_terminate_destroy(failedContext)"], in: setup)
             && ordered(["guard !startMuted else { return }", "AVAudioSession.sharedInstance()"], in: refresh)
             && ordered(["guard !startMuted, mpv != nil else { return }", "refreshAudioSessionPolicy()"], in: reapply)
             && ordered(["guard !startMuted else { return }", "DispatchQueue.main.async"], in: route)
             && ordered(["guard !startMuted else { return }", "TrackSelector.shouldApplyAudioSelection", "setString(MPVProperty.aid"], in: track)
-            && source.contains("if !startMuted, let sidecar {")
+            && source.contains("if !startMuted || previewAudio, let sidecar {")
+            && source.contains("if startMuted || !PlaybackSettings.keepPlayingInBackground { pause() }")
+            && source.contains("guard muted || !startMuted || previewAudio else { return }")
             && source.contains("if !startMuted {\n            NotificationCenter.default.addObserver(self, selector: #selector(audioRouteChanged)")
     }
 

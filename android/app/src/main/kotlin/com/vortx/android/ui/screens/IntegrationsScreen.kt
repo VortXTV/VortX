@@ -101,16 +101,17 @@ fun IntegrationsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
     // Reflect the persisted connection + toggle state on open (both are synchronous reads).
     LaunchedEffect(Unit) {
         ScrobbleService.init(appContext)
-        traktState = initialProviderState(
-            TraktAuth.connectionState,
-            TraktAuthException.SecureStorage.message ?: "Secure storage is unavailable.",
-        )
         simklState = initialProviderState(
             SIMKLAuth.connectionState,
             SIMKLException.SecureStorage.message ?: "Secure storage is unavailable.",
         )
         traktScrobble = ScrobbleService.isTraktScrobbleEnabled()
         simklScrobble = ScrobbleService.isSimklScrobbleEnabled()
+        if (TraktAuth.isConfigured) {
+            TraktAuth.sessionBoundary.collect {
+                traktState = reconcileTraktConnection(traktState, TraktAuth.connectionState)
+            }
+        }
     }
 
     Scaffold(
@@ -168,8 +169,8 @@ fun IntegrationsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
             StremioMirrorCard(context = appContext)
 
             Text(
-                "Sync your watch progress and history to Trakt or SIMKL. Playback scrobbles automatically " +
-                    "while connected.",
+                "Connect with a code on your phone. Turn on scrobbling to send playback to Trakt or SIMKL. " +
+                    "Trakt can also show read-only watched badges on Home.",
                 style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
             )
 
@@ -184,20 +185,19 @@ fun IntegrationsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
                     ScrobbleService.setTraktScrobbleEnabled(it)
                 },
                 syncToggles = traktSyncToggles,
-                onOpenUrl = { uriHandler.openUri(it) },
+                onOpenUrl = { url ->
+                    // A TV may not have a browser. The code and address remain visible for a phone.
+                    try { uriHandler.openUri(url) } catch (_: IllegalArgumentException) { }
+                },
                 onConnect = {
                     runConnect(
                         scope = scope,
-                        onState = { traktState = it },
+                        onState = { next ->
+                            traktState = reconcileTraktConnection(next, TraktAuth.connectionState)
+                        },
                         requestCode = {
-                            val code = TraktAuth.requestDeviceCode()
-                            ConnectStep(
-                                userCode = code.userCode,
-                                verificationUrl = code.verificationUrl,
-                                awaitAuthorized = {
-                                    TraktAuth.pollForToken(code.deviceCode, code.interval, code.expiresIn)
-                                },
-                            )
+                            val login = TraktAuth.requestLogin()
+                            ConnectStep(login.code.userCode, login.code.verificationUrl, login.awaitAuthorized)
                         },
                     )
                 },
@@ -213,7 +213,7 @@ fun IntegrationsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
                 },
             )
 
-            if (traktState is ConnectUi.Connected) TraktListsAction()
+            if (TraktAuth.isConfigured && traktState is ConnectUi.Connected) TraktListsAction()
 
             ProviderCard(
                 name = "SIMKL",
@@ -313,6 +313,19 @@ internal fun initialProviderState(
         ConnectUi.StorageUnavailable(storageUnavailableMessage)
 }
 
+/** Provider revisions are shared across integrations. An unrelated change must not erase
+ * a live code or an actionable error while Trakt itself remains disconnected. */
+internal fun reconcileTraktConnection(current: ConnectUi, state: CredentialConnectionState): ConnectUi =
+    when (state) {
+        CredentialConnectionState.CONNECTED -> current as? ConnectUi.Connected ?: ConnectUi.Connected()
+        CredentialConnectionState.DISCONNECTED -> when (current) {
+            is ConnectUi.Connected, is ConnectUi.StorageUnavailable -> ConnectUi.Idle
+            else -> current
+        }
+        CredentialConnectionState.STORAGE_UNAVAILABLE ->
+            ConnectUi.StorageUnavailable(TraktAuthException.SecureStorage.message ?: "Secure storage is unavailable.")
+    }
+
 internal fun retryStorageUnavailable(
     connectionState: () -> CredentialConnectionState,
     storageUnavailableMessage: String,
@@ -329,21 +342,21 @@ internal data class SyncToggle(
 
 /// Trakt granular toggles, Apple keys + defaults (ExternalScrobbleProvider.swift:100-143).
 internal val traktSyncToggles: List<SyncToggle> = listOf(
-    SyncToggle("Import watched history", "Show titles watched on Trakt as watched here.", ScrobbleService.KEY_TRAKT_IMPORT_WATCHED, false),
-    SyncToggle("Sync ratings", "Mirror ratings you give to Trakt.", ScrobbleService.KEY_TRAKT_RATINGS, true),
+    SyncToggle("Show watched badges", "Show Trakt badges on the owner profile’s Home posters. Local history stays unchanged.", ScrobbleService.KEY_TRAKT_IMPORT_WATCHED, false),
+    SyncToggle("Trakt ratings", "Check, set or remove your rating on a title’s details page.", ScrobbleService.KEY_TRAKT_RATINGS, true),
     SyncToggle("Sync watchlist", "Mirror your Library to your Trakt watchlist.", ScrobbleService.KEY_TRAKT_WATCHLIST, true),
     SyncToggle("Check-in action", "Offer an I'm watching this action on detail pages.", ScrobbleService.KEY_TRAKT_CHECKIN, false),
 )
 
 /// SIMKL granular toggles, Apple keys + defaults.
 internal val simklSyncToggles: List<SyncToggle> = listOf(
-    SyncToggle("Import watched history", "Show titles completed on SIMKL as watched here.", ScrobbleService.KEY_SIMKL_IMPORT_WATCHED, false),
-    SyncToggle("Sync ratings", "Mirror ratings you give to SIMKL.", ScrobbleService.KEY_SIMKL_RATINGS, true),
+    SyncToggle("Watched history on other devices", "Save this preference for supported devices. SIMKL watched badges are unavailable on Android.", ScrobbleService.KEY_SIMKL_IMPORT_WATCHED, false),
+    SyncToggle("Ratings on other devices", "Save this preference for devices that support SIMKL ratings.", ScrobbleService.KEY_SIMKL_RATINGS, true),
     SyncToggle("Sync watchlist", "Mirror your Library to your SIMKL plan-to-watch.", ScrobbleService.KEY_SIMKL_WATCHLIST, true),
 )
 
 /// The granular sync options persist on Apple's exact keys and sync across devices; each leg takes effect
-/// on a device once that sync path runs there. On Android today only playback scrobbling is a live leg.
+/// on a device once that sync path runs there.
 internal const val SYNC_TOGGLES_FOOTER =
     "These options sync to your other devices and take effect wherever each sync runs."
 
@@ -372,7 +385,7 @@ private fun ProviderCard(
 
             when {
                 !configured -> Text(
-                    "Not available in this build.",
+                    "This build cannot connect to $name. Use a VortX build with $name enabled.",
                     style = VortXTheme.type.label.copy(color = colors.textTertiary),
                 )
 
@@ -415,7 +428,7 @@ private fun ProviderCard(
 
                 state is ConnectUi.Awaiting -> {
                     Text(
-                        "Enter this code to link $name:",
+                        "On your phone, open ${state.verificationUrl} and enter this code. Keep this screen open until $name connects.",
                         style = VortXTheme.type.label.copy(color = colors.textSecondary),
                     )
                     Text(

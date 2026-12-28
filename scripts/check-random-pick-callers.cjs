@@ -135,7 +135,7 @@ function contracts(files) {
   for (const name of ['play', 'playBest', 'refindSources']) need(method(sourceView, name).includes('randomPlayIntent?.revoke()'), name + ' must revoke pending Play before manual work');
   const resolving = sourceView.slice(sourceView.indexOf('@MainActor private func playBestResolving'), sourceView.indexOf('private var launchPlayerLabel'));
   need(resolving.includes('DebridCoordinator.shared.resolveFirstPlayable(') && resolving.includes('await playResolving('), 'Play uses normal ranked resolver/fallback');
-  need(resolving.includes('startProposal: startProposal, trackerResume: trackerResume,\n            randomAttempt: randomAttempt'), 'fallback conserves exact original claim');
+  need(resolving.includes('startProposal: startProposal, trackerResume: trackerResume,\n            sourceOrigin: earlyOrigin, randomAttempt: randomAttempt'), 'fallback conserves exact original claim');
   const gates = [...resolving.matchAll(/targetIsCurrent\(([\s\S]*?)\)/g)];
   need(gates.length >= 12 && gates.every(m => m[1].includes('randomAttempt: randomAttempt')), 'every existing await/bind target fence carries claim');
   const handoffs = [...resolving.matchAll(/presenter\.request = PlaybackRequest/g)];
@@ -238,8 +238,9 @@ const mutations = [
   ['app/SourcesTV/DetailView.swift', 'playbackQueueToken.admitResolvedSource(contentID: meta.libraryId', 'true /* queue admission removed */', 'TV manual source bypasses queue admission'],
   ['app/SourcesTV/DetailView.swift', 'playbackQueueToken: playbackQueueToken', 'playbackQueueToken: nil', 'TV accepted source loses original queue token'],
   ['app/SourcesTV/DetailView.swift', 'playbackQueueToken?.routingToken(\n                                contentID: meta.id, videoID: v.id, type: meta.type)', 'playbackQueueToken', 'unrelated TV manual episode inherits exact-episode queue capability'],
-  ['app/SourcesTV/DetailView.swift', 'startProposal: startProposal, trackerResume: trackerResume,\n            randomAttempt: randomAttempt', 'startProposal: startProposal, trackerResume: trackerResume', 'fallback drops original claim'],
-  ['app/SourcesTV/DetailView.swift', 'startProposal: startProposal, trackerResume: trackerResume,\n            randomAttempt: randomAttempt', 'startProposal: startProposal,\n            randomAttempt: randomAttempt', 'fallback drops accepted tracker resume'],
+  ['app/SourcesTV/DetailView.swift', 'startProposal: startProposal, trackerResume: trackerResume,\n            sourceOrigin: earlyOrigin, randomAttempt: randomAttempt', 'startProposal: startProposal, trackerResume: trackerResume,\n            randomAttempt: randomAttempt', 'fallback drops admitted source origin'],
+  ['app/SourcesTV/DetailView.swift', 'startProposal: startProposal, trackerResume: trackerResume,\n            sourceOrigin: earlyOrigin, randomAttempt: randomAttempt', 'startProposal: startProposal, trackerResume: trackerResume,\n            sourceOrigin: earlyOrigin', 'fallback drops original claim'],
+  ['app/SourcesTV/DetailView.swift', 'startProposal: startProposal, trackerResume: trackerResume,\n            sourceOrigin: earlyOrigin, randomAttempt: randomAttempt', 'startProposal: startProposal,\n            sourceOrigin: earlyOrigin, randomAttempt: randomAttempt', 'fallback drops accepted tracker resume'],
   ['app/SourcesTV/DetailView.swift', 'randomPlayIntent?.revoke() // A manual source/trailer selection wins over pending auto Play.', '', 'manual source loses to old auto resolver'],
   ['app/SourcesTV/DetailView.swift', 'randomPlayIntent?.revoke()\n        return TrailerAction', '// randomPlayIntent?.revoke()\n        return TrailerAction', 'trailer does not revoke pending Play'],
   ['app/SourcesTV/DetailView.swift', 'trailerActionTask?.cancel()', '', 'replaced trailer still running'],

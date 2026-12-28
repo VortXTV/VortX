@@ -145,9 +145,9 @@ check(/steps\.permits\([\s\S]*?isCurrent else \{ return false \}\s+leave\(\)\s+g
 check(!grid.includes('.recordOpened(') && grid.includes('includingSingle: true') &&
       navigation.includes('liveBoardRows, matching:') && navigation.includes('shared.confirmPlayback('),
       'a single station can confirm only while the original listing is still present');
-check(grid.includes('ForEach(shown, id: \\.key)') && grid.includes('.id(channel)') && grid.includes('model.schedules[channel]') &&
+check(grid.includes('ForEach(shown, id: \\.key)') && grid.includes('.id(channel.presentationID)') && !grid.includes('.id(channel)') && grid.includes('model.schedules[channel]') &&
       read('app/SourcesShared/LiveGuide.swift').includes('schedules: [LiveGuideChannel: Schedule]'),
-      'channels sharing an id have distinct rows and provider schedules');
+      'channel previews use opaque listing keys and retain provider-specific schedules');
 const preview = slice(grid, 'private func programmeDetails(', '\n    }');
 check(preview.includes('LiveGuidePolicy.nowAndNext') && !preview.includes('onOpen(') && !preview.includes('.request('),
       'the preview uses the loaded station schedule without opening the stream');

@@ -67,10 +67,13 @@ class DebridKeysContractTest {
             assertTrue(ui.setKey(DebridService.REAL_DEBRID, "key-a"))
             assertEquals("key-a", resolver.key(DebridService.REAL_DEBRID))
             val firstToken = resolver.ownerToken()!!
+            assertEquals(firstToken, DebridKeys.currentDownloadOwner())
 
             state = DebridAccountOwnerState.Account("account-a", generation = 2)
 
             assertFalse(resolver.isCurrent(firstToken))
+            assertEquals(resolver.readDownloadOwner(), DebridKeys.currentDownloadOwner())
+            assertNotEquals(firstToken, DebridKeys.currentDownloadOwner())
             assertNotEquals(firstToken, resolver.ownerToken())
             assertTrue(ui.status(DebridService.REAL_DEBRID, firstToken).storageUnavailable)
             assertFalse(ui.setKey(DebridService.REAL_DEBRID, "stale-replacement", firstToken))
@@ -80,9 +83,13 @@ class DebridKeysContractTest {
             state = DebridAccountOwnerState.SignedOutLocal(generation = 3)
             assertEquals("", ui.key(DebridService.REAL_DEBRID))
             assertEquals(DebridKeys.LOCAL_OWNER_IDENTITY, ui.ownerIdentity())
+            assertEquals(ui.readDownloadOwner(), DebridKeys.currentDownloadOwner())
+            state = DebridAccountOwnerState.UnknownOrUnavailable
+            assertEquals(null, DebridKeys.currentDownloadOwner())
         } finally {
             DebridKeys.bindAccountOwnerSource(null)
         }
+        assertEquals(null, DebridKeys.currentDownloadOwner())
     }
 
     @Test

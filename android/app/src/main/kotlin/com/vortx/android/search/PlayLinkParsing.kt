@@ -1,6 +1,8 @@
 package com.vortx.android.search
 
 import android.net.Uri
+import java.net.URI
+import java.net.URLDecoder
 import java.util.Locale
 
 /// A classified "Play a link" input (SD-1), the Android port of Apple's `iOSOpenLinkView.play()` +
@@ -49,6 +51,45 @@ fun classifyPlayLink(raw: String, directLinksOnly: Boolean = false): PlayLinkTar
     return PlayLinkTarget.Direct(url = candidate, title = title)
 }
 
+// These labels describe the route, never a successful lookup. Do not show names, URLs or hashes.
+internal fun playLinkPreview(input: String, directLinksOnly: Boolean): String? {
+    if (input.isBlank()) return null
+    return when (val target = classifyPlayLink(input, directLinksOnly)) {
+        is PlayLinkTarget.Magnet -> "Magnet link · Debrid or peer streaming · Cache unknown"
+        is PlayLinkTarget.Direct -> directLinkPreview(target.url)
+        is PlayLinkTarget.Invalid -> if (input.trimStart().startsWith("magnet:", ignoreCase = true)) target.reason else null
+    }
+}
+
+// TV passes a trimmed URL directly to the player. It has neither the phone's bare-host
+// normalization nor its magnet resolver.
+internal fun tvDirectLink(text: String): Boolean =
+    text.startsWith("http://", ignoreCase = true) || text.startsWith("https://", ignoreCase = true)
+
+internal fun tvPlayLinkPreview(text: String): String? = when {
+    tvDirectLink(text) -> directLinkPreview(text)
+    text.startsWith("magnet:", ignoreCase = true) -> "Magnet link · TV needs a direct HTTP or HTTPS link"
+    else -> null
+}
+
+private fun directLinkPreview(text: String): String {
+    // URI is only used for optional labels. An unrecognized shape never changes playback eligibility.
+    val uri = runCatching { URI(text) }.getOrNull()
+    val host = uri?.host?.lowercase(Locale.ROOT).orEmpty()
+    val path = uri?.path.orEmpty()
+    fun matches(domain: String) = host == domain || host.endsWith(".$domain")
+    return when {
+        path.endsWith(".torrent", ignoreCase = true) -> "Torrent file · Opens as a direct link · Cache unknown"
+        matches("real-debrid.com") -> "Direct link · Real-Debrid · Cache unknown"
+        matches("alldebrid.com") -> "Direct link · AllDebrid · Cache unknown"
+        matches("premiumize.me") -> "Direct link · Premiumize · Cache unknown"
+        matches("torbox.app") -> "Direct link · TorBox · Cache unknown"
+        path.endsWith(".m3u8", ignoreCase = true) -> "Direct link · HLS"
+        text.startsWith("https:", ignoreCase = true) -> "Direct link · HTTPS"
+        else -> "Direct link · HTTP"
+    }
+}
+
 /// The parsed pieces of a magnet link (the ones this port uses). Trackers are intentionally not carried:
 /// the pasted magnet resolves through the existing torrent/debrid path, which forms the swarm itself.
 data class ParsedMagnet(val infoHash: String, val name: String?)
@@ -57,11 +98,16 @@ data class ParsedMagnet(val infoHash: String, val name: String?)
 /// base32 hash (decoded to hex), mirroring Apple `OpenLinkMagnet.parse`. Returns null when no usable info
 /// hash is present.
 fun parseMagnet(link: String): ParsedMagnet? {
-    val uri = runCatching { Uri.parse(link) }.getOrNull() ?: return null
-    if (!uri.scheme.equals("magnet", ignoreCase = true)) return null
-    val xtValues = uri.getQueryParameters("xt")
-    val infoHash = xtValues.firstNotNullOfOrNull { infoHashFromXt(it) } ?: return null
-    val name = uri.getQueryParameter("dn")?.takeIf { it.isNotBlank() }
+    if (!link.startsWith("magnet:", ignoreCase = true)) return null
+    // Android treats magnet:?xt= as opaque, so Uri.getQueryParameters throws. Decode only
+    // the two fields used by Play, splitting before decoding to keep escaped separators intact.
+    val query = link.substringBefore('#').substringAfter('?', "").splitToSequence('&')
+    fun decoded(field: String): String? = try {
+        URLDecoder.decode(field.substringAfter('='), "UTF-8")
+    } catch (_: IllegalArgumentException) { null }
+    val infoHash = query.filter { it.startsWith("xt=") }
+        .firstNotNullOfOrNull { decoded(it)?.let(::infoHashFromXt) } ?: return null
+    val name = query.firstOrNull { it.startsWith("dn=") }?.let(::decoded)?.takeIf { it.isNotBlank() }
     return ParsedMagnet(infoHash = infoHash, name = name)
 }
 

@@ -37,6 +37,13 @@ GRADLE = "gradle-9.9.4"
 GRADLE_SHA256 = "b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b"
 QUICKJS = "b376e839b322978313d929fd20663b11ba58b75df5a46c126dd19ea2fa70ad2a"
 FIELDS = {"TRAKT_CLIENT_ID", "TRAKT_CLIENT_SECRET", "SIMKL_CLIENT_ID", "SIMKL_CLIENT_SECRET"}
+PROVIDER_ASSETS = (
+    "jsproviders/cheerio.bundle.js",
+    "jsproviders/crypto-js.min.js",
+    "licenses/jsproviders/cheerio-MIT.txt",
+    "licenses/jsproviders/cheerio-dependencies.txt",
+    "licenses/jsproviders/crypto-js-MIT.txt",
+)
 BUILD_FILES = (
     "settings.gradle.kts", "build.gradle.kts", "gradle.properties", "gradle/libs.versions.toml",
     "mpv-component.properties", "app/build.gradle.kts", "mpv-seam/build.gradle.kts",
@@ -118,7 +125,7 @@ PROFILE = r"""
     (subpath (param "JAVA")) (subpath (param "SDK")) (subpath (param "MODULES")))
 (allow file-write* (subpath (param "WORK")))
 (deny file-write* (subpath (param "DIST")) (subpath (param "SNAPSHOT")) (subpath (param "SENTINEL"))
-    (subpath (param "QUICKJS")) (literal (param "INIT")))
+    (subpath (param "QUICKJS")) (subpath (param "PROVIDER_ASSETS")) (literal (param "INIT")))
 """
 
 
@@ -223,7 +230,7 @@ def preflight(args):
     sdk = ndk.parent.parent
     require(re.search(r'^JAVA_VERSION="21[."]', (java / "release").read_text(), re.M))
     require((java / "bin/javac").is_file() and (sdk / "build-tools/37.0.0/aapt2").is_file())
-    require((sdk / "platforms/android-37.2/android.jar").is_file() and (sdk / "cmake/4.1.2/bin/cmake").is_file())
+    require((sdk / "platforms/android-37.2/android.jar").is_file() and (sdk / "cmake/4.4.5/bin/cmake").is_file())
     require(physical(cache / "modules-2/files-2.1").is_dir())
     return java, archive, cache, sdk
 
@@ -248,6 +255,14 @@ def prepare_project(work):
     changelog = physical(ROOT / "CHANGELOG.md")
     require(changelog.is_file())
     (work / "CHANGELOG.md").symlink_to(changelog)
+    # Stage only the shared JS modules and their notices, never the entire Apple resource tree.
+    for name in PROVIDER_ASSETS:
+        source = physical(ROOT / "app/Resources" / name)
+        require(source.is_file() and source.stat().st_size > 0)
+        staged = work / "app/Resources" / name
+        staged.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        shutil.copyfile(source, staged)
+        staged.chmod(0o400)
 
     # The public component gate requires a physical archive and checks its hash
     # again in Gradle. Never bind the checkout's whole Gradle cache.
@@ -285,6 +300,7 @@ def sandbox(work, java, dist, cache, sdk):
                  MODULES=cache / "modules-2", WORK=work, CHANGELOG=ROOT / "CHANGELOG.md", SNAPSHOT=work / "kit",
                  JNI=ANDROID / "app/src/main/jniLibs", OLD_APP=ANDROID / "app/build", OLD_MPV=ANDROID / "mpv-seam/build",
                  OLD_CXX=ANDROID / "app/.cxx", OLD_SEAM=ANDROID / "mpv-seam/.cxx", LOCAL=ANDROID / "local.properties",
+                 PROVIDER_ASSETS=work / "app/Resources",
                  SENTINEL=work / "no-source", QUICKJS=work / "quickjs", INIT=work / "kit.init.gradle")
     return [SANDBOX, *[v for key, path in paths.items() for v in ("-D", key + "=" + str(path))], "-p", PROFILE]
 
@@ -311,6 +327,12 @@ def check_apk(path, flavor, expected):
         names = archive.namelist()
         require(len(names) == len(set(names)))
         require({"AndroidManifest.xml", "resources.arsc", "classes.dex"}.issubset(names))
+        provider_files = {n for n in names if n.startswith(("assets/jsproviders/", "assets/licenses/jsproviders/"))}
+        require(provider_files == {"assets/" + name for name in PROVIDER_ASSETS})
+        for name in PROVIDER_ASSETS:
+            source = physical(ROOT / "app/Resources" / name)
+            entry = archive.getinfo("assets/" + name)
+            require(0 < entry.file_size == source.stat().st_size and archive.read(entry) == source.read_bytes())
         require(not any(re.match(r"^META-INF/[^/]+\.(SF|RSA|DSA|EC)$", n, re.I) for n in names))
         with path.open("rb") as stream:
             stream.seek(archive.start_dir - 16)
@@ -322,7 +344,7 @@ def check_apk(path, flavor, expected):
             require(not any(re.search(r"lib(mpv|avcodec|avformat|avutil|vortx_mpv_seam)\.so$", n) for n in names))
         for abi in ABIS:
             base = "lib/" + abi + "/"
-            native = ["libvortx_community_js.so"]
+            native = ["libvortx_community_js.so", "libvortx_storage.so"]
             if flavor == "full":
                 native += ["libmpv.so", "libavcodec.so", "libvortx_mpv_seam.so"]
             require(all(archive.getinfo(base + n).file_size > 0 for n in native))

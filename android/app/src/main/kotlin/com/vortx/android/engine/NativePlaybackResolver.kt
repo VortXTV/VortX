@@ -91,14 +91,14 @@ internal fun nativeDirectPlayable(source: StreamSource): Playable? {
         providerAdmission = proof?.let { grant -> { grant(source) } })
 }
 
-/** Full polling stays on the resolver worker. A UI handoff rechecks only the original mount and
+/** Authenticated polling stays on the resolver worker. A UI handoff rechecks only the original mount and
  * owner revision, never the presentation JSON, the transient source selection or the resolve Job. */
 internal class NativePlaybackLifetime(
     private val mounted: () -> VortxNativeSession,
     private val session: VortxNativeSession,
     private val owner: VortxNativeOwner,
 ) : () -> Boolean {
-    override fun invoke() = try { mounted() === session && session.accepts(owner) } catch (_: Exception) { false }
+    override fun invoke() = try { mounted() === session && session.acceptsSourceOwner(owner) } catch (_: Exception) { false }
     fun retained() = mounted() === session && session.retainsPlaybackOwner(owner)
 }
 

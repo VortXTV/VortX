@@ -21,6 +21,7 @@ nice -n 15 xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=c
   app/SourcesShared/NextEpisodePreparationWork.swift \
   app/SourcesShared/PreparedEpisodeRetentionPolicy.swift \
   app/SourcesShared/PreparedEpisodePickStore.swift \
+  app/SourcesShared/ReceiverURLPolicy.swift \
   app/SourcesShared/LastStreamStore.swift \
   app/SourcesShared/InfuseReturn.swift \
   app/SourcesShared/RecentPlayback.swift \

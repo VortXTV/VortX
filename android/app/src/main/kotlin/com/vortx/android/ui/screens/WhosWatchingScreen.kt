@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -37,7 +38,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -57,12 +57,13 @@ import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.ProfileSelectionRequest
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.profile.captureProfileSelection
+import com.vortx.android.ui.profilepicker.ProfilePickerAvatar
 import com.vortx.android.ui.profilepicker.ProfilePickerCinematicBackdrop
+import com.vortx.android.ui.profilepicker.ProfilePickerColumn
 import com.vortx.android.ui.profilepicker.ProfilePickerLayoutPolicy
 import com.vortx.android.ui.profilepicker.ProfilePickerAccountControl
 import com.vortx.android.ui.profilepicker.rememberProfilePickerLifecycleActive
 import com.vortx.android.ui.profilepicker.rememberProfilePickerMovie
-import com.vortx.android.ui.theme.VortXAccents
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.rememberReducedMotion
@@ -163,6 +164,7 @@ internal fun WhosWatchingScreen(
     }
 
     fun chooseTile(profile: UserProfile) {
+        pickerError = null
         if (profile.hasPin) pinTarget = requestPin(profile, PickerPinPurpose.Select)
         else choose(profile)
     }
@@ -184,6 +186,7 @@ internal fun WhosWatchingScreen(
     }
 
     fun openActiveEditor() {
+        pickerError = null
         val active = store.profiles.firstOrNull { it.id == store.activeID }
         if (active == null) {
             pickerError = "The active profile is unavailable. Try again."
@@ -245,13 +248,13 @@ internal fun WhosWatchingScreen(
         // Read here: the Column content scope cannot reach BoxWithConstraints' maxHeight implicitly.
         val pickerHeight = maxHeight
 
-        Column(
+        ProfilePickerColumn(
+            error = pickerError,
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rosterScroll)
                 .padding(horizontal = layout.horizontalInsetDp.dp)
                 .heightIn(min = pickerHeight),
-            horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Top,
         ) {
             if (layout.isPhone) {
@@ -330,20 +333,14 @@ internal fun WhosWatchingScreen(
                     }
                 }
             }
-            pickerError?.let {
-                Text(
-                    text = it,
-                    style = VortXTheme.type.label.copy(color = Color.White),
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(VortXTheme.colors.control)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                )
-            }
             if (!layout.isPhone) Spacer(Modifier.weight(1f))
             accountControl?.let { control ->
-                TextButton(onClick = { if (pinTarget == null && editorRequest == null) control.onClick() }, modifier = Modifier.testTag("profile-picker-account")) { Text(control.label) }
+                TextButton(onClick = {
+                    if (pinTarget == null && editorRequest == null) {
+                        pickerError = null
+                        control.onClick()
+                    }
+                }, modifier = Modifier.testTag("profile-picker-account")) { Text(control.label) }
             }
         }
     }
@@ -438,7 +435,6 @@ private fun ProfileChoice(
     onClick: () -> Unit,
 ) {
     val colors = VortXTheme.colors
-    val accent = VortXAccents.byId(profile.accentID).base
     val shape = RoundedCornerShape((sideDp * 0.23f).dp)
     Column(
         modifier = Modifier
@@ -450,19 +446,7 @@ private fun ProfileChoice(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(sideDp.dp)
-                .clip(shape)
-                .background(Brush.linearGradient(listOf(accent, accent.copy(alpha = 0.48f)))),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(profile.avatar, style = VortXTheme.type.hero)
-            when {
-                profile.hasPin -> PickerBadge(VortXIcons.lock, "Locked", colors.control, colors.textSecondary)
-                isActive -> PickerBadge(VortXIcons.checkmarkCircle, "Active profile", colors.control, colors.accentBright)
-            }
-        }
+        ProfilePickerAvatar(profile, isActive, sideDp.dp, shape)
         Text(
             text = profile.name.ifBlank { "Profile" },
             style = VortXTheme.type.cardTitle.copy(
@@ -476,31 +460,12 @@ private fun ProfileChoice(
             Box(
                 modifier = Modifier
                     .clip(CircleShape)
-                    .background(colors.control)
+                    .background(colors.canvas)
                     .padding(horizontal = 8.dp, vertical = 2.dp),
             ) {
-                Text("Kids", style = VortXTheme.type.eyebrow.copy(color = colors.accentBright))
+                Text("Kids", style = VortXTheme.type.eyebrow.copy(color = Color.White))
             }
         }
-    }
-}
-
-@Composable
-private fun PickerBadge(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    description: String,
-    background: Color,
-    tint: Color,
-) {
-    Box(
-        modifier = Modifier
-            .size(30.dp)
-            .clip(CircleShape)
-            .background(background)
-            .padding(6.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(icon, contentDescription = description, tint = tint, modifier = Modifier.fillMaxSize())
     }
 }
 
@@ -514,7 +479,7 @@ internal fun PinGate(profile: UserProfile, onUnlock: () -> Unit, onCancel: () ->
         modifier = Modifier
             .fillMaxSize()
             .background(colors.canvas)
-            .imePadding()
+            .systemBarsPadding()
             .clickable(role = Role.Button, onClick = onCancel),
         contentAlignment = Alignment.Center,
     ) {
@@ -523,6 +488,8 @@ internal fun PinGate(profile: UserProfile, onUnlock: () -> Unit, onCancel: () ->
                 .widthIn(max = 440.dp)
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
+                // Keep a scrollable viewport even when the keyboard is taller than the panel.
+                .imePadding()
                 .clip(RoundedCornerShape(20.dp))
                 .background(colors.canvas)
                 .clickable(onClick = {}) // consume panel taps so they cannot bubble to the outside cancel scrim

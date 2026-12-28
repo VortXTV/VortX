@@ -82,6 +82,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
@@ -124,6 +126,7 @@ import com.vortx.android.library.WatchlistStore
 import com.vortx.android.model.Episode
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.downloads.downloadedEpisode
+import com.vortx.android.downloads.captureDownloadedSelection
 import com.vortx.android.downloads.openDownloadedPlayback
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
@@ -207,6 +210,33 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
 
+// Both signals use the same live one-shot owner. Never queue a second play on a redraw.
+@Composable
+internal fun AutoWatchWhenReady(
+    viewModel: DetailViewModel,
+    metaState: UiState<MetaDetail>,
+    streamsState: UiState<List<StreamGroup>>,
+    resolving: Boolean,
+    onAutoWatchConsumed: () -> Boolean,
+    play: () -> Unit,
+) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
+    val manualMovieRowsOnly by viewModel.manualMovieRowsOnly.collectAsStateWithLifecycle()
+    val tryPlay by rememberUpdatedState {
+        val current = viewModel.playback.value
+        if (current !is Playback.Resolving && current !is Playback.Ready &&
+            viewModel.meta.value is UiState.Success && viewModel.bestSource() != null && onAutoWatchConsumed()
+        ) play()
+    }
+    LaunchedEffect(viewModel, metaState, streamsState, manualMovieRowsOnly, resolving, serverProgress?.pending) {
+        if (!resolving && metaState is UiState.Success) tryPlay()
+    }
+    LaunchedEffect(viewModel, lifecycle) {
+        if (viewModel.awaitDirectMovieReply() && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) tryPlay()
+    }
+}
+
 internal data class ResolvedDetailPlayback(
     val playable: Playable,
     val metadata: MetaDetail,
@@ -252,10 +282,20 @@ fun DetailScreen(
     partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
     onPartyTitle: ((MetaItem) -> Unit)? = null,
 ) {
+    DisposableEffect(viewModel, autoWatch, partyRoom) {
+        viewModel.browsingMovie = !autoWatch
+        viewModel.moviePartyActive = partyRoom?.session?.let { it::activeRoom }
+        onDispose {
+            viewModel.browsingMovie = false
+            viewModel.moviePartyActive = null
+        }
+    }
     val metaState by viewModel.meta.collectAsStateWithLifecycle()
     val streamsState by viewModel.streams.collectAsStateWithLifecycle()
+    val manualMovieRowsOnly by viewModel.manualMovieRowsOnly.collectAsStateWithLifecycle()
     val releaseMemory by viewModel.releaseMemory.collectAsStateWithLifecycle()
     val playback by viewModel.playback.collectAsStateWithLifecycle()
+    val usenetWait by viewModel.usenetWatchWait.collectAsStateWithLifecycle()
     val selectedEpisodeId by viewModel.selectedEpisodeId.collectAsStateWithLifecycle()
     val episodeBrowseAnchor by viewModel.episodeBrowseAnchor.collectAsStateWithLifecycle()
     val selectedSeason by viewModel.selectedSeason.collectAsStateWithLifecycle()
@@ -412,8 +452,6 @@ fun DetailScreen(
     // title Cinemeta has no description for) through VortX's keyless signed edge, keyed off the meta's imdb
     // id. Fail-soft -- an empty result leaves the plain-name cast fallback + no fallback synopsis. Held here
     // (not in DetailViewModel) so the media-servers wave's ViewModel is untouched, as on iOS/tvOS.
-    var castMembers by remember { mutableStateOf<List<CastMember>>(emptyList()) }
-    var fallbackOverview by remember { mutableStateOf<String?>(null) }
     val loadedMeta = metaState as? UiState.Success
     val trailerYouTubeId = loadedMeta?.data?.trailerYouTubeId
     var trailerLanguageChips by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
@@ -434,6 +472,8 @@ fun DetailScreen(
     }
     val castImdbId = loadedMeta?.data?.id
     val castType = loadedMeta?.data?.type
+    var castMembers by remember(castImdbId, castType) { mutableStateOf<List<CastMember>>(emptyList()) }
+    var fallbackOverview by remember(castImdbId, castType) { mutableStateOf<String?>(null) }
     // Title language chips ("Also available in"): the languages this title's sources, the files played on this
     // device and the community say it comes in. Display only; Apple's iPhone row, placed after the credits.
     val titleLanguageChips = rememberTitleLanguageChips(
@@ -594,7 +634,8 @@ fun DetailScreen(
     }
     val playDownloaded: (DownloadRecord) -> Unit = { record ->
         val onReady = onPlayDownloaded
-        if (onReady != null && beginDetailInteraction()) {
+        val selection = captureDownloadedSelection()
+        if (onReady != null && selection != null && beginDetailInteraction()) {
             partyRoom?.markManual(record.videoId)
             viewModel.abandonPlaybackRoute()
             val preference = launchEnginePreference
@@ -602,7 +643,7 @@ fun DetailScreen(
                 it.id == record.videoId && it.season == record.season && it.episode == record.episode
             }?.title
             downloadLaunch = scope.launch {
-                val local = openDownloadedPlayback(context, record, episodeTitle)
+                val local = openDownloadedPlayback(context, record, selection, episodeTitle)
                 if (local != null && viewModel.isRouteAdmissionCurrent()) onReady(local, preference)
             }
         }
@@ -701,11 +742,10 @@ fun DetailScreen(
 
     // Quick View deliberately delegates to the ordinary ranked source path. The request is consumed before
     // dispatch so recomposition, an arriving source group, or returning from the player cannot launch twice.
-    val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
-    LaunchedEffect(autoWatch, metaState, streamsState, resolving, serverProgress?.pending) {
-        if (!autoWatch || resolving || metaState !is UiState.Success || viewModel.bestSource() == null) return@LaunchedEffect
-        if (!onAutoWatchConsumed()) return@LaunchedEffect
-        beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
+    if (autoWatch) {
+        AutoWatchWhenReady(viewModel, metaState, streamsState, resolving, onAutoWatchConsumed) {
+            beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
+        }
     }
 
     // Tablet (and any wide window): season posters and a grid of episode cards, the approved detail design.
@@ -760,8 +800,11 @@ fun DetailScreen(
                     ActionsCluster(
                         m = m.data,
                         primaryEpisode = viewModel.primaryEpisode(),
-                        watchEnabled = viewModel.bestSource() != null && !resolving,
+                        watchEnabled = !manualMovieRowsOnly && viewModel.bestSource() != null && !resolving,
                         resolving = resolving,
+                        stopWaiting = usenetWait?.takeIf { resolving }?.let { wait ->
+                            { viewModel.stopWaitingForUsenet(wait); Unit }
+                        },
                         sourcesOpen = sourcesOpen,
                         hasServerCopies = hasServerCopies,
                         launchPlayerChoices = launchPlayerChoices,
@@ -773,14 +816,14 @@ fun DetailScreen(
                             if (selectedEpisodeId == null) viewModel.primaryEpisode()?.first
                             else m.data.videos.firstOrNull { it.id == selectedEpisodeId },
                         )?.takeIf { onPlayDownloaded != null }?.let { record -> { playDownloaded(record) } },
-                        playFromStartEnabled = !m.data.hasEpisodeChoices && viewModel.resumeAvailable() && !resolving,
+                        playFromStartEnabled = !manualMovieRowsOnly && !m.data.hasEpisodeChoices && viewModel.resumeAvailable() && !resolving,
                         onPlayFromStart = { beginManualPlayback { viewModel.playBest(fromStart = true) } },
                         onToggleSources = { if (onAutoWatchCancelled()) sourcesOpen = !sourcesOpen },
                         onToggleLibrary = viewModel::toggleLibrary,
                         watchlisted = watchlisted,
                         onToggleWatchlist = viewModel::toggleWatchlist,
                         onToggleWatched = { viewModel.setWatched(!(m.data.libraryItem?.isWatched ?: false)) },
-                        hasTrailer = m.data.trailerYouTubeId != null,
+                        hasTrailer = m.data.hasManualTrailer,
                         onTrailer = { beginUnqueuedPlayback { viewModel.playTrailer() } },
                         trailerLanguageChips = trailerLanguageChips,
                         onTrailerLanguage = { language ->
@@ -1502,6 +1545,7 @@ private fun ActionsCluster(
     primaryEpisode: Pair<Episode, Boolean>?,
     watchEnabled: Boolean,
     resolving: Boolean,
+    stopWaiting: (() -> Unit)?,
     sourcesOpen: Boolean,
     hasServerCopies: Boolean,
     launchPlayerChoices: List<PlayerLaunchChoice>,
@@ -1522,6 +1566,7 @@ private fun ActionsCluster(
     onTrailerLanguage: (String) -> Unit,
 ) {
     val watchLabel = when {
+        stopWaiting != null -> "Preparing Usenet…"
         resolving -> "Starting…"
         primaryEpisode != null -> {
             val (video, isResume) = primaryEpisode
@@ -1561,6 +1606,9 @@ private fun ActionsCluster(
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
         ) {
+            if (stopWaiting != null) {
+                Chip(label = "Stop waiting", stateDescription = "Preparing Usenet", selected = false, onClick = stopWaiting)
+            }
             DetailPlayerChoiceChip(
                 choices = launchPlayerChoices,
                 selected = launchEnginePreference,
@@ -1600,8 +1648,7 @@ private fun ActionsCluster(
                     onClick = onPlayFromStart,
                 )
             }
-            // Trailer: free 1080p from the user's own IP via the client resolver (worker fallback on a miss).
-            // Shown only when the meta carries a YouTube trailer id. Plays through the shared player pipeline.
+            // Manual YouTube and direct trailers share the same player handoff.
             if (hasTrailer && !trailerBesidePlay) {
                 Chip(
                     label = "Trailer",
@@ -1773,17 +1820,7 @@ private fun CreditsSection(
             )
         }
         if (expanded) {
-            // DET-9 cast rail: TMDB credits (tappable headshots) when they resolved, else the meta's plain
-            // cast names mapped to NON-tappable [CastMember]s (synthetic NEGATIVE ids -> not tappable, no
-            // headshot -> initials-disc tiles) through the SAME [CastRail], so the section keeps its rail
-            // shape instead of collapsing to a flat credit line (Apple's `railCastMembers` fallback).
-            val railMembers = if (castMembers.isNotEmpty()) {
-                castMembers
-            } else {
-                m.cast.mapIndexed { index, name ->
-                    CastMember(id = -(index + 1), name = name, character = null, profileUrl = null)
-                }
-            }
+            val railMembers = m.displayCast(castMembers)
             if (railMembers.isNotEmpty()) {
                 CastRail(members = railMembers, onPersonTap = onPersonTap)
             }
@@ -2491,7 +2528,8 @@ private fun SourcesSection(
                     snapshotFlow { rowsReady }.first { it }
                     sourceAnchors[id]?.bringIntoView()
                 }
-                val availableAudioLanguages = remember(facetIndex) { detailAudioLanguageOptions(filteredGroups) }
+                // Defer the full language scan until the menu or its selected label needs it.
+                val availableAudioLanguages by remember(facetIndex) { lazy { detailAudioLanguageOptions(filteredGroups) } }
                 // Header + the "Re-find" escape hatch: re-query the add-ons fresh so an expired/dead source
                 // (or an empty result) is replaced. All the work lives in [DetailViewModel.refreshSources];
                 // this only calls [onRefresh]. Disabled mid-resolve so a re-find can't race an in-flight play.
@@ -2576,8 +2614,9 @@ private fun SourcesSection(
                         // chosen variant straight through [onPlay]. Hidden until at least one tier resolves.
                         // Quality choices are built from the active add-on filter, so a visible option always
                         // maps to a source the viewer can actually play in the selected provider scope.
-                        val tiers = remember(facetIndex) { StreamRanking.tiers(filteredGroups) }
-                        if (tiers.isNotEmpty()) {
+                        val hasQualityOptions = remember(facetIndex) { StreamRanking.hasQualityOptions(filteredGroups) }
+                        val tiers by remember(facetIndex) { lazy { StreamRanking.tiers(filteredGroups) } }
+                        if (hasQualityOptions) {
                             Box {
                                 Chip(
                                     label = "Quality",
@@ -2692,6 +2731,10 @@ private fun SourcesSection(
                             "Quality, Audio and Watch Now stay unchanged.",
                         style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
                     )
+                }
+                SourcePinStore.repinAction(pin.resolved, facetGroups, entryNoun)?.let { action ->
+                    Text("Several add-ons match your saved pin. Touch and hold the source you want, then choose “$action”.",
+                        style = VortXTheme.type.body.copy(color = VortXTheme.colors.textPrimary))
                 }
                 library?.let { it.filter.Control(tv = false, visible = listed != null, onManual = onLibraryCheck) }
                 failure?.let {

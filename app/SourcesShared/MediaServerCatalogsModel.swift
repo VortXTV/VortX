@@ -326,9 +326,21 @@ final class MediaServerCatalogsModel: ObservableObject {
     // MARK: Shared helpers
 
     private nonisolated static func fetch(_ request: URLRequest, latest: Bool = false) async throws -> Data {
-        let (data, response) = try await MediaServerAuth.client.data(for: request)
+        let (stream, response) = try await MediaServerAuth.client.bytes(for: request)
+        let task = stream.task
+        defer { task.cancel() }
         switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
-        case 200: return data
+        case 200:
+            return try await withTaskCancellationHandler {
+                var data = Data()
+                for try await byte in stream {
+                    guard data.count < 1_048_576 else { throw State.unavailable }
+                    if data.count.isMultiple(of: 4096) { try Task.checkCancellation() }
+                    data.append(byte)
+                }
+                try Task.checkCancellation()
+                return data
+            } onCancel: { task.cancel() }
         case 401: throw State.reconnect
         case 403: throw State.denied
         case 404, 405: throw latest ? State.unsupported : State.unavailable

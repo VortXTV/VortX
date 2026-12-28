@@ -1,5 +1,6 @@
 import { supportsResource, type CatalogRef } from "../lib/addon";
 import { escapeHtml } from "../lib/dom";
+import { readProviderText } from "../lib/responseBytes";
 import { metaUrl, programmes, type LiveGuideProgramme } from "../lib/liveGuide";
 import type { MetaItem } from "../lib/types";
 
@@ -59,7 +60,7 @@ export function mountGuide(dialog: HTMLElement, url: string, item: MetaItem, cur
       const response = await fetch(url, { signal: controller.signal, credentials: "omit", redirect: "error", cache: "no-store",
         referrerPolicy: "no-referrer", headers: { Accept: "application/json" } });
       if (!current()) return back();
-      const meta: MetaItem | undefined = response.ok ? (await response.json())?.meta : undefined;
+      const meta: MetaItem | undefined = response.ok ? JSON.parse(await readProviderText(response, controller.signal))?.meta : undefined;
       if (!current()) return back();
       if (!controller.signal.aborted && meta?.type === item.type && meta.id === item.id && Array.isArray(meta.videos)) {
         list = programmes(meta.videos.flatMap(v => {

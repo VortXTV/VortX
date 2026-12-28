@@ -426,6 +426,13 @@ struct SettingsBackupSecretsTests {
                 && mergedRaw["vortx.addons.userPolicy"] as? String == "preserved")
 
         print("\n=== T4: device-local download keys (manager item A) ===")
+        let skipChoices: [String: Any] = ["vortx.autoSkipIntro.viewer": false, "vortx.autoSkipRecap.viewer": false,
+                                          "stremiox.autoSkipDelaySeconds": 17]
+        let portable = SettingsBackup.fileDomain(skipChoices, badgeOwnerPrefix: nil)
+        check("Per-profile skip choices stay local while the original delay stays portable",
+              portable.count == 1 && portable["stremiox.autoSkipDelaySeconds"] as? Int == 17)
+        check("Intro and recap opt-outs stay out of sync",
+              !SettingsBackup.isSyncable("vortx.autoSkipIntro.viewer") && !SettingsBackup.isSyncable("vortx.autoSkipRecap.viewer"))
         let patternKeys = ["vortx.streams.sourceLimits.patternSync.viewer",
                            "vortx.streams.sourceLimits.patternSync.viewer.except",
                            "vortx.streams.sourceLimits.viewer.patternSync",

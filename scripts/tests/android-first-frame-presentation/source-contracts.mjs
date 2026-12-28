@@ -213,7 +213,7 @@ contract('mpv-fresh-native-samples-final-admission-not-restart-pixels', f => {
 
 const declaredPolicy = (files.policyTest.match(/@Test\b/g) ?? []).length;
 const declaredExo = (files.exoTest.match(/@Test\b/g) ?? []).length;
-assert.equal(declaredPolicy, 17, 'Review actual policy count changes');
+assert.equal(declaredPolicy, 18, 'Review actual policy count changes');
 assert.equal(declaredExo, 4, 'Review actual SDK count changes');
 const inputs = Object.entries(paths).map(([key, relative]) => ({ key, file: path.join(repo, relative), sha256: sha256(files[key]), bytes: Buffer.byteLength(files[key]) }));
 writeFileSync(path.join(receipt, 'source-contracts.json'), JSON.stringify({

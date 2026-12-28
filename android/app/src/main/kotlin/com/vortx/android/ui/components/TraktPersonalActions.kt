@@ -169,6 +169,7 @@ private fun RatingDialog(viewer: PersonalViewer, title: TraktPersonal.Title, nam
                     pending && checking -> "Checking Trakt…"
                     pending -> "Sending…"
                     answer is TraktPersonal.Rating -> "Your rating on Trakt is ${answer.score}/10."
+                    answer === TraktPersonal.Rejected -> "Reconnect Trakt in Settings."
                     checking && answer == TraktPersonal.Unavailable -> "Could not verify a rating for this title."
                     answer == TraktPersonal.Saved -> "Rating saved on Trakt."
                     answer == TraktPersonal.Removed -> "Rating removed from Trakt."
@@ -220,7 +221,7 @@ private fun ListsDialog(viewer: PersonalViewer, close: () -> Unit) {
                 pending = false
                 result = answer
                 if (answer is TraktPersonal.Lists) catalog = answer
-                if (answer == TraktPersonal.Unavailable) catalog = null
+                if (answer == TraktPersonal.Unavailable || answer === TraktPersonal.Rejected) catalog = null
                 selection = list.takeIf { answer is TraktPersonal.Titles }
                 page = number
             }
@@ -270,6 +271,7 @@ private fun ListsDialog(viewer: PersonalViewer, close: () -> Unit) {
                         }
                     }
                 }
+                TraktPersonal.Rejected -> Text("Reconnect Trakt in Settings.")
                 else -> Text("Lists unavailable. Check your Trakt connection and try again.")
             }
         },

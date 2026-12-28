@@ -79,15 +79,6 @@ struct FeaturedHeroView: View {
     /// YouTube id): a small auto-dismissing capsule over the hero, never the full source-error screen.
     @State private var trailerNotice = false
     @State private var trailerNoticeTask: Task<Void, Never>?
-    private struct AmbientTrailerRequest: Equatable {
-        let heroID: String
-        let trailerURL: URL
-    }
-
-    /// yt-direct: the ambient hero clip's attempted device-direct resolve, keyed by title and trailer URL.
-    /// `url == nil` = attempted, no direct stream (mount the
-    /// /yt worker URL). The clip waits for the attempt so it never remounts mid-loop on a late resolve.
-    @State private var heroClipDirect: (request: AmbientTrailerRequest, url: URL?)?
     /// Dynamic dominant-color backdrop: the featured art's average color (PosterImageLoader.averageColor),
     /// painted as the band's BASE layer in place of flat canvas, so the load-in / fallback state and the
     /// atmosphere behind the art already carry the title's palette. nil (no art / not computed yet) keeps
@@ -252,45 +243,18 @@ struct FeaturedHeroView: View {
         }
     }
 
-    /// The muted, looping, chromeless in-hero clip (#44), now played through libmpv via `InHeroTrailerView`
-    /// (the embedded server's `/yt` route), mirroring tvOS. Mounted over the backdrop ONLY when motion is
-    /// allowed and the featured item's trailer resolves a PLAYABLE url (nil on the Lite build, so it
-    /// no-ops to the still backdrop there). Keyed on the URL so it reloads per item and tears down the
-    /// moment the hero rotates to another title; the still backdrop underneath is the fallback when no
-    /// clip plays. Decorative; the title / meta read first for VoiceOver.
+    /// Only the ambient layer participates in filtering. The manual Trailer chip
+    /// keeps using the original enriched item and its language preference.
     @ViewBuilder private var heroClip: some View {
-        // Also gated by the RemoteConfig fleet kill-switch `features.trailers` (baked default true, so an
-        // absent/null remote is identical to shipping): a remote `false` force-disables ambient hero trailers
-        // fleet-wide; the user's "Auto-play trailers" setting still governs.
-        if heroTrailerBlockReason == nil, let hero = model.hero, let clip = hero.ambientTrailerURL {
-            let request = AmbientTrailerRequest(heroID: hero.id, trailerURL: clip)
-            // Owner directive: the muted ambient in-hero trailer now plays the SAME full `/yt/{id}` trailer as
-            // the Trailer button (`ambientTrailerURL` -> the native resolver), just muted + looping, instead of
-            // the retired R2 `/clip` snippet or the flaky YouTube IFrame (the 151/152/153 embedder family). The
-            // whole trailer loops (window nil). A miss never reveals, leaving the still backdrop + Ken Burns.
-            // The explicit Trailer button still plays YouTube on demand.
-            // yt-direct: try the DEVICE-DIRECT stream first (resolved on the user's own IP; the clip is
-            // muted, so a video-only adaptive pick needs no audio sidecar). The clip mounts only after the
-            // attempt lands so a late resolve never remounts it; a miss mounts the /yt worker URL.
-            // The clear base keeps this container non-empty before the attempt lands: SwiftUI never starts a
-            // `.task` on an empty view, so with only the conditional clip inside, the attempt never ran and no
-            // Home clip ever mounted (0.5.4 Mac log: no Home trailer lines at all).
-            ZStack {
-                Color.clear
-                if let attempt = heroClipDirect, attempt.request == request {
-                    InHeroTrailerView(url: attempt.url ?? clip, height: heroHeight, window: nil)
-                        .id("hero-clip-\(hero.id)")    // reload the clip for each new featured item / rotation
-                        .transition(reduceMotion ? .identity : .opacity)
-                }
-            }
-            .allowsHitTesting(false)
-            .task(id: request) { await resolveHeroClipDirect(request, youTubeID: hero.trailerYouTubeID) }
+        if heroTrailerBlockReason == nil, let hero = model.hero {
+            TrailerAutoplayView(metaID: hero.id, type: hero.type, defaultURL: hero.ambientTrailerURL,
+                                defaultYouTubeID: hero.trailerYouTubeID, height: heroHeight)
         }
     }
 
     /// Gate the whole preview, including the direct resolver and the decoder's reachability probe.
     private var heroTrailerBlockReason: String? {
-        if playbackGate.playerActive { return "playback_active" }
+        if playbackGate.playerActive || trailerEmbed != nil || trailerPlay != nil { return "playback_active" }
         if !autoplayTrailers { return "autoplay_off" }
         if !RemoteConfig.snapshot.isFeatureOn("trailers", default: true) { return "remote_off" }
         return reduceMotion ? "reduce_motion" : nil
@@ -306,26 +270,6 @@ struct FeaturedHeroView: View {
         guard let hero = model.hero else { return }
         let reason = heroTrailerBlockReason ?? (hero.ambientTrailerURL == nil ? "no_trailer" : nil)
         DiagnosticsLog.log("trailer", "hero surface=home result=" + (reason.map { "skip reason=\($0)" } ?? "eligible"))
-    }
-
-    private func heroTrailerRequestIsCurrent(_ request: AmbientTrailerRequest) -> Bool {
-        !Task.isCancelled && !ambientShowing && heroTrailerBlockReason == nil
-            && model.hero?.id == request.heroID && model.hero?.ambientTrailerURL == request.trailerURL
-    }
-
-    /// yt-direct: one attempt per featured trailer at resolving the ambient clip on the user's own IP.
-    /// Fail-soft: any miss records `url = nil`, which mounts the existing /yt worker URL unchanged.
-    private func resolveHeroClipDirect(_ request: AmbientTrailerRequest, youTubeID: String?) async {
-        guard heroTrailerRequestIsCurrent(request), heroClipDirect?.request != request else { return }
-        if let yt = youTubeID, !yt.isEmpty {
-            let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080)
-            guard heroTrailerRequestIsCurrent(request) else { return }
-            NSLog("[yt-direct] hero ambient: %@",
-                  resolved.map { $0.isMuxed ? "direct-muxed" : "direct-pair" } ?? "fallback-worker")
-            heroClipDirect = (request, resolved?.videoURL)
-        } else {
-            heroClipDirect = (request, nil)
-        }
     }
 
     // MARK: Backdrop (full-bleed still art + dual scrim, lifted from iOSDetailView.backdrop)

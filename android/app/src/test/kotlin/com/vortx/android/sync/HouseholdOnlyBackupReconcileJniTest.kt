@@ -74,21 +74,28 @@ class HouseholdOnlyBackupReconcileJniTest {
     @Test fun `household only backup on a pre keystore2 device certifies local absence from the alias fallback`() =
         reconcile(HOUSEHOLD, legacyKeystoreNoKey) { useAccountData(it) }
 
-    @Test fun `dashboard backup emptied of its last channel adopts owner roster`() =
+    @Test fun `dashboard backup emptied of its last channel adopts owner roster`() {
         reconcile("{}") { mergeBoth(it) }
+        reconcile("""{"addons":[],"library":[{"_id":"tt0816692","type":"movie","name":"Interstellar"}]}""") { mergeBoth(it) }
+    }
 
     @Test fun `an unrecognized backup is refused with a specific notice instead of the generic retry`() = runBlocking {
         Dispatchers.setMain(UnconfinedTestDispatcher())
-        val original = """{"futureAccountCarrier":{"opaque":true}}"""
-        val server = ReconcileBackupServer(original.toByteArray(Charsets.UTF_8))
+        val unknown = """{"futureAccountCarrier":{"opaque":true}}"""
+        val hidden = java.util.Base64.getEncoder().encodeToString("""{"token":"fixture"}""".toByteArray())
+        val unsafe = """{"vortx":{"roster":[${owner.encode()}],"rosterModified":1,"library":[{"id":"tt0816692","type":"movie","name":"$hidden","t":0,"d":0}]}}"""
         try {
-            ReconcileJniDevice(server, keystore2NoKey).use { device ->
-                val signedIn = device.signInToExistingBackup()
-                assertFalse(device.manager.useAccountData(signedIn))
-                assertEquals(SYNC_FAILED_NOTICE, device.manager.syncProblem.value)
+            for (original in listOf(unknown, unsafe)) {
+                val server = ReconcileBackupServer(original.toByteArray(Charsets.UTF_8))
+                ReconcileJniDevice(server, keystore2NoKey).use { device ->
+                    val signedIn = device.signInToExistingBackup()
+                    if (original == unsafe) assertFalse(device.manager.mergeBoth(signedIn))
+                    else assertFalse(device.manager.useAccountData(signedIn))
+                    assertEquals(SYNC_FAILED_NOTICE, device.manager.syncProblem.value)
+                }
+                assertTrue("A refused backup is never rewritten", server.accepted.isEmpty())
+                assertArrayEquals(original.toByteArray(Charsets.UTF_8), server.plaintext())
             }
-            assertTrue("A refused backup is never rewritten", server.accepted.isEmpty())
-            assertArrayEquals(original.toByteArray(Charsets.UTF_8), server.plaintext())
         } finally { Dispatchers.resetMain() }
     }
 

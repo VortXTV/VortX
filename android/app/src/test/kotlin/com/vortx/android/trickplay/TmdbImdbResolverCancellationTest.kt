@@ -33,6 +33,28 @@ class TmdbImdbResolverCancellationTest {
         assertTrue(connection.disconnected)
     }
 
+    @Test
+    fun `late successful identity response is ignored if permission expires before delivery`() = runBlocking {
+        var permitted = true
+        val connection = object : HttpURLConnection(URL("https://example.invalid")) {
+            override fun getResponseCode() = 200
+            override fun getInputStream(): java.io.InputStream {
+                permitted = false
+                return """{"imdb_id":"tt1234567"}""".byteInputStream()
+            }
+            override fun disconnect() = Unit
+            override fun usingProxy(): Boolean = false
+            override fun connect() = Unit
+        }
+        val result = TmdbImdbResolver.fetchExternalImdbId(
+            media = "movie",
+            tmdbId = "42",
+            requestControl = CommunityTrickplayRequestControl { permitted },
+            openConnection = { connection },
+        )
+        assertEquals(TmdbImdbResolution.TransportFailure, result)
+    }
+
     private class BlockingConnection : HttpURLConnection(URL("https://example.invalid")) {
         val responseStarted = CompletableDeferred<Unit>()
         private val release = CompletableDeferred<Unit>()

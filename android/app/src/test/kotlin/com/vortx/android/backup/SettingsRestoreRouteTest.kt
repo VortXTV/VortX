@@ -12,7 +12,8 @@ class SettingsRestoreRouteTest {
     @Test fun onlyPhoneLocalImportPreviewsAndThePickerCannotApplyAnything() {
         assertTrue(source("ui/VortXApp.kt").contains("BackupRestoreScreen(onBack ="))
         val phone = source("ui/screens/BackupRestoreScreen.kt")
-        val picker = phone.substringAfter("ActivityResultContracts.OpenDocument()").substringBefore("AlertDialog(")
+        assertTrue(phone.contains("CheckedOpenDocument()"))
+        val picker = phone.substringAfter("CheckedOpenDocument()").substringBefore("AlertDialog(")
         assertTrue(picker.contains("request.review"))
         assertTrue(picker.contains("openInputStream(uri)"))
         assertTrue(picker.contains("uri.scheme != ContentResolver.SCHEME_CONTENT"))

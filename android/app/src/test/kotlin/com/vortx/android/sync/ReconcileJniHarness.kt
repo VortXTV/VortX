@@ -39,6 +39,17 @@ internal fun reconcileJniBindings(): VortxRuntimeBindings {
     }
 }
 
+internal fun playedReconcileLibrary(count: Int): org.json.JSONArray {
+    val rows = org.json.JSONArray()
+    repeat(count) { index ->
+        val id = "tt" + (1_000_000 + index)
+        rows.put(JSONObject().put("id", id).put("type", "movie").put("name", "Film $index")
+            .put("poster", "").put("v", id).put("t", 60)
+            .put("d", 300).put("lastWatched", "2026-01-01T00:00:00.123Z"))
+    }
+    return rows
+}
+
 /**
  * One synthetic account backup. Like the deployed worker, an accepted PUT's ciphertext is stored and
  * served verbatim, so dashboard and peer bytes reach a device exactly as their writer produced them.
@@ -121,6 +132,9 @@ internal class ReconcileJniDevice(private val server: ReconcileBackupServer,
         val clear: (Long) -> Boolean = { epoch -> manager.installSessionRestoreTestSeam(null, epoch); true }
         durable.javaClass.getDeclaredField("clearDurably").apply { isAccessible = true }.set(durable, clear)
     }
+
+    fun persistedAccount(scope: VortxAccountScope): JSONObject =
+        JSONObject(requireNotNull(disk.captureCheckpoint(scope).plaintext))
 
     /** Sign out, then the real interactive sign-in and first-backup probe, as the reconcile card runs it. */
     suspend fun signInToExistingBackup(): PickerAccountSnapshot {

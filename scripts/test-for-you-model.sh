@@ -32,3 +32,16 @@ for target in model rows; do
   xcrun swiftc -swift-version 5 -j 1 -num-threads 1 -o "$dir/$target/run" "$dir/$target"/*.swift
   "$dir/$target/run"
 done
+
+# Exercise both production stages with synthetic transports and the real Home identity checks.
+{
+  printf '%s\n' 'import Foundation' 'extension TMDBClient {'
+  sed -n '/^    static func recommendations(imdbID:/,/^    }$/p' app/SourcesShared/TMDBClient.swift
+  printf '%s\n' '}' 'extension AddonClient {'
+  sed -n '/^    static func tmdbSimilar(type:/,/^    }$/p' app/SourcesShared/Addon.swift
+  printf '%s\n' '}'
+} > "$dir/recommendations.swift"
+xcrun swiftc -swift-version 6 -j 1 -parse-as-library -warnings-as-errors \
+  "$dir/preview.swift" "$dir/recommendations.swift" app/SourcesShared/HomeProjection.swift \
+  app/Tests/RecommendationPreviewTests.swift -o "$dir/recommendations"
+"$dir/recommendations"

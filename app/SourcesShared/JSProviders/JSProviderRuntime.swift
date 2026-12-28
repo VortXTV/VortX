@@ -66,13 +66,13 @@ final class JSProviderRuntime: @unchecked Sendable {
               let paramsJSON = String(data: paramsData, encoding: .utf8) else { return .failure(.invalidResult) }
         let opaque = Unmanaged.passUnretained(host).toOpaque()
         var status: Int32 = 3
-        let deadline = Int64(max(1, timeout * 1000)) + monotonicMilliseconds()
+        let timeoutMillis = Int64(max(1, timeout * 1000))
         let result: UnsafeMutablePointer<CChar>? = bootstrap.cryptoJS.withCString { crypto in
             bootstrap.cheerio.withCString { cheerio in bootstrap.preamble.withCString { preamble in
                 invocation.code.withCString { code in paramsJSON.withCString { params in
                     invocation.settingsJSON.withCString { settings in invocation.providerID.withCString { provider in
                         VortXQuickJSRun(crypto, cheerio, preamble, code, params, settings, provider,
-                                        opaque, control.pointer, deadline, &status)
+                                        opaque, control.pointer, timeoutMillis, &status)
                     } }
                 } }
             } }
@@ -86,8 +86,6 @@ final class JSProviderRuntime: @unchecked Sendable {
         return .success(streams)
     }
 }
-
-private func monotonicMilliseconds() -> Int64 { Int64(ProcessInfo.processInfo.systemUptime * 1000) }
 
 private final class QuickJSCancellationControl: @unchecked Sendable {
     private let storage = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
@@ -160,7 +158,10 @@ private final class QuickJSHost: @unchecked Sendable {
             for (name, value) in headers { let text = String(describing: value); guard Self.validHeader(name, value: text) else { return nil }; total += name.utf8.count + text.utf8.count; guard total <= 16 * 1024 else { return nil }; request.setValue(text, forHTTPHeaderField: name) }
         }
         if request.value(forHTTPHeaderField: "User-Agent") == nil { request.setValue(JSProviderURLPolicy.defaultUserAgent, forHTTPHeaderField: "User-Agent") }
-        if let body = options["body"] as? String { request.httpBody = Data(body.utf8) } else if let body = options["body"] { request.httpBody = try? JSONSerialization.data(withJSONObject: body) }
+        if let body = options["body"] {
+            guard let data = JSProviderURLPolicy.requestBody(body) else { return nil }
+            request.httpBody = data
+        }
         return (request.httpBody?.count ?? 0) <= Self.maxRequestBodyBytes ? request : nil
     }
     private static func validHeader(_ name: String, value: String) -> Bool {

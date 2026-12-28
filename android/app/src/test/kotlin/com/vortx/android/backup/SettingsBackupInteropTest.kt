@@ -125,6 +125,8 @@ class SettingsBackupInteropTest {
     }
 
     private val deniedKeys = listOf(
+        "vortx.autoSkipIntro.viewer",
+        "vortx.autoSkipRecap.viewer",
         "AppleLanguages",
         "NSNavLastRootDirectory",
         "com.apple.example",

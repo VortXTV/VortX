@@ -179,7 +179,7 @@ func tvResolveEpisodeRequest(video v: CoreVideo, in episodes: [CoreVideo], serie
     }
     guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: seriesId, videoID: v.id,
         season: v.season, episode: v.episode, title: seriesName,
-        providers: owner.providers(seriesID: seriesId, videoID: v.id), wantedAddon: choice.addon,
+        providers: owner.providers(seriesID: seriesId, videoID: v.id, preferring: choice), wantedAddon: choice.addon,
         deadline: budget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: choice.addon, ordinary: SourceSettlementPolicy.maximumWait),
         isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return nil }
     let groups = owner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode)

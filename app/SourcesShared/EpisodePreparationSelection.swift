@@ -78,7 +78,9 @@ struct WatchedRelease: Sendable {
 
     /// Only metadata may name the successor. Never infer one from the last completed history row.
     static func isSuccessor(_ target: String, after current: String?,
-                            in ordered: [(id: String, season: Int?, episode: Int?)]) -> Bool {
+                            in ordered: [(id: String, season: Int?, episode: Int?)],
+                            releaseDate: Date? = nil, now: Date = Date()) -> Bool {
+        if let releaseDate, releaseDate > now { return false }
         guard let current, !current.isEmpty, !target.isEmpty, target != current,
               let index = ordered.firstIndex(where: { $0.id == current }), index + 1 < ordered.count,
               ordered[index + 1].id == target,
@@ -120,23 +122,29 @@ struct WatchedRelease: Sendable {
     }
 
     func admits(_ stream: CoreStream, cachedHashes: Set<String> = [], directOnly: Bool = false) -> Bool {
-        isCandidate(stream, cachedHashes: cachedHashes, directOnly: directOnly)
+        rejection(stream, cachedHashes: cachedHashes, directOnly: directOnly) == nil
             && admits(file: StreamRanking.episodeFile(stream))
     }
 
-    private func isCandidate(_ stream: CoreStream, cachedHashes: Set<String>, directOnly: Bool) -> Bool {
-        guard stream.behaviorHints?.bingeGroup == release else { return false }
+    private enum Rejection: String, CaseIterable {
+        case duplicate, release, resolution, foreignAudio, unprovenAudio, torrent, cache, link, episode, file
+    }
+
+    private func rejection(_ stream: CoreStream, cachedHashes: Set<String>, directOnly: Bool) -> Rejection? {
+        guard stream.behaviorHints?.bingeGroup == release else { return .release }
         let signature = StreamRanking.signature(stream)
         guard let rank = StreamRanking.knownResolution(signature),
-              (rank == 4000 ? 2160 : rank) >= floor,
-              !StreamRanking.continuityLanguageMismatch(stream, desired: language) else { return false }
-        guard StreamRanking.advertisesAudio(stream, language: language) else { return false }
+              (rank == 4000 ? 2160 : rank) >= floor else { return .resolution }
+        guard !StreamRanking.continuityLanguageMismatch(stream, desired: language) else { return .foreignAudio }
+        guard StreamRanking.advertisesAudio(stream, language: language)
+                || StreamRanking.declaredEpisodeAudio(stream, language: language) != nil
+        else { return .unprovenAudio }
         if stream.isTorrent {
-            guard !directOnly, let hash = stream.infoHash?.lowercased(), !hash.isEmpty else { return false }
-            return cachedHashes.contains(hash)
+            guard !directOnly, let hash = stream.infoHash?.lowercased(), !hash.isEmpty else { return .torrent }
+            return cachedHashes.contains(hash) ? nil : .cache
         }
-        guard let direct = EpisodePreparationSelection(stream) else { return false }
-        return Self.admitsDirectURL(direct.url)
+        guard let direct = EpisodePreparationSelection(stream), Self.admitsDirectURL(direct.url) else { return .link }
+        return nil
     }
 
     func admits(saved pick: PreparedEpisodePick) -> Bool {
@@ -153,25 +161,43 @@ struct WatchedRelease: Sendable {
                                      numberedFileKey: file.numberedFileKey)) else { return false }
         } else if grade != nil || teamKey != nil || numberedFileKey != nil { return false }
         return StreamRanking.advertisesAudio(in: text, language: language)
+            || (pick.stickyAudioLanguage == language
+                && pick.fileEvidence?.declaredAudioLanguage == AudioLanguagePolicy.canonical(language))
     }
 
     static func matchesEpisode(_ stream: CoreStream, season: Int?, episode: Int?) -> Bool {
         guard let numbers = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode) else { return false }
-        func matches(_ name: String, corroboratedBy filename: String?) -> Bool {
+        func matches(_ name: String, corroboratedBy filename: String?, requireMember: Bool = false) -> Bool {
             let expected = DebridEpisode(season: numbers.season, episode: numbers.episode, sourceFilename: filename)
             let file = DebridFile(id: 0, name: name, shortName: "", size: 0, mimetype: nil)
-            return DebridResolve.episodeMatches(file, episode: expected, directRow: true)
+            return DebridResolve.episodeMatches(file, episode: expected, directRow: !requireMember)
         }
         // A filename can confirm the absolute number in another label. It can never confirm itself.
         let filename = stream.behaviorHints?.filename
         if let filename, !matches(filename, corroboratedBy: nil) { return false }
-        let names = [stream.name, stream.description, stream.url.flatMap { URL(string: $0)?.lastPathComponent }]
-        return names.compactMap { $0 }.allSatisfy { name in
+        func validLabel(_ name: String) -> Bool {
             if matches(name, corroboratedBy: nil) { return true }
             // Use the separate filename only to resolve a dual-number label.
             guard let filename else { return false }
             return matches(name, corroboratedBy: filename)
         }
+        if let name = stream.name, !validLabel(name) { return false }
+        if let component = stream.url.flatMap({ URL(string: $0)?.lastPathComponent }), !validLabel(component) { return false }
+        guard let description = stream.description else { return true }
+        // A slash between audio languages is not a directory boundary. Strip only a
+        // complete audio field alongside the title and member, before interpreting paths.
+        var lines = description.split(maxSplits: 3, whereSeparator: \.isNewline)
+        if lines.count == 3, let audio = lines.firstIndex(where: { StreamRanking.declaredAudioTracks(in: $0) != nil }) {
+            lines.remove(at: audio)
+            if validLabel(lines.joined(separator: "\n")) { return true }
+        } else if validLabel(description) { return true }
+        // A two-line pack/title and exact filename is the same evidence as parent/member.
+        // Require positive proof from the member and check the entire parent for conflicts.
+        guard lines.count == 2, let filename, lines[1] == filename,
+              lines[0].range(of: #"(?i)^[^/%\\]*\bs[0-9]{1,4}e[0-9]{1,4}(?:\s*\p{Pd}\s*e?[0-9]{1,4})?\s*$"#,
+                             options: .regularExpression) != nil,
+              matches(filename, corroboratedBy: nil, requireMember: true) else { return false }
+        return matches(lines.joined(separator: "/"), corroboratedBy: nil, requireMember: true)
     }
 
     static func engineBase(for stream: CoreStream, groups: [CoreStreamSourceGroup], profile: String,
@@ -185,9 +211,9 @@ struct WatchedRelease: Sendable {
     }
 
     func preparedRow(in groups: [CoreStreamSourceGroup], url: URL, season: Int?, episode: Int?) -> CoreStreamSourceGroup? {
-        let eligible = self.groups(groups, directOnly: true, advancing: true) {
+        let eligible = self.groups(groups, directOnly: true, advancing: true, matchesTarget: {
             Self.matchesEpisode($0, season: season, episode: episode)
-        }
+        })
         for group in eligible {
             if let row = group.streams.first(where: { $0.url.flatMap(URL.init(string:)) == url }) {
                 return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: [row])
@@ -308,6 +334,7 @@ struct WatchedRelease: Sendable {
 
     func groups(_ input: [CoreStreamSourceGroup], cachedHashes: Set<String> = [],
                 directOnly: Bool = false, advancing: Bool = false,
+                report: ((String) -> Void)? = nil,
                 matchesTarget: (CoreStream) -> Bool = { _ in true }) -> [CoreStreamSourceGroup] {
         // A row eliminated for the wrong release may still contradict the proposed
         // physical file. Count identities on the complete selected installation first.
@@ -322,17 +349,33 @@ struct WatchedRelease: Sendable {
                 }
             }
         }
-        return selected.compactMap { group in
+        // Attribute each row to the first failed check during selection. Never re-rank for
+        // diagnostics or include provider identifiers, URLs, hashes, filenames or titles.
+        var counts: [Rejection: Int] = [:]
+        func reject(_ reason: Rejection) -> Bool {
+            if report != nil { counts[reason, default: 0] += 1 }
+            return false
+        }
+        let eligible = selected.compactMap { group -> CoreStreamSourceGroup? in
             let candidates = group.streams.filter { row in
-                if let url = row.url.flatMap(URL.init(string:)), urls[url] != 1 { return false }
-                if let hash = row.infoHash?.lowercased(), !hash.isEmpty, files[hash]?[row.fileIdx] != 1 { return false }
-                return isCandidate(row, cachedHashes: cachedHashes, directOnly: directOnly) && matchesTarget(row)
+                if let url = row.url.flatMap(URL.init(string:)), urls[url] != 1 { return reject(.duplicate) }
+                if let hash = row.infoHash?.lowercased(), !hash.isEmpty, files[hash]?[row.fileIdx] != 1 { return reject(.duplicate) }
+                if let reason = rejection(row, cachedHashes: cachedHashes, directOnly: directOnly) { return reject(reason) }
+                return matchesTarget(row) || reject(.episode)
             }
             let rows = candidates.filter {
-                admits(file: StreamRanking.episodeFile($0), multiple: candidates.count > 1, advancing: advancing)
+                admits(file: StreamRanking.episodeFile($0), multiple: candidates.count > 1, advancing: advancing) || reject(.file)
             }
             return rows.isEmpty ? nil : CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: rows)
         }
+        if let report {
+            let total = input.reduce(0) { $0 + $1.streams.count }
+            let exact = selected.reduce(0) { $0 + $1.streams.count }
+            let admitted = eligible.reduce(0) { $0 + $1.streams.count }
+            let reasons = Rejection.allCases.compactMap { reason in counts[reason].map { "\(reason.rawValue)=\($0)" } }
+            report((["input=\(total)", "installation=\(exact)", "eligible=\(admitted)"] + reasons).joined(separator: " "))
+        }
+        return eligible
     }
 }
 
@@ -344,6 +387,17 @@ struct PreparedEpisodeLaunch: Equatable {
 }
 
 extension EpisodeSourceOwner {
+    /// Keep registry order for ranking. Only the watched installation gets the longer request window.
+    func providers(seriesID: String?, videoID: String, preferring choice: SeriesSourceSticky.Snapshot?) -> [EpisodeSourceProvider] {
+        var providers = providers(seriesID: seriesID, videoID: videoID)
+        guard let choice, let installation = choice.installation else { return providers }
+        for index in providers.indices {
+            let base = providers[index].source.base
+            providers[index].matchesWatchedInstallation = PlaybackInstallation.token(for: base, profile: choice.profile) == installation
+        }
+        return providers
+    }
+
     func watchedRelease(_ choice: SeriesSourceSticky.Snapshot?) -> WatchedRelease? {
         guard let choice, isCurrent, SeriesSourceSticky.admits(choice),
               (choice.measuredResolution ?? 0) > 0, (choice.displayedHeight ?? 0) > 0 else { return nil }
@@ -362,9 +416,17 @@ extension EpisodeSourceOwner {
     func automaticGroups(_ groups: [CoreStreamSourceGroup], choice: SeriesSourceSticky.Snapshot?,
                          season: Int?, episode: Int?, cachedHashes: Set<String> = [],
                          directOnly: Bool = true) -> [CoreStreamSourceGroup] {
-        guard let proof = watchedRelease(choice),
-              let numbers = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode) else { return [] }
-        return proof.groups(groups, cachedHashes: cachedHashes, directOnly: directOnly, advancing: true) {
+        guard let proof = watchedRelease(choice) else {
+            DiagnosticsLog.log("binge", "episode selection declined reason=watchedRelease")
+            return []
+        }
+        guard let numbers = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode) else {
+            DiagnosticsLog.log("binge", "episode selection declined reason=episodeIdentity")
+            return []
+        }
+        return proof.groups(groups, cachedHashes: cachedHashes, directOnly: directOnly, advancing: true, report: { counts in
+            DiagnosticsLog.log("binge", "episode selection directOnly=\(directOnly) \(counts)")
+        }) {
             WatchedRelease.matchesEpisode($0, season: numbers.season, episode: numbers.episode)
         }
     }

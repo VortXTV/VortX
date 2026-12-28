@@ -152,4 +152,37 @@ class StreamRankingMetadataTest {
         assertEquals(2160, StreamRanking.displaySeeders(displayOnly))
         assertEquals(-1, StreamRanking.seedersForSort(displayOnly))
     }
+
+    @Test fun fastRejectionsKeepDelimiterAndPatternSemantics() {
+        val patterns = listOf("", "av1", "ts", "4k|uhd", "5.1", "dd", "t[s]", """h[ ._-]?cam""", "中文")
+        val texts = listOf("av11 av1", "av1dts", "4k", "uhd", "5x1", "h-cam", "日ts", "dts_ts", "中文", "sdd", "")
+        for (pattern in patterns) {
+            val expected = Regex("(?<![a-z0-9])(?:$pattern)(?![a-z0-9])")
+            for (text in texts) {
+                assertEquals("$pattern in $text", expected.containsMatchIn(text), StreamRanking.boundedMatch(text, pattern))
+            }
+        }
+    }
+
+    @Test fun sameHandleCanChangeFromProviderNoticeToPlayableAndBack() {
+        val notice = row("Stream Statistics")
+        val video = notice.copy(description = "1080p DD 1.5 GiB")
+        val diagnostic = video.copy(filename = "No Streams Found")
+        repeat(2) {
+            assertTrue(StreamRanking.isNonVideo(notice))
+            assertFalse(StreamRanking.isNonVideo(video))
+            assertTrue(StreamRanking.isNonVideo(diagnostic))
+            assertFalse(StreamRanking.isNonVideo(video))
+        }
+    }
+
+    @Test fun cacheAndLanguageHintsStillRequireTheirOriginalContext() {
+        assertFalse(StreamRanking.isCachedSource(row("preCached title 2023 WEB-DL [AD download]")))
+        assertFalse(StreamRanking.isCachedSource(row("Cached title 2023 WEB-DL")))
+        assertTrue(StreamRanking.isCachedSource(row("2023 WEB-DL cached")))
+        assertTrue(StreamRanking.isCachedSource(row("2023 WEB-DL instant RD")))
+        assertTrue(StreamRanking.isCachedSource(row("2023 WEB-DL [putio+]")))
+        assertEquals(listOf("ja", "zh"), StreamRanking.languageCodesAdvertised("日本語_中文"))
+        assertEquals(listOf("ja"), StreamRanking.languageCodesAdvertised("日本語 x中文"))
+    }
 }

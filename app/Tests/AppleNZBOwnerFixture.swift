@@ -112,7 +112,18 @@ actor FixtureWarmGate {
     }
     func release() { continuation?.resume(); continuation = nil }
 }
-enum DebridService: String, Sendable, CaseIterable { case torBox }
+enum DebridService: String, Sendable, CaseIterable {
+    case torBox
+    var poolProviderTag: String { "tb" }
+}
+@MainActor final class FixtureEvidenceCache {
+    private(set) var snapshotReads = 0
+    var providerSnapshot: DebridProviderSnapshot {
+        snapshotReads += 1
+        return .init(hashes: ["cached"], tags: ["cached": "tb"], revision: DebridKeys.shared.revision,
+                     owner: UsenetLocalResolver.captureNativeOwner())
+    }
+}
 enum DebridError: Error, Equatable { case noKey, sessionChanged, notReady, notCached, providerError(String) }
 enum DebridPlaybackAvailability {
     struct Availability { let canResolveUsenetRemotely = true }
@@ -193,6 +204,12 @@ actor ProviderCircuitBreaker {
     func recordSuccess(provider: String, sourceID: String) {}
 }
 struct FixtureStream: Sendable, Equatable {
+    var url: String?
+    var infoHash: String?
+    var vortxProvider: String?
+    var mediaServerSelectionID: UUID?
+    var mediaServerPlaybackURL: URL?
+    var communityPlaybackGrant: UUID?
     var installedServiceID: UUID? = nil
     var indexerEvidence: IndexerEvidence?
     let usenetURLs: [String]
@@ -207,8 +224,8 @@ struct FixtureStream: Sendable, Equatable {
     }
     let fileIdx: Int?
     let fileMustInclude: String?
-    var isUsenet: Bool { !usenetURLs.isEmpty }
-    var url: URL? { nil }
+    var isUsenet: Bool { url == nil && !usenetURLs.isEmpty }
+    var isTorrent: Bool { url == nil && infoHash != nil && usenetURLs.isEmpty }
     var usenetKnownHash: String? { nil }
 }
 final class FixtureProbeLines: @unchecked Sendable {

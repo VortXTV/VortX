@@ -13,6 +13,58 @@ import org.junit.Test
 class TraktCredentialTruthTest {
 
     @Test
+    fun deviceCodeRequiresAUsableTraktActivationPageAndSchedule() {
+        val body = """{"device_code":"opaque","user_code":"ABCD","verification_url":"https://trakt.tv/activate","expires_in":600,"interval":5}"""
+        assertEquals(TraktDeviceCode("opaque", "ABCD", "https://trakt.tv/activate", 600, 5),
+            TraktAuth.parseDeviceCode(body))
+        for (bad in listOf(
+            body.replace("opaque", " "), body.replace("ABCD", ""),
+            body.replace("https://trakt.tv", "https://other.invalid"),
+            body.replace("https://", "http://"), body.replace("activate", "activate?extra=value"),
+            body.replace("600", "0"), body.replace(":5}", ":-1}"), "{}",
+        )) assertThrows(TraktAuthException.Decoding::class.java) { TraktAuth.parseDeviceCode(bad) }
+    }
+
+    @Test
+    fun pollingRecoversDuringTheSameCodeAndNeverPollsPastExpiry() = runBlocking {
+        var now = 0L
+        val waits = mutableListOf<Long>()
+        var requests = 0
+        val token = TraktAuth.pollUntilAuthorized(2, 30, { now }, { waits.add(it); now += it }) {
+            when (++requests) {
+                1 -> throw TraktAuthException.Server(0)
+                2 -> throw TraktAuthException.Server(503)
+                3 -> TraktAuth.PollResult.Pending
+                else -> TraktAuth.PollResult.Authorized(NEW_TOKEN)
+            }
+        }
+        assertEquals(NEW_TOKEN, token)
+        assertEquals(listOf(2L, 3L, 4L, 2L), waits)
+        val expired = runCatching {
+            TraktAuth.pollUntilAuthorized(2, 3, { now }, { now += it + 4 }) {
+                error("No request may start after code expiry")
+            }
+        }
+        assertSame(TraktAuthException.Expired, expired.exceptionOrNull())
+    }
+
+    @Test
+    fun pollingStopsOnRefusalOrCancellation() = runBlocking {
+        for (failure in listOf(TraktAuthException.Server(403), TraktAuthException.Denied,
+            TraktAuthException.InvalidClient, CancellationException("cancelled"))) {
+            var calls = 0
+            var now = 0L
+            val result = runCatching {
+                TraktAuth.pollUntilAuthorized(1, 10, { now }, { now += it }) { calls++; throw failure }
+            }
+            assertSame(failure, result.exceptionOrNull())
+            assertEquals(1, calls)
+        }
+        assertFalse(TraktAuthException.Server(0).message.orEmpty().contains("HTTP 0"))
+        assertTrue(TraktAuthException.Server(403).message.orEmpty().contains("Trakt refused"))
+    }
+
+    @Test
     fun failedInitialSaveDoesNotAuthorizeOrSurviveRestart() {
         val store = FakeCredentialStore().apply { rejectWrites = true }
         val persistence = TraktAuth.TokenPersistence(store) { NOW }
@@ -54,6 +106,115 @@ class TraktCredentialTruthTest {
         assertTrue(persistence.isSignedIn)
         assertEquals(OLD_TOKEN, persistence.load())
         assertTrue(TraktAuth.TokenPersistence(store.reopen()) { NOW }.isSignedIn)
+    }
+
+    @Test
+    fun unconfiguredBuildDoesNotReuseSyncedCredentialsForBackgroundRatings() {
+        val folder = java.io.File("src/main/kotlin/com/vortx/android/integrations")
+        val service = folder.resolve("ScrobbleService.kt").readText()
+        assertFalse(service.contains("TraktRatingsSync"))
+        assertFalse(service.contains("TraktAuth.sessionBoundary.collect"))
+        assertFalse(folder.resolve("TraktSyncSupport.kt").readText().contains("TraktAuth.validToken()"))
+        val access = folder.resolve("TraktAuth.kt").readText()
+            .substringAfter("private suspend fun validToken(snapshot:")
+            .substringBefore("val storedToken = snapshot.value")
+        assertTrue(access.trimEnd().endsWith("ensureConfigured()"))
+        if (!TraktAuth.isConfigured) {
+            assertThrows(TraktAuthException.NotConfigured::class.java) {
+                runBlocking { TraktAuth.validToken() }
+            }
+        }
+    }
+
+    @Test
+    fun onlyTheExactCredentialRejectedByTraktCanBeCleared() {
+        val store = FakeCredentialStore(oldTokenValues())
+        val persistence = TraktAuth.TokenPersistence(store) { NOW }
+        val coordinator = CredentialMutationCoordinator()
+        val operation = coordinator.operation()
+        val original = requireNotNull(persistence.loadStored()).lineage
+        var clears = 0
+        fun respond(status: Int, epoch: Long = 8L, admitted: Boolean = true) =
+            TraktAuth.reconcileRejectedAccess(status, operation, 8L, original, { admitted },
+                persistence, { epoch }) {
+                clears++
+                coordinator.invalidate(persistence::clear)
+            }
+        for (status in listOf(0, 200, 304, 400, 403, 404, 409, 429, 500, 503)) {
+            assertFalse(respond(status))
+        }
+        assertFalse(respond(401, epoch = 9L))
+        assertFalse(respond(401, admitted = false))
+        persistence.save(NEWER_TOKEN)
+        assertFalse(respond(401))
+        assertEquals(NEWER_TOKEN, persistence.load())
+        // Comparing the bearer alone would delete this replacement.
+        persistence.save(OLD_TOKEN.copy(refreshToken = NEWER_TOKEN.refreshToken))
+        assertFalse(respond(401))
+        assertEquals(NEWER_TOKEN.refreshToken, persistence.load()?.refreshToken)
+        assertEquals(0, clears)
+        persistence.save(OLD_TOKEN)
+        assertTrue(respond(401))
+        assertEquals(1, clears)
+        assertFalse(operation.isCurrent())
+        assertNull(TraktAuth.TokenPersistence(store.reopen()) { NOW }.load())
+        persistence.save(OLD_TOKEN)
+        assertFalse(respond(401))
+        assertEquals(1, clears)
+        assertEquals(OLD_TOKEN, persistence.load())
+    }
+
+    @Test
+    fun accessExpiringInFlightDropsThePresentationButCanStillRefresh() = runBlocking {
+        var clock = OLD_TOKEN.expiresAtSeconds - 1
+        val store = FakeCredentialStore(oldTokenValues())
+        val persistence = TraktAuth.TokenPersistence(store) { clock }
+        val operation = CredentialMutationCoordinator().operation()
+        val original = requireNotNull(persistence.loadStored())
+        var invalidations = 0
+        fun rejected(epoch: Long) = TraktAuth.reconcileRejectedAccess(
+            401, operation, 8L, original.lineage, { true }, persistence, { epoch },
+            onExpired = { invalidations++ },
+            clearCurrent = { error("A naturally expired credential must remain refreshable") },
+        )
+        clock++
+        assertFalse(rejected(9L))
+        assertEquals(0, invalidations)
+        assertFalse(rejected(8L))
+        assertEquals(1, invalidations)
+        assertTrue(operation.isCurrent())
+        assertEquals(OLD_TOKEN, TraktAuth.TokenPersistence(store.reopen()) { clock }.load())
+
+        val next = NEW_TOKEN.copy(createdAt = clock)
+        val rotated = TraktAuth.performRefresh(
+            operation, original, persistence,
+            clearCurrent = { error("A refresh succeeded") },
+            request = { IntegrationsHttp.Response(200, """
+                {"access_token":"${next.accessToken}","refresh_token":"${next.refreshToken}",
+                 "expires_in":${next.expiresIn},"created_at":${next.createdAt}}
+            """.trimIndent()) },
+        )
+        assertEquals(next, rotated)
+        assertFalse(rejected(8L))
+        assertEquals(1, invalidations)
+        assertEquals(next, persistence.load())
+    }
+
+    @Test
+    fun retiredRatingsCacheCannotStartBackgroundRequestsOrRemoveUnrelatedSettings() {
+        val root = java.io.File("src/main/kotlin/com/vortx/android")
+        fun source(path: String) = root.resolve("$path.kt").readText()
+        val auth = source("integrations/TraktAuth")
+        val boundary = auth.substringAfter("private fun publishSessionBoundary()").substringBefore("private fun currentSessionEpoch()")
+        assertTrue(boundary.contains("removeLegacyRatings"))
+        assertTrue(auth.contains("vortx_trakt_ratings"))
+        assertTrue(auth.contains(""".remove("ratings")"""))
+        assertFalse(root.resolve("integrations/TraktRatingsSync.kt").exists())
+        val actions = source("ui/components/TraktPersonalActions")
+        assertTrue(actions.contains("KEY_TRAKT_RATINGS"))
+        assertTrue(actions.contains("TraktAuth.personalAction("))
+        assertTrue(actions.contains("title.rate("))
+        assertTrue(actions.contains("title.remove()"))
     }
 
     @Test

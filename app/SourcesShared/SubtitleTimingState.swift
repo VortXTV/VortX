@@ -469,7 +469,7 @@ struct SubtitleTimingMachine: Sendable {
     /// An unmeasured summary (unpaired cue lists) has an unknown shift: the thin-reference bar treats it as large,
     /// and it is never shown with a number.
     private static func isUnmeasured(_ summary: SubtitleCorrectionSummary) -> Bool {
-        !summary.foldable && summary.ratePpm == 0 && summary.spreadMs == 0
+        !summary.partial && !summary.foldable && summary.ratePpm == 0 && summary.spreadMs == 0
     }
 
     /// The thin-reference bar (design 5.5): a large shift measured against fewer than NO_FIT_MIN_REFERENCE_CUES

@@ -22,7 +22,7 @@ import kotlin.math.min
 
 // MARK: - Value types
 
-/** One title's normalized, read-only watch record. Pure value type. */
+/** One completed or in-progress unit in a title. Group only after selecting a year. */
 data class WatchRecord(
     val id: String,
     /** "movie" | "series". */
@@ -136,16 +136,21 @@ data class WatchStats(
          */
         fun compute(
             records: List<WatchRecord>,
-            genresByID: Map<String, List<String>>,
+            genresByTitle: Map<Pair<String, String>, List<String>>,
             scopeLabel: String,
             topTitles: Int,
             topGenres: Int,
         ): WatchStats {
-            // Every producer normally supplies small, non-negative play counts, but this pure boundary is
-            // also fed by persisted JSON and overlay models. Normalize here so a hostile or corrupt
-            // Int.MAX_VALUE cannot escape through another constructor, dominate ranking, or trap the
-            // aggregate with overflowing `+`.
-            val safeRecords = records.map { it.copy(plays = clampPlayCount(it.plays)) }
+            // Scope by UTC year before combining episodes. One series contributes one title,
+            // one ranking and one genre allocation, however many dated units it contains.
+            val safeRecords = records.groupBy { it.type to it.id }.values.map { rows ->
+                val latest = rows.maxBy { it.lastWatched ?: Instant.MIN }
+                latest.copy(
+                    poster = latest.poster ?: rows.firstNotNullOfOrNull { it.poster },
+                    watchSeconds = clampSeconds(rows.sumOf { clampSeconds(it.watchSeconds) }),
+                    plays = rows.fold(0) { sum, row -> boundedPlayTotal(sum, row.plays) },
+                )
+            }
             val movies = safeRecords.filter { it.isMovie }
             val series = safeRecords.filter { it.isSeries }
             val totalSeconds = safeRecords.sumOf { it.watchSeconds }
@@ -155,7 +160,7 @@ data class WatchStats(
             val genreSeconds = HashMap<String, Double>()
             var covered = 0
             for (record in safeRecords) {
-                val genres = genresByID[record.id]
+                val genres = genresByTitle[record.type to record.id]
                 if (genres.isNullOrEmpty()) continue
                 covered += 1
                 // Split the title's time evenly across its genres so a 3-genre title does not triple-count.
@@ -183,7 +188,8 @@ data class WatchStats(
             // Most watched, ranked by time spent (tiebreak on play count).
             val ranked = safeRecords
                 .filter { it.watchSeconds > 0.0 || it.plays > 0 }
-                .sortedWith(compareByDescending<WatchRecord> { it.watchSeconds }.thenByDescending { it.plays.toDouble() })
+                .sortedWith(compareByDescending<WatchRecord> { it.watchSeconds }.thenByDescending { it.plays }
+                    .thenBy { it.type }.thenBy { it.id })
                 .take(topTitles)
                 .map { TitleStat(it.id, it.name, it.type, it.poster, it.watchSeconds, it.plays) }
 

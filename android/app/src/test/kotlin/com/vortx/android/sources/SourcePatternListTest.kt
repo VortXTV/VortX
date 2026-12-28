@@ -194,6 +194,21 @@ class SourcePatternListTest {
         assertEquals(mapOf(SourcePreferencesStore.EXCLUDE_KEY to "unchanged"), values)
     }
 
+    @Test fun sharedPatternsAlsoMatchEquivalentUnicodeInSourceNames() {
+        val composed = "\uAC00"
+        val decomposed = "\u1100\u1161"
+        val shared = requireNotNull(SourcePatternList.sharedPreview(decomposed))
+        assertTrue(shared.matches("video.$decomposed.1080p"))
+        assertTrue(shared.matches("video.$composed.1080p"))
+        assertFalse(shared.matches("video.\uAC01.1080p"))
+        assertFalse(empty.withShared(shared, shared, kids = false).matches(decomposed))
+        assertTrue(empty.withShared(shared, shared, kids = true).matches(decomposed))
+        val imported = requireNotNull(empty.preview(decomposed))
+        assertTrue(imported.matches(composed))
+        assertEquals(decomposed, imported.export)
+        assertFalse(requireNotNull(imported.except(decomposed, true)).matches(composed))
+    }
+
     @Test fun sharedListIsCanonicalAndExceptionsOnlyAffectThatList() {
         val shared = requireNotNull(SourcePatternList.shared("v1\nremux\ncam"))
         assertEquals("v1\nremux\ncam", shared.wire)

@@ -230,6 +230,113 @@ class NativeWatchedMigrationProducerTest {
     }
 
     @Test
+    fun uploadChecksBothRetainedAndChangedWatchedSources() = runBlocking {
+        val roster = listOf(fixedOwner, sharedProfile)
+        val scope = VortxAccountScope("account.fixture", fixedOwner.id)
+        val native = JSONObject().put("schemaVersion", 3).put("scope", scope.accountID).put("ownerProfileId", fixedOwner.id)
+        val account = document(fixedOwner.id).put("nativeSync", native).put("extra", ".".repeat(4_900_000))
+        val pending = NativeWatchedMigrationProducer { error("offline") }.prepare(scope, account, roster, isCurrent = { true })
+        assertFalse(pending.isComplete)
+        val retained = JSONObject().also { pending.storage().writeTo(it) }
+        val original = nativeAccountSnapshot(account)
+        // The exact same source is already in the local pool. Do not charge it a second time.
+        requireGenericAccountFits(original, scope, roster, retained)
+        val changed = nativeAccountSnapshot(account.put("another", true))
+        requireGenericAccountFits(changed, scope, roster, null)
+        // A changed shared source and the preceding source fit the local journal
+        // separately from the body. Neither receipt may be discarded to make room.
+        requireGenericAccountFits(changed, scope, roster, retained)
+        assertEquals(1, retained.getJSONObject(NativeWatchedMigrationStorage.SOURCES).length())
+        val updated = NativeWatchedMigrationProducer { error("offline") }.prepare(scope, account, roster, isCurrent = { true })
+        mergeNativeWatchedArchive(scope, retained, account, updated.storage())
+        val local = nativeAccountSnapshot(account, retainedScope = scope)
+        assertTrue(local.size > NativeProfileOverlayWitness.MAX_BYTES)
+        assertFailure { NativeProfileOverlayWitness.parseAccountSnapshot(local) }
+        assertFailure { NativeProfileOverlayWitness.parseAccountSnapshot(local, retainedScope = VortxAccountScope("account.other", fixedOwner.id)) }
+        val restored = NativeProfileOverlayWitness.parseAccountSnapshot(local, retainedScope = scope)
+        val pool = NativeWatchedMigrationStorage.read(restored).sources()
+        assertEquals(2, pool.length())
+        for (source in listOf(original, changed)) {
+            assertTrue(source.contentEquals(watchedDecode64(pool.getString(watchedSHA(source)))))
+        }
+        val next = nativeMigrationSourceView(restored).put("another", false)
+        assertFailure { requireGenericAccountFits(nativeAccountSnapshot(next), scope, roster, restored) }
+        // Unknown fields cannot buy extra bytes by resembling a local source pool.
+        restored.getJSONObject(NativeWatchedMigrationStorage.SOURCES).put(watchedSHA(original),
+            "AAAA" + pool.getString(watchedSHA(original)).drop(4))
+        assertFailure { nativeAccountCopy(restored, retainedScope = scope) }
+    }
+
+    @Test
+    fun successfulMetadataCannotCrowdOutAChangedWatchedSource() = runBlocking {
+        val roster = listOf(fixedOwner, sharedProfile)
+        val scope = VortxAccountScope("account.fixture", fixedOwner.id)
+        val native = JSONObject().put("schemaVersion", 3).put("scope", scope.accountID).put("ownerProfileId", fixedOwner.id)
+        val account = document(fixedOwner.id).put("nativeSync", native).put("extra", ".".repeat(4_900_000))
+        val online = fakeProducer { request ->
+            LegacyWatchedBitfieldMigrationEvidence.MetadataResponse(request, metadata(request.metaID) + ByteArray(800_000) { 32 })
+        }
+        val first = online.prepare(scope, account, roster, isCurrent = { true })
+        assertTrue(first.isComplete)
+        val retained = JSONObject().also { first.storage().writeTo(it) }
+        val original = nativeAccountSnapshot(account)
+        val changed = nativeAccountSnapshot(account.put("another", true))
+        requireGenericAccountFits(changed, scope, roster, retained)
+
+        val updated = online.prepare(scope, account, roster, retainedStorage = first.storage(), isCurrent = { true })
+        assertFalse(updated.isComplete)
+        assertFailure { updated.requireInputs(account, roster, scope, emptyList()) }
+        updated.writeCombinedTo(account)
+        val local = nativeAccountCopy(account, retainedScope = scope)
+        val restored = NativeWatchedMigrationStorage.read(local)
+        val pool = restored.sources()
+        assertEquals(2, pool.length())
+        for (source in listOf(original, changed)) {
+            assertTrue(source.contentEquals(watchedDecode64(pool.getString(watchedSHA(source)))))
+        }
+        val retried = online.retryPending(scope, restored, isCurrent = { true })
+        assertFalse(retried.isComplete)
+        val resolved = fakeProducer().retryPending(scope, retried.storage(), isCurrent = { true })
+        assertTrue(resolved.isComplete)
+        val finalRecords = resolved.archive()
+        assertEquals(4, finalRecords.length())
+        val old = first.archive()
+        for (i in 0 until old.length()) {
+            assertEquals(old.getJSONObject(i).getString("metadataResponseBase64"),
+                finalRecords.getJSONObject(i).getString("metadataResponseBase64"))
+        }
+    }
+
+    @Test
+    fun largeAccountRetainsWatchedSeriesAcrossOfflineRetryAndColdReplay() = runBlocking {
+        val roster = listOf(fixedOwner, sharedProfile)
+        val scope = VortxAccountScope("account.fixture", fixedOwner.id)
+        val padding = ".".repeat(2 * 1024 * 1024)
+        val account = document(fixedOwner.id).put("futureField", padding)
+        val bytes = nativeAccountSnapshot(account)
+        assertFailure { LegacyWatchedBitfieldMigrationEvidence.SourceMaterial(bytes) }
+        val pending = NativeWatchedMigrationProducer { request ->
+            // Account size must never relax the separate metadata-response limit.
+            val oversized = metadata(request.metaID) + padding.replace('.', ' ').toByteArray()
+            LegacyWatchedBitfieldMigrationEvidence.MetadataResponse(request, oversized)
+        }.prepare(scope, account, roster, isCurrent = { true })
+        assertFalse(pending.isComplete)
+        assertEquals(2, pending.pending().length())
+        assertEquals(1, pending.storage().sources().length())
+        val requests = mutableListOf<String>()
+        val retry = fakeProducer(requests).retryPending(scope, pending.storage(), isCurrent = { true })
+        assertTrue(retry.isComplete)
+        assertEquals(listOf("owner-series", "overlay-series"), requests)
+        val retained = JSONObject().also { retry.storage().writeTo(it) }
+        val replay = fakeProducer(requests).prepare(scope, account, roster,
+            retainedStorage = NativeWatchedMigrationStorage.read(retained), isCurrent = { true })
+        assertTrue(replay.isComplete)
+        assertEquals(2, requests.size)
+        assertEquals(2, replay.archive().length())
+        assertTrue(bytes.contentEquals(watchedDecode64(replay.archive().getJSONObject(0).getString("sourceDocumentBase64"))))
+    }
+
+    @Test
     fun `cold replay uses exact retained metadata bytes and rejects digest tampering`() = runBlocking {
         val roster = listOf(fixedOwner, sharedProfile)
         val scope = VortxAccountScope("account.fixture", fixedOwner.id)

@@ -86,6 +86,274 @@ class NativeRepositoryMutationJniTest {
     private fun watched(session: VortxNativeSession): Set<String> = session.resolve(JSONObject().put("kind", "profile_playback").put("profileId", "owner"))
         .getJSONObject("watchedVideoIdsByTitle").optJSONArray("series")?.let { values -> (0 until values.length()).map(values::getString).toSet() }.orEmpty()
 
+    @Test fun portableHistoryCannotMakeAValidGenericAccountTooLargeToSync() {
+        val path = System.getenv("VORTX_JNI_LIBRARY")
+        assumeTrue("Reviewed JNI fixture required", System.getenv("VORTX_JNI_SYNC") == "1" && !path.isNullOrBlank())
+        System.load(requireNotNull(path))
+        val directory = java.nio.file.Files.createTempDirectory(java.io.File("build").toPath(), "history-").toFile()
+        val key = javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val disk = VortxEncryptedCheckpointStore(directory) { key }
+        val transport = Transport()
+        try {
+            VortxNativeSession.open(scope, "Owner", bindings(), disk, transport, true).use { session ->
+                fun native() = session.read().state.getJSONObject("nativeSync").toString().toByteArray()
+                val original = native()
+                val base = OHJson.Obj().set("nativeSync", original).set("nativeHostPreferences", session.rawHostPreferences())
+                // A valid account close to the envelope limit, with unowned fields outside JNI.
+                val raw = base.set("futureRoot", OHJson.quote("x".repeat(5_500_000 - base.encoded().size))).encoded()
+                fun compose() = NativePlaylistAccountComposer.compose(raw, original, native(), session.rawHostPreferences(), JSONObject())
+                compose() // The original complete account fits.
+                val file = buildString {
+                    append("type,metaId,videoId,title,watchedAt,watched,offsetMs,durationMs,timesWatched\r\n")
+                    repeat(20) { index ->
+                        append("movie,tt8$index,tt8$index,").append("a".repeat(400))
+                        append(",2020-12-01T02:03:04Z,true,0,1800000,1\r\n")
+                    }
+                }
+                val accounts = historyFixtureAccount(session, disk, raw)
+                val transfer = NativeCatalogRepository { session }.watchHistoryTransfer(accounts::saveWatchHistory)
+                val preview = transfer.prepareImport(file.byteInputStream())
+                assertEquals(20, preview.count)
+                val before = disk.captureCheckpoint(scope).plaintext
+                val attempt = runCatching { transfer.commit(preview) { true } }
+                val after = disk.captureCheckpoint(scope).plaintext
+                val syncError = runCatching { compose() }.exceptionOrNull()
+                assertNull("History commit changed checkpoint = " + (before != after) +
+                    ", complete-account export failed = " + syncError?.message, syncError)
+                assertEquals("Complete account exceeds encrypted budget", attempt.exceptionOrNull()?.message)
+                assertEquals(before, after)
+                assertFalse(session.requiresRecovery())
+                val smaller = file.lineSequence().take(2).joinToString("\r\n", postfix = "\r\n")
+                transfer.commit(transfer.prepareImport(smaller.byteInputStream())) { true }
+                assertNotEquals(before, disk.captureCheckpoint(scope).plaintext)
+                assertEquals(1, transfer.prepareExport(WatchHistoryFile.Format.JSON).count)
+                compose()
+                assertEquals(0, transport.calls)
+            }
+        } finally { directory.deleteRecursively() }
+    }
+
+    // The in-memory Store fixtures exercise local dispatch failures and lifecycle guards alone.
+    // The encrypted-store fixture above exercises the production account writer on real JNI.
+    private fun saveToTestStore(change: NativeHistoryTransfer.Write) {
+        change.session.dispatch(listOf(change.action), change.owner,
+            verifyCandidate = change.verifyCandidate, beforeCommit = change.beforeCommit)
+    }
+
+    @Test fun portableHistoryUsesOneVerifiedCheckpointAndRejectsStalePreviews() {
+        val store = Store()
+        val transport = Transport()
+        val input = "type,metaId,videoId,title,watchedAt,watched,offsetMs,durationMs,timesWatched\r\n" +
+            "series,tt0903747,tt0903747:1:2,Breaking Bad,2020-12-01T02:03:04Z,true,0,2600000,2\r\n" +
+            "movie,tt004,tt004,Film,2020-12-01T02:04:00Z,false,1933,150000,0\r\n"
+        open(store, transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val transfer = repo.watchHistoryTransfer(::saveToTestStore)
+            val saved = store.commits
+            val preview = transfer.prepareImport(input.byteInputStream())
+            assertEquals(2, preview.count)
+            assertEquals(saved, store.commits)
+            assertTrue(runCatching { transfer.commit(preview) { false } }.isFailure)
+            assertEquals(saved, store.commits)
+            store.fail = true
+            assertTrue(runCatching { transfer.commit(preview) { true } }.isFailure)
+            assertEquals(saved, store.commits)
+            assertTrue(session.requiresRecovery())
+        }
+        store.fail = false
+        open(store, transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val transfer = repo.watchHistoryTransfer(::saveToTestStore)
+            val saved = store.commits
+            val preview = transfer.prepareImport(input.byteInputStream())
+            transfer.commit(preview) { true }
+            assertEquals(saved + 1, store.commits)
+            assertEquals(0, transfer.prepareImport(input.byteInputStream()).count)
+            val conflict = input.replace("2020-", "2021-")
+            val retired = transfer.prepareImport(conflict.byteInputStream())
+            val staged = transfer.prepareExport(WatchHistoryFile.Format.CSV)
+            session.dispatch(listOf(JSONObject("""{"type":"add_profile","id":"guest","name":"Guest"}"""),
+                JSONObject("""{"type":"switch_profile","id":"guest"}""")))
+            val after = store.commits
+            val sink = java.io.ByteArrayOutputStream()
+            assertTrue(runCatching { staged.writeTo(sink) { true } }.isFailure)
+            assertEquals(0, sink.size())
+            assertTrue(runCatching { transfer.commit(retired) { true } }.isFailure)
+            assertEquals(0, repo.watchHistoryTransfer(::saveToTestStore).prepareExport(WatchHistoryFile.Format.CSV).count)
+            assertEquals(after, store.commits)
+            session.dispatch(listOf(JSONObject("""{"type":"patch_profile","id":"guest","edits":[{"field":"kids","value":true}]}""")))
+            assertTrue(runCatching { repo.watchHistoryTransfer(::saveToTestStore) }.isFailure)
+            session.dispatch(listOf(JSONObject("""{"type":"switch_profile","id":"owner"}""")))
+            assertTrue(runCatching { transfer.commit(retired) { true } }.isFailure)
+        }
+        open(store, transport).use { restored ->
+            val repo = NativeCatalogRepository { restored }
+            val transfer = repo.watchHistoryTransfer(::saveToTestStore)
+            val exported = transfer.prepareExport(WatchHistoryFile.Format.JSON)
+            val entries = WatchHistoryFile.read(exported.bytes.inputStream()).entries.associateBy { it.videoId }
+            assertEquals(2, entries.size)
+            val sink = java.io.ByteArrayOutputStream()
+            assertTrue(runCatching { exported.writeTo(sink) { false } }.isFailure)
+            assertEquals(0, sink.size())
+            exported.writeTo(sink) { true }
+            assertArrayEquals(exported.bytes, sink.toByteArray())
+            assertEquals(2, entries.getValue("tt0903747:1:2").timesWatched)
+            assertEquals(1933L, entries.getValue("tt004").offsetMs)
+            assertEquals(0, transfer.prepareImport(input.replace("2020-", "2019-").byteInputStream()).count)
+            assertEquals(0, transport.calls)
+        }
+    }
+
+    @Test fun portableHistoryRejectsCrossKeyTypeConflictsBeforeWritingAnyRows() {
+        val header = "type,metaId,videoId,title,watchedAt,watched,offsetMs,durationMs,timesWatched\r\n"
+        val movie = "movie,tt1,tt1,Film,2020-12-01T02:04:00Z,true,0,90000,1\r\n"
+        val series = "series,tt1,tt1:1:1,Show,2020-12-01T02:04:00Z,true,0,40000,1\r\n"
+        val unrelated = movie.replace("tt1", "tt5")
+        for ((local, conflict) in listOf(movie to series, series to movie)) {
+            val store = Store()
+            open(store, Transport()).use { session ->
+                val transfer = NativeCatalogRepository { session }.watchHistoryTransfer(::saveToTestStore)
+                transfer.commit(transfer.prepareImport((header + local).byteInputStream())) { true }
+                val before = store.value
+                val count = store.commits
+                val file = header + unrelated + conflict.replace("2020-", "2021-")
+                assertThrows(IllegalArgumentException::class.java) { transfer.prepareImport(file.byteInputStream()) }
+                assertEquals(count, store.commits)
+                assertEquals(before, store.value)
+                assertEquals(1, transfer.prepareExport(WatchHistoryFile.Format.JSON).count)
+                if (local == series) {
+                    val compatible = header + series.replace("tt1:1:1", "tt1:1:2")
+                    transfer.commit(transfer.prepareImport(compatible.byteInputStream())) { true }
+                    assertEquals(2, transfer.prepareExport(WatchHistoryFile.Format.CSV).count)
+                }
+            }
+        }
+    }
+
+    @Test fun portableHistoryChecksUnsavedContextsEvenAfterDismissal() {
+        val store = Store()
+        open(store, Transport()).use { session ->
+            session.dispatch(listOf(JSONObject("""{"type":"merge_watch_document","profileId":"owner",
+                "log":{"tt9:1:1":{"resume_ms":120,"resume_at":1500000000,"removed_at":1500000010}},
+                "contexts":{"tt9:1:1":{"metaId":"tt9","videoId":"tt9:1:1","type":"series",
+                "durationMs":120000,"updatedAt":1500000000}}}""")))
+            val transfer = NativeCatalogRepository { session }.watchHistoryTransfer(::saveToTestStore)
+            assertEquals(0, transfer.prepareExport(WatchHistoryFile.Format.CSV).count)
+            val file = "type,metaId,videoId,title,watchedAt,watched,offsetMs,durationMs,timesWatched\r\n" +
+                "movie,tt9,tt9,Film,2020-12-01T02:04:00Z,true,0,90000,1\r\n"
+            val before = store.commits
+            assertThrows(IllegalArgumentException::class.java) { transfer.prepareImport(file.byteInputStream()) }
+            assertEquals(before, store.commits)
+        }
+    }
+
+    @Test fun portableHistoryPreservesLocalArtworkAndKnownDurationWithoutExportingThePoster() {
+        open(Store(), Transport()).use { session ->
+            val poster = "https://art.invalid/synthetic.png"
+            session.dispatch(listOf(JSONObject("""{"type":"merge_watch_document","profileId":"owner",
+                "log":{"tt007":{"resume_ms":120,"resume_at":1500000000}},
+                "contexts":{"tt007":{"metaId":"tt007","name":"Film","poster":"$poster",
+                "type":"movie","durationMs":120000,"updatedAt":1500000000}}}""")))
+            val file = "type,metaId,videoId,title,watchedAt,watched,offsetMs,durationMs,timesWatched\r\n" +
+                "movie,tt007,tt007,tt007,2020-12-01T02:04:00Z,false,1933,0,0\r\n"
+            val transfer = NativeCatalogRepository { session }.watchHistoryTransfer(::saveToTestStore)
+            transfer.commit(transfer.prepareImport(file.byteInputStream())) { true }
+            val context = session.read().state.getJSONObject("libraries").getJSONObject("owner")
+                .getJSONObject("watchContexts").getJSONObject("tt007")
+            assertEquals(poster, context.optString("poster"))
+            assertEquals("Film", context.getString("name"))
+            assertEquals(120000L, context.getLong("durationMs"))
+            val exported = transfer.prepareExport(WatchHistoryFile.Format.JSON)
+            assertFalse(exported.bytes.decodeToString().contains("art.invalid"))
+            assertEquals(1933L, WatchHistoryFile.read(exported.bytes.inputStream()).entries.single().offsetMs)
+        }
+    }
+
+    @Test fun portableHistorySharedExamplesSurviveNativeCommitAndReopen() {
+        val directory = listOf(".", "..", "../..").map { java.io.File(it, "tests/fixtures/portable-history") }
+            .first { it.isDirectory }
+        val expected = java.io.File(directory, "shared-expected.json").inputStream().use {
+            WatchHistoryFile.read(it).entries.associateBy { entry -> entry.videoId }
+        }
+        val store = Store()
+        open(store, Transport()).use { session ->
+            val transfer = NativeCatalogRepository { session }.watchHistoryTransfer(::saveToTestStore)
+            val preview = java.io.File(directory, "shared-valid.csv").inputStream().use { transfer.prepareImport(it) }
+            assertEquals(5, preview.count)
+            assertEquals(1, preview.skipped)
+            transfer.commit(preview) { true }
+        }
+        open(store, Transport()).use { session ->
+            val transfer = NativeCatalogRepository { session }.watchHistoryTransfer(::saveToTestStore)
+            val result = transfer.prepareExport(WatchHistoryFile.Format.JSON)
+            assertEquals(0, result.skipped)
+            val restored = WatchHistoryFile.read(result.bytes.inputStream()).entries.associateBy { it.videoId }
+            assertEquals(expected.keys, restored.keys)
+            expected.forEach { (id, entry) -> assertEquals(id, entry, restored[id]) }
+        }
+    }
+
+    @Test fun portableHistoryRoundTripsOlderPartialEpisodesOutsideTheContinueWatchingRail() {
+        val file = "type,metaId,videoId,title,watchedAt,watched,offsetMs,durationMs,timesWatched\r\n" +
+            "series,tt20,tt20:1:1,Space,2020-12-01T02:03:04Z,false,1299,1200000,0\r\n" +
+            "series,tt20,tt20:1:2,Space,2020-12-01T02:04:04Z,false,2701,1500000,0\r\n"
+        val original = WatchHistoryFile.read(file.byteInputStream()).entries.associateBy { it.videoId }
+        open(Store(), Transport()).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val from = repo.watchHistoryTransfer(::saveToTestStore)
+            from.commit(from.prepareImport(file.byteInputStream())) { true }
+            val playback = session.resolve(JSONObject("""{"kind":"profile_playback","profileId":"owner"}"""))
+            assertEquals(1, playback.getJSONArray("continueWatching").length())
+            assertEquals(1299L, playback.getJSONObject("resumeById").getJSONObject("tt20:1:1").getLong("offsetMs"))
+            val exported = from.prepareExport(WatchHistoryFile.Format.JSON)
+            assertEquals(2, exported.count)
+            assertEquals(0, exported.skipped)
+            assertEquals(original, WatchHistoryFile.read(exported.bytes.inputStream()).entries.associateBy { it.videoId })
+
+            session.dispatch(listOf(JSONObject("""{"type":"add_profile","id":"guest","name":"Guest"}"""),
+                JSONObject("""{"type":"switch_profile","id":"guest"}""")))
+            val to = repo.watchHistoryTransfer(::saveToTestStore)
+            assertEquals(0, to.prepareExport(WatchHistoryFile.Format.JSON).count)
+            val preview = to.prepareImport(exported.bytes.inputStream())
+            assertEquals(2, preview.count)
+            assertEquals(0, preview.completed)
+            to.commit(preview) { true }
+            val csv = to.prepareExport(WatchHistoryFile.Format.CSV)
+            assertEquals(0, csv.skipped)
+            assertEquals(original, WatchHistoryFile.read(csv.bytes.inputStream()).entries.associateBy { it.videoId })
+            assertEquals(0, to.prepareImport(file.byteInputStream()).count)
+        }
+    }
+
+    @Test fun portableHistoryRechecksTheMountAndLocalPlaybackImmediatelyBeforeWrite() {
+        val store = Store()
+        val input = "type,metaId,videoId,title,watchedAt,watched,offsetMs,durationMs,timesWatched\r\n" +
+            "movie,tt006,tt006,Film,2020-12-01T02:04:00Z,false,1933,150000,0\r\n"
+        open(store, Transport()).use { session ->
+            var mounted = true
+            val transfer = NativeCatalogRepository { check(mounted); session }.watchHistoryTransfer(::saveToTestStore)
+            val preview = transfer.prepareImport(input.byteInputStream())
+            val saved = store.commits
+            var validations = 0
+            assertTrue(runCatching { transfer.commit(preview) { ++validations < 3 } }.isFailure)
+            assertEquals(3, validations)
+            assertEquals(saved, store.commits)
+            mounted = false
+            assertTrue(runCatching { transfer.commit(preview) { true } }.isFailure)
+            assertTrue(runCatching { transfer.prepareExport(WatchHistoryFile.Format.JSON) }.isFailure)
+            mounted = true
+            session.dispatch(listOf(JSONObject("""{"type":"report_progress","metaId":"tt006","name":"Film","positionMs":32000,"durationMs":150000}""")))
+            val afterPlay = store.commits
+            assertTrue(runCatching { transfer.commit(preview) { true } }.isFailure)
+            assertEquals(0, transfer.prepareImport(input.byteInputStream()).count)
+            assertEquals(afterPlay, store.commits)
+            val exported = transfer.prepareExport(WatchHistoryFile.Format.JSON)
+            val row = WatchHistoryFile.read(exported.bytes.inputStream()).entries.single()
+            assertEquals(32000L, row.offsetMs)
+            assertFalse(row.watched)
+        }
+    }
+
     @Test fun `saved poster keys follow live typed membership and retire on profile or parental change`() = runBlocking {
         val store = Store(); val transport = Transport()
         open(store, transport).use { session ->
@@ -371,6 +639,42 @@ class NativeRepositoryMutationJniTest {
                 val profiles = session.read().state.getJSONObject("roster").getJSONObject("profiles")
                 for (id in listOf("owner", "guest")) assertEquals(0, profiles.getJSONObject(id).getJSONObject("settings").getJSONArray("disabledAddons").length())
             }
+        }
+    }
+
+    @Test fun `reorder needs the displayed revision and a complete permutation of installed rows`() = runBlocking {
+        val store = Store(); val transport = Transport()
+        open(store, transport).use { session ->
+            install(session, "https://first.invalid/manifest.json"); install(session)
+            val repository = NativeCatalogRepository { session }
+            val original = repository.addonManagementSnapshot().getOrThrow()
+            val urls = original.addons.map { it.transportUrl }
+            val before = store.commits
+            assertTrue(repository.reorderInstalledAddons(original, urls.drop(1)).isFailure)
+            assertTrue(repository.reorderInstalledAddons(original, List(urls.size) { urls.first() }).isFailure)
+            assertTrue(repository.reorderInstalledAddons(original, urls.dropLast(1) + "https://other.invalid").isFailure)
+            assertTrue(NativeCatalogRepository { session }.reorderInstalledAddons(original, urls.reversed()).isFailure)
+            assertEquals(before, store.commits)
+            repository.reorderInstalledAddons(original, urls.reversed()).getOrThrow()
+            assertEquals(urls.reversed(), repository.addonManagementSnapshot().getOrThrow().addons.map { it.transportUrl })
+            assertTrue(repository.reorderInstalledAddons(original, urls).isFailure)
+            repository.reorderInstalledAddons(repository.addonManagementSnapshot().getOrThrow(), urls).getOrThrow()
+            session.dispatch(listOf(JSONObject("""{"type":"add_profile","id":"guest","name":"Guest"}"""),
+                JSONObject("""{"type":"switch_profile","id":"guest"}""")))
+            val shared = repository.addonManagementSnapshot().getOrThrow()
+            assertEquals(urls, shared.addons.map { it.transportUrl })
+            repository.reorderInstalledAddons(shared, urls.reversed()).getOrThrow()
+            val next = repository.addonManagementSnapshot().getOrThrow()
+            assertEquals(urls.reversed(), next.addons.map { it.transportUrl })
+            repository.reorderInstalledAddons(next, urls).getOrThrow()
+            assertEquals(urls, repository.addonManagementSnapshot().getOrThrow().addons.map { it.transportUrl })
+            session.dispatch(listOf(JSONObject("""{"type":"switch_profile","id":"owner"}""")))
+            val current = repository.addonManagementSnapshot().getOrThrow()
+            install(session, "https://new.invalid/manifest.json")
+            val after = store.commits
+            assertTrue(repository.reorderInstalledAddons(current, urls).isFailure)
+            assertEquals(after, store.commits)
+            assertEquals(urls.size + 1, repository.addonManagementSnapshot().getOrThrow().addons.size)
         }
     }
 

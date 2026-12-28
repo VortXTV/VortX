@@ -195,12 +195,16 @@ class ProviderCircuitBreaker internal constructor(
         fun retryAfterMillis(headerValue: String?, nowMs: Long = System.currentTimeMillis()): Long? {
             val value = headerValue?.trim().orEmpty()
             if (value.isEmpty()) return null
-            value.toLongOrNull()?.let { seconds -> if (seconds >= 0) return seconds * 1000L }
+            value.toLongOrNull()?.let { seconds ->
+                // Bound seconds first so a large positive delay cannot wrap into the past.
+                if (seconds >= 0) return minOf(seconds, MAX_COOLDOWN_MS / 1_000L) * 1_000L
+            }
             val date = runCatching {
                 java.time.ZonedDateTime.parse(value, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
             }.getOrNull() ?: return null
-            val deltaMs = date.toInstant().toEpochMilli() - nowMs
-            return if (deltaMs > 0) deltaMs else 0L
+            val untilMs = date.toInstant().toEpochMilli()
+            if (untilMs <= nowMs) return 0L
+            return (untilMs - nowMs).takeIf { it in 1L..MAX_COOLDOWN_MS } ?: MAX_COOLDOWN_MS
         }
     }
 }

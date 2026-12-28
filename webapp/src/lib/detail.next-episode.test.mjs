@@ -12,15 +12,15 @@ import { createFakeDom } from "./fixtures/fakeDom.mjs";
 const mocks = {
   "../lib/addon": `export const fetchMeta=(a,t,id)=>globalThis.detailFixture.meta(id);
     export const fetchStreams=(a,t,id,listing)=>globalThis.detailFixture.fetchStreams(id,listing);
-    export const fetchSimilar=async()=>[]; export const fetchSubtitles=async()=>[];`,
-  "../lib/player": `export const play=async(url,title,options)=>{globalThis.detailFixture.token++;globalThis.detailFixture.played.push({url,title,options});};
+    export const fetchSimilar=async()=>[]; export const fetchSubtitles=async(...args)=>globalThis.detailFixture.subtitles?.(...args)??[];`,
+  "../lib/player": `export const play=async(url,title,options)=>{const f=globalThis.detailFixture;f.token++;f.open=true;f.played.push({url,title,options});f.onPlay?.();};
     export const currentPlayToken=()=>globalThis.detailFixture.token; export const setSkipSegments=()=>{globalThis.detailFixture.skipDeliveries++;};
-    export const close=()=>{globalThis.detailFixture.token++;globalThis.detailFixture.closed+=1;}; export const isPlayerOpen=()=>false;`,
+    export const close=()=>{const f=globalThis.detailFixture;f.token++;f.closed+=1;f.open=false;}; export const isPlayerOpen=()=>!!globalThis.detailFixture?.open;`,
   "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
-  "../lib/store": `export const installedUrls=()=>[];
+  "../lib/store": `export const installedUrls=()=>globalThis.detailFixture?.installed ?? [];
     export const captureProgressAdmission=()=>{const scope=globalThis.detailFixture.account;return ()=>scope===globalThis.detailFixture.account};
-    export const cwPosition=()=>0; export const cwProgress=()=>0; export const cwResumeId=()=>null;
+    export const cwPosition=()=>0; export const cwProgressForEpisodes=ids=>ids.map(()=>0); export const cwResumeId=()=>null;
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
@@ -30,7 +30,7 @@ const mocks = {
     export const updateSettings=(patch)=>{globalThis.detailSettings={...(globalThis.detailSettings??{}),...patch};};`,
   "../lib/trailer": `export const resolveBackendTrailer=async()=>null; export const userTrailerLang=()=>"en";`,
   "../lib/skip": `export const fetchSkipSegments=async(...args)=>{
-      const f=globalThis.detailFixture; f.skipRequests.push(args); return f.pendingTiming?.promise??[];
+      const f=globalThis.detailFixture; f.skipRequests.push(args.slice(0,3)); return f.pendingTiming?.promise??[];
     };`,
   "./board": `export const posterCard=()=>"";`,
 };
@@ -109,6 +109,66 @@ const HELD_NOTE = "A matching source could not be verified, so playback did not 
 function statusRegion() {
   return dom.document.body.children.find((node) => node.getAttribute("role") === "status" && node.getAttribute("aria-live") === "polite") ?? null;
 }
+
+test("Watch skips NZB-only results and explains a stalled movie separately from next-episode matching", async () => {
+  const source = row("film", "Usenet 1080p WEB-DL");
+  const archive = { name: "Usenet 2160p", nzbUrl: "https://index.invalid/film.nzb" };
+  const f = fixture(() => [addon("a", archive, source)]);
+  f.meta = async id => ({ id, type: "movie", name: "Harbour" });
+  const host = newHost();
+  const message = "This source stopped loading. Pick another below or refresh sources.";
+  try {
+    await openDetail(host, [], "movie", "tt9"); await flush();
+    await action("play-best");
+    assert.equal(f.played.length, 1);
+    assert.equal(f.played[0].url, source.url);
+    assert.deepEqual(f.played[0].options.fallbacks, [source.url]);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      f.played[0].options.continuity.choose("stall");
+      assert.equal(f.closed, 1);
+      assert.ok(host.innerHTML.includes(message));
+      assert.ok(!host.innerHTML.includes(HELD_NOTE));
+      assert.match(host.innerHTML, /data-action="refresh-sources"/);
+      assert.equal(dom.document.activeElement, host.querySelector('[data-action="play-stream"]'));
+      mock.timers.tick(100);
+      assert.equal(statusRegion().textContent, message);
+    } finally {
+      mock.timers.reset();
+    }
+    await action("refresh-sources"); await flush();
+    assert.equal(f.calls("tt9"), 2);
+    assert.ok(!host.innerHTML.includes(message));
+    assert.equal(statusRegion().textContent, "");
+    assert.equal(f.played.length, 1);
+  } finally {
+    closeDetail();
+  }
+});
+
+test("a queued source warning expires with its title or profile", async () => {
+  for (const change of ["title", "account"]) {
+    const f = fixture(id => [addon("a", row(id, "Usenet 1080p WEB-DL"))]);
+    try {
+      await watchEpisode(newHost(), 1);
+      mock.timers.enable({ apis: ["setTimeout"] });
+      try {
+        f.played[0].options.continuity.choose("stall");
+        const pending = statusRegion();
+        assert.ok(pending);
+        if (change === "title") await openDetail(newHost(), [], "series", series.id);
+        else f.account++;
+        mock.timers.tick(100);
+        assert.equal(pending.textContent, "", change);
+        assert.equal(statusRegion()?.textContent ?? "", "");
+      } finally {
+        mock.timers.reset();
+      }
+    } finally {
+      closeDetail();
+    }
+  }
+});
 
 /** The player reports a source's first frame, with its decoded picture. */
 function firstFrame(f, at, width, height) {
@@ -278,6 +338,96 @@ test("after a long pause a stale prepare and an empty cold lookup get one fresh 
     assert.equal(f.calls(next), 3);
     assert.deepEqual(f.refreshes, [next]);
     assert.equal(f.played.length, 2);
+    assert.equal(f.played[1].url, row(next, "A 1080p WEB-DL").url);
+  } finally { closeDetail(); }
+});
+
+test("explicit audio and a season pack select the exact episode across warm and cold handoffs", async () => {
+  for (const warm of [true, false]) {
+    const f = fixture(id => {
+      const member = "Harbour.S01E0" + id.slice(-1) + ".2160p.WEB-DL.mkv";
+      const offer = row(id, "A 2160p WEB-DL", {
+        behaviorHints: { bingeGroup: "edition", filename: member },
+        description: ["Audio: ENG", "Harbour.S01E01-E10", member].join("\n"),
+      });
+      return [addon("a", offer)];
+    });
+    try {
+      await watchEpisode(newHost(), 1);
+      firstFrame(f, 0, 3840, 2160);
+      const start = f.played[0].options;
+      if (warm) {
+        start.onPrepareNextEpisode();
+        const candidate = await start.onPreloadNextEpisode();
+        assert.equal(candidate?.episodeId, "tt7:1:2");
+        assert.equal(candidate.current(), true);
+      }
+      start.onNextEpisode(); await flush(); await flush();
+      assert.deepEqual(f.refreshes, []);
+      assert.equal(f.calls("tt7:1:2"), 1);
+      assert.equal(f.played.length, 2);
+      assert.equal(f.played[1].url, row("tt7:1:2", "A 2160p WEB-DL").url);
+    } finally { closeDetail(); }
+  }
+});
+
+test("a newly recognised track on episode one never authorises episode three in the second slot", async () => {
+  const f = fixture(id => {
+    const member = id.endsWith(":1") ? "Harbour.S01E01.2160p.mkv" : "Harbour.S01E03.2160p.mkv";
+    const name = id.endsWith(":1") ? "A 2160p" : "A 2160p English";
+    return [addon("a", row(id, name, { behaviorHints: { bingeGroup: "edition", filename: member },
+      description: ["Audio: ENG", "Harbour.S01E01-E10", member].join("\n") }))];
+  });
+  try {
+    const host = newHost();
+    await watchEpisode(host, 1);
+    firstFrame(f, 0, 3840, 2160);
+    const start = f.played[0].options;
+    assert.equal(await start.onPreloadNextEpisode(), null);
+    start.onNextEpisode(); await flush(); await flush();
+    assert.deepEqual(f.refreshes, ["tt7:1:2"]);
+    assert.equal(f.played.length, 1);
+    assert.match(host.innerHTML, /Episode 2/);
+  } finally { closeDetail(); }
+});
+
+test("no match then empty recovery leaves Refresh focused on the incoming episode, without autoplaying again", async () => {
+  const next = "tt7:1:2";
+  const message = "No playable source for the next episode. Refresh sources to try again.";
+  let reads = 0;
+  const f = fixture(id => {
+    if (id === next && ++reads === 1) {
+      return [addon("a", ...Array.from({ length: 62 }, (_, i) => row(id, `A 720p WEB-DL ${i}`)))];
+    }
+    if (id === next && reads === 2) return [];
+    return [addon("a", row(id, "A 1080p WEB-DL"))];
+  });
+  const host = newHost();
+  try {
+    await watchEpisode(host, 1);
+    firstFrame(f, 0, 1920, 1080);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      f.played[0].options.onNextEpisode(); await flush(); await flush();
+      assert.deepEqual(f.refreshes, [next]);
+      assert.equal(f.played.length, 1);
+      assert.equal(f.closed, 1);
+      assert.match(host.innerHTML, /Episode 2/);
+      assert.doesNotMatch(host.innerHTML, /720p/);
+      const refresh = host.querySelector('[data-action="refresh-sources"]');
+      assert.ok(refresh);
+      assert.equal(dom.document.activeElement === refresh, true, "Refresh should receive focus");
+      assert.ok(host.innerHTML.includes(message));
+      mock.timers.tick(100);
+      assert.equal(statusRegion()?.textContent, message);
+    } finally { mock.timers.reset(); }
+    await action("refresh-sources"); await flush();
+    assert.deepEqual(f.refreshes, [next, next]);
+    assert.equal(f.calls(next), 3);
+    assert.equal(f.played.length, 1, "a manual refresh only lists sources");
+    assert.ok(!host.innerHTML.includes(message));
+    assert.equal(statusRegion()?.textContent ?? "", "");
+    await action("play-best"); await flush();
     assert.equal(f.played[1].url, row(next, "A 1080p WEB-DL").url);
   } finally { closeDetail(); }
 });
@@ -608,6 +758,42 @@ for (const change of ["account", "audio", "metered"]) {
     }
   });
 }
+
+test("Next waits for the adjacent release in UTC without skipping it or blocking manual selection", async t => {
+  const now = Date.parse("2027-02-03T00:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  for (const released of ["2027-02-04", "2027-02-02T19:00:00.500-05:00", "2027-02-03T05:30:01+05:30",
+    "2026-02-29", "TBA", "2027-02-03T00:00:00", "2027-02-03T00:00:00Z trailing",
+    42, false, { date: "2020-01-01" }, ["2020-01-01"]]) {
+    const f = fixture(id => [addon("a", proved(id))]);
+    const [one, two, three] = series.videos;
+    f.meta = async () => ({ ...series, videos: [one, { ...two, released }, three] });
+    const host = newHost();
+    await watchEpisode(host, 1);
+    firstFrame(f, 0, 1920, 1080);
+    const options = f.played[0].options;
+    assert.equal(options.onPrepareNextEpisode, undefined, JSON.stringify(released));
+    assert.equal(options.onPreloadNextEpisode, undefined, JSON.stringify(released));
+    options.onNextEpisode();
+    await flush();
+    assert.equal(f.played.length, 1);
+    assert.equal(f.calls(two.id) + f.calls(three.id), 0);
+    await action("open-episode", { videoId: two.id }); await flush();
+    assert.equal(f.calls(two.id), 1);
+    closeDetail();
+  }
+  for (const released of [undefined, null, "", "2027-02-03", "2027-02-02T19:00:00-05:00", "2027-02-03T05:30:00+05:30"]) {
+    const f = fixture(id => [addon("a", proved(id))]);
+    const [one, two] = series.videos;
+    f.meta = async () => ({ ...series, videos: [one, { ...two, released }] });
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 1920, 1080);
+    f.played[0].options.onPrepareNextEpisode();
+    await flush();
+    assert.equal(f.calls(two.id), 1);
+    closeDetail();
+  }
+});
 
 for (const ambiguous of ["missing-season", "duplicate", "gap"]) {
   test("ambiguous episode metadata opens the episode list without a guessed play: " + ambiguous, async () => {
@@ -975,7 +1161,92 @@ test("Detail vetoes animation upscaling from original range evidence without cha
   }
 });
 
-test("timings belong to the mounted episode and cannot follow a changed viewer", async () => {
+test("direct and HLS playback start before subtitle discovery, with one listing shared across mirrors", async t => {
+  t.after(closeDetail);
+  for (const extension of ["mp4", "m3u8"]) {
+    const file = id => ({ ...proved(id, "1080p English cached"), infoHash: "a".repeat(40), fileIdx: 2,
+      url: `https://media.invalid/${id}.${extension}` });
+    const f = fixture(() => [addon("a", file("first"), file("mirror"))]);
+    const events = [], pending = deferred();
+    f.onPlay = () => events.push("play");
+    f.subtitles = (_addons, type, id) => { events.push([type, id]); return pending.promise; };
+    await openDetail(newHost(), [], "series", series.id);
+    await action("open-episode", { videoId: "tt7:1:1" });
+    const started = action("play-best");
+    assert.deepEqual(events, ["play"], "the click enters the media sink first");
+    await started;
+    assert.deepEqual(events, ["play", ["series", "tt7:1:1"]]);
+    const { options } = f.played[0];
+    assert.equal(options.fallbacks.length, 2);
+    const tracks = [{ id: "one", lang: "en", url: "https://subs.invalid/one.vtt" }];
+    pending.resolve(tracks);
+    for (const _url of options.fallbacks) assert.equal(await options.subtitles, tracks);
+    assert.equal(events.length, 2);
+    closeDetail();
+  }
+});
+
+test("a retired play settles its subtitle listing without sending the episode to an add-on", async t => {
+  t.after(closeDetail);
+  for (const change of ["account", "title", "close", "replacement", "nested play"]) {
+    const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+    const requests = [];
+    f.subtitles = (_addons, _type, id) => { requests.push(id); return []; };
+    await openDetail(newHost(), [], "series", series.id);
+    await action("open-episode", { videoId: "tt7:1:1" });
+    if (change === "account") f.onPlay = () => f.account++;
+    if (change === "title") f.onPlay = closeDetail;
+    if (change === "nested play") f.onPlay = () => f.token++;
+    const started = action("play-best");
+    if (change === "close") closePlayer();
+    if (change === "replacement") f.token++;
+    await started;
+    assert.deepEqual(await f.played[0].options.subtitles, []);
+    assert.deepEqual(requests, [], change);
+    closeDetail();
+  }
+});
+
+test("subtitle discovery rechecks the installed providers after the movie starts", async t => {
+  const transportUrl = "https://provider.invalid/manifest.json";
+  const installed = { transportUrl, manifest: { name: "Fixture", id: "fixture", resources: ["stream", "subtitles"] } };
+  const f = fixture(id => [addon(transportUrl, row(id, "Film 1080p"))]);
+  f.meta = async id => ({ type: "movie", name: "Film", id });
+  f.installed = [transportUrl];
+  localStorage.setItem("vortx.web.addons.v1", JSON.stringify(f.installed));
+  t.after(() => { closeDetail(); localStorage.removeItem("vortx.web.addons.v1"); });
+  const requests = [];
+  f.subtitles = (providers, type, id) => { requests.push([providers, type, id]); return []; };
+  await openDetail(newHost(), [installed], "movie", "tt8"); await flush();
+  await action("play-best");
+  assert.deepEqual(requests, [[[installed], "movie", "tt8"]]);
+  const started = action("play-best");
+  f.installed = [];
+  await started;
+  assert.equal(f.played.length, 2);
+  assert.deepEqual(await f.played[1].options.subtitles, []);
+  assert.equal(requests.length, 1);
+});
+
+test("declining online timings or changing viewer synchronously inside Play prevents a lookup", async t => {
+  t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+  for (const change of ["disabled", "owner", "permission"]) {
+    globalThis.detailSettings = { onlineSkipSuggestions: change !== "disabled" };
+    const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+    if (change === "owner") f.onPlay = () => f.account++;
+    if (change === "permission") f.onPlay = () => { globalThis.detailSettings.onlineSkipSuggestions = false; };
+    await watchEpisode(newHost(), 1);
+    assert.equal(f.played.length, 1);
+    assert.deepEqual(f.skipRequests, []);
+    if (change === "disabled") assert.equal(f.played[0].options.skipTimingPending, false);
+    if (change === "permission") assert.equal(f.skipDeliveries, 1, "empty timings release pending chapter protection");
+    closeDetail();
+  }
+});
+
+test("timings belong to the mounted episode and cannot follow a changed viewer", async t => {
+  globalThis.detailSettings = { onlineSkipSuggestions: true };
+  t.after(() => { globalThis.detailSettings = {}; });
   const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
   f.pendingTiming = deferred();
   await watchEpisode(newHost(), 1);
@@ -987,7 +1258,9 @@ test("timings belong to the mounted episode and cannot follow a changed viewer",
   closeDetail();
 });
 
-test("partial episode coordinates cannot borrow a film or a neighbouring episode timing", async () => {
+test("partial episode coordinates cannot borrow a film or a neighbouring episode timing", async t => {
+  globalThis.detailSettings = { onlineSkipSuggestions: true };
+  t.after(() => { globalThis.detailSettings = {}; });
   const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
   f.meta = async () => ({ ...series, videos: [{ ...series.videos[0], episode: undefined }] });
   await watchEpisode(newHost(), 1);

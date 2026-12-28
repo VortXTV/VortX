@@ -380,6 +380,34 @@ enum OwnerHistorySwiftLiveABICases {
         }
         try coldStore.requireCurrentOwnerHistory(keyedAfter, scope: scope)
 
+        // A file import uses the retained full account as well. The title comes from
+        // the file, while profile identity and change authority come from this session.
+        let importCSV = """
+        type,metaId,videoId,title,watchedAt,watched,offsetMs,durationMs,timesWatched
+        movie,tt129,tt129,Local archive,2024-03-03T12:03:04Z,true,0,97000,1
+        """
+        let file = try PortableWatchHistory.read(Data(importCSV.utf8), as: .csv)
+        let document = try JSONDecoder().decode(VortxJSON.self, from: file.document())
+        let merge = try JSONEncoder().encode(VortxJSON.object([
+            "type": .string("merge_watch_document"), "profileId": .string(owner.uuidString),
+            "log": document["log"]!, "contexts": document["contexts"]!
+        ]))
+        let (importRead, importCapture) = try capture(cold)
+        _ = try running(importRead) {
+            try cold.dispatch([merge], nowUnixSeconds: 2_000_000_005,
+                              capture: importCapture, transaction: currentTransaction)
+        }
+        let (_, importedRead) = try capture(cold)
+        check(try playback(importedRead)["watchedTitles"]?["tt129"] != nil)
+        guard let imported = try coldStore.readOwnerHistory(scope: scope),
+              let importedBase = imported.ownerHistoryAccountBase else { preconditionFailure("missing history file ACK") }
+        let importedAccount = try OwnerHistoryAccountExport(completeAccountPlaintext: importedBase)
+        check(importedAccount.raw("unknownAccount") == unknown)
+        check(importedAccount.raw(OwnerHistoryAccountExport.archiveKey) == carrier)
+        check(imported.ownerHistoryLocal == local && imported.hostPreferences == host)
+        try canonicalizer.validate(snapshot: imported.snapshot, journal: journal, scope: scope, authority: lifetime)
+        _ = try importedAccount.cloudPlaintext(writeV2: true)
+
         // Real witness rejects changed confirmed provider bytes AND an intervening observed
         // envelope. These are not constant-success authorities; neither failure may write disk.
         providerBytes.replace(providerText + " ")
@@ -390,7 +418,7 @@ enum OwnerHistorySwiftLiveABICases {
                     capture: driftCapture, transaction: ordinaryTransaction)
             }
         }
-        try coldStore.requireCurrentOwnerHistory(keyedAfter, scope: scope)
+        try coldStore.requireCurrentOwnerHistory(imported, scope: scope)
         providerBytes.replace(providerText)
         observation.observe()
         let (observedRead, observedCapture) = try capture(cold)
@@ -400,11 +428,11 @@ enum OwnerHistorySwiftLiveABICases {
                     capture: observedCapture, transaction: ordinaryTransaction)
             }
         }
-        try coldStore.requireCurrentOwnerHistory(keyedAfter, scope: scope)
+        try coldStore.requireCurrentOwnerHistory(imported, scope: scope)
         let (_, revokedCapture) = try capture(cold)
         lifetime.revoke()
         rejects { _ = try cold.read(kind: "view", capture: revokedCapture) }
-        try coldStore.requireCurrentOwnerHistory(keyedAfter, scope: scope)
+        try coldStore.requireCurrentOwnerHistory(imported, scope: scope)
         check(cold.close())
         let calls = abi.counts()
         check(calls.opens == 2 && calls.forks >= 3 && calls.live.isEmpty && calls.frees >= 4)

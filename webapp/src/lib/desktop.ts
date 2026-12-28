@@ -158,7 +158,7 @@ function torrentIntent(stream: Stream): TorrentIntent | null {
   const hash = stream.infoHash;
   // Keep this shell boundary standalone. An empty volume list still declares an archive.
   if (["rarUrls", "zipUrls", "7zipUrls", "tgzUrls", "tarUrls"].some(key => Object.prototype.hasOwnProperty.call(stream, key))) return null;
-  if (stream.url || stream.ytId || stream.externalUrl || !currentServer() ||
+  if (stream.url || stream.ytId || stream.externalUrl ||
       typeof hash !== "string" || !INFO_HASH.test(hash.toLowerCase())) return null;
   const sources = stream.sources;
   return { infoHash: hash.toLowerCase(), sources: Array.isArray(sources) ? sources.slice() : undefined };
@@ -166,6 +166,10 @@ function torrentIntent(stream: Stream): TorrentIntent | null {
 
 /** An unindexed movie can be checked from Detail. It is never itself a playable file. */
 export function torrentFile(stream: Stream): TorrentFile | null {
+  return currentServer() ? indexedTorrent(stream) : null;
+}
+
+function indexedTorrent(stream: Stream): TorrentFile | null {
   const intent = torrentIntent(stream);
   const index = Object.prototype.hasOwnProperty.call(stream, "fileIdx") ? stream.fileIdx : undefined;
   return intent && typeof index === "number" && Number.isInteger(index) && index >= 0 && index <= MAX_FILE_INDEX
@@ -311,18 +315,25 @@ function episodeName(path: string, season: number, episode: number): "match" | "
   return confirmed ? "match" : "choose";
 }
 
-export async function checkEpisodeFile(file: TorrentFile, video: Video, signal: AbortSignal,
-  declaredName?: string, title?: string): Promise<CheckedTorrentFile | null> {
-  const owner = currentServer();
-  const exact = torrentFile(file);
+function episodeDeclaration(stream: Stream, video: Video, declaredName?: string, title?: string) {
+  const exact = indexedTorrent(stream);
   const { id, season, episode } = video;
-  if (!owner || !exact || exact.fileIdx >= MAX_PACK_FILES || !id ||
+  if (!exact || exact.fileIdx >= MAX_PACK_FILES || !id ||
       typeof season !== "number" || !Number.isSafeInteger(season) || season < 0 ||
       typeof episode !== "number" || !Number.isSafeInteger(episode) || episode < 1) return null;
   if (declaredName !== undefined && (typeof declaredName !== "string" || declaredName.length > 4096 ||
       !episodeName(declaredName.replace(/\\/g, "/"), season, episode))) return null;
   const label = mediaLabel(title);
   if (label && !episodeName(label, season, episode)) return null;
+  return { exact, id, season, episode, label };
+}
+
+export async function checkEpisodeFile(file: TorrentFile, video: Video, signal: AbortSignal,
+  declaredName?: string, title?: string): Promise<CheckedTorrentFile | null> {
+  const owner = currentServer();
+  const declaration = owner && episodeDeclaration(file, video, declaredName, title);
+  if (!owner || !declaration) return null;
+  const { exact, id, season, episode, label } = declaration;
   const { infoHash, fileIdx } = exact;
   const files = await checkedFiles(owner, exact, signal);
   if (!files || signal.aborted || owner !== currentServer()) return null;
@@ -356,19 +367,33 @@ function movieHeights(text: string, display = false): string[] {
   return heights;
 }
 
-/** Indexed movie rows can select an explicit extra, but never a sample or a sibling. */
-export async function checkMovieFiles(stream: Stream, movie: TorrentItem, signal: AbortSignal): Promise<CheckedTorrentFile[]> {
-  const owner = currentServer(), indexed = "fileIdx" in stream, id = movie.id;
-  const exact = indexed ? torrentFile(stream) : null;
+function movieDeclaration(stream: Stream, movie: TorrentItem) {
+  const indexed = "fileIdx" in stream, id = movie.id;
+  const exact = indexed ? indexedTorrent(stream) : null;
   const intent = indexed ? exact : torrentIntent(stream);
-  if (!owner || !intent || (exact && exact.fileIdx >= MAX_PACK_FILES) ||
+  if (!intent || (exact && exact.fileIdx >= MAX_PACK_FILES) ||
       movie.type !== "movie" || typeof id !== "string" || !id.trim() ||
-      (movie.resumeId !== undefined && movie.resumeId !== id)) return [];
+      (movie.resumeId !== undefined && movie.resumeId !== id)) return null;
   const declared = stream.behaviorHints?.filename;
   const label = mediaLabel(stream.title);
-  if (label && sampleMedia(label)) return [];
+  if (label && sampleMedia(label)) return null;
   if (declared !== undefined && (typeof declared !== "string" || declared.length > 4096 ||
-      sampleMedia(declared.replace(/\\/g, "/")))) return [];
+      sampleMedia(declared.replace(/\\/g, "/")))) return null;
+  return { exact, intent, id, declared, label };
+}
+
+/** A preview can check the declaration before the bridge starts. File verification still requires a click. */
+export function canCheckTorrent(stream: Stream, target: { movie: TorrentItem } | { episode: Video }): boolean {
+  return "movie" in target ? !!movieDeclaration(stream, target.movie) :
+    !!episodeDeclaration(stream, target.episode, stream.behaviorHints?.filename, stream.title);
+}
+
+/** Indexed movie rows can select an explicit extra, but never a sample or a sibling. */
+export async function checkMovieFiles(stream: Stream, movie: TorrentItem, signal: AbortSignal): Promise<CheckedTorrentFile[]> {
+  const owner = currentServer();
+  const declaration = owner && movieDeclaration(stream, movie);
+  if (!owner || !declaration) return [];
+  const { exact, intent, id, declared, label } = declaration;
   const { infoHash } = intent;
   const files = await checkedFiles(owner, intent, signal);
   if (!files || signal.aborted || owner !== currentServer()) return [];

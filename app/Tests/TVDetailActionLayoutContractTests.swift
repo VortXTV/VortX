@@ -57,6 +57,7 @@ let sourceStates: [(String, TVDetailActionState, Bool)] = [
 for (name, snapshot, expectsDownload) in sourceStates {
     let rows = TVDetailActionFocusPolicy.rows(for: snapshot)
     expectStableSecondary(snapshot, name)
+    expect(rows.showsSourceList == (snapshot.best != .absent), "\(name): browse available sources before settlement")
     expect(rows.showsDownload == expectsDownload, "\(name): download eligibility follows a present best source")
 }
 
@@ -72,6 +73,11 @@ for (name, download) in [
     expectStableSecondary(snapshot, name)
     expect(rows.showsDownload, "\(name): an eligible VOD download remains visible")
 }
+
+let restricted = state(best: .ready, download: .unavailable)
+expectStableSecondary(restricted, "restricted viewer")
+expect(!TVDetailActionFocusPolicy.rows(for: restricted).showsDownload,
+       "restricted viewer sees neither download status nor an idle download button")
 
 let live = state(isLive: true, hasTrailer: false, best: .ready, download: .unavailable)
 expectStableSecondary(live, "live source ready")
@@ -125,6 +131,20 @@ expect(source.contains(".fixedSize(horizontal: true, vertical: false)"), "action
 expect(source.contains(".scrollClipDisabled()"), "focused action effects remain unclipped")
 expect(source.contains("focusSecondary(LibraryChip())"), "Library is installed as the source-row focus anchor")
 expect(source.contains("TVDetailActionFocusPolicy.rows(for: actionState)"), "SwiftUI reads the production row policy")
+expect(source.components(separatedBy: "showAllSources.toggle()").count == 2,
+       "one disclosure keeps its identity as slower sources arrive")
+let actions = source.components(separatedBy: "if actionRows.showsSourceList {")
+expect(actions.count == 2 && actions[0].contains("if let best, watchReady {") &&
+       actions[1].contains("showAllSources.toggle()") && actions[1].contains("if best != nil, watchReady, refindEnabled {"),
+       "source browsing is independent of the complete-set actions")
+if actions.count == 2 {
+    let disclosure = actions[1].components(separatedBy: "showAllSources.toggle()")[0]
+    expect(disclosure.contains("isPartyPage(watchPartyPage)") &&
+           disclosure.contains("sources.manualPick(videoID: meta?.videoId)"),
+           "browsing on the matching party page stops its pending countdown")
+    expect(disclosure.contains("didAutoPick = true") && disclosure.contains("randomPlayIntent?.revoke()"),
+           "choosing a manual source list withdraws pending automatic intent")
+}
 expect(!source.contains("hasSecondaryRow"), "legacy conditional secondary-row state is removed")
 expect(!source.contains("DetailFocusEscapePolicy"), "legacy source-only focus policy is removed")
 

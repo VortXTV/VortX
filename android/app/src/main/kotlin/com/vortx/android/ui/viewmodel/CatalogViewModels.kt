@@ -1667,7 +1667,9 @@ class SearchViewModel(
     private data class SearchRequest(val text: String, val debounce: Boolean, val viewer: SearchViewer?)
     private val _request = MutableStateFlow(SearchRequest("", true, historyStore.viewer()))
     private val idle = SearchScreenState("", UiState.Success(emptyList()))
-    private val whileVisible = SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0)
+    // Only the shared search keeps a short window for Back. Derived collectors must release it
+    // immediately or their own timeout doubles that window and keeps Home updates running.
+    private val whileVisible = SharingStarted.WhileSubscribed(replayExpirationMillis = 0)
     private val pageRequests = Channel<SearchPageAction>(capacity = 1)
     private var viewerGeneration = 0L
     private var dispatched: SearchRequest? = null
@@ -1750,7 +1752,7 @@ class SearchViewModel(
                 )
             }.map { it.copy(viewerGeneration = generation) }
         }
-        .stateIn(stateScope, whileVisible, idle)
+        .stateIn(stateScope, SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0), idle)
 
     val state: StateFlow<UiState<List<MetaItem>>> = screenState
         .map { it.content }

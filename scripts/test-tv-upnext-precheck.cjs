@@ -22,6 +22,7 @@ const entries = [
   [fixturePath, 'd249cc8a1fe7603a4b536606f7e660b0c92fd7575b756f5e062d0736ed77261d'],
   [actual + '/scripts/native-migration-supervisor.cjs', '8564725ba74e292810a1512ca7723966578e126f2ac4f6aa66312de1ef9657fe'],
   [actual + '/app/Sources/Player/SkipSegments.swift', null],
+  [actual + '/app/SourcesShared/ReleaseAgenda.swift', null],
 ];
 const captured = entries.map(([file, expected]) => {
   const bytes = fs.readFileSync(file);
@@ -62,11 +63,18 @@ if (mode === 'current') {
   if (!baseline.accepted || baseline.mode !== 'baseline' || baseline.inputs.length !== captured.length || baseline.inputs.some((x, i) => x.sha256 !== captured[i]?.sha256)) throw Error('Unaccepted baseline');
   // Keep the old fixture immutable. Compile actual accessors and the player-local
   // ordering implementation. Compare value fields, excluding only the test meter.
+  const agenda = captured[6].bytes.toString();
   fixture = fixture.replace('struct CoreVideo {', [
+    'enum ReleaseAgenda {',
+    member(agenda, '    enum Stamp:'),
+    member(agenda, '    private static func format('),
+    member(agenda, '    static func automaticEpisodeDate('),
+    '}',
     member(nav, 'final class AppleEpisodeNavigationOrder<'),
     'struct CoreVideo: Equatable {',
+    '    var released: String? = nil',
     '    static func == (a: Self, b: Self) -> Bool {',
-    '        a.rawID == b.rawID && a.rawSeason == b.rawSeason && a.rawEpisode == b.rawEpisode',
+    '        a.rawID == b.rawID && a.rawSeason == b.rawSeason && a.rawEpisode == b.rawEpisode && a.released == b.released',
     '    }'
   ].join('\n'));
   // A negative clock is now before even the default zero boundary. It
@@ -88,6 +96,9 @@ if (mode === 'current') {
     'final class Fixture {',
     '    var skipTimingPending = false, skipTimeline = FixtureTimeline()',
     '    private let episodeOrder = AppleEpisodeNavigationOrder<CoreVideo>()',
+    '    var authoritativeSeriesEpisodes: (id: String, type: String, rows: [CoreVideo])?',
+    member(tv, '    private func automaticReleaseDate(_ id: String, fallback:'),
+    member(tv, '    private var hasAiredNextEpisode:'),
     member(tv, '    private var episodeSnapshot:')
   ].join('\n'));
   const probes = '            let identities:';
@@ -106,6 +117,31 @@ if (mode === 'current') {
     '            f.skipTimeline.protectedUntil = f.currentTime',
     '            precondition(f.measured() == (20, true, true))',
     '            f.skipTimeline.protectedUntil = 0',
+    // Exercise the real date parser on the adjacent episode, including a backfill
+    // that changes no coordinates. Keep the immutable baseline and cost ledger.
+    '            f.launch[n - 2].released = "2999-01-01"',
+    '            precondition(f.measured() == (nil, false, false))',
+    '            f.launch[n - 2].released = "2000-01-01T00:00:00Z"',
+    '            precondition(f.measured() == (20, true, true))',
+    '            var refreshed = f.launch[n - 2]',
+    '            refreshed.released = "2999-01-01"',
+    '            f.authoritativeSeriesEpisodes = ("series", "series", [refreshed])',
+    '            precondition(f.measured() == (nil, false, false))',
+    // A larger refresh becomes the navigation source. An absent date there
+    // cannot erase a known restriction on the same launch episode.
+    '            f.loaded = rows + [CoreVideo(rawID: "extra", rawSeason: 3, rawEpisode: 1, meter: meter)]',
+    '            f.authoritativeSeriesEpisodes = ("series", "series", f.loaded)',
+    '            for date in ["2999-01-01", "TBA"] {',
+    '                f.launch[n - 2].released = date',
+    '                precondition(f.measured() == (nil, false, false))',
+    '            }',
+    '            f.loaded[n - 2].released = "2000-01-01"',
+    '            f.authoritativeSeriesEpisodes = ("series", "series", f.loaded)',
+    '            precondition(f.measured() == (20, true, true))',
+    '            f.loaded = []',
+    '            f.authoritativeSeriesEpisodes = nil',
+    '            f.launch[n - 2].released = nil',
+    '            precondition(f.measured() == (20, true, true))',
     probes
   ].join('\n'));
   for (const marker of [markers[1], markers[2], ...markers.slice(5)]) {

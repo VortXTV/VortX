@@ -39,6 +39,12 @@ class AddonVisibilityOwnershipTest {
         val calls = mutableListOf<Long>()
         val pending = ArrayDeque<Pending>()
         var mutations = 0
+        var reorderAttempts = 0
+        val reorderReply = CompletableDeferred<Result<Unit>>()
+        override suspend fun applyAddonOrder(transportUrls: List<String>): Result<Unit> {
+            reorderAttempts++
+            return reorderReply.await()
+        }
         fun switchProfile() { revision++; addon = addon.copy(isDisabled = false) }
         private fun snapshot(): AddonManagementSnapshot {
             val captured = revision
@@ -83,6 +89,40 @@ class AddonVisibilityOwnershipTest {
         }
     }
     private fun visible(model: AddonsViewModel) = (model.state.value as UiState.Success<List<InstalledAddon>>).data.single()
+
+    @Test fun `one drop reserves the displayed order until refresh and a failed save is visible`() = withModel { model, repo ->
+        val rendered = checkNotNull(model.routeManagement.value)
+        val viewer = checkNotNull(model.viewer.value)
+        val order = rendered.addons.map { it.transportUrl }
+        assertTrue(model.applyOrder(order, viewer, rendered))
+        assertFalse(model.applyOrder(order, viewer, rendered))
+        runCurrent()
+        assertEquals(1, repo.reorderAttempts)
+        assertTrue(model.savingOrder.value)
+        repo.reorderReply.complete(Result.failure(IllegalStateException("Private provider detail")))
+        advanceUntilIdle()
+        assertFalse(model.savingOrder.value)
+        assertTrue(model.orderFailed.value)
+        assertNotSame(rendered, model.routeManagement.value)
+        assertFalse(model.applyOrder(order, viewer, rendered))
+        assertTrue(model.applyOrder(order, viewer, model.routeManagement.value))
+        assertFalse(model.orderFailed.value)
+    }
+
+    @Test fun `superseded save cannot show an error on a new list`() = withModel { model, repo ->
+        val rendered = checkNotNull(model.routeManagement.value)
+        assertTrue(model.applyOrder(rendered.addons.map { it.transportUrl }, model.viewer.value, rendered))
+        runCurrent()
+        repo.switchProfile()
+        model.load()
+        runCurrent()
+        val fresh = checkNotNull(model.routeManagement.value)
+        repo.reorderReply.complete(Result.failure(IllegalStateException("Expired")))
+        advanceUntilIdle()
+        assertFalse(model.orderFailed.value)
+        assertFalse(model.savingOrder.value)
+        assertSame(fresh, model.routeManagement.value)
+    }
 
     @Test fun `revoked publication admission rejects without swallowing callback exceptions`() {
         var entered = false

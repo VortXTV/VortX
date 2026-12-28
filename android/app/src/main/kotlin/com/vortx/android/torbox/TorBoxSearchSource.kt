@@ -74,7 +74,7 @@ object TorBoxSearch {
         .build()
 
     /// Combined usenet + torrent results plus two signal flags. [rateLimited] is true when the index answered
-    /// 429 (the account is over its TorBox scraper allowance / in the daily search cooldown), so the caller
+    /// 429 or 503 with an explicit retry delay, so the caller
     /// backs off instead of re-firing on the next title and burning more of the quota. [transportError] is
     /// true when a leg's request never completed (offline, DNS/TLS failure, timeout), so the caller keeps the
     /// empty result OUT of the session cache and re-fetches once the network is back. Mirrors the Apple tuple.
@@ -82,7 +82,19 @@ object TorBoxSearch {
         val streams: List<StreamSource>,
         val rateLimited: Boolean,
         val transportError: Boolean,
+        val retryAfterMs: Long? = null,
+        val cooldownStatus: Int = 429,
     )
+
+    private fun refused(response: Response): Result? {
+        if (response.code != 429 && response.code != 503) return null
+        val delay = ProviderCircuitBreaker.retryAfterMillis(response.header("Retry-After"))
+        if (response.code == 503 && delay == null) {
+            return Result(emptyList(), rateLimited = false, transportError = true)
+        }
+        return Result(emptyList(), rateLimited = true, transportError = false,
+            retryAfterMs = delay, cooldownStatus = response.code)
+    }
 
     /// One usenet/torrent result parsed from the search index. Tolerant: the index wraps items under
     /// `data.nzbs` / `data.torrents` and field names vary, so every field is optional and read defensively.
@@ -122,15 +134,27 @@ object TorBoxSearch {
         episode: Int? = null,
         apiKey: String,
         authorizeAndIssue: (() -> Unit) -> Boolean,
+    ): Result = search(client, imdbId, season, episode, apiKey, authorizeAndIssue)
+
+    internal suspend fun search(
+        calls: Call.Factory,
+        imdbId: String,
+        season: Int?,
+        episode: Int?,
+        apiKey: String,
+        authorizeAndIssue: (() -> Unit) -> Boolean,
     ): Result {
         if (!imdbId.startsWith("tt")) return Result(emptyList(), rateLimited = false, transportError = false)
         return coroutineScope {
-            val usenet = async { fetch("usenet", imdbId, season, episode, apiKey, authorizeAndIssue) }
-            val torrents = async { fetch("torrents", imdbId, season, episode, apiKey, authorizeAndIssue) }
+            val usenet = async { fetch(calls, "usenet", imdbId, season, episode, apiKey, authorizeAndIssue) }
+            val torrents = async { fetch(calls, "torrents", imdbId, season, episode, apiKey, authorizeAndIssue) }
             val (u, t) = awaitAll(usenet, torrents)
             val combined = u.streams + t.streams
-            val rateLimited = u.rateLimited || t.rateLimited
+            // Both searches share the same allowance. Respect the longer wait if both are refused.
+            val cooldown = listOf(u, t).filter { it.rateLimited }
+                .maxByOrNull { it.retryAfterMs ?: ProviderCircuitBreaker.DEFAULT_COOLDOWN_MS }
             val transportError = u.transportError || t.transportError
+            if (cooldown != null) return@coroutineScope cooldown.copy(streams = combined, transportError = transportError)
             // A1 resilience: [BASE] (search-api.torbox.app) is the DNS-dead host. When neither leg completed and
             // we have nothing to show, fall back ONCE to the HEALTHY host's torrent search so a TorBox user
             // still gets torrent sources instead of a silent nothing. A completed fallback (even an empty 200)
@@ -138,14 +162,12 @@ object TorBoxSearch {
             // streak; a fallback that also fails to complete returns null and we fall through to the existing
             // transportError path (offline blip self-heals on the next open). Mirrors the Apple `streams`.
             if (transportError && combined.isEmpty()) {
-                val fallback = fetchFallbackTorrents(imdbId, apiKey, authorizeAndIssue)
-                if (fallback != null) {
-                    return@coroutineScope Result(fallback, rateLimited, transportError = false)
-                }
+                val fallback = fetchFallbackTorrents(calls, imdbId, apiKey, authorizeAndIssue)
+                if (fallback != null) return@coroutineScope fallback
             }
             Result(
                 streams = combined,
-                rateLimited = rateLimited,
+                rateLimited = false,
                 transportError = transportError,
             )
         }
@@ -155,14 +177,15 @@ object TorBoxSearch {
     /// ACCOUNT host [FALLBACK_BASE] is healthy and exposes a torrent search other clients use. When the index
     /// never answers, hit the healthy host ONCE for TORRENT rows (no usenet) so a TorBox user still gets
     /// sources. Bearer-auth, bounded, fail-soft, credential-fenced. Returns null ONLY when the fallback itself
-    /// never completes / answers non-2xx / decodes to a non-object body (so [streams] falls through to the
-    /// existing transportError path); a 200 with no torrents returns an empty list (a completed empty
+    /// never completes, fails without a cooldown or decodes to a non-object body. An explicit cooldown is
+    /// passed back to [streams]. A 200 with no torrents returns an empty list (a completed empty
     /// response), which the caller treats as a real "no results". Mirrors the Apple `fallbackTorrentSearch`.
     private suspend fun fetchFallbackTorrents(
+        calls: Call.Factory,
         imdbId: String,
         apiKey: String,
         authorizeAndIssue: (() -> Unit) -> Boolean,
-    ): List<StreamSource>? = suspendCancellableCoroutine { continuation ->
+    ): Result? = suspendCancellableCoroutine { continuation ->
         if (!imdbId.startsWith("tt") || apiKey.isEmpty()) {
             continuation.resume(null)
             return@suspendCancellableCoroutine
@@ -173,10 +196,10 @@ object TorBoxSearch {
             .header("Accept", "application/json")
             .get()
             .build()
-        val call = client.newCall(request)
+        val call = calls.newCall(request)
         val completed = AtomicBoolean(false)
 
-        fun complete(result: List<StreamSource>?) {
+        fun complete(result: Result?) {
             if (completed.compareAndSet(false, true)) continuation.resume(result)
         }
 
@@ -192,14 +215,13 @@ object TorBoxSearch {
             override fun onResponse(call: Call, response: Response) {
                 val result = runCatching {
                     response.use {
-                        // Non-2xx or an unparseable (non-object) body => null so the caller keeps the
-                        // transportError path; a 200 object with no torrents => a completed empty list.
+                        refused(it)?.let { refusal -> return@use refusal }
                         if (!it.isSuccessful) return@use null
                         val mapped = parseFallbackTorrents(it.body?.string().orEmpty())
                         if (mapped != null) {
                             Log.i(TAG, "search-api unreachable; healthy-host fallback returned ${mapped.size} torrent row(s)")
                         }
-                        mapped
+                        mapped?.let { rows -> Result(rows, rateLimited = false, transportError = false) }
                     }
                 }.getOrNull()
                 complete(result)
@@ -233,6 +255,7 @@ object TorBoxSearch {
     /// requests are hard-429'd. `check_cache=true` asks the index to flag which results the account already has
     /// cached. Mirrors Apple `fetch`.
     private suspend fun fetch(
+        calls: Call.Factory,
         kind: String,
         imdbId: String,
         season: Int?,
@@ -251,7 +274,7 @@ object TorBoxSearch {
             .header("Accept", "application/json")
             .get()
             .build()
-        val call = client.newCall(request)
+        val call = calls.newCall(request)
         val completed = AtomicBoolean(false)
 
         fun complete(result: Result) {
@@ -270,8 +293,7 @@ object TorBoxSearch {
             override fun onResponse(call: Call, response: Response) {
                 val result = runCatching {
                     response.use {
-                        when {
-                            it.code == 429 -> Result(emptyList(), rateLimited = true, transportError = false)
+                        refused(it) ?: when {
                             !it.isSuccessful -> Result(emptyList(), rateLimited = false, transportError = false)
                             else -> {
                                 val rows = decodeStreams(it.body?.string().orEmpty(),
@@ -724,20 +746,18 @@ class TorBoxSearchSource private constructor(
                             return@synchronized
                         }
                         if (result.rateLimited) {
-                            // Over the TorBox scraper allowance. A 429 IS a completed HTTP response (the host
-                            // is reachable), so this trips the breaker on the FIRST occurrence rather than
-                            // accumulating a streak; do NOT cache the empty result, so it re-fetches once the
-                            // cooldown lifts.
+                            // A refusal is not a completed empty search. Re-fetch after its cooldown.
                             ProviderCircuitBreaker.shared.recordFailure(
                                 DebridService.TOR_BOX.id,
                                 fetchKey,
                                 ProviderCircuitBreaker.Phase.DISCOVER,
-                                ProviderCircuitBreaker.FailureReason.HttpStatus(429),
+                                ProviderCircuitBreaker.FailureReason.HttpStatus(result.cooldownStatus),
+                                retryAfterMs = result.retryAfterMs,
                             )
-                            Log.i(TAG, "rate-limited (scraper cooldown) for id=$canonicalImdbId, backing off ~15m")
+                            Log.i(TAG, "rate-limited (scraper cooldown)")
                         } else if (result.transportError) {
-                            // The request never completed (offline / network failure / a DNS-dead host). Do NOT
-                            // cache the empty result. A single blip must self-heal immediately on the next
+                            // At least one request failed. Do not cache an incomplete result.
+                            // A single blip must self-heal immediately on the next
                             // attempt (the breaker only trips after a PERSISTENT streak for a plain transport
                             // failure), so a dead host is probed occasionally instead of firing failing lookups
                             // on every open.
@@ -753,6 +773,11 @@ class TorBoxSearchSource private constructor(
                             // reachable, so reset the breaker before caching.
                             ProviderCircuitBreaker.shared.recordSuccess(DebridService.TOR_BOX.id, fetchKey)
                             Log.i(TAG, "fetched ${result.streams.size} stream(s) for id=$canonicalImdbId")
+                        }
+                        // A refused search still leaves its successful sibling usable for this selection.
+                        // Only a complete response may satisfy a later refresh from cache.
+                        val complete = !result.rateLimited && !result.transportError
+                        if (complete || result.streams.isNotEmpty()) {
                             // Bind before caching. Revisiting a title must not reassign a prior viewer's count.
                             val currentViewer = {
                                 viewer != null && PlaybackOwnerEpoch.isCurrent(viewer) &&
@@ -763,7 +788,7 @@ class TorBoxSearchSource private constructor(
                                 val fact = row.measurement as? SourceMeasurement.Swarm ?: return@map row
                                 row.copy(measurement = fact.copy(currentViewer = currentViewer))
                             }
-                            cache[fetchKey] = rows
+                            if (complete) cache[fetchKey] = rows
                             if (shownKey == fetchKey) publishLocked(rows)
                         }
                         _settlement.value = SourceContributorSettlement(requestGeneration, settled = true)
@@ -848,7 +873,8 @@ class TorBoxSearchSource private constructor(
                     row.copy(measurement = null) else row
             }
             if (updated == rows) return
-            cache[contentId] = updated
+            // Expiry must not turn a visible partial response into a completed search.
+            if (contentId in cache) cache[contentId] = updated
             publishLocked(updated)
         }
     }
@@ -864,7 +890,7 @@ class TorBoxSearchSource private constructor(
             fun superseded(row: StreamSource) = (row.measurement as? SourceMeasurement.Swarm)?.hash?.let(ready::contains) == true
             if (rows.none(::superseded)) return
             val updated = rows.map { row -> if (superseded(row)) row.copy(measurement = null) else row }
-            cache[contentId] = updated
+            if (contentId in cache) cache[contentId] = updated
             publishLocked(updated)
         }
     }

@@ -30,8 +30,8 @@ object IPTVConverterClient {
         object XtreamAuthFailed :
             ClientError("Those Xtream details did not sign in. Check the server, username, and password.")
 
-        /// Any other non-2xx: the worker's error code (or the raw status when it sent none).
-        class Server(val code: String) : ClientError("The IPTV service could not add this playlist ($code).")
+        /// Never echo the worker's response. It can contain playlist URLs or login details.
+        class Server(val code: String) : ClientError("The IPTV service could not add this playlist. Check the details and try again.")
 
         /// A transport failure (offline / DNS / TLS / timeout): no HTTP response reached the client.
         object Network : ClientError("Could not reach the IPTV service. Check your connection and try again.")
@@ -139,7 +139,7 @@ object IPTVConverterClient {
     ///   - 2xx with slug + manifest URL  -> success
     ///   - 2xx missing either field      -> [ClientError.BadResponse]
     ///   - non-2xx `xtream_auth_failed`  -> [ClientError.XtreamAuthFailed]
-    ///   - any other non-2xx            -> [ClientError.Server] (the worker's code, or the raw status)
+    ///   - any other non-2xx            -> [ClientError.Server] (a recognised code or HTTP status)
     internal fun mapRegisterResult(
         status: Int,
         slug: String?,
@@ -153,8 +153,8 @@ object IPTVConverterClient {
             }
             return Result.success(IPTVRegistration(slug = slug, manifestUrl = manifestUrl))
         }
-        val code = errorCode?.takeIf { it.isNotEmpty() } ?: status.toString()
-        if (code == "xtream_auth_failed") return Result.failure(ClientError.XtreamAuthFailed)
+        if (errorCode == "xtream_auth_failed") return Result.failure(ClientError.XtreamAuthFailed)
+        val code = errorCode?.takeIf { it == "playlist_unreachable" } ?: status.toString()
         return Result.failure(ClientError.Server(code))
     }
 

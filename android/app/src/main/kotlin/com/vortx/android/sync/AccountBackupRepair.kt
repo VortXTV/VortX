@@ -1,6 +1,7 @@
 package com.vortx.android.sync
 
 import com.vortx.android.engine.DetachedAccountFileKernel
+import com.vortx.android.engine.NativeAccountRows
 import com.vortx.android.engine.NativeOwnerHistoryAccount
 import com.vortx.android.engine.NativeProfileOverlayWitness
 import com.vortx.android.engine.OHJson
@@ -225,11 +226,15 @@ internal object AccountBackupRepair {
     private fun admitCoreNative(native: ByteArray, scope: VortxAccountScope,
         bindings: VortxRuntimeBindings, checkCurrent: () -> Unit) {
         nativeSchema(native, scope)
-        requireSharedSources(native, scope.ownerProfileID)
+        val limits = checked(Reason.UNSUPPORTED_ACCOUNT_SOURCE) {
+            val document = OHJson.Obj().set("nativeSync", native).encoded()
+            NativeAccountRows.FileLimits(NativeProfileOverlayWitness.parseAccountSnapshot(document), scope)
+        }
+        requireSharedSources(native, scope.ownerProfileID, limits.native)
         val state = checked(Reason.NATIVE_REJECTED) {
             DetachedAccountFileKernel.fileRestoreState(scope, native, bindings) { current(checkCurrent) }
         }
-        requireSharedSources(state, scope.ownerProfileID)
+        requireSharedSources(state, scope.ownerProfileID, limits.projected)
         current(checkCurrent)
     }
 
@@ -282,10 +287,10 @@ internal object AccountBackupRepair {
 
     /** Same restricted shared-source scope as Apple, applied before and after cold normalization.
      * This does not replace full encoded host/archive inspection and confers no source authority. */
-    private fun requireSharedSources(bytes: ByteArray, owner: String) = checked(Reason.UNSUPPORTED_ACCOUNT_SOURCE) {
+    private fun requireSharedSources(bytes: ByteArray, owner: String, nodeLimit: Int) = checked(Reason.UNSUPPORTED_ACCOUNT_SOURCE) {
         var nodes = 0
         fun walk(raw: ByteArray, profileID: String?, depth: Int) {
-            require(depth <= 64 && ++nodes <= 100_000)
+            require(depth <= 64 && ++nodes <= nodeLimit)
             when (raw.firstOrNull()?.toInt()?.toChar()) {
                 '{' -> {
                     val value = OHJson.Obj(raw)
@@ -309,7 +314,7 @@ internal object AccountBackupRepair {
                         }
                     }
                     for (key in value.keys) {
-                        val nextProfile = if (runCatching { UUID.fromString(key).toString().uppercase(Locale.ROOT) == key }.getOrDefault(false)) key else profileID
+                        val nextProfile = if (key.length == 36 && runCatching { UUID.fromString(key).toString().uppercase(Locale.ROOT) == key }.getOrDefault(false)) key else profileID
                         walk(value.raw(key), nextProfile, depth + 1)
                     }
                 }

@@ -4,6 +4,7 @@ import com.vortx.android.cast.CastEligibility
 import com.vortx.android.model.Playable
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
+import com.vortx.android.player.warm.NextVideoPlayback
 import java.io.ByteArrayInputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -136,6 +137,36 @@ class StreamingServerSelectionTest {
         assertTrue(playable.viaStreamingServer)
         assertTrue(CastEligibility.isCastable(playable)) // The actual PlayerScreen/manager call signature.
         assertFalse(CastEligibility.isCastable(Playable(playable.url, "restored", isTorrent = true, viaStreamingServer = true)))
+    }
+
+    @Test fun `decoder open requires the original selected server file and a current viewer`() = runBlocking {
+        val selection = StreamingServerSelection(base) { true }
+        var current = true
+        val original = resolve(selection, owner = { current })
+        assertTrue(NextVideoPlayback.permitsOpen(original))
+        assertFalse(NextVideoPlayback.permitsOpen(original.copy(url = "$base/$hash/4")))
+        assertFalse(NextVideoPlayback.permitsOpen(original.copy(transportUrl = "https://other.invalid/movie.mp4")))
+        assertFalse(NextVideoPlayback.permitsOpen(original.copy(viaStreamingServer = false)))
+        assertFalse(NextVideoPlayback.permitsOpen(original.copy(isTorrent = false)))
+        current = false
+        assertFalse(NextVideoPlayback.permitsOpen(original))
+    }
+
+    @Test fun `decoder reopen cannot adopt an edited or reselected server and leaves ordinary reads alone`() = runBlocking {
+        val selection = StreamingServerSelection(base) { true }
+        val original = resolve(selection)
+        assertTrue(NextVideoPlayback.permitsOpen(original))
+        assertTrue(selection.save("https://other.invalid"))
+        assertFalse(NextVideoPlayback.permitsOpen(original))
+        assertTrue(selection.save(base))
+        assertFalse(NextVideoPlayback.permitsOpen(original))
+        val fresh = resolve(selection)
+        assertTrue(NextVideoPlayback.permitsOpen(fresh))
+        assertTrue(selection.useEmbedded())
+        assertFalse(NextVideoPlayback.permitsOpen(fresh))
+        assertTrue(NextVideoPlayback.permitsOpen(Playable("https://media.invalid/movie.mp4", "direct")))
+        assertTrue(NextVideoPlayback.permitsOpen(Playable("http://127.0.0.1:11470/$hash/3", "embedded",
+            viaStreamingServer = true, isTorrent = true)))
     }
 
     @Test fun `selection edits and same URL ABA revoke existing receipt rather than adopting current preferences`() = runBlocking {

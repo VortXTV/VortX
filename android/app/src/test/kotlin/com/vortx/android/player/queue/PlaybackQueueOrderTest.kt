@@ -110,6 +110,38 @@ class PlaybackQueueOrderTest {
         assertNull(queue.state.value.order.shuffle)
     }
 
+    @Test fun profileChangeRetiresActiveRepeatBeforeAndAfterBindingTheNewQueue() = runTest {
+        var account = owner
+        val queue = PlaybackQueueStore(Disk(), this, { account }, StandardTestDispatcher(testScheduler))
+        queue.bindOwner(owner)
+        runCurrent()
+        assertTrue(queue.appendCandidates(owner, (1..3).map(::movie)))
+        assertTrue(queue.toggleOrder(queue.visible(), QueueOrderAction.REPEAT_ALL))
+        assertTrue(queue.toggleOrder(queue.visible(), QueueOrderAction.SHUFFLE, 77))
+        val first = requireNotNull(queue.captureVisible(queue.visible(), queue.visible().entries.first()))
+        assertTrue(queue.consumeAfterAccepted(first))
+        val mount = Any()
+        first.bindMount(mount)
+        val shown = queue.visible()
+        val next = requireNotNull(queue.captureNext(shown, owner, first, mount))
+        assertTrue(queue.accepts(next))
+
+        account = ContinueWatchingOwner("other", "a", "principal", true, 8)
+        assertNull(queue.captureNext(shown, owner, first, mount))
+        assertFalse(queue.consumeAfterAccepted(next))
+        queue.bindOwner(account)
+        runCurrent()
+        assertFalse(queue.state.value.order.repeatAll)
+        assertNull(queue.state.value.order.shuffle)
+        assertNull(queue.captureNext(shown, owner, first, mount))
+
+        account = owner.copy(revision = 9)
+        queue.bindOwner(account)
+        runCurrent()
+        assertFalse(queue.accepts(next))
+        assertNull(queue.captureNext(shown, owner, first, mount))
+    }
+
     @Test fun priorityAndRemovalPreserveTheRemainingCycleAndRemovingTheMountRevokesRepeat() = runTest {
         for (shuffle in listOf(false, true)) {
             val queue = PlaybackQueueStore(Disk(), this, { owner }, StandardTestDispatcher(testScheduler))

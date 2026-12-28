@@ -185,7 +185,7 @@ internal fun nativeLegacyMembershipJournal(scope: VortxAccountScope, prior: JSON
 }
 
 private fun membershipSourceDigest(source: JSONObject): String = MessageDigest.getInstance("SHA-256")
-    .digest(nativeWatchedDocumentSnapshot(source)).joinToString("") { "%02x".format(it) }
+    .digest(nativeAccountSnapshot(source)).joinToString("") { "%02x".format(it) }
 
 /** A rebind source is independent of the owner/global import. Reuse the same typed reducer, with
  * the exact authenticated UUID overlay and raw source only; never project the owner's library. */

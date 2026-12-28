@@ -18,12 +18,19 @@ enum DetailEpisodeTargetPolicy {
     /// watched, rather than moving on to the next one as an up-next Continue Watching row does.
     static func preferred(orderedIDs: [String], initialVideoID: String?, initialResumeSeconds: Double?,
                           newerPlaybackID: String?, localWatched: Set<String>, watched: Set<String>,
-                          initialIsExact: Bool = false) -> Target? {
+                          initialIsExact: Bool = false, mayAdvanceTo: (Int) -> Bool = { _ in true }) -> Target? {
+        func nextUnwatched(after index: Int) -> String? {
+            for i in orderedIDs.indices.dropFirst(index + 1) {
+                guard mayAdvanceTo(i) else { break }
+                if !watched.contains(orderedIDs[i]) { return orderedIDs[i] }
+            }
+            return nil
+        }
         if let newerPlaybackID, let index = orderedIDs.firstIndex(of: newerPlaybackID) {
             if !localWatched.contains(newerPlaybackID) {
                 return Target(videoID: newerPlaybackID, isResume: true)
             }
-            let next = orderedIDs.dropFirst(index + 1).first { !watched.contains($0) }
+            let next = nextUnwatched(after: index)
             return Target(videoID: next ?? newerPlaybackID, isResume: false)
         }
         guard let initialVideoID, let index = orderedIDs.firstIndex(of: initialVideoID) else { return nil }
@@ -31,7 +38,7 @@ enum DetailEpisodeTargetPolicy {
         let isResume = seconds.isFinite && seconds > 0
         if !isResume, !initialIsExact, watched.contains(initialVideoID) {
             // Up next: the CW row names an episode already finished, so the next unwatched one is the target.
-            let next = orderedIDs.dropFirst(index + 1).first { !watched.contains($0) }
+            let next = nextUnwatched(after: index)
             return Target(videoID: next ?? initialVideoID, isResume: false)
         }
         return Target(videoID: initialVideoID, isResume: isResume)

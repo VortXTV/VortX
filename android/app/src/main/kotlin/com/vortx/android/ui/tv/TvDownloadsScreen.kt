@@ -44,11 +44,14 @@ import androidx.compose.ui.unit.dp
 import com.vortx.android.downloads.DownloadGroup
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadStore
+import com.vortx.android.downloads.captureDownloadedSelection
 import com.vortx.android.downloads.openDownloadedPlayback
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
+import com.vortx.android.search.tvDirectLink
+import com.vortx.android.search.tvPlayLinkPreview
 import com.vortx.android.ui.screens.rememberDownloadRetryAction
 import com.vortx.android.ui.screens.DownloadReplacementAction
 import com.vortx.android.ui.theme.VortXIcons
@@ -79,10 +82,11 @@ fun TvDownloadsScreen(
     modifier: Modifier = Modifier,
     onChooseSource: ((MetaItem) -> Unit)? = null,
 ) {
-    val records = com.vortx.android.downloads.visibleDownloads()
+    val library = com.vortx.android.downloads.visibleDownloads()
+    val records = library.orEmpty()
     // groupedDownloads() derives from the record list; re-derive only when it changes, not on every recomposition.
     val groups = remember(records) { DownloadStore.groupedDownloads(records) }
-    val totalSize = remember(records) { DownloadStore.formattedTotalSize() }
+    val totalSize = remember(records) { DownloadStore.formattedTotalSize(records) }
     val colors = VortXTheme.colors
     var showLinkSheet by remember { mutableStateOf(false) }
 
@@ -104,7 +108,9 @@ fun TvDownloadsScreen(
                 }
             }
 
-            if (groups.isEmpty()) {
+            if (library == null) {
+                TvEmpty(com.vortx.android.downloads.DOWNLOADS_PROFILE_NOTICE)
+            } else if (groups.isEmpty()) {
                 TvEmpty("Titles you download for offline viewing appear here.")
             } else {
                 LazyColumn(
@@ -163,7 +169,7 @@ internal fun TvPlayLinkSheet(onPlay: (Playable) -> Unit, onDismiss: () -> Unit) 
     var url by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     val trimmed = url.trim()
-    val isHttp = trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)
+    val isHttp = tvDirectLink(trimmed)
     val urlFocus = remember { FocusRequester() }
     BackHandler { onDismiss() }
     LaunchedEffect(Unit) { runCatching { urlFocus.requestFocus() } }
@@ -197,6 +203,9 @@ internal fun TvPlayLinkSheet(onPlay: (Playable) -> Unit, onDismiss: () -> Unit) 
                 modifier = Modifier.fillMaxWidth().focusRequester(urlFocus),
                 placeholder = { Text("https://…") },
             )
+            remember(trimmed) { tvPlayLinkPreview(trimmed) }?.let { preview ->
+                Text(preview, style = VortXTheme.type.label.copy(color = colors.textSecondary))
+            }
             error?.let { Text(it, style = VortXTheme.type.label.copy(color = colors.danger)) }
             Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md)) {
                 TvPlayButton(
@@ -344,7 +353,10 @@ private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playa
                     DownloadState.COMPLETED -> TvFilterChip(
                         label = "Play",
                         selected = false,
-                        onClick = { scope.launch { openDownloadedPlayback(context, record)?.let(onPlay) } },
+                        onClick = play@{
+                            val selection = captureDownloadedSelection() ?: return@play
+                            scope.launch { openDownloadedPlayback(context, record, selection)?.let(onPlay) }
+                        },
                     )
                     DownloadState.DOWNLOADING -> TvFilterChip(
                         label = "Pause",

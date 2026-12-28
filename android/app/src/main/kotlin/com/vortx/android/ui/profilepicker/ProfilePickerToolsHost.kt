@@ -8,7 +8,6 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.result.ActivityResultLauncher
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,6 +49,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.sync.PickerAccountSnapshot
+import com.vortx.android.ui.CheckedOpenDocument
+import com.vortx.android.ui.CheckedOpenDocumentTree
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.glassButtonColors
 import com.vortx.android.ui.tv.TvProfileButton
@@ -164,7 +165,7 @@ private fun PickerToolsDestination(model: ProfilePickerToolsViewModel, request: 
     DisposableEffect(registry, request) {
         val originalRequest = request
         val registered = registry?.register("picker-tools-tree-${request.routeId}-${request.operationId}",
-            ActivityResultContracts.OpenDocumentTree()) { tree -> model.destinationReturned(originalRequest, tree) }
+            CheckedOpenDocumentTree()) { tree -> model.destinationReturned(originalRequest, tree) }
         launcher = registered
         onDispose { registered?.unregister(); launcher = null }
     }
@@ -189,7 +190,7 @@ private fun PickerToolsRepairInput(model: ProfilePickerToolsViewModel, request: 
     DisposableEffect(registry, request) {
         val originalRequest = request
         val registered = registry?.register("picker-tools-input-${request.routeId}-${request.operationId}",
-            ActivityResultContracts.OpenDocument()) { uri -> model.repairInputReturned(originalRequest, uri) }
+            CheckedOpenDocument()) { uri -> model.repairInputReturned(originalRequest, uri) }
         launcher = registered
         onDispose { registered?.unregister(); launcher = null }
     }
@@ -213,7 +214,7 @@ private fun PickerToolsRestoreInput(model: ProfilePickerToolsViewModel, request:
     DisposableEffect(registry, request) {
         val originalRequest = request
         val registered = registry?.register("picker-tools-restore-input-${request.routeId}-${request.operationId}",
-            ActivityResultContracts.OpenDocument()) { uri -> model.restoreInputReturned(originalRequest, uri) }
+            CheckedOpenDocument()) { uri -> model.restoreInputReturned(originalRequest, uri) }
         launcher = registered
         onDispose { registered?.unregister(); launcher = null }
     }

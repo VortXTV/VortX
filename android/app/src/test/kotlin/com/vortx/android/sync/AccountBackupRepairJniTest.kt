@@ -10,7 +10,7 @@ import org.junit.Test
 
 /** Actual generic JNI + actual crypto/converter, only synthetic accounts. No mounted session,
  * account credentials, network, files beyond the explicitly selected library, ACK or checkpoint.
- * Authored UNRUN. Root requires the explicit artifact SHA and zero skips for this gate. */
+ * The host gate requires the explicit artifact SHA and zero skips. */
 class AccountBackupRepairJniTest {
     @Test fun actualConversionAndSelectedNativeReimportKeepSourceAndParentalPolicy() {
         assumeTrue("Explicit reviewed generic JNI gate required", System.getenv("VORTX_JNI_FILE_ADMISSION") == "1")
@@ -67,6 +67,27 @@ class AccountBackupRepairJniTest {
             assertArrayEquals(selectedBefore, selected)
         }
         assertEquals(7, created); assertEquals(created, freed); assertTrue(live.isEmpty())
+
+        val count = 3_200
+        val rows = playedReconcileLibrary(count)
+        val base = OHJson.Obj(f.source())
+        val sourceWithRows = base.set("vortx", base.obj("vortx").set("library", rows.toString().toByteArray()).encoded()).encoded()
+        val selectedSource = f.file(sourceWithRows)
+        f.context().use { context ->
+            val converted = AccountBackupRepair.convert(selectedSource, context, bindings) {}.use { it.fileBytes() }
+            val content = f.plaintext(converted)
+            assertTrue(content.size > 2 * 1024 * 1024)
+            val candidate = OHJson.Obj(content)
+            assertArrayEquals(OHJson.Obj(sourceWithRows).raw("vortx"), candidate.raw("vortx"))
+            val sync = candidate.obj("nativeSync")
+            assertEquals(count, sync.obj("libraries").obj(f.owner).obj("records").keys.size)
+            assertEquals(count, sync.obj("watches").obj(f.owner).obj("contexts").keys.size)
+            AccountBackupRepair.validateReimport(converted, context, bindings) {}.use { reimport ->
+                assertArrayEquals(converted, reimport.fileBytes())
+            }
+        }
+        assertEquals(created, freed)
+        assertTrue(live.isEmpty())
         assertEquals(expectedSHA, OHJson.sha(library.readBytes()))
     }
 }

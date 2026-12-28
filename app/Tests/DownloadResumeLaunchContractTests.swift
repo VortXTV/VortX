@@ -28,9 +28,12 @@ import Foundation
         precondition(presenter.contains("let activeProfileID = ProfileStore.shared.activeID"))
         precondition(presenter.components(separatedBy: "ProfileStore.shared.activeID == activeProfileID").count == 3,
                      "an extant inactive overlay may persist history but must never admit this launch")
-        precondition(!admission.contains("active?.isKids"), "the existing exact Downloads entry stays available")
-        precondition(store.components(separatedBy: "guard ProfileStore.shared.active?.isKids != true").count == 6,
-                     "all inferred lookup paths and local successor respect Kids mode")
+        precondition(admission.contains("guard permitsLibrary else { return nil }"),
+                     "direct ID launches must recheck the selected viewer before any lookup")
+        precondition(store.components(separatedBy: "guard permitsLibrary else").count >= 9,
+                     "manual and inferred lookups, local successors, grouping and Ready respect the same policy")
+        precondition(presenter.contains("if !DownloadStore.shared.permitsLibrary"),
+                     "do not display cached groups or the queue shortcut while access is unavailable")
         precondition(store.contains("isKids == (ProfileStore.shared.active?.isKids == true)"),
                      "a Kids setting change invalidates an asynchronous launch")
         precondition(store.contains("core.engineResumeSecondsByLibraryId(for: meta)"))
@@ -70,7 +73,7 @@ import Foundation
         precondition(store.contains("if let displayedResume, displayedResume.isFinite, displayedResume >= 0"))
         let iosCW = root.components(separatedBy: "private func iOSDirectResume(for item:")[1]
             .components(separatedBy: "private func iOSDirectStream")[0]
-        precondition(iosCW.range(of: "if url.isFileURL")!.lowerBound < iosCW.range(of: "CWResume.resolvedURL")!.lowerBound)
+        precondition(iosCW.range(of: "url.isFileURL {")!.lowerBound < iosCW.range(of: "CWResume.resolvedURL")!.lowerBound)
         precondition(iosCW.contains("return .downloaded(prepared.copy, resume: prepared.resume)"))
         precondition(iosCW.contains("prepared.copy.ownsCurrentContext(core: core)"))
         precondition(iosCW.contains("stillCurrent(), ProfileStore.shared.activeID == pid"))
@@ -85,7 +88,7 @@ import Foundation
                      "prepared.copy.requiringConfirmedOfflineAtInitialMount()"] {
             precondition(iosCommit.contains(gate), "missing offline iOS gate: \(gate)")
         }
-        precondition(offlineIOS.contains("remembered == nil || rememberedURL?.isFileURL == false"))
+        precondition(offlineIOS.contains("rememberedURL?.isFileURL != true"))
         precondition(root.contains("guard provenance.source == .local else { return false }"))
         precondition(root.contains("rendered.items.contains { $0.offlineDownloadTarget == target }"))
         let connectivity = try String(contentsOfFile: "app/SourcesShared/ConnectivityMonitor.swift", encoding: .utf8)
@@ -104,7 +107,7 @@ import Foundation
         let tvCW = try String(contentsOfFile: "app/SourcesTV/HomeView.swift", encoding: .utf8)
         let tvResume = tvCW.components(separatedBy: "private func directResume(_ item:")[1]
             .components(separatedBy: "private func resumeSource")[0]
-        precondition(tvResume.range(of: "if url.isFileURL")!.lowerBound < tvResume.range(of: "CWResume.resolvedURL")!.lowerBound)
+        precondition(tvResume.range(of: "url.isFileURL {")!.lowerBound < tvResume.range(of: "CWResume.resolvedURL")!.lowerBound)
         precondition(tvResume.contains("presenter.presentDownloaded(candidate, core: core, displayedResume: item.resumeSeconds"))
         precondition(tvResume.contains("onUnavailable: { openDetails(item) }, stillCurrent: {"))
         precondition(tvResume.contains("continueWatchingRequestID == requestID"))
@@ -112,7 +115,7 @@ import Foundation
         let tvOffline = tvResume.components(separatedBy: "private func resumeOfflineDownload(")[1]
             .components(separatedBy: "private func rememberedDirectResume(")[0]
         precondition(tvResume.contains("guard intent?.source == .local, traktSessionID == nil"))
-        precondition(tvResume.contains("remembered == nil || rememberedURL?.isFileURL == false"))
+        precondition(tvResume.contains("rememberedURL?.isFileURL != true"))
         precondition(tvCW.contains("core: core, profiles: profiles, localOnly: true"))
         precondition(tvCW.contains("current.intent == renderedContinueWatching.intent"))
         precondition(tvOffline.contains("isCurrentLocalDownloadTarget(target)"))

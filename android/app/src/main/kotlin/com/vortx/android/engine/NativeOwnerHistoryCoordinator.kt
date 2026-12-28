@@ -139,7 +139,7 @@ internal class NativeOwnerHistoryCoordinator private constructor(
         fun replaceHostArchive(fields: Map<String, ByteArray>) {
             usable(); require(fields.keys.all { it in OHState.RETAINED })
             val wrapper = OHJson.Obj(); fields.forEach { (key, value) -> wrapper.set(key, value) }
-            NativeHostDocument.requireCredentialFree(JSONObject(OHJson.utf8(wrapper.encoded())))
+            NativeHostDocument.requireRetainedFieldsCredentialFree(JSONObject(OHJson.utf8(wrapper.encoded())))
             transaction.authority.withActive { capture.authority.withActive {
                 owner.check(capture); state = state.retained(fields)
                 fields.forEach { (key, value) -> retainedReplacement[key] = value.copyOf() }

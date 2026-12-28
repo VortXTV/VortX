@@ -13,6 +13,8 @@ class SourcePatternList private constructor(
     internal val exceptions: Set<String>,
 ) {
     private val effective = terms.filterNot { it in exceptions }
+    // Keep local spellings and exceptions intact. Only matching needs canonical equivalents.
+    private val matchTerms = effective.map { Normalizer.normalize(it, Normalizer.Form.NFC) }
     internal val active get() = effective.isNotEmpty()
     internal val count get() = effective.size
     internal val cacheSuffix by lazy {
@@ -30,7 +32,11 @@ class SourcePatternList private constructor(
     internal val encoded get() = "v1\n$export\n\n" + exceptions.joinToString("\n")
 
     /** StreamRanking supplies the same cleaned, lowercased title line as for the manual keywords. */
-    internal fun matches(text: String) = effective.any { text.contains(it) }
+    internal fun matches(text: String): Boolean {
+        if (matchTerms.isEmpty()) return false
+        val title = Normalizer.normalize(text, Normalizer.Form.NFC)
+        return matchTerms.any { title.contains(it) }
+    }
 
     /** Replacements keep local exceptions even when a previously ignored term temporarily disappears. */
     internal fun preview(input: String): SourcePatternList? =

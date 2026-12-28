@@ -59,6 +59,8 @@ struct InfuseCaptionPicker: View {
                 .disabled(checking)
             #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
             Text("Preview selects the file locally. Within 10 minutes, use Play in for Infuse or choose Cast for supported public WebVTT. You’ll be asked before sharing both addresses.")
+            #elseif os(tvOS)
+            Text("Preview selects the file locally. To share the video and subtitle addresses with Infuse or Native Player, choose the separate send option in Play in within 10 minutes.")
             #else
             Text("Preview downloads the file and selects it in VortX. To send the video and subtitle addresses to Infuse, choose the separate send option in Play in within 10 minutes.")
             #endif

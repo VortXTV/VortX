@@ -156,6 +156,7 @@ fun TvShell(
     val debridKeys = remember(appContext) { DebridKeys(appContext) }
     val debridLibraryFocus = remember { FocusRequester() }
     val modalVisible = showPlayLinkSheet || showDebridLibrary || importedCollectionsOpen
+    if (modalVisible) TvAmbientBlocker()
     val capturedDownloadRoute = downloadRouteGeneration
     val onPlayDownloaded: (Playable) -> Unit = { playable ->
         if (downloadRouteGeneration == capturedDownloadRoute) onPlayLocal(playable)

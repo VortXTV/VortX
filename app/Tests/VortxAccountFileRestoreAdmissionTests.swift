@@ -70,9 +70,39 @@ private enum VortxAccountFileRestoreAdmissionTests {
         if let schema = native["schemaVersion"] { metadata.set("nativeSchema", schema) }
         envelope.set(VortxAccountBackupRepair.repairKey, try metadata.encoded()); return try envelope.encoded()
     }
+    static func largeSavedLibrary(_ input: Service.Input, response: Data) throws {
+        typealias Object = [String: Any]
+        var root = try Exact.Object(source())
+        var vx = try Exact.Object(root.required("vortx"))
+        let rows: [Object] = (0..<5_900).map { index in
+            ["id": "tt\(1_000_000 + index)", "type": "movie", "name": "Film \(index)",
+             "poster": "", "lastWatched": "", "t": 0, "d": 0, "v": ""]
+        }
+        vx.set("library", try JSONSerialization.data(withJSONObject: rows))
+        root.set("vortx", try vx.encoded())
+        let original = try file(root.encoded())
+        let prepared = try prepare(original, response, input)
+        let current = try head(root.encoded())
+        let reimported = try prepare(prepared.candidateFile, current, input)
+        check(reimported.selectedFile == prepared.candidateFile && reimported.plaintext == prepared.plaintext,
+              "large repaired account reopens with the exact selected document and a large authenticated head")
+        let exact = try Exact.Object(reimported.plaintext)
+        check(root.fields.allSatisfy { exact[$0.key] == $0.value }, "large import preserves every original value")
+        let native = try JSONSerialization.jsonObject(with: exact.required("nativeSync")) as! Object
+        let currentLibrary = (native["libraries"] as! [String: Object])[ownerID.uuidString]!
+        let records = currentLibrary["records"] as! Object
+        let baseline = (native["legacyImport"] as! Object)["baseline"] as! Object
+        let library = (baseline["libraries"] as! [String: Object])[ownerID.uuidString]!
+        let items = library["items"] as! [Object]
+        check(records.count == rows.count && items.count == rows.count &&
+              Set(items.compactMap { $0["id"] as? String }) == Set(rows.compactMap { $0["id"] as? String }) &&
+              rows.allSatisfy { records["movie:" + ($0["id"] as! String)] != nil },
+              "all 5900 saved movies survive in the current and legacy baseline libraries")
+    }
     static func main() async throws {
         let current = input(), originalPlaintext = try source()
         let original = try file(originalPlaintext), response = try head(originalPlaintext)
+        try largeSavedLibrary(current, response: response)
         let originalSHA = Restore.digest(original)
         let prepared = try prepare(original, response, current)
         check(prepared.selectedFile == original && Restore.digest(original) == originalSHA, "original selected bytes retained")

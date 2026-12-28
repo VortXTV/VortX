@@ -10,7 +10,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -32,14 +31,19 @@ internal fun TvCommunityJsDialog(onDismiss: () -> Unit) {
         return
     }
     // Capture the revision as a value. A delegated read inside a delayed tap would see a newer one.
-    val revision = store.changes.collectAsState().value
+    val settings = editor.settings()
+    if (settings == null) {
+        Dialog(onDismissRequest = onDismiss) {
+            Column {
+                Text(if (editor.saving) "Saving provider settings…" else "Loading providers…", style = VortXTheme.type.label)
+                TvAddonActionButton(label = "Back", onClick = onDismiss)
+            }
+        }
+        return
+    }
+    val (revision, providers, blocked, allowed, status, missing) = settings
     var removePending by remember(store, revision) { mutableStateOf(false) }
     val confirming = removePending
-    val providers = remember(store, revision) { store.installedProviders() }
-    val blocked = remember(store, revision) { store.needsRemoval }
-    val allowed = remember(store, revision) { store.userEnabled }
-    val status = remember(store, revision) { store.managementStatus(providers) }
-    val missing = remember(store, revision) { !blocked && store.hasMissingExclusions(providers) }
 
     Dialog(onDismissRequest = onDismiss) {
         Column(
@@ -68,7 +72,7 @@ internal fun TvCommunityJsDialog(onDismiss: () -> Unit) {
                     editor.setAllowed(revision, !allowed)
                 })
             }
-            if (blocked || store.manifestUrl.isNotEmpty()) {
+            if (blocked || settings.savedUrl.isNotEmpty()) {
                 TvAddonActionButton(label = if (removePending) "Confirm removal" else "Remove manifest", onClick = {
                     if (confirming) editor.remove(revision)
                     removePending = !confirming

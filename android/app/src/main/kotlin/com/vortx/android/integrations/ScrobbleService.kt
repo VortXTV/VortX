@@ -18,11 +18,9 @@ import com.vortx.android.sync.VortXSyncManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicReference
 
 /** Account-scoped tracker permissions. Each admitted play captures its own provider operations.
@@ -58,7 +56,6 @@ object ScrobbleService {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile private var togglePrefs: SharedPreferences? = null
-    @Volatile private var traktSessionWatcherStarted = false
     private val _toggleChanges = MutableStateFlow(0L)
     /** Mounted Home surfaces use this to react immediately to a settings change. */
     internal val toggleChanges: StateFlow<Long> = _toggleChanges.asStateFlow()
@@ -70,8 +67,6 @@ object ScrobbleService {
         watchlistPreferences(app)
         TraktAuth.init(app)
         SIMKLAuth.init(app)
-        TraktRatingsSync.init(app)
-        startTraktSessionWatcher()
     }
 
     /** The library mirror only needs its existing toggle store. */
@@ -82,41 +77,6 @@ object ScrobbleService {
         togglePrefs ?: synchronized(this) {
             togglePrefs ?: app.getSharedPreferences(TOGGLE_PREFS_FILE, Context.MODE_PRIVATE).also { togglePrefs = it }
         }
-
-    private fun startTraktSessionWatcher() {
-        if (traktSessionWatcherStarted) return
-        synchronized(this) {
-            if (traktSessionWatcherStarted) return
-            traktSessionWatcherStarted = true
-            scope.launch {
-                TraktAuth.sessionBoundary.collect {
-                    if (TraktAuth.isSignedIn) refreshTraktAccountData()
-                }
-            }
-        }
-    }
-
-    /**
-     * Sign-in and manual-refresh hook. WHY audit row 11 and provider-rating read-back: pull both account
-     * datasets off playback's path. The lead should also call this from the Integrations refresh action.
-     */
-    fun refreshTraktAccountData() {
-        if (!TraktAuth.isSignedIn) return
-        scope.launch {
-            runCatching { TraktHistoryImport.run() }
-                .onFailure { Log.d(TAG, "trakt history import skipped: ${it.message}") }
-            runCatching { TraktRatingsSync.sync() }
-                .onFailure { Log.d(TAG, "trakt ratings sync skipped: ${it.message}") }
-        }
-    }
-
-    /** Future local user-rating mutation hook. Android currently has no writable user-rating store/UI. */
-    fun traktRatingChanged(ref: MediaRef, rating: Int, ratedAt: String) {
-        scope.launch {
-            runCatching { TraktRatingsSync.ratingChanged(TraktRatingsSync.Rating(ref, rating, ratedAt)) }
-                .onFailure { Log.d(TAG, "trakt rating push skipped: ${it.message}") }
-        }
-    }
 
     // MARK: - Toggles
 

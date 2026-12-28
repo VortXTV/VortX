@@ -33,9 +33,16 @@ class RandomPickControlsContractTest {
             assertTrue(source.contains("ready != null && !ready.isAdmitted()"))
             assertTrue(source.contains("viewModel.playback.value !== playback"))
             assertTrue(source.contains("ready.playable.playbackLease?.close()"))
-            assertTrue(source.contains("if (!onAutoWatchConsumed()) return@LaunchedEffect"))
+            assertTrue(source.contains("if (autoWatch) {"))
+            assertTrue(source.contains("AutoWatchWhenReady(viewModel, metaState, streamsState, resolving, onAutoWatchConsumed)"))
             assertTrue(source.contains("viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay)"))
         }
+        val watcher = source("ui/screens/DetailScreen.kt").substringAfter("internal fun AutoWatchWhenReady(")
+            .substringBefore("internal data class ResolvedDetailPlayback")
+        assertTrue(watcher.contains("current !is Playback.Resolving && current !is Playback.Ready"))
+        assertTrue(watcher.contains("viewModel.bestSource() != null && onAutoWatchConsumed()"))
+        assertTrue(watcher.contains("if (!resolving && metaState is UiState.Success) tryPlay()"))
+        assertTrue(watcher.contains("viewModel.awaitDirectMovieReply() && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) tryPlay()"))
     }
 
     @Test fun deliberatePhoneBrowsingRetiresPendingRandomPlaybackBeforeNavigation() {

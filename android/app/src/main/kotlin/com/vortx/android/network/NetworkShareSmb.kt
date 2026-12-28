@@ -18,9 +18,12 @@ import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.security.SecureRandom
 import java.util.EnumSet
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlinx.coroutines.Dispatchers
@@ -147,40 +150,99 @@ class NetworkShareSmbRelay(
     private val open: (SmbTarget) -> SmbFileSource,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
-    private class Grant(val target: SmbTarget, val expiresAtMs: Long)
-
     private val lock = Any()
-    private val grants = LinkedHashMap<String, Grant>()
+    private val grants = LinkedHashMap<String, Playback>()
     private val random = SecureRandom()
     @Volatile private var server: ServerSocket? = null
-    private val workers = Executors.newCachedThreadPool { task -> thread(start = false, isDaemon = true, name = "vx-smb-relay") { task.run() } }
+    private var keepListeningUntil = 0L
+    private val clients = mutableMapOf<Socket, Playback?>()
+    // No backlog of accepted sockets. Parallel range reads can overlap, but slow clients must
+    // never grow the worker count or leave stale reads queued behind the current playback.
+    private val workers = ThreadPoolExecutor(0, MAX_CLIENTS, 30L, TimeUnit.SECONDS, SynchronousQueue<Runnable>(),
+        { task -> thread(start = false, isDaemon = true, name = "vx-smb-relay") { task.run() } },
+        ThreadPoolExecutor.AbortPolicy())
 
-    /** A loopback address that streams [target], or null when the listener cannot start. */
-    fun address(target: SmbTarget): String? {
-        val port = ensureListening() ?: return null
+    /** No grant is published if the browser or either host drops the launch before the player mounts. */
+    internal fun prepare(target: SmbTarget): Playback? {
         val token = ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
-        synchronized(lock) {
-            val time = now()
-            grants.entries.removeAll { it.value.expiresAtMs <= time }
-            while (grants.size >= MAX_GRANTS) grants.remove(grants.keys.first())
-            grants[token] = Grant(target, time + GRANT_LIFETIME_MS)
+        val name = NetworkSharePolicy.escapeSegment(target.name)
+        return synchronized(lock) {
+            val port = ensureListening() ?: return null
+            keepListeningUntil = now() + HEADER_TIMEOUT_MS
+            Playback("http://127.0.0.1:$port/$token/$name", token, checkNotNull(server), target)
         }
-        return "http://127.0.0.1:$port/$token/${NetworkSharePolicy.escapeSegment(target.name)}"
     }
 
-    /** Stops listening and forgets every grant. */
+    internal inner class Playback(
+        val address: String,
+        private val token: String,
+        private val listener: ServerSocket,
+        source: SmbTarget,
+    ) : Closeable {
+        private val expiresAtMs = now() + GRANT_LIFETIME_MS
+        @Volatile private var source: SmbTarget? = source
+
+        fun isCurrent(): Boolean = server === listener && !listener.isClosed && now() < expiresAtMs &&
+            runCatching { source?.current?.invoke() == true }.getOrDefault(false)
+
+        /** Decoder retries keep this same grant. Closing the lease is final. */
+        fun mount(): Boolean {
+            val admitted = isCurrent() && synchronized(lock) {
+                when {
+                    source == null || server !== listener -> false
+                    grants[token] === this -> true
+                    token in grants || grants.size >= MAX_GRANTS -> false
+                    else -> {
+                        grants[token] = this
+                        true
+                    }
+                }
+            }
+            if (!admitted) close()
+            return admitted
+        }
+
+        fun targetForRead(): SmbTarget? {
+            val original = source ?: return null
+            // The SMB client also checks this between connecting, authenticating and opening the file.
+            return SmbTarget(original.location, original.login, original.name, ::isCurrent) {
+                isCurrent() && original.admitOpen() && isCurrent()
+            }
+        }
+
+        override fun close() {
+            val pending = synchronized(lock) {
+                source = null
+                if (grants[token] !== this) return
+                grants.remove(token)
+                clients.filterValues { it === this }.keys.toList()
+            }
+            pending.forEach(::closeClient)
+        }
+    }
+
+    internal fun retireStale() {
+        // Viewer checks may consult other owners. Never run them inside the relay lock.
+        val snapshot = synchronized(lock) { grants.values.toList() }
+        for (playback in snapshot) if (!playback.isCurrent()) playback.close()
+    }
+
+    /** Release active connections too. A later address can start a fresh listener. */
     fun close() {
-        synchronized(lock) {
-            grants.clear()
+        val (active, pending) = synchronized(lock) {
             runCatching { server?.close() }
             server = null
+            grants.values.toList().also { grants.clear() } to clients.keys.toList().also { clients.clear() }
         }
+        active.forEach { it.close() }
+        pending.forEach { runCatching { it.close() } }
     }
 
     private fun ensureListening(): Int? = synchronized(lock) {
         server?.takeIf { !it.isClosed }?.let { return it.localPort }
         try {
             val socket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+            socket.soTimeout = RETIRE_CHECK_MS
             server = socket
             thread(isDaemon = true, name = "vx-smb-relay-accept") { acceptLoop(socket) }
             socket.localPort
@@ -190,10 +252,42 @@ class NetworkShareSmbRelay(
     }
 
     private fun acceptLoop(socket: ServerSocket) {
+        var nextCheck = now() + RETIRE_CHECK_MS
         while (!socket.isClosed) {
-            val client = try { socket.accept() } catch (_: IOException) { break }
-            workers.execute { handle(client) }
+            val client = try { socket.accept() } catch (_: SocketTimeoutException) { null }
+                catch (_: IOException) { break }
+            if (client == null || now() >= nextCheck) {
+                retireStale()
+                nextCheck = now() + RETIRE_CHECK_MS
+            }
+            if (client == null) {
+                synchronized(lock) {
+                    if (server === socket && grants.isEmpty() && now() >= keepListeningUntil) {
+                        server = null
+                        runCatching { socket.close() }
+                    }
+                }
+                continue
+            }
+            val accepted = synchronized(lock) {
+                if (server === socket) clients[client] = null
+                server === socket
+            }
+            if (!accepted) {
+                runCatching { client.close() }
+                break
+            }
+            try {
+                workers.execute { handle(client) }
+            } catch (_: RejectedExecutionException) {
+                closeClient(client)
+            }
         }
+    }
+
+    private fun closeClient(client: Socket) {
+        synchronized(lock) { clients.remove(client) }
+        runCatching { client.close() }
     }
 
     private fun handle(client: Socket) {
@@ -206,18 +300,22 @@ class NetworkShareSmbRelay(
             val method = parts[0]
             if (method != "GET" && method != "HEAD") return reply(client, "405 Method Not Allowed")
             val token = parts[1].removePrefix("/").substringBefore('/')
-            val target = synchronized(lock) { grants[token]?.takeIf { it.expiresAtMs > now() }?.target }
-                ?: return reply(client, "404 Not Found")
-            if (!target.admitOpen()) return reply(client, "404 Not Found")
+            val playback = synchronized(lock) { grants[token]?.also { clients[client] = it } }
+            val target = playback?.targetForRead() ?: return reply(client, "404 Not Found")
+            if (client.isClosed || !target.admitOpen()) return reply(client, "404 Not Found")
             val rangeHeader = lines.drop(1).firstOrNull { it.startsWith("range:", ignoreCase = true) }?.substringAfter(':')?.trim()
             val source = try { open(target) } catch (_: Exception) { return reply(client, "502 Bad Gateway") }
-            source.use { serve(client, method == "HEAD", rangeHeader, it, contentType(target.name), target.current) }
+            source.use {
+                serve(client, method == "HEAD", rangeHeader, it, contentType(target.name)) {
+                    !client.isClosed && target.current()
+                }
+            }
         } catch (_: IOException) {
             // The player went away mid-transfer; nothing to report.
         } catch (_: NetworkShareException) {
             // The share failed mid-transfer; the player sees a short body and retries or reports it.
         } finally {
-            runCatching { client.close() }
+            closeClient(client)
         }
     }
 
@@ -274,8 +372,10 @@ class NetworkShareSmbRelay(
     }
 
     companion object {
+        private const val MAX_CLIENTS = 8
         private const val MAX_GRANTS = 64
         private const val GRANT_LIFETIME_MS = 12L * 60 * 60 * 1000
+        private const val RETIRE_CHECK_MS = 1_000
         private const val HEADER_TIMEOUT_MS = 15_000
         private const val MAX_HEADER_BYTES = 16_384
         private const val CHUNK_BYTES = 256 * 1024

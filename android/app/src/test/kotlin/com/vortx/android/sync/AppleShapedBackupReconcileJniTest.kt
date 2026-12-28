@@ -49,31 +49,34 @@ class AppleShapedBackupReconcileJniTest {
             .put("textScale", 1).put("isKids", false))
 
     /** A pre-native Apple account: settings plist roster plus the vortx summary and full roster carriers. */
-    private fun applePreNativeDocument(): JSONObject {
+    private fun applePreNativeDocument(childName: String = "Den"): JSONObject {
         val modified = 1_765_300_000.125
         val roster = JSONArray().put(appleWireRow(UserProfile.OWNER_ID, "Main", "🍿", true))
-            .put(appleWireRow(child, "Den", "🦊", false))
+            .put(appleWireRow(child, childName, "🦊", false))
         val domain = linkedMapOf<String, Any>("stremiox.profiles" to roster.toString().toByteArray(Charsets.UTF_8),
             "stremiox.profiles.modified" to modified, "stremiox.profiles.active" to UserProfile.OWNER_ID,
             "stremiox.autoSkip" to true)
         val settings = Base64.getEncoder().encodeToString(
             requireNotNull(SettingsBackup.encode(domain, bundleId = "com.vortx.fixture", app = "VortX")))
         val summary = JSONArray().put(appleSummaryRow(UserProfile.OWNER_ID, "Main", "🍿", true))
-            .put(appleSummaryRow(child, "Den", "🦊", false))
+            .put(appleSummaryRow(child, childName, "🦊", false))
         return JSONObject().put("settings", settings).put("vortx", JSONObject().put("profiles", summary)
             .put("roster", JSONArray(roster.toString())).put("rosterModified", modified)
             .put("activeProfile", UserProfile.OWNER_ID).put("updatedAt", 1_765_300_000_125L))
     }
 
     /** Apple's fresh-account seed after its first native publication. */
-    private fun appleFreshNativeDocument(): JSONObject {
+    private fun appleFreshNativeDocument(title: String? = null): JSONObject {
         val scope = VortxAccountScope(namespace, UserProfile.OWNER_ID)
         val owner = UserProfile(id = UserProfile.OWNER_ID, name = "Main", avatar = "🍿", isOwner = true)
         val seed = JSONObject().put("nativeAccountBootstrap", "authenticated-empty-v1").put("vortx", JSONObject()
             .put("roster", JSONArray().put(appleWireRow(UserProfile.OWNER_ID, "Main", "🍿", true)))
             .put("rosterModified", 0))
         val nativeSync = VortxNativeRuntime.create(reconcileJniBindings(), scope.ownerProfileID, "Main").use { candidate ->
-            val material = nativeLegacyMaterial(seed, listOf(owner), 0.0)
+            val source = JSONObject(seed.toString())
+            if (title != null) source.getJSONObject("vortx")
+                .put("library", JSONArray().put(movie("tt0816692", title)))
+            val material = nativeLegacyMaterial(source, listOf(owner), 0.0)
             for (action in listOf(JSONObject().put("type", "bind_sync_scope").put("scope", scope.accountID),
                 JSONObject().put("type", "import_legacy_sync").put("scope", scope.accountID)
                     .put("ownerProfileId", scope.ownerProfileID).put("material", material))) {
@@ -107,33 +110,101 @@ class AppleShapedBackupReconcileJniTest {
         try { block() } finally { Dispatchers.resetMain() }
     }
 
+    private fun movie(id: String, title: String, played: Boolean = true) = JSONObject()
+        .put("id", id).put("type", "movie").put("name", title).put("poster", "")
+        .put("v", if (played) id else "").put("t", if (played) 60 else 0).put("d", if (played) 300 else 0)
+        .put("lastWatched", if (played) "2026-01-01T00:00:00.123Z" else "")
+
+    // These real display strings resemble different structured carriers. Include a saved-only
+    // child item (pending membership), an owner history item and a profile in both roster copies.
+    private fun namedAccount() = applePreNativeDocument("Independent").apply {
+        val saved = movie("tt1375666", "Inception", played = false)
+        val history = movie("tt1396484", "It").put("eventEpochMs", 1767225600123L)
+        getJSONObject("vortx")
+            .put("library", JSONArray().put(movie("tt0816692", "Interstellar")))
+            .put("byProfile", JSONObject()
+                .put(UserProfile.OWNER_ID, JSONObject().put("ownerHistory", JSONArray().put(history)))
+                .put(child, JSONObject().put("library", JSONArray().put(saved))))
+            .put("addons", JSONArray().put(JSONObject().put("name", "Inside Out")
+                .put("transportUrl", "https://example.invalid/manifest.json")))
+    }
+
     @Test fun `pre native apple account adopts on a fresh android device for every choice`() = withMain {
         for (action in listOf<suspend VortXSyncManager.(PickerAccountSnapshot) -> Boolean>(
             { useAccountData(it) }, { mergeBoth(it) }, { importThisDeviceLibraryAndPush(it) })) {
-            val server = ReconcileBackupServer(applePreNativeDocument().toString().toByteArray(Charsets.UTF_8))
-            choose(server, action)
-            assertEquals(setOf(UserProfile.OWNER_ID, child), publishedRosterIds(server))
+            for (document in listOf(applePreNativeDocument(), namedAccount())) {
+                val server = ReconcileBackupServer(document.toString().toByteArray(Charsets.UTF_8))
+                choose(server, action)
+                assertEquals(setOf(UserProfile.OWNER_ID, child), publishedRosterIds(server))
+            }
         }
     }
 
     @Test fun `natively upgraded apple account opens on a second fresh android device`() = withMain {
         for (action in listOf<suspend VortXSyncManager.(PickerAccountSnapshot) -> Boolean>(
             { useAccountData(it) }, { mergeBoth(it) })) {
-            val server = ReconcileBackupServer(applePreNativeDocument().toString().toByteArray(Charsets.UTF_8))
-            choose(server) { importThisDeviceLibraryAndPush(it) }
-            assertTrue("The first native client must publish the upgraded account", server.accepted.isNotEmpty())
-            assertTrue(OHJson.Obj(server.plaintext())["nativeSync"] != null)
-            choose(server, action)
-            assertEquals(setOf(UserProfile.OWNER_ID, child), publishedRosterIds(server))
+            for (document in listOf(applePreNativeDocument(), namedAccount())) {
+                val server = ReconcileBackupServer(document.toString().toByteArray(Charsets.UTF_8))
+                choose(server) { importThisDeviceLibraryAndPush(it) }
+                assertTrue("The first native client must publish the upgraded account", server.accepted.isNotEmpty())
+                assertTrue(OHJson.Obj(server.plaintext())["nativeSync"] != null)
+                choose(server, action)
+                assertEquals(setOf(UserProfile.OWNER_ID, child), publishedRosterIds(server))
+                if (document.getJSONObject("vortx").has("library")) {
+                    val published = JSONObject(String(server.plaintext(), Charsets.UTF_8))
+                    val native = published.getJSONObject("nativeSync")
+                    assertEquals("Interstellar", native.getJSONObject("libraries").getJSONObject(UserProfile.OWNER_ID)
+                        .getJSONObject("records").getJSONObject("movie:tt0816692").getJSONObject("value").getString("name"))
+                    assertEquals("Inception", published.getJSONObject("vortx").getJSONObject("byProfile")
+                        .getJSONObject(child).getJSONArray("library").getJSONObject(0).getString("name"))
+                }
+            }
+        }
+        // This expands past both the legacy 2 MiB source limit and the standalone object
+        // budget when the first device adds the native library, history and import baseline.
+        checkLargeLibrary(count = 3_200)
+    }
+
+    private fun checkLargeLibrary(count: Int) {
+        val source = applePreNativeDocument()
+        source.getJSONObject("vortx").put("library", playedReconcileLibrary(count))
+        val server = ReconcileBackupServer(source.toString().toByteArray())
+        choose(server) { importThisDeviceLibraryAndPush(it) }
+        val published = server.plaintext()
+        assertTrue(published.size > 2 * 1024 * 1024)
+        fun checkRows(account: JSONObject) {
+            val native = account.getJSONObject("nativeSync")
+            val library = native.getJSONObject("libraries").getJSONObject(UserProfile.OWNER_ID)
+            val records = library.getJSONObject("records")
+            assertEquals(count, records.length())
+            val last = "movie:tt" + (1_000_000 + count - 1)
+            assertEquals("Film " + (count - 1), records.getJSONObject(last).getJSONObject("value").getString("name"))
+            val baseline = native.getJSONObject("legacyImport").getJSONObject("baseline")
+            assertEquals(count, baseline.getJSONObject("libraries").getJSONObject(UserProfile.OWNER_ID).getJSONArray("items").length())
+            assertEquals(count, native.getJSONObject("watches").getJSONObject(UserProfile.OWNER_ID)
+                .getJSONObject("contexts").length())
+        }
+        checkRows(JSONObject(String(published, Charsets.UTF_8)))
+        val scope = VortxAccountScope(namespace, UserProfile.OWNER_ID)
+        AccountFileHostAdmission.requireCandidate(published, scope, reconcileJniBindings()) { }
+        ReconcileJniDevice(server) { null }.use { device ->
+            runBlocking {
+                val signedIn = device.signInToExistingBackup()
+                assertTrue(device.manager.mergeBoth(signedIn))
+                assertNull(device.manager.syncProblem.value)
+            }
+            checkRows(device.persistedAccount(scope))
         }
     }
 
     @Test fun `fresh apple account seed opens on a fresh android device`() = withMain {
         for (action in listOf<suspend VortXSyncManager.(PickerAccountSnapshot) -> Boolean>(
             { useAccountData(it) }, { mergeBoth(it) })) {
-            val server = ReconcileBackupServer(appleFreshNativeDocument().toString().toByteArray(Charsets.UTF_8))
-            choose(server, action)
-            assertEquals(setOf(UserProfile.OWNER_ID), publishedRosterIds(server))
+            for (title in listOf(null, "Interstellar", "[REC] 2")) {
+                val server = ReconcileBackupServer(appleFreshNativeDocument(title).toString().toByteArray(Charsets.UTF_8))
+                choose(server, action)
+                assertEquals(setOf(UserProfile.OWNER_ID), publishedRosterIds(server))
+            }
         }
     }
 }

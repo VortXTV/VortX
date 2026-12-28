@@ -45,6 +45,31 @@ enum AutoSkipCountdownWiringContractTests {
         let player = source("app/Sources/PlayerScreen.swift")
         let tv = source("app/SourcesTV/TVPlayerView.swift")
 
+        for path in ["app/SourcesiOS/iOSSettingsView.swift", "app/SourcesTV/SettingsView.swift"] {
+            check(source(path).contains("AutoSkipKindToggles(core: core)"), "\(path) offers both profile choices")
+        }
+        let memory = source("app/SourcesShared/DevicePlaybackMemory.swift")
+        check(memory.contains("vortx.autoSkipIntro.") && memory.contains("vortx.autoSkipRecap."),
+              "account and profile changes purge both local choices")
+        for text in [player, tv] {
+            check(text.contains("autoSkipKinds.delay(for: segment, configured: autoSkipDelaySeconds)") &&
+                  text.contains("autoSkipKinds.delay(for: skip, configured: autoSkipDelaySeconds)") &&
+                  text.contains("kinds != autoSkipKinds"),
+                  "the visible countdown and automatic action respect changes to the same profile choices")
+            let refresh = section(text, from: "private func refreshAutoSkipSettings()", to: "private func autoSkipRemaining(")
+            let previous = refresh.range(of: "let previousDelay = autoSkipKinds.delay(for: currentSkip, configured: autoSkipDelaySeconds)")
+            let update = refresh.range(of: "autoSkipKinds = kinds")
+            let compare = refresh.range(of: "guard kinds.delay(for: currentSkip, configured: stored) != previousDelay else { return }")
+            let invalidate = refresh.range(of: "AutoSkipCountdownPolicy.invalidatePending(")
+            if let previous, let update, let compare, let invalidate {
+                check(previous.lowerBound < update.lowerBound && update.lowerBound < compare.lowerBound &&
+                      compare.lowerBound < invalidate.lowerBound,
+                      "both players remember unrelated switches without resetting the active countdown")
+            } else {
+                check(false, "both players compare the active marker's old and new delays before invalidating")
+            }
+        }
+
         let playerSkip = section(player, from: "private func updateCurrentSkip(at time:", to: "private func refreshSkipSegments()")
         check(playerSkip.contains("issueSeek(to: target, reason: \"automatic-skip\")"),
               "iOS automatic skips use the issueSeek choke point")

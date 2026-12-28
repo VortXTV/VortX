@@ -101,6 +101,7 @@ Exact filenames, checksums and signing details are in [Release artifacts](docs/R
 - Saved playlists that sync with the profile, and lists imported from Letterboxd, MDBList and Trakt.
 - Home rows and catalogs you can hide and reorder, so your favourite rows stay close.
 - Profiles with their own name, avatar, appearance, viewing history and optional PIN.
+- [Move viewing history between devices using CSV or JSON](docs/WATCH-HISTORY.md) in the Beta 4 preview. No tracking service is required.
 
 ### Your sources, in one place
 

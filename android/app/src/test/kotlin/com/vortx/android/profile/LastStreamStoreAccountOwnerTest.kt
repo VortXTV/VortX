@@ -2,11 +2,22 @@ package com.vortx.android.profile
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.vortx.android.model.MediaRef
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.Playable
+import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.sources.SourceRequestFence
+import com.vortx.android.ui.viewmodel.EpisodeSourceSettlement
+import com.vortx.android.ui.viewmodel.awaitRememberedPublication
+import com.vortx.android.ui.viewmodel.currentRememberedSource
 import com.vortx.android.sync.RevisionContext
 import java.io.File
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Before
@@ -35,6 +46,171 @@ class LastStreamStoreAccountOwnerTest {
     // A new process: nobody is confirmed as the owner yet.
     @Before fun launch() = LastStreamStore.resetOwnerForTest()
     @After fun quit() = LastStreamStore.resetOwnerForTest()
+
+    @Test fun privateRequestsStayOutOfPreferencesEvenAfterProgressAndRestart() {
+        LastStreamStore.activateAccount("account-a")
+        val signed = "https://cdn.example.invalid/video.mp4?token=fixture-secret"
+        val media = MediaRef(isSeries = true, imdb = "tt0001", season = 2, episode = 3, title = "Series")
+        val source = StreamSource(id = signed, addon = "Addon", title = "English", quality = "1080p",
+            url = signed, requestHeaders = mapOf("Authorization" to "Bearer fixture-key"),
+            nzbUrl = "https://indexer.example.invalid/get?key=fixture-key", bingeGroup = "release-a")
+        val current = store()
+        current.saveReady("tt0001", MediaType.SERIES, Playable(signed, "Series", mediaRef = media), source, null, null, "mount")
+        current.saveProgress("tt0001", "mount", 83_000, force = true)
+        assertFalse(prefs.getString(ownerKey, null).orEmpty().contains("fixture-"))
+        LastStreamStore.resetOwnerForTest()
+        LastStreamStore.activateAccount("account-a")
+        val restored = requireNotNull(store().load())
+        assertEquals(media, restored.mediaRef)
+        assertEquals(83_000L, restored.positionMs)
+        assertEquals("release-a", restored.source.bingeGroup)
+        assertEquals("1080p", restored.source.quality)
+        assertEquals("English", restored.source.title)
+        assertTrue(restored.url.isEmpty())
+        assertTrue(restored.source.url.isNullOrEmpty() && restored.source.nzbUrl.isNullOrEmpty())
+        assertFalse(restored.source.id.contains("fixture-"))
+    }
+
+    @Test fun freshResolutionAcceptsOnlyTheSameReleaseAndNeverReplaysOldHeaders() {
+        LastStreamStore.activateAccount("account-a")
+        val signed = "https://cdn.example.invalid/video.mp4?token=fixture-secret"
+        val source = StreamSource(signed, "Addon", "Episode", url = signed,
+            requestHeaders = mapOf("Authorization" to "Bearer fixture-old"))
+        store().saveReady("tt0001", MediaType.MOVIE, Playable(signed, "Movie"), source, null, null, "mount")
+        LastStreamStore.resetOwnerForTest()
+        LastStreamStore.activateAccount("account-a")
+        val saved = requireNotNull(store().load())
+        val current = source.copy(requestHeaders = mapOf("Authorization" to "Bearer fixture-new"))
+        val group = StreamGroup("Addon", listOf(current), base = "https://example.invalid/config")
+        assertTrue(currentRememberedSource(listOf(group), saved) === current)
+        assertNull(currentRememberedSource(listOf(group.copy(streams = listOf(current.copy(url = "other")))), saved))
+        assertNull(currentRememberedSource(listOf(group.copy(streams = listOf(current, current))), saved))
+        assertNull(currentRememberedSource(listOf(group, group.copy(base = "other")), saved))
+        assertNull(currentRememberedSource(listOf(group.copy(base = "")), saved))
+        assertNull(currentRememberedSource(listOf(group.copy(streams = listOf(current.copy(isMediaServer = true)))), saved))
+    }
+
+    @Test fun resumeWaitsForTheSlowAddonAndRejectsALateDuplicate() = runTest {
+        LastStreamStore.activateAccount("account-a")
+        val url = "https://cdn.example.invalid/movie.mp4"
+        val movie = StreamSource("release", "Saved", "Movie", url = url)
+        store().saveReady("tt0001", MediaType.MOVIE, Playable(url, "Movie"), movie, null, null, "mount")
+        val saved = requireNotNull(store().load())
+        val match = StreamGroup("Saved", listOf(movie), base = "https://saved.example.invalid")
+        val unrelated = StreamGroup("Fast", listOf(movie.copy(addon = "Fast")), base = "https://fast.example.invalid")
+        val duplicate = match.copy(base = "https://second.example.invalid")
+        for ((fast, late) in listOf(unrelated to match, match to duplicate)) {
+            val fence = SourceRequestFence("owner")
+            val request = fence.begin("owner", null)
+            val requests = MutableStateFlow(EpisodeSourceSettlement(request, settled = true))
+            val completed = MutableStateFlow<SourceRequestFence.Token?>(null)
+            var published = listOf(fast)
+            val result = async(start = CoroutineStart.UNDISPATCHED) {
+                val ready = awaitRememberedPublication(request, requests, completed, { fence.accepts(it, "owner") }) {
+                    published
+                }
+                ready?.let { currentRememberedSource(it.second, saved) }
+            }
+            yield()
+            assertFalse(result.isCompleted)
+            published = listOf(fast, late)
+            completed.value = request
+            if (late === match) assertTrue(result.await() === movie) else assertNull(result.await())
+        }
+    }
+
+    @Test fun rememberedPublicationRequiresOneCurrentRequestAndABoundedCompleteResponse() = runTest {
+        val fence = SourceRequestFence("owner")
+        val first = fence.begin("owner", null)
+        val requests = MutableStateFlow(EpisodeSourceSettlement())
+        val completed = MutableStateFlow<SourceRequestFence.Token?>(null)
+        val beforeLoad = async(start = CoroutineStart.UNDISPATCHED) {
+            awaitRememberedPublication(null, requests, completed, { fence.accepts(it, "owner") }) { "ready" }
+        }
+        requests.value = EpisodeSourceSettlement(first, settled = true)
+        completed.value = first
+        assertEquals(first to "ready", beforeLoad.await())
+        completed.value = null
+        val stale = async(start = CoroutineStart.UNDISPATCHED) {
+            awaitRememberedPublication(first, requests, completed, { fence.accepts(it, "owner") }) { "stale" }
+        }
+        val replacement = fence.begin("owner", null)
+        requests.value = EpisodeSourceSettlement(replacement, settled = true)
+        completed.value = replacement
+        assertNull(stale.await())
+        var owns = true
+        assertNull(awaitRememberedPublication(replacement, requests, completed, { owns }) {
+            owns = false
+            "superseded during assembly"
+        })
+        completed.value = null
+        assertNull(awaitRememberedPublication(replacement, requests, completed, { true }) { "partial" })
+    }
+
+    @Test fun cachedMovieMatchesItsRawRowWithoutConflatingOtherIdsOrFiles() {
+        LastStreamStore.activateAccount("account-a")
+        val url = "https://cdn.example.invalid/movie.mp4"
+        val raw = StreamSource("release#1", "Saved", "Movie", infoHash = "a".repeat(40), fileIdx = 1, isTorrent = true)
+        val cached = raw.copy(id = raw.id + "\u0000cached", description = "⚡ Cached")
+        for ((played, fresh) in listOf(cached to raw, raw to cached)) {
+            store().saveReady("tt0001", MediaType.MOVIE, Playable(url, "Movie"), played, null, null, "mount")
+            val saved = requireNotNull(store().load())
+            assertTrue(saved.matches(fresh))
+            assertFalse(saved.matches(raw.copy(id = raw.id + "\u0000cached-extra")))
+            assertFalse(saved.matches(raw.copy(id = "release#2")))
+            assertFalse(saved.matches(raw.copy(fileIdx = 2)))
+        }
+    }
+
+    @Test fun legacyOwnerMigrationPreservesPositionWithoutRetainingRequestOrRawUrlId() {
+        saveWithoutOwner("tt0001")
+        val legacy = JSONObject(prefs.getString(ownerKey, null)!!).put("owner", "account-a")
+        val signed = legacy.getString("url")
+        legacy.getJSONObject("source").put("id", signed).put("url", signed).put("nzbUrl", signed)
+            .put("description", signed).put("bingeGroup", "release-b")
+        prefs.edit().putString(ownerKey, legacy.toString()).apply()
+        LastStreamStore.activateAccount("account-b")
+        assertNull(store().load())
+        assertEquals(legacy.toString(), prefs.getString(ownerKey, null))
+        LastStreamStore.activateAccount("account-a")
+        val migrated = requireNotNull(store().load())
+        assertEquals(60_000L, migrated.positionMs)
+        assertEquals("release-b", migrated.source.bingeGroup)
+        assertTrue(migrated.url.isEmpty())
+        assertFalse(prefs.getString(ownerKey, null).orEmpty().contains("token=signed"))
+        assertEquals(migrated, store().load())
+    }
+
+    @Test fun publicLookingPrivateRoutesDoNotBecomeReusableAndTrailersDoNotReplaceProgress() {
+        LastStreamStore.activateAccount("account-a")
+        val file = "https://cdn.example.com/movie.mp4"
+        val source = StreamSource("source", "Addon", "HD", url = file)
+        val guarded = listOf(source.copy(requestHeaders = mapOf("Authorization" to "Bearer fixture-key")),
+            source.copy(communityJsTransport = true), source.copy(notWebReady = true),
+            source.copy(url = "https://library.local/movie.mp4"),
+            source.copy(url = "https://cdn.example.com/token/private/movie.mp4"))
+        for (row in guarded) {
+            store().saveReady("tt0001", MediaType.MOVIE, Playable(row.url!!, "Movie", startPositionMs = 5600),
+                row, null, null, "mount")
+            assertTrue(store().load()?.url.isNullOrEmpty())
+            assertFalse(prefs.getString(ownerKey, null).orEmpty().contains("movie.mp4"))
+        }
+        store().saveReady("tt0002", MediaType.MOVIE, Playable(file, "Trailer", isTrailer = true),
+            source, null, null, "trailer")
+        assertEquals("tt0001", store().load()?.mediaId)
+        assertEquals(5600L, store().load()?.positionMs)
+    }
+
+    @Test fun freshPlainPublicDirectLinksStillResumeAfterRestart() {
+        val direct = "https://cdn.example.invalid/movie.mp4"
+        LastStreamStore.activateAccount("account-a")
+        store().saveReady("tt0001", MediaType.MOVIE, Playable(direct, "Movie"),
+            StreamSource("source-1", "Addon", "English", url = direct), null, null, "mount")
+        LastStreamStore.resetOwnerForTest()
+        LastStreamStore.activateAccount("account-a")
+        assertEquals(direct, store().load()?.url)
+        assertEquals(direct, store().load()?.source?.url)
+    }
 
     @Test fun closeOfAnEarlierPlayerCannotReplaceALaterEpisodesPositionForTheSameSeries() {
         LastStreamStore.activateAccount("account-a")
@@ -104,7 +280,10 @@ class LastStreamStoreAccountOwnerTest {
         // A new process binds the same saved account again before anything reads the store.
         LastStreamStore.activateAccount(null)
         LastStreamStore.activateAccount("account-a")
-        assertEquals("https://cdn.example.invalid/tt0001.mkv?token=signed", store().load()?.url)
+        assertEquals("tt0001", store().load()?.mediaId)
+        assertEquals(60_000L, store().load()?.positionMs)
+        assertTrue(store().load()?.url.isNullOrEmpty())
+        assertFalse(prefs.getString(ownerKey, null).orEmpty().contains("token=signed"))
     }
 
     @Test fun `a signed-out device does not read what an account saved`() {

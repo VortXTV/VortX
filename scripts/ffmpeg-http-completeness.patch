@@ -1,0 +1,97 @@
+diff --git a/libavformat/http.c b/libavformat/http.c
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -2337,8 +2337,14 @@
+             int err;
+
+             do {
+-                if ((err = http_get_line(s, line, sizeof(line), NULL)) < 0)
++                if ((err = http_get_line(s, line, sizeof(line), NULL)) < 0) {
++                    /* The peer closed before the next chunk header. That
++                     * includes a missing terminating 0 chunk, so a clean
++                     * TCP close is not a complete chunked message. */
++                    if (err == AVERROR_EOF)
++                        return AVERROR(EIO);
+                     return err;
++                }
+             } while (!*line);    /* skip CR LF from last chunk */
+
+             s->chunksize = strtoull(line, NULL, 16);
+@@ -2351,11 +2357,11 @@
+                 /* a partial reply that ends at its range end is continued */
+                 int more = s->range_end && s->off == s->range_end &&
+                            s->range_end < requested_end(s);
++                do {
++                    if ((err = http_get_line(s, line, sizeof(line), NULL)) < 0)
++                        return err == AVERROR_EOF ? AVERROR(EIO) : err;
++                } while (*line);
+                 if (s->multiple_requests) {
+-                    do {
+-                        if ((err = http_get_line(s, line, sizeof(line), NULL)) < 0)
+-                            return err;
+-                    } while (*line);
+                     s->chunkend = !more;
+                 } else {
+                     av_log(h, AV_LOG_DEBUG, "Last chunk received, closing conn\n");
+@@ -2387,8 +2393,18 @@
+         if (s->off == target_end && target_end < file_end)
+             return AVERROR(EAGAIN); /* reached end of content range */
+         len = ffurl_read(s->hd, buf, size);
++        /* A chunk body that stops short of its declared size is not a
++         * clean end, even when the resource length is unknown. */
++        if (s->chunksize != UINT64_MAX && s->chunksize > 0 &&
++            (!len || len == AVERROR_EOF)) {
++            av_log(h, AV_LOG_ERROR,
++                   "Chunked encoding ended %"PRIu64" bytes early\n",
++                   s->chunksize);
++            return AVERROR(EIO);
++        }
+         if ((!len || len == AVERROR_EOF) &&
+-            (!s->willclose || s->chunksize == UINT64_MAX) && s->off < target_end) {
++            (!s->willclose || s->chunksize == UINT64_MAX) &&
++            target_end != UINT64_MAX && s->off < target_end) {
+             av_log(h, AV_LOG_ERROR,
+                    "Stream ends prematurely at %"PRIu64", should be %"PRIu64"\n",
+                    s->off, target_end
+@@ -2469,7 +2485,8 @@
+         return AVERROR_EOF;
+
+     if (!s->hd)
+-        return s->off < requested_end(s) ? AVERROR(EIO) : AVERROR_EOF;
++        return requested_end(s) != UINT64_MAX && s->off < requested_end(s)
++               ? AVERROR(EIO) : AVERROR_EOF;
+
+     if (s->end_chunked_post && !s->end_header) {
+         err = http_read_header(h);
+@@ -2487,7 +2504,11 @@
+     while (read_ret < 0) {
+         uint64_t target = h->is_streamed ? 0 : s->off;
+         uint64_t file_end = requested_end(s);
+-        bool is_premature = file_end > 0 && s->off < file_end;
++        /* Unknown length: a clean close is EOF. A transport error still
++         * means bytes are missing, so reconnect can recover it. */
++        bool is_premature = file_end > 0 && s->off < file_end &&
++                            (file_end != UINT64_MAX ||
++                             read_ret != AVERROR_EOF);
+
+         if (read_ret == AVERROR_EXIT)
+             break;
+@@ -2531,7 +2552,17 @@
+         reconnect_delay = 1 + 2*reconnect_delay;
+         conn_attempts++;
+         seek_ret = http_seek_internal(h, target, SEEK_SET, 1);
+-        if (seek_ret >= 0 && seek_ret != target) {
++        /* A failed reopen restored the old connection. Keep the reopen error
++         * instead of reading old_hd (which would turn e.g. HTTP 503 into EOF),
++         * and map a headerless EOF to EIO so unknown-length streams still
++         * spend the remaining retry budget. */
++        if (seek_ret < 0) {
++            if (seek_ret == AVERROR_EXIT || seek_ret == AVERROR(EAGAIN))
++                return (int)seek_ret;
++            read_ret = seek_ret == AVERROR_EOF ? AVERROR(EIO) : (int)seek_ret;
++            continue;
++        }
++        if (seek_ret != target) {
+             http_reference_transport_close(s);
+             av_log(h, AV_LOG_ERROR, "Failed to reconnect at %"PRIu64".\n", target);
+             return read_ret;

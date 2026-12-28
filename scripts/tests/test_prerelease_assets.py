@@ -177,17 +177,29 @@ class IncrementalEvidence(unittest.TestCase):
             with self.subTest(label=label), self.assertRaises(ValueError):
                 d.protected_android_gate(evidence, TAG, SOURCE)
 
-    def test_working_tree_has_one_exact_build_and_engine(self):
+    def test_development_inputs_and_frozen_beta_receipts_have_exact_revisions(self):
         project = (ROOT / "app/project.yml").read_text()
         gradle = (ROOT / "android/app/build.gradle.kts").read_text()
         self.assertEqual(verify.source_build(TAG, project, gradle), "307")
         with self.assertRaises(ValueError):
             verify.source_build(TAG, project.replace('"307"', '"308"'), gradle.replace("307", "308"))
-        for path in (*assets.WORKFLOWS.values(), ".github/workflows/android.yml",
-                     "android/native-sync-hosted.init.gradle", "android/owner-history-hosted.init.gradle",
-                     "scripts/verify-native-android-artifacts.sh"):
+        # The published tag keeps its original proof. Pin the development inputs independently.
+        self.assertEqual(verify.ENGINE, "fcd724faaa237604e6309a83b09c471b0d847dc8")
+        development = "648d51c74fc6b92502f70e76185e319642e59447"
+        for path, marker in [
+            (assets.WORKFLOWS["apple"], "NORMAL_NATIVE_REVISION: "),
+            (assets.WORKFLOWS["android"], "ref: "),
+            (".github/workflows/android.yml", "ref: "),
+            ("android/native-sync-hosted.init.gradle", 'receipt.engineSource != "'),
+            ("android/owner-history-hosted.init.gradle", 'receipt.engineSource != "'),
+        ]:
             with self.subTest(path=path):
-                self.assertIn(verify.ENGINE, (ROOT / path).read_text())
+                text = (ROOT / path).read_text()
+                self.assertIn(marker + development, text)
+                self.assertNotIn(marker + verify.ENGINE, text)
+        accepted = (ROOT / "scripts/verify-native-android-artifacts.sh").read_text()
+        for revision in (verify.ENGINE, development):
+            self.assertIn(revision + ") abi_mode=protected-recovery ;;", accepted)
 
 
 class Frameworks(unittest.TestCase):

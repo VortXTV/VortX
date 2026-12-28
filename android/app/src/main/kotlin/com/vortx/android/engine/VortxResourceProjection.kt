@@ -1,7 +1,11 @@
 package com.vortx.android.engine
 
+import com.vortx.android.model.MetaDetail
+import com.vortx.android.model.StreamGroup
+import com.vortx.android.sources.CanonicalContentIdentity
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.IdentityHashMap
 
 /** Presentation-wire projection consumed by EngineState. Does not call or initialize Stremio. */
 internal object VortxResourceProjection {
@@ -41,25 +45,160 @@ internal object VortxResourceProjection {
     }
 
     fun metaDetails(meta: VortxResourceSnapshot, streams: VortxResourceSnapshot?, expectedStream: VortxResourceRequest?,
-                    registry: List<VortxResourceAddon>): String {
+                    registry: List<VortxResourceAddon>): String =
+        metadata(meta, streams, expectedStream, registry).toString()
+
+    private val movieCatalogID = Regex("""(?:tmdb:(?:movie:)?|kitsu:|anilist:|anidb:|mal:)[1-9][0-9]{0,9}""")
+
+    private fun JSONObject.standaloneMovie(): Boolean {
+        val hints = optJSONObject("behaviorHints")
+        return (isNull("type") || opt("type") == "movie") && isNull("season") && isNull("episode") &&
+            !optBoolean("live") && !optBoolean("isLive") && !optBoolean("hasScheduledVideos") &&
+            hints?.optBoolean("isLive") != true && hints?.optBoolean("hasScheduledVideos") != true
+    }
+
+    /** A stream request hint from an unambiguous movie. Never a replacement title or episode. */
+    fun movieVideoId(value: JSONObject): String? {
+        if (value.opt("type") != "movie" || !movieCatalogID.matches(value.optString("id")) || !value.standaloneMovie()) return null
+        val hint = value.optJSONObject("behaviorHints")?.opt("defaultVideoId") as? String ?: return null
+        if (CanonicalContentIdentity.imdb(hint) == null || hint.none { it in '1'..'9' }) return null
+        if (!value.isNull("videos")) {
+            val videos = value.optJSONArray("videos") ?: return null
+            if (videos.length() > 1) return null
+            if (videos.length() == 1) {
+                val only = videos.optJSONObject(0) ?: return null
+                if (only.opt("id") != hint || !only.standaloneMovie()) return null
+            }
+        }
+        return hint
+    }
+
+    // Short declarations use the manifest. A resource object owns its own types and prefixes.
+    private fun JSONObject.acceptsMovieStream(video: String): Boolean {
+        val resources = optJSONArray("resources") ?: return false
+        return (0 until resources.length()).any { i ->
+            val scope = when (val item = resources.opt(i)) {
+                "stream" -> this
+                is JSONObject -> item.takeIf { it.opt("name") == "stream" } ?: return@any false
+                else -> return@any false
+            }
+            val types = scope.optJSONArray("types") ?: return@any false
+            if ((0 until types.length()).none { types.opt(it) == "movie" }) return@any false
+            if (scope.isNull("idPrefixes")) return@any true
+            val prefixes = scope.optJSONArray("idPrefixes") ?: return@any false
+            prefixes.length() == 0 || (0 until prefixes.length()).any { index ->
+                val prefix = prefixes.opt(index)
+                prefix is String && video.startsWith(prefix)
+            }
+        }
+    }
+
+    private fun metadata(meta: VortxResourceSnapshot, streams: VortxResourceSnapshot?, expectedStream: VortxResourceRequest?,
+                         registry: List<VortxResourceAddon>, foregroundMovie: Boolean = false, preferred: String? = null): JSONObject {
         require(meta.request.resource == VortxResourceRequest.Resource.META)
         validate(meta, registry)
         if (streams != null) validate(streams, registry)
         if (streams != null) require(streams.ownerId == meta.ownerId && streams.request == expectedStream &&
             streams.request.resource == VortxResourceRequest.Resource.STREAM && streams.request.type == meta.request.type)
         val embedded = JSONArray()
+        var acceptedVideo = preferred
+        var useFirstMovie = foregroundMovie && preferred == null
         meta.groups.filter { it.status == "ready" }.forEach { group ->
             val value = group.items(meta.request.resource).firstOrNull() ?: return@forEach
+            // The cached ID or first actual description decides which other providers agree.
+            // A null response contributes neither a description nor a preference.
+            if (useFirstMovie) {
+                acceptedVideo = movieVideoId(value)
+                useFirstMovie = false
+            }
             val target = expectedStream ?: VortxResourceRequest(VortxResourceRequest.Resource.STREAM, meta.request.type, meta.request.id)
             val videos = value.optJSONArray("videos") ?: JSONArray()
             val video = (0 until videos.length()).mapNotNull(videos::optJSONObject).find { it.optString("id") == target.id }
-            val items = video?.optJSONArray("streams") ?: if (target.id == meta.request.id) value.optJSONArray("streams") else null
+            val top = if (target.id == meta.request.id) value.optJSONArray("streams") else null
+            val exact = video?.optJSONArray("streams")
+            val items = when {
+                !foregroundMovie || value.opt("id") != meta.request.id || value.opt("type") != "movie" ||
+                    !value.standaloneMovie() || videos.length() != 1 -> exact ?: top
+                exact != null && exact.length() > 0 -> exact
+                top != null && top.length() > 0 && (video == null || video.standaloneMovie()) -> top
+                acceptedVideo != null && movieVideoId(value) == acceptedVideo ->
+                    videos.optJSONObject(0)?.optJSONArray("streams")
+                else -> exact ?: top
+            }
             if (items != null) embedded.put(entry(VortxResourceGroup(group.addonId, "ready", JSONObject().put("streams", items).toString(), null), target, registry))
         }
         return JSONObject().put("selected", JSONObject().put("metaPath", meta.request.json()).put("streamPath", expectedStream?.json() ?: JSONObject.NULL))
             .put("metaItems", JSONArray(meta.groups.map { entry(it, meta.request, registry) }))
             .put("streams", JSONArray(streams?.groups?.map { entry(it, streams.request, registry) } ?: emptyList<JSONObject>()))
-            .put("metaStreams", embedded).toString()
+            .put("metaStreams", embedded)
+    }
+
+    /** One progressive lookup. Keep decoded rows only for its immutable provider receipts.
+     * Recheck transport, request and owner before reuse, and rebuild order from this publication. */
+    class SourceBatch(private val meta: VortxResourceRequest, private val stream: VortxResourceRequest,
+                      private val registry: List<VortxResourceAddon>, private val foregroundMovie: Boolean = false,
+                      movieVideoId: String? = null) {
+        class Projection(val detail: MetaDetail?, val groups: List<StreamGroup>)
+        private var owner: String? = null
+        private val rows = IdentityHashMap<VortxResourceGroup, List<StreamGroup>>()
+        private var priorMetadata = emptyList<VortxResourceGroup>()
+        private var detail: MetaDetail? = null
+        private var embedded = emptyList<StreamGroup>()
+
+        init {
+            require(meta.resource == VortxResourceRequest.Resource.META &&
+                stream.resource == VortxResourceRequest.Resource.STREAM && stream.type == meta.type)
+            require(!foregroundMovie || (meta.type == "movie" && stream.id == meta.id))
+            require(movieVideoId == null || (foregroundMovie && movieCatalogID.matches(meta.id) &&
+                CanonicalContentIdentity.imdb(movieVideoId) != null && movieVideoId.any { it in '1'..'9' }))
+        }
+
+        private val preferred = movieVideoId?.let { stream.copy(id = it) }
+        private val movieLegs = if (preferred == null) emptyMap() else registry.mapNotNull { addon ->
+            val manifest = addon.manifestJson?.let(::JSONObject) ?: return@mapNotNull null
+            if (!manifest.acceptsMovieStream(preferred.id)) return@mapNotNull null
+            val original = stream.takeIf { manifest.acceptsMovieStream(it.id) }
+            addon.id to NativeProviderLeg(preferred, addon, original)
+        }.toMap()
+
+        fun streamLeg(addon: VortxResourceAddon): NativeProviderLeg = movieLegs[addon.id] ?: NativeProviderLeg(stream, addon)
+
+        fun streamRequest(addon: VortxResourceAddon): VortxResourceRequest = movieLegs[addon.id]?.servedRequest ?: stream
+
+        private fun accepts(page: VortxResourceSnapshot): Boolean {
+            if (page.request == meta) return true
+            if (movieLegs.isEmpty()) return page.request == stream
+            if (page.request != stream && page.request != preferred) return false
+            // Check the installation even when the response has no groups.
+            return page.sourceUrls.isNotEmpty() && page.sourceUrls.all { (id, url) ->
+                val addon = registry.find { it.id == id } ?: return@all false
+                addon.transportUrl == url && page.request == streamRequest(addon)
+            }
+        }
+
+        fun project(pages: List<VortxResourceSnapshot>): Projection {
+            if (owner == null) owner = pages.firstOrNull()?.ownerId
+            pages.forEach { page ->
+                require(page.ownerId == owner && accepts(page))
+                validate(page, registry)
+            }
+            val current = pages.filter { it.request == meta }.flatMap { it.groups }.filter { it.status == "ready" }
+            if (priorMetadata != current) {
+                val view = VortxResourceSnapshot(owner.orEmpty(), "projection-only", 0L, meta, current,
+                    registry.associate { it.id to it.transportUrl })
+                val root = metadata(view, null, stream, registry, foregroundMovie, preferred?.id)
+                detail = EngineState.projectedMetaDetail(root)
+                embedded = EngineState.parseStreamGroupArray(root.optJSONArray("metaStreams"), stream.id)
+                priorMetadata = current
+            }
+            val groups = embedded.toMutableList()
+            for (page in pages) if (page.request.resource == VortxResourceRequest.Resource.STREAM) for (group in page.groups) {
+                groups += rows.getOrPut(group) {
+                    EngineState.parseStreamGroupArray(JSONArray().put(entry(group, page.request, registry)), page.request.id)
+                }
+            }
+            return Projection(detail, EngineState.mergeStreamGroups(groups))
+        }
     }
 
     /** A projection container is not a transport receipt. Validate every actual provider receipt first. */

@@ -38,6 +38,10 @@ internal data class RandomTitlePlayRequest(
         id.isNotBlank() && (type == MediaType.MOVIE || type == MediaType.SERIES) &&
         type == currentType && id == currentId && detailGeneration == currentDetailGeneration
 
+    /** A manual choice can retire automatic play while the previous composition is still observing rows. */
+    fun canConsume(live: RandomTitlePlayRequest?): Boolean =
+        !consumed && live?.consumed == false && sameIntent(live)
+
     /** Consumption is a one-shot UI flag, not a new route authority. Clearing the intent is revocation. */
     fun sameIntent(other: RandomTitlePlayRequest?): Boolean = other != null &&
         copy(consumed = false) == other.copy(consumed = false)

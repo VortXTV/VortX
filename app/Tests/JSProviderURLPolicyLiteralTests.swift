@@ -10,6 +10,16 @@ private enum JSProviderURLPolicyLiteralTests {
     private static var failures = 0
 
     static func main() {
+        // JSON options decode scalars as Foundation values. Reject unsupported bodies locally.
+        let unsupported: [Any] = [NSNull(), NSNumber(value: 7), NSNumber(value: true), ["number": Double.nan]]
+        for body in unsupported {
+            expect(JSProviderURLPolicy.requestBody(body) == nil, "Invalid JSON body must refuse the request")
+        }
+        expect(JSProviderURLPolicy.requestBody("café") == Data("café".utf8), "Raw text keeps its UTF-8 bytes")
+        expect(JSProviderURLPolicy.requestBody("") == Data(), "An empty text body remains valid")
+        expect(JSProviderURLPolicy.requestBody(["ok": true]) == Data(#"{"ok":true}"#.utf8), "Object body")
+        expect(JSProviderURLPolicy.requestBody([1, 2]) == Data("[1,2]".utf8), "Array body")
+
         let policy = JSProviderURLPolicy.default
         // These are ordinary syntactic DNS names, NOT proof that any address resolves publicly.
         // The old predicate incorrectly rejects all of the first seven hostnames.

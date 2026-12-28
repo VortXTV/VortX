@@ -8,19 +8,23 @@ enum ReleaseAgenda {
         case instant(Date)
         case day(String)
 
+        // Long watch histories can check hundreds of dates in one detail pass.
+        // Reuse the value formatters instead of creating ICU formatters for each row.
+        static let utcDay = Date.ISO8601FormatStyle().year().month().day()
+        private static let seconds = Date.ISO8601FormatStyle()
+        private static let fractions = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+
         static func parse(_ value: String?) -> Self? {
             guard let value, value.utf8.count <= 48 else { return nil }
             if value.utf8.count == 10 {
-                let format = ReleaseAgenda.format("yyyy-MM-dd")
-                guard let date = format.date(from: value), format.string(from: date) == value else { return nil }
+                guard let date = try? utcDay.parse(value), utcDay.format(date) == value else { return nil }
                 return .day(value)
             }
             guard value.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]+)?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\z"#,
                               options: .regularExpression) != nil,
                   parse(String(value.prefix(10))) != nil else { return nil }
-            let parser = ISO8601DateFormatter()
-            if value.contains(".") { parser.formatOptions.insert(.withFractionalSeconds) }
-            return parser.date(from: value).map(Self.instant)
+            let parser = value.contains(".") ? fractions : seconds
+            return (try? parser.parse(value)).map(Self.instant)
         }
 
         func date(in calendar: Calendar) -> Date {
@@ -32,6 +36,21 @@ enum ReleaseAgenda {
                 return format.date(from: day) ?? .distantPast
             }
         }
+    }
+
+    /// A missing date is a legacy episode. Keep an invalid supplied value out of
+    /// unattended playback, including after saving a local copy. Never persist the raw label.
+    static func automaticEpisodeDate(_ released: String?) -> Date? {
+        guard let raw = released?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        guard let stamp = Stamp.parse(raw) else { return .distantFuture }
+        switch stamp {
+        case .instant(let instant): return instant
+        case .day(let day): return (try? Stamp.utcDay.parse(day)) ?? .distantFuture
+        }
+    }
+
+    static func episodeHasAired(_ released: String?, now: Date = Date()) -> Bool {
+        automaticEpisodeDate(released).map { $0 <= now } ?? true
     }
 
     static func isSaved(removed: Bool?, temp: Bool?, previouslyWatched: Bool?) -> Bool {

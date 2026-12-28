@@ -3,13 +3,72 @@ package com.vortx.android.skip
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class SkipTimestampStoreTest {
     @get:Rule val directory = TemporaryFolder()
+
+    @Test fun tenThousandRowsMigrateOnceAndOnlyOnePageChangesPerEdit() = runBlocking {
+        val file = directory.newFile("skip-timestamps.json")
+        val parts = file.resolveSibling(file.name + ".parts")
+        val pending = file.resolveSibling(file.name + ".pending")
+        val now = System.currentTimeMillis()
+        fun key(index: Int) = "skipdb:v3:tt" + (1_000_000 + index) + ":1:1:100:100000"
+        val scene = StoredSpan("post_credit", 88_521, null, 0.6, releaseMatched = true)
+        val hit = SkipTimestampStore.Entry(now, listOf(scene), 13_000)
+        val row = JSONObject("""{"fetchedAt":$now,"storyAware":true,"introEstimateMs":13000,"spans":[
+            {"kind":"post_credit","startMs":88521,"endMs":null,"confidence":0.6,"releaseMatched":true}]}""")
+        val seed = JSONObject()
+        repeat(10_000) { seed.put(key(it), row) }
+        seed.put(key(1), JSONObject("""{"fetchedAt":$now,"spans":[]}"""))
+        seed.put(key(2), JSONObject("""{"fetchedAt":$now,"spans":[],"storyAware":true}"""))
+        file.writeText(seed.toString())
+        val legacy = file.length()
+        // Simulate interruption before a complete directory can be published.
+        pending.mkdir()
+        pending.resolve("0.json").writeText("{}")
+        val first = SkipTimestampStore(file)
+        assertEquals(hit, first.entry(key(0)))
+        fun pages() = if (file.exists()) listOf(file) else requireNotNull(parts.listFiles()).toList()
+        val files = pages()
+        val baseline = 1_000_000_000_000L
+        fun mark() = files.forEach { check(it.setLastModified(baseline)) }
+        fun measured(name: String) {
+            val changed = pages().filter { it.lastModified() != baseline }
+            val bytes = changed.sumOf { it.length() }
+            println("Android skip cache $name 10000 rows, " + changed.size + " files, $bytes bytes, legacy $legacy")
+            assertEquals(1, changed.size)
+            assertTrue("only a small page should be replaced", bytes in 1L until legacy / 16)
+        }
+        assertEquals(10_000, files.sumOf { JSONObject(it.readText()).length() })
+        assertTrue(files.size <= 64)
+        mark()
+        val replacement = hit.copy(introEstimateMs = 99_999)
+        first.store(replacement, key(8_125))
+        measured("update")
+        val second = SkipTimestampStore(file)
+        assertEquals(replacement, second.entry(key(8_125)))
+        assertEquals(SkipTimestampStore.Entry(now, emptyList(), storyAware = false), second.entry(key(1)))
+        assertEquals(SkipTimestampStore.Entry(now, emptyList()), second.entry(key(2)))
+        mark()
+        val revision = second.revision(key(8_125))
+        second.invalidate(key(8_125))
+        assertFalse(second.store(hit, key(8_125), revision))
+        measured("invalidation")
+        second.store(SkipTimestampStore.Entry(now - 86_400_001L, emptyList()), key(3))
+        second.store(hit.copy(fetchedAt = now - 14L * 86_400_000L - 1L), key(4))
+        val third = SkipTimestampStore(file)
+        for (index in listOf(3, 4, 8_125)) assertNull(third.entry(key(index)))
+        assertEquals(hit, third.entry(key(9_999)))
+        assertTrue(parts.deleteRecursively())
+        third.store(replacement, key(10_000))
+        assertEquals(replacement, SkipTimestampStore(file).entry(key(10_000)))
+    }
 
     @Test fun estimatesExpireWithTheirEntriesEvenWithoutAProcessRestart() = runBlocking {
         val file = directory.newFile()

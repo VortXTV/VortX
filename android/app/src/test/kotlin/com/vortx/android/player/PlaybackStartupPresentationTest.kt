@@ -10,6 +10,16 @@ class PlaybackStartupPresentationTest {
     private fun video(clock: Double = 1.0) = MpvStartupSample(clock, null, true, true, false, 1920, 1080, false, false)
     private fun audio(clock: Double = 1.0) = MpvStartupSample(clock, clock, false, false, true, 0, 0, false, false)
 
+    @Test fun onlyPlaybackEvidenceCanStartQualityMenuWork() {
+        val window = StartupCoverWindow(0)
+        assertFalse(window.pending(12_000, pending, true))
+        assertFalse(pending.canPrepareQualityMenu)
+        assertFalse(PlaybackStartupEvidence.UNAVAILABLE.canPrepareQualityMenu)
+        assertTrue(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME.canPrepareQualityMenu)
+        assertTrue(PlaybackStartupEvidence.SAME_MEDIA_REMOUNT.canPrepareQualityMenu)
+        assertTrue(PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK.canPrepareQualityMenu)
+        assertTrue(PlaybackStartupEvidence.AUDIO_ONLY.canPrepareQualityMenu)
+    }
     @Test fun deadlineDismissalIsNotAnEngineReceiptAndNeverRearms() {
         val window = StartupCoverWindow(100)
         assertTrue(window.pending(100, pending, true))

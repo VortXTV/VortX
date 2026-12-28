@@ -174,7 +174,41 @@ struct SourceWaitingFilterControls: View {
 }
 
 struct SourceQuickFilterHelp: View {
+    let pinContext: SourcePinContext?
+    let groups: [SourceQuickFilterPolicy.Group]
+    let hasSourceMenu: @MainActor (CoreStream) -> Bool
+    @ObservedObject private var pinStore = SourcePinStore.shared
+
+    init(pinContext: SourcePinContext?, groups: [SourceQuickFilterPolicy.Group],
+         hasSourceMenu: @escaping @MainActor (CoreStream) -> Bool) {
+        self.pinContext = pinContext
+        self.groups = groups
+        self.hasSourceMenu = hasSourceMenu
+    }
+
+    private var repinAction: String? {
+        guard let pinContext else { return nil }
+        return pinStore.repinAction(pinContext) { base in
+            groups.contains { item in
+                item.group.id == base && item.rows.contains { $0.stream.archive == nil && hasSourceMenu($0.stream) }
+            }
+        }
+    }
+
     var body: some View {
+        if let action = repinAction {
+            #if os(tvOS)
+            Text("Several add-ons match your saved pin. Hold Select on the source you want, then choose “\(action)”.")
+                .font(Theme.Typography.label).vortxSourceCaption()
+                .fixedSize(horizontal: false, vertical: true)
+            #elseif os(macOS)
+            Text("Several add-ons match your saved pin. Control-click the source you want, then choose “\(action)”.")
+                .font(Theme.Typography.label)
+            #else
+            Text("Several add-ons match your saved pin. Touch and hold the source you want, then choose “\(action)”.")
+                .font(Theme.Typography.label)
+            #endif
+        }
         Text("List only; Play and Quality are unchanged. Cache reflects the last successful account check, not guaranteed availability. Range and codec are provider-reported, not verified. Unknown is not SDR or uncached.")
             .font(Theme.Typography.label)
             #if os(tvOS)

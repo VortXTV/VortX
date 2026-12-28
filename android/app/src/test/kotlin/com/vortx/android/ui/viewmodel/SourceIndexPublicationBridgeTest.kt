@@ -5,14 +5,23 @@ import com.vortx.android.data.SourcePreparation
 import com.vortx.android.data.SourcePreparationAdoption
 import com.vortx.android.data.StreamLoadUpdate
 import com.vortx.android.engine.SourceListModel
+import com.vortx.android.engine.SourceListState
+import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlayerSourceSwitchCommitGate
 import com.vortx.android.singularity.SourceIndexClient
+import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sources.SourceRequestFence
+import com.vortx.android.ui.UiState
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -25,6 +34,224 @@ class SourceIndexPublicationBridgeTest {
     private val ordinary = group("ordinary-1", "Configured add-on", "https://addon.invalid/manifest.json")
     private val ordinaryNamedSingularity = group("own-1", "Singularity", "https://own-addon.invalid/manifest.json")
     private val pooled = group("pooled-1", "Singularity", SourceIndexClient.GROUP_ID)
+
+    @Test fun emptyAssemblyFromBeforeAReplyCannotClearItsRowsOrItsQualityMenu() {
+        val bridge = SourceIndexPublicationBridge()
+        val fence = SourceRequestFence("profile")
+        val request = fence.begin("profile", "movie")
+        val ctx = SourceListModel.Context(requestGeneration = request.generation, streamId = request.targetId)
+        val original = StreamRanking.reading()
+        try {
+            val empty = SourceListModel.assemble(emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), ctx)
+            assertNull(bridge.rowsAheadOfAssembly(request, empty, listOf(ordinary)))
+            val rows = bridge.accept(request, "current", listOf(ordinary))
+            assertSame(rows, bridge.rowsAheadOfAssembly(request, empty, rows))
+            val options = checkNotNull(bridge.playerQualityOptions(request, empty, rows))
+            assertFalse(options.isInitialized())
+            assertSame(ordinary.streams.single(), options.value.single().second)
+            assertNull(bridge.rowsAheadOfAssembly(request, empty.copy(groups = rows), rows))
+
+            val filtered = SourceListModel.assemble(rows, emptyList(), emptyList(), emptyList(), emptyList(),
+                ctx.copy(disabledAddons = setOf(ordinary.addon)))
+            assertTrue(filtered.groups.isEmpty())
+            assertNull(bridge.rowsAheadOfAssembly(request, filtered, rows))
+            assertTrue(checkNotNull(bridge.playerQualityOptions(request, filtered, rows)).value.isEmpty())
+            bridge.accept(request, "next", emptyList())
+            assertNull(bridge.rowsAheadOfAssembly(request, empty, rows))
+            bridge.accept(request, "pool", listOf(pooled))
+            bridge.revoke("pool")
+            assertNull(bridge.rowsAheadOfAssembly(request, empty, rows))
+            bridge.accept(request, "last", rows)
+            assertNull(bridge.rowsAheadOfAssembly(fence.begin("profile", "movie"), empty, rows))
+        } finally {
+            StreamRanking.installReading(original)
+        }
+    }
+
+    @Test fun earlyQualityChoicesKeepRequestPreferencesWhenAnotherTitleAssembles() {
+        val bridge = SourceIndexPublicationBridge()
+        val request = SourceRequestFence("profile").begin("profile", "movie")
+        val first = source("first", "Provider").copy(title = "Movie 1080p WEB")
+        val second = source("second", "Provider").copy(title = "Movie 1080p WEB alternate")
+        val rows = listOf(ordinary.copy(streams = listOf(first, second)))
+        val ctx = SourceListModel.Context(
+            requestGeneration = request.generation, streamId = request.targetId,
+            prefs = SourcePrefsSnapshot.DEFAULT.copy(preferTerms = listOf("alternate")),
+        )
+        val original = StreamRanking.reading()
+        try {
+            val empty = SourceListModel.assemble(emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), ctx)
+            bridge.accept(request, "current", rows)
+            StreamRanking.installReading(SourcePrefsSnapshot.DEFAULT)
+            val options = checkNotNull(bridge.playerQualityOptions(request, empty, rows))
+            assertFalse(options.isInitialized())
+            assertSame(second, options.value.single().second)
+        } finally {
+            StreamRanking.installReading(original)
+        }
+    }
+
+    @Test fun retainingEarlyRowsAppliesLivePoolRevocationBeforeTheNotificationArrives() {
+        var active = true
+        val bridge = SourceIndexPublicationBridge { active }
+        val request = SourceRequestFence("profile").begin("profile", "movie")
+        val state = SourceListState(requestGeneration = request.generation, streamId = request.targetId)
+        val rows = bridge.accept(request, "mix", listOf(ordinary, pooled))
+        assertSame(rows, bridge.rowsAheadOfAssembly(request, state, rows))
+        active = false
+        assertEquals(listOf(ordinary), bridge.rowsAheadOfAssembly(request, state, rows))
+        val options = checkNotNull(bridge.playerQualityOptions(request, state, rows))
+        assertSame(ordinary.streams.single(), options.value.single().second)
+    }
+
+    @Test fun queuedMovieReceivesTheLatestVisibleRowsBeforeItsFirstDraw() = runTest {
+        val request = SourceRequestFence("profile").begin("profile", "movie")
+        val first = UiState.Success(listOf(ordinary))
+        val refreshed = UiState.Success(listOf(ordinary.copy(streams = listOf(ordinary.streams.single().copy(id = "new")))))
+        val replies = directMovieReplies()
+        // Subscribe now, then hold delivery until both offers have run on the same dispatcher turn.
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) { withTimeout(1_000) { replies.first() } }
+        assertTrue(replies.tryEmit(request to first))
+        assertTrue(replies.tryEmit(request to refreshed))
+        val (token, visible) = waiting.await()
+        assertSame(request, token)
+        assertSame(refreshed, visible)
+        assertTrue(replies.replayCache.isEmpty())
+    }
+
+    @Test fun laterWatchDoesNotReceiveAnEarlierMovieReply() = runTest {
+        val fence = SourceRequestFence("profile")
+        val replies = directMovieReplies()
+        val visible = UiState.Success(listOf(ordinary))
+        replies.tryEmit(fence.begin("profile", "old") to visible)
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) { withTimeout(1_000) { replies.first() } }
+        val current = fence.begin("profile", "new")
+        assertTrue(replies.tryEmit(current to visible))
+        assertSame(current, waiting.await().first)
+    }
+
+    @Test fun directMovieWakeRequiresAllSourcesAndNoPendingPool() {
+        val ready = StreamLoadUpdate(listOf(ordinary), 1, 1, terminal = false, selectionReady = true, sourcePublicationId = "movie")
+        // Optional metadata can still be pending when the last ordinary stream group arrives.
+        assertTrue(ready.isDirectMovieReply { false })
+        assertTrue(ready.copy(terminal = true).isDirectMovieReply { false })
+        assertFalse(ready.isDirectMovieReply { it == "movie" })
+        for (partial in listOf(
+            ready.copy(selectionReady = false), ready.copy(selectionOnly = true), ready.copy(timedOut = true),
+            ready.copy(total = 2), ready.copy(loaded = 0, total = 0), ready.copy(sourcePublicationId = null),
+            ready.copy(groups = emptyList()), ready.copy(groups = listOf(ordinary.copy(streams = emptyList()))),
+            ready.copy(groups = listOf(ordinary, ordinaryNamedSingularity)), ready.copy(groups = listOf(pooled)),
+        )) assertFalse(partial.isDirectMovieReply { false })
+    }
+
+    @Test fun mixedDirectGroupsKeepTheUsualWatchPath() {
+        val row = ordinary.streams.single()
+        fun snapshot(second: StreamSource) = StreamLoadUpdate(
+            listOf(ordinary.copy(streams = listOf(row, second))), 1, 1, terminal = true, sourcePublicationId = "movie",
+        )
+        assertTrue(snapshot(row.copy(url = "http://fixture.invalid/m")).isDirectMovieReply { false })
+        for (other in listOf(
+            row.copy(url = null), row.copy(url = "magnet:fixture"), row.copy(isMediaServer = true),
+            row.copy(isTorrent = true), row.copy(infoHash = "fixture"), row.copy(communityJsTransport = true),
+            row.copy(usenetKnownHash = "fixture"), row.copy(nzbUrl = "nzb"), row.copy(nzbUrls = listOf("nzb")), row.copy(usenetServers = listOf("fixture")),
+            row.copy(externalUrl = "fixture"), row.copy(ytId = "fixture"), row.copy(archive = StreamSource.Archive(0, null, listOf(256L))),
+        )) assertFalse(snapshot(other).isDirectMovieReply { false })
+    }
+
+    @Test fun qualityFallbackDefersTheScanButKeepsTheRowsAndPreferencesAtHandoff() {
+        val bridge = SourceIndexPublicationBridge()
+        val request = SourceRequestFence("profile").begin("profile", "episode-1")
+        val first = source("first", "Provider").copy(title = "Movie 1080p WEB")
+        val second = source("second", "Provider").copy(title = "Movie 1080p WEB alternate")
+        val groups = listOf(ordinary.copy(streams = listOf(first, second)))
+        val state = SourceListState()
+        val original = StreamRanking.reading()
+        try {
+            StreamRanking.installReading(SourcePrefsSnapshot.DEFAULT.copy(preferTerms = listOf("alternate")))
+            val options = checkNotNull(bridge.playerQualityOptions(request, state, groups))
+            val expected = StreamRanking.resolutionOptions(groups)
+            assertSame(second, expected.single().second)
+            assertFalse(options.isInitialized())
+
+            StreamRanking.installReading(SourcePrefsSnapshot.DEFAULT)
+            val replacement = checkNotNull(bridge.playerQualityOptions(request, state, groups))
+            assertSame(first, replacement.value.single().second)
+            assertFalse(options.isInitialized())
+            assertEquals(expected, options.value)
+            assertSame(options.value, options.value)
+        } finally {
+            StreamRanking.installReading(original)
+        }
+    }
+
+    @Test fun assembledMenuIsLazyAcrossStateComparisonAndKeepsItsOwnPreferenceSnapshot() {
+        val request = SourceRequestFence("profile").begin("profile", "episode-1")
+        val bridge = SourceIndexPublicationBridge()
+        val first = ordinary.streams.single().copy(title = "1080p WEB")
+        val second = pooled.streams.single().copy(title = "1080p WEB alternate")
+        val groups = mutableListOf(ordinary.copy(streams = listOf(first)), pooled.copy(streams = listOf(second)))
+        fun prefs(prefer: List<String>) = SourcePrefsSnapshot.DEFAULT.copy(
+            useAddonOrder = true, preferTerms = prefer, keywordsAreRegex = true, excludeRegex = Regex("diagnostics"),
+        )
+        val original = StreamRanking.reading()
+        fun assemble(reading: SourcePrefsSnapshot) = SourceListModel.assemble(
+            groups, emptyList(), emptyList(), emptyList(), emptyList(), SourceListModel.Context(
+                requestGeneration = request.generation, streamId = request.targetId, prefs = reading,
+            ),
+        )
+        try {
+            bridge.accept(request, "current", groups)
+            val state = assemble(prefs(listOf("alternate")))
+            val choices = checkNotNull(bridge.playerQualityOptions(request, state, null))
+            val equivalent = assemble(prefs(listOf("alternate")))
+            assertEquals(state, equivalent)
+            assertEquals(state.hashCode(), equivalent.hashCode())
+            assertEquals(state, state.copy())
+            val next = assemble(prefs(emptyList()))
+            assertEquals(state.groups, next.groups)
+            assertSame(first, next.best)
+            assertSame(first, state.best)
+            assertFalse(state == next)
+            assertFalse(choices.isInitialized())
+            assertSame(choices, bridge.playerQualityOptions(request, state, null))
+            groups.clear()
+            assertEquals(listOf("1080p"), state.tiers)
+            assertFalse(choices.isInitialized())
+            assertSame(second, choices.value.single().second)
+            assertSame(choices.value, state.resolutionOptions)
+            assertSame(first, next.resolutionOptions.single().second)
+            assertEquals(state, equivalent)
+            val unpublished = checkNotNull(bridge.playerQualityOptions(request, equivalent, null))
+            bridge.revoke("current")
+            val filtered = checkNotNull(bridge.playerQualityOptions(request, equivalent, equivalent.groups))
+            assertSame(first, filtered.value.single().second)
+            assertFalse(unpublished.isInitialized())
+        } finally {
+            StreamRanking.installReading(original)
+        }
+    }
+
+    @Test fun playerQualitiesReuseOnlyMatchingActivePublicationsAndStripRevokedPoolRows() {
+        val bridge = SourceIndexPublicationBridge()
+        val request = SourceRequestFence("profile").begin("profile", "episode-1")
+        val groups = listOf(ordinary, pooled)
+        bridge.accept(request, "current", groups)
+        val state = SourceListState(requestGeneration = request.generation, streamId = request.targetId, groups = listOf(pooled))
+        val choices = state.resolutionOptions
+        assertSame(pooled.streams.single(), choices.single().second)
+        assertNull(bridge.playerQualityOptions(null, state, groups))
+        assertSame(choices, bridge.playerQualityOptions(request, state, null)?.value)
+        assertNull(bridge.playerQualityOptions(request, state.copy(streamId = "episode-2"), null))
+        val pending = bridge.playerQualityOptions(request, state.copy(requestGeneration = -1), listOf(ordinary))
+        assertSame(ordinary.streams.single(), pending?.value?.single()?.second)
+
+        bridge.revoke("current")
+        val fallback = checkNotNull(bridge.playerQualityOptions(request, state, groups))
+        assertFalse(fallback.isInitialized())
+        assertSame(ordinary.streams.single(), fallback.value.single().second)
+        val updated = checkNotNull(bridge.playerQualityOptions(request, state, listOf(ordinaryNamedSingularity, pooled)))
+        assertSame(ordinaryNamedSingularity.streams.single(), updated.value.single().second)
+    }
 
     @Test fun replayBeforeFirstSnapshotStripsOnlyPoolAndKeepsLaterOrdinaryPartials() {
         val bridge = SourceIndexPublicationBridge()

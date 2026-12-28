@@ -107,6 +107,6 @@ fun Chip(
         if (leadingIcon != null) {
             Icon(leadingIcon, contentDescription = null, tint = textColor, modifier = Modifier.size(16.dp))
         }
-        Text(text = label, style = VortXTheme.type.label.copy(color = textColor))
+        Text(text = label, style = VortXTheme.type.label.copy(color = textColor, shadow = VortXGlass.shadowForInk(textColor)))
     }
 }

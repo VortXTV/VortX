@@ -14,6 +14,7 @@
 import Foundation
 
 @main
+@MainActor
 enum MetaResolutionFallbackTests {
     private static var failures = 0
 
@@ -136,11 +137,45 @@ enum MetaResolutionFallbackTests {
         let tv = source("app/SourcesTV/DetailView.swift", root: root)
         let ios = source("app/SourcesiOS/iOSDetailView.swift", root: root)
 
+        for (surface, detail, resident) in [("tvOS", tv, "fencedMeta"), ("iOS/Mac", ios, "meta")] {
+            let known = "} else if \(resident) != nil || metaRequestID.hasPrefix(\"tt\") {"
+            let firstOpen = detail.components(separatedBy: known).dropFirst().first?
+                .components(separatedBy: "\n            } else {").first ?? ""
+            check(firstOpen.contains("loadMovieStreamsIfNeeded()") && !firstOpen.contains("core.loadMeta("),
+                  "\(surface) starts one combined IMDb lookup without a superseded metadata load")
+            let adoption = detail.components(separatedBy: "private func adoptRecoveredIMDbID(").dropFirst().first?
+                .components(separatedBy: "\n    }").first ?? ""
+            let knownMovie = adoption.components(separatedBy: "} else {").first ?? ""
+            check(knownMovie.contains("requestType == \"movie\", imdb.hasPrefix(\"tt\"), liveChannelPage == nil")
+                    && knownMovie.components(separatedBy: "core.loadMeta(").count == 2
+                    && knownMovie.contains("core.loadMeta(type: requestType, id: imdb, streamType: requestType, streamId: imdb)")
+                    && !knownMovie.contains("loadMovieStreamsIfNeeded()"),
+                  "\(surface) submits a recovered movie once with the mapped type and identity")
+            check(adoption.contains("core.loadMeta(type: requestType, id: imdb)")
+                    && adoption.contains("if requestType != \"series\" { loadMovieStreamsIfNeeded() }"),
+                  "\(surface) still waits for an episode before requesting series streams")
+            let coverage = models.components(separatedBy: "func coversMovieLookup(").dropFirst().first?
+                .components(separatedBy: "\n    }").first ?? ""
+            check(detail.contains("details?.coversMovieLookup(for: metaRequestID, type: effectiveType,")
+                    && detail.contains("streamID: streamId, isLive: liveChannelPage != nil)")
+                    && coverage.contains("selected.metaPath.id == id")
+                    && coverage.contains("selected.metaPath.type == type"),
+                  "\(surface) checks title identity and type before reusing resident streams")
+        }
+
         check(models.contains("let selected: CoreMetaSelection?"), "CoreModels decodes selected.metaPath")
         check(models.contains("func metaResolution(for requestedID: String)"), "CoreModels exposes scoped resolution")
+        // The full-value gate also catches selection and resolution transitions. Require
+        // both inputs to the decision in the actual equality implementation.
+        let equality = models.components(separatedBy: "extension CoreMetaDetails: Equatable {").dropFirst().first?
+            .components(separatedBy: "\n}").first ?? ""
+        let fullValueGate = bridge.contains("func metaDetailsNeedsRepublish(current: CoreMetaDetails?, next: CoreMetaDetails?) -> Bool {\n        current != next\n    }")
+            && equality.contains("lhs.selected == rhs.selected\n            && lhs.metaItems == rhs.metaItems")
+            && models.contains("extension CoreMetaEntry: Equatable {}")
+            && models.contains("extension CoreMetaSelection: Equatable {}")
         check(
-            bridge.contains("current.selectedMetaID != next.selectedMetaID")
-                && bridge.contains("current.metaResolution != next.metaResolution"),
+            fullValueGate || (bridge.contains("current.selectedMetaID != next.selectedMetaID")
+                && bridge.contains("current.metaResolution != next.metaResolution")),
             "CoreBridge republishes selection and resolution transitions"
         )
         check(

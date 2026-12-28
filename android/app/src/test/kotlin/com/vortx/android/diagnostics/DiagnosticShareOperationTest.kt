@@ -4,6 +4,9 @@ import java.io.IOException
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.ui.profilepicker.pickerDiagnosticExportAllowed
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -86,6 +89,59 @@ class DiagnosticShareOperationTest {
         })
         assertEquals(DiagnosticShareOutcome.FAILED, result)
         assertFalse(result.message.orEmpty().contains("fixture-private"))
+    }
+
+    @Test fun signInBindsTheRenderedViewerAndNeverPromotesRecoveryToFullLogs() = runBlocking {
+        var viewer: Any? = Any()
+        var unlocked = true
+        var staged = 0
+        var shared = 0
+        fun capture(): SignInDiagnosticAccess {
+            val original = viewer
+            return SignInDiagnosticAccess({ original === viewer }, { unlocked })
+        }
+        suspend fun export(access: SignInDiagnosticAccess, duringStage: () -> Unit = {}) =
+            performDiagnosticShare(
+                stage = { staged++; duringStage(); if (access.recoveryOnly) "recovery" else "full" },
+                present = { shared++; assertEquals(if (access.recoveryOnly) "recovery" else "full", it); true },
+                mayShare = access::mayShare,
+            )
+        val first = capture()
+        assertFalse(first.recoveryOnly)
+        assertEquals(DiagnosticShareOutcome.BLOCKED, export(first) { viewer = Any() })
+        assertEquals(DiagnosticShareOutcome.BLOCKED, export(first))
+        assertEquals(1, staged)
+        assertEquals(0, shared)
+        assertEquals(DiagnosticShareOutcome.BLOCKED, export(capture()) { unlocked = false })
+        val limited = capture()
+        assertTrue(limited.recoveryOnly)
+        assertEquals(DiagnosticShareOutcome.SHARED, export(limited) { unlocked = true })
+        assertTrue(limited.recoveryOnly)
+        assertEquals(DiagnosticShareOutcome.BLOCKED, export(limited) { viewer = null })
+        assertEquals(DiagnosticShareOutcome.SHARED, export(capture()))
+        assertEquals(2, shared)
+    }
+
+    @Test fun aNonCooperativeStageCannotOpenTheChooserAfterDismissal() = runBlocking {
+        var presented = false
+        val export = launch {
+            performDiagnosticShare(stage = {
+                currentCoroutineContext().job.cancel()
+                Any()
+            }, present = { presented = true; true })
+        }
+        export.join()
+        assertTrue(export.isCancelled)
+        assertFalse(presented)
+    }
+
+    @Test fun unifiedSignInRequiresAnExplicitCheckForBothExportKinds() {
+        fun source(name: String) = java.io.File("src/main/kotlin/com/vortx/android/ui/$name.kt").readText()
+        val form = source("screens/UnifiedSignInScreen")
+        val host = source("VortXApp").substringAfter("UnifiedSignInScreen(").substringBefore("return@VortXTheme")
+        assertFalse("DiagnosticLogAction()" in form)
+        assertTrue("mayShare = diagnosticAdmission" in form && "recoveryOnly = diagnosticRecoveryOnly" in form)
+        assertTrue("diagnosticAdmission =" in host && "diagnosticRecoveryOnly =" in host)
     }
 
     @Test fun `cancellation is rethrown before presenting`() = runBlocking {

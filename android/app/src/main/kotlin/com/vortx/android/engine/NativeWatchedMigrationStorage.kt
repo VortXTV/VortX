@@ -7,7 +7,7 @@ import com.vortx.android.engine.LegacyWatchedBitfieldMigrationEvidence as Watche
 /** Device-local journal only. Each source is retained exactly once; this is never nativeSync or
  * cloud material. Schema 1 inline rows remain readable. Schema 2 changes only source storage,
  * not the exact account/owner/profile/UID/row authority checked by the original replay. */
-internal class NativeWatchedMigrationStorage private constructor(private val snapshot: String) {
+internal class NativeWatchedMigrationStorage private constructor(private val snapshot: String, val isEmpty: Boolean) {
     private fun json() = JSONObject(snapshot)
     fun sources(): JSONObject = json().getJSONObject(SOURCES)
     fun records(key: String): JSONArray = json().getJSONArray(key)
@@ -57,18 +57,23 @@ internal class NativeWatchedMigrationStorage private constructor(private val sna
         }
         fun evidence(record: JSONObject) = add(record, EVIDENCE, JSONObject())
         fun pending(record: JSONObject) = add(record, PENDING, JSONObject())
+        fun reservePending(row: WatchedCandidate) {
+            val record = row.pending("episode_inventory_unavailable")
+            val identity = nativeWatchedRecordIdentity(record)
+            if (identity !in accepted && identity !in pending) pending(record)
+        }
         internal fun add(record: JSONObject, key: String, pool: JSONObject) {
             val inline = expand(record, pool)
             val digest = inline.getString("sourceDocumentSha256")
             val encoded = inline.getString("sourceDocumentBase64")
+            val scope = WatchedEvidence.Scope(inline.getString("accountId"), inline.getString("profileId"),
+                inline.opt("verifiedStreamingUid") as? String, inline.getString("ownerProfileId"))
             val source = material.getOrPut(digest) {
                 val bytes = watchedDecode64(encoded)
                 require(watchedSHA(bytes) == digest) { "Watched source pool digest mismatch" }
-                WatchedEvidence.SourceMaterial(bytes)
+                WatchedEvidence.SourceMaterial(bytes, scope)
             }
             require(source.base64 == encoded) { "Conflicting watched source digest" }
-            val scope = WatchedEvidence.Scope(inline.getString("accountId"), inline.getString("profileId"),
-                inline.opt("verifiedStreamingUid") as? String, inline.getString("ownerProfileId"))
             if (scanned.add(digest + if (scope.verifiedStreamingUID == null) ":shared" else ":own"))
                 requireWatchedSourceCredentialFree(scope, source.bytes())
             val checked = if (key == EVIDENCE) NativeWatchedRowEvidence.replay(inline, source, false) { true }.archive()
@@ -87,7 +92,8 @@ internal class NativeWatchedMigrationStorage private constructor(private val sna
                 val sourceBytes = if (sources.has(digest)) 0L else
                     JSONObject.quote(digest).toByteArray(Charsets.UTF_8).size.toLong() + 1 +
                         JSONObject.quote(encoded).toByteArray(Charsets.UTF_8).size + if (sources.length() == 0) 0 else 1
-                require(retainedBytes + recordBytes + sourceBytes <= 16_777_216L) { "Watched journal exceeds retained document limit" }
+                if (retainedBytes + recordBytes + sourceBytes > NativeProfileOverlayWitness.MAX_BYTES)
+                    throw NativeAccountLimitExceeded("Watched journal exceeds retained document limit")
                 retainedBytes += recordBytes + sourceBytes
                 destination[identity] = checked
             }
@@ -98,7 +104,7 @@ internal class NativeWatchedMigrationStorage private constructor(private val sna
                 .put(PENDING, JSONArray(pending.values.toList()))
             // The same 16 MiB strict admission applies after compaction, never to an expanded
             // N-source intermediate. The containing host/preflight is checked independently.
-            return NativeWatchedMigrationStorage(nativeWatchedDocumentSnapshot(value).toString(Charsets.UTF_8))
+            return NativeWatchedMigrationStorage(nativeWatchedDocumentSnapshot(value).toString(Charsets.UTF_8), sources.length() == 0)
         }
     }
 

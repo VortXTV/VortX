@@ -254,7 +254,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                     done += count
                     if (done - last >= PROGRESS_MIN_BYTES) {
                         last = done
-                        DownloadManager.handleTransferProgress(id, generation, persistIndex = false) {
+                        DownloadManager.handleTransferProgress(id, generation, write = DownloadIndexWrite.MEMORY) {
                             it.copy(bytesDone = done)
                         } ?: throw StaleTransferGenerationException()
                     }
@@ -325,6 +325,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             DownloadManager.handleTransferProgress(
                 id = record.id,
                 generation = generation,
+                write = DownloadIndexWrite.VERIFIED,
                 checkStorage = true,
             ) {
                 it.copy(
@@ -519,13 +520,13 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                             lastPushBytes = written
                             lastPushAt = now
                             val total = if (declaredTotal > 0) declaredTotal else 0L
-                            // persistIndex = false: a bare progress tick must not re-encode + rewrite the JSON index
+                            // A bare progress tick must not re-encode + rewrite the JSON index
                             // several times a second. A crash mid-download only loses a cosmetic byte count -- the
                             // real resume state is the .part file's length, which is always accurate.
                             DownloadManager.handleTransferProgress(
                                 id = record.id,
                                 generation = generation,
-                                persistIndex = false,
+                                write = DownloadIndexWrite.MEMORY,
                                 checkStorage = peer != null || total <= 0,
                             ) {
                                 it.copy(bytesDone = written, bytesTotal = if (total > 0) total else it.bytesTotal)

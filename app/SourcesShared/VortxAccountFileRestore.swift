@@ -162,8 +162,9 @@ enum VortxAccountFileRestore {
             stored: candidate.document, accountId: input.accountID, version: candidate.version) else {
             throw VortxAccountFileRestoreFailure.unsupportedFile
         }
+        guard plaintext.count <= VortxAccountBackupRepair.maximumPlaintextBytes else { throw VortxAccountBackupRepair.Failure.tooLarge }
         let raw = try Exact.Object(plaintext)
-        _ = try VortxProfileOverlayWitness.decodeObject(json: plaintext)
+        _ = try VortxProfileOverlayWitness.decodeAccountObject(json: plaintext)
         let nativeBytes = try raw.required("nativeSync")
         let native = try JSONDecoder().decode(VortxJSON.self, from: nativeBytes)
         // Input history survives byte-for-byte, including permitted later native edits. The cold

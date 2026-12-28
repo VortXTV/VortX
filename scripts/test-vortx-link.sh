@@ -35,7 +35,7 @@ admission=app/SourcesShared/VortXLinkAdmission.swift
 nice -n 15 xcrun swiftc -j 1 -num-threads 1 -parse-as-library -swift-version 6 -strict-concurrency=complete \
   -warnings-as-errors -module-cache-path "$dir/mc" \
   "$admission" app/SourcesShared/TopShelfPlan.swift app/SourcesShared/TopShelfSnapshot.swift \
-  app/Tests/VortXLinkAdmissionTests.swift -o "$dir/admission"
+  app/SourcesShared/LinkResolver.swift app/Tests/VortXLinkAdmissionTests.swift -o "$dir/admission"
 "$dir/admission"
 
 # The app targets compile the parser on every Apple platform; Lite builds it with the embedded server off.
@@ -44,7 +44,7 @@ check() {
   shift 2
   nice -n 15 xcrun --sdk "$sdk" swiftc -typecheck -parse-as-library -swift-version 6 -strict-concurrency=complete \
     -warnings-as-errors -module-cache-path "$dir/mc" -target "$target" "$@" "$source" "$admission" \
-    app/SourcesShared/TopShelfPlan.swift app/SourcesShared/TopShelfSnapshot.swift
+    app/SourcesShared/TopShelfPlan.swift app/SourcesShared/TopShelfSnapshot.swift app/SourcesShared/LinkResolver.swift
   printf 'type-checked: %s %s\n' "$target" "$*"
 }
 check appletvos arm64-apple-tvos18.0

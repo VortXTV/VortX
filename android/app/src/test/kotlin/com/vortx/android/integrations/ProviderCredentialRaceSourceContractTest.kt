@@ -6,6 +6,15 @@ import org.junit.Test
 
 class ProviderCredentialRaceSourceContractTest {
 
+    @Test fun traktDeviceAndRefreshRequestsUseOnlyTheConfiguredProviderResponse() {
+        val source = readSource("TraktAuth.kt")
+        for (route in listOf("device/code", "device/token", "token")) {
+            val request = source.substringAfter("urlString = \"\$API_BASE/oauth/$route\"", "")
+                .lineSequence().takeWhile { it.trim() != ")" }.joinToString()
+            assertTrue("Trakt $route must keep the original destination", request.contains("followRedirects = false"))
+        }
+    }
+
     @Test
     fun providerFlowsCarryOneCapturedGenerationThroughEveryPublication() {
         val trakt = readSource("TraktAuth.kt")

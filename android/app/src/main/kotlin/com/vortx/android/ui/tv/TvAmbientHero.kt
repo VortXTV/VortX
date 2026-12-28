@@ -20,7 +20,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -32,14 +34,23 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import com.vortx.android.VortXApplication
 import com.vortx.android.config.RemoteConfig
 import com.vortx.android.config.RemoteConfigDefaults
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.TrackPreferencesStore
+import com.vortx.android.player.PlayerVolumeSettings
+import com.vortx.android.profile.ProfileStore
+import com.vortx.android.trailer.TrailerAutoplay
+import com.vortx.android.trailer.mayAutoplayTrailer
 import com.vortx.android.ui.prefs.VisualEffects
 import com.vortx.android.ui.prefs.currentVisualEffects
 import com.vortx.android.ui.theme.VortXMotion
@@ -51,7 +62,7 @@ import com.vortx.android.ui.theme.rememberReducedMotion
 /// single presentation change over the focus-first Home: the focused catalog item fills the band with its
 /// full-bleed backdrop, a metadata overlay (clearlogo or title, year, rating, genre, synopsis) reads on the
 /// lower-left band, the art + text CROSS-FADE together as focus moves between tiles, and the band is AMBIENT
-/// -- a slow Ken Burns pan/zoom on the still art, upgraded to a muted looping trailer once one is readily
+/// -- a slow Ken Burns pan/zoom on the still art, upgraded to a looping trailer once one is readily
 /// available (via the existing [rememberHeroTrailerPlayable] -> [TrailerCoordinator] path).
 ///
 /// PARITY + ISOLATION:
@@ -64,18 +75,11 @@ import com.vortx.android.ui.theme.rememberReducedMotion
 ///     ([TrackPreferencesStore.autoplayTrailers], key `stremiox.autoplayTrailers`), the RemoteConfig fleet
 ///     kill-switch (`features.trailers`, Apple ANDs the same in HomeView/FeaturedHeroView), AND the Android
 ///     reduced-motion signal ([rememberReducedMotion]): reduced motion pins a still frame, no pan, no clip.
-///   * TV-only: this replaces the flat [com.vortx.android.ui.tv] Home hero and never touches the phone Home
-///     ([com.vortx.android.ui.screens.HomeScreen]).
-///
-/// STOP conditions are handled by composition: the Home subtree leaves composition when the viewer opens a
-/// title (Detail covers Home), starts playback (Player covers all), or switches tabs -- each tears down the
-/// ambient player, so no extra "player active" plumbing is needed.
+///   * The TV layout shares just the ambient player and its lifecycle with the phone billboard.
 @Composable
-internal fun TvAmbientHero(item: MetaItem?, modifier: Modifier = Modifier) {
+internal fun TvAmbientHero(item: MetaItem?, modifier: Modifier = Modifier, trailerVisible: Boolean = true) {
     val colors = VortXTheme.colors
-    val context = LocalContext.current
     val reducedMotion = rememberReducedMotion()
-    val autoplayTrailers = rememberAutoplayTrailers(context.applicationContext)
     // Settings > Effects and performance: animated, still (no crossfade, no pan) or no focus art.
     val backdrop = currentVisualEffects().backdrop
     val stillBackdrop = reducedMotion || backdrop != VisualEffects.Backdrop.ANIMATED
@@ -93,19 +97,7 @@ internal fun TvAmbientHero(item: MetaItem?, modifier: Modifier = Modifier) {
             }
         }
 
-        // 2) Ambient trailer: a muted looping clip fades in OVER the still backdrop once focus settles and a
-        //    trailer is readily available; otherwise this stays absent and the Ken Burns above is the ambient.
-        // Fleet kill-switch (Apple ANDs `features.trailers` in HomeView/FeaturedHeroView): a remote false
-        // stops ambient trailers across the fleet; baked-true default => unreachable config == shipping.
-        val trailersFleetOn = RemoteConfig.isFeatureOn("trailers", RemoteConfigDefaults.FEATURE_TRAILERS)
-        val trailer = rememberHeroTrailerPlayable(item, enabled = autoplayTrailers && !reducedMotion && trailersFleetOn)
-        if (trailer != null) {
-            TvHeroAmbientTrailer(
-                playable = trailer,
-                reducedMotion = reducedMotion,
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
+        if (trailerVisible) HeroTrailerLayer(item, reducedMotion, phone = false, modifier = Modifier.fillMaxSize())
 
         // 3) Metadata overlay: logo/title, year, rating, genre, synopsis on the lower-left band, crossfaded
         //    in lockstep with the backdrop so it always reads over whichever layer (still or clip) is behind.
@@ -115,30 +107,75 @@ internal fun TvAmbientHero(item: MetaItem?, modifier: Modifier = Modifier) {
     }
 }
 
-/**
- * Observe the exact shared preference used by Settings instead of taking a one-time snapshot in `remember`.
- * This keeps an already-composed Home hero in sync when the viewer changes the setting and returns to TV
- * Home, without changing trailer focus, reduced-motion, or player ownership semantics.
- */
+/** Dispose the entire resolver and player while the hero is covered or its owner is changing. */
 @Composable
-private fun rememberAutoplayTrailers(context: android.content.Context): Boolean {
-    val appContext = context.applicationContext
-    val preferences = remember(appContext) {
-        appContext.getSharedPreferences(TrackPreferencesStore.PREFS_FILE, android.content.Context.MODE_PRIVATE)
+internal fun HeroTrailerLayer(item: MetaItem?, reducedMotion: Boolean, phone: Boolean, modifier: Modifier) {
+    if (item == null || !item.mayAutoplayTrailer() || reducedMotion) return
+    if (LocalTvHeroCovered.current || !LocalWindowInfo.current.isWindowFocused) return
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    if (!lifecycle.isAtLeast(Lifecycle.State.RESUMED)) return
+    if (!RemoteConfig.isFeatureOn("trailers", RemoteConfigDefaults.FEATURE_TRAILERS)) return
+    val app = LocalContext.current.applicationContext
+    val viewer = (app as? VortXApplication)?.syncManager?.sessionOwnerPresentation?.collectAsStateWithLifecycle()?.value
+    val roster = ProfileStore.sharedOrNull()?.pickerRoster?.collectAsStateWithLifecycle()?.value
+    val trackStore = remember(app, viewer, roster) { TrackPreferencesStore(app) }
+    if (!trackStore.canEditPriorities) return
+    val settings = rememberAutoplayTrailers(app, trackStore)
+    val autoplay = settings.options
+    if (!(if (phone) autoplay.phoneEnabled else settings.tvEnabled)) return
+    // A new owner, focus or filter gets fresh state immediately, including if a cancelled lookup returns late.
+    key(trackStore, item.type, item.id, item.trailerYouTubeId, autoplay.order, autoplay.teasersOnly, settings.language) {
+        val trailer = rememberHeroTrailerPlayable(item, autoplay, settings.language, phone)
+        if (trailer != null) {
+            TvHeroAmbientTrailer(
+                playable = trailer,
+                sound = autoplay.sound,
+                muted = settings.muted,
+                volume = settings.volume,
+                reducedMotion = reducedMotion,
+                modifier = modifier,
+            )
+        }
     }
-    var enabled by remember(preferences) {
-        mutableStateOf(preferences.getBoolean(TrackPreferencesStore.KEY_AUTOPLAY_TRAILERS, true))
+}
+
+private data class HeroTrailerSettings(
+    val tvEnabled: Boolean,
+    val options: TrailerAutoplay,
+    val language: String,
+    val muted: Boolean,
+    val volume: Double,
+)
+
+@Composable
+private fun rememberAutoplayTrailers(
+    context: android.content.Context,
+    trackStore: TrackPreferencesStore,
+): HeroTrailerSettings {
+    val preferences = remember(context) {
+        context.getSharedPreferences(TrackPreferencesStore.PREFS_FILE, android.content.Context.MODE_PRIVATE)
     }
-    DisposableEffect(preferences) {
-        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == TrackPreferencesStore.KEY_AUTOPLAY_TRAILERS) {
-                enabled = preferences.getBoolean(TrackPreferencesStore.KEY_AUTOPLAY_TRAILERS, true)
-            }
+    fun read() = HeroTrailerSettings(
+        trackStore.autoplayTrailers, trackStore.trailerAutoplay, trackStore.trailerAudioLanguages.first(),
+        PlayerVolumeSettings.muted(context), PlayerVolumeSettings.volume(context),
+    )
+    var settings by remember(trackStore) { mutableStateOf(read()) }
+    DisposableEffect(preferences, trackStore) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+            if (prefs === trackStore.trailerPrefs || key == null || key == TrackPreferencesStore.KEY_AUTOPLAY_TRAILERS ||
+                key == TrackPreferencesStore.KEY_TRAILER_LANG || key == TrackPreferencesStore.KEY_AUDIO ||
+                key == PlayerVolumeSettings.MUTED_KEY || key == PlayerVolumeSettings.VOLUME_KEY
+            ) settings = read()
         }
         preferences.registerOnSharedPreferenceChangeListener(listener)
-        onDispose { preferences.unregisterOnSharedPreferenceChangeListener(listener) }
+        trackStore.trailerPrefs.registerOnSharedPreferenceChangeListener(listener)
+        settings = read()
+        onDispose {
+            preferences.unregisterOnSharedPreferenceChangeListener(listener)
+            trackStore.trailerPrefs.unregisterOnSharedPreferenceChangeListener(listener)
+        }
     }
-    return enabled
+    return settings
 }
 
 /// The still-art layer: the focused item's backdrop at full bleed under a slow Ken Burns transform, with a

@@ -19,6 +19,48 @@ enum LegacyWatchedBitfieldMigrationEvidenceTests {
         try await validatesResolvedOwnerAndTypedHistory()
         try await rejectsCancelledColdReplay()
         try await validatesLongAndEscapedSourceStrings()
+        try await enforcesSharedSourceBoundary()
+    }
+
+    private static func enforcesSharedSourceBoundary() async throws {
+        typealias Evidence = LegacyWatchedBitfieldMigrationEvidence
+        let scope = try Evidence.Scope(accountID: "account-a", profileID: profileID, ownerProfileID: profileID)
+        let locator = Evidence.SourceRowLocator.authenticatedOwnerLibrary(index: 0)
+        let reader = Evidence.SharedAccountReader()
+        let prefix = #"{"future":""# + String(repeating: "x", count: 2 * 1024 * 1024) + #"","#
+        let fixture = String(decoding: sharedSource(), as: UTF8.self).dropFirst()
+        let source = Data((prefix + fixture).utf8)
+        let replayed = try Evidence.replay(scope: scope, source: source, rowLocator: locator, reader: reader,
+            addon: addon, metadata: metadata(), isCurrent: { true })
+        precondition(replayed.source == source && replayed.watchedVideoIDs.count == 5)
+        let padding = Data(repeating: 32, count: 2 * 1024 * 1024)
+        await expectFailure { _ = try Evidence.AuthorizedAddon(transportURL: addon.transportURL, manifest: manifest + padding) }
+        await expectFailure {
+            _ = try Evidence.replay(scope: scope, source: source, rowLocator: locator, reader: reader,
+                addon: addon, metadata: metadata() + padding, isCurrent: { true })
+        }
+        await expectFailure { _ = try Evidence.originalAddons(source: source, rowLocator: locator) }
+        for invalid in [#" "api_key":"fixture","#, #" "n":9007199254740993,"#, #" "future":null,"#,
+                        #""untyped":["# + String(repeating: "null,", count: 250_000) + "null],"] {
+            await expectFailure {
+                try Evidence.validateSource(scope: scope, source: Data((prefix + invalid + fixture).utf8),
+                                            rowLocator: locator, reader: reader)
+            }
+        }
+        await expectFailure {
+            let oversized = source + Data(repeating: 32, count: 5 * 1024 * 1024)
+            try Evidence.validateSource(scope: scope, source: oversized, rowLocator: locator, reader: reader)
+        }
+        let expired = Locked(0)
+        await expectFailure {
+            _ = try await Evidence.capture(scope: scope, source: source, rowLocator: locator, reader: reader, addon: addon,
+                isCurrent: {
+                    expired.modify { $0 += 1 }
+                    return expired.value == 1
+                }) { _ in
+                    preconditionFailure("Retired shared account still requested metadata")
+                }
+        }
     }
 
     private static func validatesLongAndEscapedSourceStrings() async throws {
@@ -173,6 +215,11 @@ enum LegacyWatchedBitfieldMigrationEvidenceTests {
         let evidence = try await LegacyWatchedBitfieldMigrationEvidence.capture(scope: own, source: source,
             rowLocator: .ownAccountLibraryResponse(index: 0), addon: addon, isCurrent: { true }, fetch: { request in .init(request: request, raw: metadata()) })
         precondition(evidence.watchedVideoIDs.count == 5)
+        let oversized = source + Data(repeating: 32, count: 2 * 1024 * 1024)
+        await expectFailure {
+            try LegacyWatchedBitfieldMigrationEvidence.validateSource(scope: own, source: oversized,
+                rowLocator: .ownAccountLibraryResponse(index: 0), reader: .init())
+        }
     }
 
     private static func validatesResolvedOwnerAndTypedHistory() async throws {

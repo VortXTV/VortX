@@ -21,10 +21,21 @@ def declaration(text, marker):
 
 
 methods = [
+    "private nonisolated func shouldEmitPosition(",
     "private nonisolated func acceptsCurrentSeekEvent(", "private nonisolated func acceptsSettledPosition(",
     "private nonisolated func acceptsCurrentPosition(", "private nonisolated func previewSeekStormHasFailed(",
     "private func deliversKeptOpenPosition(", "private nonisolated func emit(",
 ]
+sample = source[source.index("case MPVProperty.timePos:"):source.index("case MPVProperty.pause:")]
+assert sample.index("self.acceptsFreshOriginPosition(") < sample.index("self.shouldEmitPosition(") < sample.index("self.emit(")
+assert "owner: originOwner, seconds: value, evidence: rawSeekEvidence," in sample
+assert "let opening = ownsSharedProbeState && !startMuted && !startPaused && !loopPlayback && !live" in source
+assert "!preservingSeekEOFRecovery && preparedTrailer == nil && sidecar == nil" in source
+assert "loadStart == nil && (requestedOrigin == nil || requestedOrigin == 0)" in source
+assert "initialPosition.begin(owner: opening ? issuedToken : nil)" in source
+assert "initialPosition.begin(owner: nil)" in source
+restart = source[source.index("case MPV_EVENT_PLAYBACK_RESTART:"):]
+assert restart.index("state.initialPosition.take(") < restart.index("self.emit(MPVProperty.timePos,")
 fixture = (root / "app/Tests/MPVPositionAuthorityControllerTests.swift").read_text()
 fixture = fixture.replace("// EXTRACTED_MODELS", "\n".join(declaration(models, marker) for marker in [
     "struct PlayerLoadToken:", "struct PlayerTimePositionEvent:", "struct PlayerLoadProvenanceState:"

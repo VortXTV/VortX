@@ -3,17 +3,20 @@
 . ../../include/depinfo.sh
 . ../../include/path.sh
 
+source_dir="$PWD"
+build_dir="$source_dir/../.vortx-outputs/ffmpeg/_build$ndk_suffix"
+
 if [ "$1" == "build" ]; then
 	true
 elif [ "$1" == "clean" ]; then
-	rm -rf _build$ndk_suffix
+	rm -rf -- "$build_dir"
 	exit 0
 else
 	exit 255
 fi
 
-mkdir -p _build$ndk_suffix
-cd _build$ndk_suffix
+mkdir -p "$build_dir"
+cd "$build_dir"
 
 cpu=armv7-a
 [[ "$ndk_triple" == "aarch64"* ]] && cpu=armv8-a
@@ -23,7 +26,8 @@ cpu=armv7-a
 cpuflags=
 [[ "$ndk_triple" == "arm"* ]] && cpuflags="$cpuflags -mfpu=neon -mcpu=cortex-a8"
 
-../configure \
+"$source_dir/configure" \
+	--disable-libcurl \
 	--target-os=android --enable-cross-compile --cross-prefix=$ndk_triple- --cc=$CC \
 	--arch=${ndk_triple%%-*} --cpu=$cpu --pkg-config=pkg-config --nm=llvm-nm \
 	--extra-cflags="-I$prefix_dir/include $cpuflags" --extra-ldflags="-L$prefix_dir/lib" \

@@ -265,6 +265,7 @@ struct TVDownloadsView: View {
     /// because a finished file plays directly (never back through the loopback torrent server). Fail-soft if
     /// the file was purged out from under us: drop the stale row instead of presenting a dead player.
     private func play(_ record: DownloadRecord) {
+        guard store.permitsLibrary else { return }
         guard record.state == .completed, store.fileExists(for: record) else {
             if record.remoteURL == "vortx-offline://server" { ServerOriginalStore.shared.refresh(); return }
             if record.state == .completed { manager.cancel(id: record.id) }   // file gone -> clean up the stale row

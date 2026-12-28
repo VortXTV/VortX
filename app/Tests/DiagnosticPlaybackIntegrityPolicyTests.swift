@@ -869,6 +869,22 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
             ),
             "a terminal pending episode is not restored"
         )
+        let incoming = URL(string: "https://media.example/episode-2")!
+        let outgoing = URL(string: "https://media.example/episode-1")!
+        for (issued, token, pending, mounted, allowed) in [
+            (true, true, incoming, incoming, true),
+            (false, true, incoming, incoming, false),
+            (true, false, incoming, incoming, false),
+            (true, true, incoming, outgoing, false),
+            (true, true, nil, nil, false)
+        ] as [(Bool, Bool, URL?, URL?, Bool)] {
+            expect(
+                IssuedPendingEpisodeReentryPolicy.canRetryMountedFile(
+                    issued: issued, hasToken: token, pendingURL: pending, mountedURL: mounted
+                ) == allowed,
+                "only a file actually issued for this episode can remain parked for an in-place retry"
+            )
+        }
     }
 
     /// An automatic binge pick whose decoded picture falls below the chosen

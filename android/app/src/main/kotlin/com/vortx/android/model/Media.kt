@@ -1,5 +1,6 @@
 package com.vortx.android.model
 
+import com.vortx.android.person.CastMember
 import java.time.Instant
 import java.time.OffsetDateTime
 
@@ -213,6 +214,7 @@ data class MetaItem(
     @Transient internal val inferredEditorialType: Boolean = false,
     /** Home server titles must not trigger automatic artwork, rating or hero lookups. */
     @Transient internal val serverTitleOnly: Boolean = false,
+    @Transient internal val providerNumbers: Set<Int> = emptySet(),
 ) {
     /// The formatted "resume 1:03" affordance for a Continue Watching card, or null when there is
     /// nothing to resume (mirrors Apple `CoreCWItem.resumeSeconds` -> `resumeTimecode`).
@@ -258,6 +260,30 @@ data class Episode(
     val hasExplicitSeason: Boolean = true,
     val hasExplicitEpisode: Boolean = true,
 ) {
+    /** UTC lower bound for automatic selection. A supplied but invalid date cannot become an
+     * undated legacy episode when the local download index is saved. */
+    internal val automaticReleaseAtMs: Long?
+        get() {
+            val raw = released?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (raw.length > 48) return Long.MAX_VALUE
+            return runCatching {
+                val instant = if (raw.length == 10) {
+                    java.time.LocalDate.parse(raw).atStartOfDay(java.time.ZoneOffset.UTC).toInstant()
+                } else {
+                    require(episodeTimestamp.matches(raw))
+                    OffsetDateTime.parse(raw).toInstant()
+                }
+                instant.toEpochMilli()
+            }.getOrDefault(Long.MAX_VALUE)
+        }
+
+    internal fun mayAutoAdvance(nowMs: Long = System.currentTimeMillis()): Boolean =
+        automaticReleaseAtMs?.let { it <= nowMs } ?: true
+
+    private companion object {
+        val episodeTimestamp = Regex("""\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)""")
+    }
+
     /// The [released] string parsed as an instant (non-breaking -- display still uses the raw string).
     /// Live/EPG schedules carry an ISO-8601 timestamp here; `OffsetDateTime.parse` handles both the
     /// plain (`2020-01-01T00:00:00Z`) and fractional-seconds (`...000Z`) forms Apple's two
@@ -319,7 +345,21 @@ data class MetaDetail(
     /// Mirrors Apple `CoreMetaItem.trailerYouTubeID`.
     val trailerYouTubeId: String? = null,
     val relations: List<MediaRelation> = emptyList(),
+    @Transient internal val directTrailer: com.vortx.android.trailer.DirectTrailer? = null,
+    val castCredits: List<CastMember> = emptyList(),
+    @Transient internal val movieVideoId: String? = null,
 ) {
+    // Keep a role-bearing cast intact when a separate TMDB lookup finishes later.
+    internal fun displayCast(enriched: List<CastMember>): List<CastMember> = when {
+        enriched.isNotEmpty() && castCredits.none { it.character != null } -> enriched
+        castCredits.isNotEmpty() -> castCredits
+        else -> cast.mapIndexed { index, name -> CastMember(-(index + 1), name, null, null) }
+    }
+
+    internal val hasManualTrailer: Boolean get() = trailerYouTubeId != null || directTrailer?.accepts(this) == true
+
+    internal fun manualDirectTrailer(languages: List<String>): Playable? = directTrailer?.playable(this, languages)
+
     // A peer's episode list belongs only to this detail request. Copying or serialising the
     // model must not turn its manual choices into history, completion or autoplay evidence.
     @Transient private var episodeChoices: (() -> List<Episode>)? = null

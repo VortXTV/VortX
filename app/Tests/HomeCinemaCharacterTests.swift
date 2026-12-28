@@ -187,6 +187,7 @@ enum HomeCinemaCharacterTests {
                "actual cold-art fallback is a quiet profile-accent wash")
 
         let heroSource = try source("app/SourcesiOS/FeaturedHeroView.swift", root: root)
+        let preview = try source("app/SourcesShared/TrailerAutoplayView.swift", root: root)
         let detailSource = try source("app/SourcesiOS/iOSDetailView.swift", root: root)
         let rootSource = try source("app/SourcesiOS/iOSRootView.swift", root: root)
         let themeSource = try source("app/SourcesShared/Theme.swift", root: root)
@@ -197,12 +198,15 @@ enum HomeCinemaCharacterTests {
         expect(heroSource.contains(".task(id: heroTintKey)") && heroSource.contains("await MainActor.run { publishHeroTint"),
                "source task is keyed by exact title/artwork and publishes through MainActor")
         expect(heroSource.contains("if heroTrailerBlockReason == nil, let hero")
-            && heroSource.contains(".task(id: request) { await resolveHeroClipDirect(request,")
-            && heroSource.contains("guard heroTrailerRequestIsCurrent(request) else { return }"),
+            && heroSource.contains("TrailerAutoplayView(metaID: hero.id, type: hero.type")
+            && preview.contains("guard appeared, onScreen, isEnabled, !covered")
+            && preview.contains(".id(request)") && preview.contains(".task { await resolve() }")
+            && preview.contains("guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }\n            source ="),
                "the shared Home preview suspends the outer task and refuses a retired trailer lookup")
-        expect(detailSource.contains("if detailTrailerBlockReason == nil {")
+        expect(detailSource.contains("if detailTrailerBlockReason == nil, let m = meta")
             && detailSource.contains("if playbackGate.playerActive || presentation != nil")
-            && detailSource.contains("detailTrailerBlockReason == nil, detailAmbientYouTubeID == yt else { return }"),
+            && detailSource.contains("TrailerAutoplayView(metaID: m.id, type: m.type")
+            && preview.contains("guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive, let fallback else { return }"),
                "the shared Detail preview closes its outer gate before presentation and refuses late lookup completion")
         expect(homeChanges == 0 && modelChanges > 0 && tintChanges > 0,
                "Home is stable while banner rotation and tint changes reach their observers")

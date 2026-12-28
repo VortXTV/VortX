@@ -8,39 +8,110 @@ import org.json.JSONObject
 internal data class NativeWatchStatsSnapshot(
     val owner: VortxNativeOwner,
     val records: List<WatchRecord>,
-    val genres: Map<String, List<String>>,
+    val genres: Map<Pair<String, String>, List<String>>,
 )
 
-/** Reads only the kernel's active-profile projections. Time is estimated from retained durations,
- * not presented as a complete accumulated playback-time ledger. No legacy disk or JNI reads.
- */
+/** Keep a date per watched unit. The year picker needs those dates before grouping by title. */
 internal object NativeWatchStatsProjection {
-    fun records(library: JSONObject): List<WatchRecord> {
-        val items = library.getJSONArray("items").let { a -> (0 until a.length()).map(a::getJSONObject) }
-        val history = library.getJSONArray("history").let { a -> (0 until a.length()).map(a::getJSONObject) }
-        val contexts = library.optJSONObject("watchContexts") ?: JSONObject()
-        val resumes = library.getJSONObject("resume")
-        val ids = history.map { it.getString("id") }.toMutableSet()
-        resumes.keys().forEach { unit -> contexts.optJSONObject(unit)?.let { ids += it.getString("metaId") } }
-        return ids.sorted().mapNotNull { id ->
-            if (WatchStats.isInternalID(id)) return@mapNotNull null
-            val saved = items.filter { it.getString("kind") == "standard" && it.getString("id") == id }
-            check(saved.size <= 1) { "Ambiguous native watch media identity" }
-            val finished = history.filter { it.getString("id") == id }.distinctBy { it.optString("videoId", id) }
-            val known = contexts.keys().asSequence().map { it to contexts.getJSONObject(it) }.filter { it.second.getString("metaId") == id }.toList()
-            val type = saved.singleOrNull()?.getString("type") ?: if (known.any { it.second.optString("videoId", id) != id }) "series" else "movie"
-            if (!WatchStats.isVODType(type)) return@mapNotNull null
-            val completedUnits = finished.map { it.optString("videoId", id) }.toSet()
-            val completedSeconds = finished.sumOf { entry -> contexts.optJSONObject(entry.optString("videoId", id))?.optLong("durationMs")?.div(1000.0) ?: 0.0 }
-            val partial = known.filter { it.first !in completedUnits }.mapNotNull { (unit, _) -> resumes.optJSONObject(unit) }
-            val seconds = completedSeconds + partial.sumOf { it.getLong("offsetSecs").toDouble() }
-            if (seconds == 0.0 && finished.isEmpty()) return@mapNotNull null
-            val timestamp = (finished.map { it.getLong("watchedAt") } + partial.map { it.getLong("updatedAt") }).maxOrNull() ?: 0
-            val latest = known.maxByOrNull { it.second.getLong("updatedAt") }?.second
-            WatchRecord(id, type, saved.singleOrNull()?.getString("name") ?: latest?.optString("name", id) ?: id,
-                saved.singleOrNull()?.let { if (it.has("poster") && !it.isNull("poster")) it.getString("poster") else null },
-                WatchStats.clampSeconds(seconds), WatchStats.clampPlayCount(finished.size),
-                if (timestamp > 0) Instant.ofEpochSecond(timestamp) else null)
+    private enum class Source { RETAINED, RAIL, HISTORY }
+    private data class Candidate(val record: WatchRecord, val source: Source, val direct: Boolean)
+    private val latest = compareBy<Candidate>({ it.source }, { it.record.lastWatched }, { it.record.plays },
+        { it.record.watchSeconds }, { it.direct }, { it.record.id }, { it.record.name }, { it.record.poster })
+
+    private fun JSONObject.text(key: String) = (opt(key) as? String)?.takeIf { it.isNotBlank() }
+
+    fun records(playback: JSONObject, library: JSONObject, index: NativeResumeIndex = NativeResumeIndex(library)): List<WatchRecord> {
+        val contexts = library.optJSONObject("watchContexts")
+        val saved = mutableMapOf<String, MutableMap<String, JSONObject>>()
+        library.optJSONArray("items")?.let { items ->
+            repeat(items.length()) { position ->
+                val item = items.getJSONObject(position)
+                if (item.getString("kind") == "standard") {
+                    val id = index.key(item.getString("id"))
+                    saved.getOrPut(id) { mutableMapOf() }[item.getString("type")] = item
+                }
+            }
         }
+        // Sparse title marks can precede the episode that identifies an unsaved series.
+        val sources = listOf("history", "continueWatching")
+        val series = mutableSetOf<String>()
+        fun inferSeries(row: JSONObject, unit: String? = null) {
+            val id = row.text("metaId") ?: return
+            val video = row.text("videoId") ?: id
+            if (unit != null && unit != video) return
+            if (row.text("type") == "series" || (video != id && row.text("type") == null)) series += index.key(id)
+        }
+        if (contexts != null) for (unit in contexts.keys()) contexts.optJSONObject(unit)?.let { inferSeries(it, unit) }
+        for (source in sources) {
+            val rows = playback.getJSONArray(source)
+            repeat(rows.length()) { inferSeries(rows.getJSONObject(it)) }
+        }
+        val records = linkedMapOf<Pair<String, String>, Candidate>()
+
+        fun include(row: JSONObject, id: String, unit: String, source: Source, timestamp: Long) {
+            if (id.isBlank() || WatchStats.isInternalID(id)) return
+            val title = index.key(id)
+            if (WatchStats.isInternalID(title)) return
+            val context = contexts?.optJSONObject(unit)?.takeIf {
+                it.text("metaId") == id && (it.text("videoId") ?: id) == unit
+            }
+            val matches = saved[title]
+            val kind = row.text("type") ?: context?.text("type") ?: matches?.keys?.singleOrNull()
+                ?: when {
+                    unit != id -> "series"
+                    matches != null && matches.size > 1 -> return
+                    title in series -> "series"
+                    else -> "movie"
+                }
+            if (!WatchStats.isVODType(kind)) return
+            val savedItem = matches?.get(kind)
+            val metadata = context?.takeIf { it.text("type") == null || it.text("type") == kind }
+            // An exact episode link need not imply that the parent titles are also linked.
+            val video = if (kind == "series") index.key(unit) else title
+            val key = kind to video
+            val previous = records[key]
+            if (previous != null && previous.source > source) return
+            val at = timestamp.takeIf { it in 1..253_402_300_799L }?.let(Instant::ofEpochSecond)
+            val plays = when {
+                source != Source.HISTORY -> 0
+                kind == "movie" -> row.optLong("timesWatched").coerceIn(1, WatchStats.MAXIMUM_PLAY_COUNT.toLong()).toInt()
+                video != title -> 1
+                else -> 0
+            }
+            val offset = row.optLong("offsetMs").coerceAtLeast(0)
+            val duration = row.optLong("durationMs").takeIf { it > 0 } ?: metadata?.optLong("durationMs") ?: 0L
+            val seconds = maxOf(offset.toDouble(), duration.toDouble() * plays) / 1000.0
+            val name = row.text("name")?.takeUnless { it == id } ?: metadata?.text("name") ?: savedItem?.text("name") ?: id
+            val poster = row.text("poster") ?: metadata?.text("poster") ?: savedItem?.text("poster")
+            val next = Candidate(WatchRecord(title, kind, name, poster, WatchStats.clampSeconds(seconds), plays, at),
+                source, video == unit)
+            if (previous == null || latest.compare(next, previous) > 0) records[key] = next
+        }
+
+        for (source in sources) {
+            val rows = playback.getJSONArray(source)
+            repeat(rows.length()) { position ->
+                val row = rows.getJSONObject(position)
+                val id = row.getString("metaId")
+                val unit = row.text("videoId") ?: id
+                val completed = source == "history"
+                if (!completed && (row.optBoolean("watched") || row.optLong("offsetMs") <= 0)) return@repeat
+                include(row, id, unit, if (completed) Source.HISTORY else Source.RAIL, row.getLong("updatedAt"))
+            }
+        }
+
+        // Continue Watching keeps just the current episode of a title. Preserve earlier partial
+        // episodes where the retained point is still active and its owning title is unambiguous.
+        val points = playback.optJSONObject("resumeById")
+        if (points != null) for (unit in points.keys()) {
+            val point = points.optJSONObject(unit) ?: continue
+            if (point.optLong("offsetMs") <= 0) continue
+            val context = contexts?.optJSONObject(unit)
+            val id = context?.text("metaId") ?: unit.takeIf { saved.containsKey(index.key(it)) } ?: continue
+            if ((context?.text("videoId") ?: id) != unit) continue
+            val at = index.retainedAt(point, id, unit) ?: continue
+            include(point, id, unit, Source.RETAINED, at)
+        }
+        return records.values.map { it.record }
     }
 }

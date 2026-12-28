@@ -12,10 +12,14 @@ import com.vortx.android.net.VortXEdgeAuth
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.trickplay.TmdbImdbResolver
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -1078,30 +1082,43 @@ internal class CollectionsHubHttpTransport(
     },
 ) {
     suspend fun getJson(path: String): JSONObject = withContext(Dispatchers.IO) {
-        var connection: HttpURLConnection? = null
+        val connection = openConnection(URL(baseUrl + path))
+        // A blocked read cannot run its own finally until the socket returns. Tie one closer
+        // to this request so a retired row releases its permit during the read, too.
+        val closer = launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { connection.disconnect() }
+        }
         try {
-            connection = openConnection(URL(baseUrl + path)).apply {
+            ensureActive()
+            connection.apply {
                 requestMethod = "GET"
                 connectTimeout = COLLECTIONS_EDGE_TIMEOUT_MS
                 readTimeout = COLLECTIONS_EDGE_TIMEOUT_MS
                 useCaches = true
                 setRequestProperty("accept", "application/json")
             }
+            ensureActive()
             VortXEdgeAuth.sign(connection)
+            ensureActive()
             when (val status = connection.responseCode) {
                 HttpURLConnection.HTTP_OK -> Unit
                 HttpURLConnection.HTTP_UNAUTHORIZED, HttpURLConnection.HTTP_FORBIDDEN ->
                     throw CollectionsHubTransportFailure.Auth(status)
                 else -> throw CollectionsHubTransportFailure.Http(status)
             }
+            ensureActive()
             val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            ensureActive()
             try {
                 JSONObject(text)
             } catch (error: JSONException) {
                 throw CollectionsHubTransportFailure.MalformedJson(error)
             }
+        } catch (error: IOException) {
+            ensureActive()
+            throw error
         } finally {
-            connection?.disconnect()
+            closer.cancel()
         }
     }
 }

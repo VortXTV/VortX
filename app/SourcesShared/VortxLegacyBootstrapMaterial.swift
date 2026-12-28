@@ -55,7 +55,7 @@ enum VortxLegacyBootstrapMaterial {
     enum AccountOrigin: Sendable, Equatable { case own, shared, isolated }
     static func accountOrigins(_ bytes: Data?) throws -> [UUID: AccountOrigin] {
         guard let bytes else { return [:] }
-        let root = try VortxProfileOverlayWitness.decodeObject(json: bytes)
+        let root = try VortxProfileOverlayWitness.decodeRetainedBaseline(json: bytes)
         guard let version = root["schemaVersion"] as? NSNumber,
               CFGetTypeID(version) != CFBooleanGetTypeID(), [1.0, 2.0].contains(version.doubleValue),
               let rows = root["roster"] as? [[String: Any]],
@@ -1097,7 +1097,7 @@ enum VortxLegacyBootstrapMaterial {
         /// a fresh authenticated source. It intentionally never derives a new source digest.
         private func retainedOwnAccountSources(_ bytes: Data?, requiredProfiles: [UserProfile]) throws -> [String: ResolvedOwnAccountSource] {
             guard let bytes else { return [:] }
-            guard let baseline = try? VortxProfileOverlayWitness.decodeObject(json: bytes),
+            guard let baseline = try? VortxProfileOverlayWitness.decodeRetainedBaseline(json: bytes),
                   let version = baseline["schemaVersion"] as? NSNumber,
                   CFGetTypeID(version) != CFBooleanGetTypeID(), Double(version.intValue) == version.doubleValue,
                   version.intValue == 1 || version.intValue == 2 else {

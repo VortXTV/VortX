@@ -247,7 +247,7 @@ actor TraktAuth {
     func validToken(for sessionID: TraktSessionID) async throws -> String {
         fatalError("Offline CW fixture must never request a provider credential")
     }
-    func signOut(ifCurrent sessionID: TraktSessionID) async {
+    func signOut(ifCurrent sessionID: TraktSessionID, rejectedToken: String) async {
         fatalError("Offline CW fixture must never mutate provider authentication")
     }
 }

@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -64,6 +65,7 @@ import com.vortx.android.ui.collectionsHubSlot
 import com.vortx.android.ui.homeRowKey
 import com.vortx.android.ui.homeRowsWithHub
 import com.vortx.android.ui.normalizeHomeCatalogs
+import com.vortx.android.ui.components.TraktHomeBadges
 import com.vortx.android.ui.components.EmptyState
 import com.vortx.android.ui.components.ArtworkOverFallback
 import com.vortx.android.ui.components.FallbackArtwork
@@ -76,6 +78,7 @@ import com.vortx.android.ui.components.preferredArtworkCandidates
 import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.rememberReducedMotion
+import com.vortx.android.ui.tv.HeroTrailerLayer
 import com.vortx.android.ui.viewmodel.HomeViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -130,22 +133,24 @@ fun HomeScreen(
                     modifier,
                 )
             } else {
-                HomeContent(
-                    s.data,
-                    collections,
-                    hubOrder,
-                    hubHidden,
-                    onItem,
-                    onDirectResume,
-                    onDiscover,
-                    onBrowseCatalog,
-                    onCatalogItem,
-                    onQuickView,
-                    onImportedCollections,
-                    lastStreamStore,
-                    viewModel,
-                    modifier,
-                )
+                TraktHomeBadges(viewModel, s.data) {
+                    HomeContent(
+                        s.data,
+                        collections,
+                        hubOrder,
+                        hubHidden,
+                        onItem,
+                        onDirectResume,
+                        onDiscover,
+                        onBrowseCatalog,
+                        onCatalogItem,
+                        onQuickView,
+                        onImportedCollections,
+                        lastStreamStore,
+                        viewModel,
+                        modifier,
+                    )
+                }
             }
     }
 }
@@ -259,9 +264,19 @@ private fun HomeContent(
             }
         }
         if (initialHero != null) {
-            item {
+            item(key = "vortx.home.hero") {
+                val visible by remember(homeListState) {
+                    derivedStateOf {
+                        val layout = homeListState.layoutInfo
+                        val hero = layout.visibleItemsInfo.firstOrNull { it.key == "vortx.home.hero" }
+                        !homeListState.isScrollInProgress && hero != null && PhoneHeroPolicy.trailerVisible(
+                            hero.offset, hero.size, layout.viewportStartOffset, layout.viewportEndOffset,
+                        )
+                    }
+                }
                 PhoneHeroHeader(
                     candidates = heroCandidates,
+                    trailerVisible = visible,
                     onItem = { item ->
                         if (item.continueWatchingPermit == null || viewModel.isContinueWatchingTapCurrent(item)) onItem(item)
                     },
@@ -337,12 +352,12 @@ private fun LoadingColumn(modifier: Modifier) {
 }
 
 /// Phone-specific featured hero. The stable candidate pool is built from visible editorial rails; a manual
-/// selection pauses the slideshow until the viewer explicitly resumes it. Trailer playback deliberately
-/// stays TV-only: the existing Android route owns a TV player surface and its lifecycle assumptions do not
-/// hold for a scrollable, touch-first phone header.
+/// selection pauses the slideshow until the viewer explicitly resumes it. An opted-in trailer follows
+/// the selected title only while the header is visible and stationary.
 @Composable
 private fun PhoneHeroHeader(
     candidates: List<MetaItem>,
+    trailerVisible: Boolean,
     onItem: (MetaItem) -> Unit,
     onDirectResume: ((MetaItem) -> Unit)?,
     directResumeIdentity: String?,
@@ -457,6 +472,9 @@ private fun PhoneHeroHeader(
                         ),
                     ),
             )
+        }
+        if (trailerVisible) {
+            HeroTrailerLayer(item, reducedMotion, phone = true, modifier = Modifier.fillMaxSize())
         }
         Column(modifier = Modifier.align(Alignment.BottomStart).padding(VortXTheme.spacing.edge)) {
             if (PhoneHeroPolicy.shouldShowLogo(logoUrl, failedLogoUrl)) {
@@ -582,6 +600,7 @@ private fun rememberPhoneEnrichedHeroItem(item: MetaItem, generation: Long): Met
                 imdbRating = detail.imdbRating ?: seeded.imdbRating,
                 genres = detail.genres.ifEmpty { seeded.genres },
                 year = detail.releaseInfo ?: seeded.year,
+                trailerYouTubeId = detail.trailerYouTubeId ?: seeded.trailerYouTubeId,
             )
         }
     }

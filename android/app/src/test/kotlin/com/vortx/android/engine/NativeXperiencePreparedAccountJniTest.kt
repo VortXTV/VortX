@@ -108,6 +108,41 @@ class NativeXperiencePreparedAccountJniTest {
         }
     }
 
+    @Test fun portableHistoryPreservesOwnerSourcesAndUnknownAccountFields() {
+        load()
+        Fixture().use { fixture ->
+            val repo = NativeCatalogRepository { fixture.session }
+            var tooLarge = true
+            val accounts = historyFixtureAccount(fixture.session, fixture.store) {
+                if (tooLarge) JSONObject().put("apiKeys", JSONObject().put("future", "x".repeat(6_000_000)))
+                else JSONObject()
+            }
+            val transfer = repo.watchHistoryTransfer(accounts::saveWatchHistory)
+            val before = NativeOwnerHistoryAccount(checkNotNull(fixture.session.rawAccount()))
+            val file = "type,metaId,videoId,title,watchedAt,watched,offsetMs,durationMs,timesWatched\r\n" +
+                "movie,tt005,tt005,Documentary,2020-12-01T02:03:04Z,true,0,1800000,1\r\n"
+            val preview = transfer.prepareImport(file.byteInputStream())
+            assertEquals(1, preview.count)
+            assertEquals(0, fixture.writes)
+            val refusal = runCatching { transfer.commit(preview) { true } }
+            assertEquals("Complete account exceeds encrypted budget", refusal.exceptionOrNull()?.message)
+            assertEquals(0, fixture.writes)
+            assertFalse(fixture.session.requiresRecovery())
+            tooLarge = false
+            transfer.commit(preview) { true }
+            assertEquals(1, fixture.writes)
+            assertTrue(fixture.session.hasOwnerHistory())
+            assertFalse(fixture.session.requiresRecovery())
+            val after = NativeOwnerHistoryAccount(checkNotNull(fixture.session.rawAccount()))
+            assertArrayEquals(before.raw(NativeOwnerHistoryAccount.ARCHIVE), after.raw(NativeOwnerHistoryAccount.ARCHIVE))
+            assertArrayEquals(fixture.unknown, after.raw("future"))
+            val exported = transfer.prepareExport(WatchHistoryFile.Format.CSV)
+            assertTrue(WatchHistoryFile.read(exported.bytes.inputStream()).entries.any {
+                it.metaId == "tt005" && it.watched && it.title == "Documentary"
+            })
+        }
+    }
+
     @Test fun actualTypedSessionPreinvokeAndFullBudgetRefusalKeepTheOriginalCheckpointUsable() {
         load()
         for (kind in listOf("provider", "budget", "missing")) Fixture().use { fixture ->

@@ -13,7 +13,7 @@ struct TraktSyncSnapshotEnvelope: Sendable {
     ]
     private static let pushKeys: Set<String> = [
         "kind", "isSeries", "imdb", "tmdb", "season", "episode",
-        "sessionID", "rating", "ratedAtEpoch", "watchProfileID"
+        "sessionID", "rating", "ratedAtEpoch", "watchProfileID", "watchEventID"
     ]
     private let sessionID: TraktSessionID
     private let unknown: [VortxNativeBootstrapArchive.RawJSONMember]
@@ -40,7 +40,9 @@ struct TraktSyncSnapshotEnvelope: Sendable {
         var queueLayout: [QueueRow] = []
         for row in rows {
             if let fields = try? VortxNativeBootstrapArchive.rawJSONObjectMembers(row, maximumBytes: maximumBytes),
-               Set(fields.map(\.key)).isSubset(of: pushKeys), let key = knownRowKey(row) {
+               Set(fields.map(\.key)).isSubset(of: pushKeys),
+               !fields.contains(where: { $0.key == "watchEventID" && $0.valueJSON == Data("null".utf8) }),
+               let key = knownRowKey(row) {
                 understood.append(row)
                 queueLayout.append(.known(key))
             } else {

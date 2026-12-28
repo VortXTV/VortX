@@ -2,6 +2,8 @@ package com.vortx.android.engine
 import com.vortx.android.profile.*
 import com.vortx.android.integrations.*
 import com.vortx.android.sync.SessionOwnerSnapshot
+import com.vortx.android.ui.badges.BadgePatch
+import com.vortx.android.ui.badges.NativeBadgeRecord
 import kotlinx.coroutines.*
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -163,7 +165,22 @@ private fun boundedRecaptureStopsWithoutEmptySuccess() = runBlocking {
     println("PASS bootstrap_native_update_storm_is_bounded_to_four_captures_and_explicit_retry")
 }
 
+private fun badgeProjectionFollowsThePublishedProfile() = runBlocking {
+    BootstrapFixture().use { f ->
+        val badges=NativeBadgeRecord("A",7L,BadgePatch(style="tinted"))
+        f.runtime.replaceProjection(f.initial.copy(badges=badges))
+        f.store.attachNativeGateway(f.access,f.runtime)
+        withContext(f.ui) {
+            check(f.store.publishedBadges==badges)
+            f.store.clearNativeProjection()
+            check(f.store.publishedBadges==null)
+        }
+    }
+    println("PASS actual_bootstrap_profile_badge_publication_and_retirement")
+}
+
 fun runBootstrapBoundaryCases() {
+    badgeProjectionFollowsThePublishedProfile()
     blockedCaptureLeavesMainRunnableAndEffectsOffSession()
     preparedMetadataRejectsEveryStaleOwnerAndNeverWaitsForSession()
     actualDetachedMigrationRetainsFailedRecoveryWitnessAndPendingEdit()

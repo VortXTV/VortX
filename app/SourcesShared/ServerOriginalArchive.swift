@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Darwin
 
 /// A local receipt has no server address, header, account ID, grant or transferable media locator.
 struct ServerSavedOriginal: Codable, Equatable, Sendable, Identifiable {
@@ -14,6 +16,46 @@ struct ServerSavedOriginal: Codable, Equatable, Sendable, Identifiable {
         [version.map { "Version \($0)" }, resolution.map { "\($0)p" }, container.uppercased()]
             .compactMap { $0 }.joined(separator: " · ")
     }
+}
+
+/// The open descriptor and the path must still name the same single private file.
+struct ServerOriginalStamp: Codable, Equatable, Sendable {
+    let device: Int32
+    let inode: UInt64
+    let modified, nanos, bytes: Int64
+
+    init?(_ url: URL, handle: FileHandle? = nil) {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              info.st_nlink == 1 else { return nil }
+        if let handle {
+            var opened = stat()
+            guard fstat(handle.fileDescriptor, &opened) == 0, opened.st_ino == info.st_ino,
+                  opened.st_dev == info.st_dev, opened.st_size == info.st_size else { return nil }
+        }
+        device = info.st_dev
+        inode = info.st_ino
+        modified = Int64(info.st_mtimespec.tv_sec)
+        nanos = Int64(info.st_mtimespec.tv_nsec)
+        bytes = info.st_size
+    }
+}
+
+/// No playback locator, credential, raw server identifier, title or header is serialised here.
+struct ServerOriginalPartial: Codable, Equatable, Sendable {
+    struct Proof: Codable, Equatable, Sendable {
+        let file: ServerOriginalStamp
+        let validator, prefix: String
+    }
+    let id: UUID
+    let selection: String
+    let proof: Proof
+    var received: Int64 { proof.file.bytes }
+}
+
+struct ServerOriginalResume: Sendable {
+    let partial: ServerOriginalPartial
+    let source: URL
 }
 
 /// Each viewer has an independent directory. A missing, evicted or replaced file cannot be replayed.
@@ -45,27 +87,128 @@ struct ServerOriginalArchive: Sendable {
         return directory
     }
 
+    private func selection(_ copy: ServerSavedOriginal) -> String {
+        // The edition already binds the server, user, item, version, part, path and grant.
+        let fields = [copy.viewer, copy.edition, copy.library, copy.video, copy.container, String(copy.bytes),
+                      copy.season.map(String.init) ?? "", copy.episode.map(String.init) ?? ""]
+        var hash = SHA256()
+        for field in fields { hash.update(data: Data("\(field.utf8.count):\(field)".utf8)) }
+        return ServerOriginal.hex(hash.finalize())
+    }
+
+    func partial(for copy: ServerSavedOriginal) -> ServerOriginalPartial? {
+        guard valid(copy), let directory = try? folder(copy.viewer, create: false) else { return nil }
+        let key = selection(copy)
+        let receipt = directory.appendingPathComponent(key + ".resume")
+        guard let size = ServerOriginalStamp(receipt)?.bytes, (1...2048).contains(size),
+              let data = try? Data(contentsOf: receipt),
+              let prior = try? JSONDecoder().decode(ServerOriginalPartial.self, from: data),
+              prior.selection == key, prior.received > 0, prior.received < copy.bytes,
+              Self.digest(prior.proof.validator), Self.digest(prior.proof.prefix),
+              ServerOriginalStamp(directory.appendingPathComponent(prior.id.uuidString + ".piece")) == prior.proof.file
+        else { return nil }
+        return prior
+    }
+
+    func resume(_ prior: ServerOriginalPartial, for copy: ServerSavedOriginal) throws -> ServerOriginalResume {
+        guard partial(for: copy) == prior else { throw ServerOriginalFailure.changed }
+        let directory = try folder(copy.viewer, create: false)
+        return ServerOriginalResume(partial: prior, source: directory.appendingPathComponent(prior.id.uuidString + ".piece"))
+    }
+
+    // A later interruption may replace only the prefix the viewer confirmed. Publish the new
+    // receipt last, leaving the previous prefix intact on an out-of-space or replacement error.
+    func park(_ copy: ServerSavedOriginal, staging: URL, proof: ServerOriginalPartial.Proof,
+              replacing prior: ServerOriginalPartial?) throws {
+        let directory = try folder(copy.viewer, create: false)
+        guard valid(copy), partial(for: copy) == prior, proof.file.bytes > 0, proof.file.bytes < copy.bytes,
+              staging == directory.appendingPathComponent(copy.id.uuidString + ".part"),
+              Self.digest(proof.validator), Self.digest(proof.prefix), ServerOriginalStamp(staging) == proof.file
+        else { throw ServerOriginalFailure.changed }
+        let receipt = ServerOriginalPartial(id: copy.id, selection: selection(copy), proof: proof)
+        let piece = directory.appendingPathComponent(copy.id.uuidString + ".piece")
+        try files.moveItem(at: staging, to: piece)
+        do {
+            guard ServerOriginalStamp(piece) == proof.file else { throw ServerOriginalFailure.changed }
+            try JSONEncoder().encode(receipt).write(to: directory.appendingPathComponent(receipt.selection + ".resume"),
+                                                    options: .atomic)
+        } catch {
+            if ServerOriginalStamp(piece) == proof.file { try? files.removeItem(at: piece) }
+            throw error
+        }
+        if let prior { removePiece(prior, directory: directory) }
+    }
+
+    private func removePiece(_ prior: ServerOriginalPartial, directory: URL) {
+        let piece = directory.appendingPathComponent(prior.id.uuidString + ".piece")
+        if ServerOriginalStamp(piece) == prior.proof.file { try? files.removeItem(at: piece) }
+    }
+
+    func discard(_ prior: ServerOriginalPartial, for copy: ServerSavedOriginal) {
+        guard let directory = try? folder(copy.viewer, create: false), partial(for: copy) == prior else { return }
+        try? files.removeItem(at: directory.appendingPathComponent(prior.selection + ".resume"))
+        removePiece(prior, directory: directory)
+    }
+
+    /// A viewer can reclaim abandoned data even if a login or edition changed.
+    /// Only the app's exact temporary names and private, single-link files qualify.
+    struct Interrupted: Sendable, Equatable {
+        let viewer: String
+        let files: [String: ServerOriginalStamp]
+    }
+
+    func interrupted(viewer: String) -> Interrupted? {
+        guard let directory = try? folder(viewer, create: false),
+              let names = try? files.contentsOfDirectory(atPath: directory.path) else { return nil }
+        var matches = [String: ServerOriginalStamp]()
+        for name in names {
+            let url = directory.appendingPathComponent(name)
+            let stem = url.deletingPathExtension().lastPathComponent
+            switch url.pathExtension {
+            case "part", "piece":
+                guard UUID(uuidString: stem)?.uuidString == stem else { continue }
+            case "resume":
+                guard Self.digest(stem) else { continue }
+            default: continue
+            }
+            matches[name] = ServerOriginalStamp(url)
+        }
+        return matches.isEmpty ? nil : Interrupted(viewer: viewer, files: matches)
+    }
+
+    func clear(_ expected: Interrupted, viewer: String) throws {
+        guard expected.viewer == viewer, let snapshot = interrupted(viewer: viewer), snapshot == expected
+        else { throw ServerOriginalFailure.changed }
+        let directory = try folder(viewer, create: false)
+        for (name, stamp) in snapshot.files {
+            let file = directory.appendingPathComponent(name)
+            guard ServerOriginalStamp(file) == stamp else { throw ServerOriginalFailure.changed }
+            try files.removeItem(at: file)
+        }
+    }
+
     func staging(_ copy: ServerSavedOriginal) throws -> URL {
         guard valid(copy) else { throw ServerOriginalFailure.changed }
         let directory = try folder(copy.viewer, create: true)
+        // Only the single writer calls this. Reclaim obsolete staging before measuring free space.
+        for name in try files.contentsOfDirectory(atPath: directory.path) where name.hasSuffix(".part") {
+            let stem = String(name.dropLast(5))
+            let path = directory.appendingPathComponent(name)
+            if UUID(uuidString: stem)?.uuidString == stem, ServerOriginalStamp(path) != nil {
+                try? files.removeItem(at: path)
+            }
+        }
+        // Reserve room for a complete independent staging file. Never truncate a confirmed prefix.
         let volume = try files.attributesOfFileSystem(forPath: directory.path)
         guard let free = (volume[.systemFreeSize] as? NSNumber)?.int64Value,
               copy.bytes <= free - 200 * 1024 * 1024 else { throw ServerOriginalFailure.storage }
-        // Only one foreground transfer runs. An interrupted open has no reusable authority.
-        for name in try files.contentsOfDirectory(atPath: directory.path) where name.hasSuffix(".part") {
-            if UUID(uuidString: String(name.dropLast(5))) != nil {
-                let path = directory.appendingPathComponent(name)
-                if (try? path.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
-                    try? files.removeItem(at: path)
-                }
-            }
-        }
         return directory.appendingPathComponent(copy.id.uuidString + ".part")
     }
 
-    func commit(_ copy: ServerSavedOriginal, staging: URL) throws -> ServerSavedOriginal {
+    func commit(_ copy: ServerSavedOriginal, staging: URL, expected: ServerOriginalStamp? = nil) throws -> ServerSavedOriginal {
         let directory = try folder(copy.viewer, create: false)
         guard valid(copy), staging == directory.appendingPathComponent(copy.id.uuidString + ".part"),
+              expected == nil || ServerOriginalStamp(staging) == expected,
               let witness = facts(staging, bytes: copy.bytes) else { throw ServerOriginalFailure.changed }
         var receipt = copy
         receipt.inode = witness.0

@@ -71,7 +71,7 @@ internal class NativeWatchedMigrationProducer(
             val historicalScope = WatchedEvidence.Scope(record.getString("accountId"), record.getString("profileId"),
                 record.opt("verifiedStreamingUid") as? String, record.getString("ownerProfileId"))
             val source = materials.getOrPut(record.getString("sourceDocumentSha256")) {
-                WatchedEvidence.SourceMaterial(watchedDecode64(record.getString("sourceDocumentBase64")))
+                WatchedEvidence.SourceMaterial(watchedDecode64(record.getString("sourceDocumentBase64")), historicalScope)
             }
             val locator = watchedLocator(record.getJSONObject("row"))
             val metaID = source.metaID(historicalScope, locator)
@@ -88,11 +88,17 @@ internal class NativeWatchedMigrationProducer(
                 catch (_: Exception) { requireCurrent(); currentCoroutineContext().ensureActive() }
             }
             if (first != null && !ambiguous) {
-                result.evidence(first.archive()); acceptedIdentities.add(identity)
+                try {
+                    result.evidence(first.archive())
+                    acceptedIdentities.add(identity)
+                } catch (_: NativeAccountLimitExceeded) {
+                    // The original is still pending. A smaller response on retry may fit.
+                }
             }
         }
         currentCoroutineContext().ensureActive(); requireCurrent()
-        return NativeWatchedMigrationRetry(result.build(), isCurrent)
+        val retained = try { result.build() } catch (_: NativeAccountLimitExceeded) { storage }
+        return NativeWatchedMigrationRetry(retained, isCurrent)
     }
 
     private suspend fun prepareCaptured(scope: VortxAccountScope, document: JSONObject, roster: List<UserProfile>,
@@ -101,7 +107,7 @@ internal class NativeWatchedMigrationProducer(
         require(isCurrent()) { "Watched migration account changed" }
         require(ownSources.map { it.profileID }.distinct().size == ownSources.size)
         require(ownSources.all { it.accountID == scope.accountID && roster.any { profile -> profile.id == it.profileID && profile.usesOwnAccount } })
-        val sources = listOf(WatchedSource(scope, null, nativeWatchedDocumentSnapshot(document), null)) + ownSources.map {
+        val sources = listOf(WatchedSource(scope, null, nativeAccountSnapshot(document), null)) + ownSources.map {
             WatchedSource(scope, it, watchedDecode64(it.archiveBase64()), it.verifiedUID)
         }
         val rosterSnapshot = roster.map { Triple(it.id, it.isOwner, it.usesOwnAccount) }
@@ -110,9 +116,28 @@ internal class NativeWatchedMigrationProducer(
         val oldIndex = (0 until old.length()).associate { index ->
             val record = old.getJSONObject(index); nativeWatchedRecordIdentity(record) to record
         }
+        val candidates = sources.flatMap { it.rows(roster) }
+        val batch = try {
+            collect(scope, sources, rosterSnapshot, candidates, oldIndex, retainedStorage, isCurrent, fetchNew = true)
+        } catch (_: NativeAccountLimitExceeded) {
+            // The upload reserved room for the originals, not an unbounded set of
+            // future responses. Retry admission offline, before granting import authority.
+            currentCoroutineContext().ensureActive()
+            sources.forEach { it.requireCurrent(isCurrent) }
+            collect(scope, sources, rosterSnapshot, candidates, oldIndex, retainedStorage, isCurrent, fetchNew = false)
+        }
+        sources.forEach { it.requireCurrent(isCurrent) }
+        currentCoroutineContext().ensureActive()
+        require(sources.first().bytes().contentEquals(nativeAccountSnapshot(document))) { "Watched migration source changed" }
+        return batch
+    }
+
+    private suspend fun collect(scope: VortxAccountScope, sources: List<WatchedSource>,
+                                rosterSnapshot: List<Triple<String, Boolean, Boolean>>, candidates: List<WatchedCandidate>,
+                                oldIndex: Map<String, JSONObject>, retainedStorage: NativeWatchedMigrationStorage,
+                                isCurrent: () -> Boolean, fetchNew: Boolean): NativeWatchedMigrationBatch {
         val accepted = mutableListOf<NativeWatchedRowEvidence>()
         val pending = NativeWatchedMigrationStorage.Builder()
-        val candidates = sources.flatMap { it.rows(roster) }
         for (candidate in candidates) {
             currentCoroutineContext().ensureActive()
             candidate.source.requireCurrent(isCurrent)
@@ -124,6 +149,10 @@ internal class NativeWatchedMigrationProducer(
                 accepted += replayed
                 currentCoroutineContext().ensureActive()
                 candidate.source.requireCurrent(isCurrent)
+                continue
+            }
+            if (!fetchNew) {
+                pending.reservePending(candidate)
                 continue
             }
             val descriptors = candidate.source.material.addons(candidate.locator).filter { supportsSeriesMetadata(it, candidate.metaID) }
@@ -151,10 +180,13 @@ internal class NativeWatchedMigrationProducer(
             }
             else pending.pending(candidate.pending(if (first == null) "episode_inventory_unavailable" else "episode_inventory_ambiguous"))
         }
-        sources.forEach { it.requireCurrent(isCurrent) }
-        currentCoroutineContext().ensureActive()
-        require(sources.first().bytes().contentEquals(nativeWatchedDocumentSnapshot(document))) { "Watched migration source changed" }
-        return NativeWatchedMigrationBatch(scope, sources, rosterSnapshot, accepted, pending.build(), isCurrent)
+        val added = pending.build()
+        val combined = when {
+            retainedStorage.isEmpty -> added
+            added.isEmpty -> retainedStorage
+            else -> NativeWatchedMigrationStorage.Builder().also { it.add(retainedStorage); it.add(added) }.build()
+        }
+        return NativeWatchedMigrationBatch(scope, sources, rosterSnapshot, accepted, added, combined, isCurrent)
     }
 }
 
@@ -184,7 +216,7 @@ internal class NativeWatchedRowEvidence private constructor(private val evidence
         internal suspend fun capture(scope: WatchedEvidence.Scope, source: ByteArray, locator: WatchedLocator,
                                      addon: WatchedEvidence.AuthorizedAddon, isCurrent: () -> Boolean,
                                      fetch: suspend (WatchedEvidence.MetadataRequest) -> WatchedEvidence.MetadataResponse): NativeWatchedRowEvidence =
-            capture(scope, WatchedEvidence.SourceMaterial(source), locator, addon, isCurrent, fetch)
+            capture(scope, WatchedEvidence.SourceMaterial(source, scope), locator, addon, isCurrent, fetch)
         internal suspend fun capture(scope: WatchedEvidence.Scope, source: WatchedEvidence.SourceMaterial, locator: WatchedLocator,
                                      addon: WatchedEvidence.AuthorizedAddon, isCurrent: () -> Boolean,
                                      fetch: suspend (WatchedEvidence.MetadataRequest) -> WatchedEvidence.MetadataResponse,
@@ -201,7 +233,7 @@ internal class NativeWatchedRowEvidence private constructor(private val evidence
             require(!record.has("verifiedStreamingUid") || record.get("verifiedStreamingUid") is String) { "Malformed watched streaming identity" }
             val scope = WatchedEvidence.Scope(record.getString("accountId"), record.getString("profileId"),
                 record.opt("verifiedStreamingUid") as? String, record.getString("ownerProfileId"))
-            val source = sourceMaterial ?: WatchedEvidence.SourceMaterial(watchedDecode64(record.getString("sourceDocumentBase64")))
+            val source = sourceMaterial ?: WatchedEvidence.SourceMaterial(watchedDecode64(record.getString("sourceDocumentBase64")), scope)
             require(source.base64 == record.getString("sourceDocumentBase64")) { "Watched evidence source mismatch" }
             val metadata = watchedDecode64(record.getString("metadataResponseBase64"))
             require(source.sha256 == record.getString("sourceDocumentSha256") && watchedSHA(metadata) == record.getString("metadataResponseSha256")) { "Watched evidence digest mismatch" }
@@ -240,6 +272,7 @@ internal class NativeWatchedMigrationBatch internal constructor(
     private val roster: List<Triple<String, Boolean, Boolean>>,
     private val evidence: List<NativeWatchedRowEvidence>,
     private val unresolved: NativeWatchedMigrationStorage,
+    private val combined: NativeWatchedMigrationStorage,
     private val isCurrent: () -> Boolean,
 ) {
     init { require(sources.isNotEmpty()); evidence.forEach { it.requireSource(sources) } }
@@ -250,6 +283,11 @@ internal class NativeWatchedMigrationBatch internal constructor(
         sources.forEach { it.requireCurrent(isCurrent) }
         return unresolved
     }
+    // Validated together with the exact prior checkpoint before reconciliation.
+    fun writeCombinedTo(document: JSONObject) {
+        sources.forEach { it.requireCurrent(isCurrent) }
+        combined.writeTo(document)
+    }
     fun requireOwnSource(source: NativeOwnAccountSource) {
         require(source.accountID == scope.accountID && sources.any { it.own === source }) { "Watched evidence own source changed" }
         require(roster.any { it.first == source.profileID && !it.second && it.third }) { "Watched evidence own profile changed" }
@@ -259,7 +297,7 @@ internal class NativeWatchedMigrationBatch internal constructor(
     fun requireInputs(document: JSONObject, profiles: List<UserProfile>, account: VortxAccountScope?, ownSources: List<NativeOwnAccountSource>) {
         require(account == scope) { "Watched evidence account scope changed" }
         require(profiles.map { Triple(it.id, it.isOwner, it.usesOwnAccount) } == roster) { "Watched evidence profile scope changed" }
-        require(sources.first().bytes().contentEquals(nativeWatchedDocumentSnapshot(document))) { "Watched evidence source changed" }
+        require(sources.first().bytes().contentEquals(nativeAccountSnapshot(document))) { "Watched evidence source changed" }
         val own = sources.mapNotNull { it.own }
         require(own.size == ownSources.size && own.all { prior -> ownSources.any { it === prior } }) { "Watched evidence own source changed" }
         sources.forEach { it.requireCurrent(isCurrent) }
@@ -273,11 +311,19 @@ internal class NativeWatchedMigrationBatch internal constructor(
 }
 
 internal class WatchedSource(val account: VortxAccountScope, val own: NativeOwnAccountSource?, bytes: ByteArray, private val uid: String?) {
-    val material = WatchedEvidence.SourceMaterial(bytes)
-    val digest = material.sha256
-    init { requireWatchedSourceCredentialFree(WatchedEvidence.Scope(account.accountID, own?.profileID ?: account.ownerProfileID, uid, account.ownerProfileID), material.bytes()) }
-    fun bytes(): ByteArray = material.bytes()
-    fun document(): JSONObject = NativeProfileOverlayWitness.parseDocument(material.bytes())
+    // A whole account is not a watched evidence record. Keep an immutable, eagerly inspected
+    // source and build the bounded evidence tree only if a real row needs it. Independent
+    // streaming-account envelopes still require strict evidence admission before any use.
+    private val snapshot = bytes.copyOf()
+    private val scope = WatchedEvidence.Scope(account.accountID, own?.profileID ?: account.ownerProfileID, uid, account.ownerProfileID)
+    val material by lazy { WatchedEvidence.SourceMaterial(snapshot, scope) }
+    val digest by lazy { if (own == null) watchedSHA(snapshot) else material.sha256 }
+    init {
+        requireWatchedSourceCredentialFree(scope, if (own == null) snapshot else material.bytes())
+    }
+    fun bytes(): ByteArray = snapshot.copyOf()
+    fun document(): JSONObject = if (own == null) NativeProfileOverlayWitness.parseAccountSnapshot(snapshot)
+        else NativeProfileOverlayWitness.parseDocument(snapshot)
     fun requireCurrent(isCurrent: () -> Boolean) {
         require(isCurrent()) { "Watched migration account or profile changed" }
         own?.withActive { require(own.digest == digest && own.verifiedUID == uid) { "Watched migration own source changed" } }
@@ -367,7 +413,7 @@ internal fun validateNativeWatchedMigrationPending(value: JSONArray, material: W
         require(record.getString("reason") in setOf("episode_inventory_unavailable", "episode_inventory_ambiguous"))
         val scope = WatchedEvidence.Scope(record.getString("accountId"), record.getString("profileId"),
             record.opt("verifiedStreamingUid") as? String, record.getString("ownerProfileId"))
-        val source = material ?: WatchedEvidence.SourceMaterial(watchedDecode64(record.getString("sourceDocumentBase64")))
+        val source = material ?: WatchedEvidence.SourceMaterial(watchedDecode64(record.getString("sourceDocumentBase64")), scope)
         require(source.base64 == record.getString("sourceDocumentBase64") && source.sha256 == record.getString("sourceDocumentSha256")) { "Pending watched evidence digest mismatch" }
         val locator = watchedLocator(record.getJSONObject("row"))
         source.validate(scope, locator)
@@ -377,7 +423,7 @@ internal fun validateNativeWatchedMigrationPending(value: JSONArray, material: W
 }
 
 private fun watchedHeader(scope: WatchedEvidence.Scope, source: ByteArray, locator: WatchedLocator): JSONObject =
-    watchedHeader(scope, WatchedEvidence.SourceMaterial(source), locator)
+    watchedHeader(scope, WatchedEvidence.SourceMaterial(source, scope), locator)
 private fun watchedHeader(scope: WatchedEvidence.Scope, source: WatchedEvidence.SourceMaterial, locator: WatchedLocator): JSONObject = JSONObject()
     .put("schemaVersion", 1).put("accountId", scope.accountID).put("profileId", scope.profileID).put("ownerProfileId", scope.ownerProfileID)
     .put("sourceDocumentBase64", source.base64).put("sourceDocumentSha256", source.sha256).put("row", watchedLocatorJSON(locator))
@@ -442,8 +488,10 @@ private fun requireWatchedCredentialFree(evidence: WatchedEvidence.Evidence, ins
     requireOwnAccountSourceCredentialFree(JSONObject().put("manifest", NativeProfileOverlayWitness.parseDocument(evidence.addon.manifest)))
 }
 internal fun requireWatchedSourceCredentialFree(scope: WatchedEvidence.Scope, bytes: ByteArray) {
-    val source = NativeProfileOverlayWitness.parseDocument(bytes)
-    if (scope.verifiedStreamingUID == null) requireOwnAccountSourceCredentialFree(source)
+    val source = if (scope.verifiedStreamingUID == null) NativeProfileOverlayWitness.parseAccountSnapshot(bytes)
+        else NativeProfileOverlayWitness.parseDocument(bytes)
+    if (scope.verifiedStreamingUID == null)
+        requireOwnAccountSourceCredentialFree(source, VortxAccountScope(scope.accountID, scope.ownerProfileID))
     else for (key in listOf("libraryResponseBase64", "addonsResponseBase64", "profileOverlayBase64")) {
         val encoded = source.opt(key)
         require(encoded is String) { "Malformed own-account watched source envelope" }
@@ -453,7 +501,7 @@ internal fun requireWatchedSourceCredentialFree(scope: WatchedEvidence.Scope, by
 internal fun watchedSHA(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 /** Platform JSONObject.numberToString can collapse exact BigDecimal values through double/long.
  * Serialize the already-authenticated numeric lexeme directly, then strict-parse the result. */
-internal fun nativeWatchedDocumentSnapshot(document: JSONObject): ByteArray {
+private fun exactDocumentBytes(document: JSONObject): ByteArray {
     fun encode(value: Any?): String = when (value) {
         null, JSONObject.NULL -> "null"
         is JSONObject -> value.keys().asSequence().toList().sorted().joinToString(",", "{", "}") { JSONObject.quote(it) + ":" + encode(value.get(it)) }
@@ -463,8 +511,17 @@ internal fun nativeWatchedDocumentSnapshot(document: JSONObject): ByteArray {
         is Number -> value.toString()
         else -> error("Unsupported authenticated watched source value")
     }
-    return encode(document).toByteArray(Charsets.UTF_8).also { NativeProfileOverlayWitness.parseDocument(it) }
+    return encode(document).toByteArray(Charsets.UTF_8)
 }
+
+internal fun nativeWatchedDocumentSnapshot(document: JSONObject): ByteArray =
+    exactDocumentBytes(document).also { NativeProfileOverlayWitness.parseDocument(it) }
+
+internal fun nativeAccountSnapshot(document: JSONObject, preflight: Boolean = false, retainedScope: VortxAccountScope? = null): ByteArray =
+    exactDocumentBytes(document).also { NativeProfileOverlayWitness.parseAccountSnapshot(it, preflight, retainedScope) }
+
+internal fun nativeAccountCopy(document: JSONObject, retainedScope: VortxAccountScope? = null): JSONObject =
+    NativeProfileOverlayWitness.parseAccountSnapshot(exactDocumentBytes(document), retainedScope = retainedScope)
 private fun watchedEncode64(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
 internal fun watchedDecode64(text: String): ByteArray = Base64.getDecoder().decode(text).also {
     require(watchedEncode64(it) == text) { "Noncanonical watched evidence base64" }

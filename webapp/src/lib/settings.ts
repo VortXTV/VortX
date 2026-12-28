@@ -54,6 +54,12 @@ export interface Settings extends BadgeSettings {
   subtitleLang: string; // ISO 639-1, "" = none
   subtitlesMode: SubtitlesMode;
   autoplayTrailers: boolean;
+  // The account switch predates web previews and defaults on. Only an explicit local opt-in
+  // can start a preview here. These choices stay on this browser like trailerLanguage.
+  trailerAutoplayAllowed: boolean;
+  trailerAutoplaySound: boolean;
+  trailerAutoplayOrder: "any" | "oldest" | "latest";
+  trailerAutoplayTeasersOnly: boolean;
   // The apps' Playback "Trailer language" row (stremiox.trailerLanguage). Empty follows the audio language, then
   // the browser's language. Device-local: never in the account sync lists (the playback parser rejects it).
   trailerLanguage: string;
@@ -71,6 +77,7 @@ export interface Settings extends BadgeSettings {
   // The apps' "Auto-skip intro, recap & credits" (stremiox.autoSkipDelaySeconds): seconds of real playback before a
   // known segment is skipped, 0 = Off. Device-local: never in the account sync lists.
   autoSkipDelaySeconds: number;
+  onlineSkipSuggestions: boolean; // Browser-only consent to request title or episode timings.
   // The apps' "Still watching prompt" (vortx.stillWatchingPrompt) and "Ask after this many episodes"
   // (vortx.stillWatchingAfterEpisodes). Device-local: never in the account sync lists.
   stillWatchingPrompt: boolean;
@@ -182,6 +189,10 @@ const DEFAULTS: Settings = {
   subtitleLang: "",
   subtitlesMode: "always",
   autoplayTrailers: true,
+  trailerAutoplayAllowed: false,
+  trailerAutoplaySound: false,
+  trailerAutoplayOrder: "any",
+  trailerAutoplayTeasersOnly: false,
   trailerLanguage: "",
   mdblistKey: "",
   subtitleScale: 1,
@@ -191,6 +202,7 @@ const DEFAULTS: Settings = {
   directLinksOnly: false,
   skipStep: 10,
   autoSkipDelaySeconds: DEFAULT_AUTO_SKIP_DELAY_SECONDS,
+  onlineSkipSuggestions: false,
   stillWatchingPrompt: true,
   stillWatchingAfterEpisodes: DEFAULT_STILL_WATCHING_AFTER_EPISODES,
   episodeAlerts: false,
@@ -258,6 +270,8 @@ export const canonSubBrightness = (v: unknown): SubtitleBrightness =>
 /** A trailer language the web offers, or empty (follow the audio language) for anything else. */
 export const canonTrailerLanguage = (v: unknown): string =>
   typeof v === "string" && TRAILER_LANGUAGE_IDS.includes(v) ? v : DEFAULTS.trailerLanguage;
+export const canonTrailerOrder = (v: unknown): Settings["trailerAutoplayOrder"] =>
+  v === "oldest" || v === "latest" ? v : "any";
 export const canonMinResolution = (v: unknown): MinResolution =>
   (MIN_RESOLUTION_IDS as readonly unknown[]).includes(v) ? (v as MinResolution) : DEFAULTS.minResolution;
 
@@ -307,10 +321,15 @@ export function canonicalizeSettings(s: Settings): Settings {
     subtitleEdge: canonSubEdge(s.subtitleEdge) ?? DEFAULTS.subtitleEdge,
     subBrightness: canonSubBrightness(s.subBrightness),
     trailerLanguage: canonTrailerLanguage(s.trailerLanguage),
+    trailerAutoplayAllowed: s.trailerAutoplayAllowed === true,
+    trailerAutoplaySound: s.trailerAutoplaySound === true,
+    trailerAutoplayOrder: canonTrailerOrder(s.trailerAutoplayOrder),
+    trailerAutoplayTeasersOnly: s.trailerAutoplayTeasersOnly === true,
     autoSkipDelaySeconds: parseAutoSkipDelay(s.autoSkipDelaySeconds),
     stillWatchingPrompt: canonBool(s.stillWatchingPrompt, DEFAULTS.stillWatchingPrompt),
     stillWatchingAfterEpisodes: parseStillWatchingEpisodes(s.stillWatchingAfterEpisodes),
     subtitleScale: canonSubScale(typeof s.subtitleScale === "number" && Number.isFinite(s.subtitleScale) ? s.subtitleScale : 1),
+    onlineSkipSuggestions: s.onlineSkipSuggestions === true,
     subtitleAutoTiming: typeof s.subtitleAutoTiming === "boolean" ? s.subtitleAutoTiming : DEFAULTS.subtitleAutoTiming,
     audioFallbackLang: typeof s.audioFallbackLang === "string" && /^[a-z]{2}$/.test(s.audioFallbackLang) ? s.audioFallbackLang : "",
     subtitleFallbackLang: typeof s.subtitleFallbackLang === "string" && /^[a-z]{2}$/.test(s.subtitleFallbackLang) ? s.subtitleFallbackLang : "",
@@ -333,13 +352,73 @@ export function canonicalizeSettings(s: Settings): Settings {
 let cache: Settings | null = null;
 const listeners = new Set<(s: Settings) => void>();
 
+// Never merge another tab's whole settings object into this profile. Only these three
+// browser permissions cross tabs, including while a lookup or preview is in progress.
+const browserPermissions = ["onlineSkipSuggestions", "trailerAutoplayAllowed", "trailerAutoplaySound"] as const;
+let lastSettingsJSON: string | null | undefined;
+
+// Storage notifications must never run profile or account edit handlers. The active
+// profile may already belong to a different tab while our look is still mounted.
+const permissionListeners = new Set<(settings: Settings) => void>();
+
+export function onBrowserPermissionsChange(fn: (settings: Settings) => void): () => void {
+  permissionListeners.add(fn);
+  return () => permissionListeners.delete(fn);
+}
+
+function notifyPermissions(next: Settings): void {
+  for (const fn of permissionListeners) {
+    try { fn(next); } catch { /* One failed subscriber cannot prevent a withdrawal. */ }
+  }
+}
+
+function reconcilePermissions(raw: string | null, withdrawalsOnly = false): void {
+  if (!cache) return;
+  let saved: Partial<Settings> | null = null;
+  try { if (raw) saved = JSON.parse(raw); } catch { /* Damaged settings grant nothing. */ }
+  const next = { ...cache };
+  let changed = false;
+  for (const key of browserPermissions) {
+    next[key] = saved?.[key] === true && (!withdrawalsOnly || cache[key]);
+    if (next[key] !== cache[key]) changed = true;
+  }
+  if (!changed) return;
+  cache = next;
+  notifyPermissions(next);
+}
+
+if (typeof window !== "undefined") window.addEventListener?.("storage", event => {
+  if (!cache || (event.key !== KEY && event.key !== null)) return;
+  if (event.storageArea && event.storageArea !== localStorage) return;
+  // A rapid off/on pair can both be queued. Retire old requests on the first event,
+  // but only accept grants from the current store, never from a stale event payload.
+  if (event.key === null || event.newValue !== undefined) {
+    reconcilePermissions(event.key === null ? null : event.newValue, true);
+  }
+  lastSettingsJSON = undefined;
+  getSettings("permissions");
+});
+
 /** Read the persisted settings, merged over defaults (tolerant of corrupt / partial JSON) and forced onto the
  *  app's vocabulary. The canonicalize step is what stops a browser that still holds pre-fix values (this key
  *  long predates the fix) from feeding a legacy id straight back into the account on the next write-up. */
-export function getSettings(): Settings {
-  if (cache) return cache;
+export function getSettings(refresh?: "permissions"): Settings {
+  if (cache) {
+    // Storage events are asynchronous. Recheck at disclosure, playback and write boundaries,
+    // keeping ordinary rendering on the existing in-memory fast path.
+    if (refresh === "permissions") {
+      let raw: string | null = null;
+      try { raw = localStorage.getItem(KEY); } catch { /* Unavailable storage grants nothing. */ }
+      if (raw !== lastSettingsJSON) {
+        lastSettingsJSON = raw;
+        reconcilePermissions(raw);
+      }
+    }
+    return cache;
+  }
   try {
     const raw = localStorage.getItem(KEY);
+    lastSettingsJSON = raw;
     cache = canonicalizeSettings(raw ? { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Settings>) } : { ...DEFAULTS });
   } catch {
     cache = { ...DEFAULTS };
@@ -347,18 +426,34 @@ export function getSettings(): Settings {
   return cache;
 }
 
+/** Account and profile snapshots can outlive the browser choices they captured. Only
+ *  an explicit local edit can change those choices, even if a snapshot contains them. */
+export function applySettingsSnapshot(snapshot: Partial<Settings>): Settings {
+  const patch = { ...snapshot };
+  for (const key of browserPermissions) delete patch[key];
+  return updateSettings(patch);
+}
+
 /** Patch + persist + apply + notify. Returns the new settings. */
 export function updateSettings(patch: Partial<Settings>): Settings {
-  const next = { ...getSettings(), ...patch };
+  const previous = getSettings("permissions");
+  const next = { ...previous, ...patch };
   Object.assign(next, badgeSettings(next));
   cache = next;
   try {
-    localStorage.setItem(KEY, JSON.stringify(next));
+    const raw = JSON.stringify(next);
+    localStorage.setItem(KEY, raw);
+    lastSettingsJSON = raw;
   } catch {
     // private mode / quota - keep the in-memory value so the UI still reflects the change this session.
   }
+  if (previous.autoplayTrailers !== next.autoplayTrailers || browserPermissions.some(key => previous[key] !== next[key])) {
+    notifyPermissions(next);
+  }
   applySettings(next);
-  listeners.forEach((fn) => fn(next));
+  if (Object.keys(patch).some(key => !browserPermissions.some(field => field === key))) {
+    listeners.forEach((fn) => fn(next));
+  }
   return next;
 }
 

@@ -16,6 +16,7 @@ enum NetworkSharesTests {
         smb()
         scoping()
         webDAV()
+        propertyStatuses()
         webFolders()
         siblingSubtitles()
         privateFolders()
@@ -495,6 +496,55 @@ enum NetworkSharesTests {
               NetworkSharePolicy.headers(for: URL(string: "https://nas.local:5006/video/a.mkv")!, root: root, username: "", password: "").isEmpty)
         check("default ports match their schemes",
               NetworkSharePolicy.isInside(URL(string: "http://nas.local:80/v/a.mkv")!, root: URL(string: "http://nas.local/v/")!))
+    }
+
+    static func propertyStatuses() {
+        let root = URL(string: "https://nas.invalid/films/")!
+        func parse(_ body: String) -> [NetworkShareEntry]? {
+            NetworkSharePolicy.parseWebDAV(Data(body.utf8), directory: root, root: root)
+        }
+        let rows = parse("""
+        <multistatus xmlns="DAV:" xmlns:v="urn:vendor">
+          <response><href>/films/denied.mp4</href><status>HTTP/1.1 403 Forbidden</status>
+            <propstat><prop><displayname>Hidden.mp4</displayname></prop><status>HTTP/1.1 200 OK</status></propstat></response>
+          <response><href>/films/missing.mkv</href>
+            <propstat><prop><getcontentlength>99</getcontentlength></prop><status>HTTP/1.1 404 Not Found</status></propstat></response>
+          <response><href>/films/mixed.mp4</href>
+            <propstat><prop><getcontentlength>11</getcontentlength><resourcetype><collection/></resourcetype></prop>
+              <status>HTTP/1.1 403 Forbidden</status></propstat>
+            <propstat><status>HTTP/2 200 OK</status><prop><displayname>Movie &amp; Co.mp4</displayname></prop></propstat>
+            <propstat><prop><getcontentlength>8123456789</getcontentlength></prop><status>HTTP/1.1 206 Partial Content</status></propstat>
+            <propstat><prop><displayname>Wrong.mp4</displayname><getcontentlength>9</getcontentlength></prop>
+              <status>HTTP/1.1 404 Not Found</status></propstat></response>
+          <response><v:href>/films/other.mp4</v:href><href>/films/keep.mkv</href>
+            <propstat><prop><v:displayname>Other</v:displayname><v:getcontentlength>100</v:getcontentlength>
+              <resourcetype><v:collection/></resourcetype><v:extension><collection/><getcontentlength>2</getcontentlength></v:extension>
+              <collection/></prop><status>HTTP/1.1 200 OK</status></propstat></response>
+          <response><href>/films/Shows</href><propstat><prop><resourcetype><collection/></resourcetype></prop>
+            <status>HTTP/1.1 200 OK</status></propstat></response>
+          <response><href>/films/invalid.mp4</href><propstat><prop><displayname>Invalid</displayname></prop>
+            <status>HTTP/1.1 2000 Invalid</status></propstat></response>
+          <response><href>/films/ambiguous.mp4</href><propstat><prop><displayname>Ambiguous</displayname></prop>
+            <status>HTTP/1.1 404 Missing</status><status>HTTP/1.1 200 OK</status></propstat></response>
+          <response><href>/films/legacy.mp4</href><propstat><prop><getcontentlength>73</getcontentlength></prop></propstat></response>
+          <v:response><href>/films/vendor.mp4</href></v:response>
+          <v:extension><response><href>/films/nested.mp4</href></response></v:extension>
+        </multistatus>
+        """) ?? []
+        check("WebDAV rejects failed responses, failed-only properties, malformed statuses and foreign rows",
+              rows.map(\.name) == ["Movie & Co.mp4", "keep.mkv", "Shows", "legacy.mp4"])
+        check("successful property blocks merge without inheriting failed folder or length values",
+              rows.first?.size == 8_123_456_789 && rows.first?.isFolder == false)
+        check("only a direct DAV resource type can declare a folder",
+              rows.map(\.isFolder) == [false, false, true, false] &&
+              rows.first(where: { $0.name == "Shows" })?.url.absoluteString == "https://nas.invalid/films/Shows/")
+        check("vendor properties cannot supply a name, length or replacement address",
+              rows.contains { $0.url.lastPathComponent == "keep.mkv" && $0.name == "keep.mkv" && $0.size == nil })
+        check("statusless legacy folders and bare href listings remain readable",
+              rows.last?.size == 73 && parse(#"<multistatus><response><href>/films/simple.mp4</href></response></multistatus>"#)?.map(\.name) == ["simple.mp4"])
+        let folder = #"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/films/Old/</d:href><d:collection/></d:response></d:multistatus>"#
+        check("a legacy Nextcloud folder still opens without propstat", parse(folder)?.first?.isFolder == true)
+        check("a vendor multistatus is not a DAV root", parse(#"<multistatus xmlns="urn:vendor"><response><href>/films/other.mp4</href></response></multistatus>"#) == nil)
     }
 
     static func webDAV() {

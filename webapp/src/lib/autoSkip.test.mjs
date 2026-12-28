@@ -39,10 +39,10 @@ const intro = { kind: "intro", start: 30, end: 90 };
 const credits = { kind: "credits", start: 1300, end: 1400 };
 
 /** Feed positions one after another, all with the same flags, and return the last state and decision. */
-function run(state, positions, { segment = intro, active = true, delay = 5, media = "ep1", duration = 1400 } = {}) {
+function run(state, positions, { segment = intro, active = true, delay = 5, media = "ep1", duration = 1400, kinds } = {}) {
   let decision = { kind: "idle" };
   for (const position of positions) {
-    ({ state, decision } = auto.advanceAutoSkip(state, { mediaId: media, segment, position, duration, playbackActive: active, delaySeconds: delay }));
+    ({ state, decision } = auto.advanceAutoSkip(state, { mediaId: media, segment, position, duration, playbackActive: active, delaySeconds: delay, kinds }));
   }
   return { state, decision };
 }
@@ -92,6 +92,23 @@ test("a jump of more than two seconds is a seek: the wait starts again, the segm
 test("the skip target never passes the end of the title", () => {
   const end = run(auto.autoSkipState(), steps(1300, 1305), { segment: credits, duration: 1320 });
   assert.deepEqual(end.decision, { kind: "skip", targetSeconds: 1320 });
+});
+
+test("intro and recap opt-outs limit only automation and preserve each episode's real times", () => {
+  const recap = { kind: "recap", start: 4, end: 26 };
+  for (const [segment, other] of [[intro, recap], [recap, intro]]) {
+    const kinds = { intro: true, recap: true, [segment.kind]: false };
+    const manual = run(auto.autoSkipState(), steps(segment.start, segment.start + 18), { segment, kinds, delay: 17 });
+    assert.equal(manual.decision.kind, "idle");
+    assert.equal(auto.isAutoSkipSuppressed(manual.state, segment), false);
+    assert.equal(auto.skipButtonView(segment, "Skip", manual.decision, false).hidden, false);
+    for (const current of [other, credits]) {
+      const positions = steps(current.start, current.start + 17);
+      assert.deepEqual(run(auto.autoSkipState(), positions, { segment: current, delay: 17, kinds }).decision,
+        { kind: "skip", targetSeconds: current.end });
+      assert.equal(run(auto.autoSkipState(), positions, { segment: current, delay: 0, kinds }).decision.kind, "idle");
+    }
+  }
 });
 
 test("Off keeps the manual button and never skips by itself", () => {
@@ -148,6 +165,7 @@ test("the player controls read the setting, mark the cancel button and count onl
   assert.match(source, /id="pl-skipseg-cancel"[^>]*hidden/);
   assert.match(source, /getSettings\(\)\.autoSkipDelaySeconds/);
   assert.match(source, /advanceAutoSkip\(/);
+  assert.match(source, /kinds: autoSkipKinds/);
   assert.match(source, /cancelAutoSkip\(/);
   assert.match(source, /completeAutoSkip\(/);
 });

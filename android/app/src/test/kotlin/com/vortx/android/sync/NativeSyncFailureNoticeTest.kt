@@ -16,6 +16,7 @@ class NativeSyncFailureNoticeTest {
         // through the upload's outer catch for an emptied dashboard document.
         for (stage in stages) {
             assertTrue(stage, NativeSyncFailureNotice.isGenuine(stage, NativeAccountDocumentRejected("fixture refused document")))
+            assertTrue(stage, NativeSyncFailureNotice.isGenuine(stage, com.vortx.android.engine.NativeAccountLimitExceeded("limit")))
         }
     }
 

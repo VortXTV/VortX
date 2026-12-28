@@ -18,6 +18,15 @@ struct ServerOriginal: Sendable {
     static let formats: Set<String> = ["mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "wmv"]
     static let metadataLimit = 1_048_576
 
+    // Only these user-scoped item endpoints revalidate download permission and file revision.
+    var supportsResume: Bool { kind == .jellyfin || kind == .emby }
+
+    func revisionWitness(_ data: Data) -> String? {
+        guard supportsResume, let root = try? OriginalDocument(data),
+              let rows = root.objects("Items"), rows.count == 1 else { return nil }
+        return rows[0].string("Etag")
+    }
+
     init?(hit: MediaServerHit, config: MediaServerConfig, season: Int?, episode: Int?) {
         guard config.id == hit.serverId, config.kind == hit.kind,
               let header = MediaServerAuth.jellyfinHeader(token: config.apiKey),

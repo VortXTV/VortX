@@ -14,17 +14,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** SOURCE ONLY / UNRUN. Real registry + production registration body. Claim/cancel collaborators are
+/** Real registry + production registration body. Claim/cancel collaborators are
  * scripted; these schedules do not prove the ViewModel's original-ticket/native admission or an actual
  * Activity recreation. The separately pinned caller controls and real device checks remain required. */
 @RunWith(AndroidJUnit4::class)
 class XperienceDocumentRegistrationTest {
-    private class Registry(private val failLaunch: Boolean = false) : ActivityResultRegistry() {
+    private class Registry(private val failLaunch: RuntimeException? = null) : ActivityResultRegistry() {
         val launches = mutableListOf<Int>()
         override fun <I, O> onLaunch(requestCode: Int, contract: ActivityResultContract<I, O>, input: I,
             options: ActivityOptionsCompat?) {
             launches += requestCode
-            if (failLaunch) throw ActivityNotFoundException("Synthetic missing document handler")
+            failLaunch?.let { throw it }
         }
         fun saved(): Bundle = Bundle().also { onSaveInstanceState(it) }
     }
@@ -43,7 +43,7 @@ class XperienceDocumentRegistrationTest {
         assertTrue(recreated.dispatchResult(requestCode, Activity.RESULT_OK, Intent().setData(originalUri)))
         val order = mutableListOf<String>()
         val receiver = XperienceDocumentRegistration(recreated, "original-key",
-            { order += "claim-original"; false },
+            { order += "claim-original"; true },
             { result -> assertEquals(originalUri, result); order += "result-original" }, { cancelled++ })
         receiver.launchIfUnclaimed()
         assertEquals(listOf("result-original", "claim-original"), order)
@@ -110,12 +110,23 @@ class XperienceDocumentRegistrationTest {
     }
 
     @Test fun absentOsHandlerCancelsOnlyOriginalRegistrationOnce() {
-        val registry = Registry(failLaunch = true)
+        verifyUnavailable(ActivityNotFoundException("Synthetic missing document handler"))
+    }
+
+    @Test fun permissionDeniedAfterPreflightCancelsOnlyOriginalRegistrationOnce() {
+        verifyUnavailable(SecurityException("Synthetic permission change"))
+    }
+
+    private fun verifyUnavailable(cause: RuntimeException) {
+        val registry = Registry(failLaunch = cause)
         val cancelled = mutableListOf<String>()
         val receiver = XperienceDocumentRegistration(registry, "failed-original", { true },
             { error("Failed launch cannot deliver a result") }, { cancelled += "original" })
-        receiver.launchIfUnclaimed()
+        var unavailable = 0
+        receiver.launchIfUnclaimed { unavailable++ }
+        receiver.launchIfUnclaimed { unavailable++ }
         receiver.dispose(changingConfigurations = false)
+        assertEquals(1, unavailable)
         assertEquals(1, registry.launches.size)
         assertEquals(listOf("original"), cancelled)
     }

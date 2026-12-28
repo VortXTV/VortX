@@ -31,8 +31,7 @@ class MpvTlsTrustBundleTest {
         }
         assertEquals(1, parsed.size)
         assertArrayEquals(certificate.encoded, parsed.single().encoded)
-        assertEquals(1, bundle.readText().split("-----BEGIN CERTIFICATE-----").size - 1)
-        assertFalse(bundle.readText().contains("corrupt"))
+        assertEquals(TEST_CA_PEM + "\n", bundle.readText(Charsets.US_ASCII))
         assertTrue(directory.listFiles().orEmpty().none { it.name.contains(".tmp") })
     }
 

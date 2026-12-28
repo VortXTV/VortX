@@ -14,7 +14,8 @@ private enum JSProviderSourceAdmissionTests {
     private static let call = AuxiliarySourcePipeline.Call(resolution: .init())
     private static func settled(_ source: JSProviderSource) async {
         let deadline = ContinuousClock.now + .seconds(2)
-        while source.settlementState(for: call.resolution) == .pending && ContinuousClock.now < deadline {
+        while source.publishedTarget != nil && source.settlementState(for: call.resolution) == .pending
+                && ContinuousClock.now < deadline {
             await Task.yield()
         }
     }
@@ -25,8 +26,18 @@ private enum JSProviderSourceAdmissionTests {
             resolveTMDB: { _, _ in store.resolve() },
             runProvider: { provider, _, _, _, _, _ in store.run(provider) }
         )
+        var sawPrefix = false
+        store.onSecond = {
+            sawPrefix = source.groups.map(\.id) == ["first"]
+            expect(source.settlementState(for: call.resolution) == .pending, "early groups are not terminal")
+            expect(source.groups.first?.streams.first?.communityPlaybackGrant == store.admissionOwner?.lifetime,
+                   "the early group carries the current grant")
+            source.refresh(call: call)
+        }
         source.refresh(call: call)
         await settled(source)
+        store.onSecond = nil
+        expect(sawPrefix, "the first provider is visible while the second is still running")
         expect(store.invocations == ["first", "second"] && source.groups.count == 2, "initial publication")
         expect(source.groups.first?.streams.first?.communityPlaybackGrant == store.admissionOwner?.lifetime,
                "only issued playback grants are attached to published source rows")
@@ -59,6 +70,33 @@ private enum JSProviderSourceAdmissionTests {
         expect(store.invocations == ["first"] && source.groups.isEmpty, "a stale provider cannot publish or invoke a peer")
         store.changeDuringRun = false
 
+        source.invalidateCachedResult(for: call.resolution)
+        store.onSecond = {
+            expect(source.groups.map(\.id) == ["first"], "cancellation fixture has early rows")
+            source.clearResults()
+        }
+        source.refresh(call: call)
+        await settled(source)
+        store.onSecond = nil
+        expect(source.groups.isEmpty, "a cancelled run clears its prefix")
+        store.invocations.removeAll()
+        store.emptySecond = true
+        source.refresh(call: call)
+        await settled(source)
+        expect(store.invocations == ["first", "second"], "a partial run is never replayed from cache")
+        expect(source.groups.map(\.id) == ["first"] && source.settlementState(for: call.resolution) == .terminal,
+               "an empty last provider settles without erasing the first")
+        source.clearResults()
+        source.refresh(call: call)
+        expect(store.invocations.count == 2 && source.groups.map(\.id) == ["first"],
+               "a completed run still supports immediate replay")
+        source.invalidateCachedResult(for: call.resolution)
+        store.onSecond = { store.epoch += 1 }
+        source.refresh(call: call)
+        await settled(source)
+        store.onSecond = nil
+        expect(source.publishedTarget == nil && source.groups.isEmpty, "revocation withdraws already visible rows")
+
         let a = CoreStream(url: "https://media.example/a", requestHeaders: ["Referer": "one"])
         let b = CoreStream(url: a.url, requestHeaders: ["Referer": "two"])
         let c = CoreStream(url: a.url, requestHeaders: ["referer": "two"])
@@ -79,6 +117,8 @@ final class JSProviderStore {
     @Published var epoch = 0
     @Published var userEnabled = true
     var isFeatureEnabled: Bool { userEnabled }
+    var onSecond: (() -> Void)?
+    var emptySecond = false
     var changeAtLookup = false
     var changeDuringRun = false
     var invocations: [String] = []
@@ -94,6 +134,10 @@ final class JSProviderStore {
     }
     func run(_ provider: JSInstalledProvider) -> [[String: Any]] {
         invocations.append(provider.id)
+        if provider.id == "second" {
+            onSecond?()
+            if emptySecond { return [] }
+        }
         if changeDuringRun { admissionOwner = .init() }
         return [["url": "https://media.example/a"]]
     }
@@ -117,7 +161,8 @@ struct CoreStream: Equatable, Sendable {
 struct CoreStreamSourceGroup: Sendable { let id: String; let addon: String; let streams: [CoreStream] }
 enum JSProviderStreamMapping {
     static func group(from raw: [[String: Any]], provider: JSInstalledProvider) -> CoreStreamSourceGroup? {
-        .init(id: provider.id, addon: provider.name, streams: [.init(url: raw.first?["url"] as? String, requestHeaders: nil)])
+        guard !raw.isEmpty else { return nil }
+        return .init(id: provider.id, addon: provider.name, streams: [.init(url: raw.first?["url"] as? String, requestHeaders: nil)])
     }
 }
 enum VXProbe { static func log(_ key: String, _ detail: String) {} }

@@ -31,7 +31,7 @@ func prepareTorrentStream(_ stream: CoreStream) -> Never { fatalError("Unexpecte
     static func isLocalPeer(_ url: String, isTorrent: Bool) -> Bool { false }
 }
 @MainActor struct Job {
-    let video = (id: "episode", season: Int?(1), episode: Int?(2), thumbnail: String?.none)
+    let video = (id: "episode", season: Int?(1), episode: Int?(2), thumbnail: String?.none, released: String?("2035-05-02"))
     let seriesName = "Test", seriesId = "series"
     let fallbackPoster: String? = nil, desiredAudioLanguage: String? = "en"
     let providers = DebridProviderSnapshot(), downloadOwner = NativeDownloadOwner()
@@ -67,11 +67,13 @@ struct Row {
 }
 @MainActor final class DownloadManager {
     static let shared = DownloadManager()
+    private(set) var lastRelease: Date?
     var calls: [CoreStream] = [], lookups: [CoreStream] = []
     var refused = false, unsaved = false, retireDuringLookup = false
     func download(stream: CoreStream, meta: PlaybackMeta, resolvedURL: URL, sourceName: String?, qualityText: String?,
                   nativeUsenetLease: Lease?, nativeOwner: NativeDownloadOwner, requiresNativeOwner: Bool = false,
-                  replacingDownloadID: UUID? = nil) async -> Row {
+                  replacingDownloadID: UUID? = nil, episodeReleaseDate: Date? = nil) async -> Row {
+        lastRelease = episodeReleaseDate
         if replacingDownloadID != nil { precondition(requiresNativeOwner && nativeUsenetLease == nil) }
         calls.append(stream)
         let row = Row(meta: meta, remoteURL: resolvedURL.absoluteString, state: refused ? .failed : .queued)
@@ -82,6 +84,7 @@ struct Row {
     func reset() {
         DownloadStore.shared.records.removeAll()
         calls.removeAll()
+        lastRelease = nil
         lookups.removeAll()
         refused = false
         unsaved = false
@@ -151,6 +154,7 @@ struct Row {
             let rows = test == "wrong" ? [selected, wrong] : [selected, wrong, mirror]
             let outcome = await batch.start(Job(permitsMirror: test != "disabled"), rows, groups: [group(rows)])
             precondition(outcome == .queued && manager.calls == [selected])
+            precondition(manager.lastRelease == ReleaseAgenda.automaticEpisodeDate("2035-05-02"))
             let id = store.records[0].id
             if test == "paused" { store.records[0].state = .paused; batch.handleBatchDownloadStates() }
             if test == "partial" { store.records[0].bytesDone = 100 }

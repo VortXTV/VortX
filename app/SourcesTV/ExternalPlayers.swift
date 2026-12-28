@@ -1,4 +1,8 @@
+#if canImport(UIKit)
 import UIKit
+#else
+import Foundation
+#endif
 
 /// Hand the playing stream off to another installed player app via its URL scheme.
 ///
@@ -14,8 +18,9 @@ enum ExternalPlayers {
     struct Player: Identifiable, Sendable {
         let name: String
         let scheme: String                       // bare scheme for the canOpenURL probe
-        let launch: @Sendable (URL, PlaybackMeta?) -> URL? // stream + optional metadata -> open URL
+        let launch: @Sendable (URL, PlaybackMeta?, ExternalSubtitle?) -> URL?
         var id: String { name }
+        var acceptsPublicSubtitles: Bool { scheme == "infuse" || scheme == "nativeplayer" }
     }
 
     /// Curated tvOS players that expose a URL-scheme handoff, preferred order. Keep the
@@ -23,25 +28,29 @@ enum ExternalPlayers {
     /// canOpenURL silently reports them as not installed.
     static let candidates: [Player] = [
         Player(name: "Infuse", scheme: "infuse",
-               launch: { stream, metadata in InfuseDeepLink.playURL(stream: stream, metadata: metadata) }),
+               launch: { stream, metadata, _ in InfuseDeepLink.playURL(stream: stream, metadata: metadata) }),
+        Player(name: "Native Player", scheme: "nativeplayer",
+               launch: { stream, metadata, subtitle in
+                   nativePlayerURL(stream, title: metadata?.name, subtitle: subtitle)
+               }),
         Player(name: "VLC", scheme: "vlc-x-callback",
-               launch: { stream, _ in
+               launch: { stream, _, _ in
                    encoded(stream).flatMap { URL(string: "vlc-x-callback://x-callback-url/stream?url=\($0)") }
                }),
         Player(name: "Sen Player", scheme: "senplayer",
-               launch: { stream, _ in
+               launch: { stream, _, _ in
                    encoded(stream).flatMap { URL(string: "senplayer://x-callback-url/play?url=\($0)") }
                }),
         Player(name: "OutPlayer", scheme: "outplayer",
-               launch: { stream, _ in
+               launch: { stream, _, _ in
                    encoded(stream).flatMap { URL(string: "outplayer://\($0)") }
                }),
         Player(name: "nPlayer", scheme: "nplayer-stremiox",
-               launch: { stream, _ in
+               launch: { stream, _, _ in
                    encoded(stream).flatMap { URL(string: "nplayer-stremiox://weblink?action=addotgo&url=\($0)") }
                }),
         Player(name: "MX Player", scheme: "mxplayer",
-               launch: { stream, _ in
+               launch: { stream, _, _ in
                    encoded(stream).flatMap { URL(string: "mxplayer://\($0)") }
                }),
     ]
@@ -86,10 +95,8 @@ enum ExternalPlayers {
         return candidates.first { $0.id == id }
     }
 
-    /// Open `streamURL` in `player`. `metadata` names the title for Infuse, which also starts at
-    /// `startSeconds` (the saved resume point when nil) and reports its stopping point back to VortX;
-    /// `durationSeconds` is the runtime that position is saved against. `subtitle` goes only to Infuse, the one
-    /// player here whose documentation names a subtitle parameter.
+    /// Infuse alone registers a return and receives a resume position. Both Infuse and
+    /// Native Player accept a separately approved public subtitle.
     @MainActor @discardableResult
     static func open(_ streamURL: URL, in player: Player, metadata: PlaybackMeta? = nil,
                      startSeconds: Double? = nil, durationSeconds: Double? = nil,
@@ -123,11 +130,35 @@ enum ExternalPlayers {
             }
             return true
         }
-        guard let url = player.launch(streamURL, metadata) else { completion(false); return false }
+        guard subtitle == nil || player.acceptsPublicSubtitles,
+              let url = player.launch(streamURL, metadata, subtitle) else { completion(false); return false }
         UIApplication.shared.open(url, options: [:]) { launched in
-            Task { @MainActor in completion(launched) }
+            Task { @MainActor in
+                guard isCurrent() else { return }
+                completion(launched)
+            }
         }
         return true
+    }
+
+    /// Native Player takes the exact stream address, an optional title and a public subtitle.
+    /// Escape each nested value once, including literal plus signs and existing percent escapes.
+    private static func nativePlayerURL(_ stream: URL, title: String?, subtitle: ExternalSubtitle?) -> URL? {
+        guard stream.user == nil, stream.password == nil, ReceiverURLPolicy.permitsExternalHandoff(stream),
+              stream.port.map({ (1...65535).contains($0) }) ?? true,
+              subtitle?.isFresh(at: Date().timeIntervalSinceReferenceDate) != false else { return nil }
+        var fields = [("url", stream.absoluteString)]
+        if let name = title?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            fields.append(("name", name))
+        }
+        if let subtitle { fields.append(("sub", subtitle.url.absoluteString)) }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        var query: [String] = []
+        for (key, value) in fields {
+            guard let encoded = value.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+            query.append("\(key)=\(encoded)")
+        }
+        return URL(string: "nativeplayer://play?" + query.joined(separator: "&"))
     }
 
     private static func encoded(_ url: URL) -> String? {

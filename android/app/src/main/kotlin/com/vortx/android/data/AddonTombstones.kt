@@ -6,7 +6,10 @@ import android.util.Log
 import com.vortx.android.engine.AccountFileLocalPresence
 import com.vortx.android.profile.RestoreProfileDirectWriters
 import com.vortx.android.sync.RestoreTombstoneRows
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.UUID
+import kotlin.math.abs
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -78,7 +81,28 @@ class AddonTombstones internal constructor(
     private data class State(
         val removedAt: MutableMap<String, Double>,
         val addedAt: MutableMap<String, Double>,
-    )
+        val scope: Scope,
+        // Positive winner = removal, negative = install. Never store transport URLs in overflow.
+        val boundary: MutableMap<String, Double>,
+    ) {
+        fun fingerprint(url: String): String {
+            val bytes = (scope.accountId.orEmpty() + "\u0000" + url).toByteArray(Charsets.UTF_8)
+            return Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(bytes))
+        }
+
+        fun admitsInstall(url: String, stamp: Double): Boolean {
+            val old = evicted(url)
+            return old == 0.0 || stamp > abs(old) ||
+                (old > 0.0 && stamp == old && evicted(url, includeAmbiguous = false) == old)
+        }
+
+        fun evicted(url: String, includeAmbiguous: Boolean = true): Double {
+            if (boundary.isEmpty() || url in removedAt || url in addedAt) return 0.0
+            val key = fingerprint(url)
+            boundary[key]?.let { return it }
+            return if (includeAmbiguous) boundary[key.take(2)] ?: 0.0 else 0.0
+        }
+    }
 
     /**
      * Anonymous use remains durable on this device, but has no wire identity. Account storage is explicitly
@@ -96,6 +120,13 @@ class AddonTombstones internal constructor(
     /** The current durable removal set (normalized transportUrls that are EFFECTIVELY removed). */
     fun all(): Set<String> = synchronized(PROCESS_LOCK) {
         effectiveRemoved(load(currentScope()))
+    }
+
+    /** Compact history controls imports only. Never treat it as authority to uninstall a local add-on. */
+    internal fun defersImport(includeAmbiguous: Boolean = true): (String) -> Boolean {
+        val snapshot = synchronized(PROCESS_LOCK) { load(currentScope()) }
+        if (snapshot.boundary.isEmpty()) return { false }
+        return { snapshot.evicted(normalize(it), includeAmbiguous) > 0.0 }
     }
 
     /**
@@ -129,7 +160,9 @@ class AddonTombstones internal constructor(
         if (key.isEmpty() || key.length > MAX_ID_LENGTH) return@withDirectRestoreWrite false
         val state = load(scope)
         val wasRemoved = isRemoved(key, state)
-        state.removedAt[key] = maxOf(state.removedAt[key] ?: 0.0, nowMs())
+        val stamp = nowMs()
+        if (stamp <= abs(state.evicted(key))) return@withDirectRestoreWrite false
+        state.removedAt[key] = maxOf(state.removedAt[key] ?: 0.0, stamp)
         save(scope, state)
         !wasRemoved && isRemoved(key, state)
     }
@@ -145,7 +178,9 @@ class AddonTombstones internal constructor(
         if (key.isEmpty() || key.length > MAX_ID_LENGTH) return@withDirectRestoreWrite false
         val state = load(scope)
         val wasRemoved = isRemoved(key, state)
-        state.addedAt[key] = maxOf(state.addedAt[key] ?: 0.0, nowMs())
+        val stamp = nowMs()
+        if (!state.admitsInstall(key, stamp)) return@withDirectRestoreWrite false
+        state.addedAt[key] = maxOf(state.addedAt[key] ?: 0.0, stamp)
         save(scope, state)
         wasRemoved && !isRemoved(key, state)
     }
@@ -177,16 +212,18 @@ class AddonTombstones internal constructor(
         for ((rawUrl, entry) in stamps) {
             val url = normalize(rawUrl)
             if (url.isEmpty() || url.length > MAX_ID_LENGTH) continue
+            // Only an exact identity match permits the normal install-wins tie rule.
+            val boundary = abs(state.evicted(url))
             var applied = false
             entry["removedAt"]?.let { r ->
-                if (r.isFinite()) {
+                if (r.isFinite() && (boundary == 0.0 || r > boundary)) {
                     if (r > futureThresholdMs) maxFutureSeen = maxOf(maxFutureSeen, r)
                     state.removedAt[url] = maxOf(state.removedAt[url] ?: 0.0, r)
                     applied = true
                 }
             }
             entry["addedAt"]?.let { a ->
-                if (a.isFinite()) {
+                if (a.isFinite() && state.admitsInstall(url, a)) {
                     if (a > futureThresholdMs) maxFutureSeen = maxOf(maxFutureSeen, a)
                     state.addedAt[url] = maxOf(state.addedAt[url] ?: 0.0, a)
                     applied = true
@@ -197,12 +234,13 @@ class AddonTombstones internal constructor(
         for (rawUrl in legacyIds) {
             val url = normalize(rawUrl)
             if (url.isEmpty() || url.length > MAX_ID_LENGTH || url in stamped) continue
+            if (state.evicted(url) != 0.0) continue
             state.removedAt[url] = maxOf(state.removedAt[url] ?: 0.0, MIGRATION_EPOCH_MS)
         }
         for (rawUrl in webIds) {
             val url = normalize(rawUrl)
             if (url.isEmpty() || url.length > MAX_ID_LENGTH || url in stamped) continue
-            if (state.removedAt[url] != null || state.addedAt[url] != null) continue
+            if (state.removedAt[url] != null || state.addedAt[url] != null || state.evicted(url) != 0.0) continue
             state.removedAt[url] = nowMs()
         }
 
@@ -229,6 +267,7 @@ class AddonTombstones internal constructor(
             if (url.isEmpty() || url.length > MAX_ID_LENGTH) continue
             val removed = state.removedAt[url]
             if (removed != null && removed > MIGRATION_EPOCH_MS) continue
+            if (state.evicted(url) > 0.0) continue
             state.addedAt[url] = maxOf(state.addedAt[url] ?: 0.0, now)
         }
         save(scope, state)
@@ -268,11 +307,13 @@ class AddonTombstones internal constructor(
                 }
             }
         }
-        return State(removedAt, addedAt)
+        return State(removedAt, addedAt, scope, loadMap(scopedKey(BOUNDARY_KEY, scope)))
     }
 
     private fun save(scope: Scope, state: State) {
         val bounded = capped(state)
+        // Record the compact winner before discarding either timestamp.
+        if (bounded !== state) persistence.write(scopedKey(BOUNDARY_KEY, scope), encodeMap(bounded.boundary))
         persistence.write(scopedKey(REMOVED_AT_KEY, scope), encodeMap(bounded.removedAt))
         persistence.write(scopedKey(ADDED_AT_KEY, scope), encodeMap(bounded.addedAt))
         // The anonymous scope writes the literal legacy key so older signed-out builds retain the same local
@@ -288,16 +329,40 @@ class AddonTombstones internal constructor(
     private fun capped(state: State): State {
         val urls = state.removedAt.keys + state.addedAt.keys
         if (urls.size <= MAX_ENTRIES) return state
-        val keep = urls.sortedByDescending { url ->
+        val sorted = urls.sortedWith(compareByDescending<String> { url ->
             maxOf(state.removedAt[url] ?: 0.0, state.addedAt[url] ?: 0.0)
-        }.take(MAX_ENTRIES).toSet()
-        val removedAt = HashMap<String, Double>(keep.size)
-        val addedAt = HashMap<String, Double>(keep.size)
-        for (url in keep) {
-            state.removedAt[url]?.let { removedAt[url] = it }
-            state.addedAt[url]?.let { addedAt[url] = it }
+        }.thenBy { it })
+        val bounded = state.copy(removedAt = HashMap(state.removedAt), addedAt = HashMap(state.addedAt))
+        val boundary = bounded.boundary
+        for (url in sorted.drop(MAX_ENTRIES)) {
+            val removed = bounded.removedAt.remove(url) ?: 0.0
+            val added = bounded.addedAt.remove(url) ?: 0.0
+            val key = state.fingerprint(url)
+            val winner = if (removed > added) removed else -added
+            val prior = boundary[key] ?: 0.0
+            if (abs(winner) > abs(prior) || (prior > 0.0 && winner == -prior)) boundary[key] = winner
         }
-        return State(removedAt, addedAt)
+        // Past the exact window a 12-bit prefix carries just an ambiguity clock. Never use
+        // this lossy match as an instruction to uninstall, or to mint a new web removal.
+        if (boundary.size > MAX_FINGERPRINTS) {
+            // Keep exact exemptions for reinstalls that settled an ambiguous removal. Install-only
+            // prefixes block stale removal minting but never defer new imports.
+            val reinstalls = boundary.filter { (key, value) -> value < 0.0 && (boundary[key.take(2)] ?: 0.0) > 0.0 }.keys
+            val keys = boundary.keys.filter { it.length > 2 }.sortedWith(
+                compareByDescending<String> { it in reinstalls }
+                    .thenByDescending { abs(boundary.getValue(it)) }.thenBy { it },
+            )
+            for (key in keys.drop(MAX_FINGERPRINTS)) {
+                val prefix = key.take(2)
+                val winner = boundary.getValue(key)
+                boundary.remove(key)
+                val old = boundary[prefix] ?: 0.0
+                // Prefix sign records any removal. Magnitude covers every writer, including installs.
+                val ceiling = maxOf(abs(old), abs(winner))
+                boundary[prefix] = if (old > 0.0 || winner > 0.0) ceiling else -ceiling
+            }
+        }
+        return bounded
     }
 
     private fun loadMap(key: String): MutableMap<String, Double> {
@@ -337,6 +402,8 @@ class AddonTombstones internal constructor(
         const val MIGRATION_EPOCH_MS: Double = 1.0
 
         private const val MAX_ENTRIES = 10_000
+        private const val BOUNDARY_KEY = "vortx.sync.addonImportBoundary.v1"
+        private const val MAX_FINGERPRINTS = 4096
         private const val MAX_ID_LENGTH = 2048
         private val PROCESS_LOCK = Any()
 

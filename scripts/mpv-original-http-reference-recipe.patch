@@ -1,14 +1,15 @@
+diff --git a/stream/stream.h b/stream/stream.h
 --- a/stream/stream.h
 +++ b/stream/stream.h
-@@ -27,6 +27,7 @@
- #include <sys/types.h>
+@@ -28,6 +28,7 @@
  
+ #include "common/common.h"
  #include "misc/bstr.h"
 +#include "reference_source.h"
  
  // Minimum guaranteed buffer and seek-back size. For any reads <= of this size,
  // it's guaranteed that you can seek back by <= of this size again.
-@@ -215,6 +216,14 @@
+@@ -379,6 +380,14 @@ typedef struct stream {
  
      unsigned int buffer_mask; // buffer_size-1, where buffer_size == 2**n
      uint8_t *buffer;
@@ -23,9 +24,10 @@
  } stream_t;
  
  // Non-inline version of stream_read_char().
+diff --git a/stream/stream.c b/stream/stream.c
 --- a/stream/stream.c
 +++ b/stream/stream.c
-@@ -107,6 +107,23 @@
+@@ -115,6 +115,23 @@ static const stream_info_t *const stream_list[] = {
  // Must be power of 2.
  #define STREAM_MAX_BUFFER_SIZE (512 * 1024 * 1024)
  
@@ -49,7 +51,7 @@
  struct stream_opts {
      int64_t buffer_size;
      bool load_unsafe_playlists;
-@@ -421,6 +438,9 @@
+@@ -430,6 +447,9 @@ static int stream_create_instance(const stream_info_t *sinfo,
  
      mp_assert(s->seekable == !!s->seek);
  
@@ -58,8 +60,8 @@
 +
      if (s->mime_type)
          MP_VERBOSE(s, "Mime-type: '%s'\n", s->mime_type);
- 
-@@ -503,8 +523,10 @@
+     if (s->server_filename)
+@@ -514,8 +534,10 @@ stream_t *open_output_stream(const char *filename, struct mpv_global *global)
  // Never reset s->cancel: stop/source retirement must remain permanently latched.
  void stream_request_seek_interrupt(stream_t *s)
  {
@@ -71,7 +73,7 @@
  }
  
  bool stream_io_interrupted(stream_t *s)
-@@ -825,6 +847,7 @@
+@@ -845,6 +867,7 @@ void free_stream(stream_t *s)
      if (!s)
          return;
  
@@ -79,6 +81,7 @@
      if (s->close)
          s->close(s);
      talloc_free(s);
+diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
 --- a/stream/stream_lavf.c
 +++ b/stream/stream_lavf.c
 @@ -15,8 +15,11 @@
@@ -93,7 +96,7 @@
  #include <libavutil/opt.h>
  
  #include "options/path.h"
-@@ -62,6 +65,249 @@
+@@ -62,6 +65,249 @@ struct lavf_priv {
      char *reopen_url;
  };
  
@@ -343,7 +346,7 @@
  static int interrupt_cb(void *ctx);
  
  static bool reopen_at(stream_t *s, int64_t offset)
-@@ -76,6 +322,10 @@
+@@ -76,6 +322,10 @@ static bool reopen_at(stream_t *s, int64_t offset)
          mp_cancel_test(s->cancel) || stream_io_interrupted(s))
          return false;
  
@@ -354,7 +357,7 @@
      // HTTP exports cookies learned during redirects/authentication. Keep that
      // source-local state, but never substitute another source's global options.
      if (av_opt_get(p->avio, "cookies", AV_OPT_SEARCH_CHILDREN, &cookies) < 0)
-@@ -408,6 +658,7 @@
+@@ -408,6 +658,7 @@ static int open_f(stream_t *stream)
      AVIOContext *avio = NULL;
      int res = STREAM_ERROR;
      AVDictionary *dict = NULL;
@@ -362,7 +365,7 @@
      void *temp = talloc_new(NULL);
  
      stream->seek = NULL;
-@@ -480,6 +731,9 @@
+@@ -494,6 +745,9 @@ static int open_f(stream_t *stream)
          p->reopen_url = talloc_strdup(p, filename);
          if (av_dict_copy(&p->reopen_opts, dict, 0) < 0)
              goto out;
@@ -372,7 +375,7 @@
      }
  
      int err = avio_open2(&avio, filename, flags, &cb, &dict);
-@@ -510,6 +764,10 @@
+@@ -530,6 +784,10 @@ static int open_f(stream_t *stream)
      stream->get_size = get_size;
      stream->control = control;
      stream->close = close_f;
@@ -383,7 +386,7 @@
      // enable cache (should be avoided for files, but no way to detect this)
      stream->streaming = true;
      if (stream->info->stream_origin == STREAM_ORIGIN_NET)
-@@ -517,6 +775,7 @@
+@@ -537,6 +795,7 @@ static int open_f(stream_t *stream)
      res = STREAM_OK;
  
  out:
@@ -391,6 +394,8 @@
      if (res != STREAM_OK)
          av_dict_free(&p->reopen_opts);
      av_dict_free(&dict);
+diff --git a/stream/reference_source.h b/stream/reference_source.h
+new file mode 100644
 --- /dev/null
 +++ b/stream/reference_source.h
 @@ -0,0 +1,66 @@

@@ -151,6 +151,7 @@ private struct AddonPanelScrollContainer<Content: View>: View {
         let id: ID
         let index: Int
         let addon: CoreDescriptor
+        var focusID: String { Data(id.digest).base64EncodedString() }
     }
 
     let rows: [Row]
@@ -206,13 +207,72 @@ private struct AddonPanelScrollContainer<Content: View>: View {
         core.uninstallAddon(rows[index].addon, presented: edit)
     }
 
-    func move(at index: Int, by delta: Int, core: CoreBridge, profiles: ProfileStore,
+    // Compare the viewer separately from the installation order so a local move keeps TV focus.
+    struct EditorViewer: Equatable {
+        let profileID: UUID?
+        let sharesMain: Bool
+        let target: PlaybackMutationTarget
+    }
+
+    var editorViewer: EditorViewer {
+        EditorViewer(profileID: profileID, sharesMain: sharesMain, target: target)
+    }
+
+    struct FocusOrder: Equatable {
+        let viewer: EditorViewer
+        let generation: UUID?
+        let revision: Int
+        let rows: [Row.ID]
+    }
+
+    var focusOrder: FocusOrder {
+        FocusOrder(viewer: editorViewer, generation: registryGeneration, revision: revision, rows: rows.map(\.id))
+    }
+
+    /// A press queues an edit. The new control may still be disabled until SwiftUI displays the new order.
+    struct PendingFocus {
+        let displayed: FocusOrder
+        let expected: [Row.ID]
+        let control: AddonReorderMove.Control
+
+        static func take(_ pending: inout Self?, after publication: FocusOrder?) -> AddonReorderMove.Control? {
+            guard let request = pending, publication != request.displayed else { return nil }
+            pending = nil
+            guard let publication, publication.viewer == request.displayed.viewer,
+                  publication.rows == request.expected else { return nil }
+            return request.control
+        }
+    }
+
+    func move(from source: IndexSet, to destination: Int, core: CoreBridge, profiles: ProfileStore,
               revision: Int, signedIn: Bool) {
-        guard canMove, delta == -1 || delta == 1, let profileID, let registryGeneration,
-              isCurrent(at: index, core: core, profiles: profiles, revision: revision, signedIn: signedIn) else { return }
+        guard canMove, let profileID, let registryGeneration, let first = source.first, let last = source.last,
+              rows.indices.contains(last), (0...rows.count).contains(destination),
+              isCurrent(at: first, core: core, profiles: profiles, revision: revision, signedIn: signedIn) else { return }
         let urls = rows.map(\.addon.transportUrl)
-        guard let moved = AddonReorderMove.move(urls, key: urls[index], by: delta) else { return }
+        var moved = urls
+        moved.move(fromOffsets: source, toOffset: destination)
+        guard moved != urls else { return }
+        profiles.setAddonOrder(moved, for: profileID, expectedGeneration: registryGeneration)
+    }
+
+    @discardableResult
+    func move(at index: Int, by delta: Int, core: CoreBridge, profiles: ProfileStore,
+              revision: Int, signedIn: Bool) -> PendingFocus? {
+        guard canMove, delta == -1 || delta == 1, let profileID, let registryGeneration,
+              isCurrent(at: index, core: core, profiles: profiles, revision: revision, signedIn: signedIn) else { return nil }
+        let urls = rows.map(\.addon.transportUrl)
+        guard let moved = AddonReorderMove.move(urls, key: urls[index], by: delta) else { return nil }
+        let displayed = focusOrder
+        var expected = displayed.rows
+        expected.swapAt(index, index + delta)
+        let control: AddonReorderMove.Control
+        switch moved.focus {
+        case .up: control = .up(rows[index].focusID)
+        case .down: control = .down(rows[index].focusID)
+        }
         profiles.setAddonOrder(moved.order, for: profileID, expectedGeneration: registryGeneration)
+        return PendingFocus(displayed: displayed, expected: expected, control: control)
     }
 }
 
@@ -898,9 +958,9 @@ struct AddonReorderView: View {
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @ObservedObject private var orderObserver = AddonOrderObserver.shared   // re-seed on a remote reorder
-    @State private var ordered: [CoreDescriptor] = []
-    @State private var editorProfileID: UUID?
+    @EnvironmentObject private var account: StremioAccount
+    @EnvironmentObject private var vortxSync: VortXSyncManager
+    @ObservedObject private var orderObserver = AddonOrderObserver.shared
 
     private var usesWideAddonLayout: Bool {
         #if os(macOS)
@@ -911,9 +971,11 @@ struct AddonReorderView: View {
     }
 
     var body: some View {
+        let cards = AddonCardOrder(core: core, profiles: profiles, revision: orderObserver.revision)
         List {
             ProfileAddonInheritanceControls(showsVisibility: false)
-            ForEach(ordered) { addon in
+            ForEach(cards.rows) { row in
+                let addon = row.addon
                 HStack(spacing: Theme.Space.md) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(addon.manifest.name)
@@ -933,8 +995,12 @@ struct AddonReorderView: View {
                     in: RoundedRectangle(cornerRadius: usesWideAddonLayout ? Theme.Radius.card + 4 : Theme.Radius.control,
                                          style: .continuous)))
                 .listRowSeparator(.hidden)
+                .moveDisabled(!cards.canMove || !(account.isSignedIn || vortxSync.isSignedIn))
             }
-            .onMove(perform: move)
+            .onMove { source, destination in
+                cards.move(from: source, to: destination, core: core, profiles: profiles,
+                           revision: orderObserver.revision, signedIn: account.isSignedIn || vortxSync.isSignedIn)
+            }
         }
         .scrollContentBackground(.hidden)
         .background(Theme.Palette.canvas.ignoresSafeArea())
@@ -948,23 +1014,6 @@ struct AddonReorderView: View {
         .environment(\.editMode, .constant(.active))
         #endif
         .macBackAffordance()
-        .onAppear { reload() }
-        .onValueChange(of: profiles.activeID) { _ in reload() }
-        .onValueChange(of: core.addonsForManagement.count) { _ in reload() }        // an install/remove elsewhere re-seeds the list
-        .onValueChange(of: orderObserver.revision) { _ in reload() }   // a remote reorder (or our own) re-seeds; idempotent for a local drag
-    }
-
-    /// Re-seed from the live add-on set in the currently-applied order. Preserves the user's order and folds
-    /// in any add-on installed since (appended at the end by orderedByApplied).
-    private func reload() {
-        editorProfileID = profiles.activeID
-        ordered = VortXSyncManager.orderedByApplied(core.addonsForManagement, url: { $0.transportUrl })
-    }
-
-    private func move(from source: IndexSet, to destination: Int) {
-        guard let editorProfileID, editorProfileID == profiles.activeID else { reload(); return }
-        ordered.move(fromOffsets: source, toOffset: destination)
-        profiles.setAddonOrder(ordered.map { $0.transportUrl }, for: editorProfileID)
     }
 }
 #endif
@@ -976,12 +1025,15 @@ struct AddonReorderTVView: View {
     @EnvironmentObject private var core: CoreBridge
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
-    @ObservedObject private var orderObserver = AddonOrderObserver.shared   // re-seed on a remote reorder
-    @State private var ordered: [CoreDescriptor] = []
-    @State private var editorProfileID: UUID?
+    @EnvironmentObject private var account: StremioAccount
+    @EnvironmentObject private var vortxSync: VortXSyncManager
+    @ObservedObject private var orderObserver = AddonOrderObserver.shared
     @FocusState private var focused: AddonReorderMove.Control?
+    @State private var pendingFocus: AddonCardOrder.PendingFocus?
 
     var body: some View {
+        let cards = AddonCardOrder(core: core, profiles: profiles, revision: orderObserver.revision)
+        let editable = cards.canMove && (account.isSignedIn || vortxSync.isSignedIn)
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.md) {
                 Text("Reorder add-ons").screenTitleStyle()
@@ -993,8 +1045,8 @@ struct AddonReorderTVView: View {
                     .foregroundStyle(Theme.Palette.textSecondary)
                     .frame(maxWidth: 820, alignment: .leading)
                     .padding(.bottom, Theme.Space.sm)
-                ForEach(Array(ordered.enumerated()), id: \.element.id) { index, addon in
-                    reorderRow(addon, index: index)
+                ForEach(cards.rows) { row in
+                    reorderRow(row, cards: cards).disabled(!editable)
                 }
             }
             .padding(.horizontal, Theme.Space.screenInset)
@@ -1002,14 +1054,22 @@ struct AddonReorderTVView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
-        .onAppear { reload() }
-        .onValueChange(of: profiles.activeID) { _ in reload() }
-        .onValueChange(of: core.addonsForManagement.count) { _ in reload() }        // an install/remove elsewhere re-seeds
-        .onValueChange(of: orderObserver.revision) { _ in reload() }   // a remote reorder (or our own) re-seeds; idempotent for a local move
+        .onValueChange(of: editable ? cards.focusOrder : nil) { previous, current in
+            if previous?.viewer != current?.viewer { focused = nil }
+            if let next = AddonCardOrder.PendingFocus.take(&pendingFocus, after: current) {
+                focused = next
+            }
+        }
+        .onValueChange(of: focused) { _ in
+            // Moving the remote away before publication cancels the follow-up.
+            if pendingFocus?.displayed == cards.focusOrder { pendingFocus = nil }
+        }
+        .onDisappear { pendingFocus = nil }
     }
 
-    private func reorderRow(_ addon: CoreDescriptor, index: Int) -> some View {
-        HStack(spacing: Theme.Space.md) {
+    private func reorderRow(_ row: AddonCardOrder.Row, cards: AddonCardOrder) -> some View {
+        let addon = row.addon, index = row.index
+        return HStack(spacing: Theme.Space.md) {
             Text("\(index + 1)")
                 .font(Theme.Typography.cardTitle)
                 .foregroundStyle(Theme.Palette.textTertiary)
@@ -1026,17 +1086,17 @@ struct AddonReorderTVView: View {
                     .lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: Theme.Space.sm)
-            Button { move(addon, by: -1) } label: { Image(systemName: "arrow.up") }
+            Button { move(cards, index: index, by: -1) } label: { Image(systemName: "arrow.up") }
                 .buttonStyle(ChipButtonStyle(selected: false))
                 .fixedSize()
-                .disabled(!AddonReorderMove.upEnabled(index: index, count: ordered.count))
-                .focused($focused, equals: .up(addon.transportUrl))
+                .disabled(!AddonReorderMove.upEnabled(index: index, count: cards.rows.count))
+                .focused($focused, equals: .up(row.focusID))
                 .accessibilityLabel("Move \(addon.manifest.name) up")
-            Button { move(addon, by: 1) } label: { Image(systemName: "arrow.down") }
+            Button { move(cards, index: index, by: 1) } label: { Image(systemName: "arrow.down") }
                 .buttonStyle(ChipButtonStyle(selected: false))
                 .fixedSize()
-                .disabled(!AddonReorderMove.downEnabled(index: index, count: ordered.count))
-                .focused($focused, equals: .down(addon.transportUrl))
+                .disabled(!AddonReorderMove.downEnabled(index: index, count: cards.rows.count))
+                .focused($focused, equals: .down(row.focusID))
                 .accessibilityLabel("Move \(addon.manifest.name) down")
         }
         .padding(Theme.Space.md)
@@ -1044,24 +1104,9 @@ struct AddonReorderTVView: View {
         .vortxSettingsCard()
     }
 
-    /// Re-seed from the live add-on set in the currently-applied order. Preserves the user's order and folds
-    /// in any add-on installed since (appended at the end by `orderedByApplied`).
-    private func reload() {
-        editorProfileID = profiles.activeID
-        ordered = VortXSyncManager.orderedByApplied(core.addonsForManagement, url: { $0.transportUrl })
-    }
-
-    /// Move through the profile boundary and follow focus to the still-enabled control.
-    private func move(_ addon: CoreDescriptor, by delta: Int) {
-        guard let editorProfileID, editorProfileID == profiles.activeID else { reload(); return }
-        let keys = ordered.map { $0.transportUrl }
-        guard let result = AddonReorderMove.move(keys, key: addon.transportUrl, by: delta) else { return }
-        // Re-derive the descriptor list from the helper's authoritative new key order (a single neighbor swap).
-        let byUrl = Dictionary(ordered.map { ($0.transportUrl, $0) }, uniquingKeysWith: { a, _ in a })
-        ordered = result.order.compactMap { byUrl[$0] }
-        // A secondary writes its roster override; Main writes its account order.
-        profiles.setAddonOrder(ordered.map { $0.transportUrl }, for: editorProfileID)
-        focused = result.focus
+    private func move(_ cards: AddonCardOrder, index: Int, by delta: Int) {
+        pendingFocus = cards.move(at: index, by: delta, core: core, profiles: profiles,
+                                  revision: orderObserver.revision, signedIn: account.isSignedIn || vortxSync.isSignedIn)
     }
 }
 #endif
@@ -1190,6 +1235,11 @@ private struct InstalledServiceEditor: View {
     }
 }
 
+// Manifest links can contain a Live TV capability or a personal add-on key.
+private extension CoreDescriptor {
+    var addonPresentationID: String { Data(SHA256.hash(data: Data(transportUrl.utf8))).base64EncodedString() }
+}
+
 /// Which per-add-on sheet is open. One sheet binding avoids SwiftUI's
 /// multiple-`.sheet` conflict.
 private enum AddonSheet: Identifiable {
@@ -1198,8 +1248,8 @@ private enum AddonSheet: Identifiable {
     case services(String, InstalledDebridAccess.Selection)
     var id: String {
         switch self {
-        case .configure(let a): return "cfg-" + a.transportUrl
-        case .editURL(let a, _): return "url-" + a.transportUrl
+        case .configure(let a): return "cfg-" + a.addonPresentationID
+        case .editURL(let a, _): return "url-" + a.addonPresentationID
         case .services(_, let selection): return selection.id.uuidString
         }
     }

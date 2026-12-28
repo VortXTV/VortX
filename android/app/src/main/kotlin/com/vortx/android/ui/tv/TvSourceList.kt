@@ -426,6 +426,10 @@ private fun TvSourceListContent(
                 "cache Unknown means not confirmed. Quality, Audio and Watch Now stay unchanged.",
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
+        SourcePinStore.repinAction(pin.resolved, facetGroups, entryNoun)?.let { action ->
+            Text("Several add-ons match your saved pin. Hold Select on the source you want, then choose “$action”.",
+                style = VortXTheme.type.label.copy(color = colors.textPrimary))
+        }
         library?.let { it.filter.Control(tv = true, visible = listed != null, onManual = onLibraryCheck) }
         if (result != null && facetCount == 0) Text(
             text = if (serverOnly) "No matching server copies. Choose Show all matches to return."
@@ -906,8 +910,10 @@ private fun TvSourceControlsRow(
     // The picker is a session filter over the sources currently assembled for this title.  Keep the
     // settings list as a label fallback only: iterating it here used to advertise every configured
     // language (including languages no add-on returned) and left the TV menu out of sync with the phone.
-    val audioLanguageOptions = remember(groups) { detailAudioLanguageOptions(groups) }
-    val tiers = remember(groups) { StreamRanking.tiers(groups) }
+    // Defer the full language scan until the menu or its selected label needs it.
+    val audioLanguageOptions by remember(groups) { lazy { detailAudioLanguageOptions(groups) } }
+    val hasQualityOptions = remember(groups) { StreamRanking.hasQualityOptions(groups) }
+    val tiers by remember(groups) { lazy { StreamRanking.tiers(groups) } }
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
         modifier = Modifier.onFocusChanged { if (it.hasFocus) onFocused() },
@@ -920,7 +926,7 @@ private fun TvSourceControlsRow(
             TvFilterChip(label = "Anime list", selected = anime.matches != null,
                 idleAlpha = VortXGlass.sourceFillAlpha, onClick = anime.open)
         }
-        if (tiers.isNotEmpty()) {
+        if (hasQualityOptions) {
             item(key = "quality-picker") {
                 Box {
                     TvFilterChip(

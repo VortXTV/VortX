@@ -5,11 +5,12 @@
 // locally (localStorage); the account-synced roster (doc.vortx.profiles) + per-profile library + PIN are
 // the next phases. No engine, no account dependency - works signed out.
 
-import { getSettings, updateSettings, onSettingsChange, type Settings, type Background, type SubtitlesMode } from "./settings";
+import { getSettings, applySettingsSnapshot, onSettingsChange, type Settings, type Background, type SubtitlesMode } from "./settings";
 import { BADGE_DEFAULTS, BADGE_KEYS, PROFILE_BADGE_SYNC, badgeSettings, badgeLookFromProfile, profileBadgeFields, type BadgeSettings } from "./sourceBadgeSettings";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { SUBTITLE_TIMING_STORE_KEY } from "./subtitleTimingContract";
 import { forgetLiveProfile } from "./liveGuide";
+import { forgetAccountHistory, forgetLocalHistory } from "./watchHistoryDevice";
 import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
 
 /** The subset of Settings a profile owns (its "look" + preferred languages). */
@@ -108,7 +109,9 @@ export function setNativeProfiles(scope: string, roster: (SyncedProfile & { look
   if (nativeRoster && (!nativeRoster.some((profile) => profile.id === activeProfileId() && !profile.restricted))) {
     try { localStorage.setItem(activeKey(), nativeRoster.find((profile) => !profile.restricted)?.id ?? nativeRoster[0].id); } catch { /* optional */ }
   }
-  return previous !== JSON.stringify(nativeRoster);
+  const changed = previous !== JSON.stringify(nativeRoster);
+  if (changed && roster && scope.startsWith("account.")) forgetAccountHistory(scope.slice(8), roster);
+  return changed;
 }
 
 /** Snapshot the look fields out of the live Settings (used to seed a new profile / the default). */
@@ -200,6 +203,30 @@ export function profiles(): Profile[] {
   }
   cache = valid.map(p => ({ ...p, look: { ...p.look, ...badgeSettings(p.look ?? {}) } }));
   return cache;
+}
+
+/** A guest created and selected in a different tab can be absent from this tab's
+ *  cache. Accept only an append to the same local roster. Never seed, persist,
+ *  apply settings or replace a native/account roster from a storage notification. */
+export function acceptNewLocalViewer(): void {
+  if (!cache?.length || nativeScope || nativeRoster) return;
+  const { mode, revision } = sessionOwner();
+  if (mode !== "guest" || !canDisplaySavedPosters(revision)) return;
+  try {
+    const id = localStorage.getItem(ACTIVE_KEY);
+    if (!id || cache.some(row => row.id === id)) return;
+    const rows: Profile[] = JSON.parse(localStorage.getItem(KEY) ?? "null");
+    if (!Array.isArray(rows) || rows.length <= cache.length ||
+        rows.some(row => !row || typeof row.id !== "string" || !row.id.trim() || typeof row.name !== "string" ||
+          row.restricted || row.nativeBinding !== undefined || row.badgeAccount !== undefined) ||
+        new Set(rows.map(row => row.id)).size !== rows.length ||
+        cache.some((old, index) => old.id !== rows[index].id || !!old.kids !== !!rows[index].kids ||
+          old.restricted || old.badgeAccount !== undefined || old.nativeBinding !== undefined)) return;
+    const added = rows.slice(cache.length);
+    if (!added.some(row => row.id === id) || added.some(row => row.kids || typeof row.avatar !== "string" ||
+        !row.look || typeof row.look !== "object" || Array.isArray(row.look))) return;
+    cache = [...cache, ...added.map(row => ({ ...row, look: { ...row.look, ...badgeSettings(row.look) } }))];
+  } catch { /* Invalid or unavailable storage cannot authorise a viewer. */ }
 }
 
 /** The owner profile (index 0) - it uses the base storage keys (its library/history is the un-namespaced
@@ -305,7 +332,7 @@ export function setActiveProfile(id: string): void {
   } catch {
     /* best-effort */
   }
-  updateSettings({ ...p.look }); // re-themes live via applySettings
+  applySettingsSnapshot({ ...p.look }); // re-themes live via applySettings
   listeners.forEach((fn) => fn());
   // Library, Continue Watching, and Home read per-profile (scoped) storage, so the active route must
   // re-render against the new profile's space. main.ts listens for this and re-renders.
@@ -331,15 +358,19 @@ export function updateProfileMeta(id: string, patch: { name?: string; avatar?: s
   );
 }
 
-/** A deleted secondary may be reimported with the same id. Derive only its local overlay
- *  key, even when another profile is selected. Keep other accounts and native bindings intact. */
-function forgetSavedMoments(id: string): void {
+/** A deleted secondary may be reimported with the same id. Derive its playback keys
+ *  even when another profile is selected. Keep other accounts and native bindings intact. */
+function forgetLocalPlayback(id: string): void {
   try {
     const { session, revision, mode } = sessionOwner();
     const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(revision);
     if (!owns()) return;
-    // Mirror viewerLocal("saved-moments") with the non-owner slot from captionStyleProfile.
-    const digest = canonicalJSONHashSync([session?.account.id ?? null, id, null, `captions.${id}`], "saved-moments-v1");
+    // Mirror viewerLocal with the non-owner slot from captionStyleProfile.
+    const slot = [session?.account.id ?? null, id, null, `captions.${id}`];
+    const skipKey = "vortx.web.auto-skip-kinds." + canonicalJSONHashSync(slot, "auto-skip-kinds-v1");
+    if (!owns()) return;
+    try { localStorage.removeItem(skipKey); } catch { /* Continue with the saved moments. */ }
+    const digest = canonicalJSONHashSync(slot, "saved-moments-v1");
     const prefix = `vortx.web.saved-moments.${digest}.`;
     for (let i = localStorage.length - 1; i >= 0; i--) {
       const key = localStorage.key(i);
@@ -356,7 +387,10 @@ export function deleteProfile(id: string): void {
   if (isOwnerProfile(id) || profiles().length <= 1) return;
   const wasActive = activeProfileId() === id;
   const next = profiles().filter((p) => p.id !== id);
-  if (next.length + 1 === profiles().length) forgetSavedMoments(id);
+  if (next.length + 1 === profiles().length) {
+    forgetLocalPlayback(id);
+    forgetLocalHistory(id);
+  }
   persist(next);
   // Its saved subtitle timing (device-local, under store.ts's `${base}.${scope}` key) goes with it.
   try { localStorage.removeItem(`${SUBTITLE_TIMING_STORE_KEY}.${id}`); } catch { /* storage unavailable */ }

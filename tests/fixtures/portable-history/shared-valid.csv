@@ -1,0 +1,8 @@
+type,metaId,videoId,title,watchedAt,watched,offsetMs,durationMs,timesWatched
+series,kitsu:42,kitsu:42:1,"  Tea, ""hot""  ",2024-02-29T02:03:04.123456789Z,true,0,31536000000,0
+series,kitsu:42,kitsu:42:2,Magnet: A Story,2024-02-28T02:03:04Z,false,500,0,11
+movie,tt7,tt7,'  =2+2,2024-02-27T02:03:04Z,true,0,5000,5
+series,tt8,tt8:0:1,"''Quoted
+巴士 🪐",2024-02-26T02:03:04Z,false,12345,54321,0
+movie,tt9,tt9,  Data:  42  ,2024-02-25T02:03:04Z,true,1,2,1000000
+movie,tt7,tt7,Older,2024-02-01T02:03:04Z,true,0,5000,2

@@ -27,6 +27,15 @@ private final class ConverterResponse: URLProtocol {
 
 @main enum IPTVConverterClientTests {
     static func main() async {
+        let marker = "SyntheticFeed_42"
+        let link = "https://iptv.vortx.tv/c/" + marker + "/manifest.json"
+        let registration = IPTVConverterClient.Registration(slug: marker, manifestURL: link)
+        precondition(registration.slug == marker && registration.manifestURL == link)
+        precondition(!String(reflecting: registration).contains(marker))
+        for failure in [IPTVConverterClient.ClientError.server(link), .network(link)] {
+            precondition(!failure.localizedDescription.contains(marker))
+            precondition(!String(reflecting: failure).contains(marker))
+        }
         precondition(URLProtocol.registerClass(ConverterResponse.self))
         defer { URLProtocol.unregisterClass(ConverterResponse.self) }
         for id in ["200", "204", "202", "206", "302", "404", "503", "different"] {

@@ -35,6 +35,9 @@ enum PanelProbe {
     var current = true
     func stillOwnsCurrentContext(core: Int) -> Bool { current }
     var isEpisodePlaybackContext = true
+    var curURL: URL?
+    var exhaustedURLs: Set<URL> = []
+    var canChooseAlternative: Bool { hasManualAlternative(in: sourcePanelGroups) }
     struct Target { let type: String }
     var sourceTargetMeta: Target? { Target(type: isEpisodePlaybackContext ? "series" : "movie") }
     var sessionAudioLanguages: [String]?
@@ -303,7 +306,62 @@ enum PanelProbe {
               "explicit D-pad or VoiceOver move wins")
     }
 
+    static func recovery() async {
+        let dead = stream("Show.S02E02", fields: #""url":"https://example.invalid/dead""#)
+        let other = stream("Show.S02E02", fields: #""url":"https://example.invalid/other""#)
+        let host = PanelHost([.init(id: "slot", addon: "Source", streams: [dead])])
+        host.curURL = URL(string: "https://example.invalid/dead")
+        check(!host.canChooseAlternative, "the dead current URL alone is not another source")
+        host.sourcePanelGroups = [.init(id: "slot", addon: "Source", streams: [dead, other])]
+        check(host.canChooseAlternative, "a distinct playable row is an alternative")
+        host.exhaustedURLs = [URL(string: "https://example.invalid/other")!]
+        check(!host.canChooseAlternative, "exhausted rows do not block a fresh lookup for this episode")
+
+        typealias Action = TVSourcePanelPolicy.FailureAction
+        check(Action.primary(failedEpisode: true, exhausted: true, hasGroups: true).options == [.leave, .retry],
+              "a failed episode without an exact destination permits exit or retry")
+        check(Action.episodeSources.options == [.episodeSources, .retry, .back]
+              && Action.episodeSources.id != Action.sources.id,
+              "TV Select and accessibility can open the incoming episode without sharing the old picker identity")
+        check(Action.primary(failedEpisode: false, exhausted: true, hasGroups: true).options == [.refind, .retry, .back],
+              "an exhausted list offers a new search")
+        check(Action.primary(failedEpisode: false, exhausted: false, hasGroups: true).options == [.sources, .retry, .back],
+              "a selectable replacement exposes the same choices to VoiceOver and the remote")
+        check(Action.primary(failedEpisode: false, exhausted: false, hasGroups: false).options == [.retry, .back],
+              "an empty list without re-find does not advertise a picker")
+        check(Action.back.options == [.back] && Action.sources.id != Action.refind.id,
+              "a search exposes only Back and an old source action cannot activate a new search")
+
+        // Simulate a resolver which finishes despite cancellation. Retire its exact task even
+        // when the user immediately reopens the same panel for the same title.
+        var mounted = [Int]()
+        let (starts, signal) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+        let first = Task { @MainActor in
+            await withCheckedContinuation { _ = signal.yield($0) }
+            if !Task.isCancelled { mounted.append(1) }
+        }
+        var iterator = starts.makeAsyncIterator()
+        guard let resolve = await iterator.next() else { check(false, "missing pending choice"); return }
+        signal.finish()
+        let episode = Task { @MainActor in await Task.yield() }
+        var pending: Task<Void, Never>? = first
+        check(!TVSourcePanelPolicy.cancelSelection(&pending, episode: episode)
+              && pending == nil && first.isCancelled && !episode.isCancelled,
+              "closing a choice leaves unrelated episode work alone")
+        pending = episode
+        check(TVSourcePanelPolicy.cancelSelection(&pending, episode: episode) && episode.isCancelled,
+              "cancelling the replacement that took over an episode must settle that exact pending advance")
+        check(!TVSourcePanelPolicy.cancelSelection(&pending, episode: episode),
+              "a repeated close cannot settle an episode twice")
+        let second = Task { @MainActor in mounted.append(2) }
+        resolve.resume()
+        await first.value
+        await second.value
+        check(mounted == [2], "only the successor can mount after a cancelled request returns")
+    }
+
     static func main() async {
+        await recovery()
         await replay()
         await edges()
         await lifecycle()

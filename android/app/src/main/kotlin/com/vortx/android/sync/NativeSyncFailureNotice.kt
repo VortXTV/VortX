@@ -1,5 +1,6 @@
 package com.vortx.android.sync
 
+import com.vortx.android.engine.NativeAccountLimitExceeded
 import java.io.IOException
 import java.util.concurrent.CancellationException
 import org.json.JSONException
@@ -25,7 +26,7 @@ internal object NativeSyncFailureNotice {
 
     fun isGenuine(stage: String, error: Exception): Boolean = when {
         error is CancellationException || error is IOException -> false
-        error is NativeAccountDocumentRejected -> true
+        error is NativeAccountDocumentRejected || error is NativeAccountLimitExceeded -> true
         stage == APPLY_STAGE -> error is IllegalArgumentException || error is JSONException
         else -> false
     }

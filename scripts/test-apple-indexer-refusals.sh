@@ -9,7 +9,6 @@ a=app/SourcesShared
 # detached ranker. Only the account, storage and transport boundaries are synthetic.
 {
   node scripts/extract-ranking-cache-fixtures.cjs "$PWD"
-  sed -n '/^extension CoreStream {$/,/^}/p' "$a/CoreModels.swift"
   sed '/^@main/,$d;s/^private func /func /;s/url.flatMap(URL.init(string:))/(url ?? nzbUrl).flatMap(URL.init(string:))/' \
     app/Tests/RankingCacheConcurrencyTests.swift
   echo 'enum UsenetNodeClient {'

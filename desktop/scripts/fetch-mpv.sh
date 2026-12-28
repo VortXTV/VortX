@@ -118,9 +118,9 @@ case "${uname_s}" in
   MINGW* | MSYS* | CYGWIN* | Windows_NT)
     MPV_WIN_DEST="${RES_DIR}/mpv-win-x64.exe"
     # Pinned zhongfly release. Baseline x86-64 build (NOT the -v3/AVX2 build) for broad CPU compatibility.
-    MPV_WIN_TAG="2026-07-20-94335ab87a"
-    MPV_WIN_ASSET="mpv-x86_64-20260720-git-94335ab87a.7z"
-    MPV_WIN_SHA256="a77cd53dc8d9e002b612d3bfaffa15be3ca2944713caab508b6f4f26a75400b3"
+    MPV_WIN_TAG="2026-12-23-af4a2cd749"
+    MPV_WIN_ASSET="mpv-x86_64-20261223-git-af4a2cd749.7z"
+    MPV_WIN_SHA256="a3b34ca1471468bb88df9d49d373f757751281fd823e421e42a51b263dc482e5"
     MPV_WIN_URL="https://github.com/zhongfly/mpv-winbuild/releases/download/${MPV_WIN_TAG}/${MPV_WIN_ASSET}"
     fetch_verified_mpv_archive "${MPV_WIN_URL}" "${MPV_WIN_SHA256}" "mpv windows ${MPV_WIN_TAG}" "${MPV_WIN_ASSET}"
     TMP_MPV="$(mktemp -d)"

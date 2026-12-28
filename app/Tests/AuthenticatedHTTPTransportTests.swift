@@ -108,6 +108,9 @@ private final class AuthenticatedTransportProbe: URLProtocol, @unchecked Sendabl
             )
         case "/invalid-utf8":
             respond(status: 200, headers: ["Content-Length": "1"], chunks: [Data([0xFF])])
+        case "/offline", "/lost-after-send":
+            let code: URLError.Code = request.url?.path == "/offline" ? .notConnectedToInternet : .networkConnectionLost
+            client?.urlProtocol(self, didFailWithError: URLError(code))
         case "/transport-marker":
             client?.urlProtocol(
                 self,
@@ -344,6 +347,42 @@ private struct AuthenticatedHTTPTransportTests {
             expect(false, "caller cancellation remains CancellationError")
         }
 
+        for reportNotSent in [false, true] {
+            let cancelled = Task {
+                var post = request("/cancelled-before-start")
+                post.httpMethod = "POST"
+                post.httpBody = Data("{}".utf8)
+                withUnsafeCurrentTask { $0?.cancel() }
+                return try await transport.send(post, allowedHosts: ["allowed.test"], maxResponseBytes: 64,
+                                                reportNotSent: reportNotSent)
+            }
+            do {
+                _ = try await cancelled.value
+                expect(false, "a cancelled request cannot start")
+            } catch is CancellationError {
+                expect(!reportNotSent, "ordinary callers retain pre-start cancellation")
+            } catch let error as AuthenticatedHTTPTransportError {
+                expect(reportNotSent && error == .requestNotSent, "a proven non-send may be retried only by opt-in")
+            } catch { expect(false, "unexpected pre-start cancellation error") }
+        }
+        expect(!AuthenticatedTransportProbe.snapshot().requests.contains { $0.url?.path == "/cancelled-before-start" },
+               "cancellation before resume never reaches the fixture")
+
+        for path in ["/offline", "/lost-after-send"] {
+            var post = request(path)
+            post.httpMethod = "POST"
+            post.httpBody = Data("{}".utf8)
+            do {
+                _ = try await transport.send(post, allowedHosts: ["allowed.test"], maxResponseBytes: 64,
+                                             reportNotSent: true)
+                expect(false, "an interrupted upload cannot be a success")
+            } catch let error as AuthenticatedHTTPTransportError {
+                expect(error == (path == "/offline" ? .requestNotSent : .transportFailure),
+                       "only a known pre-send offline failure can permit a retry")
+            } catch { expect(false, "offline errors must remain typed and redacted") }
+        }
+        let ordinaryOffline = await receives(transport, path: "/offline")
+        expect(failure(ordinaryOffline) == .transportFailure, "ordinary callers keep generic transport errors")
         sourceContracts()
 
         if failures == 0 {
@@ -368,6 +407,7 @@ private struct AuthenticatedHTTPTransportTests {
         let transport = source("SourcesShared/AuthenticatedHTTPTransport.swift")
         let simklAuth = source("SourcesShared/SIMKLAuth.swift")
         let sync = source("SourcesShared/TraktSyncEngine.swift")
+        let watchedReader = source("SourcesShared/TraktWatchedSnapshotReader.swift")
         let lists = source("SourcesShared/TraktMyListsClient.swift")
         let playback = source("SourcesShared/TraktPlaybackShadow.swift")
         let traktService = source("SourcesShared/TraktService.swift")
@@ -413,9 +453,13 @@ private struct AuthenticatedHTTPTransportTests {
                 && simklAuth.contains("allowedHosts: configuration.allowedAPIHosts")
                 && !simklAuth.contains("URL(string: configuration.apiBase).flatMap(\\.host)"),
                "SIMKL's allowlist is an independent fixed policy, never derived from the requested URL")
-        expect(migrated.allSatisfy {
+        expect((routed.filter { $0 != sync } + [importClient.segment(from: "enum TraktListImportClient", to: nil)]).allSatisfy {
             $0.contains("decodeJSON") || $0.contains("jsonObject")
-        }, "every migrated JSON text decoder enters the fatal UTF-8 helper")
+        } && sync.contains("TraktWatchedSnapshotReader.read(")
+            && watchedReader.contains("guard let root = try json(data) as? [String: Any]")
+            && watchedReader.contains("guard let rows = try json(data) as? [[String: Any]]")
+            && watchedReader.contains("guard String(data: data, encoding: .utf8) != nil else { throw Failure.invalidPage }\n        do { return try JSONSerialization.jsonObject(with: data) }"),
+           "every migrated JSON text decoder, including both watched reads, requires UTF-8")
 
         expect(traktAuth.contains("TraktOAuthNoRedirectDelegate")
                 && traktAuth.contains("session.bytes(for: request)")

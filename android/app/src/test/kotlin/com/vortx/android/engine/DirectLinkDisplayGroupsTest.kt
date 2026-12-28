@@ -71,7 +71,8 @@ class DirectLinkDisplayGroupsTest {
     fun `detail immediate paint and smart picks consume the shared filtered input`() {
         val source = readProjectFile("src/main/kotlin/com/vortx/android/ui/viewmodel/DetailViewModel.kt")
 
-        assertTrue(source.contains("val displayRaw = SourceListModel.displayGroups(raw, ctx)"))
+        assertTrue(source.contains("val displayContext = lastCtx?.takeIf { it.requestGeneration == request.generation } ?: ctx"))
+        assertTrue(source.contains("val displayRaw = SourceListModel.displayGroups(raw, displayContext)"))
         assertTrue(source.contains("_streams.value = UiState.Success(displayRaw)"))
         assertTrue(source.contains("val assembled = sourceModel.awaitSettledTarget("))
         assertTrue("Settled Smart Source pick must observe current publication visibility", settledPickUsesCurrentVisibleGroups(source))

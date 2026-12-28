@@ -135,6 +135,9 @@ enum OwnerHistoryExactJSON {
             self.witnessID = witnessID; self.fence = fence
         }
 
+        /// Read from the same immutable root as the presentation, including accepted profile switches.
+        var activeProfileID: String { get throws { try root.text("activeProfileId") } }
+
         /// Disposable app presentation only. Never expose full ownerHistory/source archives,
         /// unknown raw account/native siblings or persistence bytes through VortxJSON.
         var presentationBytes: Data {

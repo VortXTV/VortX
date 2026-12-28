@@ -109,6 +109,24 @@ class VortxNativeBridgeTest {
         }
     }
 
+    @Test fun validateRowsOnAdmissionAndKeepEachReaderIsolated() = runBlocking {
+        val transport = Transport()
+        VortxResourceBridge(transport).use { bridge ->
+            val stream = request(VortxResourceRequest.Resource.STREAM, "tt-fixture:1:2")
+            val group = bridge.load("owner", stream, registry()).groups.first()
+            group.items(stream.resource).first().put("addedByReader", true)
+            assertFalse(group.items(stream.resource).first().has("addedByReader"))
+            assertTrue(runCatching { bridge.load("owner", stream, registry(), maxResponseBytes = 1) }.isFailure)
+            transport.fixture.getJSONObject("stream").getJSONArray("streams").put("not a row")
+            assertTrue(runCatching { bridge.load("owner", stream, registry()) }.isFailure)
+            val meta = request(VortxResourceRequest.Resource.META)
+            transport.fixture.getJSONObject("meta").getJSONObject("meta").put("id", "another-title")
+            assertTrue(runCatching { bridge.load("owner", meta, registry()) }.isFailure)
+            transport.fixture.getJSONObject("meta").put("meta", JSONObject.NULL)
+            assertTrue(bridge.load("owner", meta, registry()).groups.first().items(meta.resource).isEmpty())
+        }
+    }
+
     @Test fun `new owner fences late result even when transport ignores cancellation`() = runBlocking {
         val transport = Transport()
         VortxResourceBridge(transport).use { bridge ->

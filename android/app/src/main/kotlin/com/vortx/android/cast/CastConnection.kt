@@ -1,15 +1,12 @@
 package com.vortx.android.cast
 
-/// Coarse Cast availability, derived from the framework's `CastState`. Drives whether the chrome shows a
-/// Cast button at all (mirrors the Apple AirPlay route-picker button, which only appears when a route
-/// exists) and which glyph it shows.
+/// Passive discovery may be empty until the viewer opens the active device chooser.
 enum class CastAvailability {
     /// Cast is not usable at all: no Google Play services, or the framework failed to initialize. The
     /// button never shows.
     UNAVAILABLE,
 
-    /// The framework is up but no Cast receivers are on the network. The button self-hides, exactly like the
-    /// Cast SDK's own `MediaRouteButton` and the AirPlay picker.
+    /// The framework is ready but has not found a receiver yet.
     NO_DEVICES,
 
     /// Receivers are reachable but none is connected: the button shows the idle Cast glyph.
@@ -20,7 +17,9 @@ enum class CastAvailability {
 
     /// A receiver is connected and playing our media: the button shows the connected glyph and the casting
     /// overlay takes over the player surface.
-    CONNECTED,
+    CONNECTED;
+
+    val offersVideoChooser: Boolean get() = this != UNAVAILABLE
 }
 
 /// The immutable snapshot the cast UI renders. The [CastManager] copies-on-write and republishes this
@@ -40,6 +39,10 @@ data class CastPlaybackState(
     val durationMs: Long = 0L,
     /** Opaque mounted playback selection; absent until this load is confirmed by the receiver. */
     val owner: String? = null,
+    /** A matching receiver status included a non-zero video size. */
+    val videoReported: Boolean = false,
     /** Only a fresh, owned media status can supply receiver controls. */
     val receiver: CastReceiverPanel? = null,
+    val canTogglePlayback: Boolean = false,
+    val canSeek: Boolean = false,
 )

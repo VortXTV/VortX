@@ -26,16 +26,25 @@ import Foundation
 enum DebridService: String { case torBox }
 struct DebridEpisode { let season: Int; let episode: Int }
 
+@MainActor
 enum LastStreamStore {
+    static func record(libraryId: String, entry: Entry, profileID: UUID?,
+                       isCurrent: @escaping @MainActor () -> Bool) {
+        preconditionFailure("The identity fixture must never persist playback")
+    }
+
     struct Entry {
         let videoId: String
-        let url: String
+        var url: String
         let type: String
-        let debridService: String?
-        let infoHash: String?
-        let linkSavedAt: Date?
-        let debridTorrentId: Int?
-        let debridFileId: Int?
+        var debridService: String?
+        var infoHash: String?
+        var linkSavedAt: Date?
+        var debridTorrentId: Int?
+        var debridFileId: Int?
+        var debridOrigin: String? = nil
+        var headers: [String: String]? = nil
+        var approvedPublicFile: Bool? = nil
         let fileIdx: Int?
         let season: Int?
         let episode: Int?
@@ -46,11 +55,20 @@ enum CoreBridge {
     struct Bridge { func restoredDebridID(slot: String?, service: DebridService) -> UUID? { nil } }
     static let shared = Bridge()
 }
-extension LastStreamStore.Entry {
-    var debridOrigin: String? { nil }
+enum WatchPartyCatalog {
+    static func directMedia(_ stream: CoreStream, episode: Bool) -> URL? { nil }
+}
+struct CredentialScopeRegistry {
+    static let shared = Self()
+    struct Capture {}
+    func capture() -> Capture { Capture() }
+    func isCurrent(_ owner: Capture) -> Bool { false }
 }
 enum InstalledDebridAccess {
-    struct Access { func permits(_ id: UUID?, _ service: DebridService) -> Bool { id == nil } }
+    struct Access {
+        func permits(_ id: UUID?, _ service: DebridService) -> Bool { id == nil }
+        func selection(_ id: UUID) -> DebridService? { nil }
+    }
     static let shared = Access()
 }
 
@@ -74,6 +92,7 @@ enum ProfileStore {
 
 final class DebridKeys {
     static let shared = DebridKeys()
+    let revision = 0
     func isConfigured(_ service: DebridService) -> Bool { false }
 }
 
@@ -464,6 +483,51 @@ private struct EpisodeTransactionHarness {
     }
 }
 
+private func detailCreditTests() {
+    func page(_ base: String, _ fields: [String: Any]) -> [String: Any] {
+        var entry = metaEntry(base: base, state: "Ready")
+        var item: [String: Any] = ["id": "show", "type": "series", "name": "Show"]
+        item.merge(fields) { _, new in new }
+        entry["content"] = ["type": "Ready", "content": item]
+        return entry
+    }
+    let cast: [Any] = [["name": " Ada ", "character": "Captain", "url": "https://hidden.invalid"],
+                       "Ben", NSNull(), 7, ["name": "Cy", "roles": [["character": "Pilot"]]],
+                       ["name": "https://hidden.invalid"], ["name": String(repeating: "x", count: 161)]]
+    let first = page("first", ["cast": cast, "writer": [["name": "Author"]], "director": "Director",
+        "links": [["category": "Actor", "name": "Dana", "role": "Doctor"],
+                  ["category": "Writer", "name": "Author"]]])
+    let peer = page("second", ["cast": ["Replacement"], "writers": ["Other"], "videos": [
+        ["id": "show:1:1", "season": 1, "episode": 1]]])
+    let prior = VortXSyncManager.appliedAddonOrder
+    defer { VortXSyncManager.appliedAddonOrder = prior }
+    VortXSyncManager.appliedAddonOrder = ["first", "second"]
+    for pages in [[first, peer], [peer, first]] {
+        let details = metaDetails(entries: pages)
+        let item = details.appleCWTerminalFullMeta(for: "show")
+        expect(item?.cast == ["Ada", "Ben", "Cy", "Dana"] && item?.writers == ["Author"] &&
+               item?.directors == ["Director"], "settled credits use the selected page in either arrival order")
+        expect(item?.castCredits.compactMap(\.character) == ["Captain", "Pilot", "Doctor"],
+               "structured, aggregate and link roles remain display text")
+        expect(item?.videos == nil && details.supplementalEpisodes(for: "show", admitted: true).count == 1,
+               "the secondary inventory stays a separate manual choice")
+    }
+    let waiting = metaDetails(entries: [metaEntry(base: "first", state: "Loading"), peer])
+    let failed = metaDetails(entries: [metaEntry(base: "first", state: "Err"), peer])
+    expect(waiting.appleCWTerminalFullMeta(for: "show") == nil &&
+           failed.appleCWTerminalFullMeta(for: "show")?.writers == ["Other"], "a failed page leaves a complete fallback")
+    let crewOnly = metaDetails(entries: [page("crew", ["director": ["A Director"]])]).meta!
+    expect(crewOnly.castCredits.isEmpty && crewOnly.writers.isEmpty && crewOnly.directors == ["A Director"],
+           "director-only pages remain visible without cast or writer credits")
+    let flat = page("first", ["cast": ["Old"], "writer": "Writer"])
+    let role = page("first", ["cast": [["name": "Old", "role": "Captain"]], "writer": "Writer"])
+    let old = metaDetails(entries: [flat]).meta!
+    expect(old.cast == ["Old"] && old.writers == ["Writer"] &&
+           !old.hasSamePresentation(as: metaDetails(entries: [role]).meta!), "a later role alone republishes")
+    let many = page("first", ["cast": (0..<200).map { "Actor \($0)" }, "writer": 3])
+    expect(metaDetails(entries: [many]).meta?.cast.count == 64, "bad optional credits do not erase bounded cast")
+}
+
 private func supplementalEpisodeTests() {
     func entry(_ base: String, _ changes: [String: Any] = [:]) -> [String: Any] {
         var result = metaEntry(base: base, state: "Ready")
@@ -645,6 +709,7 @@ private func archiveUnavailabilityTests() {
 private struct EpisodePlaybackIdentityTests {
     static func main() async {
         archiveUnavailabilityTests()
+        detailCreditTests()
         supplementalEpisodeTests()
         // Same anime title, two metadata arrivals: the first must not pin a blank hero/inventory.
         func metadata(_ changes: [String: Any] = [:]) -> CoreMetaItem {
