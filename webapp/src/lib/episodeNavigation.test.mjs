@@ -48,3 +48,69 @@ test("episode navigation bounds both range controls and results without mutating
   assert.equal(filtered.items[0], source.at(-1));
   assert.deepEqual(filtered.ranges, []);
 });
+
+test("episode finder orders by explicit finishes or strict release time, with unknowns last and ties in natural order", () => {
+  const videos = Object.freeze([
+    row(1, 1, { released: "2024-03-01" }),
+    row(1, 2, { released: "2024-02-30" }),
+    row(1, 3, { released: "2024-03-01T00:30:00+01:00" }),
+    row(1, 4), row(1, 5, { released: "2024-03-01" }),
+  ]);
+  const watched = new Set([videos[0].id, videos[2].id]);
+  for (const ep of videos) for (const key of ["rating", "name", "title", "thumbnail", "overview"]) {
+    Object.defineProperty(ep, key, { get() { assert.fail("read hidden " + key); } });
+  }
+  const project = (order, query) => episodePage(videos, 1, view(query, order), () => false, false, watched)
+    .items.map(v => v.episode);
+  assert.deepEqual(project("unwatched"), [2, 4, 5, 1, 3]);
+  assert.deepEqual(project("oldest"), [3, 1, 5, 2, 4]);
+  assert.deepEqual(project("newest"), [1, 5, 3, 2, 4]);
+  assert.deepEqual(project("unwatched", "#1"), [1]);
+  assert.deepEqual(project("episode"), [1, 2, 3, 4, 5]);
+});
+
+test("episode finder ranges are positions for reordered pages and a drawer anchor follows identity", () => {
+  const videos = Array.from({ length: 245 }, (_, i) => row(i < 100 ? 1 : 2, i+1));
+  const seen = new Set(videos.slice(0, 100).map(v => v.id));
+  const projected = episodePage(videos, 1, view("", "unwatched"), () => false, true, seen, videos[90]);
+  assert.equal(projected.page, 2);
+  assert.equal(projected.items[projected.offset], videos[90]);
+  assert.deepEqual(projected.ranges.map(r => r.label), ["1–100", "101–200", "201–245"]);
+});
+
+test("series shuffle cycles eligible exact rows without replacement, with a separate immediate-repeat guard", async () => {
+  const { shuffleCandidates, shuffleBag } = await import("./episodeShuffle.ts");
+  const rows = [
+    row(0, 1), row(1, 0), row(1, 1), row(1, 2), row(1, 3),
+    row(1, 4, { released: "2999-01-01" }), row(1, 5, { released: "2024-02-30" }),
+    row(1, 6), row(2, 1), row(undefined, 1), row(2, undefined),
+  ];
+  const seen = new Set([rows[2].id]);
+  const omit = v => v === rows[7];
+  const pool = shuffleCandidates(rows, null, seen, omit);
+  assert.deepEqual(pool, [rows[3], rows[4], rows[8]]);
+  assert.deepEqual(shuffleCandidates(rows, 1, null, omit), [rows[2], rows[3], rows[4]]);
+  assert.deepEqual(shuffleCandidates(rows, 2, seen, omit), [rows[8]]);
+  const pick = shuffleBag(() => 0);
+  assert.deepEqual([pick(pool, true), pick(pool, true), pick(pool, true)], pool);
+  assert.equal(pick(pool, true), rows[3]);
+  assert.equal(pick(pool, false), rows[4]);
+  assert.equal(pick([rows[4]], false), rows[4]);
+  assert.equal(pick([], true), undefined);
+  assert.equal(shuffleBag(() => 0)(pool, true), rows[3], "a new visit has no saved pick state");
+});
+
+test("series shuffle treats contradictory provider aliases and malformed release flags as vetoes only", async () => {
+  const { shuffleVetoes } = await import("./episodeShuffle.ts");
+  const aliases = ["titleId", "titleID", "title_id", "episodeId", "episodeID", "episode_id", "partId", "partID", "part_id"];
+  const conflicts = aliases.map(key => ({ [key]: "other" }));
+  for (const value of ["false", "true", null, 0, 1, {}]) conflicts.push({ isReleased: value }, { is_released: value });
+  for (const nested of [true, false]) {
+    const rows = conflicts.map((fields, i) => row(1, i + 1, nested ? { behaviorHints: fields } : fields));
+    const retained = row(1, 100);
+    retained.behaviorHints = { titleID: "show", episode_id: retained.id, isReleased: true, isTrailer: false };
+    retained.trailer = "Trailer preview";
+    const blocked = shuffleVetoes("show", [...rows, retained]);
+    assert.deepEqual([...blocked], rows.map(v => v.id));
+  }
+});

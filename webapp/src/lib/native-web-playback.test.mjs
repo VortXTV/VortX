@@ -2587,3 +2587,93 @@ test("personal scene native D-pad can edit a field and a late position cannot ov
   await flush();
   assert.equal(get("start").value, "5");
 });
+
+test("native drawer episode finder keeps the true Next seat, remote sort and private shuffle use the right episode", async () => {
+  const f = await setup("#/detail/series/tt9");
+  f.metadata = { id: "tt9", type: "series", name: "Show", videos: [
+    { id: "tt9:1:1", season: 1, episode: 1, released: "2020-01-03" },
+    { id: "tt9:1:2", season: 1, episode: 2, released: "2020-01-01", title: "Secret" },
+    { id: "tt9:1:3", season: 1, episode: 3, released: "2999-04-01" },
+    { id: "tt9:2:1", season: 2, episode: 1, released: "2020-01-02" },
+  ] };
+  await open();
+  await press();
+  const find = selector => f.player.querySelector(selector);
+  const shuffle = key => find('[data-shuffle="' + key + '"]');
+  find("#pl-browse").click();
+  assert.match(document.activeElement.textContent, /S1 E2/);
+  const pad = native.nativeGamepadTarget();
+  pad({ action: "moveUp" });
+  assert.equal(document.activeElement, find(".episode-query"));
+  pad({ action: "moveUp" });
+  assert.ok(document.activeElement.hasAttribute("data-episode-order"));
+  find('[data-episode-order="newest"]').click();
+  assert.match(find(".pb-episode").textContent, /S1 E3/);
+  find('[data-episode-order="oldest"]').click();
+  assert.match(find(".pb-episode").textContent, /S1 E2/);
+  assert.ok(find(".pb-episode").querySelector(".pb-concealed"));
+  assert.doesNotMatch(f.player.textContent, /Secret/);
+  shuffle("toggle").click();
+  assert.match(shuffle("open").textContent, /S1 E2/);
+  shuffle("private").click();
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+  assert.equal(f.starts.length, 1);
+  f.rows = async () => rows(direct);
+  shuffle("open").click();
+  await flush();
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+  assert.equal(desktop.nativePlaybackOwned(), false);
+  assert.equal(f.web.length, 0);
+  assert.equal(f.detail.querySelector('[data-action="private-playback"]').getAttribute("aria-pressed"), "true");
+  await press();
+  assert.equal(f.web[0].options.privatePlayback, true);
+  assert.equal(f.web[0].options.browse, undefined);
+  assert.equal(f.web[0].options.onNextEpisode, undefined);
+  assert.equal(f.starts.length, 1);
+});
+
+test("series shuffle in the desktop drawer preserves source choice and cancellation on the normal play path", async () => {
+  const f = await setup();
+  await press();
+  const lookup = later();
+  f.rows = () => lookup.promise;
+  f.player.querySelector("#pl-browse").click();
+  const shuffle = key => f.player.querySelector('[data-shuffle="' + key + '"]');
+  assert.ok(shuffle("toggle"));
+  shuffle("toggle").click();
+  const first = shuffle("open").textContent;
+  shuffle("again").click();
+  const openPick = shuffle("open");
+  assert.notEqual(openPick.textContent, first);
+  const code = openPick.textContent.match(/S1 E([23])/);
+  assert.ok(code);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+  openPick.click(); openPick.click();
+  await flush();
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:" + code[1]]);
+  await native.closeNative();
+  lookup.release(rows());
+  await flush();
+  assert.equal(f.starts.length, 1);
+  assert.equal(f.web.length, 0);
+});
+
+test("series shuffle remote Back collapses the options while the drawer Close button returns directly to the player", async () => {
+  const f = await setup();
+  await press();
+  const find = selector => f.player.querySelector(selector);
+  const toggle = () => find('[data-shuffle="toggle"]');
+  find("#pl-browse").click();
+  toggle().click();
+  const pad = native.nativeGamepadTarget();
+  assert.equal(native.dismissNativeBrowser(), true);
+  assert.equal(document.activeElement, toggle());
+  assert.equal(toggle().getAttribute("aria-expanded"), "false");
+  pad({ action: "moveUp" });
+  assert.ok(document.activeElement.classList.contains("pb-close"));
+  toggle().click();
+  find(".pb-close").onclick();
+  assert.equal(find(".pb-overlay"), null);
+  assert.equal(document.activeElement, find("#pl-browse"));
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+});

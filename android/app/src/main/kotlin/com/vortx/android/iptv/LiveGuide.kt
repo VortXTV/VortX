@@ -31,6 +31,10 @@ data class LiveGuideChannel(
     // False vetoes a broad station match, but direct programme matches remain searchable.
     internal val eventChannel: Boolean? = null,
     internal val scheduleDisabled: Boolean = false,
+    // A local label never changes the provider's event classification or station identity.
+    internal val providerName: String? = null,
+    // The same station may appear in several groups, but repeats inside a single group cannot be linked.
+    internal val guideIdentityDisputed: Boolean = false,
 ) {
     override fun toString(): String = "LiveGuideChannel"
 
@@ -59,6 +63,8 @@ data class LiveGuideProgramme(
     internal val recordingEpisode: String? = null,
     internal val recordingRerun: Boolean = false,
     internal val recordingDenied: Boolean = false,
+    // Proof covers the complete provider record, including fields the display does not render.
+    internal val repeatProof: String? = null,
 ) {
     fun isOn(nowMs: Long): Boolean = nowMs in startMs until endMs
 }
@@ -128,7 +134,7 @@ data class LiveGuideCell(val programme: LiveGuideProgramme, val x: Float, val wi
 
 sealed interface LiveGuideSegment {
     data class Gap(val width: Float) : LiveGuideSegment
-    data class Cell(val cell: LiveGuideCell) : LiveGuideSegment
+    data class Cell(val cell: LiveGuideCell, val alternatives: Int = 0) : LiveGuideSegment
 }
 
 object LiveGuidePolicy {
@@ -173,6 +179,8 @@ object LiveGuidePolicy {
                 endMs = ends[start] ?: (start + DEFAULT_LENGTH_MS),
                 overview = (video.opt("overview") as? String)?.trim()?.takeIf { it.isNotEmpty() },
                 knownEnd = start in ends, ambiguousSlot = ambiguous,
+                repeatProof = if (ambiguous && event != null && event in repeated && attributed && station != null)
+                    guideDigest(video.toString()) else null,
                 guideTeams = guideTeamLabels(video), guideLeague = guideLeagueLabel(video),
                 recordingSeries = LiveRecordRights.identity(video, "seriesId"),
                 recordingEpisode = LiveRecordRights.identity(video, "episodeId"),
@@ -215,7 +223,7 @@ object LiveGuidePolicy {
 
     /** The programmes overlapping [window], clipped to it and laid out at [dpPerMinute]. */
     fun cells(programmes: List<LiveGuideProgramme>, window: LiveGuideWindow, dpPerMinute: Float): List<LiveGuideCell> =
-        programmes.mapNotNull { programme ->
+        displayListings(programmes).mapNotNull { programme ->
             val start = maxOf(programme.startMs, window.startMs)
             val end = minOf(programme.endMs, window.endMs)
             if (end <= start) return@mapNotNull null
@@ -224,12 +232,33 @@ object LiveGuidePolicy {
             if (width < MIN_CELL_WIDTH) null else LiveGuideCell(programme, x, width)
         }
 
+    // Never deduplicate the loader, identity checks, reminders or replay schedule.
+    internal fun displayListings(rows: List<LiveGuideProgramme>): List<LiveGuideProgramme> {
+        if (rows.none { it.repeatProof != null }) return rows
+        val seen = hashSetOf<LiveGuideProgramme>()
+        return rows.filter { it.repeatProof == null || seen.add(it) }
+    }
+
+    /** Overlapping airings share screen space, but remain separately inspectable in details. */
+    internal fun otherListings(rows: List<LiveGuideProgramme>, selected: LiveGuideProgramme): List<LiveGuideProgramme> {
+        val visible = displayListings(rows)
+        val current = visible.indexOfFirst { it === selected }.takeIf { it >= 0 } ?: visible.indexOf(selected)
+        return visible.filterIndexed { i, other ->
+            i != current && other.stationKey == selected.stationKey &&
+                other.startMs < selected.endMs && other.endMs > selected.startMs
+        }
+    }
+
     /** A row left to right: empty time as spacers, programmes as cells, so focus sees real layout positions. */
     fun segments(cells: List<LiveGuideCell>): List<LiveGuideSegment> {
         val result = mutableListOf<LiveGuideSegment>()
         var cursor = 0f
         for (cell in cells.sortedBy { it.x }) {
-            if (cell.x + cell.width <= cursor) continue
+            if (cell.x + cell.width <= cursor) {
+                val shared = result.lastOrNull() as? LiveGuideSegment.Cell
+                if (shared != null) result[result.lastIndex] = shared.copy(alternatives = shared.alternatives + 1)
+                continue
+            }
             val start = maxOf(cell.x, cursor)
             if (start - cursor > 0.5f) result += LiveGuideSegment.Gap(start - cursor)
             result += LiveGuideSegment.Cell(cell.copy(x = start, width = cell.x + cell.width - start))
@@ -269,7 +298,9 @@ object LiveGuidePolicy {
         catalogs: List<Catalog>, visibleGroup: (String, String) -> Boolean,
     ): List<LiveGuideChannel> {
         val listed = linkedMapOf<Triple<String, String, String>, LiveGuideChannel>()
+        val catalogueCounts = catalogs.groupingBy { it.id }.eachCount()
         for (catalog in catalogs) {
+            val members = hashSetOf<Pair<String, String>>()
             val base = listingBase(catalog).orEmpty()
             val visible = visibleGroup(base, catalog.id)
             val events = visible && (GuideBrowse.category(catalog.type.orEmpty()) || GuideBrowse.category(catalog.title))
@@ -277,6 +308,8 @@ object LiveGuidePolicy {
             for (item in catalog.items) {
                 val key = Triple(base, item.type.id, item.id)
                 val prior = listed[key]
+                val disputed = prior?.guideIdentityDisputed == true || catalogueCounts[catalog.id] != 1 ||
+                    !members.add(item.type.id to item.id) || item.serverTitleOnly || item.inferredEditorialType
                 val eventChannel = when {
                     !visible -> prior?.eventChannel
                     prior?.eventChannel == false || news || item.genres.any(GuideBrowse.bulletin::containsMatchIn) -> false
@@ -286,10 +319,12 @@ object LiveGuidePolicy {
                 val disabled = prior?.scheduleDisabled == true || item.liveScheduleDisabled
                 if (prior == null) {
                     listed[key] = LiveGuideChannel(item.id, item.type.id, item.name, item.logo ?: item.poster, base,
-                        providerNumbers = item.providerNumbers, eventChannel = eventChannel, scheduleDisabled = disabled)
-                } else if (item.providerNumbers.isNotEmpty() || eventChannel != prior.eventChannel || disabled != prior.scheduleDisabled) {
+                        providerNumbers = item.providerNumbers, eventChannel = eventChannel, scheduleDisabled = disabled,
+                        guideIdentityDisputed = disputed)
+                } else if (item.providerNumbers.isNotEmpty() || eventChannel != prior.eventChannel ||
+                    disabled != prior.scheduleDisabled || disputed != prior.guideIdentityDisputed) {
                     listed[key] = prior.copy(providerNumbers = prior.providerNumbers + item.providerNumbers,
-                        eventChannel = eventChannel, scheduleDisabled = disabled)
+                        eventChannel = eventChannel, scheduleDisabled = disabled, guideIdentityDisputed = disputed)
                 }
             }
         }
@@ -327,7 +362,7 @@ class LiveGuideLoader(
 
     private val _schedules = MutableStateFlow<Map<String, Schedule>>(emptyMap())
     val schedules: StateFlow<Map<String, Schedule>> = _schedules.asStateFlow()
-    private data class Attempt(val at: Long, val failed: Boolean)
+    private data class Attempt(val at: Long, val failed: Boolean, val past: Schedule.Loaded? = null)
     private val attempts = HashMap<String, Attempt>()
     private val pending = HashSet<String>()
     private val optedOut = HashSet<String>()
@@ -439,6 +474,23 @@ class LiveGuideLoader(
             ?.map { it.copy(occurrence = null, displayOnly = true) }
             ?.takeIf { it.isNotEmpty() }?.let { Schedule.Loaded(it) }
 
+    /** A failed current schedule stays unavailable to every action. Only the guide may browse dated history. */
+    @Synchronized
+    internal fun forDisplay(rows: Map<String, Schedule>): Map<String, Schedule> {
+        if (!admitted() || rows !== _schedules.value) return emptyMap()
+        val previous = attempts.mapNotNull { (station, attempt) ->
+            attempt.past?.takeIf { rows[station] == Schedule.Unavailable }?.let { station to it }
+        }
+        return if (previous.isEmpty()) rows else rows + previous
+    }
+
+    // A past-only reply can still populate Earlier. Do not move reminders, invent the final end, or
+    // let an old response replace a more useful unexpired schedule during a refresh.
+    private fun history(schedule: Schedule?, now: Long) =
+        (schedule as? Schedule.Loaded)?.programmes?.filter { it.knownEnd && it.endMs <= now }?.takeLast(512)
+            ?.map { it.copy(occurrence = null, displayOnly = true) }
+            ?.takeIf { it.isNotEmpty() }?.let { Schedule.Loaded(it) }
+
     @Synchronized
     private fun publish(channel: LiveGuideChannel, schedule: Schedule?, stillListed: () -> Boolean) {
         val key = channel.stationKey
@@ -449,8 +501,9 @@ class LiveGuideLoader(
         // Only a fresh schedule can move a reminder. Retained rows are for display.
         if (fresh != null && fresh.programmes.none { it.displayOnly }) onLoaded(channel, fresh.programmes)
         if (!admitted(key, stillListed)) return
-        attempts[key] = Attempt(finished, failed = fresh == null)
         val visible = fresh ?: unexpired(key, finished) ?: Schedule.Unavailable
+        attempts[key] = Attempt(finished, failed = fresh == null,
+            past = if (visible == Schedule.Unavailable) history(schedule, finished) else null)
         _schedules.update { it + (key to visible) }
     }
 

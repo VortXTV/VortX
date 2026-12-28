@@ -190,6 +190,25 @@ enum LiveRecordingStorage {
         precondition(store.visible(source) == [series, different] && store.hide(series, for: old) == nil)
         let secondary = "vortx.local.hiddenRecommendations.v1." + b.uuidString
         precondition(defaults.data(forKey: secondary) != nil)
+        let digest = String(repeating: "a", count: 64)
+        let layout = "vortx.live.layout." + a.uuidString + "." + digest
+        let group = layout + ".groups"
+        let layoutB = "vortx.live.layout." + b.uuidString + "." + digest
+        let groupB = layoutB + ".groups"
+        let alternatives = layoutB + ".alternatives.station." + digest
+        let unrelated = layoutB + ".other"
+        let guideA = "vortx.live.layout." + a.uuidString + "." + store.viewer!.stamp + ".guide"
+        let guideB = "vortx.live.layout." + b.uuidString + ".second.guide"
+        for key in [layout, group, guideA, guideB, layoutB, groupB, alternatives, unrelated] {
+            defaults.set("keep", forKey: key)
+        }
+        store.removeDeleted([b.uuidString])
+        guard defaults.string(forKey: guideB) == nil && defaults.string(forKey: guideA) == "keep" &&
+                defaults.string(forKey: layout) == "keep" else { print("FAIL explicit deletion of secondary guide"); exit(1) }
+        guard [layoutB, groupB].allSatisfy({ defaults.string(forKey: $0) == nil }) &&
+                [layout, group, alternatives, unrelated].allSatisfy({ defaults.string(forKey: $0) == "keep" })
+        else { print("FAIL station tombstone retained deleted layout or affected other settings"); exit(1) }
+        for key in [guideB, layoutB, groupB] { defaults.set("keep", forKey: key) }
         defaults.set("keep", forKey: "unrelated")
         store.reconcile(retaining: [a, b])
         store.reconcile(retaining: [a])
@@ -198,6 +217,10 @@ enum LiveRecordingStorage {
         precondition(store.postPlayEnabled(for: store.viewer!))
         precondition(defaults.data(forKey: secondary) == nil && store.visible(source) == [series, different])
         precondition(defaults.string(forKey: "unrelated") == "keep")
+        precondition([guideB, layoutB, groupB].allSatisfy { defaults.string(forKey: $0) == nil })
+        precondition([guideA, layout, group, alternatives, unrelated].allSatisfy { defaults.string(forKey: $0) == "keep" })
+        install(a, account)
+        precondition(defaults.string(forKey: guideA) == "keep")
         let previous = store.viewer!
         core.current = .native(nil)
         precondition(store.viewer == nil && store.entries(for: previous).isEmpty)
@@ -207,6 +230,9 @@ enum LiveRecordingStorage {
         install(a, account)
         precondition(store.entries(for: store.viewer!).isEmpty)
         precondition(!store.postPlayEnabled(for: store.viewer!))
+        precondition(defaults.string(forKey: guideA) == nil && defaults.string(forKey: layout) == "keep" &&
+                     defaults.string(forKey: group) == "keep")
+        print("PASS guide deletion, remote roster removal and binding replacement preserve independent layout")
         _ = store.hide(movie, for: store.viewer!)
         install(a, UUID())
         precondition(store.visible(source) == source)

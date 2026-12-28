@@ -7,7 +7,7 @@ import SwiftUI
 /// a Live branch (backdrop + name + source list + LIVE badge, no VOD chrome) and plays through the
 /// player's live-tuned path. The TV guide (`iOSLiveGuideView`) shows the same channels against time.
 ///
-/// Above the add-on rows sit the profile's own: Favourites (in the order they were added) and Recent channels
+/// Above the add-on rows sit the profile's own: Favourites (in the viewer’s chosen order) and Recent channels
 /// (the last ten played), with a chip that flips back to the previous channel. A reminder that falls due shows
 /// as a banner at the top. Touch and hold a channel (right click on a Mac) to add or remove the favourite.
 ///
@@ -39,7 +39,7 @@ struct iOSLiveView: View {
                                 .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                                 .padding(.horizontal, Theme.Space.md)
                         }
-                        let favourites = board.saved(live.favourites)
+                        let favourites = board.favourites(live.favourites)
                         if !favourites.isEmpty {
                             ChannelRail(title: String(localized: "Favourites"), items: favourites, onTap: handleTap)
                         }
@@ -55,6 +55,7 @@ struct iOSLiveView: View {
                     }
                     .padding(.vertical, Theme.Space.md)
                 } else {
+                    LiveStationRepairButton()
                     Text("The channel list has changed. Open Live TV to choose a channel.")
                         .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                         .padding(.horizontal, Theme.Space.md)
@@ -157,29 +158,69 @@ struct iOSLiveView: View {
     }
 }
 
+#if os(macOS)
+enum LiveStationKeyboard: PreferenceKey {
+    static let pinned = "\u{1F}live.home"
+    static func provider(_ row: String) -> String { "\u{1F}live." + LiveGuideChannel.digest(row) }
+    static let defaultValue: [String: [String]] = [:]
+
+    static func reduce(value: inout [String: [String]], nextValue: () -> [String: [String]]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, next in next })
+    }
+}
+#endif
+
 /// One Live row: a titled, horizontally-scrolling band of square `ChannelTile`s. The twin of
 /// `PosterRail` for live content, same header + spacing language, but square tiles instead of
 /// 2:3 poster cards.
-private struct ChannelRail: View {
+struct ChannelRail: View {
     let title: String
     let items: [LiveStationBoard.Listing]
     let onTap: (LiveStationBoard.Listing) -> Void
+    var onReachEnd: (() -> Void)?
+    #if os(macOS)
+    var keyboardRail: String?
+    @Environment(\.homeReleaseFocus) private var keyboardFocus
+    #endif
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Text(verbatim: LiveAgendaCaption.safe(title)).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
                 .padding(.horizontal, Theme.Space.md)
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: Theme.Space.sm) {
-                    ForEach(items) { item in
-                        Button { onTap(item) } label: { ChannelTile(meta: item.meta, channel: item.channel) }
-                            .buttonStyle(.plain)
-                            .liveChannelMenu(item.channel)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: Theme.Space.sm) {
+                        ForEach(items) { item in
+                            tile(item, proxy: proxy)
+                                .id(item.id)
+                                .onAppear { if item.id == items.last?.id { onReachEnd?() } }
+                        }
                     }
+                    .padding(.horizontal, Theme.Space.md)
                 }
-                .padding(.horizontal, Theme.Space.md)
             }
         }
+        #if os(macOS)
+        .preference(key: LiveStationKeyboard.self,
+                    value: keyboardRail.map { [$0: items.map(\.id)] } ?? [:])
+        #endif
+    }
+
+    @ViewBuilder private func tile(_ item: LiveStationBoard.Listing, proxy: ScrollViewProxy) -> some View {
+        let action = Button { onTap(item) } label: { ChannelTile(meta: item.meta, channel: item.channel) }
+            .buttonStyle(.plain)
+            .liveChannelMenu(item.channel)
+        #if os(macOS)
+        if let keyboardRail, let keyboardFocus {
+            let target = MacBrowseFocus.card(rail: keyboardRail, item: item.id)
+            let active = keyboardFocus.wrappedValue == target
+            action.focusable().focused(keyboardFocus, equals: target)
+                .accessibilityAddTraits(active ? .isSelected : [])
+                .onValueChange(of: active) { if $0 { proxy.scrollTo(item.id, anchor: .center) } }
+        } else { action }
+        #else
+        action
+        #endif
     }
 }
 
@@ -223,7 +264,7 @@ private struct ChannelTile: View {
                 RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                     .strokeBorder(Theme.Palette.hairline, lineWidth: 0.5)
             )
-            Text(verbatim: LiveAgendaCaption.safe(meta.name, event: channel.isEventListing))
+            Text(verbatim: channel.tileName)
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textSecondary)
                 .lineLimit(1).frame(width: side, alignment: .leading)

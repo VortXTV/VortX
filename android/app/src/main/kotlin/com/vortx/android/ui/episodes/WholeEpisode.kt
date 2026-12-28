@@ -65,6 +65,18 @@ internal class EpisodeIndex(
     fun hidden(row: Episode) = row.id != resume && book.rule(kind(row))?.hide == true
     fun visible(rows: List<Episode>) = if (hasLabels) rows.filterNot(::hidden) else rows
 
+    /** Use saved identities directly. A newly duplicated row can no longer be edited, but a
+     * previous opt-out must still apply, even when the user reveals hidden rows to browse. */
+    fun shuffleExclusions(): Set<String> = if (!hasLabels) emptySet() else buildSet {
+        for ((key, kind) in book.labels) {
+            if (key.series != seriesKey) continue
+            val rule = book.rule(kind) ?: continue
+            if (rule.hide || rule.omit) {
+                add(if (key.absolute) "$series:${key.number}" else "$series:${key.season}:${key.number}")
+            }
+        }
+    }
+
     /** Each crossed edge must independently pass the ordinary successor policy. Never search past a gap. */
     fun next(from: String): Episode? {
         val first = automaticSuccessor(videos, from) ?: return null

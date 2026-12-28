@@ -159,6 +159,7 @@ struct HomeCataloguePresentation {
     /// Keep the keyboard in display order without admitting filtered titles to the
     /// ordinary board or the hero's artwork and metadata lookups.
     func keyboardRails(expanded: String?, genreIDs: [String: [String]],
+                       boardLabel: (CoreBoardRow) -> String = { $0.title },
                        boardIDs: (CoreBoardRow) -> [String]) -> [(title: String, ids: [String])] {
         var rails: [(String, [String])] = []
         for group in groups {
@@ -167,7 +168,7 @@ struct HomeCataloguePresentation {
                     if let ids = genreIDs[id], !ids.isEmpty { rails.append((Self.genreRail(id), ids)) }
                 } else if let row = rows[id] {
                     let ids = boardIDs(row)
-                    if !ids.isEmpty { rails.append((row.title, ids)) }
+                    if !ids.isEmpty { rails.append((boardLabel(row), ids)) }
                 }
             }
         }

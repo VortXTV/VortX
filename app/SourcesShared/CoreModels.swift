@@ -1731,6 +1731,8 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
     let labelScope: LabelScope
     /// Specials can have their own warnings even when they are not numbered for automatic skipping.
     let advisoryScope: LabelScope
+    /// Additional provider aliases affect shuffle only, never labels, advisories or Next.
+    let shuffleVeto: Bool
 
     init(id: String, title: String?, released: String?, overview: String?, thumbnail: String?, season: Int?, episode: Int?) {
         self.id = id
@@ -1742,11 +1744,13 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
         self.episode = episode
         self.labelScope = .ordinary
         self.advisoryScope = .ordinary
+        self.shuffleVeto = false
     }
 
     private enum Field: String, CodingKey {
         case id, title, released, overview, thumbnail, season, episode, type, behaviorHints, contentAdvisories
         case metaId, seriesId, parentId, videoId, isReleased, isSpecial, special, isTrailer, partId, partNumber
+        case is_released, is_special, is_scheduled, part_id, part_number, partID, isPart, is_part, trailer
         case metaID, seriesID, parentID, videoID, titleId, titleID, episodeId, episodeID
         case meta_id, series_id, parent_id, video_id, title_id, episode_id, is_live, is_trailer, has_scheduled_videos
         case live, isLive, scheduled, isScheduled, hasScheduledVideos
@@ -1764,7 +1768,25 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
         let scope = try? Self.scope(row, id: id)
         labelScope = scope?.label ?? .refused
         advisoryScope = scope?.advisory ?? .refused
+        shuffleVeto = (try? Self.vetoesShuffle(row)) ?? true
         contentAdvisories = try? row.decodeIfPresent(Advisories.self, forKey: .contentAdvisories)
+    }
+
+    private static func vetoesShuffle(_ row: KeyedDecodingContainer<Field>) throws -> Bool {
+        var sources = [row]
+        if row.contains(.behaviorHints), try !row.decodeNil(forKey: .behaviorHints) {
+            sources.append(try row.nestedContainer(keyedBy: Field.self, forKey: .behaviorHints))
+        }
+        for source in sources {
+            if try source.decodeIfPresent(Bool.self, forKey: .is_released) == false { return true }
+            // Providers may also supply a trailer URL for an ordinary episode.
+            if (try? source.decode(Bool.self, forKey: .trailer)) == true { return true }
+            for field: Field in [.is_special, .is_scheduled, .part_id, .part_number, .partID, .isPart, .is_part] {
+                // Non-boolean part IDs or numbers also veto through the caller's fail-closed decode.
+                if try source.decodeIfPresent(Bool.self, forKey: field) == true { return true }
+            }
+        }
+        return false
     }
 
     private static func scope(_ row: KeyedDecodingContainer<Field>, id: String) throws

@@ -73,7 +73,7 @@ private val kitsuChartTitle = Regex("""kitsu:[1-9][0-9]{0,11}""")
 
 /** A provider ID may be opaque. An explicit title:season:episode must agree with the full
  * parent ID and both listed coordinates before its watch mark can reveal a score. */
-private fun Episode.matchesChartTitle(title: String): Boolean {
+internal fun Episode.matchesChartTitle(title: String): Boolean {
     if (title.isBlank() || id == title) return false
     val head = id.substringBeforeLast(':', "")
     val seasonPart = head.substringAfterLast(':')

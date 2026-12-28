@@ -54,7 +54,11 @@ struct HomeView: View {
               demand: core.homeCatalogueDemand)
     }
     private var visibleHomeRows: [CoreBoardRow] {
-        profiles.needsPicker || railPrefs.isHidden(.addonCatalogs) ? [] : cataloguePresentation.visibleRows(expanded: homeLayout.window.expanded)
+        // Stations use the filtered Live shelf. Bare catalogue IDs are never
+        // hero, recommendation, warm-up or keyboard candidates.
+        guard !profiles.needsPicker, !railPrefs.isHidden(.addonCatalogs) else { return [] }
+        return cataloguePresentation.visibleRows(expanded: homeLayout.window.expanded)
+            .filter { !LiveGuideChannel.isLinearType($0.type) }
     }
     @ObservedObject private var railPrefs = HomeRailPreferences.shared   // user's Home row order + hidden set (Continue Watching stays pinned first)
     private var showCollectionsHub: Bool { catalogPrefs.showCollectionsHome }
@@ -63,6 +67,7 @@ struct HomeView: View {
     @State private var traktContinueWatchingRevision = 0
     @State private var traktNextEpisodeTarget: TraktNextEpisodeHomeRoute?
     @State private var homeSurpriseRoute: HomeSurpriseRoute?
+    @State private var liveStation: LiveStationChoice?
     @State private var continueWatchingRequestID: UUID?
     @State private var resumeHoardTask: Task<Void, Never>?
     @AppStorage("stremiox.autoplayTrailers") private var autoplayTrailers = true
@@ -234,6 +239,7 @@ struct HomeView: View {
                             guard TraktNextEpisodeHomeRow.permitsOpening(offer) else { return }
                             traktNextEpisodeTarget = TraktNextEpisodeHomeRoute(offer: offer)
                         }
+                        LiveStationShelf(source: .home, active: isActive) { liveStation = $0 }
                         if let snapshot = homeWatchSnapshot, !watchHistory.recent.isEmpty {
                             recentlyWatchedRail(watchHistory.recent, snapshot: snapshot)
                         }
@@ -303,6 +309,10 @@ struct HomeView: View {
                 if let route = homeSurpriseRoute, !route.access.isNavigationCurrent(profiles: profiles, core: core) { homeSurpriseRoute = nil }
             }
             .onReceive(account.$credentialBoundaryGeneration) { _ in homeSurpriseRoute = nil }
+            .liveTVProfileBinding()
+            .navigationDestination(item: $liveStation) { choice in
+                LiveChannelPage(choice: choice, title: choice.channel.guideName)
+            }
             .navigationDestination(item: $homeSurpriseRoute) { route in
                 HomeSurpriseDestination(route: route)
             }
@@ -591,7 +601,8 @@ struct HomeView: View {
     private var canSeedHero: Bool { engineOpen && scenePhase == .active && !profiles.needsPicker }
 
     private var localHeroHistory: [CoreCWItem] {
-        core.usesNativeProfileState || profiles.activeUsesEngineHistory ? core.continueWatching : profiles.cwItems
+        let history = core.usesNativeProfileState || profiles.activeUsesEngineHistory ? core.continueWatching : profiles.cwItems
+        return history.filter { !LiveGuideChannel.isLinearType($0.type) }
     }
 
     /// The first item can predate its profile grant. Retry with the current viewer's data
@@ -829,7 +840,16 @@ struct HomeView: View {
         let cards = history.visible(row.items)
         Group {
             if !cards.isEmpty || row.pageFailed {
-                if catalogPrefs.homeLayout == .wall {
+                if LiveGuideChannel.isLinearType(row.type) {
+                    LiveStationShelf(source: .provider(row.id), active: isActive,
+                                     loadMore: { core.loadBoardRowNextPage(row) }) { liveStation = $0 }
+                    if row.pageFailed {
+                        Button { core.loadBoardRowNextPage(row, retry: true) } label: {
+                            Label("Retry", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: false))
+                    }
+                } else if catalogPrefs.homeLayout == .wall {
                     CoreCatalogWallSection(row: row, focusModel: focusModel, cards: cards, watchHistory: history)
                 } else {
                     CoreCatalogRowView(row: row, focusModel: focusModel, cards: cards, watchHistory: history)

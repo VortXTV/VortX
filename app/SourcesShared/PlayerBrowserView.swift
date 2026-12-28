@@ -70,6 +70,11 @@ struct PlayerBrowserView: View {
             .frame(width: frame.size.width, height: frame.size.height)
         }
         .foregroundStyle(.white)
+        .sheet(item: Binding(get: { menu?.shuffleRequest }, set: { value in
+            if menu?.id == snapshot.id { menu?.shuffleRequest = value }
+        })) { request in
+            PlayerShuffleSheet(request: request, menu: $menu, activate: activate)
+        }
         .onReceive(CoreBridge.shared.$nativePlaylistChangeRevision.dropFirst()) { revision in
             // This also fires for unrelated preference edits. Only a saved row owns a revision.
             if menu?.id == snapshot.id, let proof = menu?.savedOrderProof,
@@ -97,6 +102,7 @@ struct PlayerBrowserView: View {
         .task(id: ScoreRequest(id: snapshot.id, season: snapshot.policy.activeSeason)) { await loadScores(snapshot) }
         #if !os(tvOS)
         .onValueChange(of: snapshot.id) { _ in alignInputFocus(relatedOnly: false) }
+        .onValueChange(of: snapshot.policy.navigationRevision) { _ in alignInputFocus(relatedOnly: false) }
         .onValueChange(of: snapshot.recommendationRevision) { _ in alignInputFocus(relatedOnly: true) }
         .onValueChange(of: keyboard) { focus($0, in: snapshot) }
         .onValueChange(of: assistive) { focus($0, in: snapshot) }
@@ -196,7 +202,7 @@ struct PlayerBrowserView: View {
                                                 revision: snapshot.policy.navigationRevision)) { old, next in
                     // A season jump changes focus and the episode anchor together. Dispatch
                     // only one scroll per axis, and leave already-visible rows in place.
-                    let jump = old.revision != next.revision
+                    let jump = old.revision != next.revision && next.value != .navigator
                     let row = jump ? Row.episodes : next.value
                     guard let row, jump || snapshot.remote || keyboardIsActive else { return }
                     withAnimation(scrollAnimation) {
@@ -226,6 +232,7 @@ struct PlayerBrowserView: View {
 
     private func episodeFinder(_ snapshot: PlayerBrowseMenu) -> some View {
         EpisodeNavigationControls(navigation: snapshot.policy.navigation, sections: snapshot.policy.sections,
+                                  showSort: true, canRank: snapshot.policy.canRank,
                                   begin: { focus(nil, in: snapshot) }) { next in
             guard menu?.id == snapshot.id, menu?.isCurrent == true,
                   menu?.policy.seasonJump == snapshot.policy.seasonJump,
@@ -266,8 +273,25 @@ struct PlayerBrowserView: View {
         // Allow Next to lead the row even when it's the last episode.
         let trailing = max(inset(snapshot), viewport - inset(snapshot) - layout.width)
         return VStack(alignment: .leading, spacing: 8) {
-            Text(verbatim: heading).font(.headline).vortxGlassInk().accessibilityAddTraits(.isHeader)
-                .padding(.horizontal, inset(snapshot))
+            HStack {
+                Text(verbatim: heading).font(.headline).vortxGlassInk().accessibilityAddTraits(.isHeader)
+                #if !os(tvOS)
+                if row == .episodes, snapshot.allowsShuffle, snapshot.policy.canNavigate {
+                    Spacer()
+                    Button {
+                        guard menu?.id == snapshot.id,
+                              menu?.policy.navigationRevision == snapshot.policy.navigationRevision else { return }
+                        menu?.beginShuffle()
+                    } label: {
+                        Label("Random episode", systemImage: "shuffle").font(.subheadline.bold()).frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .vortxGlassInk()
+                    .accessibilityIdentifier("player.episode.shuffle")
+                }
+                #endif
+            }
+            .padding(.horizontal, inset(snapshot))
             ScrollViewReader { horizontal in
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: snapshot.remote ? 22 : 14) {
@@ -382,7 +406,7 @@ struct PlayerBrowserView: View {
         guard active(snapshot.id), menu?.policy.activeSeason == season else { return }
         let scores = await TMDBClient.seasonEpisodeScores(metaID: key, season: season)
         guard active(snapshot.id), menu?.policy.activeSeason == season else { return }
-        menu?.ratings[season] = scores.compactMapValues(\.headline)
+        menu?.policy.installRatings(scores.compactMapValues(\.headline), season: season)
     }
 
     private func loadTitles(_ snapshot: PlayerBrowseMenu) async {
@@ -428,6 +452,95 @@ struct PlayerBrowserView: View {
                                     current: @escaping @MainActor @Sendable () -> Bool) async -> [MetaPreview] {
         guard let imdb, current() else { return [] }
         return await AddonClient.tmdbSimilar(type: type, imdbID: imdb, current: current)
+    }
+}
+
+/// The preview has no playback privilege. Even a delayed Play must still match this drawer,
+/// viewer, inventory, exact ticket and the player's current episode and source generations.
+private struct PlayerShuffleSheet: View {
+    let request: PlayerBrowseMenu.ShuffleRequest
+    @Binding var menu: PlayerBrowseMenu?
+    let activate: (UUID, PlayerBrowsePolicy.Cell) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var session = RandomPickPolicy.Session()
+    @State private var admission: EpisodeShuffleAdmission?
+    @State private var unavailable = false
+
+    private var current: PlayerBrowseMenu? {
+        guard let menu, menu.id == request.drawer, menu.shuffleRequest?.id == request.id, menu.isCurrent,
+              menu.policy.navigationRevision == request.revision, menu.policy.activeSeason == request.season,
+              menu.allowsShuffle else { return nil }
+        return menu
+    }
+
+    private func draw(_ option: RandomPickPolicy.Shuffle, replacing ticket: RandomPickPolicy.Ticket? = nil) {
+        guard session.ticket == ticket else { return }
+        guard let current, let catalog = current.catalog,
+              let scope = EpisodeShuffleAdmission(choice: option, meta: catalog, core: .shared, profiles: .shared,
+                                                  inPlayer: true) else { unavailable = true; return }
+        let now = Date()
+        let eligible = scope.candidates(core: .shared, profiles: .shared).filter {
+            current.policy.canShuffle(id: $0.id, season: $0.season, number: $0.episode, now: now)
+        }
+        var generator = SystemRandomNumberGenerator()
+        admission = scope
+        unavailable = session.selectEpisode(eligible, type: catalog.type, options: option, currentID: current.policy.current,
+            profileID: ProfileStore.shared.activeID, scope: request.id.uuidString, using: &generator) == nil
+    }
+
+    private func play(_ ticket: RandomPickPolicy.Ticket) {
+        guard session.ticket == ticket else { return }
+        guard let current, let admission, let catalog = current.catalog,
+              let video = admission.candidates(core: .shared, profiles: .shared).first(where: {
+                  $0.id == ticket.record.identity.id
+              }), session.accepts(ticket, profileID: ProfileStore.shared.activeID, scope: request.id.uuidString,
+                                  ownerIsCurrent: current.isCurrent,
+                                  currentRecord: RandomPickPolicy.episodeRecord(video, type: catalog.type)),
+              let cell = menu?.policy.confirmShuffle(id: video.id, season: video.season, number: video.episode,
+                                                     now: Date()) else {
+            session.clear()
+            unavailable = true
+            return
+        }
+        session.clear()
+        menu?.shuffleRequest = nil
+        activate(request.drawer, cell)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Space.md) {
+                Label("Random episode", systemImage: "shuffle").font(Theme.Typography.screenTitle)
+                if let ticket = session.ticket, let option = admission?.choice {
+                    Text(verbatim: ticket.record.subtitle).font(Theme.Typography.screenTitle)
+                    Text(verbatim: option.label).foregroundStyle(Theme.Palette.textSecondary)
+                    Button { draw(option, replacing: ticket) } label: {
+                        Label("Pick again", systemImage: "shuffle")
+                    }
+                    .buttonStyle(ChipButtonStyle())
+                    Button { play(ticket) } label: {
+                        Label("Play", systemImage: "play.fill")
+                    }
+                    .buttonStyle(PrimaryActionStyle())
+                    Button("Change options") { session.clear(); admission = nil }.buttonStyle(ChipButtonStyle())
+                } else {
+                    let options = EpisodeShuffleButton.choices(season: request.season)
+                    ForEach(options.indices, id: \.self) { index in
+                        let option = options[index]
+                        Button(option.label) { draw(option) }.buttonStyle(ChipButtonStyle())
+                    }
+                    Text("Skip the current episode, specials, upcoming and hidden episodes. Avoid repeats also skips watched episodes.")
+                        .foregroundStyle(Theme.Palette.textSecondary)
+                }
+                Text("Play may update your watch history. For private playback, open a direct source’s menu from the series page.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                Button("Cancel", role: .cancel) { dismiss() }.buttonStyle(ChipButtonStyle())
+            }
+            .padding(Theme.Space.lg)
+            .frame(maxWidth: 640, alignment: .leading)
+        }
+        .vortxDialogSurface()
+        .episodeShuffleNotice($unavailable)
     }
 }
 

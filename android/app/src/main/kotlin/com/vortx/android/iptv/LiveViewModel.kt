@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.vortx.android.data.AddonManagementSnapshot
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.data.HomeUpdate
 import com.vortx.android.model.MetaItem
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.model.Catalog
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 
 /// Live TV: the Android twin of Apple's `iOSLiveView` / tvOS `LiveView`. It renders the engine board's
 /// live-TV / channel / events catalogs (the ones an installed IPTV / live add-on exposes -- including
@@ -40,6 +42,7 @@ import kotlinx.coroutines.launch
 class LiveViewModel internal constructor(
     private val repo: CatalogRepository,
     private val scopeOverride: CoroutineScope? = null,
+    internal val searchProjection: Boolean = false,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow<UiState<List<Catalog>>>(UiState.Loading)
@@ -50,6 +53,8 @@ class LiveViewModel internal constructor(
     // StateFlow can coalesce equal row lists across a viewer change. Observe their publisher separately.
     private val publisher = MutableStateFlow<ContinueWatchingOwner?>(null)
     internal val boardOwner = publisher.asStateFlow()
+
+    internal fun ownsGuide(source: CatalogRepository) = repo === source && scope.isActive
 
     internal fun isCurrentBoard(
         expected: UiState<List<Catalog>>, owner: ContinueWatchingOwner?, profileId: String,
@@ -67,7 +72,10 @@ class LiveViewModel internal constructor(
             it.id == item.id && it.type == item.type.id && (key == null || it.key == key)
         } ?: return null
         val onBoard = { boardOwner.value == owner && state.value === board && PlaybackOwnerEpoch.isCurrent(epoch) }
-        val station = LiveStationSelection(owner, channel, onBoard = onBoard)
+        // Search can exclude other installations with the same ID. Its reduced inventory
+        // cannot prove an unqualified key is unique or widen the provider set.
+        val station = LiveStationSelection(owner, if (searchProjection) channel.copy(legacyAllowed = false) else channel,
+            onBoard = onBoard)
         if (board.data.none { row -> station.belongsTo(row) && row.items.any { it === item } } ||
             repo.continueWatchingOwner() != owner || !onBoard()) return null
         return LiveChannelVisit(this, owner, generation, item, board, station) {
@@ -129,7 +137,25 @@ class LiveViewModel internal constructor(
         return admitted?.singleOrNull()?.items?.singleOrNull() == item && visit.current()
     }
 
+    /** The search surface already observes a per-installation, viewer-admitted Home feed.
+     * Reuse it without widening the board or asking an excluded source for anything. */
+    internal fun publishSearch(update: HomeUpdate?) {
+        check(searchProjection)
+        val rows = update?.rows.orEmpty().filter(::isLiveRow)
+        val owner = update?.owner?.takeIf { rows.isNotEmpty() && it.profileId == update.profileId }
+        if (publisher.value != owner) {
+            publisher.value = null
+            _state.value = UiState.Loading
+        }
+        _state.value = if (owner == null) UiState.Loading else UiState.Success(rows)
+        publisher.value = owner
+    }
+
     init {
+        if (!searchProjection) observeLive()
+    }
+
+    private fun observeLive() {
         load()
         // Re-widen the board whenever the installed add-on set (or sign-in identity) changes, mirroring
         // Apple LiveView's `onChange(of: core.addons.count) { core.ensureLiveCatalogsLoaded() }`: an
@@ -143,6 +169,7 @@ class LiveViewModel internal constructor(
     }
 
     fun load() {
+        if (searchProjection) return
         collectJob?.cancel()
         publisher.value = null
         _state.value = UiState.Loading

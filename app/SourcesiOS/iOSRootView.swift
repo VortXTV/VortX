@@ -1411,7 +1411,11 @@ struct iOSHomeView: View {
               demand: core.homeCatalogueDemand)
     }
     private var visibleHomeRows: [CoreBoardRow] {
-        profiles.needsPicker || railPrefs.isHidden(.addonCatalogs) ? [] : cataloguePresentation.visibleRows(expanded: homeLayout.window.expanded)
+        // Stations use the filtered Live shelf. Bare catalogue IDs are never
+        // hero, recommendation, warm-up or keyboard candidates.
+        guard !profiles.needsPicker, !railPrefs.isHidden(.addonCatalogs) else { return [] }
+        return cataloguePresentation.visibleRows(expanded: homeLayout.window.expanded)
+            .filter { !LiveGuideChannel.isLinearType($0.type) }
     }
     @ObservedObject private var railPrefs = HomeRailPreferences.shared   // user's Home row order + hidden set (Continue Watching stays pinned first)
     @ObservedObject private var homeCatalogPrefs = CatalogPreferences.shared
@@ -1450,6 +1454,7 @@ struct iOSHomeView: View {
     /// of focus stability before cross-fading the billboard (otherwise the hero flickers every 0.3-0.5s).
     @State private var macFocusDebounceTask: Task<Void, Never>?
     @State private var macReleaseIDs: [String] = []
+    @State private var macStationIDs: [String: [String]] = [:]
     #endif
 
     /// All Home rail items in display order (Continue Watching first, then catalog rows), as
@@ -1590,6 +1595,9 @@ struct iOSHomeView: View {
         for group in HomeContinueSection.sections(items: continueWatchingItems, split: homeLayout.layout.watching.split) {
             rails.append((group.title, group.items.map(\.id)))
         }
+        if let ids = macStationIDs[LiveStationKeyboard.pinned], !ids.isEmpty {
+            rails.append((LiveStationKeyboard.pinned, ids))
+        }
         if !watchHistory.recent.isEmpty {
             rails.append((String(localized: "Recently Watched"), watchHistory.recent.map(\.homeFocusID)))
         }
@@ -1617,7 +1625,12 @@ struct iOSHomeView: View {
                 }
                 if !profiles.needsPicker {
                     rails += cataloguePresentation.keyboardRails(expanded: homeLayout.window.expanded,
-                        genreIDs: macGenreIDs) { row in
+                        genreIDs: macGenreIDs, boardLabel: { row in
+                            LiveGuideChannel.isLinearType(row.type) ? LiveStationKeyboard.provider(row.id) : row.title
+                        }) { row in
+                            if LiveGuideChannel.isLinearType(row.type) {
+                                return macStationIDs[LiveStationKeyboard.provider(row.id)] ?? []
+                            }
                             let cards = LiveTypes.contains(row.type) ? row.items : watchHistory.visible(row.items)
                             return cards.map(\.id)
                         }
@@ -1703,7 +1716,7 @@ struct iOSHomeView: View {
         let metaByID = Dictionary(visibleHomeRows.flatMap { $0.items }.map { ($0.id, $0) },
                                   uniquingKeysWith: { first, _ in first })
         // Overlay profiles seed from their own watch overlay, never the account's CW.
-        let cwSource = localContinueWatchingItems
+        let cwSource = localContinueWatchingItems.filter { !LiveGuideChannel.isLinearType($0.type) }
         var items: [FeaturedHeroItem] = cwSource.prefix(3).map { cw in
             if let meta = metaByID[cw.id] { return FeaturedHeroItem.from(meta: meta) }
             return FeaturedHeroItem.from(cw: cw)
@@ -1885,6 +1898,7 @@ struct iOSHomeView: View {
                         guard TraktNextEpisodeHomeRow.permitsOpening(offer) else { return }
                         path.append(TraktNextEpisodeHomeRoute(offer: offer))
                     }
+                    LiveStationShelf(source: .home, active: isActive) { path.append($0) }
                     if let snapshot = homeWatchSnapshot, !watchHistory.recent.isEmpty {
                         recentlyWatchedRail(watchHistory.recent, snapshot: snapshot)
                     }
@@ -1939,6 +1953,10 @@ struct iOSHomeView: View {
                 advanceMacFocus($0)
             }
             .environment(\.homeReleaseFocus, $macFocus)
+            .onPreferenceChange(LiveStationKeyboard.self) { ids in
+                macStationIDs = ids
+                if isActive { restoreWatchingFocus() }
+            }
             .onPreferenceChange(HomeReleaseKeyboard.self) { ids in
                 macReleaseIDs = ids
                 if isActive { restoreWatchingFocus() }
@@ -2030,6 +2048,10 @@ struct iOSHomeView: View {
                 if let route = homeSurpriseRoute, !route.access.isNavigationCurrent(profiles: profiles, core: core) { homeSurpriseRoute = nil }
             }
             .onReceive(account.$credentialBoundaryGeneration) { _ in homeSurpriseRoute = nil }
+            .liveTVProfileBinding()
+            .navigationDestination(for: LiveStationChoice.self) { choice in
+                LiveChannelPage(choice: choice, title: choice.channel.guideName)
+            }
             .navigationDestination(isPresented: homeSurprisePresented) {
                 if let route = homeSurpriseRoute {
                     HomeSurpriseDestination(route: route).id(route.id)
@@ -2661,7 +2683,15 @@ struct iOSHomeView: View {
         }) { row in
             let history = LiveTypes.contains(row.type) ? HomeWatchHistory() : watchHistory
             let cards = history.visible(row.items)
-            if !cards.isEmpty {
+            if LiveGuideChannel.isLinearType(row.type) {
+                LiveStationShelf(source: .provider(row.id), active: isActive,
+                                 loadMore: { core.loadBoardRowNextPage(row) }) { path.append($0) }
+                    .onAppear {
+                        if !cataloguePresentation.customised, row.id == core.boardRows.last?.id {
+                            core.loadBoardNextPage()
+                        }
+                    }
+            } else if !cards.isEmpty {
                 homeRail(PosterRail(title: row.title,
                                     items: cards.map {
                                         RailItem(id: $0.id, type: $0.type, name: $0.name,
@@ -4569,7 +4599,6 @@ private struct SearchViewerObserver: ViewModifier {
 /// owner fencing; only its accepted result publisher can rebuild the card projection.
 @MainActor
 final class AppleSearchPresentation: ObservableObject {
-    static let shared = AppleSearchPresentation()
     @Published private(set) var results = AppleSearchResultProjection([])
     @Published private(set) var isLoading = false
     @Published private(set) var suggestionTitles: [String] = []
@@ -4633,6 +4662,14 @@ final class AppleSearchPresentation: ObservableObject {
     }
 }
 
+private extension AppleSearchPresentation {
+    // Station cards need the exact provider. Keep unbound IDs out of both generic
+    // result grids at their shared publication edge, before converting any cards.
+    static let shared = AppleSearchPresentation { items in
+        AppleSearchResultProjection(items.filter { !LiveGuideChannel.isLinearType($0.type) })
+    }
+}
+
 /// Search across every installed add-on, on the engine (debounced). Mirrors the tvOS `SearchView`:
 /// results are grouped into Movies / Series / Other rail sections (#16) rather than one flat grid, a
 /// "Play a link or magnet" entry sits at the top (the touch/Mac `OpenLinkView`), inline suggestions
@@ -4649,6 +4686,7 @@ struct iOSSearchView: View {
     @EnvironmentObject private var profiles: ProfileStore   // per-profile recent searches (#90, ported from tvOS)
     @State private var query = ""
     @State private var submittedSuggestion: String?
+    @State private var stationMatches: String?
     #if os(iOS)
     @FocusState private var searchFocused: Bool
     #elseif os(macOS)
@@ -4691,6 +4729,10 @@ struct iOSSearchView: View {
             }
             // Re-tapping the active Search tab scrolls back to the top.
             .scrollToTopOnBump(TabScrollKeys.search)
+            .liveTVProfileBinding()
+            .navigationDestination(for: LiveStationChoice.self) { choice in
+                LiveChannelPage(choice: choice, title: choice.channel.guideName)
+            }
             .disablePosterTrailers(!isActive || !path.isEmpty || showOpenLink || pendingLaunch != nil || pastedPlayer != nil)
             #if os(iOS)
             // Own the field's position instead of letting searchable place it in an OS bottom
@@ -4922,6 +4964,12 @@ struct iOSSearchView: View {
     /// line. Gating at ≥2 chars stops a single-char query showing a misleading "No results".
     @ViewBuilder private var results: some View {
         let owner = recentSearches.viewer, term = query
+        if hasSearchQuery && !searchDebouncePending {
+            LiveStationShelf(source: .search(term), active: isActive, matched: { stationMatches = $0 ? term : nil }) {
+                path.append($0)
+            }
+            .id(term)
+        }
         if hasSearchQuery { CinemaSearchCollections(query: query) { path.append($0) } }
         if hasSearchQuery {
             CinemaPeopleResults(query: query) { person in
@@ -4932,7 +4980,7 @@ struct iOSSearchView: View {
         if !hasSearchQuery {
             ContentUnavailableViewCompat(title: "Search", systemImage: "magnifyingglass",
                 message: "Search across everything your add-ons cover.").frame(minHeight: 360)
-        } else if searchPresentation.results.isEmpty {
+        } else if searchPresentation.results.isEmpty && stationMatches != query {
             let unavailable = core.searchPages(for: query).contains(where: \.retry)
             ContentUnavailableViewCompat(
                 title: isWaitingForCurrentQuery ? "Searching…" : (unavailable ? "Search incomplete" : "No results"),
@@ -5074,6 +5122,7 @@ struct iOSDiscoverView: View {
     @State private var searchQuery = ""
     @FocusState private var controllerSearchFocused: Bool
     @State private var submittedSuggestion: String?
+    @State private var stationMatches: String?
     @State private var searchTask: Task<Void, Never>?
     @State private var searchDebouncePending = false
     @StateObject private var searchPresentation = AppleSearchPresentation.shared
@@ -5178,6 +5227,10 @@ struct iOSDiscoverView: View {
             .background(Theme.Palette.canvas.ignoresSafeArea())
             .stremioWordmarkTitle(String(localized: "Discover"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .modifier(DiscoverDrawDestination(draws: draws))
+            .liveTVProfileBinding()
+            .navigationDestination(for: LiveStationChoice.self) { choice in
+                LiveChannelPage(choice: choice, title: choice.channel.guideName)
+            }
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
                 // Cinemeta meta is nil for a new/unreleased title.
@@ -5342,8 +5395,15 @@ struct iOSDiscoverView: View {
     /// Grouped Movies / Series / Other rails for the merged-mode query, reusing the same engine results +
     /// rail layout as iOSSearchView so behavior is identical whether search lives in its own tab or here.
     @ViewBuilder private var mergedSearchResults: some View {
+        let term = searchQuery
+        if !searchDebouncePending {
+            LiveStationShelf(source: .search(term), active: isActive, matched: { stationMatches = $0 ? term : nil }) {
+                path.append($0)
+            }
+            .id(term)
+        }
         CinemaSearchCollections(query: searchQuery) { path.append($0) }
-        if searchPresentation.results.isEmpty {
+        if searchPresentation.results.isEmpty && stationMatches != term {
             let waiting = searchDebouncePending || searchPresentation.isLoading
             let unavailable = core.searchPages(for: searchQuery).contains(where: \.retry)
             ContentUnavailableViewCompat(

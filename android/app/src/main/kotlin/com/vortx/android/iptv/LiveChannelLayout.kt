@@ -12,10 +12,15 @@ internal data class LiveChannelLayout(
     val knownGroups: Set<String>? = null,
     val groupOrder: List<String> = emptyList(),
     val channelOrder: Map<String, List<String>> = emptyMap(),
+    val channelNames: Map<String, String> = emptyMap(),
+    val groupNames: Map<String, String> = emptyMap(),
+    val stationNumbers: Map<String, Int> = emptyMap(),
+    val prefix: String? = null,
+    val customGroups: List<LiveCustomGroup> = emptyList(),
 ) {
     val filtersVisibility get() = hiddenGroups.isNotEmpty() || hiddenChannels.isNotEmpty() || knownGroups != null
 
-    fun groupHidden(id: String) = id in hiddenGroups || (knownGroups != null && id !in knownGroups)
+    fun groupHidden(id: String) = id in hiddenGroups || (knownGroups != null && id !in knownGroups && customGroups.none { it.id == id })
 
     fun hideNew(enabled: Boolean, groups: List<Rail>): LiveChannelLayout {
         if (enabled == (knownGroups != null)) return this
@@ -52,38 +57,76 @@ internal data class LiveChannelLayout(
         else copy(channelOrder = channelOrder + (groupId to moved))
     }
 
-    /** Only digests are admitted, in keys as well as values. Reset removes the entire slot. */
+    private fun validate() {
+        require(prefix == null || validStationLabel(prefix))
+        require(customGroups.size <= MAX_STATION_GROUPS)
+        require(customGroups.sumOf { it.members.size.toLong() } <= MAX_STATION_MEMBERS)
+        val ids = customGroups.mapTo(mutableSetOf()) { stationDigest(it.id) }
+        require(ids.size == customGroups.size)
+        for (group in customGroups) {
+            require(group.follow == null || group.members.isEmpty() && stationDigest(group.follow) !in ids)
+            require(group.members.distinct().size == group.members.size)
+        }
+        for (names in listOf(channelNames.values, groupNames.values + customGroups.map { it.title })) {
+            require(names.all(::validStationLabel) && names.map(::stationLabelKey).distinct().size == names.size)
+        }
+        require(stationNumbers.values.all { it in 1..9999 } && stationNumbers.values.toSet().size == stationNumbers.size)
+    }
+
+    /** Only user-entered display text and digests are persisted. Provider labels remain on the board. */
     fun encode(): String? {
         if (this == LiveChannelLayout()) return null
-        fun array(ids: Collection<String>) = JSONArray().also { result -> ids.forEach { result.put(checked(it)) } }
-        val orders = JSONObject()
-        channelOrder.forEach { (group, order) -> orders.put(checked(group), array(order)) }
-        return JSONObject().put("version", 1)
-            .put("groups", array(hiddenGroups)).put("channels", array(hiddenChannels))
-            .put("known", knownGroups?.let(::array)).put("order", array(groupOrder)).put("within", orders)
+        validate()
+        fun fields(values: Map<String, *>) = JSONObject().also { result ->
+            values.forEach { (key, value) -> result.put(stationDigest(key), value) }
+        }
+        val custom = JSONArray()
+        customGroups.forEach { group ->
+            custom.put(JSONObject().put("id", group.id).put("title", group.title)
+                .put("follow", group.follow).put("members", stationIds(group.members)))
+        }
+        return JSONObject().put("version", 2)
+            .put("groups", stationIds(hiddenGroups)).put("channels", stationIds(hiddenChannels))
+            .put("known", knownGroups?.let(::stationIds)).put("order", stationIds(groupOrder))
+            .put("within", fields(channelOrder.mapValues { stationIds(it.value) }))
+            .put("names", fields(channelNames)).put("titles", fields(groupNames)).put("numbers", fields(stationNumbers))
+            .put("prefix", prefix).put("custom", custom)
             .toString().also { require(it.length <= MAX_LENGTH) }
     }
 
     companion object {
         private const val MAX_LENGTH = 4_000_000
-        private fun checked(id: String) = id.also {
-            require(it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' })
-        }
 
         fun decode(text: String?): LiveChannelLayout? {
             if (text == null) return LiveChannelLayout()
             if (text.length > MAX_LENGTH) return null
             return try {
-                fun ids(array: JSONArray) = List(array.length()) { checked(array.getString(it)) }
                 val saved = JSONObject(text)
-                if (saved.optInt("version") != 1) return null
-                val orders = saved.getJSONObject("within")
-                LiveChannelLayout(
-                    ids(saved.getJSONArray("groups")).toSet(), ids(saved.getJSONArray("channels")).toSet(),
-                    if (saved.has("known")) ids(saved.getJSONArray("known")).toSet() else null,
-                    ids(saved.getJSONArray("order")),
-                    orders.keys().asSequence().associate { checked(it) to ids(orders.getJSONArray(it)) },
+                val version = saved.opt("version")
+                if (version != 1 && version != 2) return null
+                fun <T> fields(key: String, read: (JSONObject, String) -> T): Map<String, T> {
+                    val values = saved.getJSONObject(key)
+                    return values.keys().asSequence().associate { stationDigest(it) to read(values, it) }
+                }
+                val layout = LiveChannelLayout(
+                    stationIds(saved.getJSONArray("groups")).toSet(), stationIds(saved.getJSONArray("channels")).toSet(),
+                    if (saved.has("known")) stationIds(saved.getJSONArray("known")).toSet() else null,
+                    stationIds(saved.getJSONArray("order")), fields("within") { obj, id -> stationIds(obj.getJSONArray(id)) },
                 )
+                if (version == 1) return layout
+                val custom = saved.getJSONArray("custom")
+                require(custom.length() <= MAX_STATION_GROUPS)
+                layout.copy(
+                    channelNames = fields("names") { obj, id -> obj.getString(id) },
+                    groupNames = fields("titles") { obj, id -> obj.getString(id) },
+                    stationNumbers = fields("numbers") { obj, id -> requireNotNull(obj.opt(id) as? Int) },
+                    prefix = if (saved.has("prefix")) saved.getString("prefix") else null,
+                    customGroups = List(custom.length()) { index ->
+                        val row = custom.getJSONObject(index)
+                        LiveCustomGroup(row.getString("id"), row.getString("title"),
+                            if (row.has("follow")) row.getString("follow") else null, stationIds(row.getJSONArray("members")))
+                    },
+                ).also { it.validate() }
             } catch (_: JSONException) {
                 null
             } catch (_: IllegalArgumentException) {
@@ -93,17 +136,21 @@ internal data class LiveChannelLayout(
     }
 }
 
-/** Keep other providers in their original slots, including unidentifiable rows which cannot be edited. */
+/** Preserve interleaved provider slots. Any additional local rows follow the source’s last slot. */
 internal fun arrangedLiveRows(
     original: List<Rail>, playlists: Map<String, List<Rail>>, layouts: Map<String, LiveChannelLayout>,
 ): List<Rail> {
-    val ordered = playlists.mapValues { (source, groups) -> (layouts[source]?.groups(groups) ?: groups).iterator() }
-    return original.mapNotNull { slot ->
-        val source = slot.source ?: return@mapNotNull slot
-        val group = ordered.getValue(source).next()
-        val layout = layouts[source] ?: return@mapNotNull group
-        if (layout.groupHidden(group.id)) return@mapNotNull null
-        val visible = layout.channels(group).filterNot { it.channel.stationKey in layout.hiddenChannels }
-        if (visible.isEmpty() && group.items.isNotEmpty()) null else group.copy(items = visible)
+    val ordered = playlists.mapValues { (source, groups) -> (layouts[source]?.projectedGroups(groups) ?: groups).iterator() }
+    return buildList {
+        for (slot in original) {
+            val source = slot.source
+            if (source == null) {
+                add(slot)
+                continue
+            }
+            val rows = ordered.getValue(source)
+            rows.next()?.let(::add)
+            if (slot === playlists.getValue(source).last()) while (rows.hasNext()) rows.next()?.let(::add)
+        }
     }
 }

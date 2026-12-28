@@ -7647,7 +7647,9 @@ extension CoreBridge {
         }
 
         func interleaved<T>(from items: [T], typeAt: KeyPath<T, String>, nameAt: KeyPath<T, String>) -> [String] {
-            let filtered = items.filter { keep($0[keyPath: nameAt]) }
+            // Station discovery uses the visible, provider-bound local row.
+            // Never send a private station alias back as a suggested query.
+            let filtered = items.filter { !LiveGuideChannel.isLinearType($0[keyPath: typeAt]) && keep($0[keyPath: nameAt]) }
             let movies = filtered.filter { $0[keyPath: typeAt] == "movie" }
             let series = filtered.filter { $0[keyPath: typeAt] == "series" }
             let other  = filtered.filter { $0[keyPath: typeAt] != "movie" && $0[keyPath: typeAt] != "series" }
@@ -7659,7 +7661,7 @@ extension CoreBridge {
             return mixed + other.map { $0[keyPath: nameAt] }
         }
 
-        let watching     = continueWatching.map(\.name).filter { keep($0) }
+        let watching     = continueWatching.filter { !LiveGuideChannel.isLinearType($0.type) }.map(\.name).filter { keep($0) }
         let engineMixed  = interleaved(from: searchSuggestions, typeAt: \.type, nameAt: \.name)
         let resultsMixed = interleaved(from: searchResults,     typeAt: \.type, nameAt: \.name)
         // Home remains unchanged. Its cached titles are suggestions only for the
@@ -7677,8 +7679,8 @@ extension CoreBridge {
             }
         }
         let board = boardRows.flatMap { row -> [String] in
-            guard let choice = allowedRows[row.id] else { return [] }
-            return row.items.compactMap { choice.allows($0.type) && keep($0.name) ? $0.name : nil }
+            guard !LiveGuideChannel.isLinearType(row.type), let choice = allowedRows[row.id] else { return [] }
+            return row.items.compactMap { !LiveGuideChannel.isLinearType($0.type) && choice.allows($0.type) && keep($0.name) ? $0.name : nil }
         }
 
         return Array((watching + engineMixed + resultsMixed + board).prefix(10))

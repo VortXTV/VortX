@@ -14,11 +14,13 @@ enum VortXEdgeAuth { static func sign(_ request: inout URLRequest) {} }
 @MainActor
 private final class MemoryStorage: LiveTVStorage {
     var values: [String: Data] = [:]
+    var refuseWrites = false
     var wrongType: String?
     var reads = 0
     func data(forKey key: String) -> Data? { reads += 1; return values[key] }
     func containsValue(forKey key: String) -> Bool { values[key] != nil || wrongType == key }
     func setData(_ data: Data?, forKey key: String) {
+        if refuseWrites { return }
         if wrongType == key { wrongType = nil }
         values[key] = data
     }
@@ -32,6 +34,7 @@ enum LiveTVPreferencesTests {
         numbers()
         stationNumbers()
         channelLayout()
+        stationEdits()
         alternativeChannels()
         reminders()
         eventReminders()
@@ -264,6 +267,173 @@ enum LiveTVPreferencesTests {
               live.save(off, replacing: empty, for: sibling, current: { true }) &&
               live.save(empty, replacing: layout, for: fresh, current: { true }) &&
               live.layout(for: fresh, current: { true }) == empty && storage.values.count == 2 && live.isFavourite(first.key))
+    }
+
+    static func stationEdits() {
+        let first = channel("first-private-id", "UK | Original name")
+        let second = channel("second-private-id", "UK | News")
+        let third = LiveGuideChannel(id: "third-private-id", type: "tv", name: "Sport", logo: nil,
+                                     addonBase: "https://private.invalid", providerNumbers: [98])
+        let rail = "rail." + LiveGuideChannel.digest("private group")
+        var layout = LiveChannelLayout()
+        let old = try! JSONDecoder().decode(LiveChannelLayout.self, from: Data(
+            #"{"groupOrder":"playlist","channelOrder":"playlist","groupMoves":{},"channelMoves":{},"sequence":0,"hiddenGroups":[],"hiddenChannels":[]}"#.utf8))
+        check("pre-editor layouts keep their original shape and settings", old == layout)
+        check("names are bounded, trimmed and reject private addresses, controls and IDs",
+              LiveChannelLayout.label("  Family  ") == "Family" &&
+              ["", "   ", "raw\ntext", "https://a.invalid/a", "rtsp://secret", "x\u{202e}", "tv|first", first.key,
+               String(repeating: "a", count: 81)].allSatisfy { LiveChannelLayout.label($0) == nil })
+        layout.prefix = "uk |"
+        check("strip only a leading literal, preserve entire labels and non-matches",
+              layout.title(first.key, original: first.name) == "Original name" &&
+              layout.title(second.key, original: "UK |") == "UK |" &&
+              layout.title(first.key, original: "Not UK | HD") == "Not UK | HD")
+        layout.setName("Home news", for: first.key)
+        layout.setName("Top picks", for: rail)
+        layout.setNumber(504, for: first.key)
+        check("explicit names override an automatic prefix without changing provider labels",
+              layout.title(first.key, original: first.name) == "Home news" &&
+              layout.title(rail, original: "Original group") == "Top picks" && first.name == "UK | Original name")
+        let start = layout
+        layout.setHidden(true, keys: [first.key, second.key], groups: false)
+        layout.setHidden(true, keys: [first.key], groups: false)
+        check("batch hide is idempotent and undo restores the full prior edit",
+              layout.hidesChannel(first.key) && layout.hidesChannel(second.key) && !start.hidesChannel(second.key))
+        let limited = layout.withoutPersonalLabels
+        check("revoking edit access keeps hidden channels but removes all personal labels and numbers",
+              limited.hidesChannel(first.key) && limited.hidesChannel(second.key) && limited.prefix == nil &&
+              limited.explicit.isEmpty && limited.alias(rail) == nil && limited.alias(first.key) == nil)
+        layout = start
+        let storage = MemoryStorage(), viewer = UUID()
+        let prefs = LiveTVPreferences(storage: storage, profileID: viewer.uuidString)
+        let inventory = [first, second, third]
+        let reserve = prefs.numbering(for: inventory, binding: prefs.binding)
+        let partial = LiveChannelNumbers.lineup([second], explicit: [first.key: 1])
+        check("a missing manual station cannot silently assign its shortcut to another channel",
+              partial.byNumber[1] == nil && partial.byKey[second.key] != 1)
+        let moved = prefs.numbering(for: inventory, binding: prefs.binding, explicit: [first.key: 2, third.key: 504])
+        check("manual numbers displace automatic positions, keep the removed provider code vacant, and allow partial input",
+              moved.byNumber[2] == first && moved.byNumber[504] == third && moved.byNumber[98] == nil &&
+              moved.prefixes.contains(50) && moved.byKey.count == 3 && moved.byNumber.count == 3)
+        check("hidden numbers cannot preview or tune and resetting restores original reservations",
+              moved.restricted(to: [first, second]).byNumber[504] == nil &&
+              !moved.restricted(to: [first, second]).prefixes.contains(50) &&
+              prefs.numbering(for: inventory, binding: prefs.binding).byKey == reserve.byKey)
+        for invalid in [[first.key: 0], [first.key: 10000], [first.key: 98], [first.key: 1, second.key: 1]] {
+            let checked = LiveChannelNumbers.lineup(inventory, explicit: invalid)
+            check("conflicting or out-of-range numbers are not reassigned to any channel",
+                  checked.conflict && invalid.values.allSatisfy { checked.byNumber[$0] == nil } &&
+                  checked.byKey.count == 3 && checked.byNumber.count == 3)
+        }
+        let later = LiveChannelNumbers.lineup([second, third], explicit: [first.key: 98])
+        check("a new provider cannot claim the manual number of an unavailable station",
+              later.conflict && later.byNumber[98] == nil && later.byKey[third.key] != 98)
+        let previousClaims = LiveChannelNumbers.lineup([second, third], previous: [second.key: 98], explicit: [first.key: 98])
+        check("reserved and disputed manual numbers cannot return through earlier assignments",
+              previousClaims.byNumber[98] == nil && previousClaims.byKey[second.key] != 98)
+        let scope = LiveChannelLayout.Scope(binding: prefs.binding, viewer: viewer, owner: "owner-A",
+                                            playlist: LiveGuideChannel.digest(first.addonBase))
+        let original = LiveChannelLayout()
+        check("explicit names and numbers survive a local save",
+              prefs.save(layout, replacing: original, for: scope, current: { true }) &&
+              prefs.layout(for: scope, current: { true }) == layout)
+        storage.refuseWrites = true
+        let priorRevision = prefs.layoutRevision
+        check("failed playlist saves preserve the active editor and revision",
+              !prefs.save(original, replacing: layout, for: scope, current: { true }) &&
+              prefs.layoutRevision == priorRevision && prefs.layout(for: scope, current: { true }) == layout)
+        storage.refuseWrites = false
+        if let key = storage.values.keys.first(where: { $0.hasPrefix(LiveTVPreferences.layoutKey + ".") }) {
+            let bytes = storage.values[key]
+            for value in [Data("invalid".utf8), Data(repeating: 0, count: 900_001)] {
+                storage.values[key] = value
+                check("a damaged or oversized layout cannot fall back to revealing hidden stations",
+                      prefs.layout(for: scope, current: { true }) == nil &&
+                      !prefs.save(layout, replacing: original, for: scope, current: { true }))
+            }
+            storage.values[key] = nil
+            storage.wrongType = key
+            check("a non-data layout is also treated as unreadable", prefs.layout(for: scope, current: { true }) == nil)
+            let revision = prefs.layoutRevision
+            storage.refuseWrites = true
+            check("repair requires authority and cannot claim a refused write",
+                  prefs.needsRepair(scope, current: { true }) && !prefs.needsRepair(scope, current: { false }) &&
+                  !prefs.repair(scope, current: { false }) && !prefs.repair(scope, current: { true }) &&
+                  prefs.layoutRevision == revision)
+            storage.refuseWrites = false
+            check("explicit repair clears only the damaged layout and publishes its revision",
+                  prefs.repair(scope, current: { true }) && prefs.layoutRevision != revision &&
+                  prefs.layout(for: scope, current: { true }) == original && storage.wrongType == nil)
+            storage.values[key] = bytes
+            check("repair cannot erase a healthy layout after the dialog opened",
+                  !prefs.repair(scope, current: { true }) && storage.values[key] == bytes)
+        }
+        var bad = layout
+        bad.setName("https://a.invalid/token", for: first.key)
+        check("an invalid layout never overwrites a good one", !prefs.save(bad, replacing: layout, for: scope, current: { true }))
+        bad = layout
+        bad.setNumber(504, for: second.key)
+        check("even a malformed editor cannot save two identical numbers", !prefs.save(bad, replacing: layout, for: scope, current: { true }))
+        layout.setName(nil, for: first.key)
+        layout.setName(nil, for: rail)
+        layout.setNumber(nil, for: first.key)
+        layout.prefix = nil
+        check("restoring the last override removes its storage", layout == original &&
+              prefs.save(layout, replacing: start, for: scope, current: { true }))
+        let collectionScope = LiveChannelLayout.Scope(binding: prefs.binding, viewer: viewer, owner: "owner-A",
+                                                       playlist: LiveStationGroups.partition)
+        var groups = LiveStationGroups()
+        let chosen = LiveStationGroups.Group(name: "Household", members: [first.key, second.key])
+        let following = LiveStationGroups.Group(name: "Weekend", following: rail)
+        groups.items = [chosen, following]
+        groups.home = chosen.id
+        groups.favouriteOrder = [second.key, first.key]
+        check("empty, duplicate and malformed groups are rejected", !LiveStationGroups.Group(name: "Empty").valid &&
+              !LiveStationGroups.Group(name: "Both", following: rail, members: [first.key]).valid &&
+              !LiveStationGroups.Group(name: "Bad", members: [first.key, first.key]).valid &&
+              !LiveStationGroups.Group(name: "Bad", members: ["first-private-id"]).valid)
+        var duplicate = groups
+        duplicate.items.append(.init(name: "HOUSEHOLD", members: [third.key]))
+        check("case-folded duplicate group names are rejected", !duplicate.valid)
+        check("viewer-wide custom order, stable keys and home choice persist atomically",
+              prefs.saveGroups(groups, replacing: .init(), scope: collectionScope, current: { true }) &&
+              prefs.groups(for: collectionScope, current: { true }) == groups)
+        check("no raw provider, name, IDs or address enter these preferences",
+              storage.values.allSatisfy { key, data in
+                  let text = key + String(decoding: data, as: UTF8.self)
+                  return !["private-id", "private group", "Original name", "https", "owner-A"].contains(where: text.contains)
+              })
+        let other = LiveChannelLayout.Scope(binding: prefs.binding, viewer: viewer, owner: "owner-B",
+                                            playlist: LiveStationGroups.partition)
+        check("viewer-scoped records cannot be read after revocation or borrowed by another account",
+              prefs.groups(for: collectionScope, current: { false }) == nil &&
+              prefs.groups(for: other, current: { true }) == LiveStationGroups() &&
+              !prefs.saveGroups(.init(), replacing: .init(), scope: collectionScope, current: { true }))
+        storage.refuseWrites = true
+        check("failed writes are reported and cannot update live presentation",
+              !prefs.saveGroups(.init(), replacing: groups, scope: collectionScope, current: { true }) &&
+              prefs.groups(for: collectionScope, current: { true }) == groups)
+        storage.refuseWrites = false
+        if let key = storage.values.keys.first(where: { $0.hasSuffix(".groups") }) {
+            let bytes = storage.values[key]
+            for value in [Data("invalid".utf8), Data(repeating: 0, count: 700_001)] {
+                storage.values[key] = value
+                check("damaged groups stay unavailable and cannot be overwritten with an empty draft",
+                      prefs.groups(for: collectionScope, current: { true }) == nil &&
+                      !prefs.saveGroups(groups, replacing: .init(), scope: collectionScope, current: { true }))
+            }
+            check("repair of unreadable groups leaves unrelated values intact",
+                  prefs.repair(collectionScope, current: { true }) && storage.values[key] == nil &&
+                  prefs.groups(for: collectionScope, current: { true }) == .init() &&
+                  storage.values.keys.contains(where: { $0.hasPrefix(LiveTVPreferences.numbersKey + ".") }))
+            storage.values[key] = bytes
+            check("healthy groups cannot be cleared by a stale repair dialog",
+                  !prefs.repair(collectionScope, current: { true }) && storage.values[key] == bytes)
+        }
+        prefs.bind(profileID: UUID().uuidString)
+        check("a viewer switch revokes every pending group action",
+              prefs.groups(for: collectionScope, current: { true }) == nil &&
+              !prefs.saveGroups(.init(), replacing: groups, scope: collectionScope, current: { true }))
     }
 
     static func stationNumbers() {

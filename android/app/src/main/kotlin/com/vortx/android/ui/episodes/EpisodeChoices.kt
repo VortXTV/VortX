@@ -37,7 +37,6 @@ private class LastEpisodeVisit(var committed: EpisodeVisit? = null)
 
 private fun Phase?.allowsPersonalChoices() = this != Phase.CONNECTING && this != Phase.CONNECTED
 
-/** Read just this admitted viewer’s local book. An editor is retired with its exact roster and page. */
 @Composable
 internal fun rememberEpisodeChoices(
     vm: DetailViewModel? = null,
@@ -46,7 +45,31 @@ internal fun rememberEpisodeChoices(
     forPlayback: Boolean = false,
     playing: String? = null,
     onReadFailure: ((Boolean) -> Unit)? = null,
-): EpisodeChoices? {
+): EpisodeChoices? = rememberEpisodeChoiceSnapshot(vm, detail, room, forPlayback, playing, onReadFailure)?.choices
+
+/** A pending or unreadable book cannot be treated as permission to shuffle a hidden row. */
+internal class EpisodeChoiceSnapshot(
+    val choices: EpisodeChoices?,
+    val shuffleReady: Boolean,
+    val current: () -> Boolean,
+)
+
+/** Null means not authorized. Only a successful read can supply an empty exclusion set. */
+internal fun EpisodeChoiceSnapshot?.shuffleExclusionsOrNull(): Set<String>? {
+    if (this == null || !shuffleReady || !current()) return null
+    return choices?.index?.shuffleExclusions().orEmpty()
+}
+
+/** Read just this admitted viewer’s local book. An editor is retired with its exact roster and page. */
+@Composable
+internal fun rememberEpisodeChoiceSnapshot(
+    vm: DetailViewModel? = null,
+    detail: MetaDetail? = null,
+    room: WatchPartyRoom? = null,
+    forPlayback: Boolean = false,
+    playing: String? = null,
+    onReadFailure: ((Boolean) -> Unit)? = null,
+): EpisodeChoiceSnapshot? {
     if (vm != null && (detail == null || detail.type != MediaType.SERIES || detail.hasEpisodeChoices ||
             detail.videos.isEmpty() || !vm.canUseEpisodeChoices(detail))) return null
     val phase = room?.session?.state?.collectAsStateWithLifecycle()?.value?.phase
@@ -61,7 +84,9 @@ internal fun rememberEpisodeChoices(
     if (viewer.isKids || roster.needsSelection || profiles.preparedPlaybackAccess !== selection ||
         roster.account.id.isBlank() || viewer.id.isBlank()) return null
     val generation by episodeBookChanges.collectAsStateWithLifecycle()
-    val visit = if (forPlayback && vm != null && detail != null) {
+    // The player browser also sees progress-only updates. Keep its book stable without
+    // installing or changing the actual playback advance plan.
+    val visit = if ((forPlayback || playing != null) && vm != null && detail != null) {
         val previous = remember(vm, room, roster, selection, generation) { LastEpisodeVisit() }
         val active = previous.committed?.takeIf { it.accepts(detail, playing) } ?: EpisodeVisit(detail, playing)
         SideEffect {
@@ -84,6 +109,7 @@ internal fun rememberEpisodeChoices(
         fun current() = admitted(null)
         var ready by remember { mutableStateOf<EpisodeChoices?>(null) }
         var loading by remember { mutableStateOf(true) }
+        var failed by remember { mutableStateOf(false) }
         // A short file, a seek to the end or a slow disk must not prepare a default target while reading.
         if (forPlayback && vm != null && loading) InstallEpisodeAdvance(vm, null, ::current)
         LaunchedEffect(Unit) {
@@ -105,6 +131,7 @@ internal fun rememberEpisodeChoices(
                 throw cancelled
             } catch (_: Exception) {
                 // Unreadable settings never filter the catalogue or authorize an automatic jump.
+                failed = true
                 if (current()) onReadFailure?.invoke(true)
                 ready = null
             } finally {
@@ -113,7 +140,10 @@ internal fun rememberEpisodeChoices(
         }
         // Composition may already see both the incoming mount and its first progress update.
         // Action callbacks still use only the last committed ID until SideEffect runs.
-        ready?.takeIf { admitted(playing) }
+        val active = admitted(playing)
+        remember(ready, active, loading, failed) {
+            EpisodeChoiceSnapshot(ready?.takeIf { active }, active && !loading && !failed, ::current)
+        }
     }
 }
 

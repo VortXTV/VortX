@@ -1,3 +1,4 @@
+import type { EpisodeShuffle } from "./episodeShuffle";
 import type { SeasonSubtitles } from "./seasonSubtitles";
 import type { hiddenRecommendations } from "./hiddenRecommendations";
 import { filmKey, filmOrder } from "./filmOrder";
@@ -22,6 +23,7 @@ export interface PlayerBrowse {
   releaseOrder?: boolean;
   watchedMovies?: () => ReadonlySet<string> | null;
   episode?: Video;
+  shuffle?: EpisodeShuffle;
   seasonFiles?: SeasonSubtitles;
   current: () => boolean;
   compatibleOnly?: boolean;

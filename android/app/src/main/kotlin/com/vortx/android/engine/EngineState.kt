@@ -1028,8 +1028,33 @@ internal object EngineState {
         return out
     }
 
+    // Keep only a transient veto. Providers may use either casing or snake case in hints.
+    private val parentKeys = listOf("series", "title", "parent", "meta").flatMap { listOf("${it}Id", "${it}ID", "${it}_id") }
+    private val videoKeys = listOf("videoId", "videoID", "video_id", "episodeId", "episodeID", "episode_id")
+    private val partKeys = listOf("partId", "partID", "part_id", "partNumber", "part_number")
+    private val specialFlags = listOf("special", "isSpecial", "is_special", "isTrailer", "is_trailer", "isPart", "is_part")
+    private val scheduleAliases = listOf("is_live", "is_scheduled", "has_scheduled_videos")
+
+    private fun JSONObject.shuffleOnDemand(): Boolean {
+        fun allowed(row: JSONObject) = scheduleAliases.all { row.isNull(it) || row.opt(it) == false }
+        return onDemandMetadata() && allowed(this) && optJSONObject("behaviorHints")?.let(::allowed) != false
+    }
+
+    private fun JSONObject.shuffleAllowed(parent: String): Boolean {
+        val video = opt("id") as? String ?: return false
+        fun allowed(row: JSONObject) = row.onDemandEpisode(parent) &&
+            parentKeys.all { row.isNull(it) || row.opt(it) == parent } &&
+            videoKeys.all { row.isNull(it) || row.opt(it) == video } && partKeys.all(row::isNull) &&
+            specialFlags.all { row.isNull(it) || row.opt(it) == false } && row.opt("trailer") != true &&
+            (!row.has("isReleased") || row.opt("isReleased") == true) &&
+            (!row.has("is_released") || row.opt("is_released") == true)
+        return shuffleOnDemand() && allowed(this) && optJSONObject("behaviorHints")?.let(::allowed) != false
+    }
+
     private fun parseVideos(meta: JSONObject): List<Episode> {
         val videos = meta.optJSONArray("videos") ?: return emptyList()
+        val series = meta.opt("type") == "series"
+        val parent = (meta.opt("id") as? String)?.takeIf { series && meta.shuffleOnDemand() }
         val out = mutableListOf<Episode>()
         for (i in 0 until videos.length()) {
             val v = videos.optJSONObject(i) ?: continue
@@ -1040,6 +1065,7 @@ internal object EngineState {
                 episode = v.optInt("episode", 0),
                 hasExplicitSeason = v.opt("season")?.toString()?.toIntOrNull() != null,
                 hasExplicitEpisode = v.opt("episode")?.toString()?.toIntOrNull() != null,
+                shuffleBlocked = series && (parent == null || !v.shuffleAllowed(parent)),
                 overview = v.optStringOrNull("overview"),
                 thumbnail = v.optStringOrNull("thumbnail"),
                 released = v.optStringOrNull("released"),

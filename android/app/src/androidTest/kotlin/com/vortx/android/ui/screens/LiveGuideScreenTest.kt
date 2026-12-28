@@ -23,6 +23,11 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.ui.components.FixtureViewer
 import com.vortx.android.ui.components.LocalFixtureViewer
+import com.vortx.android.iptv.LiveStationBoard
+import com.vortx.android.model.Catalog
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.LocalLiveStationBoard
 import com.vortx.android.iptv.LiveGuideChannel
 import com.vortx.android.iptv.LiveGuideLoader
 import com.vortx.android.iptv.LiveTVPreferences
@@ -69,9 +74,11 @@ class LiveGuideScreenTest {
         compose.setContent {
             mode = LocalInputModeManager.current
             val scope = rememberCoroutineScope()
+            val board = remember { LiveStationBoard(listOf(Catalog("${channel.addonBase}|tv|all",
+                "Region", listOf(MetaItem(channel.id, MediaType.TV, channel.name)), type = "tv"))) }
             val loader = remember { LiveGuideLoader(scope) { reads++; JSONObject().put("meta", meta).toString() } }
             VortXTheme {
-                CompositionLocalProvider(LocalLiveBoardCurrent provides { true }, LocalFixtureViewer provides viewer) {
+                CompositionLocalProvider(LocalLiveBoardCurrent provides { true }, LocalFixtureViewer provides viewer, LocalLiveStationBoard provides board) {
                     if (tv) TvLiveGuideContent(listOf(channel), { opened = it }, {}, live, loader, storage)
                     else LiveGuideContent(listOf(channel), { opened = it }, {}, live, loader, storage)
                 }
@@ -182,6 +189,37 @@ class LiveGuideScreenTest {
             .fetchSemanticsNodes().isNotEmpty() }
         select(compose.onNodeWithTag("fixture-watch"))
         assertEquals(channel, opened)
+        assertEquals(1, reads)
+    }
+
+    @Test fun touchGuideEditorCanApplyAndResetLocalOptionsWithoutOpeningAStation() {
+        mount(false)
+        fun tap(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
+        compose.onNodeWithTag("guide-edit-open").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodes(androidx.compose.ui.test.hasText("Save guide")).fetchSemanticsNodes().isNotEmpty() }
+        tap("Opening group")
+        tap("Region")
+        tap("Save guide")
+        compose.waitUntil(5_000) { saved.keys.any { it.endsWith(".guide") } }
+        compose.onNodeWithTag("guide-edit-open").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodes(androidx.compose.ui.test.hasText("Save guide")).fetchSemanticsNodes().isNotEmpty() }
+        tap("Reset guide")
+        tap("Save guide")
+        compose.waitUntil(5_000) { saved.keys.none { it.endsWith(".guide") } }
+        assertNull(opened)
+        assertEquals(1, reads)
+    }
+
+    @Test fun remoteEditorCanCancelWithFocusAndNoWrite() {
+        mount(true)
+        compose.runOnIdle { assertTrue(mode.requestInputMode(InputMode.Keyboard)) }
+        val edit = compose.onNodeWithTag("guide-edit-open")
+        edit.performSemanticsAction(SemanticsActions.RequestFocus)
+        edit.assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
+        compose.onNodeWithTag("guide-edit-cancel").assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
+        compose.onNodeWithTag("guide-edit-cancel").assertDoesNotExist()
+        assertTrue(saved.keys.none { it.endsWith(".guide") })
+        assertNull(opened)
         assertEquals(1, reads)
     }
 }

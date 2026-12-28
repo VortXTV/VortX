@@ -106,6 +106,10 @@ import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.preshow.PreshowTarget
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.ui.episodes.EpisodeChoiceSnapshot
+import com.vortx.android.ui.episodes.shuffleExclusionsOrNull
+import com.vortx.android.ui.episodes.episodeBookChanges
+import com.vortx.android.ui.randompick.EpisodeShuffleOptions
 import com.vortx.android.ui.randompick.RandomEpisodeAccess
 import com.vortx.android.ui.randompick.RandomEpisodePickModel
 import com.vortx.android.ui.randompick.RandomEpisodePlaybackLease
@@ -159,6 +163,7 @@ private data class RandomEpisodePlayTarget(
     val detail: MetaDetail,
     val episode: Episode,
     val providerGesture: () -> Boolean,
+    val admission: (MetaDetail) -> Boolean,
 )
 
 internal data class EpisodeSwitchRollbackTarget(val episodeId: String?, val season: Int?)
@@ -1573,13 +1578,20 @@ class DetailViewModel(
     private val randomEpisodePicker = RandomEpisodePickModel(
         scope = viewModelScope,
         currentOwner = ::currentRandomEpisodeAccess,
-        readDetail = { repo.peekMeta(type, metaId) },
+        readDetail = {
+            val cached = repo.peekMeta(type, metaId)
+            val shown = (_meta.value as? UiState.Success)?.data
+            shown?.takeIf { cached != null && !it.hasEpisodeChoices && it.type == cached.type &&
+                it.id == cached.id && it.videos == cached.videos && it.watchedVideoIds == cached.watchedVideoIds }
+        },
         currentEpisodeId = { _selectedEpisodeId.value },
     )
     internal val randomEpisodePickState get() = randomEpisodePicker.state
     @Volatile private var randomEpisodePlayLease: RandomEpisodePlaybackLease<RandomEpisodeAccess>? = null
 
     private fun currentRandomEpisodeAccess(): RandomEpisodeAccess? {
+        val detail = (_meta.value as? UiState.Success)?.data ?: return null
+        if (!canUseEpisodeChoices(detail)) return null
         val store = ProfileStore.sharedOrNull() ?: return null
         val profile = store.active ?: return null
         val owner = runCatching { repo.continueWatchingOwner() }.getOrNull() ?: return null
@@ -1616,9 +1628,17 @@ class DetailViewModel(
         retireRandomEpisodePlayback()
     }
 
-    internal fun pickRandomEpisode() {
+    internal fun configureRandomEpisode(options: EpisodeShuffleOptions) {
         retireRandomEpisodePlayback()
-        randomEpisodePicker.pick()
+        randomEpisodePicker.configure(options)
+    }
+
+    internal fun pickRandomEpisode(shown: MetaDetail, filters: EpisodeChoiceSnapshot) {
+        val exclusions = filters.shuffleExclusionsOrNull() ?: return
+        fun current() = canUseEpisodeChoices(shown) && filters.current()
+        if (!current()) return
+        retireRandomEpisodePlayback()
+        randomEpisodePicker.pick(exclusions, ::current)
     }
 
     internal fun openRandomEpisode(onOpened: (Episode) -> Unit = {}) {
@@ -1641,6 +1661,8 @@ class DetailViewModel(
 
     internal fun playRandomEpisode() {
         val gesture = captureProviderGesture()
+        val options = randomEpisodePickState.value.options
+        val generation = episodeBookChanges.value
         randomEpisodePicker.forAction { detail, episode, access ->
             if (currentRandomEpisodeAccess() != access) return@forAction
             retireRandomEpisodePlayback()
@@ -1652,7 +1674,9 @@ class DetailViewModel(
             // Explicit Play is independent of the optional Smart Source Selection setting. A fresh
             // normal source request also handles an already-selected episode without stale rows.
             pendingAutoPick = true
-            startSourceLoad(episode.id, randomPlay = RandomEpisodePlayTarget(access, detail, episode, gesture))
+            startSourceLoad(episode.id, randomPlay = RandomEpisodePlayTarget(access, detail, episode, gesture) { live ->
+                generation == episodeBookChanges.value && (!options.avoidRepeats || episode.id !in live.watchedVideoIds)
+            })
         }
     }
 
@@ -2068,6 +2092,7 @@ class DetailViewModel(
         // Install the witness before launch: an immediate cached source update may not suspend.
         randomEpisodePlayLease = randomPlay?.let {
             RandomEpisodePlaybackLease(it.access, it.detail.id, it.detail.type, it.episode, token,
+                admission = it.admission,
                 providerPlay = providerPlayAdmission(true, debridKeys.ownerToken()) {
                     it.providerGesture() && sourceRequestFence.accepts(token, sourceSticky.currentProfileId())
                 })
@@ -3168,6 +3193,19 @@ class DetailViewModel(
     internal fun privateSelectionCurrent(detail: MetaDetail, target: String?): Boolean =
         isRouteAdmissionCurrent() && (_meta.value as? UiState.Success)?.data === detail &&
             _selectedEpisodeId.value == target && _playback.value is Playback.Idle
+
+    /** Only wait for the foreground rows from Open. The existing private chooser owns all resolution. */
+    internal suspend fun awaitPrivateEpisodeChoices(detail: MetaDetail, episode: Episode): Boolean {
+        val request = sourceRequestFence.currentToken() ?: return false
+        fun current() = request.targetId == episode.id && privateSelectionCurrent(detail, episode.id) &&
+            sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
+            detail.videos.singleOrNull { it.id == episode.id } == episode
+        if (!current()) return false
+        withTimeoutOrNull(EpisodeResolutionBudget.SOURCE_MS) {
+            sourceSettlement.first { it.request !== request || it.settled }
+        }
+        return current()
+    }
 
     internal suspend fun resolvePrivateSource(source: StreamSource, detail: MetaDetail, target: String?): Playable? {
         val request = sourceRequestFence.currentToken() ?: return null

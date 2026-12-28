@@ -12,4 +12,17 @@
     <string name="episode_order_first">First to last</string>
     <string name="episode_order_last">Last to first</string>
     <string name="episode_order_rating">Top rated</string>
+    <string name="episode_order_unwatched">Unwatched first</string>
+    <string name="episode_order_oldest">Oldest first</string>
+    <string name="episode_order_newest">Newest first</string>
+    <string name="episode_shuffle">Shuffle</string>
+    <string name="episode_shuffle_show">Whole show</string>
+    <string name="episode_shuffle_season">Season %1$d</string>
+    <string name="episode_shuffle_repeats">Avoid repeats</string>
+    <string name="episode_shuffle_guide">Skip specials and upcoming episodes.</string>
+    <string name="episode_shuffle_unwatched">Skip watched, special and upcoming episodes. Each pick is different until the list runs out.</string>
+    <string name="episode_shuffle_jump">Go to episode</string>
+    <string name="episode_shuffle_close">Close shuffle</string>
+    <string name="episode_shuffle_private_pending">Finding private sources…</string>
+    <string name="episode_shuffle_filters_unavailable">Waiting for your episode filters. Reopen the series if they don’t load.</string>
 </resources>

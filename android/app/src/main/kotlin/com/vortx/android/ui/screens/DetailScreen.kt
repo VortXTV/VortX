@@ -176,6 +176,7 @@ import com.vortx.android.sources.SourceSettingsRevision
 import com.vortx.android.trailer.TrailerCoordinator
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.randompick.RandomEpisodePickControls
+import com.vortx.android.ui.randompick.rememberPrivateEpisodePick
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_PHONE_LIMIT
 import com.vortx.android.ui.components.SeriesSubtitleDetailControl
@@ -188,6 +189,7 @@ import com.vortx.android.ui.components.admits
 import com.vortx.android.ui.components.beginEpisodeBrowse
 import com.vortx.android.ui.components.rememberEpisodePrefixAction
 import com.vortx.android.ui.components.rememberEpisodeVisit
+import com.vortx.android.ui.components.episodeOrderTarget
 import com.vortx.android.ui.components.episodeRailTargetIndex
 import com.vortx.android.ui.components.episodeRailPageIndex
 import com.vortx.android.ui.components.cinemaCardFacts
@@ -753,6 +755,9 @@ fun DetailScreen(
         viewModel, currentDetail, selectedEpisodeId, downloads, privateRoom,
         begin = { downloadLaunch?.cancel(); beginPrivate() },
     ) { video -> if (currentDetail != null) onPlay(video, currentDetail, launchEnginePreference) }
+    val privateEpisode = rememberPrivateEpisodePick(
+        viewModel, episodeViewer, currentDetail, selectedEpisodeId, onQueueInteraction, privatePlay,
+    )
     val pickerState = rememberSourcePicker(viewModel, currentDetail, selectedEpisodeId, streamsState)
     val hasServerCopies = remember(pickerState) {
         (pickerState as? UiState.Success)?.data?.any { group -> group.streams.any { it.isMediaServer } } == true
@@ -831,7 +836,8 @@ fun DetailScreen(
     }
     var order by remember(episodeVisit) { mutableStateOf(EpisodeOrder.ASCENDING) }
     val visibleOrder = if (order == EpisodeOrder.RATING && !navigation.canRate) EpisodeOrder.ASCENDING else order
-    val episodeChoices = com.vortx.android.ui.episodes.rememberEpisodeChoices(viewModel, seriesForScores, privateRoom)
+    val episodeFilters = com.vortx.android.ui.episodes.rememberEpisodeChoiceSnapshot(viewModel, seriesForScores, privateRoom)
+    val episodeChoices = episodeFilters?.choices
     val episodes = remember(navigation, visibleOrder, episodeChoices, episodeChoices?.reveal) {
         val rows = navigation.ordered(visibleOrder)
         episodeChoices?.visible(rows) ?: rows
@@ -974,11 +980,15 @@ fun DetailScreen(
                             exit = { viewModel.abandonPlaybackRoute() },
                             modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
                     }
-                    if (m.data.type == MediaType.SERIES) {
+                    if (m.data.type == MediaType.SERIES && !m.data.hasEpisodeChoices &&
+                        !viewModel.choosingDownloadSource && m.data.videos.isNotEmpty() && episodeFilters != null) {
+                        val rendered = randomEpisodePick
                         RandomEpisodePickControls(
-                            state = randomEpisodePick,
+                            state = rendered, season = navigation.season, visible = navigation::visible,
+                            current = { episodeVisitCurrent() && episodeFilters.current() && viewModel.randomEpisodePickState.value === rendered },
+                            onConfigure = { if (onQueueInteraction()) viewModel.configureRandomEpisode(it) },
                             onPick = {
-                                if (onQueueInteraction()) viewModel.pickRandomEpisode()
+                                if (onQueueInteraction()) viewModel.pickRandomEpisode(m.data, episodeFilters)
                             },
                             onOpen = {
                                 if (onQueueInteraction()) {
@@ -989,6 +999,8 @@ fun DetailScreen(
                                 }
                             },
                             onPlay = { beginUnqueuedPlayback { viewModel.playRandomEpisode() } },
+                            onPrivatePlay = privateEpisode.takeUnless { autoWatch || playback is Playback.Ready },
+                            pickEnabled = episodeFilters.shuffleReady,
                             playEnabled = !resolving,
                             modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.sm),
                         )
@@ -1197,7 +1209,8 @@ fun DetailScreen(
                             onOrder = { choice ->
                                 order = choice
                                 val rows = navigation.ordered(choice)
-                                restoreEpisodeFocusId = (episodeChoices?.visible(rows) ?: rows).firstOrNull()?.id
+                                restoreEpisodeFocusId = episodeOrderTarget(episodeChoices?.visible(rows) ?: rows,
+                                    restoreEpisodeFocusId, selectedEpisodeId)
                             },
                             onJump = { target ->
                                 if (episodeVisitCurrent() && viewModel.beginEpisodeBrowse(beginDetailInteraction)) {

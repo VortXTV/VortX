@@ -127,14 +127,43 @@ const failedRetirements = new Set<string>();
 const shortcutModes = (base: string) => [base + ".web", base + ".tv", base + ".native"];
 const localShortcutKeys = (slot: unknown[]) =>
   shortcutModes("vortx.web.playback-shortcuts." + canonicalJSONHashSync(slot, "playback-shortcuts-v1"));
+export function liveLineupRetired(key: string): boolean { return failedRetirements.has(key); }
+
+// A station policy predates personal labels. Retire only its private fields,
+// keeping the established visibility rules and order in their original slot.
+function retireNativeLineup(key: string, prefix: string, keep: Set<string>): void {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw || raw.length > 2_500_000) return;
+    const saved = JSON.parse(raw);
+    if (typeof saved?.stamp !== "string" || !saved.stamp.startsWith(prefix) ||
+        (keep.has(saved.stamp.slice(0, -65)) && !failedRetirements.has(key))) return;
+    if (localStorage.getItem(key) !== raw) return;
+    if (key.includes(".groups.")) localStorage.removeItem(key);
+    else {
+      delete saved.stamp;
+      delete saved.edits;
+      localStorage.setItem(key, JSON.stringify(saved));
+    }
+    failedRetirements.delete(key);
+  } catch {
+    // Never overwrite a hide policy with a tombstone, even if storage is full.
+    failedRetirements.add(key);
+  }
+}
+
 function retireNativeRecommendations(scope: string, roster: Profile[]) {
   const prefix = recommendationPrefix(scope);
   const keep = new Set(roster.flatMap(row => row.recommendationSlot
     ? [row.recommendationSlot, row.recommendationSlot + ".choices", row.recommendationSlot + ".advisories", row.recommendationSlot + ".post-play", row.recommendationSlot + ".shortlist",
-      row.recommendationSlot + ".cinema-intro", row.recommendationSlot + ".draws", row.recommendationSlot + ".posters", row.recommendationSlot + ".reading", row.recommendationSlot + ".scenes", nativeAgendaKey(row.recommendationSlot), nativeAgendaKey(row.recommendationSlot) + ".recordings", ...shortcutModes(row.recommendationSlot + ".shortcuts")] : []));
+      row.recommendationSlot + ".cinema-intro", row.recommendationSlot + ".draws", row.recommendationSlot + ".posters", row.recommendationSlot + ".reading", row.recommendationSlot + ".scenes", nativeAgendaKey(row.recommendationSlot), nativeAgendaKey(row.recommendationSlot) + ".guide", nativeAgendaKey(row.recommendationSlot) + ".recordings", ...shortcutModes(row.recommendationSlot + ".shortcuts")] : []));
   try {
     for (let index = localStorage.length - 1; index >= 0; index--) {
       const key = localStorage.key(index);
+      if (key && /^vortx\.live\.lineup\.v1\.[a-f0-9]{64}\.(?:groups\.)?[a-f0-9]{64}$/.test(key)) {
+        retireNativeLineup(key, prefix, keep);
+        continue;
+      }
       if (!key || (!key.startsWith(prefix) && !key.startsWith(nativeAgendaKey(prefix))) ||
           (keep.has(key) && !failedRetirements.has(key))) continue;
       try {
@@ -398,7 +427,7 @@ function preferenceKeys(account: string, id: string, owner: boolean): string[] {
   const slot = [account, id, null, owner ? "captions" : "captions." + id];
   const keys = ["home.hidden", "playback-choices", "advisories", "cinema-intro", "player-posters", "scene-care", "post-play", "source-shortlist"].map(name =>
     "vortx.web." + name + "." + canonicalJSONHashSync(slot, name + "-v1"));
-  return [...keys, keys[0] + ".draws", localAgendaKey(id, account, owner), localAgendaKey(id, account, owner) + ".recordings", localGlossaryKey(account, id), ...movieCountKeys(account, id), ...localShortcutKeys(slot)];
+  return [...keys, keys[0] + ".draws", localAgendaKey(id, account, owner), localAgendaKey(id, account, owner) + ".guide", localAgendaKey(id, account, owner) + ".recordings", localGlossaryKey(account, id), ...movieCountKeys(account, id), ...localShortcutKeys(slot)];
 }
 
 export function localRecommendationSlot(id: string): string | null {
@@ -408,7 +437,7 @@ export function localRecommendationSlot(id: string): string | null {
       !failedRetirements.has(key + ".cinema-intro") && !failedRetirements.has(key + ".scenes") && !failedRetirements.has(key + ".advisories") && !failedRetirements.has(key + ".draws") &&
       !failedRetirements.has(key + ".posters") && !failedRetirements.has(key + ".post-play") &&
       !failedRetirements.has(key + ".shortlist") && !failedRetirements.has(nativeAgendaKey(key)) &&
-      !failedRetirements.has(nativeAgendaKey(key) + ".recordings") &&
+      !failedRetirements.has(nativeAgendaKey(key) + ".guide") && !failedRetirements.has(nativeAgendaKey(key) + ".recordings") &&
       !shortcutModes(key + ".shortcuts").some(mode => failedRetirements.has(mode)) ? key : null;
   }
   try {

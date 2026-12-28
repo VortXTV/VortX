@@ -53,6 +53,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.vortx.android.R
 import com.vortx.android.iptv.GuideBrowse
+import com.vortx.android.iptv.key
 import com.vortx.android.iptv.GuideFilter
 import com.vortx.android.iptv.GuideMatch
 import com.vortx.android.iptv.GuideSize
@@ -61,6 +62,8 @@ import com.vortx.android.iptv.LiveGuideChannel
 import com.vortx.android.iptv.LiveGuideLoader
 import com.vortx.android.iptv.LiveGuidePolicy
 import com.vortx.android.iptv.LiveGuideProgramme
+import com.vortx.android.iptv.LiveGuideSegment
+import com.vortx.android.iptv.guideTime
 import com.vortx.android.iptv.LiveGuideWindow
 import com.vortx.android.iptv.LiveTVPreferences
 import com.vortx.android.iptv.LiveTVStorage
@@ -80,10 +83,11 @@ internal class GuideTools(private val storage: LiveTVStorage) {
     var size by mutableStateOf(GuideSize.stored(storage.read(GuideSize.KEY)))
         private set
     var sizing by mutableStateOf(false)
+    var editor by mutableStateOf<GuideEditSession?>(null)
     var agenda by mutableStateOf(false)
     var findEvents by mutableStateOf<Boolean?>(null)
     var selected by mutableStateOf<GuideMatch?>(null)
-    val isOpen get() = agenda || sizing || findEvents != null || selected != null
+    val isOpen get() = editor != null || agenda || sizing || findEvents != null || selected != null
 
     fun resize(value: GuideSize) {
         size = value
@@ -112,12 +116,19 @@ internal fun guideMetrics(size: GuideSize, tv: Boolean): GuideMetrics {
 internal fun GuideRuler(window: LiveGuideWindow, time: DateFormat, channelWidth: Dp, track: Dp, metrics: GuideMetrics) {
     val measure = rememberTextMeasurer()
     val density = LocalDensity.current
-    val labels = remember(window, time) { LiveGuidePolicy.marks(window).map { time.format(Date(it)) } }
+    val labels = remember(window, time) {
+        val marks = LiveGuidePolicy.marks(window)
+        val clocks = marks.map { time.format(Date(it)) }
+        if (clocks.distinct().size == clocks.size) clocks else marks.mapIndexed { i, instant ->
+            val offset = java.time.Instant.ofEpochMilli(instant).atZone(time.timeZone.toZoneId()).offset
+            "${clocks[i]} $offset"
+        }
+    }
     val stride = remember(labels, metrics.detail, track, density) {
         val widest = labels.maxOf { measure.measure(it, metrics.detail).size.width }
         GuideBrowse.rulerStride(track.value, labels.size, with(density) { widest.toDp() }.value + 4)
     }
-    val date = remember(window.startMs) { DateFormat.getDateInstance(DateFormat.SHORT).format(Date(window.startMs)) }
+    val date = remember(window.startMs, time) { DateFormat.getDateInstance(DateFormat.SHORT).format(Date(window.startMs)) }
     Row(Modifier.padding(vertical = VortXTheme.spacing.xs)) {
         Text(date, modifier = Modifier.width(channelWidth), style = metrics.detail, maxLines = 1, overflow = TextOverflow.Ellipsis)
         for (i in labels.indices step stride) {
@@ -170,6 +181,7 @@ internal fun GuideOverlays(
     tools: GuideTools, tv: Boolean, shown: List<LiveGuideChannel>, favouritesOnly: Boolean, now: Long,
     schedules: Map<String, LiveGuideLoader.Schedule>, loader: LiveGuideLoader, live: LiveTVPreferences,
     state: LiveTVPreferences.State, numbers: Map<String, Int>, onOpen: (LiveGuideChannel) -> Unit,
+    providerSchedules: Map<String, LiveGuideLoader.Schedule> = schedules,
 ) {
     if (!tools.isOpen) return
     val current = LocalLiveBoardCurrent.current
@@ -192,7 +204,7 @@ internal fun GuideOverlays(
     tools.findEvents?.let { events ->
         val close = { tools.findEvents = null }
         GuideDialog(close) {
-            GuideFinder(tools, tv, shown, schedules, favouritesOnly, now, events, close) { result ->
+            GuideFinder(tools, tv, shown, schedules, favouritesOnly, now, events, numbers, close) { result ->
                 if (current() && live.isCurrent(state) && result.channel in shown) {
                     if (result.programme == null) onOpen(result.channel) else tools.selected = result
                 }
@@ -203,7 +215,7 @@ internal fun GuideOverlays(
         val viewer = LocalFixtureViewer.current
         if (viewer?.active?.invoke() == true) {
             key(viewer, remember(shown) { Any() }, state.binding, loader) {
-                LiveFixtureAgendaDialog(viewer, tv, shown, favouritesOnly, now, schedules, loader, live, state, numbers, onOpen) {
+                LiveFixtureAgendaDialog(viewer, tv, shown, favouritesOnly, now, providerSchedules, loader, live, state, numbers, onOpen) {
                     tools.agenda = false
                 }
             }
@@ -230,7 +242,21 @@ internal fun GuideOverlays(
                 Action(tv, stringResource(R.string.live_guide_close), Modifier.focusRequester(focus), click = close)
             }
             FixtureListing(programme, now, tv, GuideBrowse.eventProgramme(GuideBrowse.eventStation(channel), programme))
+            val others = remember(programme, schedule) { LiveGuidePolicy.otherListings(schedule, programme) }
+            if (others.isNotEmpty()) {
+                Text(stringResource(R.string.guide_edit_overlapping, others.size), style = VortXTheme.type.label)
+                var page by remember(match) { mutableStateOf(0) }
+                val options = others.drop(page * 10).take(10)
+                for (other in options) Action(tv, guideProgrammeText(channel, other) + " · " + other.guideTime(
+                    remember { DateFormat.getTimeInstance(DateFormat.SHORT) })) {
+                    if (current() && live.isCurrent(state)) tools.selected = GuideMatch(channel, other)
+                }
+                if (others.size > 10) Action(tv, stringResource(R.string.guide_edit_more)) {
+                    page = if ((page + 1) * 10 < others.size) page + 1 else 0
+                }
+            }
             val note = when {
+                programme.displayOnly -> R.string.guide_edit_passive
                 failed || slot == GuideSlot.NOW && !watch -> R.string.live_guide_changed
                 slot == GuideSlot.ENDED -> R.string.live_guide_no_recording
                 !programme.knownEnd -> R.string.live_guide_no_end
@@ -262,8 +288,13 @@ internal fun programmeCaption(programme: LiveGuideProgramme, now: Long): String 
         GuideSlot.ENDED -> R.string.live_guide_ended
     })
     val format = remember(java.time.ZoneId.systemDefault()) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
-    val end = if (programme.knownEnd) " – ${format.format(Date(programme.endMs))}" else ""
-    return "$status · ${format.format(Date(programme.startMs))}$end"
+    return "$status · ${programme.guideTime(format)}"
+}
+
+@Composable
+internal fun guideCellTime(cell: LiveGuideSegment.Cell, format: DateFormat): String {
+    val range = cell.cell.programme.guideTime(format)
+    return if (cell.alternatives == 0) range else stringResource(R.string.guide_edit_also, cell.alternatives, range)
 }
 
 private val GuideFilter.label get() = when (this) {
@@ -271,12 +302,13 @@ private val GuideFilter.label get() = when (this) {
     GuideFilter.NOW -> R.string.live_on_now
     GuideFilter.UPCOMING -> R.string.live_guide_later
     GuideFilter.STATIONS -> R.string.live_guide_stations
+    GuideFilter.PAST -> R.string.guide_edit_past
 }
 
 @Composable
 private fun GuideFinder(
     tools: GuideTools, tv: Boolean, shown: List<LiveGuideChannel>, schedules: Map<String, LiveGuideLoader.Schedule>, favouritesOnly: Boolean,
-    now: Long, events: Boolean, close: () -> Unit, select: (GuideMatch) -> Unit,
+    now: Long, events: Boolean, numbers: Map<String, Int>, close: () -> Unit, select: (GuideMatch) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
     var sport by remember { mutableStateOf(events) }
@@ -285,10 +317,10 @@ private fun GuideFinder(
     val manager = LocalFocusManager.current
     var focusedOnce by remember { mutableStateOf(false) }
     // Keep the list mounted during a clock tick. A new search or line-up must never show the previous results.
-    val results = key(shown, query, sport, filter) {
+    val results = key(shown, query, sport, filter, numbers) {
         produceState<List<GuideMatch>?>(null, schedules, now) {
             value = withContext(Dispatchers.Default) {
-                GuideBrowse.search(shown, schedules, now, query, sport, filter) { ensureActive() }
+                GuideBrowse.search(shown, schedules, now, query, sport, filter, numbers = numbers) { ensureActive() }
             }
         }.value
     }
@@ -339,9 +371,11 @@ private fun GuideFinder(
                 .background(colors.control, VortXShapes.control)
                 .then(if (focused) Modifier.border(2.dp, colors.accentBright, VortXShapes.control) else Modifier)
                 .clickable { select(hit) }.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(hit.programme?.let { guideProgrammeText(hit.channel, it) } ?: guideStationText(hit.channel),
+                val name = guideStationText(hit.channel)
+                val station = numbers[hit.channel.key]?.let { "$it · $name" } ?: name
+                Text(hit.programme?.let { guideProgrammeText(hit.channel, it) } ?: station,
                     style = VortXTheme.type.cardTitle)
-                Text(hit.programme?.let { "${guideStationText(hit.channel)} · ${programmeCaption(it, now)}" }
+                Text(hit.programme?.let { "$station · ${programmeCaption(it, now)}" }
                     ?: stringResource(R.string.live_guide_station), style = VortXTheme.type.label)
             }
         }

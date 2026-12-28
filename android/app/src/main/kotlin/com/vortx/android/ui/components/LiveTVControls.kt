@@ -82,20 +82,22 @@ internal val LocalLiveBoardCurrent = compositionLocalOf<() -> Boolean> { { false
 
 internal val LocalLiveStationBoard = compositionLocalOf<LiveStationBoard?> { null }
 
+internal val unreadableLiveBoard = LiveStationBoard(emptyList())
+
 /** Do not flash the unfiltered lineup or carry a previous viewer's projection through a refresh. */
 @Composable
 internal fun rememberLiveBoard(
     catalogs: List<Catalog>, live: LiveTVPreferences, expected: LiveTVPreferences.State,
-    publisher: ContinueWatchingOwner, current: () -> Boolean,
+    publisher: ContinueWatchingOwner, current: () -> Boolean, searchProjection: Boolean = false,
 ): LiveStationBoard? {
-    val result = remember(catalogs, live, publisher, expected.binding, expected.layoutRevision) {
+    val result = remember(catalogs, live, publisher, expected.binding, expected.layoutRevision, searchProjection) {
         mutableStateOf<LiveStationBoard?>(null)
     }
     LaunchedEffect(result) {
         val board = withContext(Dispatchers.Default) {
-            live.stationBoard(catalogs, expected, publisher) { isActive && current() }
+            live.stationBoard(catalogs, expected, publisher, searchProjection) { isActive && current() }
         }
-        if (current() && live.layoutCurrent(expected, publisher)) result.value = board
+        if (current() && live.layoutCurrent(expected, publisher)) result.value = board ?: unreadableLiveBoard
     }
     return result.value
 }
@@ -140,7 +142,7 @@ internal fun playerChannelSteps(
         profile.id == visit.owner.profileId && original.profileId == profile.id && live.layoutCurrent(original, visit.owner) &&
         onRoute(visit.generation)
     if (!eligible()) return null
-    val stations = rememberLiveBoard(visit.board.data, live, original, visit.owner, visit.current) ?: return null
+    val stations = rememberLiveBoard(visit.board.data, live, original, visit.owner, visit.current, visit.vm.searchProjection) ?: return null
     if (visit.station.channel.key !in stations.byKey) return null
     var neighbours by remember(visit, stations) { mutableStateOf(emptyList<Pair<Boolean, MetaItem>>()) }
     LaunchedEffect(visit, stations) {
@@ -148,7 +150,8 @@ internal fun playerChannelSteps(
         if (eligible() && visit.current()) neighbours = steps
     }
     val steps = neighbours.map { (forward, item) ->
-        LivePlayerChannel(forward, item.name, visit.item) { exit ->
+        val station = stations.byKey[com.vortx.android.iptv.LiveChannelKey.make(item.type.id, item.id)]
+        LivePlayerChannel(forward, station?.let { guideStationText(it.channel) } ?: item.name, visit.item) { exit ->
             if (eligible() && ownsMount() && visit.vm.admitsChannel(visit, item) && eligible() && ownsMount()) {
                 exit()
                 if (eligible() && visit.current() && eligible()) open(visit.vm, item)
@@ -216,14 +219,14 @@ class LiveNumberInput internal constructor(private val numbers: LiveChannelNumbe
 @Composable
 internal fun rememberLiveNumbers(
     channels: List<LiveGuideChannel>, live: LiveTVPreferences, state: LiveTVPreferences.State, current: () -> Boolean,
+    board: LiveStationBoard? = LocalLiveStationBoard.current,
 ): LiveChannelNumbers.Lineup {
-    val board = LocalLiveStationBoard.current
     val result = remember(live, state.binding, channels, board) { mutableStateOf(LiveChannelNumbers.Lineup()) }
     LaunchedEffect(result) {
         if (current() && live.isCurrent(state)) {
             val numbers = withContext(Dispatchers.Default) {
-                val all = live.numbering(state, board?.allChannels ?: channels) { isActive && current() }
-                board?.visibleNumbers(all) ?: all
+                if (board != null) live.boardNumbers(state, board) { isActive && current() }
+                else live.numbering(state, channels) { isActive && current() }
             }
             if (current() && live.isCurrent(state)) result.value = numbers
         }

@@ -77,6 +77,7 @@ import com.vortx.android.ui.components.EpisodeOrder
 import com.vortx.android.ui.components.EpisodePrefixAction
 import com.vortx.android.ui.components.EpisodePrefixButton
 import com.vortx.android.ui.components.EpisodeVisit
+import com.vortx.android.ui.components.episodeOrderTarget
 import com.vortx.android.ui.components.episodeRailTargetIndex
 import com.vortx.android.ui.components.episodeGridPageStart
 import kotlinx.coroutines.yield
@@ -244,7 +245,8 @@ internal fun TvSeasonEpisodeSection(
             onOrder = { choice ->
                 order = choice
                 val rows = navigation.ordered(choice)
-                orderTarget = (episodeChoices?.visible(rows) ?: rows).firstOrNull()?.id
+                orderTarget = episodeOrderTarget(episodeChoices?.visible(rows) ?: rows,
+                    focusRestoreEpisodeId, selectedEpisodeId)
             },
             onJump = onJumpEpisode,
             modifier = Modifier.padding(horizontal = TvDimens.edge),

@@ -54,6 +54,7 @@ internal fun TvSearchResultRails(
     modifier: Modifier = Modifier,
     errorMessage: String? = null,
     pageActions: List<SearchPageAction> = emptyList(),
+    liveRow: (@Composable () -> Unit)? = null,
     onPage: (SearchPageAction) -> Unit = {},
 ) {
     val collections = if (isSearchQueryEligible(query)) rememberDiscoverHub() else null
@@ -96,6 +97,7 @@ internal fun TvSearchResultRails(
         contentPadding = PaddingValues(vertical = VortXTheme.spacing.md),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.lg),
     ) {
+        if (liveRow != null) item("search-live-stations") { liveRow() }
         items(sections.filter { it.kind != SearchResultSectionKind.OTHER }, key = { "tv-search-rail:${it.kind}" }) { section ->
             TvSearchPosterResultRail(section, isLoading, onItem)
         }
@@ -150,7 +152,7 @@ internal fun TvSearchResultRails(
                 Text(errorMessage, style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                     modifier = Modifier.padding(horizontal = TvDimens.edge))
             }
-        } else if (!isLoading && !collectionsLoading && pageActions.isEmpty() && sections.isEmpty() && collectionTiles.isEmpty()) {
+        } else if (liveRow == null && !isLoading && !collectionsLoading && pageActions.isEmpty() && sections.isEmpty() && collectionTiles.isEmpty()) {
             item("tv-search-empty") {
                 searchEmptyMessage(query, UiState.Success(items))?.let { TvEmpty(stringResource(it.textResourceId)) }
             }

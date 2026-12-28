@@ -22,6 +22,7 @@ internal data class RandomEpisodePickState(
     val seriesName: String? = null,
     val loading: Boolean = false,
     val notice: RandomEpisodePickNotice? = null,
+    val options: EpisodeShuffleOptions = EpisodeShuffleOptions(),
 )
 
 /**
@@ -46,6 +47,10 @@ internal class RandomEpisodePickModel<O : Any>(
         val detailId: String,
         val detailType: MediaType,
         val episode: Episode,
+        val options: EpisodeShuffleOptions,
+        val excluded: Set<String>,
+        val current: () -> Boolean,
+        val bag: EpisodeShuffleBag,
     ) {
         fun belongsTo(detail: MetaDetail): Boolean = detail.id == detailId && detail.type == detailType
     }
@@ -58,8 +63,15 @@ internal class RandomEpisodePickModel<O : Any>(
     private var pickJob: Job? = null
     private var actionJob: Job? = null
 
-    fun pick() {
+    fun configure(options: EpisodeShuffleOptions) {
+        if (state.value.options == options) return
+        invalidate()
+        _state.value = RandomEpisodePickState(options = options)
+    }
+
+    fun pick(excluded: Set<String> = emptySet(), current: () -> Boolean = { true }) {
         val previous = preview
+        val options = state.value.options
         invalidate()
         val owner = currentOwner() ?: run {
             _state.value = RandomEpisodePickState(notice = RandomEpisodePickNotice.PROFILE_LOCKED)
@@ -67,28 +79,32 @@ internal class RandomEpisodePickModel<O : Any>(
         }
         val request = Any()
         selectionRequest = request
-        _state.value = RandomEpisodePickState(loading = true)
+        _state.value = RandomEpisodePickState(loading = true, options = options)
         pickJob = scope.launch {
             try {
                 val detail = readDetail()
                 currentCoroutineContext().ensureActive()
                 if (!selectionIsCurrent(request, owner)) return@launch
-                val candidates = detail?.let { RandomPickPolicy.episodeCandidates(it, now()) }.orEmpty()
-                val selectedId = currentEpisodeId()
-                val withoutSelected = candidates.filterNot { it.id == selectedId }
-                val selectable = withoutSelected.ifEmpty { candidates }
-                val previousKey = previous?.takeIf { it.owner == owner && detail != null && it.belongsTo(detail) }
-                    ?.episode?.let(::episodePickKey)
-                val picked = RandomPickPolicy.pick(selectable, previousKey, ::episodePickKey, nextInt)
+                if (!current()) {
+                    finishRequest(RandomEpisodePickNotice.PICK_UNAVAILABLE)
+                    return@launch
+                }
+                val candidates = detail?.let { options.candidates(it, now(), excluded) }.orEmpty()
+                val bag = previous?.takeIf {
+                    it.owner == owner && detail != null && it.belongsTo(detail) &&
+                        it.options == options && it.excluded == excluded
+                }?.bag ?: EpisodeShuffleBag()
+                val picked = bag.draw(candidates, currentEpisodeId(), options.avoidRepeats, nextInt)
                 currentCoroutineContext().ensureActive()
                 if (!selectionIsCurrent(request, owner)) return@launch
                 preview = if (detail != null && picked != null) {
-                    Preview(owner, detail.id, detail.type, picked)
+                    Preview(owner, detail.id, detail.type, picked, options, excluded, current, bag)
                 } else {
                     null
                 }
                 _state.value = RandomEpisodePickState(
                     episode = picked,
+                    options = options,
                     seriesName = detail?.name.takeIf { picked != null },
                     notice = RandomEpisodePickNotice.EMPTY.takeIf { picked == null },
                 )
@@ -98,7 +114,7 @@ internal class RandomEpisodePickModel<O : Any>(
                 currentCoroutineContext().ensureActive()
                 if (selectionIsCurrent(request, owner)) {
                     preview = null
-                    _state.value = RandomEpisodePickState(notice = RandomEpisodePickNotice.LOAD_ERROR)
+                    _state.value = RandomEpisodePickState(notice = RandomEpisodePickNotice.LOAD_ERROR, options = options)
                 }
             } finally {
                 if (selectionRequest === request) {
@@ -137,8 +153,8 @@ internal class RandomEpisodePickModel<O : Any>(
                 val detail = readDetail()
                 currentCoroutineContext().ensureActive()
                 if (!actionIsCurrent(request, selection, expected)) return@launch
-                val episode = detail?.takeIf(expected::belongsTo)
-                    ?.let { RandomPickPolicy.episodeCandidates(it, now()) }
+                val episode = detail?.takeIf { expected.belongsTo(it) && expected.current() }
+                    ?.let { expected.options.candidates(it, now(), expected.excluded) }
                     ?.firstOrNull { sameEpisode(it, expected.episode) }
                 if (detail == null || episode == null) {
                     finishRequest(RandomEpisodePickNotice.PICK_UNAVAILABLE)
@@ -195,11 +211,12 @@ internal class RandomEpisodePickModel<O : Any>(
         preview = null
         pickJob = null
         actionJob = null
-        _state.value = RandomEpisodePickState(notice = notice)
+        val options = if (notice == null || notice == RandomEpisodePickNotice.PROFILE_LOCKED) {
+            EpisodeShuffleOptions()
+        } else state.value.options
+        _state.value = RandomEpisodePickState(notice = notice, options = options)
     }
 }
-
-private fun episodePickKey(episode: Episode): String = episode.id
 
 private fun sameEpisode(first: Episode, second: Episode): Boolean =
     first.id == second.id && first.season == second.season && first.episode == second.episode

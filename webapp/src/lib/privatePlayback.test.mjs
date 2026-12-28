@@ -595,3 +595,28 @@ for (const before of [true, false]) test("private playback hides prior Usenet ba
     assert.match(row.getAttribute("aria-label"), /Played fine|Unavailable/);
   }
 });
+
+test("private series shuffle keeps the exact chosen episode out of progress, history, sync and release memory", async t => {
+  await open(series, [stream("file", { name: "1080p English" })]);
+  const clean = watchWrites(t);
+  const shuffle = name => detail.querySelector('[data-shuffle="' + name + '"]');
+  shuffle("toggle").click();
+  shuffle("private").click();
+  const code = shuffle("open").textContent.match(/S1 E([12])/);
+  assert.ok(code);
+  assert.deepEqual(f.requests, []);
+  shuffle("open").click();
+  await settle();
+  assert.ok(!video());
+  assert.deepEqual(f.requests, ["tt72:1:" + code[1]]);
+  assert.equal(button("private-playback").getAttribute("aria-pressed"), "true");
+  await activate(button("play-best"));
+  const current = start();
+  assert.equal(current.disableRemotePlayback, true);
+  assert.equal(host.querySelector("#pl-next"), null);
+  assert.equal(host.querySelector("#pl-browse"), null);
+  at(600); at(1190); end();
+  await settle();
+  player.close();
+  clean();
+});

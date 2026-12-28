@@ -39,6 +39,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import com.vortx.android.ui.components.LiveNumberOverlay
+import com.vortx.android.ui.components.rememberLiveNumberInput
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
@@ -58,6 +63,7 @@ import com.vortx.android.iptv.GuideMatch
 import com.vortx.android.iptv.LiveTVStorage
 import com.vortx.android.iptv.SharedPreferencesLiveTVStorage
 import com.vortx.android.ui.components.FixtureAgendaButton
+import com.vortx.android.ui.components.guideCellTime
 import com.vortx.android.ui.components.guideProgrammeText
 import com.vortx.android.ui.components.guideStationText
 import com.vortx.android.ui.components.GuideMetrics
@@ -66,6 +72,8 @@ import com.vortx.android.ui.components.GuideRuler
 import com.vortx.android.ui.components.guideStation
 import com.vortx.android.ui.components.GuideSizeButton
 import com.vortx.android.ui.components.GuideTools
+import com.vortx.android.ui.components.GuideEditButton
+import com.vortx.android.ui.components.rememberGuidePanel
 import com.vortx.android.ui.components.guideMetrics
 import com.vortx.android.ui.components.rememberLiveNumbers
 import com.vortx.android.iptv.LiveGuideChannel
@@ -89,7 +97,6 @@ import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import java.text.DateFormat
-import java.util.Date
 import kotlinx.coroutines.delay
 
 private val CHANNEL_WIDTH = 128.dp
@@ -127,18 +134,28 @@ internal fun LiveGuideContent(
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) { while (true) { delay(60_000); now = System.currentTimeMillis() } }
     val window = timeline.window(now)
-    val timeFormat = remember { DateFormat.getTimeInstance(DateFormat.SHORT) }
-    val schedules = androidx.compose.runtime.key(loader) { loader.schedules.collectAsStateWithLifecycle().value }
-    BackHandler { onBack() }
+    val timeFormat = remember(java.time.ZoneId.systemDefault()) { DateFormat.getTimeInstance(DateFormat.SHORT) }
+    val raw = androidx.compose.runtime.key(loader) { loader.schedules.collectAsStateWithLifecycle().value }
+    val panel = rememberGuidePanel(live, state, loader, tools, raw, tv = false)
+    val schedules = panel.schedules
     val due = rememberDueReminder(live)
     var favouritesOnly by remember { mutableStateOf(false) }
     val numbers = rememberLiveNumbers(channels, live, state, current)
-    val shown = remember(channels, favouritesOnly, state.favourites) {
-        if (favouritesOnly) channels.filter { state.favouriteKey(it) in state.favourites } else channels
+    val numberInput = rememberLiveNumberInput(numbers) { if (!tools.isOpen && current() && live.isCurrent(state)) onOpen(it) }
+    LaunchedEffect(tools.isOpen) { if (tools.isOpen) numberInput.cancel() }
+    BackHandler { if (numberInput.isShowing) numberInput.cancel() else onBack() }
+    val stationBoard = com.vortx.android.ui.components.LocalLiveStationBoard.current
+    val filtered = remember(channels, favouritesOnly, state.favourites, stationBoard) {
+        if (favouritesOnly) stationBoard?.favouriteChannels(channels, state.favourites)
+            ?: channels.filter { state.favouriteKey(it) in state.favourites } else channels
     }
-    GuideOverlays(tools, false, shown, favouritesOnly, now, schedules, loader, live, state, numbers.byKey, onOpen)
+    val shown = remember(filtered, panel) { panel.shown(filtered) }
+    GuideOverlays(tools, false, shown, favouritesOnly, now, schedules, loader, live, state, numbers.byKey, onOpen, raw)
     val previous = state.previousKey?.let { key -> channels.singleOrNull { it.key == key || it.legacyKey == key } }
 
+    Box(Modifier.fillMaxSize().onPreviewKeyEvent {
+        !tools.isOpen && it.type == KeyEventType.KeyDown && numberInput.onKey(it.nativeKeyEvent.keyCode)
+    }) {
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
             title = { Text(stringResource(R.string.live_guide_title), style = VortXTheme.type.screenTitle, maxLines = 1) },
@@ -150,6 +167,8 @@ internal fun LiveGuideContent(
             },
             navigationIcon = { IconButton(onClick = onBack) { NavigationBackIcon("Back") } },
         )
+        if (panel.limited) Text(stringResource(R.string.guide_edit_limited), style = VortXTheme.type.label,
+            modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
         if (numbers.conflict) {
             Text(stringResource(R.string.live_number_conflict), style = VortXTheme.type.label,
                 modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
@@ -164,6 +183,7 @@ internal fun LiveGuideContent(
             })
             Chip(stringResource(R.string.live_guide_sport), false, { tools.findEvents = true })
             FixtureAgendaButton(tools, tv = false)
+            GuideEditButton(panel, tools, tv = false)
             Chip("Earlier", selected = false, onClick = { timeline = timeline.shift(now, -PAGE_HALF_HOURS) })
             Chip("Later", selected = false, onClick = { timeline = timeline.shift(now, PAGE_HALF_HOURS) })
             if (state.favourites.isNotEmpty() || favouritesOnly) {
@@ -190,7 +210,7 @@ internal fun LiveGuideContent(
             }
         }
         if (channels.isNotEmpty() && shown.isEmpty()) {
-            Text(stringResource(R.string.live_no_favourites),
+            Text(stringResource(if (filtered.isEmpty()) R.string.live_no_favourites else R.string.guide_edit_empty),
                 style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                 modifier = Modifier.padding(VortXTheme.spacing.edge))
             return@Column
@@ -213,8 +233,14 @@ internal fun LiveGuideContent(
                             LaunchedEffect(loader, channel.stationKey, now) {
                                 if (!tools.agenda) loader.request(channel, stillListed = current)
                             }
+                            val source = panel.projection?.source(channel)?.takeIf { it.stationKey != channel.stationKey }
+                            LaunchedEffect(loader, source?.stationKey, now) {
+                                if (!tools.agenda && source != null && panel.session?.valid() == true) {
+                                    loader.request(source) { current() && panel.session.valid() }
+                                }
+                            }
                             GuideRow(channel, loader, numbers.byKey[channel.key], state, live, schedules[channel.stationKey], window, dpPerMinute, trackWidth,
-                                channelWidth, now, timeFormat, metrics, onSelect = { tools.selected = GuideMatch(channel, it) }) { onOpen(channel) }
+                                channelWidth, now, timeFormat, metrics, panel.projection?.logo(channel) ?: channel.logo, onSelect = { tools.selected = GuideMatch(channel, it) }) { onOpen(channel) }
                         }
                     }
                     if (now in window) {
@@ -224,6 +250,8 @@ internal fun LiveGuideContent(
                 }
             }
         }
+    }
+    LiveNumberOverlay(numberInput, Modifier.align(Alignment.TopEnd).padding(VortXTheme.spacing.edge))
     }
 }
 
@@ -242,6 +270,7 @@ private fun GuideRow(
     now: Long,
     timeFormat: DateFormat,
     metrics: GuideMetrics,
+    logo: String?,
     onSelect: (LiveGuideProgramme) -> Unit,
     onOpen: () -> Unit,
 ) {
@@ -262,8 +291,8 @@ private fun GuideRow(
             if (number != null) {
                 Text(number.toString(), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary), maxLines = 1)
             }
-            if (channelWidth >= 120.dp && name == channel.name && channel.logo != null) {
-                AsyncImage(model = channel.logo, contentDescription = null, modifier = Modifier.size(28.dp))
+            if (channelWidth >= 120.dp && name == channel.name && logo != null) {
+                AsyncImage(model = logo, contentDescription = null, modifier = Modifier.size(28.dp))
             }
             Text(name, style = metrics.title, maxLines = 2, modifier = Modifier.weight(1f, fill = false))
             if (favourite) Icon(VortXIcons.starFill, contentDescription = null, tint = VortXTheme.colors.accentBright, modifier = Modifier.size(14.dp))
@@ -281,7 +310,7 @@ private fun GuideRow(
                         segments.forEach { segment ->
                             when (segment) {
                                 is LiveGuideSegment.Gap -> Spacer(Modifier.width(segment.width.dp))
-                                is LiveGuideSegment.Cell -> cell(guideProgrammeText(channel, segment.cell.programme), range(segment.cell.programme, timeFormat),
+                                is LiveGuideSegment.Cell -> cell(guideProgrammeText(channel, segment.cell.programme), guideCellTime(segment, timeFormat),
                                     segment.cell.width.dp, segment.cell.programme.isOn(now), segment.cell.programme)
                             }
                         }
@@ -353,7 +382,3 @@ private fun GuideCell(
         detail?.let { Text(it, style = metrics.detail, maxLines = 1) }
     }
 }
-
-private fun range(programme: LiveGuideProgramme, format: DateFormat): String =
-    if (programme.knownEnd) "${format.format(Date(programme.startMs))} – ${format.format(Date(programme.endMs))}"
-    else format.format(Date(programme.startMs))

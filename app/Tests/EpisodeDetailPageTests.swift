@@ -43,6 +43,45 @@ import Foundation
         navigation.jump(to: base.sections[7])
         precondition(page(navigation).episodes.compactMap(\.episode) == Array((701...800).reversed()))
         precondition(all.first?.id == "s1/1" && all.last == other)
+        let dates: [String?] = ["2022-03-04", nil, "2020-01-02T00:30:00.000+01:00",
+                                "2022-03-04T00:00:00Z", "2023-02-29", "2022-01-01"]
+        let dated = dates.enumerated().map { index, date in
+            CoreVideo(id: "d\(index)", title: "Secret", released: date, overview: nil, thumbnail: nil,
+                      season: 1, episode: index + 1)
+        }
+        func projected(_ order: EpisodeNavigator.Order, query: String = "") -> [String] {
+            var nav = EpisodeNavigator()
+            nav.order = order
+            nav.search(query)
+            return EpisodeDetailPage(navigation: nav, selected: dated, available: dated, season: 1,
+                spoilerSafe: true, watched: ["d0", "d4"], ratings: [:], ratingSeason: nil, ratingTitle: nil,
+                title: "date-show").episodes.map(\.id)
+        }
+        precondition(projected(.oldestAirDate) == ["d2", "d5", "d0", "d3", "d1", "d4"])
+        precondition(projected(.newestAirDate) == ["d0", "d3", "d5", "d2", "d1", "d4"])
+        precondition(projected(.unwatchedFirst) == ["d1", "d2", "d3", "d5", "d0", "d4"])
+        precondition(projected(.unwatchedFirst, query: "secret") == ["d0", "d4"])
+        precondition(projected(.newestAirDate, query: "#5") == ["d4"])
+        precondition(projected(.ascending) == dated.map(\.id), "the launch inventory is immutable")
+        var finder = EpisodeNavigator()
+        finder.search("twist")
+        let masked = EpisodeDetailPage(navigation: finder, selected: rows, available: all, season: 1,
+            spoilerSafe: false, watched: [], ratings: [1023: EpisodeScores(imdb: 10)],
+            ratingSeason: 1, ratingTitle: "show", title: "show", hidden: ["s1/1023"])
+        precondition(masked.episodes.isEmpty && !masked.canRank, "hidden rows cannot offer ratings or search results")
+        let visible = rows.map(\.id)
+        var reordered = EpisodeNavigator()
+        reordered.order = .unwatchedFirst
+        precondition(reordered.restoredAnchor(after: .init(), previousIDs: visible, focused: nil,
+                                             firstVisible: 1022, resume: nil) == rows[1022].id)
+        precondition(reordered.restoredAnchor(after: .init(), previousIDs: visible, focused: rows[12].id,
+                                             firstVisible: 1022, resume: nil) == rows[12].id)
+        precondition(reordered.restoredAnchor(after: .init(), previousIDs: ["repeated", "repeated"], focused: "repeated",
+                                             firstVisible: 1, resume: nil) == nil)
+        precondition(reordered.restoredAnchor(after: finder, previousIDs: visible, focused: nil,
+                                             firstVisible: 10, resume: "resume") == "resume")
+        precondition(finder.restoredAnchor(after: reordered, previousIDs: visible, focused: nil,
+                                          firstVisible: 10, resume: "resume") == nil)
         print("PASS actual Detail projections, long seasons, explicit reveals, rating and title isolation")
     }
 }

@@ -78,6 +78,7 @@ import { markFocus, restoreFocus } from "../lib/focusKeep";
 import { isDesktop } from "../lib/desktop";
 import { wirePlayerEditors } from "../lib/playerActions";
 import { wireShortcutEditor } from "./playbackShortcuts";
+import { hiddenRecommendations } from "../lib/hiddenRecommendations";
 import { wireSettingsSearch } from "./settingsSearch";
 import { copyButton, copyPanel, wireProfileCopy } from "./profileCopy";
 import type { Addon } from "../lib/types";
@@ -318,6 +319,9 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
       ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled, skipEditor?.values, skipEditor?.introPromptSeconds, endEditor?.enabled)}
       ${cinemaSection()}
+      ${unavailable || active.kids || !hiddenRecommendations() ? "" : group("live-guide", "Live TV",
+        row("TV guide and listings", '<a class="chip" href="#/live?edit=guide">Edit TV guide</a>',
+          "Match a station, import XMLTV, adjust programme times, change logos or choose a preferred guide language."))}
       ${advisorySection()}
       ${episodeEditor ? episodeSection(episodeEditor) : ""}
       ${unavailable || active.kids ? "" : notificationsSection()}

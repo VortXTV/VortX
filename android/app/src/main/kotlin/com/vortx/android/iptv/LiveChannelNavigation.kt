@@ -101,7 +101,7 @@ class LivePlayerChannels internal constructor(
     internal fun canChooseBackup() = backups?.visit === visit && live.backupsCurrent(original, visit.owner) &&
         mounted() && visit.current() && backups.current()
 
-    internal fun recordingBoard() = live.stationBoard(visit.board.data, original, visit.owner, visit.current)
+    internal fun recordingBoard() = live.stationBoard(visit.board.data, original, visit.owner, current = visit.current)
 
     internal fun recordingViewerCurrent() = live.layoutCurrent(original, visit.owner)
 

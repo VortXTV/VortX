@@ -9,7 +9,7 @@ import SwiftUI
 /// no VOD chrome) and plays through the player's live-tuned path. The TV guide (`TVLiveGuideView`) shows the
 /// same channels against time, from the schedules their add-ons publish.
 ///
-/// Above the add-on rows sit the profile's own: Favourites (in the order they were added) and Recent channels
+/// Above the add-on rows sit the profile's own: Favourites (in the viewer’s chosen order) and Recent channels
 /// (the last ten played), with a chip that flips back to the previous channel. A reminder that falls due shows
 /// as a banner at the top. Hold Select on a channel to add or remove the favourite.
 ///
@@ -51,6 +51,7 @@ struct LiveView: View {
                                 CoreChannelRowView(row: row, focusModel: focusModel, onOpen: open)
                             }
                         } else if !core.liveBoardRows.isEmpty {
+                            LiveStationRepairButton()
                             Text("The channel list has changed. Open Live TV to choose a channel.")
                                 .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                                 .padding(.horizontal, Theme.Space.screenEdge)
@@ -116,7 +117,7 @@ struct LiveView: View {
     }
 
     private func memoryRows(_ board: LiveStationBoard) -> [LiveStationBoard.Rail] {
-        let favourites = board.saved(live.favourites)
+        let favourites = board.favourites(live.favourites)
         let recents = board.saved(live.recents)
         var rows: [LiveStationBoard.Rail] = []
         if !favourites.isEmpty {
@@ -146,8 +147,8 @@ struct LiveView: View {
     /// First render shows the first channel's art, so the hero is never an empty canvas.
     private func seed() {
         let item = LiveStationAccess().catalogue?.visible.rows.first?.items.first
-        if let item, !item.channel.isEventListing, !LiveAgendaCaption.protected(item.name) {
-            focusModel.seedIfEmpty(item.meta.focusedHero)
+        if let item, !item.channel.isEventListing, !LiveAgendaCaption.protected(item.meta.name), !LiveAgendaCaption.protected(item.name) {
+            focusModel.seedIfEmpty(item.meta.stationHero(title: item.channel.tileName))
         }
     }
 
@@ -169,6 +170,7 @@ struct CoreChannelRowView: View {
     let row: LiveStationBoard.Rail
     var focusModel: FocusedItemModel? = nil
     let onOpen: (LiveStationBoard.Listing) -> Void
+    var onReachEnd: (() -> Void)?
     @EnvironmentObject private var theme: ThemeManager
 
     var body: some View {
@@ -182,11 +184,12 @@ struct CoreChannelRowView: View {
                                     onFocus: focusModel.map { model in
                                         {
                                             guard access.accepts(item.channel) else { return }
-                                            if item.channel.isEventListing || LiveAgendaCaption.protected(item.name) {
+                                            if item.channel.isEventListing || LiveAgendaCaption.protected(item.meta.name) || LiveAgendaCaption.protected(item.name) {
                                                 model.resetFocus()
-                                            } else { model.focus(item.meta.focusedHero) }
+                                            } else { model.focus(item.meta.stationHero(title: item.channel.tileName)) }
                                         }
                                     })
+                            .onAppear { if item.id == row.items.last?.id { onReachEnd?() } }
                     }
                 }
                 .padding(.horizontal, Theme.Space.screenEdge)
@@ -245,7 +248,7 @@ struct ChannelTile: View {
                 RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                     .strokeBorder(Theme.Palette.hairline, lineWidth: 0.5)
             )
-            Text(verbatim: LiveAgendaCaption.safe(meta.name, event: channel.isEventListing))
+            Text(verbatim: channel.tileName)
                 .font(.system(size: 18, weight: .medium))
                 .lineLimit(1).truncationMode(.tail)
                 .foregroundStyle(Theme.Palette.textSecondary)

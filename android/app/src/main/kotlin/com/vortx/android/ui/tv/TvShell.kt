@@ -283,6 +283,8 @@ fun TvShell(
                         TvDiscoverScreen(viewModel<DiscoverViewModel>(factory = factory), onItem, modifier = Modifier.weight(1f), signedIn = signedIn, reselectSignal = reselectSignal)
                     } else HomeWithPinnedFolders(tv = true, onPlay = onPlayDownloaded) {
                         TvHomeScreen(viewModel<HomeViewModel>(factory = factory), onItem, modifier = Modifier.weight(1f), reselectSignal = reselectSignal,
+                            liveRow = com.vortx.android.ui.components.rememberLiveHomeRow(
+                                factory, !hiddenTabs.hideLive, tv = true, open = onLiveItem),
                             onImportedCollections = onImportedCollections?.let { open -> { open(true) } },
                             onAddons = { changeDestination(TvDestination.ADDONS) },
                             importedReturnSignal = if (importedFromHome) importedReturnSignal else 0,
@@ -350,6 +352,7 @@ fun TvShell(
                     TvSearchScreen(
                         viewModel = viewModel<SearchViewModel>(factory = factory),
                         onItem = onItem,
+                        onLiveItem = if (hiddenTabs.hideLive) null else onLiveItem,
                         onPlayLinkClick = {
                             showPlayLinkSheet = true
                         },

@@ -4,6 +4,7 @@ import type { Addon, MetaItem } from "../lib/types";
 import { catalogRefs, catalogPages, type CatalogRef } from "../lib/addon";
 import { escapeHtml, httpUrl } from "../lib/dom";
 import { hashFor } from "../lib/router";
+import { catalogueName, liveCatalogue, watchLiveCatalogue } from "./liveCatalogue";
 import { isLiveType } from "../lib/liveGuide";
 import { bindFamilyPicker } from "./familyPicker";
 import { bindDiscoverFilters } from "./discoverFilters";
@@ -54,6 +55,7 @@ interface CatState {
   pages: ReturnType<typeof catalogPages>;
   controller: AbortController;
   grid: HTMLElement;
+  live: ReturnType<typeof watchLiveCatalogue>;
   filters?: ReturnType<typeof bindDiscoverFilters>;
   started?: boolean;
   token: number;
@@ -67,6 +69,7 @@ export function disposeDiscover(): void {
   const previous = cat;
   cat = null;
   previous?.filters?.dispose();
+  previous?.live.dispose();
   previous?.controller.abort();
   const picker = document.getElementById("family-picker-slot");
   if (picker) { picker.hidden = true; picker.textContent = ""; }
@@ -152,6 +155,13 @@ async function loadSelectedCatalog(): Promise<void> {
       },
     }), token, controller: new AbortController(),
     canPreview,
+    live: watchLiveCatalogue(() => {
+      if (state !== cat) return;
+      disposeDiscover();
+      mountFeatured([]);
+      grid.textContent = "The selection changed. Reopen Discover to refresh.";
+      if (wrap) wrap.innerHTML = "";
+    }),
     // The default Discover URL may render a different first available type. previewAccess
     // checks the original route independently, including changes before the next render.
     canGuide: () => !!live?.addons.includes(ref.addon) && live.current() && order.current() &&
@@ -200,7 +210,7 @@ export async function loadMoreDiscover(action?: HTMLElement): Promise<void> {
   const state = cat;
   if (action && !document.getElementById("discover-more-wrap")?.contains(action)) return;
   if (!state) return;
-  const fresh = await state.pages.read(() => gridCurrent(state), state.controller.signal);
+  const rows = await state.pages.read(() => gridCurrent(state), state.controller.signal);
   if (state !== cat || state.token !== reqToken || state.grid !== document.getElementById("discover-grid")) return;
   const { grid, pages } = state;
   const wrap = document.getElementById("discover-more-wrap");
@@ -208,7 +218,8 @@ export async function loadMoreDiscover(action?: HTMLElement): Promise<void> {
     if (wrap) wrap.innerHTML = "";
     return;
   }
-  if (!fresh) return;
+  if (!rows) return;
+  const fresh = liveCatalogue(state.ref, rows, state.current, curAddons, state.live);
   if (state.filters && !state.filters.check()) {
     if (!state.current()) return;
     state.filters = undefined;
@@ -250,7 +261,7 @@ function appendCards(grid: HTMLElement, items: MetaItem[], state: CatState): num
       button.type = "button";
       button.setAttribute("aria-haspopup", "dialog");
       const label = guide ? "TV guide" : "Preview";
-      button.setAttribute("aria-label", `${label} ${item.name}`);
+      button.setAttribute("aria-label", `${label} ${catalogueName(item)}`);
       button.textContent = label;
       const current = guide ? () => allowed() && state.canGuide() : allowed;
       button.addEventListener("click", () => showDiscoverPreview(button, item, current, guide));

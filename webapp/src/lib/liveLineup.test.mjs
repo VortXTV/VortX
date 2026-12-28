@@ -2,7 +2,20 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 
+// Keep the isolated storage tests independent of the browser session. The
+// native roster, generation and retirement paths run in liveLineup.privacy.
+const grant = "data:text/javascript," + encodeURIComponent(`
+  let selected;
+  export function select(viewer) { selected = viewer; }
+  export function hiddenRecommendations() {
+    const row = selected;
+    return { ...row, key: "device", owner: "generation", current: () => selected === row };
+  }
+`);
+const { select } = await import(grant);
 registerHooks({ resolve(specifier, context, next) {
+  if (specifier === "./hiddenRecommendations" && context.parentURL?.endsWith("/liveLineup.ts"))
+    return { url: grant, shortCircuit: true };
   if (specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier) && context.parentURL)
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   return next(specifier, context);
@@ -11,6 +24,7 @@ registerHooks({ resolve(specifier, context, next) {
 const { channelsFrom, forgetLiveProfile, purgeAllLiveMemory } = await import("./liveGuide.ts");
 const { LiveLineup } = await import("./liveLineup.ts");
 const viewer = { account: "private-account", id: "private-viewer", nativeScope: "scope", binding: "slot", owner: true };
+select(viewer);
 const source = "https://fixture.invalid/private-stream/manifest.json";
 const current = () => true;
 const station = (id, group) => ({ name: "Channel " + id, type: "tv", id, "group-title": group });
@@ -41,10 +55,12 @@ test("only the exact installation, account, owner, profile and binding can read,
     assert.equal(other.save(draft), false);
     assert.notEqual(first.key, other.key);
   }
+  select(otherViewer);
   const other = new LiveLineup(store, otherViewer, source, current, "fixture");
   const edit = other.draft(rows);
   edit.toggleChannel(rows[0]);
   assert.ok(other.save(edit));
+  select(viewer);
   forgetLiveProfile(viewer.id);
   assert.deepEqual([...store.data.keys()], [other.key]);
   purgeAllLiveMemory();
@@ -172,8 +188,11 @@ test("Live alternatives persist only validated links scoped to current account, 
     assert.equal(store.getItem(original.key), invalid);
   }
   store.data.set(original.key, encoded);
-  const other = open({ ...viewer, id: "two" });
+  const otherViewer = { ...viewer, id: "two" };
+  select(otherViewer);
+  const other = open(otherViewer);
   assert.equal(other.save(other.stations[0], new Set([other.stations[1]])), true);
+  select(viewer);
   forgetLiveProfile(viewer.id);
   assert.deepEqual([...store.data.keys()], [other.key]);
   purgeAllLiveMemory();
@@ -201,4 +220,186 @@ test("Live alternatives keep multiple directed links independent across partial 
   const back = open();
   assert.equal(back.targets(rows[1]).length, 0, "unlinking from a backup removes only the chosen pair");
   assert.equal(back.targets(rows[0])[0].row.channel.id, "c", "editing a partial list preserves dormant links");
+});
+
+test("station changes preserve source data, ignore bad labels and reject cross-playlist number collisions", async () => {
+  const { LiveChannelNumbers } = await import("./liveGuide.ts");
+  const store = storage(), owner = new LiveLineup(store, viewer, source, current, "fixture");
+  const list = channelsFrom([{ addonBase: source, items: [
+    { ...station("raw-one", "News"), name: "US | World news", channelNumber: 8 },
+    { ...station("raw-two", "News"), name: "us | Morning" },
+    { ...station("raw-three", "Local"), name: "US |" },
+  ] }]);
+  const [one, two] = list;
+  const draft = owner.draft(list), original = structuredClone(list);
+  for (const bad of ["https://unit.invalid/private", "x\u202ey", "token=private", "x".repeat(81), "x\nnext"]) {
+    assert.ok(draft.editStation(one, bad, "99"));
+    assert.ok(draft.rename(draft.groups[0], bad));
+    assert.ok(draft.setPrefix(bad));
+  }
+  for (const bad of ["0", "10000", "1.5", "-2", "3e1", "01", "8"]) assert.ok(draft.editStation(two, "Early", bad));
+  assert.ok(draft.editStation(two, "Early", "20", new Set([20])));
+  assert.equal(draft.serialise(), null);
+  assert.equal(draft.setPrefix("US |"), "");
+  assert.equal(draft.editStation(one, "Late edition", "2"), "");
+  assert.ok(draft.editStation(two, "late EDITION", "99"));
+  assert.ok(draft.editStation(two, "Early", "2"));
+  assert.ok(draft.rename(draft.groups[0], " local "));
+  assert.equal(draft.rename(draft.groups[0], "Headlines"), "");
+  assert.deepEqual(list, original, "draft edits never mutate the live source");
+  assert.ok(owner.save(draft));
+  assert.doesNotMatch(store.getItem(owner.key), /private|raw-|News|Local|World news|Morning|manifest|https:/);
+  const saved = owner.draft(list);
+  assert.equal(saved.groups[0].name, "Headlines");
+  saved.applyLabels();
+  assert.deepEqual(list.map(row => row.name), ["Late edition", "Morning", "US |"]);
+  assert.deepEqual(list.map(row => row.groups), original.map(row => row.groups));
+  assert.deepEqual(one.providerNumbers, [8]);
+  const base = LiveChannelNumbers.lineup(list);
+  const local = LiveChannelNumbers.lineup(list, base.reserved, [], owner.numbers);
+  assert.equal(local.byNumber.get(2), one);
+  assert.equal(local.byNumber.size, 3);
+  assert.equal(new Set(local.byKey.values()).size, 3);
+  assert.equal(base.byNumber.get(8), one, "provider numbering unchanged");
+  const next = channelsFrom([{ addonBase: source, items: [{ ...station("late", "Local"), channelNumber: 2 }] }], list);
+  const contested = LiveChannelNumbers.lineup(next, base.reserved, [], owner.numbers);
+  assert.equal(contested.byNumber.has(2), false, "late competing metadata cannot silently change a shortcut target");
+  assert.ok(contested.conflict);
+  assert.ok(owner.save(saved.reset()));
+  owner.draft(list).applyLabels();
+  assert.deepEqual(list.map(row => row.name), original.map(row => row.name));
+  assert.equal(store.data.size, 0);
+});
+
+test("personal groups use visible membership only, retain missing channels and support reorder, follow and removal", () => {
+  const store = storage(), owner = new LiveLineup(store, viewer, source, current, "fixture");
+  const list = channelsFrom([{ addonBase: source, items: [station("one", "Talk"), station("two", "Talk"), station("three", "Culture")] }]);
+  const draft = owner.draft(list);
+  assert.equal(draft.setCollection(undefined, "Evenings", [list[2], list[1], list[0]]), "");
+  assert.ok(draft.setCollection(undefined, "evenings", [list[0]]));
+  assert.ok(draft.setCollection(undefined, "Talk", [list[1]]));
+  assert.equal(draft.setCollection(undefined, "Following", draft.groups[0]), "");
+  draft.moveCollection(1, -1);
+  const [follow, manual] = draft.collections();
+  assert.deepEqual(follow.channels, list.slice(0, 2));
+  assert.ok(owner.save(draft));
+  const partial = owner.draft([list[0], list[2]]);
+  assert.equal(partial.setCollection(manual.key, "Weekend", [list[0], list[2]]), "");
+  assert.ok(owner.save(partial));
+  const more = channelsFrom([{ addonBase: source, items: [station("four", "Talk")] }], list);
+  const again = owner.draft(more);
+  assert.deepEqual(again.collections()[1].channels.map(c => c.id), ["one", "two", "three"]);
+  assert.equal(again.collections()[1].key, manual.key);
+  assert.deepEqual(again.collections()[0].channels.map(c => c.id), ["one", "two", "four"]);
+  again.toggleGroup(again.groups[0]);
+  assert.deepEqual(again.collections().map(c => c.channels.map(row => row.id)), [[], ["three"]]);
+  assert.ok(again.setCollection(follow.key, "Different", again.groups[0]));
+  assert.ok(again.setCollection(undefined, "No leaks", [more[0]]));
+  assert.deepEqual(again.visibleGroups().map(g => g.name), ["Weekend", "Culture"]);
+  again.removeCollection(manual.key);
+  assert.deepEqual(again.visibleGroups().map(g => g.name), ["Culture"]);
+  assert.ok(owner.save(again));
+  assert.doesNotMatch(store.getItem(owner.key), /one|two|three|four|Talk|Culture|Channel|private|https:/);
+});
+
+test("viewer group choices and favourite order are opaque, scoped, stale-safe and purged with Live", async () => {
+  const { LiveGroupChoices } = await import("./liveLineup.ts");
+  const store = storage();
+  globalThis.localStorage = store;
+  const choices = new LiveGroupChoices(store, viewer, current);
+  const lineup = new LiveLineup(store, viewer, source, current, "fixture");
+  const group = lineup.draft(rows).visibleGroups()[0];
+  assert.ok(choices.save({ home: group.key, last: group.key }));
+  assert.ok(choices.save({ favourites: [rows[1].stationKey, rows[0].stationKey] }));
+  assert.deepEqual(choices.arrange([...rows]), [rows[1], rows[0], rows[2]]);
+  assert.doesNotMatch(store.getItem(choices.key), /private|Talk|Culture|fixture|Channel|manifest/);
+  for (const profile of [{ account: "a" }, { id: "x" }, { nativeScope: "s" }, { binding: "b" }, { owner: false }]) {
+    const other = new LiveGroupChoices(store, { ...viewer, ...profile }, current);
+    assert.notEqual(other.key, choices.key);
+    assert.equal(other.home, "");
+  }
+  assert.equal(choices.save({ last: "raw" }), false);
+  const stale = new LiveGroupChoices(store, viewer, current);
+  assert.ok(choices.save({ home: "" }));
+  assert.equal(stale.save({ last: "" }), false);
+  forgetLiveProfile(viewer.id);
+  assert.equal(store.data.size, 0);
+});
+
+test("unreadable station edits cannot reveal hidden channels or overwrite the readable visibility policy", () => {
+  const store = storage(), owner = new LiveLineup(store, viewer, source, current, "fixture");
+  const draft = owner.draft(rows);
+  draft.toggleChannel(rows[0]);
+  draft.toggleGroup(draft.groups[1]);
+  assert.equal(draft.editStation(rows[1], "Afternoon", "27"), "");
+  assert.ok(owner.save(draft));
+  const saved = JSON.parse(store.getItem(owner.key));
+  saved.edits.numbers[0][1] = -1;
+  const corrupt = JSON.stringify(saved);
+  store.setItem(owner.key, corrupt);
+  const bad = new LiveLineup(store, viewer, source, current, "fixture");
+  assert.equal(bad.editable, false);
+  assert.deepEqual(bad.draft(rows).visible(), [rows[1]]);
+  assert.equal(bad.save(bad.draft(rows)), false);
+  assert.equal(store.getItem(owner.key), corrupt);
+  for (const malformed of ["{", "x".repeat(2_500_001), JSON.stringify({ ...saved, stations: ["unknown"] })]) {
+    store.setItem(owner.key, malformed);
+    const unknown = new LiveLineup(store, viewer, source, current, "fixture");
+    assert.equal(unknown.editable, false);
+    assert.deepEqual(unknown.draft(rows).visible(), []);
+  }
+});
+
+test("Undo preserves an oversized unsaved draft instead of silently resetting visibility", () => {
+  const store = storage(), owner = new LiveLineup(store, viewer, source, current, "fixture");
+  const list = Array.from({ length: 34000 }, (_, i) => ({ ...rows[0], stationKey: "station." + i.toString(16).padStart(64, "0") }));
+  const draft = owner.draft(list);
+  list.forEach(row => draft.toggleChannel(row));
+  assert.equal(owner.save(draft), false);
+  const prior = draft.snapshot();
+  draft.toggleChannel(list[0]);
+  assert.equal(prior.visible().length, 0);
+  assert.equal(draft.visible().length, 1);
+  assert.equal(store.data.size, 0);
+});
+
+test("a dormant explicit number cannot be reassigned, including when later provider metadata contests it", async () => {
+  const { LiveChannelNumbers } = await import("./liveGuide.ts");
+  const old = new Map([[rows[0].stationKey, 1]]);
+  for (const providerNumbers of [[], [1]]) {
+    const result = LiveChannelNumbers.lineup([{ ...rows[1], providerNumbers }], new Map(), [], old);
+    assert.equal(result.byNumber.has(1), false);
+    assert.equal(result.byKey.has(rows[0].stationKey), false);
+    assert.equal(result.byNumber.get(2)?.stationKey, rows[1].stationKey);
+    assert.equal(result.conflict, providerNumbers.length > 0);
+  }
+});
+
+test("late duplicate provider labels stay distinct, prefix preview agrees with the visible shared membership", () => {
+  const owner = new LiveLineup(storage(), viewer, source, current, "fixture");
+  const list = channelsFrom([{ addonBase: source, items: [
+    { ...station("first", "Second"), name: "First" },
+    { ...station("shared", "First"), name: "Prefix • Chosen" },
+    { ...station("shared", "Second"), name: "Prefix • Other" },
+    { ...station("accent", "SECOND"), name: "Alpha" },
+  ] }]);
+  const draft = owner.draft(list);
+  assert.equal(new Set(draft.visibleGroups().map(group => group.name.toLowerCase())).size, 3);
+  assert.match(draft.preview("prefix •"), /Prefix • Chosen → Chosen/);
+  assert.equal(draft.setPrefix("PREFIX •"), "");
+  draft.applyLabels();
+  assert.equal(list[1].name, "Chosen");
+  assert.equal(draft.displayName(list[1]), "Chosen");
+  draft.toggleGroup(draft.groups[1]);
+  assert.equal(draft.displayName(list[1]), "Other");
+  assert.doesNotMatch(draft.preview("prefix •"), /Chosen/);
+});
+
+test("an explicit number cannot select one of the station’s conflicting provider claims", () => {
+  const owner = new LiveLineup(storage(), viewer, source, current, "fixture");
+  const ambiguous = { ...rows[0], providerNumbers: [12, 13] };
+  const draft = owner.draft([ambiguous]);
+  for (const n of ["12", "13"]) assert.match(draft.editStation(ambiguous, "", n), /conflict|use/i);
+  assert.equal(draft.serialise(), null);
+  assert.equal(draft.editStation(ambiguous, "", "14"), "");
 });

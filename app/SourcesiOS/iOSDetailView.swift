@@ -372,6 +372,8 @@ struct iOSDetailView: View {
 
     // BEGIN RANDOM PICK EPISODE STATE
     @State private var randomEpisodeSession = RandomPickPolicy.Session()
+    @State private var randomEpisodeShuffle: EpisodeShuffleAdmission?
+    @State private var randomEpisodeUnavailable = false
     @State private var randomEpisodePreview: RandomPickPolicy.Ticket?
     @State private var randomEpisodeAccess: RandomPickUIAccess?
     @State private var randomEpisodeSource: RandomPickPolicy.EpisodeSource?
@@ -1143,10 +1145,12 @@ struct iOSDetailView: View {
                 RandomPickPreviewCard(ticket: ticket,
                     onOpen: { openRandomEpisode(ticket, autoPlay: false) },
                     onPlay: { openRandomEpisode(ticket, autoPlay: true) },
-                    onPickAgain: { pickRandomEpisodeAgain(ticket) })
+                    onPickAgain: { pickRandomEpisodeAgain(ticket) },
+                    shuffle: randomEpisodeShuffle?.choice)
                     .id(ticket.id)
             }
         }
+        .episodeShuffleNotice($randomEpisodeUnavailable)
         .navigationDestination(isPresented: randomEpisodePresented) { randomEpisodeDestination }
         .onReceive(profiles.$activeID) { profileID in
             if let ticket = randomEpisodeSession.ticket, ticket.profileID != profileID { clearRandomEpisodePick() }
@@ -2665,18 +2669,24 @@ struct iOSDetailView: View {
     // BEGIN RANDOM PICK EPISODE HELPERS
     private var randomEpisodeScope: String { "detail:\(metaRequestID):\(effectiveType)" }
 
-    private func selectRandomEpisode() {
+    private func selectRandomEpisode(_ choice: RandomPickPolicy.Shuffle? = nil) {
         cancelPendingQuickWatch() // A new manual selection supersedes queued Library Play.
         guard let currentMeta = meta else { clearRandomEpisodePick(); return }
         guard let access = RandomPickUIAccess.capture(profiles: profiles, core: core) else { clearRandomEpisodePick(); return }
-        let candidates = RandomPickPolicy.eligibleEpisodes(currentMeta.videos ?? [], now: Date())
+        guard playbackQueueToken == nil, initialTraktNextEpisodeOffer == nil,
+              let option = choice ?? randomEpisodeShuffle?.choice,
+              let shuffle = EpisodeShuffleAdmission(choice: option, meta: currentMeta, core: core, profiles: profiles)
+        else { clearRandomEpisodePick(); randomEpisodeUnavailable = true; return }
+        let candidates = shuffle.candidates(core: core, profiles: profiles)
+        let currentID = core.detailEpisodePosition(id: currentMeta.id, type: currentMeta.type)?.videoId
         var generator = SystemRandomNumberGenerator()
+        randomEpisodeShuffle = shuffle
         randomEpisodeAccess = access
         randomEpisodeSource = RandomPickPolicy.EpisodeSource(currentMeta)
-        randomEpisodePreview = randomEpisodeSession.select(
-            candidates.map { RandomPickPolicy.episodeRecord($0, type: currentMeta.type) },
+        randomEpisodePreview = randomEpisodeSession.selectEpisode(
+            candidates, type: currentMeta.type, options: option, currentID: currentID,
             profileID: profiles.activeID, scope: randomEpisodeScope, using: &generator)
-        if randomEpisodePreview == nil { clearRandomEpisodePick() }
+        if randomEpisodePreview == nil { clearRandomEpisodePick(); randomEpisodeUnavailable = true }
     }
 
     private func currentRandomEpisode(_ origin: RandomPickPolicy.Ticket) -> (CoreMetaItem, CoreVideo)? {
@@ -2685,7 +2695,7 @@ struct iOSDetailView: View {
               RandomPickPolicy.EpisodeSource(currentMeta) == randomEpisodeSource else {
             clearRandomEpisodePick(); return nil
         }
-        let current = RandomPickPolicy.eligibleEpisodes(currentMeta.videos ?? [], now: Date())
+        let current = randomEpisodeShuffle?.candidates(core: core, profiles: profiles)
             .first { $0.id == origin.record.identity.id }
         guard randomEpisodeSession.accepts(origin, profileID: profiles.activeID, scope: randomEpisodeScope,
                 ownerIsCurrent: randomEpisodeAccess?.isCurrent(profiles: profiles, core: core) == true,
@@ -2700,6 +2710,7 @@ struct iOSDetailView: View {
                                                      source: RandomPickPolicy.EpisodeSource) -> Bool {
         guard randomEpisodeSession.ticket == origin, let currentMeta = meta,
               RandomPickPolicy.EpisodeSource(currentMeta) == source,
+              let shuffle = randomEpisodeShuffle, shuffle.permits(video, core: core, profiles: profiles),
               RandomPickPolicy.eligibleEpisodes([video], now: Date()).contains(video) else { return false }
         return randomEpisodeSession.accepts(origin, profileID: profiles.activeID, scope: randomEpisodeScope,
             ownerIsCurrent: randomEpisodeAccess?.isCurrent(profiles: profiles, core: core) == true,
@@ -2754,6 +2765,7 @@ struct iOSDetailView: View {
         randomEpisodePreview = nil
         randomEpisodeRoute = nil
         randomEpisodeSource = nil
+        randomEpisodeShuffle = nil
         randomEpisodeAccess = nil
         randomEpisodeSession.clear()
     }
@@ -4661,7 +4673,9 @@ struct iOSDetailView: View {
             backdrop
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 HStack(alignment: .center, spacing: Theme.Space.sm) {
-                    titleOrLogo
+                    if let station = liveChannelPage?.channel, station.localName != nil || station.localNumber != nil {
+                        Text(verbatim: station.tileName).font(Theme.Typography.sectionTitle).lineLimit(2)
+                    } else { titleOrLogo }
                     liveBadge
                 }
                 metaRow
@@ -4874,6 +4888,7 @@ struct iOSDetailView: View {
     }
 
     @State private var episodeNavigation = EpisodeNavigator()
+    @State private var episodeOrderAnchor: String?
     @State private var episodeNavigationLifetime = UUID()
     @State private var episodeRailInitialPosition = EpisodeRailInitialPositionPolicy()
     @StateObject private var manualWatchedAction = ProfileMutationPresentation()
@@ -4963,10 +4978,15 @@ struct iOSDetailView: View {
                                     scores: chartScores, offer: initialTraktNextEpisodeOffer,
                                     begin: { cancelPendingQuickWatch() }, jump: jumpToChartEpisode)
             }
-            Button(action: selectRandomEpisode) {
-                Label("Random episode", systemImage: "shuffle")
+            if meta?.type == "series", meta?.indicatesLive == false, !selectingEpisodes,
+               playbackQueueToken == nil, initialTraktNextEpisodeOffer == nil, profiles.active?.isKids == false,
+               !WatchPartyLobby.shared.isPartyPage(watchPartyPage) {
+                EpisodeShuffleButton(season: season) { choice in
+                    guard !episodeSectionSuspended else { return }
+                    selectRandomEpisode(choice)
+                }
+                .id("shuffle-\(episodeRailScope)-\(season)")
             }
-            .buttonStyle(ChipButtonStyle())
             #if !os(tvOS)
             if downloads.permitsLibrary { episodeDownloadMenu(videos) }
             #endif
@@ -4986,11 +5006,12 @@ struct iOSDetailView: View {
 
     private func retireEpisodeNavigation() {
         episodeNavigationLifetime = UUID()
+        episodeOrderAnchor = nil
         episodeNavigation = EpisodeNavigator()
         revealedEpisodeIds = []
     }
 
-    private func episodeFinder(_ page: EpisodeDetailPage) -> some View {
+    private func episodeFinder(_ page: EpisodeDetailPage, focus: EpisodeRailFocusRequest) -> some View {
         let owner = episodeRailScope, shown = season, lifetime = episodeNavigationLifetime
         func current() -> Bool {
             owner == episodeRailScope && shown == season && lifetime == episodeNavigationLifetime && !episodeSectionSuspended
@@ -5004,6 +5025,9 @@ struct iOSDetailView: View {
                                          showSort: true, canRank: page.canRank, begin: begin) { next in
             guard current(), next != episodeNavigation else { return }
             begin()
+            episodeOrderAnchor = next.restoredAnchor(after: episodeNavigation, previousIDs: focus.ids,
+                focused: chartFocus ?? chartAccessibilityFocus, firstVisible: wideDetailLayout ? 0 : episodeRailFirstVisible,
+                resume: focus.preferred)
             episodeRailFirstVisible = 0
             episodeNavigation = next
         }
@@ -5018,11 +5042,12 @@ struct iOSDetailView: View {
             let seasons = Array(Set(videos.compactMap { $0.season })).sorted()
             let watched = watchedSet
             let selected = episodes(videos)
+            let choices = wholeEpisodePage
             let page = EpisodeDetailPage(navigation: episodeNavigation, selected: selected, available: videos,
                 season: season, spoilerSafe: spoilerSafe, watched: watched, revealed: revealedEpisodeIds,
                 ratings: episodeRatings.byEpisode, ratingSeason: episodeRatings.season,
-                ratingTitle: episodeRatings.title, title: metaRequestID)
-            let choices = wholeEpisodePage
+                ratingTitle: episodeRatings.title, title: metaRequestID,
+                hidden: revealAllEpisodes ? [] : choices?.index.hidden ?? [])
             let visibleEpisodes = choices?.index.present(page.episodes, reveal: revealAllEpisodes, id: \.id) ?? page.episodes
             let focusRequest = EpisodeRailFocusRequest(scope: episodeRailScope, season: season,
                 ids: visibleEpisodes.map(\.id), watched: localWatchedSet, ready: episodeRailHistoryReady,
@@ -5106,7 +5131,7 @@ struct iOSDetailView: View {
                     .accessibilityHidden(true)
 
                 if videos.count > 1 || episodeNavigation.filtered {
-                    episodeFinder(page)
+                    episodeFinder(page, focus: focusRequest)
                 }
 
                 // Mac / iPad: the whole season as a grid of the same cards, read top to bottom with the page.
@@ -5118,6 +5143,11 @@ struct iOSDetailView: View {
                 } else if wideDetailLayout {
                     AnyView(episodeGrid(visibleEpisodes, watched: watched, viewportWidth: viewportWidth, facts: cardFacts))
                         .task(id: chartJump?.id) { await positionChartEpisode(pageProxy: pageProxy) }
+                        .onValueChange(of: episodeNavigation) { _ in
+                            guard chartJump == nil, let anchor = episodeOrderAnchor,
+                                  focusRequest.ids.lazy.filter({ $0 == anchor }).prefix(2).count == 1 else { return }
+                            pageProxy.scrollTo(anchor, anchor: .center)
+                        }
                         // The grid's counterpart of the rail's opening scroll: the page opens on the episode the
                         // viewer is on (Naruto opened on episode 1 on Mac). Same one-shot claim per season, so a
                         // late history update never moves the page again; episode 1 keeps the hero in view.
@@ -5185,7 +5215,13 @@ struct iOSDetailView: View {
                             // for a season visited before, so nothing re-positioned it).
                             .id("episode-rail-\(season)")
                             .onValueChange(of: episodeNavigation) { _ in
-                                if let first = visibleEpisodes.first { railProxy.scrollTo(first.id, anchor: .leading) }
+                                guard chartJump == nil else { return }
+                                if let anchor = episodeOrderAnchor,
+                                   focusRequest.ids.lazy.filter({ $0 == anchor }).prefix(2).count == 1 {
+                                    railProxy.scrollTo(anchor, anchor: .leading)
+                                } else if let first = visibleEpisodes.first {
+                                    railProxy.scrollTo(first.id, anchor: .leading)
+                                }
                             }
                             HStack(spacing: Theme.Space.sm) {
                                 episodePageButton(forward: false, count: visibleEpisodes.count, pageSize: pageSize) {

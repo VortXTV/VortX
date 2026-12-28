@@ -28,7 +28,7 @@ const mocks = {
       return ()=>owner===globalThis.tvFocusFixture.account;
     };
     export const cwPosition=()=>0; export const completedMovieIds=()=>null; export const completedEpisodeIds=(series,ids)=>new Set(ids.filter(id=>globalThis.tvFocusFixture.finished?.[series]?.includes(id)));
-    export const cwProgressForEpisodes=ids=>ids.map(id=>globalThis.tvFocusFixture.progress?.[id]??0); export const cwResumeId=()=>null;
+    export const cwProgressForEpisodes=ids=>ids.map(id=>globalThis.tvFocusFixture.progress?.[id]??0); export const cwResumeId=()=>globalThis.tvFocusFixture.resume??null;
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
@@ -1459,3 +1459,151 @@ for (const tv of [true, false]) {
     } finally { cleanUp(host); }
   });
 }
+
+for (const tv of [true, false]) {
+  test("episode finder and series shuffle respect viewer status and source intent (TV " + tv + ")", async () => {
+    const videos = [
+      { id: "special", season: 0, episode: 1 },
+      { id: "done", season: 1, episode: 1, released: "2024-06-02" },
+      { id: "opaque", season: 1, episode: 2, released: "2024-06-01", title: "Hidden twist" },
+      { id: "upcoming", season: 1, episode: 3, released: "2999-01-01" },
+      { id: "live", season: 1, episode: 4, live: true },
+      { id: "ambiguous", season: 1, episode: 5, parentId: "other" },
+      { id: "never", season: 1, episode: 6, isReleased: false },
+      { id: "other-season", season: 2, episode: 1 },
+    ];
+    const { host, f, requests } = await chartFixture(videos, tv, {
+      finished: { tt1111111: ["done"] }, progress: { opaque: .8 },
+    });
+    const find = key => host.querySelector('[data-shuffle="' + key + '"]');
+    const order = which => host.querySelector('[data-episode-order="' + which + '"]');
+    try {
+      assert.ok(order("unwatched"));
+      order("unwatched").click();
+      assert.equal(host.querySelector(".episode").dataset.videoId, "opaque");
+      assert.equal(host.querySelectorAll(".episode").at(-1).dataset.videoId, "done");
+      order("newest").click();
+      assert.equal(host.querySelector(".episode").dataset.videoId, "upcoming");
+      order("oldest").click();
+      assert.equal(host.querySelector(".episode").dataset.videoId, "opaque");
+      assert.equal(host.querySelector(".btn-primary").dataset.videoId, "done");
+      assert.doesNotMatch(host.textContent, /Hidden twist/);
+      find("toggle").click();
+      assert.equal(find("toggle").getAttribute("aria-expanded"), "true");
+      assert.equal(find("avoid").getAttribute("aria-pressed"), "true");
+      assert.match(find("open").textContent, /S1 E2/);
+      assert.ok(find("again").hidden, "do not offer a guaranteed repeat");
+      find("scope").click();
+      assert.equal(find("again").hidden, false);
+      assert.match(find("scope").textContent, /Whole series/);
+      assert.match(find("open").textContent, /S2 E1/);
+      find("again").click();
+      assert.match(find("open").textContent, /S1 E2/);
+      find("private").click();
+      assert.doesNotMatch(host.textContent, /Hidden twist/);
+      assert.deepEqual(requests, []);
+      const old = find("open");
+      old.click(); old.click(); await flush();
+      assert.deepEqual(requests, ["opaque"]);
+      assert.deepEqual(f.played, []);
+      assert.equal(host.querySelector('[data-action="private-playback"]').getAttribute("aria-pressed"), "true");
+      await press(host, '[data-action="close-episode"]');
+      find("toggle").click();
+      assert.equal(find("private").getAttribute("aria-pressed"), "false");
+      f.account = "replacement";
+      find("open").click();
+      assert.deepEqual(requests, ["opaque"]);
+    } finally { cleanUp(host); }
+  });
+}
+
+test("a pending private shuffle cannot request sources after navigation to another title", async t => {
+  const before = globalThis.location;
+  t.after(() => { globalThis.location = before; });
+  globalThis.location = { hash: "#/detail/series/tt1111111" };
+  const episodes = [1, 2].map(episode => ({ id: "opaque-" + episode, season: 1, episode }));
+  const { host, f, requests } = await chartFixture(episodes, true, { finished: { tt1111111: ["opaque-1"] } });
+  const find = key => host.querySelector('[data-shuffle="' + key + '"]');
+  try {
+    find("toggle").click();
+    find("private").click();
+    const confirmation = find("open");
+    assert.match(confirmation.textContent, /S1 E2/);
+    location.hash = "#/detail/series/tt2222222";
+    confirmation.click();
+    await flush();
+    assert.deepEqual(requests, []);
+    assert.deepEqual(f.played, []);
+  } finally { cleanUp(host); }
+});
+
+test("series shuffle rechecks manual watch status before opening and cancels without a listing", async () => {
+  const videos = [1, 2].map(episode => ({ id: "opaque-" + episode, season: 1, episode }));
+  const { host, f, requests } = await chartFixture(videos, true, { finished: { tt1111111: ["opaque-1"] } });
+  const find = key => host.querySelector('[data-shuffle="' + key + '"]');
+  try {
+    assert.ok(find("toggle"));
+    find("toggle").click();
+    assert.match(find("open").textContent, /S1 E2/);
+    f.finished.tt1111111.push("opaque-2");
+    find("open").click();
+    assert.deepEqual(requests, []);
+    assert.ok(find("open").hidden);
+    assert.match(host.querySelector(".shuffle-note").textContent, /no unwatched/i);
+    find("avoid").click();
+    assert.equal(find("open").hidden, false);
+    find("again").focus();
+    find("again").dispatchEvent(keydown("Escape"));
+    assert.equal(find("toggle").getAttribute("aria-expanded"), "false");
+    assert.equal(document.activeElement, find("toggle"));
+    assert.deepEqual(requests, []);
+  } finally { cleanUp(host); }
+});
+
+test("episode finder restores the exact sorted page and covered return seat without changing Resume", async () => {
+  const videos = Array.from({ length: 215 }, (_, i) => ({
+    id: "number-" + i, season: 1, episode: i + 1, title: "Hidden title " + i,
+    released: new Date(Date.UTC(2020, 0, 1 + i)).toISOString(),
+  }));
+  const { host, requests } = await chartFixture(videos, true, { resume: videos[12].id });
+  const find = css => host.querySelector(css);
+  try {
+    const latest = '[data-episode-order="newest"]';
+    find(latest).click();
+    assert.equal(find(".btn-primary").dataset.videoId, videos[12].id);
+    find('[data-episode-page="2"]').click();
+    const target = find('.episode[data-video-id="number-12"]');
+    await handleDetailClick(target); await flush();
+    await press(host, '[data-action="close-episode"]');
+    assert.equal(find(latest).getAttribute("aria-pressed"), "true");
+    assert.equal(document.activeElement.dataset.videoId, videos[12].id);
+    assert.ok(document.activeElement.classList.contains("episode"));
+    assert.ok(document.activeElement.querySelector(".pb-concealed"));
+    assert.equal(find('[data-episode-page="2"]').getAttribute("aria-pressed"), "true");
+    assert.deepEqual(requests, [videos[12].id]);
+  } finally { cleanUp(host); }
+});
+
+test("series shuffle rejects raw episode vetoes without losing the provider's manual route", async () => {
+  const flags = [
+    { behaviorHints: { isReleased: false } }, { behaviorHints: { isSpecial: true } },
+    { behaviorHints: { parentId: "other" } }, { behaviorHints: { isTrailer: true } },
+    { behaviorHints: { scheduled: true } }, { seriesID: "other" }, { partNumber: 2 },
+    { behaviorHints: { videoId: "wrong" } }, { behaviorHints: { metaID: "other" } },
+    { behaviorHints: { partNumber: 1 } }, { behaviorHints: { type: "movie" } },
+    { parentID: "other" }, { videoID: "wrong" },
+    { seriesID: "tt1111111", behaviorHints: { parentId: "tt1111111", isReleased: true, isSpecial: false } },
+  ];
+  const videos = flags.map((flag, i) => ({ id: "opaque-pick-" + (i + 1), season: 1, episode: i + 1, ...flag }));
+  const { host, requests, f } = await chartFixture(videos, true);
+  try {
+    host.querySelector('[data-shuffle="toggle"]').click();
+    assert.ok(host.querySelector('[data-shuffle="again"]').hidden, "only the complete episode can be proposed");
+    assert.equal(host.querySelector('[data-shuffle="open"]').textContent, "Open S1 E" + videos.length);
+    assert.deepEqual(requests, []);
+    assert.equal(host.querySelectorAll(".episode").length, videos.length);
+    await press(host, '.episode[data-video-id="opaque-pick-3"]');
+    assert.deepEqual(requests, ["opaque-pick-3"]);
+    assert.deepEqual(f.played, []);
+  } finally { cleanUp(host); }
+});

@@ -88,7 +88,7 @@ struct LiveStationBoard {
         let channel: LiveGuideChannel
         let meta: CoreMeta
         var id: String { channel.key }
-        var name: String { meta.name }
+        var name: String { channel.localName ?? meta.name }
     }
     struct Rail: Identifiable {
         let id: String
@@ -100,6 +100,8 @@ struct LiveStationBoard {
     private(set) var rows: [Rail] = []
     private(set) var byKey: [String: Listing] = [:]
     private(set) var hiddenKeys = Set<String>()
+    private(set) var collections = LiveStationGroups()
+    private(set) var explicit: [String: Int] = [:]
     private var ambiguousIDs = Set<String>()
     private(set) var disputedStations = Set<String>()
     var groupKeys: Set<String> { Set(rows.map(\.id)) }
@@ -162,30 +164,55 @@ struct LiveStationBoard {
 
     /// Sort each playlist within its own positions. Form the guide from these same rails,
     /// retaining station identities, provider-number claims and legacy ambiguity from the full board.
-    func applying(_ layouts: [String: LiveChannelLayout]) -> LiveStationBoard {
-        guard !layouts.isEmpty else { return self }
+    func applying(_ layouts: [String: LiveChannelLayout], groups: LiveStationGroups = .init(),
+                  unavailable: Set<String> = []) -> LiveStationBoard {
+        guard !layouts.isEmpty || groups != LiveStationGroups() || !unavailable.isEmpty else { return self }
+        var result = self
+        result.collections = groups
+        for (playlist, layout) in layouts {
+            for (key, number) in layout.explicit {
+                // Never accept a cross-playlist override from a damaged preference.
+                if let item = byKey[key], LiveGuideChannel.digest(item.channel.addonBase) != playlist { continue }
+                result.explicit[key] = number
+            }
+        }
+        let claims = result.explicit.isEmpty ? nil : LiveChannelNumbers.lineup(channels, explicit: result.explicit)
         var ordered = rows
         let positions = Dictionary(grouping: rows.indices, by: { rows[$0].playlist })
         for (playlist, layout) in layouts where layout.groupOrder != .playlist || layout.hasMoves(groups: true) {
             guard let indices = positions[playlist] else { continue }
-            let sorted = layout.arranged(indices.map { rows[$0] }, groups: true, by: { $0.title })
+            let sorted = layout.arranged(indices.map { rows[$0] }, groups: true,
+                                         by: { layout.title($0.id, original: $0.title) })
             for (index, rail) in zip(indices, sorted) { ordered[index] = rail }
         }
-        var result = self
         result.rows = []
         result.channels = []
         result.byKey = [:]
         for rail in ordered {
+            let layout = layouts[rail.playlist]
+            guard !unavailable.contains(rail.id), layout?.hidesGroup(rail.id) != true else { continue }
             var items = rail.items
-            if let layout = layouts[rail.playlist] {
-                guard !layout.hidesGroup(rail.id) else { continue }
-                items = layout.arranged(items.filter { !layout.hidesChannel($0.id) }, groups: false, by: { $0.name })
+            if let layout {
+                items = layout.arranged(items.filter { !layout.hidesChannel($0.id) }, groups: false, by: {
+                    $0.channel.isLinearStation ? layout.title($0.id, original: $0.meta.name) : $0.meta.name
+                })
             }
             guard !items.isEmpty else { continue }
             for index in items.indices {
                 let item = items[index]
-                let channel = result.byKey[item.id]?.channel ??
-                    item.channel.presenting(name: item.meta.name, logo: item.meta.logo ?? item.meta.poster)
+                var channel: LiveGuideChannel
+                if let existing = result.byKey[item.id] {
+                    channel = existing.channel
+                } else {
+                    channel = item.channel.presenting(name: item.meta.name, logo: item.meta.logo ?? item.meta.poster)
+                    if let layout, channel.isLinearStation {
+                        let name = layout.title(item.id, original: channel.name)
+                        if name != channel.name { channel.localName = name }
+                        if let number = result.explicit[item.id], claims?.byKey[item.id] == number {
+                            channel.localNumber = number
+                        }
+                    }
+                }
                 if channel != item.channel { items[index] = Listing(channel: channel, meta: item.meta) }
                 if result.byKey[item.id] == nil {
                     result.channels.append(channel)
@@ -193,13 +220,99 @@ struct LiveStationBoard {
                     if let old = channel.legacyKey { result.byKey[old] = items[index] }
                 }
             }
-            result.rows.append(Rail(id: rail.id, title: rail.title, items: items, playlist: rail.playlist))
+            let title = layout?.title(rail.id, original: rail.title) ?? rail.title
+            result.rows.append(Rail(id: rail.id, title: title, items: items, playlist: rail.playlist))
         }
         for station in channels where result.byKey[station.key] == nil {
             result.hiddenKeys.insert(station.key)
             result.hiddenKeys.insert("\(station.type)|\(station.id)")
         }
+        // Resolve every custom row against the filtered board. Never add members to
+        // the underlying guide order or use one user group as another group's source.
+        let custom = result.customRows(groups)
+        result.rows.insert(contentsOf: custom, at: 0)
         return result
+    }
+
+    func customRows(_ groups: LiveStationGroups) -> [Rail] {
+        guard !groups.items.isEmpty else { return [] }
+        let provider = Dictionary(rows.filter { !$0.playlist.isEmpty }.map { ($0.id, $0) },
+                                  uniquingKeysWith: { first, _ in first })
+        var followed: [String: [Listing]] = [:]
+        return groups.items.compactMap { group -> Rail? in
+            let items: [Listing]
+            if let key = group.following {
+                if let cached = followed[key] {
+                    items = cached
+                } else {
+                    items = saved(provider[key]?.items.map(\.id) ?? []).filter(eligible)
+                    followed[key] = items
+                }
+            } else {
+                items = saved(group.members).filter(eligible)
+            }
+            return items.isEmpty ? nil : Rail(id: group.id, title: group.name, items: items)
+        }
+    }
+
+    func eligible(_ item: Listing) -> Bool {
+        item.channel.isLinearStation && !item.channel.addonBase.isEmpty && !disputedStations.contains(item.id) &&
+            !item.channel.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !item.channel.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var homeRow: Rail? {
+        guard let id = collections.home, let row = rows.first(where: { $0.id == id }) else { return nil }
+        let items = row.items.filter(eligible)
+        return items.isEmpty ? nil : Rail(id: row.id, title: row.title, items: items, playlist: row.playlist)
+    }
+
+    func favourites(_ keys: [String], order: [String]? = nil) -> [Listing] {
+        let selected = saved(keys)
+        let order = order ?? collections.favouriteOrder
+        guard !order.isEmpty else { return selected }
+        let live = Set(selected.map(\.id))
+        let priority = order.filter(live.contains)
+        let ranked = Set(priority)
+        return saved(priority) + selected.filter { !ranked.contains($0.id) }
+    }
+
+    func favouriteChannels(_ keys: [String], in channels: [LiveGuideChannel]) -> [LiveGuideChannel] {
+        let visible = Set(channels.map(\.key))
+        return favourites(keys).map(\.channel).filter { visible.contains($0.key) }
+    }
+
+    /// A hand-picked row cannot make a disabled or explicit-only provider searchable.
+    func searchableKeys(allow: (String, String, String) -> Bool) -> Set<String> {
+        var keys = Set<String>()
+        for row in rows where !row.playlist.isEmpty {
+            for item in row.items where eligible(item) && allow(item.channel.addonBase, row.id, item.channel.type) {
+                keys.insert(item.id)
+            }
+        }
+        return keys
+    }
+
+    /// Only the active viewer's already-visible linear stations participate in
+    /// local discovery. No address, private ID or hidden group name is indexed.
+    func search(_ query: String, allowed: Set<String>? = nil, limit: Int = 100) -> [Listing] {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, limit > 0 else { return [] }
+        var seen = Set<String>()
+        var found: [Listing] = []
+        for row in rows where LiveAgendaCaption.safe(row.title).localizedStandardContains(text) {
+            for item in row.items where allowed?.contains(item.id) != false && eligible(item) && seen.insert(item.id).inserted {
+                found.append(item)
+                if found.count == limit { return found }
+            }
+        }
+        for channel in channels where channel.isLinearStation && !seen.contains(channel.key) {
+            guard allowed?.contains(channel.key) != false, let item = byKey[channel.key],
+                  eligible(item), channel.matchesLabel(text) else { continue }
+            found.append(item)
+            if found.count == limit { break }
+        }
+        return found
     }
 
     /// A hidden provider must not make an overlapping neighbour safe to select by bare ID.
@@ -246,13 +359,14 @@ struct LiveChannelPage: View {
         let destination = LiveChannelDestination(channel: channel, access: choice.access,
             original: replacement, selection: $replacement)
         Group {
-            if (channel.isLinearStation || channel.isEventListing) && !choice.access.allowsLinearDetail {
+            if !choice.access.accepts(channel) ||
+                (channel.isLinearStation || channel.isEventListing) && !choice.access.allowsLinearDetail {
                 Text("The channel list has changed. Open Live TV to choose a channel.")
             } else {
                 #if os(tvOS)
                 DetailView(type: channel.type, id: channel.id)
                 #else
-                iOSDetailView(id: channel.id, type: channel.type, title: replacement?.channel.name ?? title,
+                iOSDetailView(id: channel.id, type: channel.type, title: channel.localName ?? replacement?.channel.guideName ?? title,
                               seedBackdrop: replacement == nil ? backdrop : nil,
                               seedLogo: replacement == nil ? logo : replacement?.channel.logo)
                 #endif
@@ -400,21 +514,25 @@ struct LiveGuideGrid: View {
     @ObservedObject private var core = CoreBridge.shared
     @ObservedObject private var profiles = ProfileStore.shared
 
+    @AppStorage(TabBarPrefs.hideLive) private var hidden = false
+
     private struct Viewer: Hashable {
         let binding: UUID
         let registry: UUID?
     }
 
     var body: some View {
-        if profiles.active?.isKids == false && !profiles.needsPicker && LiveStationAccess().canBrowseGuide,
-           let board = LiveStationAccess().catalogue?.visible {
+        let access = LiveStationAccess()
+        if !hidden, profiles.active?.isKids == false, !profiles.needsPicker, access.canBrowseGuide, access.allowsLinearDetail,
+           let catalogue = access.catalogue {
+            let board = catalogue.visible
             let rows = core.liveBoardRows
             let listed = Set(channels)
             let visible = board.channels.filter(listed.contains)
             let disabled = LiveGuideChannel.disabledSchedules(in: rows)
                 .union(live.declinedSchedules(registry: core.nativeRegistryBinding?.generation))
-            let events = LiveGuideChannel.eventKinds(from: rows, channels: visible, visibleGroups: board.groupKeys)
-            ViewerGuideGrid(channels: visible, events: events, disabled: disabled, onOpen: onOpen)
+            let events = LiveGuideChannel.eventKinds(from: rows, channels: board.channels, visibleGroups: board.groupKeys)
+            ViewerGuideGrid(channels: visible, events: events, disabled: disabled, catalogue: catalogue.id, onOpen: onOpen)
                 .id(Viewer(binding: live.binding, registry: core.nativeRegistryBinding?.generation))
         } else {
             Text("The guide is unavailable for this profile.")
@@ -429,9 +547,14 @@ private struct ViewerGuideGrid: View {
     let disabled: Set<String>
     let onOpen: (LiveGuideChannel) -> Void
 
+    let catalogue: UUID
     @StateObject private var model: LiveGuideModel
+    @ObservedObject private var feedback = RecommendationFeedback.shared
+    @State private var settings: LiveGuideSettingsRequest?
+    @State private var showAll = false
     init(channels: [LiveGuideChannel], events: [String: LiveGuideDiscovery.Kind], disabled: Set<String>,
-         onOpen: @escaping (LiveGuideChannel) -> Void) {
+         catalogue: UUID, onOpen: @escaping (LiveGuideChannel) -> Void) {
+        self.catalogue = catalogue
         self.channels = channels
         self.events = events
         self.disabled = disabled
@@ -452,6 +575,7 @@ private struct ViewerGuideGrid: View {
     }
     @StateObject private var numberEntry = LiveChannelNumberModel()
     @State private var numbers = LiveChannelNumbers.Lineup()
+    @State private var numberedCatalogue: UUID?
     @ObservedObject private var live = LiveTVPreferences.shared
     @EnvironmentObject private var theme: ThemeManager
     @AppStorage(LiveGuideDensity.storageKey) private var density: LiveGuideDensity = .standard
@@ -472,6 +596,8 @@ private struct ViewerGuideGrid: View {
     @FocusState private var agendaFocused: Bool
     #endif
     @State private var preview: Preview?
+    @State private var overlap: Preview?
+    @State private var chosen: Preview?
     private let tick = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
     #if os(iOS)
     @Environment(\.cinemaCompactBottomInset) private var compactBottomInset
@@ -485,6 +611,7 @@ private struct ViewerGuideGrid: View {
     private struct Read: Equatable {
         let now: Date
         let disabled: Bool
+        let provider: String?
     }
 
     private struct Preview {
@@ -496,8 +623,39 @@ private struct ViewerGuideGrid: View {
         LiveGuideMetrics(density: density, textScale: CGFloat(theme.effectiveTextScale))
     }
 
+    private var projection: LiveGuideProjection {
+        if let settings, settings.current, settings.excluded == disabled {
+            var display = settings.projection(settings.initial)
+            display.events = events
+            return display
+        }
+        return .init(edits: .init(), admitted: [:], disabled: disabled)
+    }
+
+    private func refreshSettings() {
+        settings = LiveGuideSettingsRequest()
+        preview = nil
+        overlap = nil
+        chosen = nil
+    }
+
+    private var filtered: Bool {
+        guard let settings, settings.current else { return false }
+        return settings.initial.populatedOnly || settings.initial.openingGroup != nil
+    }
+
+    private func guideChannels(_ shown: [LiveGuideChannel]) -> [LiveGuideChannel] {
+        guard !showAll, filtered, let settings else { return shown }
+        return projection.filter(shown, members: settings.openingMembers, in: model.schedules, past: model.pastListings)
+    }
+
+    private func schedule(_ channel: LiveGuideChannel) -> LiveGuideModel.Schedule? {
+        projection.schedule(for: channel, in: model.schedules, past: model.pastListings)
+    }
+
     var body: some View {
-        let shown = favouritesOnly ? channels.filter { live.isFavourite(live.favouriteKey(for: $0)) } : channels
+        let shown = favouritesOnly ? (LiveStationAccess().catalogue?.visible.favouriteChannels(live.favourites, in: channels) ?? []) : channels
+        let displayed = guideChannels(shown)
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
             controls
             if !finding && numbers.conflict {
@@ -508,22 +666,36 @@ private struct ViewerGuideGrid: View {
                 empty(Text("The channel list has changed. Open Live TV to choose a channel."))
             } else if shown.isEmpty {
                 empty(Text("No favourite channels yet. Open a channel's menu in the guide or on Live TV and choose Add to favourites."))
+            } else if displayed.isEmpty {
+                empty(Text("No listings match these filters. Show all channels to load more schedules."))
             } else if agenda {
-                LiveSportsAgendaView(channels: shown, disabled: disabled, model: model, now: now,
+                LiveSportsAgendaView(channels: displayed, disabled: disabled, model: model, now: now,
                                      close: closeSearch, onOpen: open)
             } else if finding {
-                discovery(shown)
+                discovery(displayed)
             } else {
-                grid(shown)
+                grid(displayed)
             }
         }
         .overlay(alignment: .topTrailing) { LiveChannelNumberOverlay(model: numberEntry) }
         #if os(macOS)
-        .modifier(LiveChannelNumberKeys(model: numberEntry, numbers: numbers, open: open, enabled: !finding))
+        .modifier(LiveChannelNumberKeys(model: numberEntry, numbers: numbers, open: openNumber, enabled: !finding && numberedCatalogue == catalogue))
         #endif
         #if os(tvOS) || os(macOS)
         .onExitCommand(perform: searchExitAction)
         #endif
+        .sheet(isPresented: Binding(get: { overlap != nil && !overlapRows.isEmpty }, set: { if !$0 { overlap = nil } }),
+               onDismiss: {
+            if let chosen { show(chosen.programme, on: chosen.channel) }
+            chosen = nil
+        }) {
+            if let overlap {
+                LiveGuideOverlapList(channel: overlap.channel, rows: overlapRows, category: events[overlap.channel.key]) { row in
+                    if let row, overlapRows.contains(row) { chosen = Preview(channel: overlap.channel, programme: row) }
+                    self.overlap = nil
+                }
+            }
+        }
         .alert(Text(verbatim: preview?.channel.guideName ?? ""), isPresented: Binding(
             get: { currentPreview != nil }, set: { if !$0 { preview = nil } }
         ), presenting: currentPreview) { selection in
@@ -540,7 +712,10 @@ private struct ViewerGuideGrid: View {
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
             if scenePhase == .active { refresh(Date()) }
         }
-        .onAppear { resize(); refreshNumbers() }
+        .onAppear { resize(); refreshNumbers(); refreshSettings() }
+        .onValueChange(of: live.guideRevision) { _ in showAll = false; refreshSettings() }
+        .onValueChange(of: feedback.revision) { _ in refreshSettings() }
+        .onValueChange(of: catalogue) { _ in refreshNumbers(); refreshSettings() }
         .onValueChange(of: narrow) { _ in resize() }
         .onValueChange(of: scenePhase) { phase in
             if phase == .active { refresh(Date()) }
@@ -549,6 +724,7 @@ private struct ViewerGuideGrid: View {
         .onValueChange(of: channels) { _ in refreshNumbers() }
         .onValueChange(of: disabled) { keys in
             model.suppressSchedules(keys)
+            refreshSettings()
             if let preview, keys.contains(preview.channel.stationKey) { self.preview = nil }
         }
         .onDisappear { numberEntry.cancel(); model.suspendReads() }
@@ -561,6 +737,7 @@ private struct ViewerGuideGrid: View {
 
     private func grid(_ shown: [LiveGuideChannel]) -> some View {
         let metrics = self.metrics
+        let projection = self.projection
         return GeometryReader { geometry in
             let trackWidth = max(geometry.size.width - LiveGuideMetrics.channelWidth, 1)
             let pointsPerMinute = trackWidth / (timeline.hours * 60)
@@ -571,16 +748,19 @@ private struct ViewerGuideGrid: View {
                     LazyVStack(alignment: .leading, spacing: metrics.rowSpacing) {
                         ForEach(shown, id: \.key) { channel in
                             let excluded = disabled.contains(channel.stationKey)
+                            let provider = projection.provider(for: channel)
                             LiveGuideRow(channel: channel, number: numbers.byKey[channel.key],
                                          isFavourite: live.isFavourite(live.favouriteKey(for: channel)),
                                          reminders: live.reminders, model: model,
-                                         schedule: excluded ? .disabled : model.schedules[channel], window: timeline.window,
+                                         schedule: projection.schedule(for: channel, in: model.schedules, past: model.pastListings),
+                                         window: timeline.window,
                                          pointsPerMinute: pointsPerMinute, trackWidth: trackWidth, now: now,
-                                         metrics: metrics, onOpen: open, onPreview: { show($0, on: channel) },
-                                         category: events[channel.key])
+                                         metrics: metrics, onOpen: open, onPreview: { show($0, on: channel, choose: true) },
+                                         category: events[channel.key], guideLogo: projection.logo(for: channel))
                                 .id(channel.presentationID)
-                                .task(id: Read(now: now, disabled: excluded)) {
-                                    if scenePhase == .active && !Task.isCancelled && !excluded { model.request(channel) }
+                                .task(id: Read(now: now, disabled: excluded, provider: provider?.presentationID)) {
+                                    if scenePhase == .active && !Task.isCancelled && !excluded, let provider,
+                                       self.projection.provider(for: channel) == provider { model.request(provider) }
                                 }
                         }
                     }
@@ -604,10 +784,29 @@ private struct ViewerGuideGrid: View {
 
     private func refreshNumbers() {
         numberEntry.cancel()
-        guard model.current(), let catalogue = LiveStationAccess().catalogue else { numbers = .init(); return }
-        let complete = live.numbering(for: catalogue.complete.channels, binding: live.binding)
+        guard model.current(), let catalogue = LiveStationAccess().catalogue, catalogue.id == self.catalogue else {
+            numbers = .init()
+            numberedCatalogue = nil
+            return
+        }
+        numberedCatalogue = catalogue.id
+        let complete = live.numbering(for: catalogue.complete.channels, binding: live.binding,
+                                      explicit: catalogue.visible.explicit)
         numbers = complete.restricted(to: channels)
     }
+
+    #if os(macOS)
+    // A hidden station can claim a shortcut without changing any visible channel.
+    // Capture the generation when the digits are typed, before the delayed commit.
+    private var openNumber: (LiveGuideChannel) -> Void {
+        let generation = numberedCatalogue
+        let action = open
+        return { channel in
+            guard let generation, LiveStationAccess().catalogue?.id == generation else { return }
+            action(channel)
+        }
+    }
+    #endif
 
     private var open: (LiveGuideChannel) -> Void {
         let access = LiveStationAccess()
@@ -685,6 +884,15 @@ private struct ViewerGuideGrid: View {
                         .buttonStyle(ChipButtonStyle(selected: favouritesOnly))
                         .accessibilityAddTraits(favouritesOnly ? .isSelected : [])
                     }
+                    if filtered {
+                        Button { showAll.toggle() } label: {
+                            if showAll { Label("Use saved guide filters", systemImage: "line.3.horizontal.decrease.circle") }
+                            else { Label("Show all channels", systemImage: "list.bullet") }
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: !showAll))
+                        .accessibilityAddTraits(showAll ? [] : .isSelected)
+                    }
+                    LiveGuideSettingsButton(model: model, begin: { numberEntry.cancel(); searchFocused = false })
                     sizeButton
                     if !finding, let previous {
                         let open = self.open
@@ -760,14 +968,19 @@ private struct ViewerGuideGrid: View {
     }
 
     private func discovery(_ shown: [LiveGuideChannel]) -> some View {
-        let matches = LiveGuideDiscovery(channels: shown, events: events, schedules: model.schedules,
-                                         sportsOnly: sportsOnly, query: query, now: now, disabled: disabled)
+        let projection = self.projection
+        let index = projection.discoverySchedules(shown, in: model.schedules, past: model.pastListings)
+        let matches = LiveGuideDiscovery(channels: shown, events: events, schedules: index.schedules,
+                                         sportsOnly: sportsOnly, query: query, now: now, disabled: disabled, includePast: true)
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: metrics.rowSpacing) {
                     Text("Search covers channels and programmes already loaded in the guide.")
                         .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                         .id("guide-search-top")
+                    if index.limited {
+                        empty(Text("This guide is large. Choose a smaller opening group to search more listings."))
+                    }
                     if matches.isEmpty {
                         if sportsOnly {
                             empty(Text("No matching sports or events. Try another name or turn off Sports & events."))
@@ -778,6 +991,7 @@ private struct ViewerGuideGrid: View {
                     section("On now", matches.current)
                     section("Upcoming", matches.upcoming)
                     section("End time unknown", matches.startOnly)
+                    section("Earlier programmes", matches.past)
                     if !matches.stations.isEmpty {
                         heading("Channels & events")
                         ForEach(matches.stations, id: \.key) { channel in
@@ -830,17 +1044,27 @@ private struct ViewerGuideGrid: View {
         .vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
     }
 
-    private func show(_ programme: LiveGuideProgramme, on channel: LiveGuideChannel) {
+    private var overlapRows: [LiveGuideProgramme] {
+        guard let overlap, model.current(), LiveStationAccess().allowsSchedule(overlap.channel), channels.contains(overlap.channel),
+              case .loaded(let rows) = schedule(overlap.channel), rows.contains(overlap.programme) else { return [] }
+        return LiveGuidePolicy.overlapping(overlap.programme, in: rows)
+    }
+
+    private func show(_ programme: LiveGuideProgramme, on channel: LiveGuideChannel, choose: Bool = false) {
         guard model.current(), LiveStationAccess().allowsSchedule(channel), channels.contains(channel),
-              case .loaded(let rows) = model.schedules[channel],
+              case .loaded(let rows) = schedule(channel),
               rows.contains(programme) else { return }
         searchFocused = false
-        preview = Preview(channel: channel, programme: programme)
+        let selection = Preview(channel: channel, programme: programme)
+        if choose, LiveGuidePolicy.overlapping(programme, in: rows).count > 1 {
+            numberEntry.cancel()
+            overlap = selection
+        } else { preview = selection }
     }
 
     private var currentPreview: Preview? {
         guard let preview, model.current(), !disabled.contains(preview.channel.stationKey), channels.contains(preview.channel),
-              case .loaded(let rows) = model.schedules[preview.channel],
+              case .loaded(let rows) = schedule(preview.channel),
               rows.contains(preview.programme) else { return nil }
         return preview
     }
@@ -861,7 +1085,7 @@ private struct ViewerGuideGrid: View {
            !LiveAgendaCaption.protected(summary) {
             lines.append(String(summary.prefix(420)))
         }
-        if case .loaded(let programmes) = model.schedules[channel] {
+        if case .loaded(let programmes) = schedule(channel) {
             let listing = LiveGuidePolicy.nowAndNext(programmes, at: date)
             if let current = listing.current, !current.estimatedEnd {
                 let title = current.guideTitle(on: channel, category: category)
@@ -902,7 +1126,7 @@ private struct ViewerGuideGrid: View {
             .frame(width: LiveGuideMetrics.channelWidth, alignment: .leading)
             ForEach(Array(LiveGuidePolicy.marks(timeline.window).enumerated()), id: \.element) { index, mark in
                 if index.isMultiple(of: stride) {
-                    Text(mark, format: Date.FormatStyle(date: .omitted, time: .shortened, locale: locale, timeZone: timeZone))
+                    Text(verbatim: LiveGuideTimeline.label(mark, locale: locale, timeZone: timeZone))
                         .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                         .lineLimit(1)
                         .frame(width: step * Double(stride), alignment: .leading)
@@ -923,12 +1147,56 @@ private struct ViewerGuideGrid: View {
     }
 }
 
+private struct LiveGuideOverlapList: View {
+    let channel: LiveGuideChannel
+    let rows: [LiveGuideProgramme]
+    let category: LiveGuideDiscovery.Kind?
+    let choose: (LiveGuideProgramme?) -> Void
+    @FocusState private var closeFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            HStack {
+                Text("Overlapping listings").font(Theme.Typography.sectionTitle).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("Cancel") { choose(nil) }.focused($closeFocused)
+            }
+            Text(verbatim: channel.guideName).font(Theme.Typography.cardTitle)
+            ScrollView {
+                LazyVStack(spacing: Theme.Space.sm) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                        Button { choose(row) } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: "\(index + 1) · \(row.guideTitle(on: channel, category: category))")
+                                    .font(Theme.Typography.body)
+                                Text(verbatim: row.guideTime).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        }
+                        .buttonStyle(.bordered).accessibilityHint(Text("Programme details"))
+                    }
+                }
+                .padding(Theme.Space.sm)
+            }
+        }
+        .padding(Theme.Space.md)
+        #if os(macOS)
+        .frame(minWidth: 480, idealWidth: 620, minHeight: 340, idealHeight: 520)
+        #endif
+        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .foregroundStyle(Theme.Palette.textPrimary)
+        .onAppear { closeFocused = true }
+        #if os(tvOS) || os(macOS)
+        .onExitCommand { choose(nil) }
+        #endif
+    }
+}
+
 extension LiveGuideProgramme {
     var guideTime: String {
-        let from = start.formatted(date: .abbreviated, time: .shortened)
+        let from = LiveGuideTimeline.label(start, withDate: true)
         guard !estimatedEnd else { return from }
-        let to = end.formatted(date: Calendar.current.isDate(start, inSameDayAs: end) ? .omitted : .abbreviated,
-                               time: .shortened)
+        let to = LiveGuideTimeline.label(end, withDate: !Calendar.current.isDate(start, inSameDayAs: end))
         return "\(from) – \(to)"
     }
 }
@@ -980,6 +1248,7 @@ struct LiveGuideRow: View {
     let onOpen: (LiveGuideChannel) -> Void
     let onPreview: (LiveGuideProgramme) -> Void
     var category: LiveGuideDiscovery.Kind? = nil
+    var guideLogo: String? = nil
 
     var body: some View {
         HStack(spacing: 0) {
@@ -993,7 +1262,7 @@ struct LiveGuideRow: View {
 
     private var channelLabel: some View {
         HStack(spacing: Theme.Space.xs) {
-            AsyncImage(url: channel.isEventListing ? nil : channel.logo.flatMap(URL.init(string:))) { phase in
+            AsyncImage(url: channel.isEventListing ? nil : (guideLogo ?? channel.logo).flatMap(URL.init(string:))) { phase in
                 if case .success(let image) = phase {
                     image.resizable().aspectRatio(contentMode: .fit)
                 } else {
@@ -1037,7 +1306,7 @@ struct LiveGuideRow: View {
                     ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
                         switch segment {
                         case .gap(let width): Color.clear.frame(width: width)
-                        case .cell(let cell): programmeButton(cell)
+                        case .cell(let cell): programmeButton(cell, rows: programmes)
                         }
                     }
                 }
@@ -1050,7 +1319,8 @@ struct LiveGuideRow: View {
         }
     }
 
-    private func programmeButton(_ cell: LiveGuideCell) -> some View {
+    private func programmeButton(_ cell: LiveGuideCell, rows: [LiveGuideProgramme]) -> some View {
+        let count = LiveGuidePolicy.overlapping(cell.programme, in: rows).count
         let title = cell.programme.guideTitle(on: channel, category: category)
         let onAir = !cell.programme.estimatedEnd && cell.programme.isOn(at: now)
         let candidate = LiveReminderPolicy.reminder(for: channel, programme: cell.programme, in: reminders)
@@ -1058,6 +1328,10 @@ struct LiveGuideRow: View {
         return Button { onPreview(cell.programme) } label: {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
+                    if count > 1 {
+                        Label { Text(verbatim: String(count)) } icon: { Image(systemName: "square.stack") }
+                            .font(Theme.Typography.label).foregroundStyle(onAir ? Theme.Palette.onAccent : Theme.Palette.accent)
+                    }
                     if reminded {
                         Image(systemName: "bell.fill").font(Theme.Typography.label).foregroundStyle(onAir ? Theme.Palette.onAccent : Theme.Palette.accent)
                     }
@@ -1075,7 +1349,7 @@ struct LiveGuideRow: View {
         }
         .guideCellStyle()
         .accessibilityLabel(Text("\(title), \(timeRange(cell.programme))\(onAir ? ", on now" : "")\(reminded ? ", reminder set" : "")"))
-        .accessibilityHint(Text("Programme details"))
+        .accessibilityHint(count > 1 ? Text("Choose from \(String(count)) overlapping listings") : Text("Programme details"))
         .liveChannelMenu(channel, programme: cell.programme, now: now, guide: model,
                          onPreview: { onPreview(cell.programme) })
     }
@@ -1094,8 +1368,8 @@ struct LiveGuideRow: View {
     }
 
     private func timeRange(_ programme: LiveGuideProgramme) -> String {
-        let start = programme.start.formatted(date: .omitted, time: .shortened)
-        return programme.estimatedEnd ? start : "\(start) – \(programme.end.formatted(date: .omitted, time: .shortened))"
+        let start = LiveGuideTimeline.label(programme.start)
+        return programme.estimatedEnd ? start : "\(start) – \(LiveGuideTimeline.label(programme.end))"
     }
 }
 

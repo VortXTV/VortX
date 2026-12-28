@@ -37,6 +37,7 @@ fun MergedDiscoverSearchScreen(
     hideLive: Boolean = false,
     reselectSignal: Int = 0,
     quickActions: (@Composable () -> Unit)? = null,
+    onLiveItem: ((com.vortx.android.iptv.LiveViewModel, MetaItem, String) -> Unit)? = null,
 ) {
     val searchState = searchViewModel.screenState.collectAsStateWithLifecycle().value
     val controls = searchViewModel.controls(searchState)
@@ -57,10 +58,11 @@ fun MergedDiscoverSearchScreen(
     val openItem: (MetaItem) -> Unit = {
         if (controls.open()) onItem(it)
     }
+    val liveRow = com.vortx.android.ui.components.rememberLiveSearchRow(searchViewModel, searchState, false, onLiveItem)
 
     @Composable
     fun BrowseOrResults(contentModifier: Modifier) {
-        if (hasQuery) {
+        if (hasQuery || liveRow != null) {
             CompositionLocalProvider(LocalCardTrailerAdmission provides { _, _ -> controls.acceptsResult() }) {
                 SearchResultRails(
                     query = query,
@@ -68,6 +70,7 @@ fun MergedDiscoverSearchScreen(
                     isLoading = searchState.isLoading,
                     pageActions = searchState.pageActions,
                     onPage = searchViewModel::loadSearchPage,
+                    liveRow = liveRow,
                     onItem = openItem,
                     modifier = contentModifier,
                     errorMessage = (searchState.content as? UiState.Error)?.message,

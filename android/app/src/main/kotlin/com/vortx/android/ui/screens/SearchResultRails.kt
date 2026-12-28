@@ -65,6 +65,7 @@ internal fun SearchResultRails(
     listState: LazyListState = rememberLazyListState(),
     errorMessage: String? = null,
     pageActions: List<SearchPageAction> = emptyList(),
+    liveRow: (@Composable () -> Unit)? = null,
     onPage: (SearchPageAction) -> Unit = {},
 ) {
     val collections = if (isSearchQueryEligible(query)) rememberDiscoverHub() else null
@@ -122,6 +123,7 @@ internal fun SearchResultRails(
                 }
             }
         }
+        if (liveRow != null) item("search-live-stations") { liveRow() }
         items(sections.filter { it.kind != SearchResultSectionKind.OTHER }, key = { "search-rail:${it.kind}" }) { section ->
             SearchPosterResultRail(section, isLoading, onItem)
         }
@@ -154,7 +156,7 @@ internal fun SearchResultRails(
                 Text(errorMessage, style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                     modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
             }
-        } else if (!isLoading && !collectionsLoading && pageActions.isEmpty() && sections.isEmpty() && collectionTiles.isEmpty()) {
+        } else if (liveRow == null && !isLoading && !collectionsLoading && pageActions.isEmpty() && sections.isEmpty() && collectionTiles.isEmpty()) {
             item("search-empty") {
                 searchEmptyMessage(query, UiState.Success(items))?.let {
                     EmptyState(stringResource(it.textResourceId))

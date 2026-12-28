@@ -109,10 +109,11 @@ async function open(items = stations, listings = shows, source = addon) {
   click(action("view") + '[data-view="guide"]');
   await tick();
 }
-afterEach(() => {
+afterEach(async () => {
   quota = false;
   now = base;
   document.activeElement = document.body;
+  (await import("./liveGuide.ts")).purgeAllLiveMemory();
   saved.clear();
   saved.set(roster, JSON.stringify(viewers));
   saved.set(selected, "one");
@@ -138,6 +139,17 @@ await test("browser button default activation cannot follow held Enter onto anot
   assert.match(find(action("list-toggle")).getAttribute("aria-label"), /^Hide /);
 });
 initTvPlatform();
+
+test("changing viewers revokes the on-air detail link even after it leaves the guide", async () => {
+  await open();
+  click(find(".live-cell.on-air a"));
+  const link = find("#live-programme " + action("channel"));
+  assert.ok(link.isConnected && link.getAttribute("href"));
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  assert.equal(link.isConnected, false);
+  assert.equal(link.getAttribute("href"), null);
+  assert.equal(link.dispatchEvent(new FakeEvent("click", { bubbles: true })), false);
+});
 
 test("Sport and search use only listed channels and loaded schedules, in channel and time order", async () => {
   await open();
@@ -429,6 +441,585 @@ test("the grid and a stale reminder click both refuse tied programme starts", as
   old.click();
   assert.equal(saved.has("vortx.live.reminders.one"), false);
 });
+
+const editGuide = action("guide-edit");
+const correct = name => action("correct-" + name);
+const chooseCorrection = (name, index) => click(correct(name) + '[data-index="' + index + '"]');
+const linkedGroups = [
+  station("one", "Alpha", { "group-title": "First", channelNumber: 8 }),
+  station("two", "Second", { "group-title": "Next", channelNumber: 7 }),
+];
+
+function linkOtherGuide(stationIndex) {
+  click(editGuide);
+  chooseCorrection("station", stationIndex);
+  click(correct("listing"));
+  click(correct("pick"));
+  click(correct("save"));
+}
+
+test("a match across groups keeps the original station rights and loses its donor when hidden", async () => {
+  await open(linkedGroups);
+  linkOtherGuide(0);
+  click(action("groups"));
+  click(action("group-choose") + '[data-index="0"]');
+  assert.equal(host.querySelectorAll(".live-row").length, 1);
+  assert.match(find(".live-row").textContent, /Breakfast/);
+  assert.equal(find(".live-row .live-remind"), null);
+  const route = find(".live-chan-name").getAttribute("href");
+  key("8");
+  assert.equal(location.hash, route);
+  assert.equal(liveChannelLookup("tv", "one").programme(addon.transportUrl, now).title, "Blue v Red");
+  location.hash = "#/live";
+  click(action("organise"));
+  click(edit("toggle", 1));
+  click(action("apply-list"));
+  assert.doesNotMatch(host.textContent, /Breakfast/);
+  assert.match(find(".live-row").textContent, /Blue v Red/);
+});
+
+test("opening on favourites declines a channel number outside that guide", async () => {
+  await open(linkedGroups);
+  click(".live-fav-mini");
+  click(editGuide);
+  click(correct("favourites"));
+  click(correct("save"));
+  await open(linkedGroups);
+  assert.equal(host.querySelectorAll(".live-row").length, 1);
+  key("7");
+  assert.equal(location.hash, "#/live");
+  assert.match(find("#live-number").textContent, /No channel 7/);
+  key("8");
+  assert.ok(liveChannelLookup("tv", "one"));
+});
+
+test("an ordinary guide match cannot reveal the original sports score in a channel preview", async () => {
+  await open(linkedGroups, { ...shows, two: { genres: ["Sports"],
+    videos: [programme("x", "Blue won 3–0", -10), programme("y", "Later", 20)] } });
+  const route = find(".live-chan-name").getAttribute("href");
+  location.hash = route;
+  assert.doesNotMatch(liveChannelLookup("tv", "one")(1).label, /Blue won|3–0/);
+  location.hash = "#/live";
+  linkOtherGuide(1);
+  location.hash = route;
+  assert.doesNotMatch(liveChannelLookup("tv", "one")(1).label, /Blue won|3–0/);
+});
+
+test("a reminder outside favourites opens only the exact station from that group", async () => {
+  await open(linkedGroups);
+  click(".live-fav-mini");
+  click(host.querySelectorAll(".live-row")[1].querySelector(".live-remind"));
+  assert.ok(saved.has("vortx.live.reminders.one"));
+  click(editGuide);
+  click(correct("favourites"));
+  click(correct("save"));
+  await open(linkedGroups);
+  now += 4 * minute;
+  poll();
+  click(action("watch"));
+  const target = liveChannelLookup("tv", "two");
+  assert.ok(target);
+  assert.equal(target(1), undefined);
+  assert.equal(target(-1), undefined);
+});
+
+test("Previous opens the precise admitted channel even when it is outside favourites", async () => {
+  await open(linkedGroups);
+  const links = [...host.querySelectorAll(".live-chan-name")].map(node => node.getAttribute("href"));
+  for (const [i, id] of [[1, "two"], [0, "one"]]) {
+    location.hash = links[i];
+    liveChannelLookup("tv", id).confirmPlayback();
+    location.hash = "#/live";
+  }
+  click(".live-fav-mini");
+  click(editGuide);
+  click(correct("favourites"));
+  click(correct("save"));
+  await open(linkedGroups);
+  location.hash = find("#live-bar a").getAttribute("href");
+  assert.ok(liveChannelLookup("tv", "two"));
+});
+
+function enterCorrection(selector, value) {
+  const input = find(selector);
+  assert.ok(input, selector);
+  input.focus();
+  input.value = value;
+  input.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+}
+const guideKey = () => [...saved.keys()].find(k => k.startsWith("vortx.live.") && k.endsWith(".guide"));
+const testGuide = `<tv><channel id="opaque.one"><display-name>Other listings</display-name>
+  <icon src="https://unused.invalid/private.jpg"/></channel>
+  <programme channel="opaque.one" start="20270115075500 +0000" stop="20270115090000 +0000">
+    <title lang="en">At home</title><title lang="fr">Chez moi</title><desc lang="fr">Une &amp; deux</desc></programme>
+  </tv>`;
+async function attachFile(file) {
+  const input = find("#live-guide-file");
+  assert.ok(input);
+  input.files = [file];
+  input.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+  await tick();
+}
+
+test("guide editing previews both shifts, survives a return and never moves the provider's actual DVR or reminder", async () => {
+  await open();
+  const raw = find(".live-cell.on-air a").getAttribute("data-start");
+  const route = find("a.live-chan-name").getAttribute("href");
+  click(editGuide);
+  chooseCorrection("station", 0);
+  enterCorrection("#live-shift-source", "+30");
+  enterCorrection("#live-shift-station", "-10");
+  assert.match(find("#live-correction-preview").textContent, /\+20 min/);
+  click(correct("save"));
+  assert.ok(document.activeElement === find(editGuide));
+  assert.equal(Number(find(".live-cell a").dataset.start), Number(raw) + 20 * minute);
+  assert.equal(find(".live-row .live-remind"), null);
+  assert.equal(Number(host.querySelectorAll(".live-row")[1].querySelector(".live-cell a").dataset.start), base + 20 * minute);
+  assert.equal(find("a.live-chan-name").getAttribute("href"), route);
+  assert.doesNotMatch(saved.get(guideKey()), /Arena|Café|private-fixture|Blue|one|https:/);
+  location.hash = route;
+  assert.equal(liveChannelLookup("tv", "one").programme(addon.transportUrl, now).start, Number(raw));
+  await open();
+  assert.equal(Number(find(".live-cell a").dataset.start), Number(raw) + 20 * minute);
+  click(editGuide);
+  chooseCorrection("station", 0);
+  click(correct("reset-source"));
+  click(correct("reset-station"));
+  click(correct("save"));
+  assert.equal(find(".live-cell a").dataset.start, raw);
+  assert.equal(guideKey(), undefined);
+});
+
+test("TV can explicitly choose another visible listing and logo without changing the clicked station or loading another source", async () => {
+  const rows = [stations[0], { ...stations[1], logo: "https://allowed.invalid/icon.png" }, stations[3]];
+  await open(rows);
+  const route = find("a.live-chan-name").getAttribute("href"), baseline = reads.length;
+  click(editGuide);
+  chooseCorrection("station", 0);
+  click(correct("listing"));
+  click(correct("pick"));
+  click(correct("art"));
+  click(correct("pick"));
+  click(correct("save"));
+  const first = find(".live-row");
+  assert.match(first.textContent, /Breakfast/);
+  assert.equal(first.querySelector("img").getAttribute("src"), rows[1].logo);
+  assert.equal(first.querySelector("a.live-chan-name").getAttribute("href"), route);
+  assert.equal(first.querySelector(".live-remind"), null);
+  click(first.querySelector(".live-cell a"));
+  assert.match(find("#live-programme").textContent, /Breakfast/);
+  assert.equal(find("#live-programme a"), null);
+  assert.equal(key("Unidentified", { keyCode: 461 }).defaultPrevented, true);
+  assert.ok(document.activeElement === first.querySelector(".live-cell a"));
+  assert.equal(reads.length, baseline);
+  assert.doesNotMatch(saved.get(guideKey()), /icon\.png|Café|Breakfast|private-fixture/);
+  await open([rows[0], rows[2]]);
+  assert.doesNotMatch(host.textContent, /Breakfast|Café/);
+  assert.equal(find(".live-row img"), null);
+  assert.match(find(".live-row").textContent, /Blue v Red/);
+});
+
+test("local XMLTV maps to an unscheduled channel, honours language and never imports a logo, provider call or action", async () => {
+  await open([stations[3]]);
+  assert.equal(reads.length, 1);
+  click(editGuide);
+  await attachFile(new File([testGuide], "guide.xml"));
+  enterCorrection("#live-guide-language", "fr-FR");
+  chooseCorrection("station", 0);
+  click(correct("listing"));
+  assert.match(host.textContent, /Other listings/);
+  click(correct("pick"));
+  assert.match(find("#live-correction-preview").textContent, /Chez moi/);
+  click(correct("save"));
+  assert.match(find(".live-row").textContent, /Chez moi/);
+  assert.equal(find(".live-row img"), null);
+  assert.doesNotMatch(saved.get(guideKey()), /opaque\.one|unused\.invalid|private\.jpg|guide\.xml/);
+  await open([stations[3]]);
+  search("chez");
+  click("#live-on-air button");
+  assert.match(find("#live-programme").textContent, /Une & deux/);
+  assert.equal(find("#live-programme a"), null);
+  assert.equal(find("#live-programme " + action("remind")), null);
+  assert.equal(reads.length, 2);
+  key("Escape");
+  key("Escape");
+  click(editGuide);
+  click(correct("remove-file"));
+  click(correct("save"));
+  assert.doesNotMatch(host.textContent, /Chez moi/);
+  assert.doesNotMatch(saved.get(guideKey()) ?? "", /Chez moi/);
+});
+
+test("XMLTV sports categories and station names keep results masked on a general channel after reopening", async () => {
+  for (const [category, name] of [
+    ["<category>Sports</category>", "Other listings"],
+    ['<category lang="es">Deportes</category>', "Other listings"],
+    ["", "Venue Sports"],
+  ]) {
+    await open([stations[1]]);
+    click(editGuide);
+    const file = testGuide.replace("Other listings", name).replace("At home", "Blue won 3-0")
+      .replace("Une &amp; deux", "Victory by 3-0").replace("</programme>", category + "</programme>");
+    await attachFile(new File([file], "guide.xml"));
+    chooseCorrection("station", 0);
+    click(correct("listing"));
+    click(correct("pick"));
+    assert.doesNotMatch(find("#live-correction-preview").textContent, /Blue won|3-0/);
+    click(correct("save"));
+    await open([stations[1]]);
+    const cell = find(".live-cell.on-air a");
+    assert.match(cell.textContent, /Event details hidden/);
+    assert.doesNotMatch(cell.getAttribute("aria-label"), /Blue won|3-0/);
+    click(cell);
+    assert.doesNotMatch(find("#live-programme").innerHTML, /Blue won|3-0|Victory/);
+    assert.equal(find("#live-programme a"), null);
+    key("Escape");
+    click(action("sport"));
+    assert.match(find("#live-on-air").textContent, /Event details hidden/);
+    assert.doesNotMatch(find("#live-results").innerHTML, /Blue won|3-0|Victory/);
+    search("Blue won");
+    assert.match(find("#live-results").textContent, /No matches/);
+  }
+});
+
+
+test("guide editor handles oversized and cancelled reads, invalid shifts, storage conflicts and immediate retirement", async () => {
+  await open();
+  click(editGuide);
+  await attachFile({ size: 1048577, arrayBuffer() { throw Error("must not read"); } });
+  assert.match(find("#live-list-note").textContent, /1 MB/);
+  const read = Promise.withResolvers();
+  await attachFile({ size: testGuide.length, arrayBuffer: () => read.promise });
+  key("Unidentified", { keyCode: 10009 });
+  assert.ok(document.activeElement === find(editGuide));
+  read.resolve(new TextEncoder().encode(testGuide).buffer);
+  await tick();
+  assert.doesNotMatch(host.textContent, /Other listings/);
+  assert.equal(guideKey(), undefined);
+  click(editGuide);
+  chooseCorrection("station", 0);
+  enterCorrection("#live-shift-source", "721");
+  click(correct("save"));
+  assert.match(find("#live-list-note").textContent, /720/);
+  assert.equal(guideKey(), undefined);
+  enterCorrection("#live-shift-source", "15");
+  quota = true;
+  click(correct("save"));
+  assert.match(find("#live-list-note").textContent, /save/i);
+  assert.equal(find("#live-shift-source").value, "15");
+  quota = false;
+  click(correct("save"));
+  const slot = guideKey(), previous = saved.get(slot);
+  click(editGuide);
+  chooseCorrection("station", 0);
+  enterCorrection("#live-shift-source", "30");
+  saved.delete(slot);
+  click(correct("save"));
+  assert.equal(saved.has(slot), false);
+  assert.ok(find(editGuide));
+  saved.set(slot, previous);
+  await open();
+  click(editGuide);
+  chooseCorrection("station", 0);
+  const stale = find(correct("save"));
+  saved.set(roster, JSON.stringify([{ ...viewers[0], maturityCeiling: 12 }, viewers[1]]));
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: roster }));
+  stale.click();
+  assert.equal(saved.get(slot), previous);
+  assert.equal(find("#live-shift-source"), null);
+  await open();
+  assert.equal(find(editGuide), null);
+  assert.equal(Number(find(".live-cell a").dataset.start), base - 5 * minute);
+});
+
+test("populated-only uses loaded guide rows, exact copy collapse preserves ties, and past-only schedules remain browsable", async () => {
+  const a = programme("first", "First", 5);
+  await open(stations, { one: [a, { ...a }, { ...a, id: "other" }, { ...a, overview: "Alternate" }, programme("last", "Last", 50)],
+    two: [programme("ended", "Past bulletin", -80)] });
+  click(action("populated"));
+  assert.equal(host.querySelectorAll(".live-row").length, 2);
+  search("First");
+  assert.equal(host.querySelectorAll("#live-upcoming button").length, 3);
+  click(host.querySelectorAll("#live-upcoming button")[2]);
+  assert.match(find("#live-programme").textContent, /Alternate/);
+  assert.equal(find("#live-programme " + action("remind")), null);
+  key("Escape");
+  assert.ok(document.activeElement === host.querySelectorAll("#live-upcoming button")[2]);
+  key("Escape");
+  click(page(-3));
+  const past = host.querySelectorAll(".live-row")[1].querySelector(".live-cell a");
+  assert.match(past.textContent, /Past bulletin/);
+  click(past);
+  assert.match(find("#live-programme").textContent, /Ended|Earlier/);
+  assert.equal(find("#live-programme a"), null);
+  assert.equal(find("#live-programme " + action("remind")), null);
+  key("Escape");
+  assert.ok(document.activeElement === past);
+  click(action("populated"));
+  assert.equal(host.querySelectorAll(".live-row").length, 4);
+});
+
+test("settings route opens the real guide editor, the opening favourites choice is profile-local", async () => {
+  await open();
+  click(find(".live-fav-mini"));
+  location.hash = "#/live?edit=guide";
+  renderLive(host, [addon]);
+  await loadLive([addon]);
+  assert.ok(find("#live-guide-language"));
+  click(correct("favourites"));
+  click(correct("save"));
+  await open();
+  assert.equal(host.querySelectorAll(".live-row").length, 1);
+  saved.set(selected, "two");
+  await open();
+  assert.equal(host.querySelectorAll(".live-row").length, 4);
+});
+
+test("tied grid slots keep every distinct listing available with exact focus and no playback grant", async () => {
+  const first = programme("original", "Early show", -10);
+  await open([stations[1]], { two: [first, { ...first }, programme("distinct", "Other show", -10), programme("later", "Following", 45)] });
+  const anchor = find(".live-cell a");
+  click(anchor);
+  assert.match(find("#live-programme").textContent, /1 of 2/);
+  click(action("slot-next"));
+  assert.match(find("#live-programme").textContent, /Other show/);
+  assert.equal(find("#live-programme a"), null);
+  assert.equal(find("#live-programme " + action("remind")), null);
+  key("Unidentified", { keyCode: 10009 });
+  assert.ok(document.activeElement === anchor);
+});
+
+test("past programme search stays local and selecting a finished result leaves the station route untouched", async () => {
+  await open([stations[1]], { two: [programme("old", "Morning bulletin", -140),
+    programme("older", "Earlier bulletin", -200), programme("last", "Unconfirmed", -80)] });
+  search("bulletin");
+  assert.match(find("#live-results").textContent, /Earlier.*Morning bulletin.*Earlier bulletin/s);
+  click("#live-earlier button");
+  assert.match(find("#live-programme").textContent, /Ended.*no catch-up/is);
+  assert.equal(find("#live-programme a"), null);
+  assert.equal(find("#live-programme " + action("remind")), null);
+  assert.equal(reads.length, 2);
+});
+
+test("the active XMLTV detail is removed when a different tab clears this viewer’s guide", async () => {
+  await open([stations[3]]);
+  click(editGuide);
+  await attachFile(new File([testGuide], "guide.xml"));
+  chooseCorrection("station", 0);
+  click(correct("listing"));
+  click(correct("pick"));
+  click(correct("save"));
+  click(".live-cell a");
+  assert.match(find("#live-programme").textContent, /At home/i);
+  const key = guideKey();
+  saved.delete(key);
+  window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+  assert.doesNotMatch(host.textContent, /At home/i);
+  assert.ok(find("#live-programme").hidden);
+});
+
+test("guide settings refuse oversized, corrupt and unreadable stored imports and never apply edits to a replacement playlist", async () => {
+  const source = { ...addon, manifest: { ...addon.manifest } };
+  await open(stations, shows, source);
+  click(editGuide);
+  chooseCorrection("station", 0);
+  click(correct("plus-station"));
+  click(correct("save"));
+  const key = guideKey(), value = saved.get(key);
+  assert.equal(Number(find(".live-cell a").dataset.start), base + 10 * minute);
+  source.manifest.id = "replacement";
+  await open(stations, shows, source);
+  assert.equal(Number(find(".live-cell a").dataset.start), base - 5 * minute);
+  for (const raw of ["{", value.replace('"minutes":15', '"minutes":7200'), " ".repeat(1500001)]) {
+    saved.set(key, raw);
+    await open();
+    assert.equal(find(editGuide), null);
+    assert.match(host.textContent, /settings could not be read/);
+    assert.equal(Number(find(".live-cell a").dataset.start), base - 5 * minute);
+    assert.equal(saved.get(key), raw);
+  }
+});
+
+test("guide file and station corrections follow Live profile deletion and sign-out", async () => {
+  const { forgetLiveProfile, purgeAllLiveMemory } = await import("./liveGuide.ts");
+  const length = Object.getOwnPropertyDescriptor(localStorage, "length");
+  Object.defineProperty(localStorage, "length", { get: () => saved.size, configurable: true });
+  localStorage.key = index => [...saved.keys()][index];
+  try {
+    await open();
+    click(editGuide);
+    await attachFile(new File([testGuide], "guide.xml"));
+    click(correct("save"));
+    const original = guideKey();
+    assert.match(saved.get(original), /At home/);
+    saved.set(selected, "two");
+    await open();
+    click(editGuide);
+    assert.match(host.textContent, /No file selected/);
+    chooseCorrection("station", 0);
+    click(correct("plus-station"));
+    click(correct("save"));
+    forgetLiveProfile("one");
+    assert.ok(!saved.has(original));
+    assert.ok(guideKey());
+    purgeAllLiveMemory();
+    assert.equal(guideKey(), undefined);
+    assert.doesNotMatch(host.textContent, /At home|Blue v Red/);
+  } finally {
+    delete localStorage.key;
+    if (length) Object.defineProperty(localStorage, "length", length);
+    else delete localStorage.length;
+  }
+});
+
+
+test("an explicit favourite loads only its own listing and its visible donor, never the donor’s own edit", async () => {
+  await open();
+  click(".live-fav-mini");
+  click(editGuide);
+  click(correct("favourites"));
+  chooseCorrection("station", 0);
+  click(correct("listing"));
+  click(correct("pick"));
+  key("Escape");
+  chooseCorrection("station", 1);
+  click(correct("listing"));
+  chooseCorrection("pick", 1);
+  click(correct("save"));
+  const read = reads.length;
+  await open();
+  assert.equal(host.querySelectorAll(".live-row").length, 1);
+  assert.match(find(".live-row").textContent, /Breakfast/);
+  assert.doesNotMatch(find(".live-row").textContent, /Blue v Red|News and sport/);
+  assert.deepEqual(reads.slice(read).map(path => path.split("/").at(-1)).sort(), ["channels.json", "one.json", "two.json"]);
+  await open([stations[0], stations[2], stations[3]]);
+  assert.match(find(".live-row").textContent, /Blue v Red/);
+});
+
+test("an XMLTV-only row moves on with the guide clock without scheduling provider reads", async () => {
+  await open([stations[3]]);
+  click(editGuide);
+  const next = testGuide.replace("</tv>", `<programme channel="opaque.one" start="20270115090000 +0000"
+    stop="20270115093000 +0000"><title>Follow-up</title></programme></tv>`);
+  await attachFile(new File([next], "guide.xml"));
+  chooseCorrection("station", 0);
+  click(correct("listing"));
+  click(correct("pick"));
+  click(correct("save"));
+  assert.match(find(".live-cell.on-air").textContent, /At home/);
+  now += 61 * minute;
+  poll();
+  assert.match(find(".live-cell.on-air").textContent, /Follow-up/);
+  assert.equal(reads.length, 1);
+});
+
+test("Back on a TV returns to the same filtered station and discards a cancelled multi-channel draft", async () => {
+  const list = Array.from({ length: 58 }, (_, i) => station("s" + i, "Venue " + i,
+    { behaviorHints: { hasScheduledVideos: false } }));
+  await open(list);
+  click(editGuide);
+  enterCorrection("#live-list-filter", "venue");
+  click(correct("next"));
+  assert.equal(host.querySelectorAll(correct("station")).length, 24);
+  chooseCorrection("station", 32);
+  click(correct("plus-station"));
+  click(correct("listing"));
+  assert.equal(controllerNavigate("back"), true);
+  assert.ok(document.activeElement === find(correct("listing")));
+  key("Unidentified", { keyCode: 461 });
+  assert.ok(document.activeElement === find(correct("station") + '[data-index="32"]'));
+  key("Escape");
+  assert.ok(document.activeElement === find(editGuide));
+  assert.equal(guideKey(), undefined);
+});
+
+
+test("Listed only updates when a pending station arrives and keeps the current control focused", async () => {
+  const late = Promise.withResolvers();
+  await open([stations[0], stations[1]], id => id === "two" ? late.promise : shows.one);
+  click(action("populated"));
+  assert.equal(host.querySelectorAll(".live-row").length, 1);
+  late.resolve(shows.two);
+  await tick();
+  assert.equal(host.querySelectorAll(".live-row").length, 2);
+  assert.ok(document.activeElement === find(action("populated")));
+});
+
+test("withdrawing a linked listing clears open details even if the target has its own channel shift", async () => {
+  const answer = Promise.withResolvers();
+  let count = 0;
+  await open([stations[0], stations[1]], id => id === "one" ? shows.one : ++count === 1 ? shows.two : answer.promise);
+  click(editGuide);
+  chooseCorrection("station", 0);
+  click(correct("listing"));
+  click(correct("pick"));
+  click(correct("plus-station"));
+  click(correct("save"));
+  now += 16 * minute;
+  poll();
+  await tick();
+  click(".live-row .live-cell a");
+  assert.match(find("#live-programme").textContent, /Breakfast/);
+  answer.resolve({ behaviorHints: { hasScheduledVideos: false }, videos: [] });
+  await tick();
+  assert.ok(find("#live-programme").hidden);
+  assert.doesNotMatch(host.textContent, /Breakfast/);
+  assert.match(find(".live-row").textContent, /Blue v Red/);
+});
+
+
+test("a mapped sports programme keeps result masking in search, details, the timeline and its accessible name", async () => {
+  await open([stations[1], stations[0]], { ...shows, one: [
+    programme("first", "Blue won 3–0", -4, { overview: "3–0 at full time" }), programme("second", "Highlights", 30)] });
+  click(editGuide);
+  chooseCorrection("station", 0);
+  click(correct("listing"));
+  click(correct("pick"));
+  click(correct("save"));
+  assert.doesNotMatch(find(".live-row").innerHTML, /3–0|Blue won/);
+  click(".live-row .live-cell a");
+  assert.doesNotMatch(find("#live-programme").innerHTML, /3–0|Blue won/);
+  key("Escape");
+  click(action("sport"));
+  assert.doesNotMatch(find("#live-results").innerHTML, /3–0|Blue won/);
+});
+
+test("a loaded catalogue page can revoke a mapped listing while its detail is open", async () => {
+  const catalogue = { ...addon.manifest.catalogs[0], extraSupported: ["skip"] };
+  await open([stations[1], stations[0]], shows, { ...addon, manifest: { ...addon.manifest, catalogs: [catalogue] } });
+  click(editGuide);
+  chooseCorrection("station", 0);
+  click(correct("listing"));
+  click(correct("pick"));
+  click(correct("save"));
+  const later = Promise.withResolvers(), read = globalThis.fetch;
+  globalThis.fetch = url => String(url).includes("skip=2") ? later.promise : read(url);
+  click(action("more"));
+  click(".live-row .live-cell a");
+  assert.match(find("#live-programme").textContent, /Blue v Red/);
+  later.resolve(Response.json({ metas: [{ ...stations[0], hasScheduledVideos: false }] }));
+  await tick();
+  assert.ok(find("#live-programme").hidden);
+  assert.doesNotMatch(host.textContent, /Blue v Red/);
+  assert.ok(find(".live-row").contains(document.activeElement));
+});
+
+
+test("a historical guide response cannot erase a future reminder when the provider reuses its event ID and title", async () => {
+  const row = stations[1];
+  await open([row], { two: [programme("daily", "Daily briefing", 15), programme("next", "Evening", 45)] });
+  click(".live-row .live-remind");
+  const key = "vortx.live.reminders.one";
+  const original = saved.get(key);
+  assert.match(original, /"event":/);
+  await open([row], { two: [programme("daily", "Daily briefing", -150), programme("old", "Earlier news", -120)] });
+  assert.equal(saved.get(key), original);
+  search("briefing");
+  click("#live-earlier button");
+  assert.equal(find("#live-programme " + action("remind")), null);
+  assert.equal(find("#live-programme a"), null);
+});
+
 
 test("a delayed schedule cannot move focus off Show more matches", async () => {
   const late = Promise.withResolvers();
@@ -1504,4 +2095,263 @@ test("sports agenda withdraws saved choices and editing as soon as the viewer be
   assert.ok(find(agendaAction("follow")).disabled);
   assert.ok(!find(agendaAction("correct")));
   assert.doesNotMatch(host.textContent, /Your choice|Unfollow/);
+});
+
+function fieldValue(id, text) {
+  const field = find("#" + id);
+  assert.ok(field, id);
+  field.focus();
+  field.value = text;
+  field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+}
+test("station editor previews a prefix, renames a group, checks numbers, undoes batches and restores provider defaults", async () => {
+  const list = grouped.map(row => ({ ...row, name: "GB • " + row.name }));
+  await open(list);
+  const route = find(".live-chan-name").getAttribute("href");
+  manage();
+  click(action("list-prefix"));
+  fieldValue("live-list-name", "gb •");
+  click(action("list-preview"));
+  assert.match(find("#live-list-note").textContent, /GB • Arena.*Arena/s);
+  click(action("list-accept"));
+  click(edit("edit", 0));
+  fieldValue("live-list-name", "Stadiums");
+  click(action("list-accept"));
+  click(edit("channels", 0));
+  click(edit("select", 0));
+  click(edit("select", 1));
+  click(action("list-hide-selected"));
+  assert.match(find(edit("toggle", 0)).textContent, /Show/);
+  click(action("list-undo"));
+  assert.match(find(edit("toggle", 1)).textContent, /Hide/);
+  click(edit("edit", 0));
+  fieldValue("live-list-name", "London <Cup>");
+  fieldValue("live-list-number", "7");
+  click(action("list-accept"));
+  assert.match(find("#live-list-note").textContent, /already|used/i);
+  fieldValue("live-list-number", "97");
+  click(action("list-accept"));
+  saveList();
+  assert.deepEqual(titles(), ["London <Cup>", "Café", "Regional News"]);
+  assert.equal(find(".live-chan-name").getAttribute("href"), route);
+  assert.equal(find(".live-num").textContent, "97");
+  search("London");
+  assert.match(find("#live-results").textContent, /London <Cup>/);
+  click(action("clear"));
+  find(".live-chan-name").focus();
+  key("9"); key("7");
+  assert.equal(location.hash, route);
+  liveChannelLookup("tv", "one").confirmPlayback();
+  location.hash = "#/live";
+  click(action("view") + '[data-view="channels"]');
+  assert.match(find('[aria-labelledby="live-recents"]').textContent, /London <Cup>/);
+  click(action("groups"));
+  assert.match(find("#live-editor").textContent, /Stadiums/);
+  key("Unidentified", { keyCode: 10009 });
+  assert.equal(document.activeElement, find(action("groups")));
+  manage();
+  click(action("list-reset"));
+  saveList();
+  click(action("view") + '[data-view="guide"]');
+  assert.deepEqual(titles(), ["GB • Arena", "GB • Café", "GB • Regional News"]);
+  assert.equal(find(".live-num").textContent, "8");
+});
+
+test("group selection, hand-picked membership, favourite order and Home opt-in work from the packaged remote", async () => {
+  (await import("./liveGuide.ts")).purgeAllLiveMemory();
+  await open(grouped);
+  click(host.querySelectorAll(".live-fav-mini")[0]);
+  click(host.querySelectorAll(".live-fav-mini")[1]);
+  manage();
+  click(action("list-create"));
+  fieldValue("live-list-name", "My channels");
+  click(edit("pick", 2));
+  click(edit("pick", 0));
+  click(action("list-accept"));
+  click(edit("follow", 0));
+  fieldValue("live-list-name", "Live matches");
+  click(action("list-accept"));
+  saveList();
+  click(action("groups"));
+  click(action("group-favourites"));
+  click(action("group-down"));
+  click(action("group-save"));
+  click(action("group-pin"));
+  assert.equal(find(action("group-pin")).getAttribute("aria-pressed"), "true");
+  find(action("group-choose")).focus();
+  key("Enter");
+  assert.deepEqual(titles(), ["Regional News", "Arena"]);
+  await open(grouped);
+  assert.deepEqual(titles(), ["Regional News", "Arena"], "reopen the last eligible group");
+  click(action("groups"));
+  click(action("group-all"));
+  click(action("favs-only"));
+  assert.deepEqual(titles(), ["Café", "Arena"]);
+  location.hash = find(".live-chan-name").getAttribute("href");
+  assert.match(liveChannelLookup("tv", "two")(1)?.label ?? "", /Arena/, "neighbours follow the ordered favourite guide");
+  location.hash = "#/live";
+  click(action("favs-only"));
+  click(action("view") + '[data-view="channels"]');
+  assert.deepEqual(host.querySelectorAll('[aria-labelledby="live-favourites"] .poster-name').map(n => n.textContent), ["Café", "Arena"]);
+  manage();
+  click(edit("channels", 0));
+  click(edit("toggle", 0));
+  saveList();
+  click(action("groups"));
+  click(action("group-choose"));
+  assert.doesNotMatch(host.textContent, /Arena/);
+});
+
+test("corrupt private edits preserve valid hidden rows in the mounted Live guide, keypad and search", async () => {
+  await open(grouped);
+  manage();
+  click(edit("channels", 0));
+  click(edit("toggle", 0));
+  click(edit("edit", 1));
+  fieldValue("live-list-name", "Early");
+  fieldValue("live-list-number", "21");
+  click(action("list-accept"));
+  saveList();
+  const [keyName] = lineupKeys(), raw = JSON.parse(saved.get(keyName));
+  raw.edits.numbers[0][1] = 10000;
+  saved.set(keyName, JSON.stringify(raw));
+  await open(grouped);
+  assert.deepEqual(titles(), ["Café", "Regional News"]);
+  assert.equal(find(action("organise")), null);
+  find(".live-chan-name").focus();
+  key("8");
+  assert.equal(location.hash, "#/live");
+  search("Arena");
+  assert.match(find("#live-results").textContent, /No matches/);
+});
+
+test("remembered groups fall back to eligible channels if a follow is hidden or a hand-picked group is removed", async () => {
+  await open(grouped);
+  manage();
+  click(edit("follow", 0));
+  fieldValue("live-list-name", "Matches today");
+  click(action("list-accept"));
+  saveList();
+  click(action("groups"));
+  click(action("group-choose"));
+  assert.deepEqual(titles(), ["Arena", "Café"]);
+  manage();
+  click(edit("toggle", 0));
+  saveList();
+  await open(grouped);
+  assert.deepEqual(titles(), ["Duplicate", "Regional News"]);
+  assert.match(find(action("groups")).textContent, /All channels/);
+  manage();
+  click(action("list-create"));
+  fieldValue("live-list-name", "Weekly");
+  click(edit("pick", 0));
+  click(action("list-accept"));
+  saveList();
+  click(action("groups"));
+  click(action("group-choose"));
+  assert.deepEqual(titles(), ["Duplicate"]);
+  manage();
+  click(edit("remove", 1));
+  saveList();
+  await open(grouped);
+  assert.deepEqual(titles(), ["Duplicate", "Regional News"]);
+  assert.match(find(action("groups")).textContent, /All channels/);
+});
+
+test("a Home press resolves only a fresh visible station under the original source, including a change while loading", async t => {
+  const { setMaxListeners } = await import("node:events");
+  setMaxListeners(24, window);
+  window.matchMedia = () => ({ matches: true });
+  const board = await import("../views/board.ts");
+  t.after(() => { board.disposeFeatured(); setMaxListeners(10, window); });
+  const provider = { ...addon, manifest: { ...addon.manifest, resources: ["catalog", "meta", "stream"] } };
+  await open(grouped, shows, provider);
+  click(action("groups"));
+  click(action("group-pin"));
+  click(action("group-back"));
+  const openCard = async () => {
+    location.hash = "#/";
+    await board.loadBoard([provider], board.renderBoardShell(host, [provider]));
+    const card = find('#home-stations .poster[data-station="0"]');
+    assert.ok(card);
+    click(card);
+    assert.equal(location.hash, "#/live");
+    board.disposeFeatured();
+    renderLive(host, [provider]);
+    await loadLive([provider]);
+  };
+  await openCard();
+  assert.match(location.hash, /^#\/detail\/tv\/one\?station=station\.[a-f0-9]{64}$/);
+  assert.ok(liveChannelLookup("tv", "one"));
+  const old = globalThis.fetch;
+  let sent = 0;
+  globalThis.fetch = async url => {
+    if (String(url).includes("/catalog/") && ++sent === 2) return Response.json({ metas: grouped.slice(1) });
+    return old(url);
+  };
+  await openCard();
+  assert.equal(location.hash, "#/live", "a removed channel cannot turn into the next card");
+  assert.match(find("#live-lineup-note").textContent, /unavailable/);
+});
+
+test("editing favourite order with a hidden station preserves its previous slot, then resetting uses order added", async () => {
+  (await import("./liveGuide.ts")).purgeAllLiveMemory();
+  await open(grouped);
+  for (let i = 0; i < 3; i++) click(host.querySelectorAll(".live-fav-mini")[i]);
+  const arrange = () => { click(action("groups")); click(action("group-favourites")); };
+  const move = index => click(action("group-down") + '[data-index="' + index + '"]');
+  const save = () => { click(action("group-save")); click(action("group-back")); };
+  arrange();
+  move(0);
+  save();
+  const toggle = () => { manage(); click(edit("channels", 0)); click(edit("toggle", 0)); saveList(); };
+  toggle();
+  arrange();
+  move(0);
+  save();
+  toggle();
+  click(action("favs-only"));
+  assert.deepEqual(titles(), ["Regional News", "Arena", "Café"]);
+  arrange();
+  click(action("group-reset"));
+  click(action("group-favourites"));
+  assert.match(find("#live-list-rows").textContent, /Arena.*Café.*Regional News/s);
+  click(action("group-back"));
+  click(action("group-back"));
+  assert.deepEqual(titles(), ["Arena", "Café", "Regional News"]);
+  click(action("favs-only"));
+});
+
+test("switching groups respects an active sports filter and local query, including empty results", async () => {
+  await open(grouped);
+  click(action("sport"));
+  search("Arena");
+  click(action("groups"));
+  click(action("group-choose") + '[data-index="1"]');
+  assert.equal(find(action("sport")).getAttribute("aria-pressed"), "true");
+  assert.equal(find("#live-filter").getAttribute("value"), "Arena");
+  assert.match(find("#live-results").textContent, /No matches/);
+});
+
+test("legacy remote digit codes reach a local number from Channels and Guide without escaping text input", async () => {
+  await open(grouped);
+  manage();
+  click(edit("channels", 0));
+  click(edit("edit", 0));
+  fieldValue("live-list-number", "694");
+  click(action("list-accept"));
+  saveList();
+  const route = find(".live-chan-name").getAttribute("href");
+  find("#live-filter").focus();
+  key("Unidentified", { keyCode: 54 });
+  assert.equal(find("#live-number").hidden, true);
+  for (const view of ["channels", "guide"]) {
+    click(action("view") + '[data-view="' + view + '"]');
+    key("Unidentified", { keyCode: 54 });
+    key("Unidentified", { keyCode: 54, repeat: true });
+    key("Unidentified", { keyCode: 105 });
+    key("Unidentified", { keyCode: 52 });
+    assert.equal(location.hash, route);
+    location.hash = "#/live";
+  }
 });

@@ -75,6 +75,17 @@ class WholeEpisodeTest {
         assertFalse(paused.accepts(live.withEpisodeChoices { episodes }))
     }
 
+    @Test fun shuffleExcludesBothHiddenAndOmittedLabelsWithoutChangingTheManualList() {
+        val mixed = labels.copy(recap = EpisodeRule(hide = true), filler = EpisodeRule(omit = true))
+        val plan = index(book = mixed)
+        assertEquals(setOf(row(2).id, row(3).id), plan.shuffleExclusions())
+        val changed = index(episodes + row(2), mixed, resume = row(2).id)
+        assertEquals(setOf(row(2).id, row(3).id), changed.shuffleExclusions())
+        assertEquals(episodes.filterNot { it == row(2) }, plan.visible(episodes))
+        assertEquals(row(2), plan.next(row(1).id))
+        assertTrue(index(book = labels).shuffleExclusions().isEmpty())
+    }
+
     @Test fun labelsAreManualAndVisibilityDoesNotControlAutomaticAdvance() {
         assertEquals(episodes, index().visible(episodes))
         assertNull(index().kind(row(2)))

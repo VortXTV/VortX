@@ -103,9 +103,17 @@ struct PlayerBrowseMenu {
     let catalog: CoreMetaItem?
     let catalogID: String?
     let allowsTitles: Bool
+    let allowsShuffle: Bool
+    struct ShuffleRequest: Identifiable {
+        let id = UUID()
+        let drawer: UUID
+        let season: Int
+        let revision: Int
+    }
+    var shuffleRequest: ShuffleRequest?
     var policy: PlayerBrowsePolicy
     var posters = [Int: String]()
-    var ratings = [Int: [Int: Double]]()
+    var ratings: [Int: [Int: Double]] { policy.ratings }
     var collection = [MetaPreview]()
     var collectionTitle = ""
     private var completedFilms = Set<String>()
@@ -142,7 +150,7 @@ struct PlayerBrowseMenu {
 
     init?(meta: PlaybackMeta, rows: [PlayerBrowsePolicy.Episode], current: String,
           viewer: PlaybackMutationTarget, account: StremioAccount, episodeGeneration: Int,
-          sourceGeneration: Int, remote: Bool, canOpenTitles: Bool) {
+          sourceGeneration: Int, remote: Bool, canOpenTitles: Bool, canShuffle: Bool = false) {
         let core = CoreBridge.shared
         let owner = EpisodeSourceOwner(core: core, account: account)
         guard Self.viewerReady, viewer.stillOwnsCurrentContext(core: core), owner.isCurrent else { return nil }
@@ -156,7 +164,10 @@ struct PlayerBrowseMenu {
         let details = core.metaDetails.flatMap {
             $0.meta?.id == meta.libraryId && $0.meta?.type == meta.type ? $0 : nil
         }
-        catalog = details?.meta
+        let resident = details?.meta
+        catalog = resident
+        allowsShuffle = canShuffle && meta.type == "series" && meta.usesSeriesLifecycle
+            && resident?.indicatesLive == false && (resident?.videos?.count ?? 0) > 1
         let canonical = catalog?.behaviorHints?.defaultVideoId
         let lookup = canonical.flatMap { $0.hasPrefix("tt") && PlayerBrowsePolicy.publicID($0, type: meta.type) ? $0 : nil }
             ?? Self.catalogID(for: meta)
@@ -168,8 +179,10 @@ struct PlayerBrowseMenu {
             : profiles.watchedVideoIds(forMeta: meta.libraryId)
         let protect = (UserDefaults.standard.object(forKey: "vortx.detail.spoilerSafe") as? Bool ?? true)
             || SpoilerBlurSetting.isEnabled
+        let imported = meta.usesSeriesLifecycle
+            ? TraktEpisodeShadow.watchedVideoIDs(showIdentity: meta.libraryId, videos: catalog?.videos ?? []) : []
         policy = PlayerBrowsePolicy(ordered: meta.usesSeriesLifecycle ? rows : [], current: current,
-                                    watched: watched, protect: protect, now: Date())
+                                    watched: watched, protect: protect, now: Date(), additionalWatched: imported)
         guard !policy.episodes.isEmpty || allowsTitles else { return nil }
         if remote { seedRemoteFocus() }
     }
@@ -189,16 +202,23 @@ struct PlayerBrowseMenu {
          (.collection, collection.count), (.related, similar.count)]
     }
 
-    // One remote row, after the episode rail. Position zero always reopens the system keyboard.
-    private var firstSection: Int { policy.navigation.filtered ? 2 : 1 }
+    // Fixed search and order slots keep range actions stable when ratings arrive.
+    private var firstSection: Int { (policy.navigation.filtered ? 3 : 2) + (allowsShuffle ? 1 : 0) }
+
+    mutating func beginShuffle() {
+        guard allowsShuffle, isCurrent, shuffleRequest == nil, policy.canNavigate,
+              let season = policy.activeSeason, policy.episodeSearchID == nil else { return }
+        shuffleRequest = ShuffleRequest(drawer: id, season: season, revision: policy.navigationRevision)
+    }
+
     var navigatorCount: Int { remote && policy.canNavigate ? firstSection + policy.sections.count : 0 }
 
     mutating func restoreSelection(from previous: Self) -> Bool {
         guard remote == previous.remote, isCurrent,
               previous.matches(meta, episode: episodeGeneration, source: sourceGeneration),
               policy.restoreRemoteSelection(from: previous.policy) else { return false }
+        if previous.policy.focus?.row == .navigator, previous.allowsShuffle != allowsShuffle { return false }
         posters = previous.posters
-        ratings = previous.ratings
         if !previous.loading || !previous.collection.isEmpty {
             guard previous.savedOrderProof?.revalidate() != false else { return false }
             savedOrderProof = previous.savedOrderProof
@@ -256,6 +276,8 @@ struct PlayerBrowseMenu {
                 let words = policy.navigation.text
                 return words.isEmpty ? action : action + " · " + words
             }
+            if cell.index == 1 { return String(localized: "Episode order") + " · " + policy.navigation.order.label }
+            if allowsShuffle, cell.index == 2 { return String(localized: "Random episode") }
             if cell.index < firstSection { return String(localized: "Show all episodes") }
             return policy.sections[cell.index - firstSection].label
         case .seasons: return "Season \(policy.seasons[cell.index])"
@@ -284,6 +306,7 @@ struct PlayerBrowseMenu {
         var text = [label(cell)]
         if cell.row == .navigator {
             if cell.index == 0 && policy.episodes.isEmpty { text.append(String(localized: "No matching episodes")) }
+            if cell.index == 1 { text.append(String(localized: "Select to change the episode order.")) }
             if cell.index >= firstSection { text.insert(String(localized: "Episode range"), at: 0) }
         }
         if filmWatched(cell) { text.append("Watched") }
@@ -407,6 +430,10 @@ struct PlayerBrowseMenu {
         case .navigator:
             if cell.index == 0 {
                 _ = policy.beginEpisodeSearch()
+            } else if cell.index == 1 {
+                policy.cycleEpisodeOrder()
+            } else if allowsShuffle, cell.index == 2 {
+                beginShuffle()
             } else if cell.index < firstSection {
                 policy.clearEpisodeNavigation(focusEpisode: true)
             } else {

@@ -567,6 +567,7 @@ fun SearchScreen(
     signedIn: Boolean = true,
     reselectSignal: Int = 0,
     leadingSlot: (@Composable () -> Unit)? = null,
+    onLiveItem: ((com.vortx.android.iptv.LiveViewModel, MetaItem, String) -> Unit)? = null,
 ) {
     val searchState = viewModel.screenState.collectAsStateWithLifecycle().value
     val controls = viewModel.controls(searchState)
@@ -620,6 +621,7 @@ fun SearchScreen(
                 isLoading = searchState.isLoading,
                 pageActions = searchState.pageActions,
                 onPage = viewModel::loadSearchPage,
+                liveRow = com.vortx.android.ui.components.rememberLiveSearchRow(viewModel, searchState, false, onLiveItem),
                 onItem = openItem,
                 modifier = Modifier.weight(1f),
                 listState = listState,

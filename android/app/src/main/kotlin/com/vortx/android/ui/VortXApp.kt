@@ -2597,6 +2597,7 @@ fun VortXApp(
                     MergedDiscoverSearchScreen(
                         discoverViewModel = viewModel<DiscoverViewModel>(factory = factory),
                         searchViewModel = viewModel<SearchViewModel>(factory = factory),
+                        onLiveItem = if (hiddenTabs.hideLive) null else ::openLiveItem,
                         onItem = onCinemaItem,
                         modifier = browseModifier,
                         signedIn = accountSignedIn,
@@ -2636,6 +2637,8 @@ fun VortXApp(
                     } else HomeWithPinnedFolders(tv = false, onPlay = ::playShareFile) {
                         HomeScreen(
                             viewModel = viewModel<HomeViewModel>(factory = factory),
+                            liveRow = com.vortx.android.ui.components.rememberLiveHomeRow(
+                                factory, !hiddenTabs.hideLive, tv = false, open = ::openLiveItem),
                             onItem = onItem,
                             modifier = Modifier.weight(1f),
                             onDirectResume = openDirectResume,
@@ -2693,6 +2696,7 @@ fun VortXApp(
                     content,
                     signedIn = accountSignedIn,
                     reselectSignal = searchReselect,
+                    onLiveItem = if (hiddenTabs.hideLive) null else ::openLiveItem,
                     leadingSlot = {
                         PlayLinkEntry(
                             onClick = { showPlayLink = true },

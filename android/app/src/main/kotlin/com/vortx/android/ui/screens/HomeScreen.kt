@@ -122,6 +122,7 @@ fun HomeScreen(
     onQuickView: ((MetaItem) -> Unit)? = null,
     onImportedCollections: (() -> Unit)? = null,
     onAddons: (() -> Unit)? = null,
+    liveRow: (@Composable () -> Unit)? = null,
 ) {
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) { viewModel.refreshContinueWatchingOnFocus() }
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -147,6 +148,7 @@ fun HomeScreen(
         is UiState.Loading -> LoadingColumn(modifier)
         is UiState.Error -> Column(modifier.fillMaxSize()) {
             HomeLayoutButton(false, onAddons, onImportedCollections, Modifier.padding(VortXTheme.spacing.edge), onItem = onItem)
+            liveRow?.invoke()
             ErrorState(s.message, onRetry = viewModel::load, modifier = Modifier.weight(1f))
         }
         is UiState.Success -> HomeGenreSurface(viewModel, s.data, HomeRailSurface.PHONE) { genres ->
@@ -156,7 +158,7 @@ fun HomeScreen(
             if (genres.catalogs.isEmpty()) {
                 Column(modifier.fillMaxSize()) {
                     HomeLayoutButton(false, onAddons, onImportedCollections, Modifier.padding(VortXTheme.spacing.edge), onItem = onItem)
-                    EmptyState("No Home rows are visible. Turn rows back on in Settings > Appearance > Customize Home.",
+                    if (liveRow != null) liveRow() else EmptyState("No Home rows are visible. Turn rows back on in Settings > Appearance > Customize Home.",
                         Modifier.weight(1f))
                 }
             } else {
@@ -179,6 +181,7 @@ fun HomeScreen(
                             onAddons,
                             viewModel,
                             homeModifier,
+                            liveRow,
                         )
                     }
                 }
@@ -204,6 +207,7 @@ private fun HomeContent(
     onAddons: (() -> Unit)?,
     viewModel: HomeViewModel,
     modifier: Modifier,
+    liveRow: (@Composable () -> Unit)?,
 ) {
     val catalogs = genres.catalogs
     val visibleCatalogs = remember(catalogs) { normalizeHomeCatalogs(catalogs) }
@@ -274,7 +278,7 @@ private fun HomeContent(
     LaunchedEffect(returning, rows) {
         val id = returning ?: return@LaunchedEffect
         homeFolderReturnIndex(rows, id)?.let { index ->
-            val before = 1 + listOf(catalogLayoutNote, onDiscover != null, initialHero != null).count { it }
+            val before = 1 + listOf(catalogLayoutNote, onDiscover != null, initialHero != null, liveRow != null).count { it }
             homeListState.scrollToItem(before + index)
         }
         returning = null
@@ -356,6 +360,7 @@ private fun HomeContent(
                 )
             }
         }
+        if (liveRow != null) item(key = "vortx.home.live") { liveRow() }
         itemsIndexed(rows, key = { _, row -> homeRowKey(row) }) { index, row ->
             if (index == pagingIndex) LaunchedEffect(visibleCatalogs.size, homeRowKey(row)) { viewModel.loadMoreRows() }
             when (row) {

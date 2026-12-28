@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -38,6 +39,8 @@ import com.vortx.android.R
 import com.vortx.android.model.Episode
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ratings.EpisodeScores
+import com.vortx.android.ui.randompick.FinderEpisodeShuffle
+import com.vortx.android.ui.randompick.FinderShuffle
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -117,23 +120,10 @@ internal fun EpisodeNavigationControls(
             if (tv) TvFilterChip(label, false, open, trigger, leadingIcon = VortXIcons.starFill)
             else Chip(label, false, open, trigger.chartFocus(), leadingIcon = VortXIcons.starFill)
         }
-        if (navigation.natural.size > 1) {
-            for (choice in EpisodeOrder.entries) {
-                if (choice == EpisodeOrder.RATING && !navigation.canRate) continue
-                item(key = choice.name) {
-                    val label = stringResource(when (choice) {
-                        EpisodeOrder.ASCENDING -> R.string.episode_order_first
-                        EpisodeOrder.DESCENDING -> R.string.episode_order_last
-                        EpisodeOrder.RATING -> R.string.episode_order_rating
-                    })
-                    val select = { if (isCurrent()) onOrder(choice) }
-                    if (tv) TvFilterChip(label, choice == order, select)
-                    else Chip(label, choice == order, select)
-                }
-            }
-        }
+        orderChips(navigation, order, tv, dialog = false) { if (isCurrent()) onOrder(it) }
     }
-    if (finding) EpisodeFinderDialog(navigation, tv, onJump = onJump, dismiss = { finding = false })
+    if (finding) EpisodeFinderDialog(navigation, tv, onJump = onJump, dismiss = { finding = false },
+        order = order, onOrder = { if (isCurrent()) onOrder(it) })
     if (chartOpen) {
         if (!isCurrent()) SideEffect { chartOpen = false }
         else EpisodeSeasonChartDialog(navigation, visit, tv,
@@ -149,6 +139,27 @@ internal fun EpisodeNavigationControls(
     }
 }
 
+private fun LazyListScope.orderChips(
+    navigation: EpisodeNavigation, order: EpisodeOrder, tv: Boolean, dialog: Boolean, select: (EpisodeOrder) -> Unit,
+) {
+    if (navigation.natural.size < 2) return
+    for (choice in EpisodeOrder.entries) {
+        if (choice == EpisodeOrder.RATING && !navigation.canRate) continue
+        item(key = choice.name) {
+            val label = stringResource(when (choice) {
+                EpisodeOrder.ASCENDING -> R.string.episode_order_first
+                EpisodeOrder.DESCENDING -> R.string.episode_order_last
+                EpisodeOrder.RATING -> R.string.episode_order_rating
+                EpisodeOrder.UNWATCHED -> R.string.episode_order_unwatched
+                EpisodeOrder.OLDEST -> R.string.episode_order_oldest
+                EpisodeOrder.NEWEST -> R.string.episode_order_newest
+            })
+            if (tv) TvFilterChip(label, choice == order, { select(choice) }, dialog = dialog)
+            else Chip(label, choice == order, { select(choice) }, Modifier.chartFocus(), dialog = dialog)
+        }
+    }
+}
+
 /** A separate window keeps typing, Back and remote navigation local to the finder. */
 @Composable
 internal fun EpisodeFinderDialog(
@@ -156,19 +167,23 @@ internal fun EpisodeFinderDialog(
     tv: Boolean,
     onJump: (Episode) -> Unit,
     dismiss: () -> Unit,
+    order: EpisodeOrder = EpisodeOrder.ASCENDING,
+    onOrder: (EpisodeOrder) -> Unit,
+    shuffle: FinderShuffle? = null,
 ) {
     val field = remember { FocusRequester() }
     var query by remember { mutableStateOf("") }
-    val index = key(navigation) {
+    var shuffling by remember { mutableStateOf(false) }
+    val index = key(navigation, order) {
         produceState<EpisodeFinderIndex?>(null) {
-            value = withContext(Dispatchers.Default) { EpisodeFinderIndex(navigation) }
+            value = withContext(Dispatchers.Default) { EpisodeFinderIndex(navigation, order) }
         }.value
     }
     val rendered = query
     val results = remember(index, rendered) { index?.find(rendered) }
     // Two different queries can produce structurally equal lists. Retire callbacks by visit
     // and query revision, independently of result equality.
-    val revision = remember(navigation, rendered) { Any() }
+    val revision = remember(navigation, rendered, order) { Any() }
     val latestRevision by rememberUpdatedState(revision)
     var open by remember { mutableStateOf(true) }
     DisposableEffect(Unit) { onDispose { open = false } }
@@ -181,6 +196,10 @@ internal fun EpisodeFinderDialog(
         if (!open || query != rendered || latestRevision !== revision) return
         close()
         onJump(row)
+    }
+    if (shuffling && shuffle != null) {
+        FinderEpisodeShuffle(navigation, shuffle, tv, onJump = ::jump, dismiss = { shuffling = false })
+        return
     }
     Dialog(onDismissRequest = ::close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         val keyboard = LocalSoftwareKeyboardController.current
@@ -213,12 +232,30 @@ internal fun EpisodeFinderDialog(
                 )
             }
             LaunchedEffect(Unit) { field.requestFocus() }
+            if (shuffle != null || navigation.natural.size > 1) {
+                LazyRow(contentPadding = PaddingValues(6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (shuffle != null) item(key = "shuffle") {
+                        val label = stringResource(R.string.episode_shuffle)
+                        val action = {
+                            if (open && shuffle.current()) {
+                                keyboard?.hide()
+                                shuffling = true
+                            }
+                        }
+                        if (tv) TvFilterChip(label, false, action, dialog = true)
+                        else Chip(label, false, action, Modifier.chartFocus(), dialog = true)
+                    }
+                    orderChips(navigation, order, tv, dialog = true) {
+                        if (open && latestRevision === revision) onOrder(it)
+                    }
+                }
+            }
             if (results == null) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             } else if (results.isEmpty()) {
                 Text(stringResource(R.string.episode_find_empty), color = colors.textSecondary,
                     modifier = Modifier.padding(12.dp).semantics { liveRegion = LiveRegionMode.Polite })
-            } else key(rendered) {
+            } else key(rendered, order) {
                 LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false)) {
                     if (rendered.isBlank() && !index?.ranges.isNullOrEmpty()) item {
                         LazyRow(contentPadding = PaddingValues(6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

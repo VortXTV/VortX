@@ -13,6 +13,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.pressKey
@@ -98,6 +99,26 @@ class LiveChannelEditorTest {
         compose.onNodeWithContentDescription("Show Alpha").assertExists()
         compose.onNodeWithText("Cancel").performClick()
         compose.runOnIdle { assertTrue(closed); assertEquals(LiveChannelLayout(), layout()) }
+    }
+
+    @Test fun touchCanPreviewRenameAndUndoABatchBeforeSaving() {
+        mount(false)
+        compose.onNodeWithContentDescription("Channels in Coast").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Edit Alpha").performScrollTo().performClick()
+        compose.onNodeWithText("Display name").performTextReplacement("Local")
+        compose.onNodeWithText("Channel number").performTextReplacement("240")
+        compose.onNodeWithText("Apply").performClick()
+        compose.onNodeWithContentDescription("Select Local").performScrollTo().performClick()
+        compose.onNodeWithText("Hide selected").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Show Local").assertExists()
+        compose.onNodeWithText("Undo").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Hide Local").assertExists()
+        compose.onNodeWithText("Save").performClick()
+        compose.waitUntil(5_000) { closed }
+        val station = board.channels.first().stationKey
+        assertEquals("Local", layout()?.channelNames?.get(station))
+        assertEquals(240, layout()?.stationNumbers?.get(station))
+        assertTrue(requireNotNull(layout()).hiddenChannels.isEmpty())
     }
 
     @Test fun remoteCanRestoreAnEntirelyHiddenLineup() {

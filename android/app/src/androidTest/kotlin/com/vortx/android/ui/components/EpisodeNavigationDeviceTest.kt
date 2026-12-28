@@ -80,6 +80,20 @@ class EpisodeNavigationDeviceTest {
         compose.runOnIdle { assertEquals(EpisodeOrder.DESCENDING, order.value); assertTrue(jumps.isEmpty()) }
     }
 
+    @Test fun newOrdersAreReachableFromTheSeasonStripAndDoNotLaunchPlayback() {
+        mount(tv = true)
+        val strip = compose.onNode(hasScrollToIndexAction())
+        for ((label, expected) in listOf(
+            "Unwatched first" to EpisodeOrder.UNWATCHED,
+            "Oldest first" to EpisodeOrder.OLDEST,
+            "Newest first" to EpisodeOrder.NEWEST,
+        )) {
+            strip.performScrollToNode(hasText(label))
+            remote.select(compose.onNodeWithText(label).assertIsDisplayed())
+            compose.runOnIdle { assertEquals(expected, order.value); assertTrue(jumps.isEmpty()) }
+        }
+    }
+
     @Test fun aRetiredOwnerCannotOpenTheFinder() {
         mount(tv = false, admitted = false)
         compose.onNodeWithText("Find episode").performClick()

@@ -61,6 +61,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.R
 import com.vortx.android.VortXApplication
 import com.vortx.android.ui.components.EpisodeFinderDialog
+import com.vortx.android.ui.components.EpisodeOrder
+import com.vortx.android.ui.episodes.EpisodeChoiceSnapshot
+import com.vortx.android.ui.episodes.rememberEpisodeChoiceSnapshot
+import com.vortx.android.ui.randompick.FinderShuffle
 import com.vortx.android.ui.components.ArtworkOverFallback
 import com.vortx.android.ui.components.FallbackArtwork
 import com.vortx.android.ui.components.RecommendationEdits
@@ -357,6 +361,7 @@ internal fun PlayerBrowserSheet(
         PlayerBrowseDrawer(
             detail, index, visible, posters, key, protect, tv, accent, ::current, onEpisode, onTitle, dismiss, order,
             recommendations, landscape = landscape, onBack = { if (current()) onBack() else dismiss() },
+            filters = rememberEpisodeChoiceSnapshot(original, detail, playing = index.current),
         )
     }
 }
@@ -402,6 +407,7 @@ internal fun PlayerBrowseDrawer(
     landscape: Boolean = false,
     onBack: () -> Unit = dismiss,
     episodeAccess: () -> Any? = { ProfileStore.sharedOrNull()?.preparedPlaybackAccess },
+    filters: EpisodeChoiceSnapshot? = null,
 ) {
     val latestOrder by rememberUpdatedState(order)
     val latestDismiss by rememberUpdatedState(dismiss)
@@ -414,11 +420,20 @@ internal fun PlayerBrowseDrawer(
     val panel = browsePanelColor(rememberGlassOpaque(), accent, VortXTheme.colors.surface1)
     val progress = remember { Animatable(if (reduced) 1f else 0f) }
     var afterExit by remember { mutableStateOf<(() -> Unit)?>(null) }
-    val rows = remember(index, extras, tv) {
-        PlayerBrowseRows(index, extras.collection?.parts.orEmpty(), extras.related, extras.collection?.currentPartId,
+    val path = remember(detail.id, index.current) { Any() }
+    val ratings = remember(key) { mutableStateMapOf<Int, Map<Int, EpisodeScores>>() }
+    var ordering by remember(path) { mutableStateOf<Pair<Int, EpisodeOrder>?>(null) }
+    val sortedSeason = ordering?.first
+    val sortedScores = sortedSeason?.let { ratings[it] }.orEmpty()
+    val displayed = remember(index, ordering, detail.watchedVideoIds, protect, sortedScores) {
+        ordering?.let { (number, order) ->
+            index.presented(index.navigation(number, detail.watchedVideoIds, protect, sortedScores), order)
+        } ?: index
+    }
+    val rows = remember(displayed, extras, tv) {
+        PlayerBrowseRows(displayed, extras.collection?.parts.orEmpty(), extras.related, extras.collection?.currentPartId,
             includeFinder = tv)
     }
-    val path = remember(detail.id, index.current) { Any() }
     var deliberate by remember(path) { mutableStateOf<BrowseFocus?>(null) }
     val focus = deliberate?.takeIf(rows::contains) ?: if (tv) rows.initial() else null
     var lastEpisode by remember(path) { mutableStateOf<String?>(null) }
@@ -426,7 +441,6 @@ internal fun PlayerBrowseDrawer(
     val season = index.byId[activeId]?.season
     val visit = rememberEpisodeVisit(path, detail.id, season ?: -1)
     var findIn by remember(visit) { mutableStateOf<Int?>(null) }
-    val ratings = remember(key) { mutableStateMapOf<Int, Map<Int, EpisodeScores>>() }
     LaunchedEffect(key, season) {
         if (key != null && season != null && season !in ratings) {
             kotlinx.coroutines.delay(160)
@@ -471,7 +485,7 @@ internal fun PlayerBrowseDrawer(
         // A touch drag can leave the previously focused season entirely off screen.
         val visible = episodeScroll.layoutInfo.visibleItemsInfo
         findIn = if (tv || visible.any { it.key == activeId }) season
-            else visible.firstOrNull { it.offset >= 0 }?.let { index.episodes.getOrNull(it.index)?.season } ?: season
+            else visible.firstOrNull { it.offset >= 0 }?.let { displayed.episodes.getOrNull(it.index)?.season } ?: season
     }
     fun jumpTo(episode: Episode) {
         if (afterExit != null || season == null || !active() || pendingTitle != null || !visitCurrent()) return
@@ -486,8 +500,8 @@ internal fun PlayerBrowseDrawer(
             pendingTitle != null || findIn != null) return
         when (card.row) {
             BrowseRow.SEASONS -> {
-                val i = index.seasonStart(card.id.toIntOrNull() ?: return)
-                val episode = index.episodes.getOrNull(i) ?: return
+                val i = displayed.seasonStart(card.id.toIntOrNull() ?: return)
+                val episode = displayed.episodes.getOrNull(i) ?: return
                 jumpTo(episode)
             }
             BrowseRow.FINDER -> showFinder()
@@ -579,10 +593,25 @@ internal fun PlayerBrowseDrawer(
         RecommendationUndo(recommendations)
         val finderSeason = findIn
         if (finderSeason != null) {
-            val navigation = remember(index, finderSeason, detail.watchedVideoIds, protect) {
-                index.navigation(finderSeason, detail.watchedVideoIds, protect)
+            val scores = ratings[finderSeason].orEmpty()
+            val navigation = remember(index, finderSeason, detail.watchedVideoIds, protect, scores) {
+                index.navigation(finderSeason, detail.watchedVideoIds, protect, scores)
             }
-            EpisodeFinderDialog(navigation, tv, onJump = ::jumpTo, dismiss = { findIn = null })
+            // Check eligibility against the full inventory before intersecting it with the
+            // manually browseable rows. A future or mismatched twin must still veto its ID.
+            val excluded = remember(index, detail.videos) {
+                detail.videos.mapNotNullTo(mutableSetOf()) { row ->
+                    row.id.takeIf { it == index.current || it !in index.byId }
+                }
+            }
+            fun finderCurrent() = active() && visitCurrent() && findIn == finderSeason && afterExit == null
+            EpisodeFinderDialog(navigation, tv, onJump = ::jumpTo, dismiss = { findIn = null },
+                order = ordering?.takeIf { it.first == finderSeason }?.second ?: EpisodeOrder.ASCENDING,
+                onOrder = { if (finderCurrent()) ordering = finderSeason to it },
+                shuffle = if (filters != null && index.current != null) {
+                    FinderShuffle(detail, index.current, excluded, filters, ::finderCurrent)
+                } else null,
+            )
         }
         LaunchedEffect(tv, finderSeason, menu, recommendations?.change) {
             if (tv && finderSeason == null && menu == null && recommendations?.change == null) remote.requestFocus()
@@ -599,11 +628,11 @@ internal fun PlayerBrowseDrawer(
             if (jump == null && tv && focus != null) vertical.reveal(rows.rows.indexOf(focus.row), reduced)
         }
         val episodeFocus = focus?.takeIf { tv && it.row == BrowseRow.EPISODES }?.id
-        LaunchedEffect(episodeFocus, jump, index, reduced) {
+        LaunchedEffect(episodeFocus, jump, displayed, reduced) {
             val destination = jump
             val id = destination ?: episodeFocus
-            val i = if (id != null) index.episodes.indexOfFirst { it.id == id }
-                else if (lastEpisode == null && deliberate == null) index.anchor else -1
+            val i = if (id != null) displayed.episodes.indexOfFirst { it.id == id }
+                else if (lastEpisode == null && deliberate == null) displayed.anchor else -1
             // One visit owns both axes. A no-op horizontal move must not cancel a vertical return.
             coroutineScope {
                 if (destination != null) launch { vertical.reveal(0, reduced, alignStart = true) }

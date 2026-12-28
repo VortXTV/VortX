@@ -284,12 +284,13 @@ function back(canExit = true): boolean {
       (trailer ?? chart).click();
       return true;
     }
+    const shuffle = detail.querySelector<HTMLButtonElement>('[data-shuffle="toggle"][aria-expanded="true"]');
     const clear = detail.querySelector<HTMLButtonElement>(".episode-clear:not([hidden])");
     const labels = detail.querySelector<HTMLButtonElement>('[data-action="episode-options"][aria-expanded="true"]');
     const cast = detail.querySelector<HTMLButtonElement>("[data-cast-return]");
-    if (clear || labels || cast) {
+    if (shuffle || clear || labels || cast) {
       const trailer = detail.querySelector<HTMLButtonElement>('.trailer-overlay [data-action="close-trailer"]');
-      (trailer ?? clear ?? labels ?? cast)?.click();
+      (trailer ?? shuffle ?? clear ?? labels ?? cast)?.click();
       return true;
     }
     navigate({ name: detail.querySelector("[data-mix-return]") ? "library" : "home" });

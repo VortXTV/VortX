@@ -4225,6 +4225,8 @@ test("overlapping Live listings keep the chosen provider, guide times and neighb
   const retained = host.querySelector('[data-action="live-open"]');
   const favourite = host.querySelector('[data-action="live-fav"]');
   window.dispatchEvent(new Event("vortx:profile-changed"));
+  assert.equal(retained.isConnected, false, "the private listing was removed");
+  assert.equal(retained.getAttribute("href"), null, "a retired link cannot be followed outside the guide");
   assert.equal(retained.dispatchEvent(new FakeEvent("click", {bubbles:true})), false, "old href was cancelled");
   const previous = [...saved];
   favourite.click();

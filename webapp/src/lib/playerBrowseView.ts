@@ -1,6 +1,7 @@
 import { browseCatalog, browseIndex, episodePreview, rating, relatedTitles, sourceLines,
   type BrowseSource, type PlayerBrowse, type SeasonExtras } from "./playerBrowse";
 import { EPISODES_PER_PAGE, episodePage, guardEpisodeScroll, mountEpisodeTools, type EpisodeNavigation } from "./episodeNavigation";
+import { mountEpisodeShuffle } from "./episodeShuffle";
 import { episodeHasAired } from "./series";
 import { getSettings } from "./settings";
 import { onSessionAuthority } from "./vault";
@@ -148,6 +149,8 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
   };
   const back = () => {
     if (context) return dismiss();
+    const shuffle = pane?.querySelector<HTMLButtonElement>('[data-shuffle="toggle"][aria-expanded="true"]');
+    if (shuffle) { shuffle.click(); return true; }
     const parent = returnToMenu;
     if (!parent) return dismiss();
     dismiss(false);
@@ -315,13 +318,13 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     const catalog = browseCatalog(model, signal);
     const { episodes, seasons, anchor } = browseIndex(model.episodes(), model.episode);
     if (episodes.length) {
-      const searchRow: HTMLElement[] = [], rangeRow: HTMLElement[] = [];
+      const shuffleRow: HTMLElement[] = [], orderRow: HTMLElement[] = [], searchRow: HTMLElement[] = [], rangeRow: HTMLElement[] = [];
       const nav: EpisodeNavigation = { query: "", page: Math.floor(anchor / EPISODES_PER_PAGE), order: "episode" };
-      let home = anchor, season = episodes[anchor].season!;
+      let home = episodes[anchor], season = home.season!;
       const toolsRoot = element("div", "episode-nav");
       if (episodes.length > 1) {
         panel.append(toolsRoot);
-        rows.push(searchRow, rangeRow);
+        rows.push(shuffleRow, orderRow, searchRow, rangeRow);
       }
       const { rail, buttons } = row("Episodes");
       guardEpisodeScroll(rail);
@@ -343,15 +346,21 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         }, 180);
       };
       signal.addEventListener("abort", () => window.clearTimeout(load), { once: true });
-      const tools = episodes.length > 1 ? mountEpisodeTools(toolsRoot, nav, false, current, change => {
-        if (!nav.query.trim()) {
-          if (change === "page") {
-            home = nav.page * EPISODES_PER_PAGE;
-            season = episodes[home].season!;
-          } else nav.page = Math.floor(home / EPISODES_PER_PAGE);
-        }
-        drawPage(nav.query.trim() ? 0 : home % EPISODES_PER_PAGE);
+      const tools = episodes.length > 1 ? mountEpisodeTools(toolsRoot, nav, "rating", current, change => {
+        const restore = change === "query" && !nav.query.trim();
+        drawPage(0, false, restore ? home : undefined);
       }, () => buttons[0]) : null;
+      if (tools) {
+        const orders = toolsRoot.querySelector<HTMLElement>(".episode-order")!;
+        toolsRoot.insertBefore(orders, toolsRoot.firstElementChild);
+      }
+      const shuffle = tools && model.shuffle && mountEpisodeShuffle(toolsRoot, model.shuffle, season, nav, current, {
+        update(controls) {
+          remembered.delete(shuffleRow);
+          shuffleRow.splice(0, shuffleRow.length, ...controls);
+        },
+        play(video) { if (leave()) model.play(video); },
+      });
       // Player key capture yields to native editing. Route only navigation and dismissal back into the drawer.
       tools?.field.addEventListener("keydown", event => {
         if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
@@ -396,10 +405,11 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
           if (!mounted()) return;
           reveal(card, visible => draw(!conceal || visible));
           remembered.set(buttons, card);
-          if (!nav.query.trim() && season !== ep.season) {
-            home = episodes.indexOf(ep);
+          if (!nav.query.trim()) {
+            home = ep;
             season = ep.season!;
             tools?.label(season);
+            shuffle?.season(season);
           }
           schedule(ep.season!);
         };
@@ -447,7 +457,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         buttons.push(card);
         rail.append(card);
       }
-      function position(index: number, focusNow: boolean, smooth: boolean) {
+      function position(index: number, focusNow: boolean, smooth = false) {
         const card = buttons[index] ?? buttons[0];
         if (!card) return;
         remembered.set(buttons, card);
@@ -456,22 +466,32 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
           card.focus({ preventScroll: true });
           stepping = false;
         }
-        if (!focusNow && document.activeElement === tools?.field) {
+        if (!focusNow && toolsRoot.contains(document.activeElement)) {
           rail.scrollLeft = card.offsetLeft - buttons[0].offsetLeft;
         } else {
           card.scrollIntoView({ block: "nearest", inline: "start", behavior: smooth && motion() ? "smooth" : "instant" });
         }
       }
       let pageMotion: Animation | undefined;
-      function drawPage(index: number, focusNow = false) {
+      function drawPage(index: number, focusNow = false, anchor?: typeof home) {
         reveal(null);
         render.clear();
         remembered.delete(buttons);
         buttons.length = 0;
         rail.replaceChildren();
-        const page = episodePage(episodes, season, nav, readable, true);
+        const page = episodePage(episodes, season, nav, readable, true, seen, anchor);
+        nav.page = page.page;
+        if (anchor) index = page.offset;
+        if (!nav.query.trim() && page.items[index]) {
+          home = page.items[index];
+          season = home.season!;
+          shuffle?.season(season);
+        }
         if (tools) {
           tools.paint(page, season);
+          orderRow.splice(0, orderRow.length, ...[...tools.orders].filter(button => !button.hidden));
+          const order = orderRow.find(button => button.getAttribute("aria-pressed") === "true");
+          if (order) remembered.set(orderRow, order);
           searchRow.length = rangeRow.length = 0;
           searchRow.push(tools.field);
           if (!tools.clear.hidden) searchRow.push(tools.clear);
@@ -482,7 +502,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
           if (selected) remembered.set(rangeRow, selected);
         }
         page.items.forEach(addEpisode);
-        position(index, focusNow, false);
+        position(index, focusNow);
         pageMotion?.cancel();
         if (!seating && !nav.query) pageMotion = slide(rail, "translateX(1rem)");
         stepEpisodes = (from, delta) => {
@@ -494,17 +514,18 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         };
       }
       const jump = (i: number, focusNow: boolean) => {
-        const reuse = !seating && !nav.query && nav.page === Math.floor(i / EPISODES_PER_PAGE);
-        home = i;
-        season = episodes[i].season!;
+        home = episodes[i];
+        season = home.season!;
+        // Preserve the mounted cards and their focus when the sorted page already contains this episode.
+        const index = !seating && !nav.query ? [...render.keys()].indexOf(home) : -1;
         nav.query = "";
-        nav.page = Math.floor(i / EPISODES_PER_PAGE);
-        if (reuse) {
+        if (index >= 0) {
           reveal(null);
           tools?.label(season);
-          position(i % EPISODES_PER_PAGE, focusNow, true);
-        } else drawPage(i % EPISODES_PER_PAGE, focusNow);
-        schedule(season);
+          shuffle?.season(season);
+          position(index, focusNow, true);
+        } else drawPage(0, focusNow, home);
+        if (readable(home)) schedule(season);
       };
       // Seating the remote on Next is automatic and must leave its artwork covered.
       jump(anchor, true);
@@ -796,7 +817,8 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     const row = available[r < 0 ? 0 : r + delta];
     let next: HTMLElement | undefined;
     // Keep Left and Right for the caret. Reach Clear with Up, or Down when there is no result.
-    if (r >= 0 && selected.classList.contains("episode-query") &&
+    if (r >= 0 && selected.classList.contains("episode-clear") && direction === "Up") next = close;
+    else if (r >= 0 && selected.classList.contains("episode-query") && available[r][1] &&
         (direction === "Up" || direction === "Down" && !pane.querySelector(".pb-episode"))) next = available[r][1];
     else if (r < 0 && delta > 0 && row) next = remembered.get(row) || row[0];
     else if (r >= 0 && (horizontal || sources)) {
@@ -806,8 +828,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     else if (r >= 0 && !row && !repeat && direction === "Down" && options()) return true;
     else if (r >= 0 && row) next = remembered.get(row) || row[0];
     if (next) focus(next);
-    else if (direction === "Up" && (selected?.classList.contains("episode-query") ||
-        selected?.classList.contains("episode-clear"))) close.focus();
+    else if (direction === "Up" && selected?.closest(".episode-nav")) close.focus();
     else if (direction === "Up") back();
     else if (r < 0) close.focus();
     return true;

@@ -7,7 +7,9 @@ import com.vortx.android.model.MediaRef
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ratings.EpisodeScores
 import com.vortx.android.ui.components.EpisodeNavigation
+import com.vortx.android.ui.components.EpisodeOrder
 import java.text.BreakIterator
 import java.util.Locale
 
@@ -37,8 +39,17 @@ internal data class PlayerBrowseIndex(
     val byId = episodes.associateBy { it.id }
 
     // A transitory focus reveal never makes an unwatched synopsis searchable.
-    fun navigation(season: Int, watched: Set<String>, protect: Boolean) =
-        EpisodeNavigation(episodes, season, protect, watched, setOfNotNull(current))
+    fun navigation(season: Int, watched: Set<String>, protect: Boolean, scores: Map<Int, EpisodeScores> = emptyMap()) =
+        EpisodeNavigation(episodes, season, protect, watched, setOfNotNull(current), scores)
+
+    /** Replace only this season's display positions. The true successor stays anchored by ID. */
+    fun presented(navigation: EpisodeNavigation, order: EpisodeOrder): PlayerBrowseIndex {
+        if (order == EpisodeOrder.ASCENDING || navigation.all !== episodes) return this
+        val sequence = navigation.ordered(order).iterator()
+        val rows = episodes.map { if (it.season == navigation.season) sequence.next() else it }
+        val target = episodes.getOrNull(anchor)?.id
+        return copy(episodes = rows, anchor = rows.indexOfFirst { it.id == target }.coerceAtLeast(0))
+    }
 
     fun seasonStart(season: Int): Int =
         if (episodes.getOrNull(anchor)?.season == season) anchor else episodes.indexOfFirst { it.season == season }

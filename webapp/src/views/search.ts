@@ -5,6 +5,7 @@ import { acceptsSearch, catalogPages, distinctTitles, fetchSearchPage, searchabl
 import { onSearchStorageChanged, ordinarySearch } from "../lib/addonSearch";
 import { exportGuard, layoutName, readLayout, visibleBingeSearch } from "../lib/homeLayout";
 import { openHomeViewer } from "../lib/homeChoices";
+import { catalogueName, liveCatalogue, watchLiveCatalogue } from "./liveCatalogue";
 import { discoverTypes } from "./discover";
 import { replaceRoute } from "../lib/router";
 import { acceptNewLocalViewer } from "../lib/profiles";
@@ -16,8 +17,19 @@ import { addRecentSearch, recentSearches } from "../lib/store";
 // Search: query the searchable catalogs across installed add-ons and show a merged poster grid. The
 // query lives in the URL (#/search/<q>) so a search is shareable and survives a refresh.
 
+let live: ReturnType<typeof watchLiveCatalogue> | undefined;
+
 /** Render the search shell with the query reflected in the input; loadSearch fills the grid. */
 export function renderSearchShell(host: HTMLElement, query: string, bingecat = false): void {
+  live?.dispose();
+  live = watchLiveCatalogue(() => {
+    cancelGrid();
+    hideSuggestions();
+    for (const id of ["search-grid", "search-more-wrap"]) {
+      const node = document.getElementById(id);
+      if (node) node.innerHTML = "";
+    }
+  });
   host.innerHTML = `
     <div class="discover">
       <div class="discover-head">
@@ -220,6 +232,8 @@ interface SearchPaging {
   controller: AbortController;
   query: string;
   refs: ReturnType<typeof catalogPages>[];
+  catalogues: CatalogRef[];
+  installed: Addon[];
   seen: Set<string>;
   loading: boolean;
   current: () => boolean;
@@ -234,6 +248,8 @@ function cancelGrid(): void {
 
 export function disposeSearch(clearVisible = false): void {
   formRevision++;
+  live?.dispose();
+  live = undefined;
   unwatchSearch?.();
   unwatchSearch = undefined;
   cancelGrid();
@@ -267,11 +283,16 @@ function searchOrder(addons: Addon[], query?: string) {
   return { ...order, refs, labels, allows: order.search?.allows, current: () => order.current() && grants.every(valid => valid()) };
 }
 
+async function readResults(p: SearchPaging, index: number) {
+  const items = await p.refs[index].read(p.current, p.controller.signal);
+  return items && liveCatalogue(p.catalogues[index], items, p.current, p.installed, live);
+}
+
 /** Keep healthy cursors independent of an unavailable catalog and its pending offset. */
 async function fetchPage(p: SearchPaging, retry: boolean, action?: HTMLElement): Promise<MetaItem[]> {
   const active = p.refs.filter((page, index) => !page.done && page.failed === retry &&
     (!retry || !action || action.dataset.provider === String(index)));
-  const results = await Promise.all(active.map(page => page.read(p.current, p.controller.signal)));
+  const results = await Promise.all(active.map(page => readResults(p, p.refs.indexOf(page))));
   if (!p.current()) return [];
   return distinctTitles(results.flatMap(items => items ?? []), p.seen);
 }
@@ -318,6 +339,8 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
   const p: SearchPaging = {
     controller: new AbortController(),
     query,
+    catalogues: refs,
+    installed: addons,
     refs: refs.map((ref, index) => {
       const page = catalogPages(ref, query, { include: item => selection.allows?.(ref.addon, item.type) ?? true });
       page.label = selection.labels[index];
@@ -333,7 +356,7 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
   bindPosterOwner(grid, current);
   // The typed query has already selected and ordered these exact catalogues. Reuse the
   // same first pages for suggestions. Hiding the panel must leave the grid running.
-  const pages = p.refs.map(ref => ref.read(p.current, p.controller.signal));
+  const pages = p.refs.map((_, index) => readResults(p, index));
   if (suggest) void updateSearchSuggestions(addons, query, { pages, current: p.current });
   if (!refs.length) {
     const eligible = bingecat ? undefined : searchOrder(addons);
@@ -431,7 +454,7 @@ async function fetchSuggestions(addons: Addon[], query: string, mounted: () => b
     if (!current()) return null;
     let metas: MetaItem[] = [];
     try {
-      metas = preview ? (await preview.pages[index] ?? []) : await fetchSearchPage(ref, query, 0, current, signal);
+      metas = preview ? (await preview.pages[index] ?? []) : liveCatalogue(ref, await fetchSearchPage(ref, query, 0, current, signal), current, addons, live);
     } catch {
       metas = [];
     }
@@ -458,7 +481,7 @@ function titleRow(m: MetaItem): string {
   const year = (m as { year?: string | number }).year;
   const meta = year ? `<span class="suggest-year">${escapeHtml(String(year))}</span>` : "";
   return `<a class="suggest-row" role="option" href="#/detail/${encodeURIComponent(m.type)}/${encodeURIComponent(m.id)}">
-    ${thumb}<span class="suggest-name">${escapeHtml(m.name)}</span>${meta}</a>`;
+    ${thumb}<span class="suggest-name">${escapeHtml(catalogueName(m))}</span>${meta}</a>`;
 }
 
 function paintSuggest(html: string): void {

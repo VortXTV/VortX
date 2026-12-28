@@ -47,9 +47,19 @@ class RandomEpisodePlaybackLeaseTest {
         assertFalse(accepts(currentDetail = detail.copy(videos = listOf(episode.copy(episode = 9)))))
     }
 
+    @Test fun aLateWatchMarkOrAFilterRevisionCanRetireAStagedPlay() {
+        var active = true
+        val fresh = RandomEpisodePlaybackLease(owner, detail.id, detail.type, episode, request,
+            admission = { current -> active && episode.id !in current.watchedVideoIds })
+        assertTrue(fresh.accepts(owner, request, episode.id, detail, now))
+        assertFalse(fresh.accepts(owner, request, episode.id, detail.copy(watchedVideoIds = setOf(episode.id)), now))
+        active = false
+        assertFalse(fresh.accepts(owner, request, episode.id, detail, now))
+    }
+
     @Test fun unknownReleaseRemainsEligibleAndKnownFutureIsRejectedBeforePlay() {
         assertTrue(accepts(currentDetail = detail.copy(videos = listOf(episode.copy(released = null)))))
-        assertTrue(accepts(currentDetail = detail.copy(videos = listOf(episode.copy(released = "unparseable")))))
+        assertFalse(accepts(currentDetail = detail.copy(videos = listOf(episode.copy(released = "unparseable")))))
         assertFalse(accepts(currentDetail = detail.copy(videos = listOf(episode.copy(released = "2027-01-01T00:00:00Z")))))
     }
 

@@ -40,6 +40,12 @@ enum VortxNativeCoreFacade {
 
 extension CoreBridge {
     var nativeRegistryBinding: VortxNativeCoreFacade.RegistryBinding? { nil }
+    struct SearchChoice {
+        let explicitOnly: Bool
+        func allows(_ type: String) -> Bool { false }
+    }
+    var installedSearchRevision: UUID { UUID() }
+    func installedSearchChoice(for transport: String) -> SearchChoice? { nil }
     var liveBoardRows: [CoreBoardRow] { [] }
     var addons: [CoreDescriptor] { [] }
     func ensureLiveCatalogsLoaded() {}
@@ -63,7 +69,10 @@ final class StremioAccount: ObservableObject { var isSignedIn: Bool { false } }
 
 struct FocusedHero: Hashable {}
 
-extension CoreMeta { var focusedHero: FocusedHero { FocusedHero() } }
+extension CoreMeta {
+    var focusedHero: FocusedHero { FocusedHero() }
+    func stationHero(title: String) -> FocusedHero { FocusedHero() }
+}
 
 extension FocusedItemModel {
     func focus(_ hero: FocusedHero) {}
@@ -136,5 +145,15 @@ struct ContentUnavailableViewCompat: View {
     let systemImage: String
     let message: String
     var body: some View { Text(title) }
+}
+#endif
+
+#if os(macOS)
+enum MacBrowseFocus: Hashable {
+    case card(rail: String, item: String)
+}
+
+extension EnvironmentValues {
+    var homeReleaseFocus: FocusState<MacBrowseFocus?>.Binding? { nil }
 }
 #endif

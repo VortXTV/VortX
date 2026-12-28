@@ -79,7 +79,8 @@ enum LiveChannelNumbers {
         }
     }
 
-    static func lineup(_ channels: [LiveGuideChannel], previous: [String: Int] = [:], favourites: [String] = []) -> Lineup {
+    static func lineup(_ channels: [LiveGuideChannel], previous: [String: Int] = [:], favourites: [String] = [],
+                       explicit: [String: Int] = [:]) -> Lineup {
         var unique = Set<String>()
         var rows: [LiveGuideChannel] = []
         var offered: [String: Int] = [:]
@@ -99,6 +100,23 @@ enum LiveChannelNumbers {
         result.conflict = !disputed.isEmpty
         var used = Set(claims.keys)
         for (n, key) in claims where !disputed.contains(n) { result.reserved[key] = n }
+        if !explicit.isEmpty {
+            // Hold a manual shortcut even while its station is absent. If a
+            // provider later claims the same code, neither station may tune it.
+            let requests = Dictionary(grouping: explicit.keys, by: { explicit[$0] })
+            let eligible = Set(rows.lazy.filter { $0.isLinearStation && !$0.addonBase.isEmpty }.map(\.key))
+            for (key, number) in explicit {
+                guard (1...9999).contains(number) else { result.conflict = true; continue }
+                used.insert(number)
+                guard requests[number]?.count == 1, !disputed.contains(number),
+                      claims[number] == nil || claims[number] == key else {
+                    result.conflict = true
+                    if let owner = claims[number], result.reserved[owner] == number { result.reserved[owner] = nil }
+                    continue
+                }
+                if eligible.contains(key) { result.reserved[key] = number }
+            }
+        }
         func keep(_ key: String) {
             if let n = previous[key], result.reserved[key] == nil, used.insert(n).inserted {
                 result.reserved[key] = n
@@ -376,8 +394,8 @@ enum LiveTVJSON {
     }
 }
 
-/// Local to one viewer and one exact configured manifest. Only digests and order choices
-/// are durable. Never infer that an absent group was deleted during a partial board load.
+/// One viewer and one exact configured manifest. Store opaque identities and the
+/// viewer's own display choices. A partial board load never proves deletion.
 struct LiveChannelLayout: Codable, Equatable {
     struct Scope {
         let binding: UUID
@@ -428,6 +446,74 @@ struct LiveChannelLayout: Codable, Equatable {
         }
     }
 
+    // Optional keys preserve existing layouts and keep an untouched playlist empty.
+    private var names: [String: String]?
+    private var numbers: [String: Int]?
+    var prefix: String?
+    var explicit: [String: Int] { numbers ?? [:] }
+    func alias(_ key: String) -> String? { names?[key] }
+
+    /// Preserve the viewer's hide policy if a PIN or Kids transition revokes access to their personal text.
+    var withoutPersonalLabels: Self {
+        var result = self
+        result.names = nil
+        result.numbers = nil
+        result.prefix = nil
+        return result
+    }
+
+    private static let unsafeLabel = try! NSRegularExpression(
+        pattern: #"(?i)://|www\.|[/\\@?=%]|manifest\.json|[a-z0-9_-]{32,}|(?:auth(?:orization)?|access|session|cookie|token|password|pwd|passcode|signature|secret|api[_-]?key|key|credentials?|magnet)\s*:|bearer\s+|^(?:tv|channels?|iptv|live|linear|events?|sports?)\|"#)
+
+    static func label(_ input: String) -> String? {
+        guard input.utf8.count <= 320, input.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let plain = value.precomposedStringWithCompatibilityMapping
+        guard (1...80).contains(value.count), plain.rangeOfCharacter(from: .controlCharacters) == nil,
+              unsafeLabel.firstMatch(in: plain, range: NSRange(plain.startIndex..., in: plain)) == nil else { return nil }
+        return value
+    }
+
+    static func folded(_ input: String) -> String {
+        input.folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_GB"))
+    }
+
+    func title(_ key: String, original: String) -> String {
+        if let alias = names?[key] { return alias }
+        guard key.hasPrefix("station."), let prefix,
+              let match = original.range(of: prefix, options: [.anchored, .caseInsensitive, .literal]) else { return original }
+        let stripped = original[match.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? original : stripped
+    }
+
+    mutating func setName(_ name: String?, for key: String) {
+        if let name {
+            if names == nil { names = [:] }
+            names?[key] = name
+        } else {
+            names?[key] = nil
+            if names?.isEmpty == true { names = nil }
+        }
+    }
+
+    mutating func setNumber(_ number: Int?, for key: String) {
+        if let number {
+            if numbers == nil { numbers = [:] }
+            numbers?[key] = number
+        } else {
+            numbers?[key] = nil
+            if numbers?.isEmpty == true { numbers = nil }
+        }
+    }
+
+    mutating func setHidden(_ hidden: Bool, keys: Set<String>, groups: Bool) {
+        if groups {
+            if hidden { hiddenGroups.formUnion(keys) }
+            else { knownGroups?.formUnion(keys); hiddenGroups.subtract(keys) }
+        } else if hidden { hiddenChannels.formUnion(keys) }
+        else { hiddenChannels.subtract(keys) }
+    }
+
     private var hiddenGroups = Set<String>()
     private var hiddenChannels = Set<String>()
     private var knownGroups: Set<String>?
@@ -464,10 +550,70 @@ struct LiveChannelLayout: Codable, Equatable {
         func rail(_ key: String) -> Bool { key.hasPrefix("rail.") && Self.digest(String(key.dropFirst(5))) }
         func station(_ key: String) -> Bool { key.hasPrefix("station.") && Self.digest(String(key.dropFirst(8))) }
         func rank(_ value: Int) -> Bool { value > 0 && value <= sequence }
+        if let names {
+            guard names.count <= 9999, names.allSatisfy({ (rail($0.key) || station($0.key)) && Self.label($0.value) == $0.value }) else { return false }
+        }
+        if let prefix, Self.label(prefix) != prefix { return false }
+        guard explicit.count <= 9999, Set(explicit.values).count == explicit.count,
+              explicit.allSatisfy({ station($0.key) && (1...9999).contains($0.value) }) else { return false }
         return hiddenGroups.allSatisfy(rail) && knownGroups?.allSatisfy(rail) != false &&
             hiddenChannels.allSatisfy(station) && sequence >= 0 && sequence < Int.max &&
             groupMoves.keys.allSatisfy(rail) && groupMoves.values.allSatisfy(rank) &&
             channelMoves.keys.allSatisfy(station) && channelMoves.values.allSatisfy(rank)
+    }
+}
+
+/// Explicitly chosen station groups can span visible playlists. A linked group
+/// follows one exact provider rail. Neither stores the provider label or address.
+struct LiveStationGroups: Codable, Equatable {
+    static let partition = LiveGuideChannel.digest("viewer-station-groups-v1")
+    static let memberLimit = 5_000
+    static let groupLimit = 64
+
+    struct Group: Identifiable, Codable, Equatable {
+        var id = "custom." + LiveGuideChannel.digest(UUID().uuidString)
+        var name: String
+        var following: String?
+        var members: [String] = []
+
+        var valid: Bool {
+            guard id.hasPrefix("custom."), LiveChannelLayout.digest(String(id.dropFirst(7))),
+                  LiveChannelLayout.label(name) == name else { return false }
+            if let following { return members.isEmpty && LiveStationGroups.rail(following) }
+            return (1...LiveStationGroups.memberLimit).contains(members.count) &&
+                LiveStationGroups.stations(members)
+        }
+    }
+
+    var items: [Group] = []
+    var favouriteOrder: [String] = []
+    var home: String?
+
+    private static func rail(_ key: String) -> Bool {
+        key.hasPrefix("rail.") && LiveChannelLayout.digest(String(key.dropFirst(5)))
+    }
+
+    private static func stations(_ keys: [String]) -> Bool {
+        Set(keys).count == keys.count && keys.allSatisfy {
+            $0.hasPrefix("station.") && LiveChannelLayout.digest(String($0.dropFirst(8)))
+        }
+    }
+
+    var valid: Bool {
+        guard items.count <= Self.groupLimit, items.allSatisfy(\.valid),
+              Set(items.map(\.id)).count == items.count,
+              Set(items.map { LiveChannelLayout.folded($0.name) }).count == items.count,
+              favouriteOrder.count <= LiveTVLibraryPolicy.favouriteLimit, Self.stations(favouriteOrder) else { return false }
+        guard let home else { return true }
+        return Self.rail(home) || items.contains { $0.id == home }
+    }
+
+    /// Reorder just the visible members. Temporarily missing stations keep their slots.
+    static func replacingVisible(_ original: [String], visible: Set<String>, with chosen: [String]) -> [String] {
+        var next = chosen.makeIterator()
+        var result = original.compactMap { visible.contains($0) ? next.next() : $0 }
+        result.append(contentsOf: next)
+        return result
     }
 }
 
@@ -514,6 +660,7 @@ final class LiveTVPreferences: ObservableObject {
     @Published private(set) var layoutRevision = UUID()
     @Published private(set) var alternativeRevision = UUID()
     @Published private(set) var agendaRevision = UUID()
+    @Published private(set) var guideRevision = UUID()
 
     private func layoutKey(_ scope: LiveChannelLayout.Scope) -> String? {
         guard scope.binding == binding, scope.viewer.uuidString == profileID, let partition = scope.partition else { return nil }
@@ -524,9 +671,14 @@ final class LiveTVPreferences: ObservableObject {
         guard let slot = layoutKey(scope), current() else { return nil }
         let data = storage.data(forKey: slot)
         guard current(), scope.binding == binding else { return nil }
-        guard let data, data.count <= 900_000,
+        guard let data else {
+            guard !storage.containsValue(forKey: slot), current(), scope.binding == binding else { return nil }
+            return LiveChannelLayout()
+        }
+        // Never expose hidden stations if their layout is damaged.
+        guard data.count <= 900_000,
               let saved = try? JSONDecoder().decode(LiveChannelLayout.self, from: data),
-              saved.valid else { return LiveChannelLayout() }
+              saved.valid else { return nil }
         return saved
     }
 
@@ -545,10 +697,62 @@ final class LiveTVPreferences: ObservableObject {
         }
         guard current(), scope.binding == binding else { return false }
         storage.setData(bytes, forKey: slot)
-        guard current(), scope.binding == binding else { return false }
+        guard current(), scope.binding == binding, storage.data(forKey: slot) == bytes,
+              current(), scope.binding == binding else { return false }
         layoutRevision = UUID()
-        guard current(), scope.binding == binding else { return false }
-        return storage.data(forKey: slot) == bytes && current() && scope.binding == binding
+        return current() && scope.binding == binding
+    }
+
+    private func groupSlot(_ scope: LiveChannelLayout.Scope) -> String? {
+        guard scope.playlist == LiveStationGroups.partition, let key = layoutKey(scope) else { return nil }
+        return key + ".groups"
+    }
+
+    func groups(for scope: LiveChannelLayout.Scope, current: () -> Bool) -> LiveStationGroups? {
+        guard let slot = groupSlot(scope), current() else { return nil }
+        let data = storage.data(forKey: slot)
+        guard current(), scope.binding == binding else { return nil }
+        guard let data else {
+            guard !storage.containsValue(forKey: slot), current(), scope.binding == binding else { return nil }
+            return .init()
+        }
+        guard data.count <= 700_000, let saved = try? JSONDecoder().decode(LiveStationGroups.self, from: data),
+              saved.valid else { return nil }
+        return saved
+    }
+
+    func saveGroups(_ next: LiveStationGroups, replacing prior: LiveStationGroups,
+                    scope: LiveChannelLayout.Scope, current: () -> Bool) -> Bool {
+        guard let slot = groupSlot(scope), next.valid, groups(for: scope, current: current) == prior else { return false }
+        if next == prior { return true }
+        guard let bytes = try? LiveTVJSON.encoder().encode(next), bytes.count <= 700_000,
+              current(), scope.binding == binding else { return false }
+        storage.setData(next == LiveStationGroups() ? nil : bytes, forKey: slot)
+        guard groups(for: scope, current: current) == next else { return false }
+        layoutRevision = UUID()
+        return true
+    }
+
+    private func repairSlot(_ scope: LiveChannelLayout.Scope) -> String? {
+        scope.playlist == LiveStationGroups.partition ? groupSlot(scope) : layoutKey(scope)
+    }
+
+    /// Absent records are healthy defaults. A revoked read never authorises a reset.
+    func needsRepair(_ scope: LiveChannelLayout.Scope, current: () -> Bool) -> Bool {
+        guard let slot = repairSlot(scope), current(), storage.containsValue(forKey: slot) else { return false }
+        let damaged = scope.playlist == LiveStationGroups.partition
+            ? groups(for: scope, current: current) == nil : layout(for: scope, current: current) == nil
+        return damaged && current() && scope.binding == binding
+    }
+
+    /// Called only from the destructive confirmation. Recheck the exact slot so a
+    /// repaired record or a profile change while the dialog was open wins.
+    func repair(_ scope: LiveChannelLayout.Scope, current: () -> Bool) -> Bool {
+        guard let slot = repairSlot(scope), needsRepair(scope, current: current) else { return false }
+        storage.setData(nil, forKey: slot)
+        guard !storage.containsValue(forKey: slot), current(), scope.binding == binding else { return false }
+        layoutRevision = UUID()
+        return true
     }
 
     /// A separate suffix keeps layout resets independent while retaining the same account
@@ -613,7 +817,8 @@ final class LiveTVPreferences: ObservableObject {
 
     private var assignments: [String: Int]?
 
-    func numbering(for channels: [LiveGuideChannel], binding expected: UUID) -> LiveChannelNumbers.Lineup {
+    func numbering(for channels: [LiveGuideChannel], binding expected: UUID,
+                   explicit: [String: Int] = [:]) -> LiveChannelNumbers.Lineup {
         guard expected == binding else { return .init() }
         let slot = key(Self.numbersKey)
         if assignments == nil {
@@ -630,7 +835,11 @@ final class LiveTVPreferences: ObservableObject {
             assignments = result.reserved
             storage.setData(data, forKey: slot)
         }
-        return result
+        // Explicit choices are a presentation overlay. Never feed them back into
+        // automatic reservations, so clearing a choice restores the old shortcut.
+        guard expected == binding else { return .init() }
+        return explicit.isEmpty ? result : LiveChannelNumbers.lineup(channels, previous: result.reserved,
+                                                                      favourites: favourites, explicit: explicit)
     }
 
     // A hard schedule refusal belongs to this viewer and add-on registry only. No provider data is stored.
@@ -914,5 +1123,39 @@ enum LiveRecordingStorage {
                 }
             }
         }
+    }
+}
+
+extension LiveTVPreferences {
+    struct GuideScope {
+        let layout: LiveChannelLayout.Scope
+        let stamp: String
+    }
+
+    /// The acknowledged stamp already includes the account namespace, profile and
+    /// binding transaction. Use it in the normal Live slot so remote roster changes
+    /// can remove only a replaced viewer’s guide, without removing playlist settings.
+    private func guideKey(_ scope: GuideScope) -> String? {
+        guard layoutKey(scope.layout) != nil, Data(base64Encoded: scope.stamp)?.count == 32 else { return nil }
+        return key(Self.layoutKey) + "." + scope.stamp + ".guide"
+    }
+
+    /// Zero bytes represent an absent guide record. A malformed value must never look absent.
+    func guideRecord(for scope: GuideScope, current: () -> Bool) -> Data? {
+        guard let slot = guideKey(scope), current() else { return nil }
+        let data = storage.data(forKey: slot)
+        guard data.map({ (1...800_000).contains($0.count) }) ?? !storage.containsValue(forKey: slot),
+              current(), scope.layout.binding == binding else { return nil }
+        return data ?? Data()
+    }
+
+    func replaceGuideRecord(_ next: Data, replacing prior: Data, scope: GuideScope,
+                            current: () -> Bool) -> Bool {
+        guard next.count <= 800_000, let slot = guideKey(scope),
+              guideRecord(for: scope, current: current) == prior, current(), scope.layout.binding == binding else { return false }
+        storage.setData(next.isEmpty ? nil : next, forKey: slot)
+        guard guideRecord(for: scope, current: current) == next else { return false }
+        guideRevision = UUID()
+        return true
     }
 }

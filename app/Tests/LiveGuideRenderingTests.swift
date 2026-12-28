@@ -171,6 +171,95 @@ enum LiveGuideRenderingTests {
         precondition(!raw.sourcesAvailable(in: [first, other + "?replacement"]))
         let bravo = raw.channels[0], charlie = raw.channels[1], alpha = raw.channels[2], foreign = raw.channels[3]
         let delta = raw.channels[4]
+        do {
+            var named = LiveChannelLayout()
+            named.setName("Top station", for: alpha.key)
+            named.setName("Stadium", for: raw.rows[0].id)
+            named.setNumber(1508, for: alpha.key)
+            named.prefix = "Bra"
+            var groups = LiveStationGroups()
+            let picked = LiveStationGroups.Group(name: "My stations", members: [foreign.key, alpha.key, delta.key])
+            let followed = LiveStationGroups.Group(name: "Match day", following: raw.rows[0].id)
+            groups.items = [picked, followed]
+            groups.home = picked.id
+            groups.favouriteOrder = [alpha.key, foreign.key]
+            let visible = raw.applying([playlist: named], groups: groups)
+            let customAlpha = visible.byKey[alpha.key]!.channel
+            precondition(customAlpha.guideName == "Top station" && customAlpha.name == "Alpha" &&
+                         customAlpha.id == alpha.id && customAlpha.addonBase == alpha.addonBase &&
+                         customAlpha.legacyKey == alpha.legacyKey && customAlpha.providerNumbers == alpha.providerNumbers &&
+                         LiveGuidePolicy.metaURL(for: customAlpha) == LiveGuidePolicy.metaURL(for: alpha))
+            precondition(visible.byKey[bravo.key]?.name == "vo" && visible.byKey[foreign.key]?.name == "Other Bravo")
+            precondition(visible.rows.map(\.title) == ["My stations", "Match day", "Stadium", "Other", "Arena"])
+            precondition(visible.rows[1].items.map(\.id) == [bravo.key, charlie.key, alpha.key])
+            precondition(visible.homeRow?.items.map(\.id) == picked.members && visible.channels.map(\.key) == raw.channels.map(\.key))
+            precondition(visible.favourites([foreign.key, bravo.key, alpha.key]).map(\.id) == [alpha.key, foreign.key, bravo.key])
+            precondition(visible.saved([alpha.key, bravo.key]).map(\.name) == ["Top station", "vo"])
+            precondition(visible.search("top station").map(\.id) == [alpha.key])
+            precondition(visible.search("1508").map(\.id) == [alpha.key])
+            precondition(visible.search("my stations").map(\.id) == picked.members)
+            precondition(visible.search("secret").isEmpty)
+            let allowed = visible.searchableKeys { source, group, type in
+                source == first && group == raw.rows[0].id && type == "tv"
+            }
+            precondition(visible.search("my stations", allowed: allowed).map(\.id) == [alpha.key])
+            precondition(visible.search("top station", allowed: []).isEmpty)
+            precondition(visible.search("1508", allowed: allowed).map(\.id) == [alpha.key])
+            precondition(visible.search("other", allowed: allowed).isEmpty)
+            print("PASS  global Search intersects user groups and names with the installed search audience")
+            let foundAlias = LiveGuideDiscovery(channels: visible.channels, events: [:], schedules: [:],
+                                                 sportsOnly: false, query: "top station", now: Date())
+            precondition(foundAlias.stations == [customAlpha])
+            precondition(visible.channelSteps(for: customAlpha)?.current.key == alpha.key)
+            print("PASS  custom groups, Home, favourites, names, search, recents, EPG routes and station steps use exact keys")
+            let editor = LiveStationCatalogue.Playlist(id: playlist, name: "Work",
+                groups: raw.rows.filter { $0.playlist == playlist }, declared: [])
+            let opened = LiveStationCatalogue(complete: raw, visible: visible, layouts: [playlist: named], revision: UUID())
+            let renamed = editor.entries(groups: false, layout: named, query: "1508")
+            precondition(renamed.map(\.name) == ["Top station"] && renamed.first?.original == "Alpha")
+            precondition(editor.entries(groups: true, layout: named, query: "Stadium").map(\.original) == ["Sport"])
+            let inventory = editor.entries(groups: false, layout: named, query: "")
+            precondition(editor.matching(inventory, layout: named, query: "1508").map(\.name) == ["Top station"])
+            let preview = editor.preview(inventory, layout: named, prefix: "brA")
+            precondition(preview.map(\.name) == ["vo"] && preview.map(\.original) == ["Bravo"])
+            var concealed = named
+            concealed.toggleChannel(bravo.key)
+            precondition(editor.preview(inventory, layout: concealed, prefix: "Bra").isEmpty &&
+                         editor.preview(inventory, layout: named, prefix: "Alp").isEmpty)
+            print("PASS  cached prefix previews omit hidden and renamed stations and use the same rules as Save")
+            var clash = named
+            clash.setNumber(702, for: alpha.key)
+            precondition(!editor.permits(clash, in: opened))
+            clash.setNumber(2014, for: alpha.key)
+            precondition(editor.permits(clash, in: opened))
+            var reserved = LiveChannelLayout()
+            reserved.setNumber(2014, for: foreign.key)
+            let secondOpened = LiveStationCatalogue(complete: raw, visible: visible,
+                layouts: [playlist: named, LiveGuideChannel.digest(other): reserved], revision: UUID())
+            precondition(!editor.permits(clash, in: secondOpened))
+            precondition(LiveStationGroups.replacingVisible([alpha.key, foreign.key, delta.key],
+                visible: [alpha.key, delta.key], with: [delta.key, alpha.key]) == [delta.key, foreign.key, alpha.key])
+            let hiddenProvider = raw.applying([playlist: named], groups: groups, unavailable: [raw.rows[0].id, raw.rows[1].id])
+            precondition(hiddenProvider.homeRow?.items.map(\.id) == [delta.key] &&
+                         hiddenProvider.search("Top station").isEmpty && hiddenProvider.search("Other Bravo").isEmpty)
+            print("PASS  editor checks other playlists and provider claims, preserving unavailable picks and retired rails")
+            named.toggleGroup(raw.rows[0].id)
+            named.toggleChannel(delta.key)
+            let limited = raw.applying([playlist: named], groups: groups)
+            precondition(limited.rows.first?.id == picked.id && !limited.rows.contains { $0.id == followed.id })
+            precondition(limited.homeRow?.items.map(\.id) == [foreign.key] && limited.search("Top station").isEmpty)
+            precondition(limited.search("Stadium").isEmpty && limited.favourites([alpha.key, delta.key]).isEmpty)
+            precondition(limited.hiddenKeys.contains(alpha.key) && limited.saved([alpha.key, bravo.key]).isEmpty)
+            var laterGroups = groups
+            laterGroups.home = followed.id
+            let updated = LiveStationBoard([row(first, "New title", [c, d], 0)])
+            let now = updated.applying([:], groups: laterGroups)
+            precondition(now.homeRow?.items.map(\.id) == [charlie.key, delta.key] &&
+                         now.rows.first?.items.map(\.id) == [delta.key])
+            let missingSource = LiveStationBoard([row(other, "Other", [e], 1)]).applying([:], groups: laterGroups)
+            precondition(missingSource.homeRow == nil && missingSource.rows.first?.items.map(\.id) == [foreign.key])
+            print("PASS  follows survive provider renames, picks stay stable, hidden and missing stations never reappear")
+        }
         var rules = LiveChannelLayout()
         rules.groupOrder = .ascending
         rules.channelOrder = .descending
@@ -318,6 +407,15 @@ enum LiveGuideRenderingTests {
         largeRules.channelOrder = .descending
         let visible = large.applying([playlist: largeRules])
         precondition(visible.channels.count == 9_000 && visible.byKey.count == 18_000)
+        let followedRows = (0..<LiveStationGroups.groupLimit).map {
+            LiveStationGroups.Group(name: "Follow \($0)", following: large.rows[0].id)
+        }
+        let linked = visible.customRows(.init(items: followedRows))
+        precondition(linked.count == 64 && linked.first?.items.count == 9_000 &&
+            linked.first!.items.withUnsafeBufferPointer { first in
+                linked.last!.items.withUnsafeBufferPointer { first.baseAddress == $0.baseAddress }
+            })
+        print("PASS  linked groups share their 9,000 visible listings instead of copying the full guide per group")
         let largeSource = CoreDescriptor(manifest: .init(name: "Test", catalogs: [.init(type: "tv", id: "10")]),
                                          transportUrl: first)
         let picker = LiveAlternativeDirectory(board: visible, installed: [largeSource], hidden: [], disabled: [])

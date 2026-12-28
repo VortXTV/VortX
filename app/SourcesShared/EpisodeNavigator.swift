@@ -3,7 +3,13 @@ import Foundation
 /// A local projection of already eligible rows. The original rows, including provider IDs and
 /// release dates, pass through intact. The caller withholds previews that may not be searched.
 struct EpisodeNavigator: Equatable {
-    enum Order { case ascending, descending, rating }
+    enum Order: CaseIterable {
+        case ascending, descending, unwatchedFirst, oldestAirDate, newestAirDate, rating
+
+        static func available(canRank: Bool) -> [Self] {
+            allCases.filter { $0 != .rating || canRank }
+        }
+    }
 
     struct Details {
         let title: String?
@@ -22,6 +28,17 @@ struct EpisodeNavigator: Equatable {
     var order: Order = .ascending
     private var query: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
     var filtered: Bool { section != nil || !query.isEmpty }
+
+    /// A sort follows an existing focus or a scrolled rail by opaque ID. A new search leads
+    /// with its first result. Clearing the search restores the title's own resume candidate.
+    func restoredAnchor(after previous: Self, previousIDs: [String], focused: String?,
+                        firstVisible: Int, resume: String?) -> String? {
+        if previous.filtered && !filtered { return resume }
+        guard order != previous.order, previous.text == text, previous.section == section else { return nil }
+        let leading = firstVisible > 0 && previousIDs.indices.contains(firstVisible) ? previousIDs[firstVisible] : nil
+        guard let id = focused ?? leading, previousIDs.lazy.filter({ $0 == id }).prefix(2).count == 1 else { return nil }
+        return id
+    }
 
     mutating func search(_ input: String) {
         text = input
@@ -68,6 +85,7 @@ struct EpisodeNavigator: Equatable {
     /// Pass the ordinary list for a blank search, the available series for a full address.
     /// A selected range and a query are mutually exclusive. Exact numbers lead even in a sorted list.
     func present<Row>(_ rows: [Row], season: Int, coordinate: (Row) -> (Int?, Int?),
+                      watched: (Row) -> Bool = { _ in false }, released: (Row) -> Date? = { _ in nil },
                       details: (Row) -> Details?) -> [Row] {
         let input = query
         let target = address
@@ -106,6 +124,25 @@ struct EpisodeNavigator: Equatable {
             switch order {
             case .ascending: return results
             case .descending: return results.reversed()
+            case .unwatchedFirst:
+                // Partition by the viewer's explicit marks only. A date or a resume position is not a mark.
+                var fresh = [Row](), completed = [Row]()
+                for row in results {
+                    if watched(row) { completed.append(row) } else { fresh.append(row) }
+                }
+                return fresh + completed
+            case .oldestAirDate, .newestAirDate:
+                let ascending = order == .oldestAirDate
+                // Parse once. The player uses distantFuture to block malformed releases.
+                let dated = results.map { row -> (Row, Date?) in
+                    let date = released(row)
+                    return (row, date == .distantFuture ? nil : date)
+                }
+                return dated.sorted { lhs, rhs in
+                    guard let left = lhs.1 else { return false }
+                    guard let right = rhs.1 else { return true }
+                    return ascending ? left < right : left > right
+                }.map(\.0)
             case .rating:
                 // Score once per row. Hidden, invalid and unavailable ratings tie in original order.
                 return results.map { ($0, Self.rating(details($0)?.rating) ?? 0) }

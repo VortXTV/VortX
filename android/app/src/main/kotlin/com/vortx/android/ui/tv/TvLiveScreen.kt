@@ -71,7 +71,9 @@ import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.LiveChannelMenu
 import com.vortx.android.ui.components.LiveChannelEditor
 import com.vortx.android.ui.components.LocalLiveStationBoard
+import com.vortx.android.ui.components.LocalLiveTileNumbers
 import com.vortx.android.ui.components.rememberLiveBoard
+import com.vortx.android.ui.components.unreadableLiveBoard
 import com.vortx.android.ui.components.FixtureViewer
 import com.vortx.android.ui.components.guideListingText
 import com.vortx.android.ui.components.guideStationText
@@ -100,6 +102,7 @@ import kotlinx.coroutines.delay
 /// the Add-ons screen rather than a blank surface.
 @Composable
 fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, modifier: Modifier = Modifier) {
+    com.vortx.android.ui.components.GuideSettingsSource(viewModel)
     val state by viewModel.state.collectAsStateWithLifecycle()
     when (val s = state) {
         is UiState.Loading -> TvLoading(modifier)
@@ -122,6 +125,8 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                 if (!current()) return TvLoading(modifier)
                 var showGuide by remember { mutableStateOf(false) }
                 val board = rememberLiveBoard(s.data, live, openedFor, publisher, current) ?: return TvLoading(modifier)
+                if (board === unreadableLiveBoard) return TvError(stringResource(R.string.live_station_read_error),
+                    onRetry = viewModel::retry, modifier = modifier)
                 var editing by remember(board) { mutableStateOf(false) }
                 val backupAccess = rememberLiveBackupAccess(publisher)
                 var multiview by remember(board, backupAccess) { mutableStateOf(false) }
@@ -158,19 +163,21 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                                     .fillMaxSize()
                                     .onPreviewKeyEvent { event -> event.type == KeyEventType.KeyDown && numberInput.onKey(event.nativeKeyEvent.keyCode) },
                             ) {
-                                TvLiveContent(board, live, open, Modifier, onGuide = { numberInput.cancel(); showGuide = true },
-                                    onOpenRecordings = numberInput::cancel,
-                                    onMultiview = backupAccess?.let { allowed -> {
-                                        numberInput.cancel()
-                                        if (allowed() && current()) multiview = true
-                                    } },
-                                    onManage = {
-                                        numberInput.cancel()
-                                        if (current()) editing = true
-                                    }, onBackups = backupAccess?.let { allowed -> {
-                                        numberInput.cancel()
-                                        if (allowed() && current()) editingBackups = true
-                                    } })
+                                CompositionLocalProvider(LocalLiveTileNumbers provides numbers.byKey) {
+                                    TvLiveContent(board, live, open, Modifier, onGuide = { numberInput.cancel(); showGuide = true },
+                                        onOpenRecordings = numberInput::cancel,
+                                        onMultiview = backupAccess?.let { allowed -> {
+                                            numberInput.cancel()
+                                            if (allowed() && current()) multiview = true
+                                        } },
+                                        onManage = {
+                                            numberInput.cancel()
+                                            if (current()) editing = true
+                                        }, onBackups = backupAccess?.let { allowed -> {
+                                            numberInput.cancel()
+                                            if (allowed() && current()) editingBackups = true
+                                        } })
+                                }
                                 LiveNumberOverlay(numberInput, Modifier.align(Alignment.TopEnd).padding(TvDimens.edge))
                             }
                         }
@@ -181,7 +188,7 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
 }
 
 /** One titled row on the wall: the profile's Favourites or Recent channels, or an add-on's catalog. */
-private data class TvLiveRail(val id: String, val title: String, val items: List<LiveStationBoard.Listing>)
+internal data class TvLiveRail(val id: String, val title: String, val items: List<LiveStationBoard.Listing>)
 
 @Composable
 private fun TvLiveContent(
@@ -206,7 +213,7 @@ private fun TvLiveContent(
     val recentsTitle = stringResource(R.string.live_recent_channels)
     val rails = remember(rows, byKey, state.favourites, state.recents, favouritesTitle, recentsTitle) {
         buildList {
-            board.saved(state.favourites).takeIf { it.isNotEmpty() }?.let { add(TvLiveRail("live-favourites", favouritesTitle, it)) }
+            board.favourites(state.favourites).takeIf { it.isNotEmpty() }?.let { add(TvLiveRail("live-favourites", favouritesTitle, it)) }
             board.saved(state.recents).takeIf { it.isNotEmpty() }?.let { add(TvLiveRail("live-recents", recentsTitle, it)) }
             rows.forEach { if (it.items.isNotEmpty()) add(TvLiveRail(it.id, it.title, it.items)) }
         }
@@ -307,7 +314,7 @@ private fun TvLiveHero(listing: LiveStationBoard.Listing?, modifier: Modifier) {
     val colors = VortXTheme.colors
     Box(modifier = modifier) {
         TvBackdrop(
-            url = if (item?.name == name) item?.background ?: item?.logo ?: item?.poster else null,
+            url = if (listing?.channel?.name == name) item?.background ?: item?.logo ?: item?.poster else null,
             seed = item?.id ?: "vortx-live",
             modifier = Modifier.fillMaxSize(),
         )
@@ -344,7 +351,7 @@ private fun TvLiveHero(listing: LiveStationBoard.Listing?, modifier: Modifier) {
 /// One titled focus row of square [TvChannelCard]s: the D-pad moves focus left/right within the row and
 /// up/down between rows; the focused channel drives the hero via [onFocused].
 @Composable
-private fun TvChannelRow(
+internal fun TvChannelRow(
     rail: TvLiveRail,
     state: LiveTVPreferences.State,
     live: LiveTVPreferences,
@@ -394,6 +401,7 @@ private fun TvChannelCard(
 ) {
     val colors = VortXTheme.colors
     val name = guideStationText(channel)
+    val caption = LocalLiveTileNumbers.current[channel.key]?.let { "$it · $name" } ?: name
     val artUrl = item.logo?.takeUnless { it.isBlank() } ?: item.poster?.takeUnless { it.isBlank() }
     var focused by remember { mutableStateOf(false) }
     var menuOpen by remember(state.binding, channel.key) { mutableStateOf(false) }
@@ -407,7 +415,7 @@ private fun TvChannelCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)
-                .semantics { customActions = actions; contentDescription = name }
+                .semantics { customActions = actions; contentDescription = caption }
                 .onFocusChanged {
                     focused = it.isFocused
                     if (it.isFocused) onFocused()
@@ -436,7 +444,7 @@ private fun TvChannelCard(
                     tint = colors.textTertiary,
                     modifier = Modifier.size(44.dp),
                 )
-                if (artUrl != null && name == item.name) {
+                if (artUrl != null && name == channel.name) {
                     AsyncImage(
                         model = artUrl,
                         contentDescription = null,
@@ -455,7 +463,7 @@ private fun TvChannelCard(
             }
         }
         Text(
-            text = name,
+            text = caption,
             style = VortXTheme.type.cardTitle.copy(
                 color = if (focused) colors.textPrimary else colors.textPrimary.copy(alpha = 0.85f),
             ),

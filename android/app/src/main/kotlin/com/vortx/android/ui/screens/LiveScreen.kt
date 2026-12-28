@@ -5,7 +5,14 @@ import com.vortx.android.ui.components.LiveBackupEditor
 import com.vortx.android.ui.components.LiveRecordLibraryButton
 import com.vortx.android.ui.components.LocalLiveRecordViewModel
 import com.vortx.android.ui.components.rememberLiveBackupAccess
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import com.vortx.android.ui.components.LiveNumberOverlay
+import com.vortx.android.ui.components.rememberLiveNumberInput
+import com.vortx.android.ui.components.rememberLiveNumbers
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -59,7 +66,9 @@ import com.vortx.android.ui.components.ErrorState
 import com.vortx.android.ui.components.LiveChannelMenu
 import com.vortx.android.ui.components.LiveChannelEditor
 import com.vortx.android.ui.components.LocalLiveStationBoard
+import com.vortx.android.ui.components.LocalLiveTileNumbers
 import com.vortx.android.ui.components.rememberLiveBoard
+import com.vortx.android.ui.components.unreadableLiveBoard
 import com.vortx.android.ui.components.FixtureViewer
 import com.vortx.android.ui.components.guideListingText
 import com.vortx.android.ui.components.guideStationText
@@ -85,6 +94,7 @@ import com.vortx.android.ui.theme.VortXTheme
 /// nudges the user to the Add-ons tab rather than showing a blank surface.
 @Composable
 fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, modifier: Modifier = Modifier) {
+    com.vortx.android.ui.components.GuideSettingsSource(viewModel)
     val state by viewModel.state.collectAsStateWithLifecycle()
     when (val s = state) {
         is UiState.Loading -> LiveLoadingColumn(modifier)
@@ -109,6 +119,8 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                 if (!current()) return LiveLoadingColumn(modifier)
                 var showGuide by rememberSaveable { mutableStateOf(false) }
                 val board = rememberLiveBoard(s.data, live, openedFor, publisher, current) ?: return LiveLoadingColumn(modifier)
+                if (board === unreadableLiveBoard) return ErrorState(stringResource(R.string.live_station_read_error),
+                    onRetry = viewModel::retry, modifier = modifier)
                 var editing by remember(board) { mutableStateOf(false) }
                 val backupAccess = rememberLiveBackupAccess(publisher)
                 var multiview by remember(board, backupAccess) { mutableStateOf(false) }
@@ -136,14 +148,27 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                                 onBack = { showGuide = false },
                             )
                         } else {
-                            LiveContent(board, live, open, modifier, onGuide = { showGuide = true },
-                                onMultiview = backupAccess?.let { allowed -> {
-                                    if (allowed() && current()) multiview = true
-                                } },
-                                onManage = { if (current()) editing = true },
-                                onBackups = backupAccess?.let { allowed -> {
-                                    if (allowed() && current()) editingBackups = true
-                                } })
+                            val numbers = rememberLiveNumbers(board.channels, live, openedFor, current)
+                            val input = rememberLiveNumberInput(numbers) { board.byKey[it.key]?.let(open) }
+                            BackHandler(enabled = input.isShowing) { input.cancel() }
+                            Box(modifier.fillMaxSize().onPreviewKeyEvent {
+                                it.type == KeyEventType.KeyDown && input.onKey(it.nativeKeyEvent.keyCode)
+                            }) {
+                                CompositionLocalProvider(LocalLiveTileNumbers provides numbers.byKey) {
+                                    LiveContent(board, live, open, Modifier, onGuide = { input.cancel(); showGuide = true },
+                                        onOpenRecordings = input::cancel,
+                                        onMultiview = backupAccess?.let { allowed -> {
+                                            input.cancel()
+                                            if (allowed() && current()) multiview = true
+                                        } },
+                                        onManage = { input.cancel(); if (current()) editing = true },
+                                        onBackups = backupAccess?.let { allowed -> {
+                                            input.cancel()
+                                            if (allowed() && current()) editingBackups = true
+                                        } })
+                                }
+                                LiveNumberOverlay(input, Modifier.align(Alignment.TopEnd).padding(VortXTheme.spacing.edge))
+                            }
                         }
                     }
                 }
@@ -158,6 +183,7 @@ private fun LiveContent(
     open: (LiveStationBoard.Listing) -> Unit,
     modifier: Modifier,
     onGuide: () -> Unit,
+    onOpenRecordings: () -> Unit,
     onMultiview: (() -> Unit)?,
     onManage: () -> Unit,
     onBackups: (() -> Unit)?,
@@ -167,7 +193,7 @@ private fun LiveContent(
     val byKey = board.byKey
     val state by live.state.collectAsStateWithLifecycle()
     val due = rememberDueReminder(live)
-    val favourites = remember(state.favourites, byKey) { board.saved(state.favourites) }
+    val favourites = remember(state.favourites, byKey) { board.favourites(state.favourites) }
     val recents = remember(state.recents, byKey) { board.saved(state.recents) }
     val previous = state.previousKey?.let { byKey[it] }
     LazyColumn(
@@ -204,7 +230,7 @@ private fun LiveContent(
                 if (onBackups != null && board.channels.isNotEmpty()) {
                     Chip(stringResource(R.string.live_backups), false, onBackups)
                 }
-                LiveRecordLibraryButton(tv = false)
+                LiveRecordLibraryButton(tv = false, beforeOpen = onOpenRecordings)
                 if (previous != null) {
                     val description = stringResource(R.string.live_previous_description, guideStationText(previous.channel))
                     Chip(stringResource(R.string.live_previous, guideStationText(previous.channel)), selected = false, leadingIcon = VortXIcons.back,
@@ -233,7 +259,7 @@ private fun LiveContent(
 /// One Live row: a titled, horizontally-scrolling band of square [ChannelTile]s. The twin of `PosterRail`
 /// for live content -- same header language, but square channel tiles instead of 2:3 poster cards.
 @Composable
-private fun ChannelRail(
+internal fun ChannelRail(
     title: String,
     items: List<LiveStationBoard.Listing>,
     state: LiveTVPreferences.State,
@@ -262,6 +288,7 @@ private fun ChannelTile(item: MetaItem, channel: LiveGuideChannel, state: LiveTV
     val colors = VortXTheme.colors
     // Logo first (the channel mark), else poster; both are channel-identifying art.
     val name = guideStationText(channel)
+    val caption = LocalLiveTileNumbers.current[channel.key]?.let { "$it · $name" } ?: name
     val artUrl = item.logo?.takeUnless { it.isBlank() } ?: item.poster?.takeUnless { it.isBlank() }
     val key = state.favouriteKey(channel)
     var menuOpen by remember(state.binding, channel.key) { mutableStateOf(false) }
@@ -289,7 +316,7 @@ private fun ChannelTile(item: MetaItem, channel: LiveGuideChannel, state: LiveTV
                 tint = colors.textTertiary,
                 modifier = Modifier.size(32.dp),
             )
-            if (artUrl != null && name == item.name) {
+            if (artUrl != null && name == channel.name) {
                 AsyncImage(
                     model = artUrl,
                     contentDescription = null,
@@ -307,7 +334,7 @@ private fun ChannelTile(item: MetaItem, channel: LiveGuideChannel, state: LiveTV
             }
         }
         Text(
-            text = name,
+            text = caption,
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,

@@ -84,6 +84,7 @@ import com.vortx.android.ui.components.FilmOrderRail
 import com.vortx.android.ratings.VortXRatingsClient
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.randompick.RandomEpisodePickControls
+import com.vortx.android.ui.randompick.rememberPrivateEpisodePick
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
 import com.vortx.android.ui.screens.AutoWatchWhenReady
 import com.vortx.android.ui.screens.launchDetailShare
@@ -460,6 +461,10 @@ private fun TvDetailContent(
     val randomEpisodePick by viewModel.randomEpisodePickState.collectAsStateWithLifecycle()
     val episodeBrowseAnchor by viewModel.episodeBrowseAnchor.collectAsStateWithLifecycle()
     val episodeViewer = ProfileStore.sharedOrNull()?.preparedPlaybackChanges?.collectAsStateWithLifecycle()?.value
+    val privateEpisode = rememberPrivateEpisodePick(
+        viewModel, episodeViewer, detail, selectedEpisodeId, onQueueInteraction, privatePlay,
+    )
+    val episodeFilters = com.vortx.android.ui.episodes.rememberEpisodeChoiceSnapshot(viewModel, detail, partyRoom)
     var focusRestoreEpisodeId by remember(viewModel, episodeViewer, detail.id) { mutableStateOf<String?>(null) }
     var focusRestoreRevision by remember(viewModel, episodeViewer, detail.id) { mutableStateOf(0) }
     LaunchedEffect(episodeBrowseAnchor) {
@@ -981,10 +986,17 @@ private fun TvDetailContent(
             // selects it (loading its sources up top) and scrolls back to the hero where Watch/Resume now
             // targets it; the per-episode + per-season watched toggles route through the ViewModel's
             // profile-aware history writes.
-            if (detail.type == MediaType.SERIES) {
+            if (detail.type == MediaType.SERIES && !detail.hasEpisodeChoices &&
+                !viewModel.choosingDownloadSource && detail.videos.isNotEmpty() && episodeFilters != null) {
+                val rendered = randomEpisodePick
                 RandomEpisodePickControls(
-                    state = randomEpisodePick,
-                    onPick = { if (onQueueInteraction()) viewModel.pickRandomEpisode() },
+                    state = rendered, season = selectedSeason ?: detail.videos.minOf { it.season },
+                    visible = { !discoverPrefs.spoilerSafe || it.id in detail.watchedVideoIds },
+                    current = { episodeFilters.current() && viewModel.randomEpisodePickState.value === rendered && viewModel.isRouteAdmissionCurrent() &&
+                        (viewModel.meta.value as? UiState.Success)?.data === detail &&
+                        ProfileStore.sharedOrNull()?.preparedPlaybackAccess === episodeViewer },
+                    onConfigure = { if (onQueueInteraction()) viewModel.configureRandomEpisode(it) },
+                    onPick = { if (onQueueInteraction()) viewModel.pickRandomEpisode(detail, episodeFilters) },
                     onOpen = {
                         if (onQueueInteraction()) {
                             viewModel.openRandomEpisode { episode ->
@@ -995,6 +1007,8 @@ private fun TvDetailContent(
                         }
                     },
                     onPlay = { beginUnqueuedPlayback { viewModel.playRandomEpisode() } },
+                    onPrivatePlay = privateEpisode.takeUnless { playbackPending || openingDownload },
+                    pickEnabled = episodeFilters.shuffleReady,
                     playEnabled = playback !is Playback.Resolving,
                     tv = true,
                     modifier = Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.sm),
@@ -1049,7 +1063,7 @@ private fun TvDetailContent(
                 val markThrough = if (!playbackPending && !openingDownload) {
                     rememberEpisodePrefixAction(viewModel, detail, visit, episodeViewer, tv = true, ::visitCurrent)
                 } else null
-                val episodeChoices = com.vortx.android.ui.episodes.rememberEpisodeChoices(viewModel, detail, partyRoom)
+                val episodeChoices = episodeFilters?.choices
                 TvSeasonEpisodeSection(
                     episodeChoices = episodeChoices,
                     onEditEpisodes = onQueueInteraction,

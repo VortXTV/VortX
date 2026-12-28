@@ -4,6 +4,7 @@ import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.ui.components.EpisodeFinderIndex
+import com.vortx.android.ui.components.EpisodeOrder
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -36,6 +37,19 @@ class PlayerEpisodeNavigationTest {
         assertSame(rows.first(), index.episodes[index.anchor])
         val duplicate = PlayerBrowseIndex.build(show.copy(videos = show.videos + rows[8]), current.id, null, null)
         assertTrue(EpisodeFinderIndex(duplicate.navigation(2, emptySet(), false)).find("#9").isEmpty())
+    }
+
+    @Test fun sortingReprojectsTheOriginalNextAnchorAndLeavesOtherSeasonsAlone() {
+        val secondary = index.navigation(2, setOf("row-1"), true)
+        val projected = index.presented(secondary, EpisodeOrder.UNWATCHED)
+        assertSame(current, projected.episodes.first())
+        assertSame(rows[1], projected.episodes[1])
+        assertSame(rows[0], projected.episodes[projected.anchor])
+        assertSame(rows[0], index.episodes[index.anchor])
+        assertEquals("row-1", PlayerBrowseRows(projected, emptyList(), emptyList()).initial()?.id)
+        assertEquals(projected.anchor, projected.seasonStart(2))
+        assertEquals(0, projected.seasonStart(1))
+        assertEquals(current.id, projected.current)
     }
 
     @Test fun remoteStartsAtNextAndCanReachFinderWithoutChangingUpOrSeasonSelection() {

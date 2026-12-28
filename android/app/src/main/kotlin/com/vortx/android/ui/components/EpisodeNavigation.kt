@@ -1,11 +1,13 @@
 package com.vortx.android.ui.components
 
 import com.vortx.android.model.Episode
+import com.vortx.android.model.browseRelease
 import com.vortx.android.ratings.EpisodeScores
 import java.text.Normalizer
+import java.time.Instant
 import java.util.Locale
 
-internal enum class EpisodeOrder { ASCENDING, DESCENDING, RATING }
+internal enum class EpisodeOrder { ASCENDING, DESCENDING, RATING, UNWATCHED, OLDEST, NEWEST }
 
 /** The input remains the owner's list. These projections are only for browsing. */
 internal class EpisodeNavigation(
@@ -39,23 +41,37 @@ internal class EpisodeNavigation(
         EpisodeOrder.ASCENDING -> natural
         EpisodeOrder.DESCENDING -> natural.sortedByDescending { it.episode }
         EpisodeOrder.RATING -> if (canRate) natural.sortedByDescending { score(it)?.headline } else natural
+        EpisodeOrder.UNWATCHED -> natural.sortedBy(::isWatched)
+        EpisodeOrder.OLDEST, EpisodeOrder.NEWEST -> {
+            // Parse once per row. The stable sort leaves ties and undated rows in episode order.
+            val dates = natural.map { it to it.browseRelease() }
+            val byDate = if (order == EpisodeOrder.OLDEST) naturalOrder<Instant>() else reverseOrder()
+            dates.sortedWith(compareBy(nullsLast(byDate)) { it.second }).map { it.first }
+        }
     }
 }
+
+/** Keep an explicit jump or resume card anchored by ID across list, grid and page reordering. */
+internal fun episodeOrderTarget(rows: List<Episode>, restored: String?, selected: String?): String? =
+    restored?.takeIf { id -> rows.any { it.id == id } }
+        ?: selected?.takeIf { id -> rows.any { it.id == id } }
+        ?: rows.firstOrNull()?.id
 
 internal data class EpisodeRange(val first: Int, val last: Int, val target: Episode)
 
 /** Construct only when the finder opens. Hidden metadata never enters the text index. */
-internal class EpisodeFinderIndex(navigation: EpisodeNavigation) {
+internal class EpisodeFinderIndex(navigation: EpisodeNavigation, order: EpisodeOrder = EpisodeOrder.ASCENDING) {
     private val counts = navigation.all.groupingBy { it.id }.eachCount()
     private fun unique(row: Episode) = row.id.isNotBlank() && counts[row.id] == 1
     private val all = navigation.all.filter(::unique)
-    private val season = navigation.natural.filter(::unique)
+    private val natural = navigation.natural.filter(::unique)
+    private val season = if (order == EpisodeOrder.ASCENDING) natural else navigation.ordered(order).filter(::unique)
     private val searchable = season.filter(navigation::visible).associate { row ->
         row.id to (fold(row.title) + "\n" + fold(row.overview.orEmpty()))
     }
     val ranges: List<EpisodeRange> = if (season.size <= 100) emptyList() else {
-        val end = season.last().episode.toLong()
-        season.asSequence().filter { it.hasExplicitEpisode && it.episode > 0 }
+        val end = natural.last().episode.toLong()
+        natural.asSequence().filter { it.hasExplicitEpisode && it.episode > 0 }
             .distinctBy { (it.episode - 1) / 100 }
             .map { row ->
                 val start = (row.episode - 1) / 100 * 100 + 1

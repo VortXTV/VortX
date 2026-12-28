@@ -84,6 +84,38 @@ class EpisodeNavigationTest {
         assertFalse(EpisodeNavigation(all, 2, scores = mapOf(4 to EpisodeScores(11.0))).canRate)
     }
 
+    @Test fun watchedAndDateSortUseExactIdsActualInstantsAndStableUndatedTies() {
+        val days = listOf(null, "2024-01-03", "2024-01-02T01:00:00+02:00", "bad", "2024-01-03T00:00:00Z")
+        val rows = days.mapIndexed { index, date -> Episode("v$index", "T", 1, index + 1, released = date) }
+        val view = EpisodeNavigation(rows.reversed(), 1, true, setOf("v0", "v3", "another-season"))
+        fun order(type: EpisodeOrder) = view.ordered(type).map { it.episode }
+        assertEquals(listOf(2, 3, 5, 1, 4), order(EpisodeOrder.UNWATCHED))
+        assertEquals(listOf(3, 2, 5, 1, 4), order(EpisodeOrder.OLDEST))
+        assertEquals(listOf(2, 5, 3, 1, 4), order(EpisodeOrder.NEWEST))
+        assertEquals(rows, view.natural)
+        assertEquals(rows.reversed(), view.all)
+    }
+
+    @Test fun finderKeepsNumberPriorityAndRangesEvenWhenTheSeasonIsSorted() {
+        val rows = (1..150).map { Episode("id-$it", "Secret", 1, it) }
+        val nav = EpisodeNavigation(rows, 1, true, setOf("id-1", "id-4"))
+        val finder = EpisodeFinderIndex(nav, EpisodeOrder.DESCENDING)
+        assertSame(rows.last(), finder.find("").first())
+        assertSame(rows.first(), finder.ranges.first().target)
+        assertSame(rows[3], finder.find("4").first())
+        assertSame(rows[148], finder.find("4")[1])
+        assertEquals(listOf(rows[3], rows[0]), finder.find("secret"))
+        assertSame(rows[1], EpisodeFinderIndex(nav, EpisodeOrder.UNWATCHED).find("").first())
+    }
+
+    @Test fun reorderingFollowsTheLastDeliberateTargetThenTheResumeEpisodeThenTheFirstAvailableRow() {
+        val reversed = navigation.ordered(EpisodeOrder.DESCENDING)
+        assertEquals(match.id, episodeOrderTarget(reversed, match.id, "part"))
+        assertEquals("part", episodeOrderTarget(reversed, "restricted", "part"))
+        assertEquals("future", episodeOrderTarget(reversed, "restricted", "previous-season"))
+        assertNull(episodeOrderTarget(emptyList(), match.id, "part"))
+    }
+
     @Test fun thousandEpisodeRangesSkipHolesAndNeverInventACard() {
         val videos = (1..1234).filterNot { it == 101 || it in 201..300 }.map {
             Episode("original-$it", "Title", 3, it)

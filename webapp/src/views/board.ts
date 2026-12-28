@@ -11,6 +11,8 @@ import { catalogLayout } from "./catalogLayout";
 import { bindPosterOwner } from "../lib/posterOwner";
 import { openHomeChoices } from "../lib/homeChoices";
 import { bindHomeWatch, type ResumeVisit } from "./homeWatch";
+import { catalogueName, liveCatalogue, watchLiveCatalogue } from "./liveCatalogue";
+import { bindHomeStations } from "./liveHome";
 import { bindHomeReleases } from "./homeReleases";
 import { isBingeCat } from "../lib/homeLayout";
 import { dashboardShell } from "./catalogDashboard";
@@ -70,7 +72,7 @@ export function renderBoardShell(host: HTMLElement, addons: Addon[]) {
     <button class="board-unhide" id="featured-auto" type="button" hidden>Automatic spotlight</button>
     <button class="board-unhide" id="home-taste" type="button" hidden>Use my history and Library for Top Picks</button>
     <button id="rail-unhide" class="board-unhide" data-action="show-hidden"${hidden ? "" : " hidden"}>Show ${hidden} hidden row${hidden === 1 ? "" : "s"}</button></div>`;
-  host.innerHTML = `<div class="board">${tools}${layout?.editable ? dashboardShell() : ""}<section class="featured" id="featured" aria-label="Featured" hidden></section>${order.bound ? '<div id="home-viewing" hidden></div><section class="rail-section" id="home-releases" aria-labelledby="rail-releases" hidden></section>' : ""}${topPicksPlaceholder()}<div id="home-catalogs">${refs.length ? rails : emptyBoard()}</div></div>`;
+  host.innerHTML = `<div class="board">${tools}${layout?.editable ? dashboardShell() : ""}<section class="featured" id="featured" aria-label="Featured" hidden></section>${order.bound ? '<div id="home-viewing" hidden></div><section class="rail-section" id="home-stations" aria-labelledby="rail-stations" hidden></section><section class="rail-section" id="home-releases" aria-labelledby="rail-releases" hidden></section>' : ""}${topPicksPlaceholder()}<div id="home-catalogs">${refs.length ? rails : emptyBoard()}</div></div>`;
   const board = host.querySelector?.<HTMLElement>(".board");
   if (board) bindPosterOwner(board, order.current);
   return { ...order, layout };
@@ -159,13 +161,16 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
   };
   const readable = () => current() && (!order.layout || order.layout.readable());
   if (!readable()) { retire(); return; }
+  const live = watchLiveCatalogue(retire);
   const viewer = order.bound ? openHomeChoices() : null;
+  const stations = order.bound ? bindHomeStations(addons, refs, readable) : undefined;
   const repaint = new Map<number, () => void>();
   let releases: ReturnType<typeof bindHomeReleases>;
   const watch = bindHomeWatch(viewer, readable, viewingRails, () => {
     repaint.forEach(refresh => refresh());
     board.refreshWatch();
     releases?.refresh();
+    stations?.refresh();
     layout?.refreshPreview();
   }, resume);
   const board = personaliseBoard(metadata, refs, readable, posterCard, pool => mountFeatured(pool, readable, () => order.bound),
@@ -195,11 +200,13 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
         void fill(refs[i], i);
       }
     }
-  }, retire, watch.reset, () => releases?.refresh());
+  }, retire, watch.reset, () => { releases?.refresh(); stations?.refresh(); });
   if (layout && viewer) releases = bindHomeReleases(viewer, layout.releaseRows, posterCard, watch);
   releaseBoard = () => {
     readers.forEach(reader => reader.abort());
     releases?.dispose();
+    stations?.dispose();
+    live.dispose();
     watch.dispose();
     layout?.dispose();
     board.dispose();
@@ -239,7 +246,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
         const rows = await pages.read(mounted, signal);
         if (signal.aborted || !mounted()) return;
         if (!rows) { if (genre !== undefined) layout?.withdrawn(i); return; }
-        const metas = rows.filter(item => libraryText(item.id) && libraryText(item.type));
+        const metas = liveCatalogue(ref, rows.filter(item => libraryText(item.id) && libraryText(item.type)), mounted, addons, live);
         if (!painted && metas.length) {
           const art = metas.filter(m => httpUrl(m.background) || httpUrl(m.poster)).slice(0, 5);
           offered.set(i, art);
@@ -268,6 +275,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
           }
           body.appendChild(card);
           releases?.track(card, items[index]);
+          stations?.track(card, items[index]);
         });
         painted = true;
         if (focused) firstVisible?.focus();
@@ -294,6 +302,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
       }
       visibility();
       releases?.rendered(i);
+      stations?.rendered(i);
     }
     await advance();
   }
@@ -312,7 +321,7 @@ let releaseFeatured: (() => void) | undefined;
 
 /** One featured item's billboard markup (art layer + scrim + bottom-left content block). */
 function featuredHero(item: MetaItem): string {
-  const name = escapeHtml(item.name ?? "");
+  const name = escapeHtml(catalogueName(item));
   const bg = httpUrl(item.background) || httpUrl(item.poster);
   const logo = httpUrl(item.logo);
   const href = hashFor({ name: "detail", type: item.type, id: item.id });
@@ -546,7 +555,7 @@ export function initSavedPosters(): void {
  *  `progress` fraction (0..1) is given, a thin watched-progress track is drawn under the art (used by
  *  the Continue Watching rail); omitted everywhere else, so other grids are unchanged. */
 export function posterCard(item: MetaItem, progress?: number, current = false, watched = false, resume = false): string {
-  const name = escapeHtml(item.name ?? "");
+  const name = escapeHtml(catalogueName(item));
   const art = httpUrl(item.poster);
   const movie = item.type === "movie" && !isSchedule(item) ? " data-focus-movie" : "";
   const href = hashFor({ name: "detail", type: item.type, id: item.id });
@@ -558,7 +567,7 @@ export function posterCard(item: MetaItem, progress?: number, current = false, w
       ? `<span class="cw-progress" aria-hidden="true"><span style="width:${Math.min(100, Math.round(progress * 100))}%"></span></span>`
       : "";
   return `
-    <a class="poster" ${resume ? `aria-label="Resume ${name}"` : 'role="listitem"'}${movie}${trailerTitle(item) ? " data-trailer-title" : ""}${current ? ' aria-current="true"' : ""} href="${escapeHtml(href)}" title="${name}">
+    <a class="poster" ${resume ? `aria-label="Resume ${name}"` : 'role="listitem"'}${movie}${trailerTitle(item) ? " data-trailer-title" : ""}${current ? ' aria-current="true"' : ""} href="${escapeHtml(href)}" title="${escapeHtml(item.name ?? "")}">
       ${inner}${bar}
       <span class="poster-saved" role="img" aria-label="Saved in Library"${savedHrefs.has(href) ? "" : " hidden"}>${icon("bookmarkFill")}</span>
       <span class="poster-name">${watched ? '<span role="img" aria-label="Watched">✓</span> ' : ""}${name}</span>

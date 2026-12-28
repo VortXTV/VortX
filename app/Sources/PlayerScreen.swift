@@ -12824,8 +12824,8 @@ struct PlayerScreen: View {
         guard let navigation = liveNavigation, navigation.isCurrent, !castOwnsPlayback, watchPartyPanelModel == nil,
               let station = previous ? navigation.steps.previous : navigation.steps.next else { return nil }
         let label = previous
-            ? String(localized: "Previous channel, \(station.name), choose source")
-            : String(localized: "Next channel, \(station.name), choose source")
+            ? String(localized: "Previous channel, \(station.tileName), choose source")
+            : String(localized: "Next channel, \(station.tileName), choose source")
         return PlayerTouchIconButton(icon: previous ? "backward.end.fill" : "forward.end.fill",
                                      label: label) {
             openLiveChannel(station)
@@ -12899,7 +12899,7 @@ struct PlayerScreen: View {
         }
         let hint = Row(label: String(localized: "Choose a channel to see its live sources."), isStatus: true)
         return [hint] + list.choices.map { entry in
-            let name = entry == list.primary ? String(localized: "Return to primary · \(entry.channel.name)") : entry.channel.name
+            let name = entry == list.primary ? String(localized: "Return to primary · \(entry.channel.tileName)") : entry.channel.tileName
             return Row(label: name, detail: entry.detail, wraps: true) { chooseLiveAlternative(entry.id, picker: picker) }
         }
     }
@@ -14707,6 +14707,7 @@ struct PlayerScreen: View {
     }
 
     private var keyboardPresentationAvailable: Bool {
+        playerBrowser?.shuffleRequest == nil &&
         seasonSubtitles.review == nil && readingPanel == nil && !playbackExited && !showPlaybackProblem && !showExternalChooser && !showShare && !showWatchParty &&
         sceneCareEditor == nil && grabbedFrame == nil && !externalLinkDead && !subtitleLoadFailed
     }
@@ -17756,7 +17757,8 @@ struct PlayerScreen: View {
         guard var menu = PlayerBrowseMenu(meta: meta, rows: rows, current: current,
             viewer: playbackMutationTarget, account: account, episodeGeneration: episodeSwitchGeneration,
             sourceGeneration: sourceSwitchGeneration, remote: false,
-            canOpenTitles: choosePlayerTitle != nil && playbackQueueToken == nil) else { return false }
+            canOpenTitles: choosePlayerTitle != nil && playbackQueueToken == nil,
+            canShuffle: allowsWholeEpisodeChoices) else { return false }
         if refreshing, let previous = playerBrowser, !menu.restoreSelection(from: previous) { return false }
         if !refreshing { recordPanelOpening(.episodes) }
         hideTask?.cancel(); hideTask = nil

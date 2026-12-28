@@ -41,6 +41,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.ui.components.Chip
+import com.vortx.android.ui.components.GuideSettingsEntry
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXIcons
@@ -342,6 +343,8 @@ private fun PlaylistSettings(viewer: AddonViewer?, onBack: () -> Unit, modifier:
                     "Remove the playlist here in Main to request revocation.",
                 style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
             )
+
+            viewer?.let { GuideSettingsEntry(it) }
 
             if (playlists.isNotEmpty()) {
                 InstalledSection(

@@ -171,13 +171,15 @@ private func metahubLogo(for id: String) -> String? {
 }
 
 extension CoreMeta {
-    var focusedHero: FocusedHero {
+    var focusedHero: FocusedHero { stationHero(title: name) }
+
+    func stationHero(title: String) -> FocusedHero {
         var parts: [String] = []
         if let releaseInfo, !releaseInfo.isEmpty { parts.append(releaseInfo) }
         if let imdbRating, !imdbRating.isEmpty { parts.append("★ \(imdbRating)") }
         parts.append(type.capitalized)
         let genreLine = (genres?.isEmpty == false) ? genres!.prefix(3).joined(separator: " · ") : nil
-        return FocusedHero(id: id, type: type, title: name,
+        return FocusedHero(id: id, type: type, title: title,
                            backdrop: background ?? metahubBackground(for: id) ?? poster,
                            metaLine: parts.joined(separator: "  ·  "), overview: description,
                            genreLine: genreLine, logo: logo ?? metahubLogo(for: id),

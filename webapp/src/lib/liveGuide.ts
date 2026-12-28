@@ -66,6 +66,8 @@ export interface LiveGuideProgramme {
   overview?: string;
   estimatedEnd?: boolean;
   ambiguousStart?: boolean;
+  /** A complete repeated provider record. Keep the raw slot for permission checks. */
+  repeated?: true;
   event?: boolean;
   /** An empty list means incomplete or conflicting provider fields. Never fill it from the title. */
   teams?: string[];
@@ -179,7 +181,7 @@ const bulletin = /\b(?:news|headlines|bulletin|noticias|notizie|nachrichten|actu
 
 // Explicit news categories veto the station or another positive tag, in either order.
 // With no evidence on a programme, the station may supply its category.
-function eventTag(row: object, ...labels: unknown[]): boolean | undefined {
+export function eventTag(row: object, ...labels: unknown[]): boolean | undefined {
   const data = row as Record<string, unknown>;
   let match: boolean | undefined;
   for (const field of [data.category, data.categories, data.genre, data.genres, data["group-title"], data.type, ...labels]) {
@@ -272,7 +274,7 @@ interface GuideGroup {
   hasSchedule?: (item: MetaItem) => boolean;
 }
 
-function groupNames(item: MetaItem, fallback?: string): string[] {
+export function liveGroupNames(item: MetaItem, fallback?: string): string[] {
   const data = item as unknown as Record<string, unknown>;
   for (const field of [data["group-title"], data.group, data.groups, data.category, data.categories,
     data.genre, item.genres, fallback]) {
@@ -307,7 +309,7 @@ export function channelsFrom(groups: GuideGroup[], existing: readonly LiveGuideC
         return typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 9999 ? [n] : [];
       });
       const earlier = seen.get(key);
-      const labels = groupNames(item, group.groupName);
+      const labels = liveGroupNames(item, group.groupName);
       const presentation = { name: item.name ?? "", logo: item.logo ?? item.poster, eventChannel };
       if (earlier) {
         for (const label of labels) {
@@ -379,6 +381,7 @@ export function programmes(videos: Video[] | undefined, station?: LiveGuideChann
     slots.set(second, (slots.get(second) ?? 0) + 1);
   }
   let next = 0;
+  const records = new Set<string>();
   return dated.map(({ video, start }, index) => {
     // The cursor only advances, even when a provider repeats a start many times.
     while (next < dated.length && dated[next].start <= start) next++;
@@ -404,6 +407,11 @@ export function programmes(videos: Video[] | undefined, station?: LiveGuideChann
     const matchup = sides.length === 2 && sides.every(side => /\p{L}/u.test(side));
     const event = eventTag(video, title, league) ?? (pair || league || matchup ? true : undefined);
     const id = text(video.id);
+    // Equal times and labels alone cannot prove two broadcasts are a single programme.
+    const exact = id && id === video.id && id !== station?.id && id.toLowerCase() !== "null" && title &&
+      slots.get(Math.round(start / 1000))! > 1 ? JSON.stringify(video) : undefined;
+    const repeated = exact && records.has(exact);
+    if (exact) records.add(exact);
     const occurrence = station?.stationKey && station.id && station.addonBase && id && id === video.id &&
       id !== station.id && id.toLowerCase() !== "null" && title && !/^(programme|null)$/i.test(title) &&
       ids.get(id) === 1 && slots.get(Math.round(start / 1000)) === 1 &&
@@ -427,6 +435,7 @@ export function programmes(videos: Video[] | undefined, station?: LiveGuideChann
       ...(next === dated.length ? { estimatedEnd: true } : {}),
       ...(slots.get(Math.round(start / 1000)) !== 1 ? { ambiguousStart: true } : {}),
       ...(occurrence ? { occurrence } : {}),
+      ...(repeated ? { repeated: true as const } : {}),
       start,
       end: dated[next]?.start ?? start + DEFAULT_PROGRAMME_MS,
       ...(overview ? { overview } : {}),
@@ -548,7 +557,7 @@ const numberLimit = 9999;
 /** Build both directions once per full listing. Disputed numbers never select the first claimant.
  * Inactive reservations never become playback targets. Reclaim them only when the keypad is full. */
 function numberLineup<T extends NumberedStation>(channels: readonly T[], previous = new Map<string, number>(),
-  favourites: readonly string[] = []) {
+  favourites: readonly string[] = [], shortcuts: ReadonlyMap<string, number> = new Map()) {
   const rows = new Map<string, T>();
   const claims = new Map<number, string>();
   const disputed = new Set<number>();
@@ -566,9 +575,19 @@ function numberLineup<T extends NumberedStation>(channels: readonly T[], previou
       claims.set(n, key);
     }
   }
+  // An explicit local shortcut outranks an automatic reservation. A late provider
+  // claim on the same number makes that key unusable until the conflict is solved.
+  const local = new Map<string, number>();
+  for (const [key, n] of shortcuts) {
+    if (!stationDigest.test(key) || !Number.isInteger(n) || n < 1 || n > numberLimit) continue;
+    if (claims.has(n) && claims.get(n) !== key) disputed.add(n);
+    claims.set(n, key);
+    if (rows.has(key)) local.set(key, n);
+  }
   const reserved = new Map<string, number>();
   const used = new Set(claims.keys());
-  for (const [n, key] of claims) if (!disputed.has(n)) reserved.set(key, n);
+  for (const [n, key] of claims) if (!disputed.has(n) && rows.has(key)) reserved.set(key, n);
+  for (const [key, n] of local) if (!disputed.has(n)) reserved.set(key, n);
   function keep(key: string) {
     const n = previous.get(key);
     if (n !== undefined && !used.has(n) && !reserved.has(key)) {
@@ -694,7 +713,9 @@ export const LiveReminderPolicy = {
       Math.round(r.start / 1000) === Math.round(row.start / 1000));
     if (sameTime.length > 1) return;
     const key = sameTime[0]?.channelKey ?? channel.stationKey;
-    const candidate = { channelKey: key, channelName: channel.name, title: row.title, start: row.start, end: row.end,
+    // The profile-wide reminder outlives a private station edit. Resolve its
+    // label from the current eligible listing only, never from the saved entry.
+    const candidate = { channelKey: key, channelName: "", title: row.title, start: row.start, end: row.end,
       ...(key === channel.stationKey && row.occurrence ? { event: row.occurrence.event } : {}) };
     return LiveReminderPolicy.slot(candidate, list) === "ambiguous" ? undefined : candidate;
   },
@@ -764,7 +785,7 @@ export const LiveReminderPolicy = {
   /** Stored with whole seconds and the same field names as Apple and Android. */
   encode(list: readonly LiveReminder[]): string {
     return JSON.stringify(list.map((r) => ({
-      channel: r.channelKey, channelName: r.channelName, title: r.title,
+      channel: r.channelKey, channelName: stationDigest.test(r.channelKey) ? "" : r.channelName, title: r.title,
       ...(r.event ? { event: r.event } : {}),
       start: Math.round(r.start / 1000), end: Math.round(r.end / 1000),
     })));
@@ -1092,8 +1113,15 @@ export class LivePrefs {
     this.recents = this.readList(LIVE_RECENTS_KEY);
     this.reminderSnapshot = this.read(LIVE_REMINDERS_KEY);
     const stored = LiveReminderPolicy.decode(this.reminderSnapshot);
+    // Discard names written by an earlier station editor without losing the
+    // airing or letting a later reconciliation write the private label back.
+    let cleared = false;
+    for (const row of stored) if (row.channelName && stationDigest.test(row.channelKey)) {
+      row.channelName = "";
+      cleared = true;
+    }
     this.reminders = LiveReminderPolicy.pruned(stored, now);
-    if (this.reminders.length !== stored.length) {
+    if (cleared || this.reminders.length !== stored.length) {
       this.write(LIVE_REMINDERS_KEY, this.reminders.length ? LiveReminderPolicy.encode(this.reminders) : null);
     }
   }

@@ -1425,7 +1425,8 @@ struct TVPlayerView: View {
             // repeats and callbacks instead of leaving its exclusive UIKit focus lock above the panel.
             // Let the system focus the context menu and its undo alert as well.
             if !showWatchParty && !showPlaybackProblem, !playerEditorPresented,
-               playerBrowser?.recommendationMenuTarget == nil, playerBrowser?.recommendationNotice == nil {
+               playerBrowser?.recommendationMenuTarget == nil, playerBrowser?.recommendationNotice == nil,
+               playerBrowser?.shuffleRequest == nil {
             RemoteCatcher(
                 onPress: { handleRemotePress($0) },
                 onRecommendationSelect: handleRecommendationSelect,
@@ -5823,7 +5824,7 @@ struct TVPlayerView: View {
         }
         let hint = OptionRow(label: String(localized: "Choose a channel to see its live sources."), isStatus: true, isEnabled: false)
         return [hint] + list.choices.map { entry in
-            let name = entry == list.primary ? String(localized: "Return to primary · \(entry.channel.name)") : entry.channel.name
+            let name = entry == list.primary ? String(localized: "Return to primary · \(entry.channel.tileName)") : entry.channel.tileName
             return OptionRow(accessibilityID: "live.alternative.\(entry.id)", label: name, detail: entry.detail) {
                 chooseLiveAlternative(entry.id, picker: picker)
             }
@@ -6010,10 +6011,10 @@ struct TVPlayerView: View {
            navigation.steps.previous != nil || navigation.steps.next != nil {
             rows.append(OptionRow(label: String(localized: "Live TV · Choose source"), isHeader: true))
             if let previous = navigation.steps.previous {
-                rows.append(OptionRow(label: String(localized: "Previous channel"), detail: previous.name) { openLiveChannel(previous) })
+                rows.append(OptionRow(label: String(localized: "Previous channel"), detail: previous.tileName) { openLiveChannel(previous) })
             }
             if let next = navigation.steps.next {
-                rows.append(OptionRow(label: String(localized: "Next channel"), detail: next.name) { openLiveChannel(next) })
+                rows.append(OptionRow(label: String(localized: "Next channel"), detail: next.tileName) { openLiveChannel(next) })
             }
         }
         if !isTrailer, privatePlayback == nil {
@@ -7720,7 +7721,8 @@ struct TVPlayerView: View {
         guard var menu = PlayerBrowseMenu(meta: meta, rows: rows, current: current,
             viewer: playbackMutationTarget, account: account, episodeGeneration: episodeSwitchGeneration,
             sourceGeneration: sourceSwitchGeneration, remote: true,
-            canOpenTitles: choosePlayerTitle != nil && playbackQueueToken == nil) else { return false }
+            canOpenTitles: choosePlayerTitle != nil && playbackQueueToken == nil,
+            canShuffle: allowsWholeEpisodeChoices) else { return false }
         if refreshing, let previous = playerBrowser, !menu.restoreSelection(from: previous) { return false }
         if !refreshing {
             panelHistory.show(.episodes, from: showOptions ? panelKind : nil, invoking: invokingPanelRow, owner: panelOwner)

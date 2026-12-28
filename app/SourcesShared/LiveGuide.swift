@@ -20,12 +20,15 @@ struct LiveGuideChannel: Identifiable, Hashable, Sendable, CustomStringConvertib
     let stationKey: String
     fileprivate(set) var legacyKey: String?
     fileprivate(set) var providerNumbers: Set<Int>
+    // Display-only overrides. The raw name still supplies category evidence.
+    var localName: String?
+    var localNumber: Int?
 
     // The station key covers provider, type and channel ID. Preview actions also depend on the
     // current listing and whether its old provider-free key still identifies a unique channel.
     var presentationID: String {
         let claims = providerNumbers.sorted().map { String($0) }.joined(separator: ",")
-        let fields: [String?] = [stationKey, name, logo, legacyKey, claims]
+        let fields: [String?] = [stationKey, name, logo, legacyKey, claims, localName, localNumber.map(String.init)]
         return Self.digest(fields.map { value in
             value.map { "\($0.utf16.count):\($0)" } ?? "-"
         }.joined())
@@ -54,6 +57,10 @@ struct LiveGuideChannel: Identifiable, Hashable, Sendable, CustomStringConvertib
 
     /// Mixed Live rails also carry sports, events and on-demand titles.
     var isLinearStation: Bool {
+        Self.isLinearType(type)
+    }
+
+    static func isLinearType(_ type: String) -> Bool {
         ["tv", "channel", "channels", "linear", "iptv", "live"].contains(type.lowercased())
     }
 
@@ -62,7 +69,14 @@ struct LiveGuideChannel: Identifiable, Hashable, Sendable, CustomStringConvertib
         ["event", "events", "sport", "sports"].contains(type.lowercased())
     }
 
-    var guideName: String { LiveAgendaCaption.safe(name, event: isEventListing) }
+    var guideName: String { LiveAgendaCaption.safe(localName ?? name, event: isEventListing) }
+    var tileName: String { localNumber.map { "\($0) · \(guideName)" } ?? guideName }
+
+    func matchesLabel(_ text: String) -> Bool {
+        guideName.localizedStandardContains(text) ||
+            (localName != nil && LiveAgendaCaption.safe(name, event: isEventListing).localizedStandardContains(text)) ||
+            localNumber.map { String($0) == text } == true
+    }
 
     static func digest(_ value: String) -> String {
         let hex = Array("0123456789abcdef".utf8)
@@ -99,6 +113,8 @@ struct LiveGuideProgramme: Identifiable, Equatable, Sendable {
     // nil denotes absent team metadata. An empty list denotes conflicting or partial names.
     var teams: [String]?
     var league: String?
+    // Present only for tied, fully compared provider records. Never use this for actions.
+    var repeatedCell: String?
 
     /// This grants only the normal live source picker. An archive cannot be inferred from a listing.
     func canChooseLive(on channel: LiveGuideChannel, in rows: [Self], now: Date) -> Bool {
@@ -183,8 +199,22 @@ struct LiveGuideTimeline {
     func marker(at now: Date, locale: Locale = .autoupdatingCurrent,
                 timeZone: TimeZone = .autoupdatingCurrent) -> Marker? {
         guard window.lowerBound <= now, now < window.upperBound else { return nil }
-        let style = Date.FormatStyle(date: .omitted, time: .shortened, locale: locale, timeZone: timeZone)
-        return Marker(minutes: now.timeIntervalSince(window.lowerBound) / 60, label: now.formatted(style))
+        return Marker(minutes: now.timeIntervalSince(window.lowerBound) / 60,
+                      label: Self.label(now, locale: locale, timeZone: timeZone))
+    }
+
+    /// During a fall-back interval the clock alone cannot identify a programme.
+    static func label(_ date: Date, withDate: Bool = false, locale: Locale = .autoupdatingCurrent,
+                      timeZone: TimeZone = .autoupdatingCurrent) -> String {
+        let style = Date.FormatStyle(date: withDate ? .abbreviated : .omitted, time: .shortened,
+                                     locale: locale, timeZone: timeZone)
+        let text = date.formatted(style)
+        guard let change = timeZone.nextDaylightSavingTimeTransition(after: date.addingTimeInterval(-86400)) else { return text }
+        let overlap = TimeInterval(timeZone.secondsFromGMT(for: change.addingTimeInterval(-1)) - timeZone.secondsFromGMT(for: change))
+        let distance = date.timeIntervalSince(change)
+        guard overlap > 0, distance >= -overlap, distance < overlap else { return text }
+        let offset = timeZone.secondsFromGMT(for: date)
+        return text + String(format: " UTC%@%02d:%02d", offset < 0 ? "−" : "+", abs(offset) / 3600, abs(offset) / 60 % 60)
     }
 
     mutating func resize(hours: Double, now: Date) {
@@ -263,8 +293,9 @@ struct LiveGuideDiscovery {
     private(set) var current: [Hit] = []
     private(set) var upcoming: [Hit] = []
     private(set) var startOnly: [Hit] = []
+    private(set) var past: [Hit] = []
     private(set) var stations: [LiveGuideChannel] = []
-    var isEmpty: Bool { current.isEmpty && upcoming.isEmpty && startOnly.isEmpty && stations.isEmpty }
+    var isEmpty: Bool { current.isEmpty && upcoming.isEmpty && startOnly.isEmpty && past.isEmpty && stations.isEmpty }
 
     // Whole words only. A bulletin mentioning a match is still a bulletin. Descriptions and
     // provider addresses are deliberately excluded, even when a search query matches them.
@@ -303,30 +334,32 @@ struct LiveGuideDiscovery {
     }
 
     init(channels: [LiveGuideChannel], events: [String: Kind], schedules: [LiveGuideChannel: LiveGuideModel.Schedule],
-         sportsOnly: Bool, query: String, now: Date, disabled: Set<String> = []) {
+         sportsOnly: Bool, query: String, now: Date, disabled: Set<String> = [], includePast: Bool = false) {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         func matches(_ name: String) -> Bool {
             text.isEmpty || name.range(of: text, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
                                        locale: .current) != nil
         }
         for channel in channels where channel.isLinearStation || channel.isEventListing {
-            let stationMatch = text.isEmpty || matches(channel.guideName)
+            let stationMatch = text.isEmpty || matches(channel.guideName) || channel.matchesLabel(text)
             let station = sportsOnly ? (events[channel.stationKey] ?? .other)
                 .combining(Self.kind(channel.name, category: true)) : .other
             let includeStation = !sportsOnly || (station != .bulletin && (station == .event || channel.isEventListing))
             if stationMatch && includeStation { stations.append(channel) }
             guard !disabled.contains(channel.stationKey), case let .loaded(rows) = schedules[channel] else { continue }
-            for (index, row) in rows.enumerated() where row.validRange && row.end > now && row.kind != .untitled {
+            for (index, row) in rows.enumerated() where row.validRange && (includePast || row.end > now) && row.kind != .untitled {
                 if sportsOnly && (row.kind == .bulletin || (!includeStation && row.kind != .event)) { continue }
                 guard stationMatch || matches(row.guideTitle(on: channel, category: events[channel.stationKey])) else { continue }
                 let hit = Hit(channel: channel, programme: row, index: index)
-                if row.start > now { upcoming.append(hit) }
+                if row.end <= now { past.append(hit) }
+                else if row.start > now { upcoming.append(hit) }
                 else if row.estimatedEnd { startOnly.append(hit) }
                 else { current.append(hit) }
             }
         }
         // Swift's stable sort preserves the guide's channel order and provider order for ties.
         upcoming.sort { $0.programme.start < $1.programme.start }
+        past.sort { $0.programme.start > $1.programme.start }
     }
 }
 
@@ -394,6 +427,7 @@ enum LiveGuidePolicy {
         var homeTeam: Names?
         var awayTeam: Names?
         var teams: Names?
+        var repeatedCell: String?
 
         var conflictingCompetition: Bool {
             if league != nil && league?.single == nil { return true }
@@ -469,7 +503,8 @@ enum LiveGuidePolicy {
                                       attribution: attribution, estimatedEnd: next == dated.count,
                                       validRange: validRange, kind: video.kind(for: title),
                                       teams: video.participants,
-                                      league: video.conflictingCompetition ? nil : (video.league?.single ?? video.competition?.single))
+                                      league: video.conflictingCompetition ? nil : (video.league?.single ?? video.competition?.single),
+                                      repeatedCell: video.repeatedCell)
         }
     }
 
@@ -509,6 +544,12 @@ enum LiveGuidePolicy {
             guard width >= minimumCellWidth else { return nil }
             return LiveGuideCell(programme: programme, x: x, width: width)
         }
+    }
+
+    /// The time strip has one focus target per visible interval. Its chooser also
+    /// retains fully covered and narrow alternatives, in provider order.
+    static func overlapping(_ selected: LiveGuideProgramme, in rows: [LiveGuideProgramme]) -> [LiveGuideProgramme] {
+        rows.filter { $0.validRange && $0.start < selected.end && $0.end > selected.start }
     }
 
     /// A row's layout left to right: empty time as spacer widths, programmes as cells, so a focus engine sees
@@ -722,6 +763,8 @@ final class LiveGuideModel: ObservableObject {
     @Published private(set) var schedules: [LiveGuideChannel: Schedule] = [:] {
         didSet { scheduleRevision &+= 1 }
     }
+    // An all-past response can populate earlier pages, never the live cache or reminders.
+    private(set) var pastListings: [LiveGuideChannel: [LiveGuideProgramme]] = [:]
     private var attempts: [LiveGuideChannel: (at: Date, failed: Bool)] = [:]
     private var pending: [LiveGuideChannel: UUID] = [:]
     private var queue: [LiveGuideChannel] = []
@@ -809,6 +852,7 @@ final class LiveGuideModel: ObservableObject {
             queue.removeAll { $0 == channel }
         }
         attempts[channel] = nil
+        pastListings[channel] = nil
         schedules[channel] = nil
     }
 
@@ -824,6 +868,7 @@ final class LiveGuideModel: ObservableObject {
     private func retire() {
         suspendReads()
         attempts.removeAll()
+        pastListings.removeAll()
         schedules.removeAll()
     }
 
@@ -842,6 +887,7 @@ final class LiveGuideModel: ObservableObject {
                 guard self.current() else { self.retire(); return }
                 guard self.listed(channel), self.enabled(channel) else { self.discard(channel); return }
                 self.pending[channel] = nil
+                self.pastListings[channel] = nil
                 if response == .disabled {
                     self.attempts[channel] = nil
                     self.schedules[channel] = .disabled
@@ -850,6 +896,10 @@ final class LiveGuideModel: ObservableObject {
                 }
                 let finished = self.clock()
                 let result: Schedule = response.hasRemaining(at: finished) ? response : .unavailable
+                if result == .unavailable, case let .loaded(rows) = response,
+                   !rows.contains(where: { $0.end > finished }) {
+                    self.pastListings[channel] = rows.suffix(512).map(\.displayOnly)
+                }
                 self.attempts[channel] = (finished, result == .unavailable)
                 // A timeout changes the retry deadline, never the end of an on-air programme.
                 self.schedules[channel] = result == .unavailable
@@ -903,9 +953,27 @@ final class LiveGuideModel: ObservableObject {
             && envelope.meta.id == channel.id && envelope.meta.type == channel.type
         if envelope.meta.disabled { return exact ? .disabled : .unavailable }
         guard let videos = envelope.meta.videos else { return .unavailable }
-        let rows = videos.compactMap(\.video)
+        var rows = videos.compactMap(\.video)
         // A missing identity, redirect or undecodable row can hide a conflicting occurrence.
         let attributed = exact && rows.count == videos.count
+        // Compare the complete source objects only when the provider repeats an ID.
+        // Keep every input when attribution or the original metadata cannot be proven.
+        if attributed, rows.count <= 8192, data.count <= 4_194_304 {
+            var seen = Set<String>(), tied = Set<String>()
+            for row in rows {
+                if let id = row.id, !id.isEmpty, id != channel.id, id.lowercased() != "null",
+                   id == id.trimmingCharacters(in: .whitespacesAndNewlines), !seen.insert(id).inserted { tied.insert(id) }
+            }
+            if !tied.isEmpty, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let meta = object["meta"] as? [String: Any], let raw = meta["videos"] as? [[String: Any]],
+               raw.count == rows.count {
+                for i in rows.indices where rows[i].id.map(tied.contains) == true {
+                    if let value = try? JSONSerialization.data(withJSONObject: raw[i], options: [.sortedKeys]) {
+                        rows[i].repeatedCell = LiveGuideChannel.digest(String(decoding: value, as: UTF8.self))
+                    }
+                }
+            }
+        }
         let programmes = LiveGuidePolicy.programmes(from: rows, station: attributed ? channel : nil)
         return programmes.isEmpty ? .unavailable : .loaded(attributed ? programmes : programmes.map(\.displayOnly))
     }

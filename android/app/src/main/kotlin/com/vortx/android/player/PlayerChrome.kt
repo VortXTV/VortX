@@ -175,6 +175,7 @@ import com.vortx.android.integrations.ResumeDecision
 import com.vortx.android.integrations.TraktAuth
 import com.vortx.android.ui.components.EpisodeFinderDialog
 import com.vortx.android.ui.components.EpisodeNavigation
+import com.vortx.android.ui.components.EpisodeOrder
 import com.vortx.android.ui.components.admits
 import com.vortx.android.ui.components.rememberEpisodeVisit
 import com.vortx.android.ui.components.personalViewer
@@ -1003,17 +1004,26 @@ internal fun PlayerChrome(
                 val path = remember(playable, episodeChoices) { Any() }
                 val season = playable.mediaRef?.season ?: -1
                 val visit = rememberEpisodeVisit(path, playable.title, season)
-                val navigation = remember(visit, episodeChoices) {
+                val shown = (browseHost?.vm?.meta?.collectAsState()?.value as? com.vortx.android.ui.UiState.Success)?.data
+                val watched = shown?.takeIf { browseHost.current() }?.watchedVideoIds.orEmpty()
+                val navigation = remember(visit, episodeChoices, watched) {
                     EpisodeNavigation(episodeChoices.map { it.episode }, season,
-                        protect = HomeDiscoverPreferences(context).spoilerSafe,
+                        protect = HomeDiscoverPreferences(context).spoilerSafe, watched = watched,
                         revealed = setOfNotNull(episodeChoices.singleOrNull { it.selected }?.episode?.id))
                 }
                 var finding by remember(visit) { mutableStateOf(false) }
                 var target by remember(visit) { mutableStateOf<EpisodeMenuTarget?>(null) }
+                var order by remember(visit) { mutableStateOf(EpisodeOrder.ASCENDING) }
+                val orderedChoices = remember(navigation, order) {
+                    val choices = episodeChoices.associateBy { it.episode }
+                    navigation.ordered(order).map(choices::getValue)
+                }
                 val hidden = stringResource(R.string.episode_find_hidden)
                 if (finding) EpisodeFinderDialog(navigation, isTvPlayer, onJump = { episode ->
                     if (visit.admits(path, playable.title, season)) target = EpisodeMenuTarget(episode.id)
-                }, dismiss = { finding = false })
+                }, dismiss = { finding = false }, order = order, onOrder = {
+                    if (visit.admits(path, playable.title, season)) order = it
+                })
                 ControlSelectionSheet(
                     title = stringResource(R.string.player_episodes),
                     options = buildList {
@@ -1033,7 +1043,7 @@ internal fun PlayerChrome(
                                 dismissOnPick = false, onPick = { if (visit.admits(path, playable.title, season)) finding = true }))
                         }
                     },
-                    episodeMenu = EpisodeMenu(episodeChoices, target) { choice ->
+                    episodeMenu = EpisodeMenu(orderedChoices, target) { choice ->
                         val visible = navigation.visible(choice.episode)
                         SheetOption(
                             label = if (visible) stringResource(R.string.player_episode_label,

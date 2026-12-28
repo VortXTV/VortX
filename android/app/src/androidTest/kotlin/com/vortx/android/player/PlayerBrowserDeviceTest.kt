@@ -19,6 +19,7 @@ import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.ui.episodes.EpisodeChoiceSnapshot
 import com.vortx.android.ui.theme.LocalReducedMotion
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.*
@@ -55,6 +56,7 @@ class PlayerBrowserDeviceTest {
         order: PlayerSavedOrder? = null,
         landscape: Boolean = false,
         reducedMotion: Boolean = false,
+        filters: EpisodeChoiceSnapshot? = null,
         episodeAccess: () -> Any? = { ProfileStore.shared.preparedPlaybackChanges.value },
     ) {
         val detail = if (movie) show.copy(type = MediaType.MOVIE, videos = emptyList()) else show
@@ -65,7 +67,7 @@ class PlayerBrowserDeviceTest {
                     detail, if (movie) PlayerBrowseIndex(emptyList(), null, 0) else episodes, extras, emptyMap(),
                     null, true, tv, Color.Yellow, { admitted }, { played = it.id }, { opened = it.id },
                     { closing = true; showing = false }, order, landscape = landscape,
-                    episodeAccess = episodeAccess,
+                    episodeAccess = episodeAccess, filters = filters,
                 )
             }
         }
@@ -156,6 +158,34 @@ class PlayerBrowserDeviceTest {
         assertNull(played)
         press(Key.DirectionUp)
         compose.runOnIdle { assertTrue(closing); assertNull(played) }
+    }
+
+    @Test fun aMissingViewerBookKeepsSearchAndSortingButDisablesShuffle() {
+        mount()
+        compose.onNodeWithText("Find episode").performClick()
+        compose.onNode(hasSetTextAction()).assertExists()
+        compose.onNodeWithText("Shuffle").assertDoesNotExist()
+        compose.onNodeWithText("First to last").assertExists()
+    }
+
+    @Test fun sortingAndShufflingInTheDrawerRequireASeparateEpisodePress() {
+        mount(filters = EpisodeChoiceSnapshot(null, true) { admitted })
+        compose.onNodeWithText("Find episode").performClick()
+        compose.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText("Shuffle")))
+            .performScrollToNode(hasText("Last to first"))
+        compose.onNodeWithText("Last to first").performClick()
+        compose.waitUntil(5000) {
+            compose.onAllNodesWithText("S2 E10 · Preview hidden").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("S2 E10 · Preview hidden").assertIsDisplayed()
+        compose.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText("Last to first")))
+            .performScrollToIndex(0)
+        compose.onNodeWithText("Shuffle").performClick()
+        compose.onNode(hasText("Season 2") and hasAnySibling(hasText("Whole show"))).performScrollTo().performClick()
+        compose.onNodeWithText("Pick").performScrollTo().performClick()
+        compose.onNodeWithText("Go to episode").performScrollTo().performClick()
+        compose.onNode(hasSetTextAction()).assertDoesNotExist()
+        compose.runOnIdle { assertNull(played); assertFalse(closing) }
     }
 
     @Test fun finderJumpsWithoutPlayingOrExposingHiddenTextOnTouch() {

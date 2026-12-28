@@ -421,6 +421,49 @@ test("discard conflicting parent, type, video, special and schedule flags before
   }
 });
 
+test("series shuffle respects real watches, hidden and skipped labels, TV Back and viewer isolation", async () => {
+  const { episodeChoices } = await import("./episodeChoices.ts");
+  const read = () => episodeChoices(profiles.activeProfile());
+  const four = episode(1, 4), inventory = [one, two, three, four];
+  const labels = () => read().series(item.id, inventory, new WeakSet(), new Set());
+  const shuffle = name => find('[data-shuffle="' + name + '"]');
+  initTvPlatform();
+  try {
+    await show(inventory);
+    ask(one);
+    confirm().click(); await tick();
+    assert.equal(labels().mark(two, "filler"), true);
+    assert.equal(labels().mark(three, "recap"), true);
+    assert.equal(labels().toggle("filler", "hide"), true);
+    assert.equal(labels().toggle("recap", "skip"), true);
+    await show(inventory);
+    assert.ok(shuffle("toggle"));
+    find('[data-episode-order="unwatched"]').click();
+    assert.equal(find(".episode").dataset.videoId, three.id);
+    for (const keyCode of [461, 10009]) {
+      shuffle("toggle").click();
+      assert.match(shuffle("open").textContent, /S1 E4/);
+      const back = keydown("Unidentified", { keyCode });
+      shuffle("open").dispatchEvent(back);
+      assert.equal(back.defaultPrevented, true);
+      assert.equal(document.activeElement, shuffle("toggle"));
+      assert.equal(shuffle("toggle").getAttribute("aria-expanded"), "false");
+    }
+    shuffle("toggle").click();
+    const stale = shuffle("open");
+    local.setItem("vortx.web.activeProfile.v1", "kid");
+    stale.click();
+    assert.equal(lookups, 0);
+    await show(inventory);
+    assert.equal(shuffle("toggle"), null);
+    assert.equal(lookups, 0);
+    assert.equal(pushes, 0);
+  } finally {
+    local.setItem("vortx.web.activeProfile.v1", "one");
+    read()?.reset();
+  }
+});
+
 test("native resets, off-rail resumes and watched aliases veto a mark, and replacement credentials cancel it", async () => {
   const fixture = JSON.parse(readFileSync(new URL("./fixtures/native-sync-carrier.json", import.meta.url), "utf8"));
   const doc = structuredClone(fixture.cases[0].document), native = doc.nativeSync;

@@ -49,7 +49,9 @@ shared=(
   app/SourcesShared/JSProviders/{JSProviderURLPolicy,PinnedHTTPClient,CommunityStreamGateway}.swift
   app/Sources/Player/StreamRequestHeaderPolicy.swift app/SourcesShared/ThemeFileJSON.swift
   app/SourcesShared/LiveMultiview{Direct,Media,Playback,Player,Session,Grid,View}.swift
+  app/SourcesShared/LiveGuideEditing.swift app/SourcesShared/LiveGuideSettings.swift
   app/SourcesShared/LiveTVPreferences.swift app/SourcesShared/LiveTVControls.swift app/SourcesShared/LiveChannelManagement.swift
+  app/SourcesShared/LiveStationGroupEditor.swift
 )
 check() {
   local sdk=$1 target=$2
@@ -267,6 +269,15 @@ check(grid.includes('LiveGuideChannel.disabledSchedules(') && grid.includes('mod
       grid.includes('live.declineSchedule(') && controls.includes('LiveReminderPolicy.allowed(') &&
       banner.includes('access.allowsReminder(reminder)'),
       'catalogue and provider schedule opt-outs retire programme UI and reminders while preserving the channel');
+const guideEditor = read('app/SourcesShared/LiveGuideSettings.swift');
+check(grid.includes('LiveGuideSettingsButton(') && read('app/SourcesShared/IPTVSettingsView.swift').includes('LiveGuideSettingsButton(') &&
+      grid.includes('projection.schedule(') && grid.includes('projection.logo(') && grid.includes('matches.past') &&
+      grid.includes('LiveGuideOverlapList(') && grid.includes('overlapRows.contains(row)') &&
+      grid.includes('projection.discoverySchedules(') && grid.includes('display.events = events') &&
+      guideEditor.includes('.fileImporter(') && guideEditor.includes('.onExitCommand') && guideEditor.includes('.focused(') &&
+      guideEditor.includes('access.allowsAlternatives') && guideEditor.includes('RecommendationFeedback.shared.viewer') &&
+      guideEditor.includes('saveGuide(') && !/URLSession|loadStreams|beginPlayback|AsyncImage/.test(guideEditor),
+      'guide and playlist settings share the viewer-guarded local editor, remote back path and corrected display rows');
 const management = read('app/SourcesShared/LiveChannelManagement.swift');
 for (const file of ['app/SourcesTV/LiveView.swift', 'app/SourcesiOS/iOSLiveView.swift']) {
   const page = read(file);
@@ -281,6 +292,11 @@ check(management.includes('request.access.canBrowseGuide') && management.include
 check(grid.includes('catalogue?.visible') && navigation.includes('catalogue?.visible') &&
       controls.includes('catalogue.allowsReminder(reminder.channelKey)') && controls.includes('catalogue?.visible.byKey'),
       'guide, channel actions, reminder banners and player steps honour the same visible board');
+check(grid.includes('.onValueChange(of: catalogue) { _ in refreshNumbers()') &&
+      /private func refreshNumbers\(\) \{\s+numberEntry.cancel\(\)/.test(grid) &&
+      grid.includes('open: openNumber') && grid.includes('let generation = numberedCatalogue') &&
+      grid.includes('LiveStationAccess().catalogue?.id == generation'),
+      'changing a hidden number cancels typed digits and retires delayed shortcuts');
 const programmePlayer = read('app/SourcesShared/LiveProgrammePlayback.swift');
 check(programmePlayer.includes('!meta.scheduleDisabled') &&
       programmePlayer.includes('allowsSchedule(navigation.steps.current)'),

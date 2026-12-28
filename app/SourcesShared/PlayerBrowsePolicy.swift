@@ -82,6 +82,7 @@ struct PlayerBrowsePolicy {
     }
 
     private let ordered: [Episode]
+    private let originalIndex: [String: Int]
     private(set) var episodes: [Episode]
     private let sectionsBySeason: [Int: [EpisodeNavigator.Section]]
     private(set) var navigation = EpisodeNavigator()
@@ -98,15 +99,49 @@ struct PlayerBrowsePolicy {
     private(set) var episodeStart: Int?
     private(set) var seasonJump = 0
     private(set) var activeSeason: Int?
-    private let starts: [Int: Int]
     private let seasonStills: [Int: String]
     private var titlePositions: [Row: Int] = [:]
     private let watched: Set<String>
+    /// Imported completion marks can order rows, never grant access to a concealed preview.
+    private let watchedForOrder: Set<String>
     private let protect: Bool
+    private(set) var ratings = [Int: [Int: Double]]()
+    private var rankedSeasons = Set<Int>()
 
-    init(ordered: [Episode], current: String, watched: Set<String>, protect: Bool, now: Date) {
+    var canRank: Bool {
+        if navigation.order == .rating { return !rankedSeasons.isEmpty }
+        return activeSeason.map { rankedSeasons.contains($0) } ?? false
+    }
+
+    private func searchable(_ row: Episode) -> Bool {
+        !protect || row.id == current || watched.contains(row.id)
+    }
+
+    mutating func installRatings(_ values: [Int: Double], season: Int) {
+        ratings[season] = values
+        if ordered.contains(where: { $0.season == season && searchable($0) && EpisodeNavigator.rating(values[$0.number]) != nil }) {
+            rankedSeasons.insert(season)
+        } else {
+            rankedSeasons.remove(season)
+        }
+        // Moving across a season boundary can deliver scores while Select is resting on a row.
+        // Reproject before allowing the next activation, keeping both focus and the touch anchor by ID.
+        guard navigation.order == .rating, let activeSeason else { return }
+        if rankedSeasons.isEmpty { navigation.order = .ascending }
+        let updated = projection(navigation, season: activeSeason)
+        guard updated != episodes else { return }
+        let existing = episodeStart.map { episodes[$0].id }
+        episodes = updated
+        navigationRevision &+= 1
+        episodeStart = existing.flatMap { id in updated.firstIndex { $0.id == id } }
+        if focus?.row == .episodes { focus = episodeStart.map { Cell(row: .episodes, index: $0) } }
+    }
+
+    init(ordered: [Episode], current: String, watched: Set<String>, protect: Bool, now: Date,
+         additionalWatched: Set<String> = []) {
         self.current = current
         self.watched = watched
+        watchedForOrder = watched.union(additionalWatched)
         self.protect = protect
         // A provider can repeat an ID at another coordinate. Never turn such
         // an ambiguous row into a new target, or infer an automatic successor.
@@ -115,6 +150,7 @@ struct PlayerBrowsePolicy {
         for episode in ordered where !ids.insert(episode.id).inserted { repeated.insert(episode.id) }
         let rows = ordered.filter { !$0.id.isEmpty && !repeated.contains($0.id) && $0.season >= 0 && $0.number >= 0 }
         self.ordered = rows
+        originalIndex = Dictionary(uniqueKeysWithValues: rows.indices.map { (rows[$0].id, $0) })
         episodes = rows
         var first = [Int: Int]()
         var stills = [Int: String]()
@@ -133,7 +169,6 @@ struct PlayerBrowsePolicy {
             }
         }
         sectionsBySeason = episodesBySeason.mapValues(EpisodeNavigator.sections)
-        starts = first
         seasonStills = stills
         seasons = numbers
         let index = rows.firstIndex { $0.id == current }
@@ -272,18 +307,30 @@ struct PlayerBrowsePolicy {
         if episodeSearchID == editor { episodeSearchID = nil }
     }
 
+    /// A sort only changes the visible order within each season. The playback array and the
+    /// natural Next anchor remain immutable. A transient focus reveal is never searchable.
+    private func projection(_ next: EpisodeNavigator, season: Int) -> [Episode] {
+        func present(_ rows: [Episode]) -> [Episode] {
+            next.present(rows, season: season, coordinate: { ($0.season, $0.number) },
+                         watched: { watchedForOrder.contains($0.id) }, released: { $0.released }) { row in
+                guard searchable(row) else { return nil }
+                return .init(title: row.title, overview: row.overview, rating: ratings[row.season]?[row.number])
+            }
+        }
+        if next.filtered || next.order == .ascending { return present(ordered) }
+        let groups = Dictionary(grouping: ordered, by: \.season)
+        return seasons.flatMap { present(groups[$0] ?? []) }
+    }
+
     mutating func navigateEpisodes(_ next: EpisodeNavigator, focusEpisode: Bool) {
         guard let season = activeSeason, next != navigation || (focusEpisode && next.section != nil) else { return }
-        let protect = self.protect, current = self.current, watched = self.watched
-        // A transient focus reveal never becomes searchable metadata. Keep the selected season
-        // while showing an address in a different season, so typing cannot start a score request.
-        episodes = next.present(ordered, season: season, coordinate: { ($0.season, $0.number) }) { row in
-            guard !protect || row.id == current || watched.contains(row.id) else { return nil }
-            return .init(title: row.title, overview: row.overview, rating: nil)
-        }
+        let sorting = next.order != navigation.order && next.text == navigation.text && next.section == navigation.section
+        let keep = sorting ? episodeStart.map { episodes[$0].id } : nil
+        episodes = projection(next, season: season)
         navigation = next
         navigationRevision &+= 1
-        episodeStart = next.filtered ? episodes.indices.first : start(in: season)
+        episodeStart = keep.flatMap { id in episodes.firstIndex { $0.id == id } }
+            ?? (next.filtered ? episodes.indices.first : start(in: season))
         if episodeSearchID != nil {
             focus(Cell(row: .navigator, index: 0))
         } else if focusEpisode, let episodeStart {
@@ -293,24 +340,62 @@ struct PlayerBrowsePolicy {
         }
     }
 
+    /// A drawer may have fewer rows or a stricter launch date than the resident catalogue.
+    /// Check the full, unfiltered inventory without moving the rail or revealing any preview.
+    func canShuffle(id: String, season: Int?, number: Int?, now: Date) -> Bool {
+        guard id != current, let index = originalIndex[id], let season, season > 0, let number, number > 0 else {
+            return false
+        }
+        let row = ordered[index]
+        return row.season == season && row.number == number && (row.released ?? .distantPast) <= now
+    }
+
+    /// A confirmed draw becomes an ordinary, exact episode tap. Never change the launch order.
+    mutating func confirmShuffle(id: String, season: Int?, number: Int?, now: Date) -> Cell? {
+        guard let season, canShuffle(id: id, season: season, number: number, now: now) else { return nil }
+        jump(to: season, focusEpisode: false)
+        guard let index = episodes.firstIndex(where: { $0.id == id }) else { return nil }
+        let target = Cell(row: .episodes, index: index)
+        focus(target)
+        return target
+    }
+
+    /// Keep the remote on the order control so another Select cannot launch a newly sorted row.
+    mutating func cycleEpisodeOrder() {
+        let orders = EpisodeNavigator.Order.available(canRank: canRank)
+        var next = navigation
+        let index = orders.firstIndex(of: next.order) ?? -1
+        next.order = orders[(index + 1) % orders.count]
+        navigateEpisodes(next, focusEpisode: false)
+        focus(Cell(row: .navigator, index: 1))
+    }
+
     @discardableResult
     mutating func clearEpisodeNavigation(focusEpisode: Bool) -> Bool {
         guard navigation.filtered || episodeSearchID != nil else { return false }
         episodeSearchID = nil
-        navigateEpisodes(EpisodeNavigator(), focusEpisode: focusEpisode)
+        var next = navigation
+        next.search("")
+        navigateEpisodes(next, focusEpisode: focusEpisode)
         return true
     }
 
     private func start(in season: Int) -> Int? {
-        anchor.flatMap { ordered[$0].season == season ? $0 : nil } ?? starts[season]
+        if let anchor, ordered[anchor].season == season {
+            let target = ordered[anchor].id
+            if let position = episodes.firstIndex(where: { $0.id == target }) { return position }
+        }
+        return episodes.firstIndex { $0.season == season }
     }
 
     mutating func jump(to season: Int, focusEpisode: Bool) {
-        guard let target = start(in: season) else { return }
+        guard seasons.contains(season) else { return }
         episodeSearchID = nil
-        navigation = EpisodeNavigator()
+        navigation.search("")
+        if navigation.order == .rating && !rankedSeasons.contains(season) { navigation.order = .ascending }
         navigationRevision &+= 1
-        episodes = ordered
+        episodes = projection(navigation, season: season)
+        guard let target = start(in: season) else { return }
         seasonJump += 1
         activeSeason = season
         episodeStart = target
@@ -320,10 +405,11 @@ struct PlayerBrowsePolicy {
     /// Never retarget the next remote Select when a delayed catalogue
     /// refresh inserts earlier episodes or another season.
     mutating func restoreRemoteSelection(from previous: Self) -> Bool {
+        for (season, values) in previous.ratings { installRatings(values, season: season) }
         guard previous.navigated else { return true }
         titlePositions = previous.titlePositions
-        if previous.navigation.filtered || previous.episodeSearchID != nil || previous.focus?.row == .navigator {
-            guard let season = previous.activeSeason, starts[season] != nil else { return false }
+        if previous.navigation != EpisodeNavigator() || previous.episodeSearchID != nil || previous.focus?.row == .navigator {
+            guard let season = previous.activeSeason, seasons.contains(season) else { return false }
             jump(to: season, focusEpisode: false)
             episodeSearchID = previous.episodeSearchID
             navigateEpisodes(previous.navigation, focusEpisode: false)
@@ -332,7 +418,7 @@ struct PlayerBrowsePolicy {
         // stable identity separate from focus so restoring it cannot reveal a preview.
         navigationRevision = previous.navigationRevision
         seasonJump = previous.seasonJump
-        if let season = previous.activeSeason, starts[season] != nil { activeSeason = season }
+        if let season = previous.activeSeason, seasons.contains(season) { activeSeason = season }
         if let start = previous.episodeStart {
             let old = previous.episodes[start]
             let position = episodes.firstIndex {
@@ -347,7 +433,7 @@ struct PlayerBrowsePolicy {
             guard let episodeStart else { return false }
             focus(Cell(row: .episodes, index: episodeStart))
         case .navigator:
-            guard canNavigate, cell.index == 0 || sections == previous.sections else { return false }
+            guard canNavigate, cell.index <= 1 || sections == previous.sections else { return false }
             focus(cell)
         case .seasons:
             guard seasons.count > 1, let index = seasons.firstIndex(of: previous.seasons[cell.index]) else { return false }

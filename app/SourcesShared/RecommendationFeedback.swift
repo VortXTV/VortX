@@ -84,19 +84,28 @@ import Foundation
             .sink { [weak self] _ in self?.invalidate() }.store(in: &observations)
     }
 
-    /// Only the agenda suffix belongs to this viewer. Layout and alternative stations
-    /// have independent lifetimes under the same live preference prefix.
+    /// A deleted viewer also retires their guide, agenda and exact station layout
+    /// slots. Do not match alternate stations or unrelated suffixes under this prefix.
     private static func auxiliaryProfile(_ key: String) -> UUID? {
-        let agenda = "vortx.live.layout."
+        let live = "vortx.live.layout."
         let prefix: String
         if key.hasPrefix(postPlayPrefix) { return UUID(uuidString: String(key.dropFirst(postPlayPrefix.count))) }
         if key.hasPrefix(drawPrefix) { prefix = drawPrefix }
         else if key.hasPrefix(readingPrefix) { prefix = readingPrefix }
         else if key.hasPrefix(introPrefix) { prefix = introPrefix }
-        else if key.hasPrefix(agenda), key.hasSuffix(".agenda") { prefix = agenda }
+        else if key.hasPrefix(live) { prefix = live }
         else { return nil }
         let fields = key.dropFirst(prefix.count).split(separator: ".", maxSplits: 1)
         guard fields.count == 2 else { return nil }
+        if prefix == live {
+            let slot = fields[1].split(separator: ".", omittingEmptySubsequences: false)
+            guard slot.count == 1 || slot.count == 2 else { return nil }
+            if slot.count == 2, slot[1] == "agenda" || slot[1] == "guide" {
+                return UUID(uuidString: String(fields[0]))
+            }
+            guard slot.count == 1 || slot[1] == "groups", slot[0].utf8.count == 64,
+                  slot[0].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+        }
         return UUID(uuidString: String(fields[0]))
     }
 
@@ -158,8 +167,10 @@ import Foundation
         MovieWatchCounts.shared.install(profileID: active.profileID, stamp: stamp)
         installation = (target, stamp, key)
         let slots = [Self.drawPrefix, Self.introPrefix, Self.readingPrefix].map { $0 + active.profileID.uuidString + "." }
+        let guide = "vortx.live.layout." + active.profileID.uuidString + "."
         let replaced = defaults.dictionaryRepresentation().keys.filter { key in
-            slots.contains { key.hasPrefix($0) && key != $0 + stamp }
+            slots.contains { key.hasPrefix($0) && key != $0 + stamp } ||
+                (key.hasPrefix(guide) && key.hasSuffix(".guide") && key != guide + stamp + ".guide")
         }
         if !replaced.isEmpty {
             VortXSyncManager.suppressHousekeeping { [defaults] in

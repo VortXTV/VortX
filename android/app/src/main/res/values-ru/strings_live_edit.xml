@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="guide_edit">Настроить телегид</string>
+    <string name="guide_edit_save">Сохранить телегид</string>
+    <string name="guide_edit_reset">Сбросить настройки телегида</string>
+    <string name="guide_edit_scope">Настройки и текст импортированных передач хранятся в этом профиле на этом устройстве. После сброса и сохранения все изменения и импортированный телегид будут удалены.</string>
+    <string name="guide_edit_group">Группа при открытии</string>
+    <string name="guide_edit_all">Все видимые группы</string>
+    <string name="guide_edit_populated">Только с программой</string>
+    <string name="guide_edit_filter_note">Только каналы с загруженной программой. Чтобы загрузить больше каналов, отключите фильтр «Только с программой» в телегиде.</string>
+    <string name="guide_edit_empty">Нет загруженных передач. Отключите фильтр «Только с программой» или смените группу при открытии в настройках телегида.</string>
+    <string name="guide_edit_station">Выбрать канал</string>
+    <string name="guide_edit_language">Предпочитаемый язык XMLTV</string>
+    <string name="guide_edit_language_note">Введите код языка, например ru или fr-CA. Если поле пустое, используется первый доступный перевод.</string>
+    <string name="guide_edit_import">Импортировать локальный XMLTV</string>
+    <string name="guide_edit_remove">Удалить импортированный телегид</string>
+    <string name="guide_edit_imported">Каналов — %1$d, передач — %2$d. Выберите канал, чтобы связать его с программой.</string>
+    <string name="guide_edit_file_note">Выберите файл XMLTV в кодировке UTF-8 до 1 МиБ с названиями каналов и часовыми поясами для начала и конца передач. До 256 каналов и 4096 передач. При замене файла его связи и сдвиг времени будут сброшены.</string>
+    <string name="guide_edit_bad_file">Не удалось прочитать телегид. Выберите локальный файл XMLTV с корректными датами без внешних объявлений. Прежний телегид не изменён.</string>
+    <string name="guide_edit_no_picker">Выбор локальных файлов недоступен. Выберите канал, чтобы использовать программу другого видимого канала.</string>
+    <string name="guide_edit_find">Поиск по названию</string>
+    <string name="guide_edit_item">Элемент телегида %1$d</string>
+    <string name="guide_edit_file_item">Импорт XMLTV · %1$d</string>
+    <string name="guide_edit_original">Использовать исходное</string>
+    <string name="guide_edit_listing">Телепрограмма</string>
+    <string name="guide_edit_logo">Логотип канала</string>
+    <string name="guide_edit_unavailable">Программа недоступна</string>
+    <string name="guide_edit_source">Источник программы</string>
+    <string name="guide_edit_channel">Этот канал</string>
+    <string name="guide_edit_minutes">%1$s · %2$s мин</string>
+    <string name="guide_edit_zero">Сбросить</string>
+    <string name="guide_edit_preview">Начало %1$s → %2$s</string>
+    <string name="guide_edit_example">Пример %1$s → %2$s</string>
+    <string name="guide_edit_clock_note">Сдвиг источника действует на все каналы с этой программой. Сдвиг канала добавляется к нему. Каждый сдвиг ограничен 12 часами в обе стороны. Записи, напоминания и повторы сохраняют время провайдера.</string>
+    <string name="guide_edit_station_reset">Сбросить настройки канала</string>
+    <string name="guide_edit_error">Не удалось прочитать или сохранить настройки телегида. Закройте редактор и повторите попытку.</string>
+    <string name="guide_edit_past">Прошедшие передачи</string>
+    <string name="guide_edit_passive">Только для справки. Для просмотра эфира выберите название канала в телегиде.</string>
+    <string name="guide_edit_open_live">Откройте раздел «Прямой эфир», чтобы загрузить видимые каналы и группы, затем вернитесь сюда для привязки программы.</string>
+    <string name="guide_edit_limited">Превышен лимит отображения изменённых передач (32 768). Выберите меньше каналов или файл меньшего размера.</string>
+    <string name="guide_edit_overlapping">Другие передачи в это время · %1$d</string>
+    <string name="guide_edit_also">+%1$d · %2$s</string>
+    <string name="guide_edit_more">Другие передачи</string>
+</resources>

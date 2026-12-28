@@ -111,6 +111,7 @@ fun TvHomeScreen(
     onLocalResume: (MetaItem) -> Unit = onItem,
     partyRoom: WatchPartyRoom? = null,
     onAddons: (() -> Unit)? = null,
+    liveRow: (@Composable () -> Unit)? = null,
 ) {
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) { viewModel.refreshContinueWatchingOnFocus() }
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -157,13 +158,14 @@ fun TvHomeScreen(
         is UiState.Loading -> TvLoading(modifier)
         is UiState.Error -> Column(modifier.fillMaxSize()) {
             HomeLayoutButton(true, onAddons, onImportedCollections, Modifier.padding(TvDimens.edge), onItem = onItem)
+            liveRow?.invoke()
             TvError(s.message, onRetry = viewModel::load, modifier = Modifier.weight(1f))
         }
         is UiState.Success -> HomeGenreSurface(viewModel, s.data, HomeRailSurface.TV) { genres ->
             if (genres.catalogs.isEmpty()) {
                 Column(modifier.fillMaxSize()) {
                     HomeLayoutButton(true, onAddons, onImportedCollections, Modifier.padding(TvDimens.edge), onItem = onItem)
-                    TvError("No Home rows are visible. Turn rows back on in Settings > Appearance > Customize Home.",
+                    if (liveRow != null) liveRow() else TvError("No Home rows are visible. Turn rows back on in Settings > Appearance > Customize Home.",
                         onRetry = viewModel::load, modifier = Modifier.weight(1f))
                 }
             } else {
@@ -171,6 +173,7 @@ fun TvHomeScreen(
                     com.vortx.android.ui.components.MovieFocusHome(viewModel, s.data, modifier) { homeModifier ->
                         val recommendations = com.vortx.android.ui.components.LocalHomeRecommendations.current
                         TvHomeContent(
+                            liveRow = liveRow,
                             genres = genres,
                             contentOwnerGeneration = contentOwnerGeneration,
                             catalogLayout = catalogLayout,
@@ -234,6 +237,7 @@ internal fun TvHomeQuickActions(
 
 @Composable
 private fun TvHomeContent(
+    liveRow: (@Composable () -> Unit)?,
     genres: HomeGenreBoard,
     contentOwnerGeneration: Long,
     catalogLayout: HomeCatalogLayout,
@@ -345,11 +349,12 @@ private fun TvHomeContent(
     LaunchedEffect(rows, expanded) {
         if (expanded != null && rows.none { it is HomeRowItem.FolderRow && it.folder.id == expanded }) expanded = null
     }
-    LaunchedEffect(returning, rows) {
+    val liveOffset = if (liveRow == null) 0 else 1
+    LaunchedEffect(returning, rows, liveOffset) {
         val id = returning ?: return@LaunchedEffect
         homeFolderReturnIndex(rows, id)?.let { index ->
-            if (catalogLayout == HomeCatalogLayout.WALL) wallState.scrollToItem(tvFolderWallIndex(rows, index))
-            else columnState.scrollToItem(index)
+            if (catalogLayout == HomeCatalogLayout.WALL) wallState.scrollToItem(liveOffset + tvFolderWallIndex(rows, index))
+            else columnState.scrollToItem(liveOffset + index)
             withFrameNanos { }
             if (returning == id) runCatching { folderFocus.requestFocus() }
         }
@@ -408,6 +413,7 @@ private fun TvHomeContent(
             onLayoutFocused = { hasReceivedFocus = true }, groupAction = { groupAction(rows) }, onSurprise = onSurprise)
         if (catalogLayout == HomeCatalogLayout.WALL) {
             TvCatalogWall(
+                liveRow = liveRow,
                 rows = rows,
                 genres = genres,
                 state = wallState,
@@ -430,6 +436,7 @@ private fun TvHomeContent(
                 contentPadding = PaddingValues(top = TvDimens.rowGap, bottom = TvDimens.edge),
                 verticalArrangement = Arrangement.spacedBy(TvDimens.rowGap),
             ) {
+                if (liveRow != null) item(key = "vortx.home.live") { liveRow() }
                 itemsIndexed(rows, key = { _, row -> homeRowKey(row) }) { index, row ->
                     when (row) {
                         HomeRowItem.HubRow -> TvCollectionsHub(
@@ -514,7 +521,7 @@ private fun TvHomeContent(
         // horizontal item, wait one frame for its modifier node, and only then request focus.
         val slot = rows.indexOfFirst { it is HomeRowItem.CatalogRow && it.catalog.id == target.key.rowId }
         if (slot < 0) return@LaunchedEffect
-        columnState.scrollToItem(slot)
+        columnState.scrollToItem(liveOffset + slot)
         val rowState = snapshotFlow { rowStates[target.key.rowId] }.filterNotNull().first()
         rowState.scrollToItem(target.itemIndex)
         withFrameNanos { }
@@ -652,6 +659,7 @@ internal fun tvFolderWallIndex(rows: List<HomeRowItem>, index: Int): Int = rows.
 
 @Composable
 private fun TvCatalogWall(
+    liveRow: (@Composable () -> Unit)?,
     rows: List<HomeRowItem>,
     genres: HomeGenreBoard,
     state: androidx.compose.foundation.lazy.grid.LazyGridState,
@@ -690,6 +698,7 @@ private fun TvCatalogWall(
         horizontalArrangement = Arrangement.spacedBy(TvDimens.cardGap),
         verticalArrangement = Arrangement.spacedBy(TvDimens.rowGap),
     ) {
+        if (liveRow != null) item(key = "vortx.home.live", span = { GridItemSpan(maxLineSpan) }) { liveRow() }
         rows.forEachIndexed { catalogIndex, row ->
             if (row is HomeRowItem.FolderRow) {
                 item(key = row.folder.id, span = { GridItemSpan(maxLineSpan) }) { folderCard(row, catalogIndex) }

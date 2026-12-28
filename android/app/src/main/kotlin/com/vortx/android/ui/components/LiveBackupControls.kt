@@ -212,7 +212,7 @@ internal fun rememberLiveBackupMenu(
         menu = readBackupChoices {
             val links = live.backups(original, visit.owner, visit.backupPrimary) { isActive && current() }
                 ?.takeIf { it.stations.isNotEmpty() } ?: return@readBackupChoices null
-            val stations = live.stationBoard(visit.board.data, original, visit.owner) { isActive && current() }
+            val stations = live.stationBoard(visit.board.data, original, visit.owner, visit.vm.searchProjection) { isActive && current() }
                 ?: return@readBackupChoices null
             val available = LiveBackupMenu(visit, stations, links, ::current) { next ->
                 if (current() && next.current()) latestOpen(next)
@@ -323,7 +323,7 @@ internal fun LiveBackupPanel(
             style = VortXTheme.type.body, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         LazyColumn(contentPadding = PaddingValues(6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item(key = "title") {
-                Text(if (primary != null) stringResource(R.string.live_backup_edit, primary.listing.item.name)
+                Text(if (primary != null) stringResource(R.string.live_backup_edit, guideStationText(primary.listing.channel))
                     else stringResource(if (playing) R.string.live_backups else R.string.live_backup_choose),
                     style = VortXTheme.type.sectionTitle,
                     modifier = Modifier.semantics { heading() })
@@ -371,7 +371,7 @@ internal fun LiveBackupPanel(
                     .heightIn(min = 56.dp).padding(14.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Column(Modifier.weight(1f)) {
-                        Text(choice.listing.item.name, style = VortXTheme.type.cardTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(guideStationText(choice.listing.channel), style = VortXTheme.type.cardTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Text(location(choice), style = VortXTheme.type.label.copy(color = colors.textSecondary))
                     }
                     if (action != null) Text(stringResource(action), modifier = Modifier.widthIn(max = 148.dp),

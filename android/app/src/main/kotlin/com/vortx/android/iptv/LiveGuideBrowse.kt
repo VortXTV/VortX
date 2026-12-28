@@ -30,7 +30,7 @@ internal fun LiveGuideProgramme.slot(now: Long) = when {
     else -> GuideSlot.NOW
 }
 
-internal enum class GuideFilter { ALL, NOW, UPCOMING, STATIONS }
+internal enum class GuideFilter { ALL, NOW, UPCOMING, STATIONS, PAST }
 
 internal class GuideMatch(val channel: LiveGuideChannel, val programme: LiveGuideProgramme?, private val ordinal: Int = 0) {
     // Reordering another station must not move remote focus. Neither provider IDs nor URLs are saved as keys.
@@ -77,8 +77,10 @@ internal object GuideBrowse {
 
     fun eventTitle(title: String) = sports.containsMatchIn(title) || fixture.containsMatchIn(title)
 
-    fun eventStation(channel: LiveGuideChannel) = !bulletin.containsMatchIn(channel.name) &&
-        (channel.eventChannel ?: sports.containsMatchIn(channel.name))
+    fun eventStation(channel: LiveGuideChannel): Boolean {
+        val name = channel.providerName ?: channel.name
+        return !bulletin.containsMatchIn(name) && (channel.eventChannel ?: sports.containsMatchIn(name))
+    }
 
     fun eventProgramme(station: Boolean, programme: LiveGuideProgramme) =
         !bulletin.containsMatchIn(programme.title) && (programme.eventCategory ?: (station ||
@@ -87,24 +89,30 @@ internal object GuideBrowse {
 
     fun search(
         visible: List<LiveGuideChannel>, schedules: Map<String, LiveGuideLoader.Schedule>, now: Long,
-        query: String, eventsOnly: Boolean, filter: GuideFilter = GuideFilter.ALL, checkActive: () -> Unit = {},
+        query: String, eventsOnly: Boolean, filter: GuideFilter = GuideFilter.ALL,
+        numbers: Map<String, Int> = emptyMap(), checkActive: () -> Unit = {},
     ): List<GuideMatch> {
         val text = query.trim()
+        val number = text.toIntOrNull()?.takeIf { it in 1..9999 && text == it.toString() }
         val current = mutableListOf<GuideMatch>()
         val upcoming = mutableListOf<GuideMatch>()
         val stations = mutableListOf<GuideMatch>()
         for (channel in visible) {
             checkActive()
-            val stationMatch = channel.name.contains(text, ignoreCase = true)
+            val stationMatch = number != null && numbers[channel.key] == number ||
+                channel.name.contains(text, ignoreCase = true) ||
+                channel.providerName?.contains(text, ignoreCase = true) == true
             val eventStation = eventsOnly && eventStation(channel)
             if ((filter == GuideFilter.ALL || filter == GuideFilter.STATIONS) && stationMatch && (!eventsOnly || eventStation)) {
                 stations += GuideMatch(channel, null)
             }
             if (filter == GuideFilter.STATIONS || channel.scheduleDisabled) continue
             val loaded = schedules[channel.stationKey] as? LiveGuideLoader.Schedule.Loaded ?: continue
-            for ((index, programme) in loaded.programmes.withIndex()) {
+            for ((index, programme) in LiveGuidePolicy.displayListings(loaded.programmes).withIndex()) {
                 if (index % 128 == 0) checkActive()
-                if (programme.stationKey != channel.stationKey || programme.endMs <= now || programme.startMs >= programme.endMs ||
+                if (programme.stationKey != channel.stationKey || programme.startMs >= programme.endMs ||
+                    (filter == GuideFilter.PAST && (!programme.knownEnd || programme.endMs > now)) ||
+                    (filter != GuideFilter.PAST && programme.endMs <= now) ||
                     !stationMatch && !programme.title.contains(text, ignoreCase = true)) continue
                 if (filter == GuideFilter.NOW && programme.slot(now) != GuideSlot.NOW ||
                     filter == GuideFilter.UPCOMING && programme.startMs <= now) continue
@@ -115,6 +123,7 @@ internal object GuideBrowse {
         }
         // Stable sort keeps the provider's station order when two fixtures start together.
         checkActive()
+        if (filter == GuideFilter.PAST) current.sortByDescending { it.programme?.startMs }
         upcoming.sortBy { it.programme?.startMs }
         current.addAll(upcoming)
         current.addAll(stations)

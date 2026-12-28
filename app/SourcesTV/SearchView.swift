@@ -130,6 +130,8 @@ private struct TVSearchContent: View {
     @State private var people: [TMDBClient.PersonResult] = []
     @AppStorage(PlaybackSettings.Key.directLinksOnly) private var directLinksOnly = false
 
+    @State private var liveStation: LiveStationChoice?
+    @State private var stationMatches: String?
     private var query: String { live.text }
 
     var body: some View {
@@ -157,6 +159,15 @@ private struct TVSearchContent: View {
                 }
                 .focusSection()
             }
+            if hasSearchQuery && !searchDebouncePending {
+                let term = query
+                LiveStationShelf(source: .search(term), matched: { stationMatches = $0 ? term : nil }) { choice in
+                    dismissSearch()
+                    liveStation = choice
+                }
+                .id(term)
+                .padding(.horizontal, -Theme.Space.screenEdge)
+            }
             resultGrid
             if hasSearchQuery && !searchDebouncePending {
                 SearchCatalogActions(query: query)
@@ -166,6 +177,10 @@ private struct TVSearchContent: View {
         .padding(.horizontal, Theme.Space.screenEdge)
         .padding(.top, Theme.Space.lg)
         .padding(.bottom, Theme.Space.xl)
+        .liveTVProfileBinding()
+        .navigationDestination(item: $liveStation) { choice in
+            LiveChannelPage(choice: choice, title: choice.channel.guideName)
+        }
         .onChange(of: submitted.count) { _, _ in
             searchTask?.cancel()
             searchDebouncePending = false
@@ -230,9 +245,15 @@ private struct TVSearchContent: View {
 
     @ViewBuilder private var resultGrid: some View {
         let collections = matchingCollections
-        let sections = resultSections(collections: collections)
+        // The provider-bound station shelf above replaces only unbound linear
+        // cards from Other. Preserve the remaining result and collection order.
+        let sections = resultSections(collections: collections).compactMap { section -> (group: TVSearchResultGroup, items: [CoreMeta])? in
+            guard section.group == .other else { return section }
+            let cards = section.items.filter { !LiveGuideChannel.isLinearType($0.type) }
+            return cards.isEmpty ? nil : (section.group, cards)
+        }
         if !hasSearchQuery || (sections.isEmpty && people.isEmpty) {
-            emptyState
+            if stationMatches != query || !hasSearchQuery { emptyState }
         } else {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
                 ForEach(sections, id: \.group) { section in

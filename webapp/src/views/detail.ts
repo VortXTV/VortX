@@ -69,6 +69,7 @@ import { icon } from "../lib/icons";
 import { previewTarget } from "../lib/hostedPreview";
 import { traktReader } from "./traktReader";
 import { EPISODES_PER_PAGE, episodePage, guardEpisodeScroll, mountEpisodeTools, type EpisodeNavigation } from "../lib/episodeNavigation";
+import { mountEpisodeShuffle, shuffleBag, shuffleCandidates, shuffleVetoes, type EpisodeShuffle } from "../lib/episodeShuffle";
 import { seriesAlerts } from "../lib/episodeAlerts";
 import { flagEpisodeConflicts, prefixInventory } from "../lib/episodePrefix";
 import { bindEpisodeWatch, episodeWatchButton } from "./episodeWatch";
@@ -209,7 +210,9 @@ interface DetailState {
   pickerOpen: boolean;
   pickerTier: string | null;
   selectedSeason: number | null;
-  episodeNavigation?: EpisodeNavigation & { chartPick?: Video };
+  episodeNavigation?: EpisodeNavigation & { chartPick?: Video; returning?: Video };
+  shufflePick?: ReturnType<typeof shuffleBag>;
+  shuffleBlocked?: ReadonlySet<string>;
   episodeChart?: SeasonChart;
   labels?: SeriesChoices;
   editingLabels?: boolean;
@@ -576,7 +579,10 @@ function listedEpisodes(owner: DetailState, meta: MetaItem, source: "original" |
   owner.comments?.inventory(Array.isArray(meta.videos) ? meta.videos : []);
   const videos = seriesEpisodes(owner.id, meta.videos, source, owner.liveEpisodes);
   owner.ambiguousEpisodes = ambiguousEpisodeIds(owner.id, videos);
-  if (Array.isArray(meta.videos)) flagEpisodeConflicts(owner.id, meta.videos, videos, owner.ambiguousEpisodes);
+  if (Array.isArray(meta.videos)) {
+    flagEpisodeConflicts(owner.id, meta.videos, videos, owner.ambiguousEpisodes);
+    if (owner.chartCurrent) owner.shuffleBlocked = shuffleVetoes(owner.id, meta.videos);
+  }
   if (owner.chartCurrent && owner.meta && videos.length) {
     owner.prefix = prefixInventory(owner.meta, meta, videos, owner.liveEpisodes, owner.ambiguousEpisodes);
   }
@@ -1630,7 +1636,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
     case "open-episode":
       return openEpisode(hit.node);
     case "close-episode":
-      return closeEpisode();
+      return closeEpisode(true);
     case "series-alerts":
       if (state.alerts && hostEl?.contains(hit.node) && !state.openEpisode && !activeProfile().kids) {
         state.alertError = !state.alerts.toggle();
@@ -1870,7 +1876,10 @@ function handleEpisodeOptions(owner: DetailState, action: string, node: HTMLElem
     if (!video || (kind !== "filler" && kind !== "recap")) return true;
     saved = labels.mark(video, kind);
   } else return true;
-  if (owner.episodeNavigation) delete owner.episodeNavigation.chartPick;
+  if (owner.episodeNavigation) {
+    delete owner.episodeNavigation.chartPick;
+    delete owner.episodeNavigation.shuffle;
+  }
   renderFocusing({ ...node.dataset, action } as ControlData, { action: "episode-options" });
   if (!saved) {
     const panel = hostEl?.querySelector(".episode-options");
@@ -3015,6 +3024,37 @@ function seasonFilesFor(owner: DetailState, season: number | undefined, selectio
       !!owner.sourcesCurrent?.() && (!owner.episodeChoice || owner.episodeChoice.current()));
 }
 
+function seriesShuffle(owner: DetailState, playing?: Video): EpisodeShuffle | undefined {
+  const meta = owner.meta, videos = meta?.videos;
+  if (!videos?.length || owner.mix || owner.editingLabels || !owner.chartCurrent?.()) return;
+  const blocked = (v: Video) => owner.liveEpisodes.has(v) || !!owner.ambiguousEpisodes?.has(v.id) || !!owner.shuffleBlocked?.has(v.id);
+  if (!videos.some(v => v.season && v.episode && !blocked(v))) return;
+  const address = globalThis.location?.hash;
+  const current = () => owner === state && owner.meta === meta && owner.openEpisode === (playing ?? null) &&
+    globalThis.location?.hash === address &&
+    !document.hidden && !!owner.chartCurrent?.() && (!owner.labels || owner.labels.current()) &&
+    (!owner.episodeChoice || owner.episodeChoice.current());
+  const excluded = (v: Video) => v === playing || blocked(v) ||
+    !!owner.labels?.applies(v, "hide") || !!owner.labels?.applies(v, "skip");
+  return {
+    pick: owner.shufflePick ??= shuffleBag(),
+    pool(season, avoid) {
+      if (!current()) return [];
+      const seen = avoid ? completedEpisodeIds(owner.id, videos.map(v => v.id), owner.prefix?.accepts) : null;
+      return shuffleCandidates(videos, season, seen, excluded);
+    },
+    open(video, privately) {
+      if (!current() || !videos.includes(video) || excluded(video) || !episodeHasAired(video)) return;
+      if (playing) closePlayer();
+      if (!current()) return;
+      disarmLinkFocus();
+      ++detailActionToken;
+      if (privately) owner.shufflePick = undefined;
+      void showEpisode(video, privately);
+    },
+  };
+}
+
 function mountEpisodes(host: HTMLElement, owner: DetailState, videos: Video[], season: number, before: HTMLElement | null) {
   const root = host.querySelector<HTMLElement>(".episode-nav");
   const list = host.querySelector<HTMLElement>(".episodes");
@@ -3059,13 +3099,17 @@ function mountEpisodes(host: HTMLElement, owner: DetailState, videos: Video[], s
     if (!!seen !== protectedView()) { render(); return false; }
     return true;
   };
-  const initial = episodePage(episodes, season, nav, readable);
+  const returning = owner.episodeNavigation?.returning;
+  delete owner.episodeNavigation?.returning;
+  const project = (anchor?: Video) => episodePage(episodes, season, nav, readable, false, watched, anchor);
+  const initial = project(returning);
+  nav.page = initial.page;
   if (!initial.canRate && nav.order === "rating") nav.order = "episode";
   const sort = episodes.filter(v => (v.season ?? 0) === season).length < 2 ? false : initial.canRate ? "rating" : "episode";
   const tools = (owner.meta?.videos?.length ?? 0) > 1 ? mountEpisodeTools(root, nav, sort, current,
     () => {
       delete owner.episodeNavigation?.chartPick;
-      draw(episodePage(episodes, season, nav, readable));
+      draw(project());
     }, () => list.querySelector<HTMLElement>(".episode") ?? undefined) : null;
   const draw = (page: ReturnType<typeof episodePage>) => {
     tools?.paint(page, season);
@@ -3092,33 +3136,43 @@ function mountEpisodes(host: HTMLElement, owner: DetailState, videos: Video[], s
     const focused = focusedControl(list);
     watched.clear();
     for (const id of readWatched()) watched.add(id);
-    const page = episodePage(episodes, season, nav, readable);
+    const page = project();
     if (!page.canRate && nav.order === "rating") nav.order = "episode";
     draw(page);
     if (focused && !isPlayerOpen() && !host.querySelector(".trailer-overlay")) restoreControlFocus(list, focused);
   };
   if (!tools) root.innerHTML = '<span class="episodes-eyebrow">' + (initial.total ? "1 episode" : "No visible episodes") + "</span>";
+  const model = seriesShuffle(owner);
+  const shuffle = model && mountEpisodeShuffle(root, model, season, nav, () => current() && !document.hidden &&
+    !isPlayerOpen() && !desktop.nativePlaybackOwned() && !host.querySelector(".trailer-overlay"));
   list.closest<HTMLElement>(".episodes-section")?.addEventListener("keydown", event => {
     if (event.target !== tools?.field) blockHeldActivation(event);
-    if (event.key !== "Escape" || (!nav.query && !owner.editingLabels && !event.repeat) ||
+    if (event.key !== "Escape" || (!nav.query && !owner.editingLabels && !nav.shuffle && !event.repeat) ||
         event.altKey || event.ctrlKey || event.metaKey || event.isComposing || event.keyCode === 229) return;
     event.preventDefault();
     event.stopPropagation();
     if (event.repeat || !current() || isPlayerOpen()) return;
     const trailer = host.querySelector<HTMLButtonElement>('.trailer-overlay [data-action="close-trailer"]');
     const done = host.querySelector<HTMLButtonElement>('[data-action="episode-options"][aria-expanded="true"]');
-    (trailer ?? (nav.query ? tools?.clear : done))?.click();
+    (trailer ?? (nav.shuffle ? shuffle?.toggle : nav.query ? tools?.clear : done))?.click();
   });
   guardEpisodeScroll(list);
   draw(initial);
-  if (!tools || !before || isPlayerOpen()) return;
-  if (before.classList.contains("episode-query")) {
+  if (returning && !isPlayerOpen() && !document.hidden && initial.items.includes(returning)) {
+    const card = Array.from(list.querySelectorAll<HTMLElement>(".episode")).find(el => el.dataset.videoId === returning.id);
+    card?.focus({ preventScroll: true });
+    card?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    return;
+  }
+  if (!before || isPlayerOpen()) return;
+  if (tools && before.classList.contains("episode-query")) {
     const { selectionStart, selectionEnd } = before as HTMLInputElement;
     tools.field.focus({ preventScroll: true });
     if (selectionStart != null && selectionEnd != null) tools.field.setSelectionRange(selectionStart, selectionEnd);
   } else {
-    const same = Array.from(root.querySelectorAll("button")).find(button => !button.hidden &&
-      button.dataset.episodeOrder === before.dataset.episodeOrder && button.dataset.episodePage === before.dataset.episodePage);
+    const same = Array.from(root.querySelectorAll("button")).find(button => !button.closest("[hidden]") &&
+      button.dataset.shuffle === before.dataset.shuffle && button.dataset.episodeOrder === before.dataset.episodeOrder &&
+      button.dataset.episodePage === before.dataset.episodePage);
     same?.focus({ preventScroll: true });
   }
 }
@@ -3509,6 +3563,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         return postPlayPicks(item, episode, owner.similar, postPlayHistory(profileID, nativeBinding), hidden,
           owner.releaseOrder, owner.similarAliases);
       } : undefined,
+      shuffle: episode && !privatePlayback ? seriesShuffle(owner, episode) : undefined,
       releaseOrder: owner.releaseOrder, watchedMovies: completedMovieIds,
       watched: videos => completedEpisodeIds(item.id, videos.map(v => v.id).filter(id => !owner.ambiguousEpisodes?.has(id)),
         privatePlayback ? undefined : owner.prefix?.accepts),
@@ -4575,9 +4630,16 @@ async function openEpisode(node: HTMLElement): Promise<boolean> {
   if (!videoId) return true;
   const episode = state.meta.videos?.find((v) => v.id === videoId);
   if (!episode) return true;
+  return showEpisode(episode);
+}
+
+async function showEpisode(episode: Video, privately = false): Promise<boolean> {
+  if (!state?.meta || (privately && !privateAvailable({ ...state, openEpisode: episode }))) return true;
   cancelLookups(state);
   state.episodeChart = undefined;
-  state.episodeNavigation = undefined;
+  // Drop search and preview state. On Back, find this exact row again in the displayed order.
+  const order = state.episodeNavigation?.order;
+  state.episodeNavigation = order && !privately ? { order, query: "", page: 0 } : undefined;
   state.selectedSeason = episode.season ?? 0;
   state.openEpisode = episode;
   state.editingLabels = false;
@@ -4588,12 +4650,17 @@ async function openEpisode(node: HTMLElement): Promise<boolean> {
   state.pickerTier = null;
   liftBingeHold(state);
   resetListSession(state);
+  if (privately) state.privatePlayback = {};
   await loadStreams(state.type, episode.id);
   return true;
 }
 
-async function closeEpisode(): Promise<boolean> {
+async function closeEpisode(back = false): Promise<boolean> {
   if (!state) return true;
+  if (back && state.openEpisode && state.episodeNavigation && !state.privatePlayback) {
+    state.episodeNavigation.returning = state.openEpisode;
+    state.selectedSeason = state.openEpisode.season ?? 0;
+  }
   cancelLookups(state);
   streamReqToken++; // do not publish the closed episode's in-flight sources onto the series page
   state.openEpisode = null;

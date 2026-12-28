@@ -231,13 +231,20 @@ html.tv .pb-overlay button:focus { outline: 3px solid var(--accent-bright); outl
 /* The same compact, native text field sits above Detail cards and the in-player strip. */
 .episode-nav { min-width: 0; }
 .episodes-section .episode-nav { margin-block-end: .75rem; }
-.episode-tools, .episode-order, .episode-ranges {
+.episode-tools, .episode-order, .episode-ranges, .episode-shuffle, .shuffle-options {
   display: flex;
   align-items: center;
   gap: .5rem;
   min-width: 0;
 }
-.episode-tools { flex-wrap: wrap; }
+.episode-tools, .episode-shuffle, .shuffle-options { flex-wrap: wrap; }
+.episode-shuffle { margin-block-end: .5rem; }
+.episode-shuffle .shuffle-note { flex-basis: 100%; font-size: .92rem; line-height: 1.45; overflow-wrap: anywhere; }
+.episode-shuffle .shuffle-note:empty { display: none; }
+.episode-shuffle .chip[aria-pressed="true"]::before { content: "✓"; }
+.episode-nav .chip:focus-visible { outline: 3px solid var(--text); outline-offset: 2px; }
+.pb-panel .episode-order + .episode-tools { margin-block-start: .5rem; }
+.pb-panel .shuffle-note { background: var(--surface); padding: .4rem .7rem; border-radius: .6rem; text-shadow: none; }
 .episode-nav [hidden], .episode-ranges:empty { display: none; }
 .episode-nav .episode-query {
   flex: 1 1 13rem;
@@ -256,7 +263,13 @@ html.tv .pb-overlay button:focus { outline: 3px solid var(--accent-bright); outl
   padding-inline: .85rem;
   white-space: nowrap;
 }
-.episode-nav .chip:not(.selected), .episode-nav .episode-query { background: var(--glass-source); }
+.episode-nav .chip:not(.selected):not([aria-expanded="true"]), .episode-nav .episode-query { background: var(--glass-source); }
+.episode-nav .episode-shuffle .chip[data-shuffle="open"] {
+  background: var(--accent-bright);
+  color: var(--on-accent);
+  text-shadow: none;
+  font-weight: 650;
+}
 .episode-order, .episode-ranges {
   overflow-x: auto;
   overscroll-behavior-x: contain;

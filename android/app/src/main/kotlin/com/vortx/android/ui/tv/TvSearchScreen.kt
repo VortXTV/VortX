@@ -46,6 +46,7 @@ fun TvSearchScreen(
     modifier: Modifier = Modifier,
     signedIn: Boolean = true,
     restoreQuickActionsFocusSignal: Int = 0,
+    onLiveItem: ((com.vortx.android.iptv.LiveViewModel, MetaItem, String) -> Unit)? = null,
 ) {
     val searchState = viewModel.screenState.collectAsStateWithLifecycle().value
     val controls = viewModel.controls(searchState)
@@ -114,6 +115,7 @@ fun TvSearchScreen(
                 isLoading = searchState.isLoading,
                 pageActions = searchState.pageActions,
                 onPage = viewModel::loadSearchPage,
+                liveRow = com.vortx.android.ui.components.rememberLiveSearchRow(viewModel, searchState, true, onLiveItem),
                 onItem = openItem,
                 modifier = Modifier.weight(1f),
                 errorMessage = (state as? UiState.Error)?.message,

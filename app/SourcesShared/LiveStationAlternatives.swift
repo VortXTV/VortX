@@ -95,7 +95,7 @@ struct LiveAlternativeDirectory {
     func search(_ query: String, excluding primary: String) -> [Entry] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return entries.filter {
-            $0.id != primary && (text.isEmpty || $0.channel.name.localizedStandardContains(text) ||
+            $0.id != primary && (text.isEmpty || $0.channel.matchesLabel(text) ||
                                  $0.detail.localizedStandardContains(text))
         }
     }
@@ -341,7 +341,7 @@ struct LiveAlternativeEditor: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Space.sm) {
                         Text("Alternative channels").font(Theme.Typography.sectionTitle).accessibilityAddTraits(.isHeader)
-                        Text(verbatim: request.list.primary.channel.name).font(Theme.Typography.cardTitle)
+                        Text(verbatim: request.list.primary.channel.tileName).font(Theme.Typography.cardTitle)
                         Text(verbatim: request.list.primary.detail).font(Theme.Typography.label)
                         if editing {
                             Text("Link channels for this profile on this device. Switching always asks you to choose a source.")
@@ -400,7 +400,7 @@ struct LiveAlternativeEditor: View {
         } else {
             let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
             results = list.choices.filter {
-                text.isEmpty || $0.channel.name.localizedStandardContains(text) || $0.detail.localizedStandardContains(text)
+                text.isEmpty || $0.channel.matchesLabel(text) || $0.detail.localizedStandardContains(text)
             }
         }
     }
@@ -422,7 +422,7 @@ struct LiveAlternativeEditor: View {
                     (returning ? "arrow.uturn.backward" : "play.fill")).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     if returning { Text("Return to primary").font(Theme.Typography.label) }
-                    Text(verbatim: entry.channel.name).font(Theme.Typography.body).lineLimit(2)
+                    Text(verbatim: entry.channel.tileName).font(Theme.Typography.body).lineLimit(2)
                     Text(verbatim: entry.detail).font(Theme.Typography.label).lineLimit(2)
                 }
             }
@@ -431,7 +431,7 @@ struct LiveAlternativeEditor: View {
         }
         .buttonStyle(.bordered)
         .focused($focus, equals: .row(entry.id))
-        .accessibilityLabel(Text(verbatim: "\(entry.channel.name), \(entry.detail)"))
+        .accessibilityLabel(Text(verbatim: "\(entry.channel.tileName), \(entry.detail)"))
         .accessibilityValue(Text(label))
         .accessibilityAddTraits(editing && selected ? .isSelected : [])
     }

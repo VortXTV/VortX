@@ -42,7 +42,17 @@ import androidx.compose.ui.unit.dp
 import com.vortx.android.R
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.iptv.LiveChannelLayout
+import com.vortx.android.iptv.LiveHomeGroup
 import com.vortx.android.iptv.LiveStationBoard
+import com.vortx.android.iptv.LiveStationDraft
+import com.vortx.android.iptv.LiveStationHistory
+import com.vortx.android.iptv.MAX_STATION_GROUPS
+import com.vortx.android.iptv.MAX_STATION_MEMBERS
+import com.vortx.android.iptv.displayName
+import com.vortx.android.iptv.editorGroups
+import com.vortx.android.iptv.isStation
+import com.vortx.android.iptv.key
+import com.vortx.android.iptv.visibility
 import com.vortx.android.iptv.LiveTVPreferences
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -64,13 +74,15 @@ internal fun LiveChannelEditor(
     val playlists = remember(board) { board.playlists.keys.toList() }
     var choice by remember(board) { mutableStateOf(playlists.singleOrNull()) }
     val source = choice
-    val saved = remember(board, source) { board.layouts[source] ?: LiveChannelLayout() }
-    var draft by remember(saved, source) { mutableStateOf(saved) }
-    var group by remember(board, source) { mutableStateOf<LiveStationBoard.Rail?>(null) }
+    val saved = remember(board, source) { LiveStationDraft(board.layouts[source] ?: LiveChannelLayout(), board.choices) }
+    var history by remember(board, source) { mutableStateOf(LiveStationHistory(saved)) }
+    val draft = history.now
+    var group by remember(board, source) { mutableStateOf<String?>(null) }
+    val numbers = rememberLiveNumbers(board.channels, live, expected, current)
     var saving by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     val focus = remember { FocusRequester() }
-    LaunchedEffect(source, group?.id) { if (tv) focus.requestFocus() }
+    LaunchedEffect(source, group) { if (tv) focus.requestFocus() }
     BackHandler {
         if (!saving) when {
             group != null -> group = null
@@ -97,7 +109,7 @@ internal fun LiveChannelEditor(
                     scope.launch {
                         val success = try {
                             withContext(Dispatchers.Default) {
-                                live.saveChannelLayout(expected, publisher, source, changes) { isActive && current() }
+                                live.saveStationEdits(expected, publisher, source, changes) { isActive && current() }
                             }
                         } catch (cancel: CancellationException) {
                             throw cancel
@@ -108,8 +120,11 @@ internal fun LiveChannelEditor(
                         if (success) close() else failed = true
                     }
                 }
+                if (history.last != null) EditAction(tv, stringResource(R.string.live_station_undo), enabled = !saving) {
+                    if (current()) history = history.undo()
+                }
                 EditAction(tv, stringResource(R.string.live_layout_reset), enabled = !saving) {
-                    draft = LiveChannelLayout()
+                    if (current()) history = history.change(draft.reset(source))
                     group = null
                 }
             }
@@ -122,55 +137,107 @@ internal fun LiveChannelEditor(
             LazyColumn(contentPadding = PaddingValues(8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item { Text(stringResource(R.string.live_layout_choose), style = VortXTheme.type.sectionTitle) }
                 itemsIndexed(playlists, key = { _, id -> id }) { index, id ->
-                    val title = board.playlists.getValue(id).first().title
+                    val first = board.playlists.getValue(id).first()
+                    val title = guideListingText(board.layouts[id]?.groupNames?.get(first.id) ?: first.title)
                     EditAction(tv, stringResource(R.string.live_layout_source, index + 1, title)) {
                         if (current()) choice = id
                     }
                 }
             }
-        } else key(source, group?.id) {
+        } else key(source, group) {
             val groups = board.playlists.getValue(source)
             val title = if (playlists.size == 1) stringResource(R.string.live_manage_channels)
-                else stringResource(R.string.live_layout_source, playlists.indexOf(source) + 1, groups.first().title)
-            EditListing(tv, title, groups, group, draft, { group = it }) {
-                if (!saving && current()) draft = it
+                else stringResource(R.string.live_layout_source, playlists.indexOf(source) + 1,
+                    guideListingText(draft.layout.groupNames[groups.first().id] ?: groups.first().title))
+            EditListing(tv, title, board, source, groups, group, draft, numbers.byKey, expected.favourites, { group = it }) {
+                if (!saving && current()) {
+                    failed = false
+                    history = history.change(it)
+                }
             }
         }
     }
 }
 
-private class EditEntry(val id: String, val title: String, val rail: LiveStationBoard.Rail? = null)
+private class EditEntry(
+    val id: String, val title: String, val original: String, val rail: LiveStationBoard.Rail? = null,
+    val listing: LiveStationBoard.Listing? = null,
+)
 
 @Composable
 private fun EditListing(
-    tv: Boolean, title: String, groups: List<LiveStationBoard.Rail>, group: LiveStationBoard.Rail?,
-    draft: LiveChannelLayout, select: (LiveStationBoard.Rail) -> Unit, update: (LiveChannelLayout) -> Unit,
+    tv: Boolean, title: String, board: LiveStationBoard, source: String, groups: List<LiveStationBoard.Rail>,
+    groupId: String?, draft: LiveStationDraft, numbers: Map<String, Int>, favourites: List<String>,
+    select: (String) -> Unit, update: (LiveStationDraft) -> Unit,
 ) {
+    val layout = draft.layout
     val focus = LocalFocusManager.current
+    val homeAllowed = LocalFixtureViewer.current?.active?.invoke() == true
     var search by remember { mutableStateOf("") }
-    // A visibility tap only updates the visible rows. Do not rebuild the playlist or its index on every tap.
-    val order = if (group == null) draft.groupOrder else draft.channelOrder[group.id]
-    val entries = remember(order) {
-        if (group == null) draft.groups(groups).map { EditEntry(it.id, it.title, it) }
-        else draft.channels(group).map { EditEntry(it.channel.stationKey, it.item.name) }
+    var selected by remember { mutableStateOf(emptySet<String>()) }
+    var tool by remember { mutableStateOf<StationTool?>(null) }
+    val group = remember(groupId) { groups.firstOrNull { it.id == groupId } }
+    val custom = remember(layout.customGroups) { layout.customGroups.associateBy { it.id } }
+    val entries = remember(layout.channelOrder, layout.groupOrder, custom, layout.channelNames, layout.groupNames,
+        layout.prefix, if (group == null && custom.isNotEmpty()) layout else null) {
+        if (group == null) layout.editorGroups(groups).map { EditEntry(it.id, layout.groupNames[it.id] ?: it.title, it.title, it) }
+        else layout.channels(group).map { EditEntry(it.channel.stationKey, layout.displayName(it), it.item.name, listing = it) }
     }
-    val shown = remember(search, entries) {
+    fun change(next: LiveChannelLayout) = update(draft.copy(layout = next))
+    val shown = remember(search, entries, layout.stationNumbers, numbers) {
         val query = search.trim()
-        if (query.isEmpty()) entries else entries.filter { it.title.contains(query, ignoreCase = true) }
+        if (query.isEmpty()) entries else entries.filter {
+            it.title.contains(query, ignoreCase = true) || it.original.contains(query, ignoreCase = true) ||
+                it.listing?.let { row -> (layout.stationNumbers[it.id] ?: numbers[row.channel.key])?.toString() == query } == true
+        }
+    }
+    tool?.let { open ->
+        StationEditorTool(tv, board, source, groups, draft, favourites, numbers, open, { tool = null }) {
+            update(it)
+            selected = emptySet()
+            tool = null
+        }
+    }
+    if (selected.isNotEmpty()) {
+        Text(stringResource(R.string.live_station_count, selected.size),
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = VortXTheme.type.label)
+        StationControls {
+            for (hide in listOf(true, false)) {
+                EditAction(tv, stringResource(if (hide) R.string.live_station_hide else R.string.live_station_show)) {
+                    change(layout.visibility(selected, groups = group == null, hide = hide))
+                    selected = emptySet()
+                }
+            }
+            EditAction(tv, stringResource(R.string.live_station_all), enabled = shown.size in 1..MAX_STATION_MEMBERS) {
+                selected = shown.mapTo(mutableSetOf()) { it.id }
+            }
+            EditAction(tv, stringResource(R.string.live_station_clear)) { selected = emptySet() }
+        }
     }
     LazyColumn(contentPadding = PaddingValues(6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item(key = "title") {
-            Text(group?.title ?: title, style = VortXTheme.type.sectionTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(group?.let { guideListingText(layout.groupNames[it.id] ?: it.title) } ?: title,
+                style = VortXTheme.type.sectionTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(stringResource(if (group == null) R.string.live_layout_description else R.string.live_layout_every_group),
                 style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
         }
-        if (group == null) item(key = "hide-new") {
-            val enabled = draft.knownGroups != null
-            EditAction(tv, stringResource(if (enabled) R.string.live_layout_new_on else R.string.live_layout_new_off),
-                selected = enabled) { update(draft.hideNew(!enabled, groups)) }
+        if (group == null) item(key = "tools") {
+            StationControls {
+                EditAction(tv, stringResource(R.string.live_station_create), enabled = custom.size < MAX_STATION_GROUPS) {
+                    tool = StationTool.Custom(null)
+                }
+                EditAction(tv, stringResource(R.string.live_station_prefix), selected = layout.prefix != null) {
+                    tool = StationTool.Prefix
+                }
+                EditAction(tv, stringResource(R.string.live_station_favourites),
+                    enabled = favourites.isNotEmpty() || draft.choices.favouriteOrder.isNotEmpty()) { tool = StationTool.Favourites }
+                val enabled = layout.knownGroups != null
+                EditAction(tv, stringResource(if (enabled) R.string.live_layout_new_on else R.string.live_layout_new_off),
+                    selected = enabled) { change(layout.hideNew(!enabled, groups)) }
+            }
         }
         item(key = "filter") {
-            OutlinedTextField(value = search, onValueChange = { search = it }, singleLine = true,
+            OutlinedTextField(value = search, onValueChange = { search = it.take(128) }, singleLine = true,
                 label = { Text(stringResource(if (group == null) R.string.live_layout_find_group else R.string.live_layout_find_channel)) },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }), modifier = Modifier.fillMaxWidth())
@@ -180,33 +247,61 @@ private fun EditListing(
         }
         itemsIndexed(shown, key = { _, entry -> entry.id }) { index, entry ->
             val rail = entry.rail
-            val hidden = if (rail != null) draft.groupHidden(entry.id) else entry.id in draft.hiddenChannels
+            val local = custom[entry.id]
+            val hidden = if (rail != null) layout.groupHidden(entry.id) else entry.id in layout.hiddenChannels
             val status = when {
                 hidden -> R.string.live_layout_hidden
-                group != null && draft.groupHidden(group.id) -> R.string.live_layout_group_hidden
+                group != null && layout.groupHidden(group.id) -> R.string.live_layout_group_hidden
                 else -> R.string.live_layout_visible
             }
+            val label = guideListingText(entry.title)
+            val number = entry.listing?.let { layout.stationNumbers[entry.id] ?: numbers[it.channel.key] }
+            val home = LiveHomeGroup(source, entry.id)
+            val chosen = draft.choices.home == home
             Column(Modifier.fillMaxWidth().background(VortXTheme.colors.control, VortXShapes.card).padding(10.dp)) {
-                Text(entry.title, style = VortXTheme.type.cardTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(stringResource(status), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
-                Row(Modifier.horizontalScroll(rememberScrollState()).padding(5.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(if (number != null) "$number · $label" else label, style = VortXTheme.type.cardTitle,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val kind = when {
+                    local?.follow != null -> R.string.live_station_follow
+                    local != null -> R.string.live_station_manual
+                    else -> null
+                }
+                Text(listOfNotNull(stringResource(status), kind?.let { stringResource(it) },
+                    if (chosen) stringResource(R.string.live_station_on_home) else null,
+                    if (entry.title != entry.original) guideListingText(entry.original) else null).joinToString(" · "),
+                    style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
+                StationControls {
                     val action = stringResource(if (hidden) R.string.live_layout_show else R.string.live_layout_hide)
-                    EditAction(tv, action, description = stringResource(R.string.live_layout_toggle, action, entry.title),
+                    EditAction(tv, action, description = stringResource(R.string.live_layout_toggle, action, label),
                         status = stringResource(status)) {
-                        update(if (rail == null) draft.toggleChannel(entry.id) else draft.toggleGroup(entry.id))
+                        change(if (rail == null) layout.toggleChannel(entry.id) else layout.toggleGroup(entry.id))
                     }
-                    if (rail != null) {
+                    if (rail != null && local == null) {
                         EditAction(tv, stringResource(R.string.live_layout_channels, rail.items.size),
-                            description = stringResource(R.string.live_layout_in_group, entry.title)) { select(rail) }
+                            description = stringResource(R.string.live_layout_in_group, label)) { select(rail.id) }
                     }
-                    if (search.isBlank() && entries.size > 1) {
-                        for (step in listOf(-1, 1)) {
-                            val description = stringResource(if (step < 0) R.string.live_layout_up else R.string.live_layout_down, entry.title)
-                            EditAction(tv, if (step < 0) "↑" else "↓", enabled = index + step in entries.indices,
-                                description = description) {
-                                update(draft.move(group?.id, entries.map { it.id }, index, step))
-                            }
+                    EditAction(tv, stringResource(R.string.live_station_edit),
+                        description = stringResource(R.string.live_station_edit_entry, label)) {
+                        tool = if (local != null) StationTool.Custom(local)
+                        else StationTool.Label(entry.id, entry.original, entry.listing)
+                    }
+                    val picked = entry.id in selected
+                    val pick = stringResource(if (picked) R.string.live_station_unselect else R.string.live_station_select)
+                    EditAction(tv, pick, selected = picked, enabled = picked || selected.size < MAX_STATION_MEMBERS,
+                        description = stringResource(R.string.live_layout_toggle, pick, label)) {
+                        selected = if (picked) selected - entry.id else selected + entry.id
+                    }
+                    if (homeAllowed && rail != null && (chosen || !hidden && rail.items.any {
+                            it.item.isStation() && it.channel.stationKey !in layout.hiddenChannels
+                        })) {
+                        val homeAction = stringResource(if (chosen) R.string.live_station_remove_home else R.string.live_station_home)
+                        EditAction(tv, homeAction, selected = chosen,
+                            description = stringResource(R.string.live_layout_toggle, homeAction, label)) {
+                            update(draft.copy(choices = draft.choices.copy(home = if (chosen) null else home)))
                         }
+                    }
+                    if (search.isBlank() && entries.size > 1) StationMove(tv, label, index, entries.size) { step ->
+                        change(layout.move(group?.id, entries.map { it.id }, index, step))
                     }
                 }
             }
@@ -215,7 +310,16 @@ private fun EditListing(
 }
 
 @Composable
-private fun EditAction(
+internal fun StationMove(tv: Boolean, label: String, index: Int, size: Int, move: (Int) -> Unit) {
+    for (step in listOf(-1, 1)) {
+        val description = stringResource(if (step < 0) R.string.live_layout_up else R.string.live_layout_down, label)
+        EditAction(tv, if (step < 0) "↑" else "↓", enabled = index + step in 0 until size,
+            description = description) { move(step) }
+    }
+}
+
+@Composable
+internal fun EditAction(
     tv: Boolean, label: String, modifier: Modifier = Modifier, selected: Boolean = false, enabled: Boolean = true,
     description: String? = null, status: String? = null, click: () -> Unit,
 ) {

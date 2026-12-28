@@ -130,6 +130,8 @@ struct DetailView: View {
 
     // BEGIN RANDOM PICK EPISODE STATE
     @State private var randomEpisodeSession = RandomPickPolicy.Session()
+    @State private var randomEpisodeShuffle: EpisodeShuffleAdmission?
+    @State private var randomEpisodeUnavailable = false
     @State private var randomEpisodePreview: RandomPickPolicy.Ticket?
     @State private var randomEpisodeAccess: RandomPickUIAccess?
     @State private var randomEpisodeSource: RandomPickPolicy.EpisodeSource?
@@ -262,10 +264,12 @@ struct DetailView: View {
                 RandomPickPreviewCard(ticket: ticket,
                     onOpen: { openRandomEpisode(ticket, autoPlay: false) },
                     onPlay: { openRandomEpisode(ticket, autoPlay: true) },
-                    onPickAgain: { pickRandomEpisodeAgain(ticket) })
+                    onPickAgain: { pickRandomEpisodeAgain(ticket) },
+                    shuffle: randomEpisodeShuffle?.choice)
                     .id(ticket.id)
             }
         }
+        .episodeShuffleNotice($randomEpisodeUnavailable)
         .navigationDestination(isPresented: randomEpisodePresented) { randomEpisodeDestination }
         .onReceive(profiles.$activeID) { profileID in
             if let ticket = randomEpisodeSession.ticket, ticket.profileID != profileID { clearRandomEpisodePick() }
@@ -1287,18 +1291,24 @@ struct DetailView: View {
     // BEGIN RANDOM PICK EPISODE HELPERS
     private var randomEpisodeScope: String { "detail:\(metaRequestID):\(effectiveType)" }
 
-    private func selectRandomEpisode() {
+    private func selectRandomEpisode(_ choice: RandomPickPolicy.Shuffle? = nil) {
         randomPlayIntent?.revoke() // A new manual action supersedes the Library Play request.
         guard let currentMeta = fencedMeta else { clearRandomEpisodePick(); return }
         guard let access = RandomPickUIAccess.capture(profiles: profiles, core: core) else { clearRandomEpisodePick(); return }
-        let candidates = RandomPickPolicy.eligibleEpisodes(currentMeta.videos ?? [], now: Date())
+        guard playbackQueueToken == nil, initialTraktNextEpisodeOffer == nil,
+              let option = choice ?? randomEpisodeShuffle?.choice,
+              let shuffle = EpisodeShuffleAdmission(choice: option, meta: currentMeta, core: core, profiles: profiles)
+        else { clearRandomEpisodePick(); randomEpisodeUnavailable = true; return }
+        let candidates = shuffle.candidates(core: core, profiles: profiles)
+        let currentID = core.detailEpisodePosition(id: currentMeta.id, type: currentMeta.type)?.videoId
         var generator = SystemRandomNumberGenerator()
+        randomEpisodeShuffle = shuffle
         randomEpisodeAccess = access
         randomEpisodeSource = RandomPickPolicy.EpisodeSource(currentMeta)
-        randomEpisodePreview = randomEpisodeSession.select(
-            candidates.map { RandomPickPolicy.episodeRecord($0, type: currentMeta.type) },
+        randomEpisodePreview = randomEpisodeSession.selectEpisode(
+            candidates, type: currentMeta.type, options: option, currentID: currentID,
             profileID: profiles.activeID, scope: randomEpisodeScope, using: &generator)
-        if randomEpisodePreview == nil { clearRandomEpisodePick() }
+        if randomEpisodePreview == nil { clearRandomEpisodePick(); randomEpisodeUnavailable = true }
     }
 
     private func currentRandomEpisode(_ origin: RandomPickPolicy.Ticket) -> (CoreMetaItem, CoreVideo)? {
@@ -1307,7 +1317,7 @@ struct DetailView: View {
               RandomPickPolicy.EpisodeSource(currentMeta) == randomEpisodeSource else {
             clearRandomEpisodePick(); return nil
         }
-        let current = RandomPickPolicy.eligibleEpisodes(currentMeta.videos ?? [], now: Date())
+        let current = randomEpisodeShuffle?.candidates(core: core, profiles: profiles)
             .first { $0.id == origin.record.identity.id }
         guard randomEpisodeSession.accepts(origin, profileID: profiles.activeID, scope: randomEpisodeScope,
                 ownerIsCurrent: randomEpisodeAccess?.isCurrent(profiles: profiles, core: core) == true,
@@ -1322,6 +1332,7 @@ struct DetailView: View {
                                                      source: RandomPickPolicy.EpisodeSource) -> Bool {
         guard randomEpisodeSession.ticket == origin, let currentMeta = fencedMeta,
               RandomPickPolicy.EpisodeSource(currentMeta) == source,
+              let shuffle = randomEpisodeShuffle, shuffle.permits(video, core: core, profiles: profiles),
               RandomPickPolicy.eligibleEpisodes([video], now: Date()).contains(video) else { return false }
         return randomEpisodeSession.accepts(origin, profileID: profiles.activeID, scope: randomEpisodeScope,
             ownerIsCurrent: randomEpisodeAccess?.isCurrent(profiles: profiles, core: core) == true,
@@ -1376,6 +1387,7 @@ struct DetailView: View {
         randomEpisodePreview = nil
         randomEpisodeRoute = nil
         randomEpisodeSource = nil
+        randomEpisodeShuffle = nil
         randomEpisodeAccess = nil
         randomEpisodeSession.clear()
     }
@@ -1472,10 +1484,6 @@ struct DetailView: View {
                             .id("detailContent")
                         } else {
                             HStack(spacing: Theme.Space.md) {
-                                Button(action: selectRandomEpisode) {
-                                    Label("Random episode", systemImage: "shuffle")
-                                }
-                                .buttonStyle(ChipButtonStyle())
                                 SeriesReminderButton(meta: meta).id(meta.id)
                                 if let candidate = PlaybackTitleQueuePolicy.Candidate(
                                     contentID: meta.id, type: effectiveType, title: meta.name
@@ -1492,7 +1500,7 @@ struct DetailView: View {
                                                  playbackQueueToken: playbackQueueToken,
                                                  onSeasonPickerFocus: {
                                                      proxy.scrollTo(CoreSeasonedEpisodes.seasonPickerAnchor, anchor: .center)
-                                                 })
+                                                 }, onShuffle: { selectRandomEpisode($0) })
                                 .id("detailContent")
                         }
                         castSection
@@ -1720,7 +1728,7 @@ struct DetailView: View {
                     Spacer().frame(height: 380)
                     VStack(alignment: .leading, spacing: Theme.Space.sm) {
                         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
-                            Text(m.name)
+                            Text(verbatim: liveChannelPage?.channel.tileName ?? m.name)
                                 .font(Theme.Typography.hero).tracking(-1.5)
                                 .foregroundStyle(Theme.Palette.textPrimary)
                                 .lineLimit(2).minimumScaleFactor(0.6)
@@ -2313,6 +2321,7 @@ struct CoreSeasonedEpisodes: View {
     /// Scroll the season picker into the parent viewport before this view seats focus on its selected chip.
     /// Only the first episode row requests this; deeper rows keep native previous-row navigation.
     var onSeasonPickerFocus: (() -> Void)?
+    var onShuffle: ((RandomPickPolicy.Shuffle) -> Void)? = nil
     @AppStorage("vortx.spoilerBlur") private var spoilerBlur = true   // observed so a Settings toggle redraws; effective value via SpoilerBlurSetting (user wins over the RemoteConfig fleet default)
     // Spoiler-safe mode (SourcePreferences.spoilerSafeKey): veil an UNWATCHED episode's art + synopsis until it
     // is revealed. On tvOS the reveal is FOCUS: the focused row (focusedEpisode == v.id) un-blurs + shows its
@@ -2520,10 +2529,10 @@ struct CoreSeasonedEpisodes: View {
     }
 
     private func refreshEpisodePage() {
+        let hidden = hiddenEpisodeIDs
         let page = EpisodeDetailPage(navigation: episodeNavigation, selected: selectedEpisodes, available: videos,
             season: season, spoilerSafe: spoilerSafe, watched: watched, ratings: episodeRatings.byEpisode,
-            ratingSeason: episodeRatings.season, ratingTitle: episodeRatings.title, title: meta.id)
-        let hidden = hiddenEpisodeIDs
+            ratingSeason: episodeRatings.season, ratingTitle: episodeRatings.title, title: meta.id, hidden: hidden)
         episodes = hidden.isEmpty ? page.episodes : page.episodes.filter { !hidden.contains($0.id) }
         episodeSections = page.sections
         canRankEpisodes = page.canRank
@@ -2558,6 +2567,18 @@ struct CoreSeasonedEpisodes: View {
         requestEpisodeFocus(target.videoID)
     }
 
+    @ViewBuilder private var episodeShuffleControl: some View {
+        if let onShuffle, !meta.indicatesLive, playbackQueueToken == nil, initialTraktNextEpisodeOffer == nil,
+           profiles.active?.isKids == false, !WatchPartyLobby.shared.isPartyPage(watchPartyPage) {
+            EpisodeShuffleButton(season: season) { choice in
+                guard presenter.request == nil else { return }
+                noteEpisodeInteraction()
+                onShuffle(choice)
+            }
+            .id("shuffle-\(episodeScope)-\(season)")
+        }
+    }
+
     private var episodeFinder: some View {
         let owner = episodeScope, shown = season, lifetime = episodeNavigationLifetime
         func current() -> Bool {
@@ -2583,18 +2604,15 @@ struct CoreSeasonedEpisodes: View {
                     if selectedEpisodes.count > 1 {
                         let descending = episodeNavigation.order == .descending
                         Button(action: reverseEpisodeOrder) {
-                            Label(descending ? "Newest first" : "Oldest first",
-                                  systemImage: descending ? "arrow.down" : "arrow.up")
+                            Image(systemName: descending ? "arrow.down" : "arrow.up")
                         }
-                        .buttonStyle(ChipButtonStyle(selected: episodeNavigation.order != .rating))
-                        .accessibilityHint(episodeNavigation.order == .ascending ? "Show newest episodes first" : "Show oldest episodes first")
+                        .buttonStyle(ChipButtonStyle(selected: descending || episodeNavigation.order == .ascending))
+                        .accessibilityLabel(Text(verbatim: (episodeNavigation.order == .ascending
+                            ? EpisodeNavigator.Order.descending : .ascending).label))
                         .focused($orderFocused)
-                        if canRankEpisodes {
-                            Button { setEpisodeOrder(.rating) } label: {
-                                Label("Highest rated", systemImage: "star.fill")
-                            }
-                            .buttonStyle(ChipButtonStyle(selected: episodeNavigation.order == .rating))
-                        }
+                        EpisodeOrderButton(order: episodeNavigation.order, canRank: canRankEpisodes,
+                                           change: setEpisodeOrder)
+                            .id(episodeNavigationLifetime)
                     }
                 }
             }
@@ -2620,6 +2638,7 @@ struct CoreSeasonedEpisodes: View {
                 if meta.type == "series" {
                     HStack(spacing: Theme.Space.sm) {
                         if meta.behaviorHints?.hasScheduledVideos != true {
+                            episodeShuffleControl
                             EpisodeChartControl(title: meta.id, viewer: episodeScope, videos: videos,
                                                 watched: { episodeHistoryReady ? localWatched : nil },
                                                 scores: chartScores, offer: initialTraktNextEpisodeOffer,

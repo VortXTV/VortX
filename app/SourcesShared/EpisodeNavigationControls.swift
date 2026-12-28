@@ -1,5 +1,30 @@
 import SwiftUI
 
+extension EpisodeNavigator.Order {
+    var label: String {
+        switch self {
+        case .ascending: String(localized: "Lowest number first")
+        case .descending: String(localized: "Highest number first")
+        case .unwatchedFirst: String(localized: "Unwatched first")
+        case .oldestAirDate: String(localized: "Oldest air date")
+        case .newestAirDate: String(localized: "Newest air date")
+        case .rating: String(localized: "Highest rated")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .ascending: "arrow.up"
+        case .descending: "arrow.down"
+        case .unwatchedFirst: "circle.dotted"
+        case .oldestAirDate: "calendar.badge.minus"
+        case .newestAirDate: "calendar.badge.plus"
+        case .rating: "star.fill"
+        }
+    }
+
+}
+
 /// Detail and the player share the same compact search field. On Apple TV the player's
 /// single remote catcher supplies its own virtual controls and system keyboard.
 struct EpisodeNavigationControls: View {
@@ -106,27 +131,57 @@ struct EpisodeNavigationControls: View {
         }
     }
 
+    var orders: [EpisodeNavigator.Order] { EpisodeNavigator.Order.available(canRank: canRank) }
+
+    var orderSelection: Binding<EpisodeNavigator.Order> {
+        Binding(get: { navigation.order }, set: { order in
+            guard orders.contains(order) else { return }
+            var next = navigation
+            next.order = order
+            change(next)
+        })
+    }
+
     #if !os(tvOS)
     private var sort: some View {
         Menu {
-            Picker("Episode order", selection: Binding(get: { navigation.order }, set: { order in
-                var next = navigation
-                next.order = order
-                change(next)
-            })) {
-                Text("Oldest first").tag(EpisodeNavigator.Order.ascending)
-                Text("Newest first").tag(EpisodeNavigator.Order.descending)
-                if canRank { Text("Highest rated").tag(EpisodeNavigator.Order.rating) }
+            Picker("Episode order", selection: orderSelection) {
+                ForEach(orders, id: \.self) { order in
+                    Label(order.label, systemImage: order.symbol).tag(order)
+                }
             }
         } label: {
-            Image(systemName: navigation.order == .rating ? "star.fill"
-                : navigation.order == .descending ? "arrow.down" : "arrow.up")
-                .frame(width: 40, height: 44)
+            Image(systemName: navigation.order.symbol).frame(width: 44, height: 44)
         }
         .fixedSize()
         .accessibilityLabel("Episode order")
-        .accessibilityValue(navigation.order == .rating ? Text("Highest rated")
-            : navigation.order == .descending ? Text("Newest first") : Text("Oldest first"))
+        .accessibilityValue(Text(verbatim: navigation.order.label))
+        .accessibilityIdentifier("episode.order")
     }
     #endif
 }
+
+#if os(tvOS)
+struct EpisodeOrderButton: View {
+    let order: EpisodeNavigator.Order
+    let canRank: Bool
+    let change: (EpisodeNavigator.Order) -> Void
+    @State private var choosingOrder = false
+
+    var body: some View {
+        Button { choosingOrder = true } label: {
+            Label(order.label, systemImage: order.symbol)
+        }
+        .buttonStyle(ChipButtonStyle(selected: order != .ascending && order != .descending))
+        .accessibilityLabel("Episode order")
+        .accessibilityValue(Text(verbatim: order.label))
+        .accessibilityIdentifier("episode.order")
+        .confirmationDialog("Episode order", isPresented: $choosingOrder, titleVisibility: .visible) {
+            ForEach(EpisodeNavigator.Order.available(canRank: canRank), id: \.self) { value in
+                Button(value.label) { change(value) }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+}
+#endif

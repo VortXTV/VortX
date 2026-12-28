@@ -62,7 +62,8 @@ internal class LiveBackupChoice(
     val listing: LiveStationBoard.Listing, val playlist: Int, val position: Int, val group: String,
 ) {
     val key get() = listing.channel.stationKey
-    fun matches(query: String) = listing.item.name.contains(query, ignoreCase = true) ||
+    fun matches(query: String) = listing.channel.name.contains(query, ignoreCase = true) ||
+        listing.item.name.contains(query, ignoreCase = true) ||
         group.contains(query, ignoreCase = true)
 }
 

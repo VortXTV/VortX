@@ -78,6 +78,8 @@ import com.vortx.android.model.DiscoverResult
 import com.vortx.android.model.DiscoverQuery
 import com.vortx.android.model.DiscoverRefinement
 import com.vortx.android.model.LibraryResult
+import com.vortx.android.model.LiveTypes
+import com.vortx.android.iptv.LiveViewModel
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.advancedDiscoverGenreOptions
@@ -528,7 +530,9 @@ class HomeViewModel internal constructor(
                         clearOwnerPersonalizedRows()
                         if (update.rows.isEmpty() && !update.authoritative) _state.value = UiState.Loading
                     }
-                    val rows = (reduced as UiState.Success).data
+                    // Live has its own viewer-filtered row. Raw catalogues must never become
+                    // ordinary Home posters, surprise candidates or an unfiltered hero.
+                    val rows = (reduced as UiState.Success).data.filterNot { it.type?.let(LiveTypes::contains) == true }
                     if (update.authoritative) {
                         pendingContinueWatchingDismissals.clear()
                         continueWatchingRollbacks.clear()
@@ -1757,6 +1761,7 @@ class SearchViewModel(
     val history: StateFlow<List<String>> = _history.asStateFlow()
 
     private val stateScope = scopeOverride ?: viewModelScope
+    internal val liveStations = LiveViewModel(repo, stateScope, searchProjection = true)
 
     init {
         // The same profile ID can exist under two accounts. Retire old queries even when the
@@ -1765,6 +1770,7 @@ class SearchViewModel(
             historyStore.viewers.collect { viewer ->
                 if (_request.value.viewer != viewer) {
                     viewerGeneration++
+                    liveStations.publishSearch(null)
                     dispatched = null
                     _request.value = SearchRequest("", true, viewer)
                     pageRequests.tryReceive() // Only one click can be buffered.
@@ -1809,10 +1815,12 @@ class SearchViewModel(
                     }
                         .map { (items, isLoading, actions) ->
                             if (!current(request)) return@map idle
-                            val content = if (isLoading && items.isEmpty()) {
+                            // A raw station hit lacks the exact visible membership and safe route.
+                            val titles = items.filterNot { LiveTypes.contains(it.type.id) }
+                            val content = if (isLoading && titles.isEmpty()) {
                                 UiState.Loading
                             } else {
-                                UiState.Success(items)
+                                UiState.Success(titles)
                             }
                             SearchScreenState(rawQuery, content, isLoading, actions)
                         }
@@ -1863,21 +1871,28 @@ class SearchViewModel(
                         emitAll(repo.searchHomeUpdates { mount, profile -> historyStore.admits(viewer, mount, profile) })
                     } else emitAll(repo.homeUpdates())
                 }
-            }.catch { emit(null) }.map { viewer to it }
+            }.catch { emit(null) }.map { home ->
+                if (_request.value.viewer == viewer && historyStore.viewer() == viewer) {
+                    liveStations.publishSearch(home?.takeIf { viewer != null && !viewer.kids && it.profileId == viewer.profile })
+                }
+                viewer to home
+            }
         },
         engineSuggestions,
     ) { screen, (viewer, home), (engineQuery, engine) ->
         val request = _request.value
         if (!current(request) || viewer != request.viewer || screen.query != request.text ||
             engineQuery != (viewer to screen.query)) return@combine emptyList()
-        val rows = home?.rows.orEmpty()
+        val rows = home?.rows.orEmpty().filterNot { it.type?.let(LiveTypes::contains) == true }
         val continueWatching = rows.firstOrNull { it.id == CONTINUE_WATCHING_ROW_ID }?.items.orEmpty()
+            .filterNot { LiveTypes.contains(it.type.id) }
         val board = rows.filterNot { it.id == CONTINUE_WATCHING_ROW_ID }.flatMap { it.items }
+            .filterNot { LiveTypes.contains(it.type.id) }
         val results = (screen.content as? UiState.Success)?.data.orEmpty()
         searchSuggestionTitles(
             query = screen.query,
             continueWatching = continueWatching,
-            engineSuggestions = engine,
+            engineSuggestions = engine.filterNot { LiveTypes.contains(it.type) },
             currentResults = results,
             homeBoard = board,
         )

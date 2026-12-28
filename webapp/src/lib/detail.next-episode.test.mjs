@@ -1961,3 +1961,62 @@ test("after credits validates the original complete episode inventory, exact pri
     closeDetail();
   }
 });
+
+test("series shuffle in the web player uses the retained release and keeps natural Next independent of display order", async t => {
+  t.after(clearEpisodeChoices);
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  const host = newHost();
+  await openDetail(host, [], "series", series.id); await flush();
+  host.querySelector('[data-episode-order="descending"]').click();
+  await action("open-episode", { videoId: "tt7:1:1" }); await flush();
+  await action("play-best");
+  firstFrame(f, 0, 1920, 1080);
+  const browser = f.played[0].options.browse;
+  const choices = browser.shuffle.pool(1, true);
+  assert.deepEqual(choices.map(v => v.id), ["tt7:1:2", "tt7:1:3"]);
+  assert.equal(f.calls("tt7:1:2"), 0);
+  browser.play(choices[0]);
+  await flush();
+  assert.equal(f.played[1].options.item.resumeId, "tt7:1:2");
+  firstFrame(f, 1, 1920, 1080);
+  f.played[1].options.onNextEpisode();
+  await flush();
+  assert.deepEqual(f.played.map(play => play.options.item.resumeId), ["tt7:1:1", "tt7:1:2", "tt7:1:3"]);
+});
+
+test("series shuffle cancels a private suggestion when the viewer opens the episode label editor", async t => {
+  t.after(clearEpisodeChoices);
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  const host = newHost();
+  await openDetail(host, [], "series", series.id); await flush();
+  const find = key => host.querySelector('[data-shuffle="' + key + '"]');
+  find("toggle").click();
+  find("private").click();
+  const stale = find("open");
+  await pressChoice(host, "episode-options");
+  assert.equal(find("toggle"), null);
+  stale.click();
+  await pressChoice(host, "episode-options");
+  assert.equal(find("toggle").getAttribute("aria-expanded"), "false");
+  assert.equal(f.played.length, 0);
+  for (const video of series.videos) assert.equal(f.calls(video.id), 0);
+});
+
+test("series shuffle retains raw provider exclusions in the player without reordering Next", async t => {
+  t.after(clearEpisodeChoices);
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  f.meta = async () => ({ ...series, videos: [
+    ...series.videos,
+    { id: "foreign", season: 1, episode: 4, behaviorHints: { parentId: "another" } },
+    { id: "trailer", season: 1, episode: 5, behaviorHints: { isTrailer: true } },
+    { id: "part", season: 1, episode: 6, partNumber: 2 },
+  ] });
+  await watchEpisode(newHost(), 1);
+  firstFrame(f, 0, 1920, 1080);
+  const { browse, onNextEpisode } = f.played[0].options;
+  assert.deepEqual(browse.shuffle.pool(null, false).map(v => v.id), ["tt7:1:2", "tt7:1:3"]);
+  assert.equal(browse.episodes().length, 6, "manual chooser keeps the full listing");
+  onNextEpisode(); await flush();
+  assert.equal(f.played[1].options.item.resumeId, "tt7:1:2");
+  for (const id of ["foreign", "trailer", "part"]) assert.equal(f.calls(id), 0);
+});

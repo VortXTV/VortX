@@ -44,6 +44,8 @@ struct IPTVSettingsView: View {
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
 
+                LiveGuideSettingsButton()
+                    .disabled(isWorking || removingSlug != nil)
                 if profiles.active?.isOwner == true, profiles.active?.isKids == false, !profiles.needsPicker {
                     if !store.playlists.isEmpty { installedSection }
                     registrationRecovery
@@ -57,6 +59,7 @@ struct IPTVSettingsView: View {
             .frame(maxWidth: 720, alignment: .leading)
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
+        .liveTVProfileBinding()
         .task(id: core.captureNativeAddonEditTarget()?.generation) {
             refreshRemovals(core.captureNativeAddonEditTarget())
         }

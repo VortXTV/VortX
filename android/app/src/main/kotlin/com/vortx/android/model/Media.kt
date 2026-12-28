@@ -264,6 +264,8 @@ data class Episode(
     /** Keep missing catalogue coordinates distinct from the display defaults of zero. */
     val hasExplicitSeason: Boolean = true,
     val hasExplicitEpisode: Boolean = true,
+    /** A client-only provider veto for shuffle. Manual browsing retains the original row. */
+    @Transient internal val shuffleBlocked: Boolean = false,
 ) {
     /** UTC lower bound for automatic selection. A supplied but invalid date cannot become an
      * undated legacy episode when the local download index is saved. */

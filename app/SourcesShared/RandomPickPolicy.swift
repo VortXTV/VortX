@@ -22,8 +22,17 @@ enum RandomPickPolicy {
         let record: Record
     }
 
+    /// The season is the visible selector's value. Nil means the entire current series.
+    struct Shuffle: Equatable {
+        let season: Int?
+        let avoidRepeats: Bool
+    }
+
     struct Session {
         private(set) var ticket: Ticket?
+
+        private var drawn = Set<String>()
+        private var shuffle: Shuffle?
 
         mutating func select<R: RandomNumberGenerator>(
             _ records: [Record], profileID: UUID?, scope: String,
@@ -49,7 +58,11 @@ enum RandomPickPolicy {
                 && ownerIsCurrent && currentRecord == origin.record
         }
 
-        mutating func clear() { ticket = nil }
+        mutating func clear() {
+            ticket = nil
+            shuffle = nil
+            drawn.removeAll()
+        }
     }
 
     /// Captured metadata is also the invalidation receipt. Compare only while a
@@ -125,13 +138,14 @@ enum RandomPickPolicy {
     }
 
     static func eligibleEpisodes(_ videos: [CoreVideo], now: Date,
-                                 knownUnavailableIDs: Set<String> = []) -> [CoreVideo] {
+                                 knownUnavailableIDs: Set<String> = [], forShuffle: Bool = false) -> [CoreVideo] {
         // One opaque ID with conflicting coordinates cannot identify an exact route.
         // Reject all of its variants rather than make arrival order authoritative.
         var records: [String: CoreVideo] = [:]
         var ambiguous = Set<String>()
         for video in videos {
-            if let old = records[video.id], old.season != video.season || old.episode != video.episode {
+            if let old = records[video.id], old.season != video.season || old.episode != video.episode
+                || (forShuffle && old.released != video.released) {
                 ambiguous.insert(video.id)
             }
             records[video.id] = video
@@ -143,7 +157,13 @@ enum RandomPickPolicy {
                   let season = video.season, let episode = video.episode,
                   season >= 0, episode >= 0, !ambiguous.contains(video.id),
                   !knownUnavailableIDs.contains(video.id) else { return false }
-            if let date = parser.date(video.released), date > now { return false }
+            if forShuffle, season == 0 || episode == 0 { return false }
+            if let date = parser.date(video.released) {
+                if date > now { return false }
+            } else if forShuffle, let raw = video.released,
+                      !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return false
+            }
             return seen.insert(video.id).inserted
         }
     }
@@ -180,5 +200,41 @@ enum RandomPickPolicy {
               calendar.dateComponents([.year, .month, .day], from: date) == parts else { return nil }
         return date
         }
+    }
+}
+
+extension RandomPickPolicy.Shuffle {
+    func episodes(_ videos: [CoreVideo], watched: Set<String>?, excluded: Set<String>, now: Date) -> [CoreVideo] {
+        guard !avoidRepeats || watched != nil else { return [] }
+        let denied = avoidRepeats ? excluded.union(watched ?? []) : excluded
+        // Check ambiguity across the full inventory before projecting the selected season.
+        let available = RandomPickPolicy.eligibleEpisodes(videos, now: now, knownUnavailableIDs: denied,
+                                                          forShuffle: true)
+        return available.filter { season == nil || $0.season == season }
+    }
+}
+
+extension RandomPickPolicy.Session {
+    /// Keep a bag only for this preview. Never persist a draw as viewer history.
+    mutating func selectEpisode<R: RandomNumberGenerator>(
+        _ episodes: [CoreVideo], type: String, options: RandomPickPolicy.Shuffle, currentID: String?,
+        profileID: UUID?, scope: String, using generator: inout R
+    ) -> RandomPickPolicy.Ticket? {
+        guard !episodes.isEmpty else { clear(); return nil }
+        if ticket?.profileID != profileID || ticket?.scope != scope || shuffle != options {
+            clear()
+            shuffle = options
+        }
+        var pool = episodes
+        if options.avoidRepeats {
+            let unseen = episodes.filter { !drawn.contains($0.id) }
+            if unseen.isEmpty { drawn.removeAll() } else { pool = unseen }
+        }
+        if pool.count > 1, let prior = ticket?.record.identity.id { pool.removeAll { $0.id == prior } }
+        if pool.count > 1, let currentID { pool.removeAll { $0.id == currentID } }
+        let records = pool.map { RandomPickPolicy.episodeRecord($0, type: type) }
+        let picked = select(records, profileID: profileID, scope: scope, using: &generator)
+        if options.avoidRepeats, let picked { drawn.insert(picked.record.identity.id) }
+        return picked
     }
 }

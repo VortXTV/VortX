@@ -162,6 +162,15 @@ struct FixtureMetaDetails { var meta: FixtureMeta? }
         grid.setEpisodeOrder(.rating)
         expect(grid.episodes.first?.id == "ep2" && grid.episodeIDs == season.map(\.id),
                "rating sorts the presentation without ranking a concealed episode or altering natural order")
+        grid.setEpisodeOrder(.unwatchedFirst)
+        expect(grid.episodes.first?.id == "ep6" && grid.pendingFocusEpisode?.videoID == "ep5",
+               "unwatched rows lead while focus follows the actual video")
+        grid.setEpisodeOrder(.newestAirDate)
+        expect(grid.episodes.first?.id == "ep13" && grid.upNextEpisodeID == "ep6",
+               "air date ordering cannot retarget Up Next")
+        grid.setEpisodeOrder(.oldestAirDate)
+        expect(grid.episodes.first?.id == "ep13" && grid.episodes.last?.id == "ep12",
+               "unknown dates stay last in either direction")
         grid.episodeNavigation.search("2x1")
         grid.refreshEpisodePage()
         expect(grid.episodes.map(\.id) == ["second"] && grid.upNextEpisodeID == "ep6",

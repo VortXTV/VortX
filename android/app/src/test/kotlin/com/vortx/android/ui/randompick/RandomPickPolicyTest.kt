@@ -118,7 +118,7 @@ class RandomPickPolicyTest {
     }
 
     @Test
-    fun `unknown release dates remain eligible while known future timestamps are excluded`() {
+    fun `missing release dates remain eligible while malformed and future timestamps are excluded`() {
         val past = episode("past", 1, 1)
         val atNow = episode("now", 1, 2, now.toString())
         val offsetAtNow = episode("offset", 1, 3, "2026-10-23T14:00:00+02:00")
@@ -133,7 +133,7 @@ class RandomPickPolicyTest {
             now,
         )
 
-        assertEquals(listOf(past, atNow, offsetAtNow, unknown, blank, malformed), candidates)
+        assertEquals(listOf(past, atNow, offsetAtNow, unknown, blank), candidates)
     }
 
     @Test
@@ -146,15 +146,15 @@ class RandomPickPolicyTest {
         val detail = series(listOf(past, today, future, paddedFuture, invalidCalendarDate))
 
         assertNull(today.releasedDate)
-        assertEquals(listOf(past, today, invalidCalendarDate), RandomPickPolicy.episodeCandidates(detail, now))
+        assertEquals(listOf(past, today), RandomPickPolicy.episodeCandidates(detail, now))
         assertEquals(
-            listOf(past, today, future, paddedFuture, invalidCalendarDate),
+            listOf(past, today, future, paddedFuture),
             RandomPickPolicy.episodeCandidates(detail, Instant.parse("2026-10-24T00:00:00Z")),
         )
     }
 
     @Test
-    fun `episode candidates include S0E0 and episode zero in every season but reject negative coordinates and blank labels`() {
+    fun `shuffle excludes specials and implicit coordinates as well as negative coordinates and blank labels`() {
         val specialZero = episode("special-zero", 0, 0)
         val special = episode("special", 0, 1)
         val seasonOneZero = episode("season-one-zero", 1, 0)
@@ -165,6 +165,8 @@ class RandomPickPolicyTest {
                 specialZero,
                 special,
                 seasonOneZero,
+                first.copy(id = "number missing", hasExplicitEpisode = false),
+                first.copy(id = "season missing", hasExplicitSeason = false),
                 first,
                 later,
                 episode("negative-season", -1, 1),
@@ -175,7 +177,7 @@ class RandomPickPolicyTest {
             now,
         )
 
-        assertEquals(listOf(specialZero, special, seasonOneZero, first, later), candidates)
+        assertEquals(listOf(first, later), candidates)
     }
 
     @Test
@@ -188,6 +190,14 @@ class RandomPickPolicyTest {
 
         assertEquals(listOf(other, first), candidates)
         assertSame(first, candidates.last())
+    }
+
+    @Test
+    fun `a future duplicate cannot be masked by a stale undated copy`() {
+        val row = episode("stale", 2, 3, null)
+        val future = row.copy(released = now.plusSeconds(60).toString())
+        assertTrue(RandomPickPolicy.episodeCandidates(series(listOf(row, future)), now).isEmpty())
+        assertTrue(RandomPickPolicy.episodeCandidates(series(listOf(future, row)), now).isEmpty())
     }
 
     @Test

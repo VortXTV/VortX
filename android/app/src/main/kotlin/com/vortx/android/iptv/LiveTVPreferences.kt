@@ -32,6 +32,8 @@ val LiveGuideChannel.legacyKey: String? get() = if (legacyAllowed) LiveChannelKe
 /** Keep the original metadata object for playback, even when two providers list the same channel ID. */
 class LiveStationBoard internal constructor(
     catalogs: List<Catalog>, internal val layouts: Map<String, LiveChannelLayout>, omittedVisibility: Boolean,
+    internal val choices: LiveStationChoices = LiveStationChoices(), private val absentNumbers: Set<Int> = emptySet(),
+    internal val searchProjection: Boolean = false, internal val viewerScope: String? = null,
 ) {
     constructor(catalogs: List<Catalog>) : this(catalogs, emptyMap(), false)
     internal constructor(catalogs: List<Catalog>, layouts: Map<String, LiveChannelLayout>) : this(catalogs, layouts, false)
@@ -42,7 +44,7 @@ class LiveStationBoard internal constructor(
     // Resolve provider collisions, schedule vetoes and number claims before applying display choices.
     internal val allChannels = LiveGuidePolicy.channels(catalogs) { base, id ->
         layouts.isEmpty() || base.isEmpty() || layouts[guideDigest(base)]?.groupHidden(guideDigest(id)) != true
-    }
+    }.let { rows -> if (searchProjection) rows.map { it.copy(legacyAllowed = false) } else rows }
     internal val playlists: Map<String, List<Rail>>
     val channels: List<LiveGuideChannel>
     val rows: List<Rail>
@@ -80,6 +82,36 @@ class LiveStationBoard internal constructor(
 
     fun saved(keys: List<String>): List<Listing> = keys.mapNotNull(byKey::get).distinctBy { it.channel.key }
 
+    internal fun favourites(keys: List<String>): List<Listing> {
+        val saved = saved(keys)
+        if (choices.favouriteOrder.isEmpty()) return saved
+        val remaining = saved.associateByTo(linkedMapOf()) { it.channel.stationKey }
+        return choices.favouriteOrder.mapNotNull(remaining::remove) + remaining.values
+    }
+
+    internal fun favouriteChannels(visible: List<LiveGuideChannel>, favourites: List<String>): List<LiveGuideChannel> {
+        val allowed = visible.associateBy { it.stationKey }
+        return favourites(favourites).mapNotNull { allowed[it.channel.stationKey] }
+    }
+
+    internal val homeRow: Rail?
+        get() {
+            val home = choices.home ?: return null
+            val source = rows.singleOrNull { it.source == home.source && it.id == home.group } ?: return null
+            val stations = source.items.filter { it.item.isStation() }
+            return source.copy(items = stations).takeIf { stations.isNotEmpty() }
+        }
+
+    internal fun canNumber(source: String, draft: LiveChannelLayout, station: String, number: Int): Boolean =
+        number in 1..9999 && number !in absentNumbers &&
+            playlists[source]?.any { row -> row.items.any { it.channel.stationKey == station } } == true &&
+            draft.stationNumbers.none { it.key != station && it.value == number } &&
+            layouts.none { (key, layout) -> key != source && number in layout.stationNumbers.values } &&
+            allChannels.none { channel ->
+                number in channel.providerNumbers && (channel.stationKey != station ||
+                    channel.providerNumbers.count { it in 1..9999 } > 1)
+            }
+
     fun reminderTarget(reminder: LiveReminder): Listing? {
         val key = reminder.stationKey?.let { "station.$it" } ?: reminder.channelKey
         return byKey[key]?.takeIf { reminder.matches(it.channel) }
@@ -93,10 +125,24 @@ class LiveStationBoard internal constructor(
     internal fun showsReminder(reminder: LiveReminder) = reminderChannelName(reminder) != null
 
     /** Maintain all provider reservations. Only visible stations can preview, tune or delay a prefix. */
-    internal fun visibleNumbers(numbers: LiveChannelNumbers.Lineup): LiveChannelNumbers.Lineup {
-        if (layouts.isEmpty()) return numbers
+    internal fun visibleNumbers(
+        defaults: LiveChannelNumbers.Lineup, confirmed: Map<String, Int>? = null,
+    ): LiveChannelNumbers.Lineup {
+        if (!searchProjection && layouts.isEmpty() && absentNumbers.isEmpty()) return defaults
+        // Keep the unmodified default reservations on disk. Removing an override restores them.
+        val manual = layouts.values.flatMap { layout ->
+            layout.stationNumbers.map { (station, number) -> "station.$station" to number }
+        }
+        val numbers = if (absentNumbers.isEmpty() && manual.isEmpty()) defaults
+            else LiveChannelNumbers.lineup(allChannels, defaults.reserved, overrides = manual, absent = absentNumbers)
+        // Search can see only part of the catalogue. Never infer numbers from that subset's
+        // positions or provider claims. Until Live confirms them only explicit edits are known.
+        val allowed = if (searchProjection) confirmed ?: manual.toMap() else null
         val visible = buildMap {
-            for ((number, station) in numbers.byNumber) byKey[station.key]?.let { put(number, it.channel) }
+            for ((number, station) in numbers.byNumber) {
+                if (allowed != null && allowed[station.key] != number) continue
+                byKey[station.key]?.let { put(number, it.channel) }
+            }
         }
         val prefixes = buildSet {
             for (number in visible.keys) {
@@ -107,7 +153,7 @@ class LiveStationBoard internal constructor(
                 }
             }
         }
-        return LiveChannelNumbers.Lineup(numbers.byKey.filterKeys { it in byKey }, visible, prefixes,
+        return LiveChannelNumbers.Lineup(visible.entries.associate { (n, station) -> station.key to n }, visible, prefixes,
             numbers.conflict, numbers.reserved)
     }
 }
@@ -151,6 +197,7 @@ object LiveChannelNumbers {
 
     internal fun lineup(
         channels: List<LiveGuideChannel>, previous: Map<String, Int> = emptyMap(), favourites: List<String> = emptyList(),
+        overrides: List<Pair<String, Int>> = emptyList(), absent: Set<Int> = emptySet(),
     ): Lineup {
         val rows = linkedMapOf<String, LiveGuideChannel>()
         val claims = mutableMapOf<Int, String>()
@@ -174,6 +221,25 @@ object LiveChannelNumbers {
         val used = claims.keys.toMutableSet()
         val reserved = mutableMapOf<String, Int>()
         for ((n, key) in claims) if (n !in disputed) reserved[key] = n
+        // Never redirect a saved number to a different station after a provider refresh.
+        // An unavailable or hidden installation keeps its claim until the dispute clears.
+        val custom = overrides.groupBy { it.second }
+        var overrideConflict = false
+        fun withhold(number: Int) {
+            overrideConflict = true
+            claims[number]?.let { if (reserved[it] == number) reserved.remove(it) }
+        }
+        for (n in absent) if (!used.add(n)) withhold(n)
+        for ((n, entries) in custom) {
+            if (n !in 1..9999) continue
+            used.add(n)
+            val key = entries.singleOrNull()?.first
+            if (key == null || n in absent || n in disputed || n in claims && claims[n] != key) {
+                withhold(n)
+                continue
+            }
+            if (key in rows) reserved[key] = n
+        }
         fun keep(key: String) {
             val n = previous[key] ?: return
             if (key !in reserved && used.add(n)) reserved[key] = n
@@ -208,7 +274,7 @@ object LiveChannelNumbers {
                 prefix /= 10
             }
         }
-        return Lineup(byKey, byNumber, prefixes, disputed.isNotEmpty(), reserved)
+        return Lineup(byKey, byNumber, prefixes, disputed.isNotEmpty() || overrideConflict, reserved)
     }
 
     fun numbers(channels: List<LiveGuideChannel>): Map<String, Int> = lineup(channels).byKey
@@ -417,6 +483,24 @@ interface LiveTVStorage {
     fun keys(prefix: String): Set<String> = emptySet()
     fun write(key: String, value: String?)
 
+    fun writeStationChanges(changes: Map<String, String?>): Boolean {
+        val previous = changes.keys.associateWith(::read)
+        return try {
+            changes.forEach { (key, value) -> write(key, value) }
+            true
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            previous.forEach { (key, value) -> if (read(key) != value) write(key, value) }
+            false
+        }
+    }
+
+    fun writeGuide(key: String, value: String?): Boolean {
+        write(key, value)
+        return read(key) == value
+    }
+
     /** Forgets everything kept here, for every profile. */
     fun clear()
 }
@@ -434,6 +518,28 @@ class SharedPreferencesLiveTVStorage(context: Context) : LiveTVStorage {
 
     override fun write(key: String, value: String?) {
         prefs.edit().apply { if (value == null) remove(key) else putString(key, value) }.apply()
+    }
+
+    // Save the playlist and the viewer-wide choices in one transaction on the editor worker.
+    override fun writeStationChanges(changes: Map<String, String?>): Boolean {
+        val previous = changes.keys.associateWith(::read)
+        fun commit(fields: Map<String, String?>): Boolean {
+            val edit = prefs.edit()
+            fields.forEach { (key, value) -> if (value == null) edit.remove(key) else edit.putString(key, value) }
+            return edit.commit()
+        }
+        if (commit(changes)) return true
+        // SharedPreferences updates its in-memory map even after a failed disk commit.
+        commit(previous)
+        return false
+    }
+
+    // The editor runs on IO and must report a failed save before dismissing.
+    override fun writeGuide(key: String, value: String?): Boolean {
+        val old = read(key)
+        if (prefs.edit().putString(key, value).commit()) return true
+        prefs.edit().putString(key, old).apply()
+        return false
     }
 
     override fun clear() {
@@ -498,6 +604,9 @@ class LiveTVPreferences(
     private var taggedOwner: String? = null
     private var taggedDigest: String? = null
 
+    // Session-only witness for Search. Never persist, share between viewers, or retain provider data.
+    private class ConfirmedNumbers(val scope: String, val revision: Long, val byKey: Map<String, Int>)
+    @Volatile private var confirmedNumbers: ConfirmedNumbers? = null
     private var assignments: Map<String, Int>? = null
     private val mutableState = MutableStateFlow(load(profileId, nowMs))
     val state: StateFlow<State> = mutableState.asStateFlow()
@@ -530,6 +639,35 @@ class LiveTVPreferences(
     private fun admitsLayout(expected: State, publisher: ContinueWatchingOwner, current: () -> Boolean) =
         current() && layoutCurrent(expected, publisher) && storage.read(OWNER_KEY) == expected.ownerTag &&
             current() && layoutCurrent(expected, publisher)
+
+    /** The file is excluded from transfer and backup, and profile retirement clears every publisher's slot.
+     * Parse the bounded local listings outside the preference lock. Compare the saved value again at commit. */
+    internal fun guideEdits(
+        expected: State, publisher: ContinueWatchingOwner, current: () -> Boolean,
+    ): GuideEdits? = try {
+        val raw = synchronized(this) {
+            if (!admitsLayout(expected, publisher, current)) return null
+            storage.read(viewerLayoutPrefix(expected, publisher) + "guide")
+        }
+        GuideEdits.decode(raw)?.takeIf { synchronized(this) { admitsLayout(expected, publisher, current) } }
+    } catch (_: RuntimeException) { null }
+
+    internal fun saveGuideEdits(
+        expected: State, publisher: ContinueWatchingOwner, previous: GuideEdits, next: GuideEdits, current: () -> Boolean,
+    ): Boolean = try {
+        val slot = viewerLayoutPrefix(expected, publisher) + "guide"
+        val encoded = next.encode()
+        val raw = synchronized(this) {
+            if (!admitsLayout(expected, publisher, current)) return false
+            storage.read(slot)
+        }
+        if (GuideEdits.decode(raw) != previous) return false
+        synchronized(this) {
+            admitsLayout(expected, publisher, current) && storage.read(slot) == raw &&
+                admitsLayout(expected, publisher, current) && storage.writeGuide(slot, encoded) &&
+                admitsLayout(expected, publisher, current)
+        }
+    } catch (_: Exception) { false }
 
     // The profile cleanup prefix includes fixture choices. A stale dialog cannot edit a newer selection.
     @Synchronized
@@ -614,38 +752,49 @@ class LiveTVPreferences(
         }
     }
 
+    private inline fun <T> stationRead(block: () -> T): T? = try {
+        block()
+    } catch (cancel: kotlinx.coroutines.CancellationException) {
+        throw cancel
+    } catch (_: IllegalStateException) {
+        null
+    } catch (_: ClassCastException) {
+        null
+    } catch (_: SecurityException) {
+        null
+    }
+
     internal fun stationBoard(
-        catalogs: List<Catalog>, expected: State, publisher: ContinueWatchingOwner, current: () -> Boolean,
-    ): LiveStationBoard? {
+        catalogs: List<Catalog>, expected: State, publisher: ContinueWatchingOwner,
+        searchProjection: Boolean = false, current: () -> Boolean,
+    ): LiveStationBoard? = stationRead {
         val prefix = viewerLayoutPrefix(expected, publisher)
         val layouts = mutableMapOf<String, LiveChannelLayout>()
         val present = mutableSetOf<String>()
         for (base in catalogs.mapNotNull(LiveGuidePolicy::listingBase).distinct()) {
             val source = guideDigest(base)
             present.add(prefix + guideDigest(source))
-            val layout = channelLayout(expected, publisher, source, current) ?: return null
+            val layout = channelLayout(expected, publisher, source, current) ?: return@stationRead null
             if (layout != LiveChannelLayout()) layouts[source] = layout
         }
-        // A successful empty playlist may have no catalog row at all. The station digest alone cannot
-        // identify the missing playlist. Check this viewer's other slots only for a visibility rule.
+        // A partial publication must retain the missing lists’ number and visibility reservations.
+        // Neither the unavailable groups nor their labels are included on the current board.
         var omittedVisibility = false
-        if (layouts.values.none { it.filtersVisibility }) {
-            val slots = synchronized(this) {
-                if (!admitsLayout(expected, publisher, current)) return null
-                storage.keys(prefix)
-            }
-            for (slot in slots) {
-                if (slot in present || !slot.startsWith(prefix) || slot.length != prefix.length + 64) continue
-                val layout = readLayout(expected, publisher, slot, current) ?: return null
-                if (layout.filtersVisibility) {
-                    omittedVisibility = true
-                    break
-                }
-            }
+        val absentNumbers = mutableSetOf<Int>()
+        val slots = synchronized(this) {
+            if (!admitsLayout(expected, publisher, current)) return@stationRead null
+            storage.keys(prefix)
         }
-        if (!current() || !layoutCurrent(expected, publisher)) return null
-        val board = LiveStationBoard(catalogs, layouts, omittedVisibility)
-        return board.takeIf { current() && layoutCurrent(expected, publisher) }
+        for (slot in slots) {
+            if (slot in present || !slot.startsWith(prefix) || slot.length != prefix.length + 64) continue
+            val layout = readLayout(expected, publisher, slot, current) ?: return@stationRead null
+            if (layout.filtersVisibility) omittedVisibility = true
+            absentNumbers.addAll(layout.stationNumbers.values)
+        }
+        val choices = stationChoices(expected, publisher, current) ?: return@stationRead null
+        if (!current() || !layoutCurrent(expected, publisher)) return@stationRead null
+        val board = LiveStationBoard(catalogs, layouts, omittedVisibility, choices, absentNumbers, searchProjection, prefix)
+        board.takeIf { current() && layoutCurrent(expected, publisher) }
     }
 
     internal fun channelLayout(
@@ -657,10 +806,42 @@ class LiveTVPreferences(
     ): LiveChannelLayout? {
         val raw = synchronized(this) {
             if (!admitsLayout(expected, publisher, current)) return null
-            try { storage.read(slot) } catch (_: ClassCastException) { null }
+            try { storage.read(slot) } catch (_: ClassCastException) { "" }
         }
-        val result = LiveChannelLayout.decode(raw) ?: LiveChannelLayout()
+        // Corruption must not reveal a previously hidden row. The editor still permits Reset.
+        val result = LiveChannelLayout.decode(raw) ?: LiveChannelLayout(knownGroups = emptySet())
         return result.takeIf { synchronized(this) { admitsLayout(expected, publisher, current) } }
+    }
+
+    internal fun stationChoices(
+        expected: State, publisher: ContinueWatchingOwner, current: () -> Boolean,
+    ): LiveStationChoices? {
+        val raw = synchronized(this) {
+            if (!admitsLayout(expected, publisher, current)) return null
+            try { storage.read(viewerLayoutPrefix(expected, publisher) + "stations") } catch (_: ClassCastException) { null }
+        }
+        val result = LiveStationChoices.decode(raw) ?: LiveStationChoices()
+        return result.takeIf { synchronized(this) { admitsLayout(expected, publisher, current) } }
+    }
+
+    internal fun saveStationEdits(
+        expected: State, publisher: ContinueWatchingOwner, source: String, draft: LiveStationDraft, current: () -> Boolean,
+    ): Boolean {
+        if (!current() || !layoutCurrent(expected, publisher)) return false
+        return try {
+            val changes = mapOf(layoutSlot(expected, publisher, source) to draft.layout.encode(),
+                viewerLayoutPrefix(expected, publisher) + "stations" to draft.choices.encode())
+            synchronized(this) {
+                if (!admitsLayout(expected, publisher, current) || !storage.writeStationChanges(changes)) return false
+                if (!layoutCurrent(expected, publisher)) return false
+                mutableState.value = state.value.copy(layoutRevision = expected.layoutRevision + 1)
+                true
+            }
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            false
+        }
     }
 
     internal fun saveChannelLayout(
@@ -678,21 +859,40 @@ class LiveTVPreferences(
         }
     }
 
+    internal fun boardNumbers(
+        expected: State, board: LiveStationBoard, current: () -> Boolean,
+    ): LiveChannelNumbers.Lineup {
+        val defaults = numbering(expected, board.allChannels, persist = !board.searchProjection, current = current)
+        if (defaults.byKey.isEmpty() || !current()) return LiveChannelNumbers.Lineup()
+        val scope = board.viewerScope
+        val confirmed = confirmedNumbers?.takeIf { it.scope == scope && it.revision == expected.layoutRevision }
+        val numbers = board.visibleNumbers(defaults, confirmed?.byKey)
+        synchronized(this) {
+            if (!current() || !isCurrent(expected) || expected.layoutRevision != state.value.layoutRevision)
+                return LiveChannelNumbers.Lineup()
+            if (!board.searchProjection && scope != null)
+                confirmedNumbers = ConfirmedNumbers(scope, expected.layoutRevision, numbers.byKey)
+        }
+        return numbers
+    }
+
     @Synchronized
     internal fun numbering(
-        expected: State, channels: List<LiveGuideChannel>, current: () -> Boolean = { true },
-    ): LiveChannelNumbers.Lineup {
+        expected: State, channels: List<LiveGuideChannel>, persist: Boolean = true, current: () -> Boolean = { true },
+    ): LiveChannelNumbers.Lineup = stationRead {
         fun admitted() = current() && isCurrent(expected) && expected.layoutRevision == state.value.layoutRevision &&
             storage.read(OWNER_KEY) == expected.ownerTag && current() && isCurrent(expected)
-        if (!admitted()) return LiveChannelNumbers.Lineup()
+        if (!admitted()) return@stationRead null
         val slot = key(NUMBERS_KEY, expected.profileId)
         val previous = assignments ?: readNumbers(slot)
         val result = LiveChannelNumbers.lineup(channels, previous, mutableState.value.favourites)
-        if (!admitted()) return LiveChannelNumbers.Lineup()
-        assignments = result.reserved
-        if (previous != result.reserved) storage.write(slot, JSONObject(result.reserved).toString())
-        return result
-    }
+        if (!admitted()) return@stationRead null
+        if (persist) {
+            if (previous != result.reserved) storage.write(slot, JSONObject(result.reserved).toString())
+            assignments = result.reserved
+        }
+        result
+    } ?: LiveChannelNumbers.Lineup()
 
     private fun readNumbers(slot: String): Map<String, Int> {
         val raw = storage.read(slot)?.takeIf { it.length <= 900_000 } ?: return emptyMap()
@@ -856,6 +1056,7 @@ class LiveTVPreferences(
 
     private fun load(profileId: String, nowMs: Long): State {
         assignments = null
+        confirmedNumbers = null
         val tag = currentOwnerTag() ?: return State(profileId)
         if (storage.read(OWNER_KEY) != tag) {
             // Another owner's memory (another account, or the signed-out device), or memory that names nobody: none
@@ -905,7 +1106,7 @@ class LiveTVPreferences(
 
         private fun retireFixtures(storage: LiveTVStorage, account: String, profileId: String): Boolean {
             if (account.isBlank() || profileId.isBlank() || storage.read(OWNER_KEY) != ownerTag(account)) return false
-            storage.keys(layoutPrefix(profileId)).filter { it.endsWith(".fixtures") }.forEach { storage.write(it, null) }
+            storage.keys(layoutPrefix(profileId)).filter { it.endsWith(".fixtures") || it.endsWith(".guide") }.forEach { storage.write(it, null) }
             return true
         }
 
