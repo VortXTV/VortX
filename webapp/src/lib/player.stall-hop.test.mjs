@@ -36,7 +36,7 @@ const mocks = {
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|liveLocks|trackPreferences|subtitleLanguageFilter|preparedEpisodeVideo|usenetReleaseMemory|subtitleCues|subtitleFile|subtitleTiming|seriesSubtitles|streamSubtitles|addon|liveGuide|nativeProfileEvents|watchHistoryDevice|familyPicker|filmOrder|series|libraryTime|skip|store|profiles|settings|themeFile)\.ts$/.test(context.parentURL ?? "")) {
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|liveLocks|trackPreferences|subtitleLanguageFilter|preparedEpisodeVideo|usenetReleaseMemory|subtitleCues|subtitleFile|subtitleTiming|seriesSubtitles|streamSubtitles|addon|detailCredits|castMatches|liveGuide|nativeProfileEvents|watchHistoryDevice|familyPicker|filmOrder|series|libraryTime|skip|store|profiles|settings|themeFile)\.ts$/.test(context.parentURL ?? "")) {
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
   if (/^\.\/[\w-]+$/.test(specifier) && /\/(seasonSubtitles|seasonSubtitleStore|series|viewerLocal|titleSkip)\.ts$/.test(context.parentURL ?? "")) {

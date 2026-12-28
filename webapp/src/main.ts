@@ -32,6 +32,7 @@ import { bindSearchForm, disposeSearch, loadMoreSearch, loadSearch, renderSearch
 import { renderAddons, wireAddons } from "./views/addons";
 import { disposeLibrary, renderLibrary } from "./views/library";
 import { renderOffline } from "./views/offline";
+import type { SearchVisit } from "./lib/searchIntent";
 import type { ResumeVisit } from "./views/homeWatch";
 import type { MixVisit } from "./views/seriesMixes";
 import { liveChannelLookup, loadLive, observeLiveStorage, renderLive } from "./views/live";
@@ -152,7 +153,7 @@ function pageTitle(route: Route): string {
 }
 
 /** Render a route. Async surfaces paint a shell synchronously, then stream content in. */
-async function renderRoute(route: Route, resume?: ResumeVisit): Promise<void> {
+async function renderRoute(route: Route, resume?: ResumeVisit, search?: SearchVisit): Promise<void> {
   const incoming = pendingMix;
   pendingMix = undefined;
   const mix = incoming && route.name === "detail" && route.type === "series" && route.id === incoming.route.id &&
@@ -248,7 +249,7 @@ async function renderRoute(route: Route, resume?: ResumeVisit): Promise<void> {
       const host = el("detail-host");
       if (!host) return;
       setDetailVisible(true);
-      await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id), focused, mix, resume);
+      await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id), focused, mix, resume, search);
       return;
     }
   }
@@ -277,7 +278,14 @@ async function reloadAddonsAndRender(preservePlayback = false, checked?: Addon):
 
 /** Wire the search box: let the form recheck the current installations before a delayed lookup. */
 function wireSearchForm(): void {
-  bindSearchForm(() => addons, query => navigate({ name: "search", query }));
+  bindSearchForm(() => addons, query => navigate({ name: "search", query }), visit => {
+    if (document.hidden || playbackBusy() || !visit.current()) return false;
+    // Pass only this press to Detail. Neither history nor shared links carry the installation.
+    const target = { name: "detail", type: visit.type, id: visit.id } as const;
+    try { history.pushState(null, "", hashFor(target)); } catch { return false; }
+    void renderRoute(target, undefined, visit);
+    return true;
+  });
 }
 
 /** Global click delegation: Detail overlay clicks, player close, Escape-like back affordances. */

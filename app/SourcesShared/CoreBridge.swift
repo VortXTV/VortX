@@ -3898,7 +3898,41 @@ final class CoreBridge: ObservableObject {
     private var searchLoaded = false
     @MainActor private var searchPageOptions: [VortxNativeCoreFacade.SearchPageOption] = []
     private let searchPublication = CoreSearchPublicationFence()
-    @MainActor private var stationSearch: (token: UUID, viewer: LiveStationAccess, items: [CoreMeta])?
+    @MainActor private var stationSearch: (token: UUID, viewer: LiveStationAccess, items: [CoreMeta], revision: UUID, registry: UUID)?
+    @MainActor private var searchLibrary: (owner: PlaybackMutationTarget, revision: UUID)?
+
+    /// The compact rails collapse repeated IDs. An explicit refinement needs every
+    /// accepted catalogue row, still scoped to the original search and viewer.
+    struct TitleSearchRevision: Equatable {
+        struct Owner: Equatable {
+            let token, registry, settings: UUID
+        }
+        let owner: Owner
+        let page, library: UUID?
+    }
+
+    @MainActor func titleSearchRevision(for query: String) -> TitleSearchRevision? {
+        guard searchLoaded, !enginePublicationBlocked, SearchHistoryStore.currentViewer() != nil,
+              let registry = nativeRegistryBinding?.generation,
+              let token = searchPublication.capture(query: query.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return nil }
+        if let stationSearch {
+            guard stationSearch.token == token, stationSearch.registry == registry,
+                  stationSearch.viewer.isCurrentViewer else { return nil }
+        }
+        let saved = library != nil && searchLibrary?.owner.stillOwnsCurrentContext(core: self) == true
+        return .init(owner: .init(token: token, registry: registry, settings: installedSearchRevision),
+                     page: stationSearch?.revision, library: saved ? searchLibrary?.revision : nil)
+    }
+
+    @MainActor func titleSearchInputs(for query: String, revision: TitleSearchRevision) -> ([CoreMeta], [CoreCWItem])? {
+        guard titleSearchRevision(for: query) == revision else { return nil }
+        let membership = LiveStationPrivacy.membership
+        let cards = (stationSearch?.items ?? []).excludingUnboundLive(membership)
+        let saved = revision.library == nil ? [] : (library?.catalog ?? []).excludingUnboundLive(membership, always: true)
+        return (cards, saved)
+    }
+
     private struct SearchQueryEnvelope: Decodable {
         struct Selection: Decodable { let extra: [[String]]? }
         let selected: Selection?
@@ -7090,8 +7124,11 @@ final class CoreBridge: ObservableObject {
             for page in catalogs.joined() {
                 guard let ready = page.content?.ready else { continue }
                 let provider = LiveGuideChannel.digest(page.request.base)
+                let catalog = LiveGuideChannel.digest(CatalogLayoutKey.make(base: page.request.base,
+                    type: page.request.path.type, id: page.request.path.id))
                 for var item in ready {
                     item.listingProvider = provider
+                    item.listingCatalog = catalog
                     items.append(item)
                 }
             }
@@ -7147,7 +7184,7 @@ final class CoreBridge: ObservableObject {
             if nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "search"),
                searchPublication.accepts(searchToken),
                !search.isLoading || !search.items.isEmpty {
-                stationSearch = (searchToken, LiveStationAccess(), search.items)
+                stationSearch = (searchToken, LiveStationAccess(), search.items, UUID(), receipt.registryGeneration)
                 searchResults = search.items.visibleSearch(LiveStationPrivacy.membership)
             }
         }
@@ -7198,10 +7235,12 @@ final class CoreBridge: ObservableObject {
         if fields.contains("library"),
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "library"),
            CredentialScopeRegistry.shared.isCurrent(origin.credential) {
+            searchLibrary = nil
             library = value?.excludingUnboundLive(LiveStationPrivacy.membership)
             if value != nil,
                nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "library"),
                CredentialScopeRegistry.shared.isCurrent(origin.credential) {
+                searchLibrary = (captureNativePlaybackTarget(), UUID())
                 recordAcceptedHistoryReceipt(fields: ["library"],
                     publicationToken: origin.publication, credentialCapture: origin.credential)
             }

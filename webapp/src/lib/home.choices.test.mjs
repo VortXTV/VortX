@@ -2596,3 +2596,387 @@ test("artwork sizing leaves signed, private and small URLs byte-exact and high-r
   Object.assign(window, { innerWidth: 390, innerHeight: 844, devicePixelRatio: 3 });
   assert.equal(render(url), url);
 });
+
+test("Catalogue presentation keeps provider positions, typed links and profile defaults across appearance changes", async () => {
+  const f = await setup(["one", "two"]);
+  const wide = "https://art.invalid/wide";
+  const now = { ...item("a/b"), released: "2024-02-29T15:00:00Z", background: wide, releaseInfo: "1999" };
+  f.replies.set("one", { metas: [
+    item("unknown"), now, { ...item("series"), type: "series", releaseInfo: "2001–2005" },
+    { ...item("tie"), releaseDate: "2024-02-29" }, { ...item("invalid"), released: "2027-02-29" },
+    { ...item("old"), year: 1970 },
+  ] });
+  const provider = ["unknown", "a/b", "series", "tie", "invalid", "old"];
+  const latest = ["a/b", "tie", "series", "old", "unknown", "invalid"];
+  const row = () => f.el("rail-body-0");
+  const posters = (await import("./viewerLocal.ts?auth-fixture=home" + realm)).playerPosterSetting();
+  assert.ok(posters.save("landscape"));
+  await f.load();
+  assert.deepEqual(visiblePosters(row()), provider);
+  assert.ok(rowSection(f, 0).classList.contains("catalog-wide"));
+  const card = row().querySelectorAll("a.poster")[1];
+  assert.equal(card.getAttribute("href"), "#/detail/movie/a%2Fb");
+  assert.equal(card.querySelector("img").getAttribute("src"), wide);
+  assert.equal(card.querySelector("img").getAttribute("data-poster-original"), now.poster);
+  editHome(f);
+  f.el("catalog-latest-0").click();
+  assert.equal(document.activeElement, f.el("catalog-latest-0"));
+  assert.equal(document.activeElement.getAttribute("aria-pressed"), "true");
+  assert.deepEqual(visiblePosters(row()), latest);
+  assert.equal(row().querySelector("a.poster"), card);
+  f.el("catalog-portrait-0").click();
+  assert.equal(rowSection(f, 0).classList.contains("catalog-wide"), false);
+  assert.ok(rowSection(f, 1).classList.contains("catalog-wide"));
+  assert.equal(card.querySelector("img").getAttribute("src"), now.poster);
+  assert.match(f.el("catalog-preview").textContent, /Latest first.*Portrait/);
+  f.el("catalog-earliest-0").click();
+  assert.deepEqual(visiblePosters(row()), ["old", "series", "a/b", "tie", "unknown", "invalid"]);
+  f.el("catalog-provider-0").click();
+  assert.deepEqual(visiblePosters(row()), provider);
+  f.el("catalog-latest-0").click();
+  assert.equal(f.requests.length, 2);
+  assert.doesNotMatch(savedLayout(f)[1], /art\.invalid|private-|a\/b|2024|1999/);
+  f.local.values.set(active, "other");
+  await f.load();
+  assert.deepEqual(visiblePosters(row()), provider);
+  assert.equal(rowSection(f, 0).classList.contains("catalog-wide"), false);
+  f.local.values.set(active, "owner");
+  await f.load([...f.addons].reverse());
+  assert.deepEqual(visiblePosters(f.el("rail-body-1")), latest);
+  assert.equal(rowSection(f, 1).classList.contains("catalog-wide"), false);
+  editHome(f);
+  f.el("catalog-reset").click();
+  assert.deepEqual(visiblePosters(f.el("rail-body-1")), provider);
+  assert.ok(rowSection(f, 1).classList.contains("catalog-wide"));
+  assert.equal(f.el("catalog-default-1").getAttribute("aria-pressed"), "true");
+});
+
+test("Catalogue presentation gives only visible movie and series rows priority, even when the winner arrives late", async () => {
+  const f = await setup(["one", "two"]);
+  const a = item("dup", "A"), b = item("dup", "B");
+  f.store.recordProgress(a, 30, 120);
+  f.replies.set("one", { metas: [a, { ...item("live"), behaviorHints: { isLive: true } }] });
+  f.replies.set("two", { metas: [b, { ...item("dup", "Series"), type: "series" }, item("live"), item("other", "A")] });
+  const second = () => f.el("rail-body-1");
+  const original = ["B", "Series", "live", "A"];
+  await f.load();
+  assert.deepEqual(visiblePosters(second()), original);
+  editHome(f);
+  f.el("catalog-repeats").click();
+  assert.equal(f.el("catalog-repeats").getAttribute("aria-pressed"), "true");
+  assert.deepEqual(visiblePosters(second()), original.slice(1));
+  assert.deepEqual(visiblePosters(viewingTitle(f, "rail-cw")), ["A"]);
+  f.el("catalog-pin-1").click();
+  assert.deepEqual(visiblePosters(second()), original);
+  assert.deepEqual(visiblePosters(f.el("rail-body-0")), ["live"]);
+  f.el("catalog-visibility-1").click();
+  assert.deepEqual(visiblePosters(f.el("rail-body-0")), ["A", "live"]);
+  f.el("catalog-visibility-1").click();
+  f.el("catalog-pin-1").click();
+  const hold = deferred();
+  f.replies.set("one", hold.promise);
+  const loading = f.load();
+  await flush();
+  assert.deepEqual(visiblePosters(second()), original);
+  second().querySelector("a.poster").focus();
+  hold.resolve({ metas: [a] });
+  await loading;
+  assert.deepEqual(visiblePosters(second()), original.slice(1));
+  assert.equal(document.activeElement, f.el("rail-body-0").querySelector("a.poster"));
+  editHome(f);
+  f.el("catalog-reset").click();
+  assert.deepEqual(visiblePosters(second()), original);
+  assert.equal(f.el("catalog-repeats").getAttribute("aria-pressed"), "false");
+  assert.equal(f.requests.length, 4);
+});
+
+test("Catalogue presentation ignores pending titles, keeps duplicate-only paging and focuses the ranked new card", async () => {
+  const f = await setup(["one", "two"]);
+  f.addons[1].manifest.catalogs[0].extraSupported.push("skip");
+  f.replies.set("one", { metas: [...Array.from({ length: 30 }, (_, i) => item("first" + i)), item("pending")] });
+  f.replies.set("two", { metas: [item("pending")] });
+  await f.load();
+  editHome(f);
+  f.el("catalog-repeats").click();
+  f.el("catalog-latest-1").click();
+  editHome(f);
+  const second = f.el("rail-body-1");
+  assert.deepEqual(visiblePosters(second), ["pending"]);
+  f.el("rail-body-0").querySelector(".catalog-more").click();
+  assert.deepEqual(visiblePosters(second), []);
+  assert.ok(!rowSection(f, 1).classList.contains("rail-empty"));
+  assert.equal(f.requests.length, 2);
+  const more = second.querySelector(".catalog-more");
+  more.focus();
+  f.replies.set("two", { metas: [item("first0"), { ...item("older"), year: 2010 }, { ...item("later"), year: 2024 }] });
+  more.click(); await flush();
+  assert.match(f.requests[2], /skip=1/);
+  assert.deepEqual(visiblePosters(second), ["later", "older"]);
+  assert.equal(document.activeElement.getAttribute("title"), "later");
+  const retry = second.querySelector(".catalog-more");
+  retry.focus();
+  f.replies.delete("two");
+  retry.click(); await flush();
+  assert.match(f.requests[3], /skip=4/);
+  assert.equal(document.activeElement.textContent, "Retry");
+  f.replies.set("two", { metas: [] });
+  document.activeElement.click(); await flush();
+  assert.match(f.requests[4], /skip=4/);
+  assert.equal(document.activeElement.getAttribute("title"), "older");
+  assert.deepEqual(visiblePosters(second), ["later", "older"]);
+});
+
+test("Catalogue presentation folder art uses admitted covers only and collapsed folders never own repeats", async () => {
+  const f = await setup(["one", "two", "three"]);
+  const duplicate = item("shared");
+  f.replies.set("one", { metas: [{ ...duplicate, background: "https://art.invalid/wide", videos: [{ thumbnail: "https://art.invalid/spoiler" }] },
+    { ...item("schedule"), behaviorHints: { isLive: true } }, item("first"), item("second"), item("third")] });
+  f.replies.set("two", { metas: [duplicate] });
+  await f.load();
+  editHome(f);
+  f.el("catalog-repeats").click();
+  f.el("catalog-landscape-0").click();
+  f.el("folder-new").value = "Weekend";
+  f.el("folder-add").click();
+  for (const i of [2, 0]) {
+    f.el("catalog-folder-" + i).click();
+    f.el("catalog-into-0").click();
+  }
+  f.el("folder-pin-0").click();
+  f.el("catalog-visibility-2").click();
+  editHome(f);
+  const opener = f.el("home-folder-0");
+  const covers = () => opener.querySelectorAll("img");
+  assert.deepEqual(covers().map(img => img.getAttribute("src")), ["shared", "first", "second"].map(id => item(id).poster));
+  assert.ok(covers().every(img => img.getAttribute("alt") === "" && img.getAttribute("referrerpolicy") === "no-referrer"));
+  assert.deepEqual(visiblePosters(f.el("rail-body-1")), ["shared"]);
+  opener.click();
+  assert.equal(document.activeElement, f.el("rail-body-0").querySelector("a.poster"));
+  assert.deepEqual(visiblePosters(f.el("rail-body-1")), []);
+  assert.ok(rowSection(f, 1).classList.contains("rail-empty"));
+  document.activeElement.dispatchEvent(new FakeEvent("keydown", { key: "Escape", bubbles: true }));
+  assert.equal(document.activeElement, opener);
+  assert.deepEqual(visiblePosters(f.el("rail-body-1")), ["shared"]);
+  editHome(f);
+  f.el("folder-visibility-0").click();
+  assert.equal(f.el("home-folder-0").querySelectorAll("img").length, 0);
+  assert.equal(f.requests.length, 3);
+});
+
+test("Catalogue presentation rejects stale profile edits and removes watched covers while retaining history controls", async () => {
+  const f = await watchedHome();
+  await f.end("tt12345", 20);
+  f.replies.set("one", { metas: [item("tt12345"), item("another")] });
+  await f.load();
+  editHome(f);
+  f.el("folder-new").value = "Weekend";
+  f.el("folder-add").click();
+  f.el("catalog-folder-0").click();
+  f.el("catalog-into-0").click();
+  const art = () => f.el("home-folder-0").querySelectorAll("img").map(img => img.getAttribute("src"));
+  assert.equal(art().length, 2);
+  f.el("home-watch-hide").click();
+  assert.deepEqual(art(), [item("another").poster]);
+  f.el("catalog-repeats").click();
+  assert.deepEqual(art(), [item("another").poster]);
+  f.el("home-watch-show").click();
+  assert.equal(art().length, 2);
+  const before = savedLayout(f)[1];
+  f.local.fault = (op, key) => { if (op === "before-set" && key === savedLayout(f)[0]) throw Error("denied"); };
+  f.el("catalog-landscape-0").click();
+  assert.match(f.el("catalog-status").textContent, /Could not save/);
+  f.local.fault = undefined;
+  f.local.values.set(active, "other");
+  f.el("catalog-latest-0").click();
+  f.el("catalog-repeats").click();
+  assert.equal(savedLayout(f)[1], before);
+  assert.equal(f.requests.length, 1);
+});
+
+test("Catalogue presentation supports remote selection and Back when layout controls wrap on a narrow screen", async t => {
+  const f = await setup(["one"]);
+  f.replies.set("one", { metas: [{ ...item("old"), year: 1970 }, { ...item("new"), year: 2022 }] });
+  await f.load();
+  const { registerHooks } = await import("node:module");
+  const hooks = registerHooks({ resolve(specifier, context, next) {
+    if (context.parentURL?.includes("/tvnav.ts?auth-fixture=home")) {
+      const modules = {
+        "./player": "export const isPlayerOpen=()=>false, dismissPlayerSurface=()=>false, close=()=>{}",
+        "./playerControls": "export const hidePlayerControls=()=>false",
+        "./router": "export const parseRoute=()=>({name:'home'}), navigate=()=>{}",
+      };
+      if (modules[specifier]) return { url: "data:text/javascript," + encodeURIComponent(modules[specifier]), shortCircuit: true };
+    }
+    return next(specifier, context);
+  } });
+  t.after(() => hooks.deregister());
+  const prior = { HTMLElement: globalThis.HTMLElement, getComputedStyle: globalThis.getComputedStyle };
+  t.after(() => Object.assign(globalThis, prior));
+  globalThis.HTMLElement = document.body.constructor;
+  globalThis.getComputedStyle = () => ({ visibility: "visible" });
+  document.querySelector = selector => document.documentElement.querySelector(selector);
+  document.body.id = "main";
+  const { controllerNavigate } = await import("./tvnav.ts?auth-fixture=home" + realm);
+  editHome(f);
+  const at = (id, left, top) => {
+    f.el(id).getBoundingClientRect = () => ({ left, top, right: left + 116, bottom: top + 48, width: 116, height: 48 });
+  };
+  at("catalog-provider-0", 12, 288);
+  at("catalog-latest-0", 140, 288);
+  at("catalog-earliest-0", 12, 344);
+  f.el("catalog-provider-0").focus();
+  controllerNavigate("moveRight");
+  assert.equal(document.activeElement, f.el("catalog-latest-0"));
+  controllerNavigate("select");
+  assert.equal(document.activeElement, f.el("catalog-latest-0"));
+  assert.deepEqual(visiblePosters(f.el("rail-body-0")), ["new", "old"]);
+  at("catalog-latest-0", 140, 288);
+  at("catalog-landscape-0", 140, 402);
+  controllerNavigate("moveDown");
+  assert.equal(document.activeElement, f.el("catalog-landscape-0"));
+  controllerNavigate("select");
+  assert.equal(document.activeElement.getAttribute("aria-pressed"), "true");
+  assert.ok(rowSection(f, 0).classList.contains("catalog-wide"));
+  assert.ok(controllerNavigate("back"));
+  assert.equal(document.activeElement, f.el("edit-catalogs"));
+  assert.ok(f.el("catalog-dashboard").hidden);
+  assert.equal(f.requests.length, 1);
+});
+
+test("Catalogue presentation keeps unsigned covers out of saved backdrop actions and handles image failures", async () => {
+  const f = await setup(["one"]);
+  const backdrop = "https://art.invalid/wide";
+  f.replies.set("one", { metas: [
+    { ...item("one"), background: backdrop },
+    { ...item("empty"), poster: "unusable", background: backdrop },
+    { ...item("wide"), posterShape: "landscape", background: backdrop },
+  ] });
+  await f.load();
+  editHome(f);
+  f.el("catalog-landscape-0").click();
+  const cards = f.el("rail-body-0").querySelectorAll("a.poster");
+  const [ordinary, artless, wide] = cards.map(card => card.querySelector("img"));
+  assert.equal(ordinary.getAttribute("src"), backdrop);
+  ordinary.onerror();
+  assert.equal(ordinary.getAttribute("src"), item("one").poster);
+  assert.ok(ordinary.classList.contains("catalog-fit"));
+  assert.equal(artless.getAttribute("src"), backdrop);
+  assert.equal(artless.getAttribute("data-poster-original"), "", "a backdrop is never the saved poster");
+  assert.equal(wide.getAttribute("src"), item("wide").poster);
+  f.el("catalog-portrait-0").click();
+  assert.equal(cards[1].querySelector("img"), null);
+  assert.ok(!cards[1].querySelector(".poster-art-empty").hidden);
+  assert.ok(wide.classList.contains("catalog-fit"));
+});
+
+test("Catalogue presentation cancels stale artwork fallback and ignores old genre winners and covers", async () => {
+  const f = await setup(["one", "two"]);
+  const genre = { name: "genre", options: ["Comedy"] };
+  f.addons[0].manifest.catalogs[0].extra = [genre];
+  const common = { ...item("same"), background: "https://art.invalid/backdrop" };
+  f.replies.set("one", { metas: [common] });
+  f.replies.set("two", { metas: [common] });
+  const pending = deferred();
+  f.replies.set("Comedy", pending.promise);
+  await f.load();
+  editHome(f);
+  f.el("catalog-landscape-0").click();
+  f.el("catalog-repeats").click();
+  f.el("folder-new").value = "First";
+  f.el("folder-add").click();
+  f.el("catalog-folder-0").click();
+  f.el("catalog-into-0").click();
+  f.el("folder-pin-0").click();
+  editHome(f);
+  f.el("home-folder-0").click();
+  const old = f.el("rail-body-0").querySelector("img");
+  assert.deepEqual(visiblePosters(f.el("rail-body-1")), []);
+  editHome(f);
+  f.el("catalog-genre-0").click();
+  f.el("catalog-pick-0-0").click();
+  assert.deepEqual(visiblePosters(f.el("rail-body-1")), ["same"]);
+  assert.equal(f.el("home-folder-0").querySelector("img"), null);
+  old.onerror?.();
+  assert.equal(old.getAttribute("src"), common.background, "a retired card cannot begin another transfer");
+  pending.resolve({ metas: [item("new")] });
+  await flush();
+  assert.equal(f.el("home-folder-0").querySelector("img").getAttribute("src"), item("new").poster);
+  assert.equal(f.requests.length, 3);
+});
+
+test("Catalogue presentation restores the exact ranked Home card after Detail without borrowing another profile's selection", async () => {
+  const f = await setup(["one", "two"]);
+  const first = { ...item("one", "Twins"), year: 1983 }, latest = { ...item("two", "Twins"), year: 2022 };
+  f.replies.set("one", { metas: [first, latest] });
+  await f.load();
+  editHome(f);
+  f.el("catalog-latest-0").click();
+  editHome(f);
+  f.el("rail-body-0").querySelector("a.poster").click();
+  await f.load([...f.addons].reverse());
+  const returned = f.el("rail-body-1").querySelector("a.poster");
+  assert.equal(document.activeElement?.getAttribute("href"), "#/detail/movie/two");
+  assert.equal(document.activeElement, returned);
+  returned.click();
+  f.local.values.set(active, "other");
+  await f.load();
+  assert.ok(!document.activeElement?.isConnected || !document.activeElement?.matches("a.poster"));
+  assert.equal(f.requests.length, 6);
+});
+
+test("Catalogue presentation skips denied, conflicting and ambiguous previews before repeat and folder decisions", async () => {
+  const f = await setup(["one", "two"]);
+  const denied = [
+    { restricted: true }, { hidden: true }, { geoBlocked: true }, { isVisible: false },
+    { behaviorHints: { regionBlocked: true } }, { behaviourHints: { unavailable: true } },
+    { behaviorHints: { restricted: "unknown" } }, { links: [{ category: "hidden", name: "yes", url: "" }] },
+    { restricted: false, isRestricted: true }, { isLocked: true }, { spoiler: true }, { behaviorHints: { isSpoiler: true } },
+    { releaseInfo: "2024", year: 1999 }, { availableInCountries: ["GB"] },
+    { canPlay: false }, { allowPlayback: false }, { notInterested: true },
+    { behaviorHints: { can_play: false } }, { behaviourHints: { allowPlayback: false } },
+    { behaviorHints: { notInterested: true } }, { behaviorHints: { canPlay: "unknown" } },
+  ].map((fields, i) => ({ ...item("copy" + i), ...fields }));
+  const clear = item("clear");
+  f.replies.set("one", { metas: [...denied, clear] });
+  f.replies.set("two", { metas: [...denied.map(({ id }) => item(id)), clear] });
+  await f.load();
+  editHome(f);
+  f.el("catalog-repeats").click();
+  const expected = denied.map(m => m.id);
+  assert.deepEqual(visiblePosters(f.el("rail-body-1")), expected);
+  assert.deepEqual(visiblePosters(f.el("rail-body-0")), [...expected, "clear"], "normal catalogue remains intact");
+  f.el("folder-new").value = "Films";
+  f.el("folder-add").click();
+  f.el("catalog-folder-0").click();
+  f.el("catalog-into-0").click();
+  f.el("folder-pin-0").click();
+  const folder = f.el("home-folder-0");
+  assert.deepEqual(folder.querySelectorAll("img").map(img => img.getAttribute("src")), [clear.poster]);
+  editHome(f);
+  folder.click();
+  assert.deepEqual(visiblePosters(f.el("rail-body-1")), expected);
+  assert.equal(f.requests.length, 2);
+});
+
+test("Catalogue presentation folder collage rejects landscape, episode, other stills and unsafe poster links", async () => {
+  const f = await setup(["one"]);
+  const still = "https://art.invalid/ambiguous.jpg";
+  const covers = [
+    { posterShape: "landscape" }, { posterShape: "square" }, { posterShape: "still" },
+    { poster: still, videos: [{ thumbnail: still }] }, { poster: still, background: still },
+    { poster: still, thumbnail: still }, { poster: "https://art.invalid/stills/s1e2.jpg" },
+    { poster: "https://art.invalid/episode/42.jpg" }, { poster: "https://art.invalid/backdrops/one.jpg" },
+    { poster: "https://art.invalid/p.jpg?signature=test" }, { poster: "http://art.invalid/plain.jpg" },
+    { poster: "https://fixture@art.invalid/p.jpg" }, { poster: "https://art.invalid/%74humbnail/cover" },
+    { poster: "https://art.invalid/p#private" }, { poster: "https://art.invalid/malformed\\path" },
+  ].map((fields, i) => ({ ...item("cover" + i), ...fields }));
+  f.replies.set("one", { metas: [...covers, item("ok")] });
+  await f.load();
+  editHome(f);
+  f.el("folder-new").value = "Films";
+  f.el("folder-add").click();
+  f.el("catalog-folder-0").click();
+  f.el("catalog-into-0").click();
+  assert.deepEqual(f.el("home-folder-0").querySelectorAll("img").map(img => img.getAttribute("src")), [item("ok").poster]);
+  assert.equal(f.requests.length, 1);
+});

@@ -228,7 +228,7 @@ function move(dir: Dir): void {
     if (target) { focusEl(target); return; }
   }
   // A long comment needs several remote presses before the next control.
-  if ((dir === "up" || dir === "down") && current.hasAttribute("data-trakt-body")) {
+  if ((dir === "up" || dir === "down") && (current.hasAttribute("data-trakt-body") || current.hasAttribute("data-detail-reader"))) {
     const distance = Math.max(1, Math.floor(current.clientHeight * 0.8));
     const end = current.scrollHeight - current.clientHeight;
     if (dir === "up" ? current.scrollTop > 0 : current.scrollTop < end - 1) {
@@ -286,6 +286,8 @@ function back(canExit = true): boolean {
     const guide = detail.querySelector<HTMLButtonElement>('[data-action="advisory-edit"][aria-expanded="true"]') ??
       detail.querySelector<HTMLButtonElement>('[data-action="advisory-reveal"][aria-pressed="true"]');
     if (guide && !detail.querySelector(".trailer-overlay")) { guide.click(); return true; }
+    const reader = detail.querySelector<HTMLButtonElement>("#detail-reader-back");
+    if (reader && !detail.querySelector(".trailer-overlay")) { reader.click(); return true; }
     const chart = detail.querySelector<HTMLButtonElement>('[data-action="season-chart"][aria-expanded="true"]');
     if (chart) {
       const trailer = detail.querySelector<HTMLButtonElement>('.trailer-overlay [data-action="close-trailer"]');
@@ -315,6 +317,7 @@ function back(canExit = true): boolean {
     [el("history-stats"), "[data-stats-back]"],
     [el("playback-check"), "[data-check-close]"],
     [el("profile-copy"), "[data-copy-cancel]"],
+    [el("search-refinements"), '[data-refine="close"]'],
     [el("series-mixes"), '[data-mix="cancel"]'],
     [main?.querySelector<HTMLElement>(".trip-planner"), tripClose],
     [main?.querySelector<HTMLElement>("[data-episode-reset]:not([hidden])"), '[data-action="cancel-episode-reset"]'],

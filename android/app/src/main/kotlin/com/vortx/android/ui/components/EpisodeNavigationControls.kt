@@ -280,8 +280,8 @@ internal fun EpisodeFinderDialog(
                             val label = if (visible) row.title else stringResource(R.string.episode_find_hidden)
                             Text("S${row.season} E${row.episode} · $label", style = VortXTheme.type.cardTitle,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (visible && !row.overview.isNullOrBlank()) {
-                                Text(row.overview, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            navigation.synopsis(row)?.takeIf { it.isNotBlank() }?.let { synopsis ->
+                                Text(synopsis, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }

@@ -89,7 +89,10 @@ import SwiftUI
         previous.watching = layout.watching
         let releasesChanged = previous.releaseSources != layout.releaseSources
         previous.releaseSources = layout.releaseSources
+        let beforeStyles = previous
+        previous.adoptRowStyles(from: layout)
         guard layout.persist(in: .standard, key: original.key, current: { owner == original }) else { return false }
+        if previous != beforeStyles { objectWillChange.send() }
         cached = (original.key, layout)
         // A retained card must stay retired after toggling off and on, even if playback
         // changed while the reader was off. Keep the open folder and Top Shelf intact.
@@ -180,6 +183,32 @@ struct HomeCataloguePresentation {
     #endif
 }
 
+private enum HomeCatalogueShapeKey: EnvironmentKey {
+    static let defaultValue = HomeCatalogueLayout.RowStyle.Shape.profile
+}
+
+@MainActor extension CatalogPreferences {
+    var homeCatalogueRegion: String {
+        (regionOverride ?? Locale.autoupdatingCurrent.region?.identifier ?? "").uppercased()
+    }
+}
+
+extension EnvironmentValues {
+    var homeCatalogueShape: HomeCatalogueLayout.RowStyle.Shape {
+        get { self[HomeCatalogueShapeKey.self] }
+        set { self[HomeCatalogueShapeKey.self] = newValue }
+    }
+}
+
+#if os(macOS)
+enum HomeCatalogueKeyboard: PreferenceKey {
+    static let defaultValue: [String: [String]] = [:]
+    static func reduce(value: inout [String: [String]], nextValue: () -> [String: [String]]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+#endif
+
 /// Inline disclosure keeps real poster navigation, retry controls, wall layout and scroll position.
 /// The same folder button remains mounted through expansion and receives focus again on Menu.
 struct HomeCatalogueRows<Content: View>: View {
@@ -188,8 +217,11 @@ struct HomeCatalogueRows<Content: View>: View {
     let watchHistory: HomeWatchHistory
     let watchRequest: HomeWatchRequest?
     let onRelease: (HomeSurpriseRoute) -> Void
-    @ViewBuilder let content: (CoreBoardRow) -> Content
+    @ViewBuilder let content: (CoreBoardRow, [CoreMeta]?, Bool) -> Content
     @State private var releasePages: [String: HomeReleasePage] = [:]
+    @State private var cache = HomeCatalogueCardCache()
+    @ObservedObject private var preferences = CatalogPreferences.shared
+    @ObservedObject private var stationPrivacy = LiveStationPrivacy.shared
     @FocusState private var focused: String?
     @ObservedObject private var store = HomeCatalogueStore.shared
     private var expanded: String? { store.window.expanded }
@@ -198,6 +230,12 @@ struct HomeCatalogueRows<Content: View>: View {
         let original = store.owner
         let revision = store.revision
         let window = presentation.demand?.window ?? store.window
+        let layout = store.layout
+        let filtered = releasePages.filter { layout.hideRepeats || layout[style: $0.key].ranking != .provider }
+        let cards = cache.cards(presentation, layout: layout, viewer: original?.id, profile: original?.key,
+                                expanded: expanded, history: watchHistory, filtered: filtered.compactMapValues { $0.read() },
+                                origins: filtered.mapValues(\.origin),
+                                region: preferences.homeCatalogueRegion)
         if let original, !store.layout.releaseSources.isEmpty {
             HomeReleaseRail(owner: original, presentation: presentation, history: watchHistory,
                             watchRequest: watchRequest, filtered: releasePages, onOpen: onRelease)
@@ -205,20 +243,24 @@ struct HomeCatalogueRows<Content: View>: View {
         }
         ForEach(presentation.groups) { group in
             if let title = presentation.folders[group.id], let original {
-                folder(group, title: title, window: window, original: original, revision: revision)
+                folder(group, title: title, covers: cards.covers[group.id] ?? [],
+                       window: window, original: original, revision: revision)
                 if expanded == group.id {
                     ForEach(group.children, id: \.self) { id in
-                        catalogue(id, owner: original, revision: revision)
+                        catalogue(id, style: layout[style: id], cards: cards, owner: original, revision: revision)
                     }
                     if let demand = presentation.demand, demand.hasMoreChildren {
                         more(demand, folder: group.id, original: original, revision: revision)
                     }
                 }
             } else {
-                catalogue(group.id, owner: original, revision: revision)
+                catalogue(group.id, style: layout[style: group.id], cards: cards, owner: original, revision: revision)
             }
         }
         .onPreferenceChange(HomeReleasePages.self) { releasePages = $0 }
+        #if os(macOS)
+        .preference(key: HomeCatalogueKeyboard.self, value: cards.keyboardIDs)
+        #endif
         #if os(tvOS)
         .onExitCommand(perform: exitAction(window, original: original, revision: revision))
         #endif
@@ -231,12 +273,16 @@ struct HomeCatalogueRows<Content: View>: View {
         }
     }
 
-    @ViewBuilder private func catalogue(_ id: String, owner: HomeCatalogueStore.Owner?, revision: UUID) -> some View {
+    @ViewBuilder private func catalogue(_ id: String, style: HomeCatalogueLayout.RowStyle, cards: HomeCatalogueCards,
+                                        owner: HomeCatalogueStore.Owner?, revision: UUID) -> some View {
         if let filter = presentation.genres[id], let owner {
-            HomeGenreView(row: id, filter: filter, owner: owner, revision: revision, isActive: isActive)
+            HomeGenreView(row: id, filter: filter, owner: owner, revision: revision, isActive: isActive,
+                          page: releasePages[id], ordered: cards.rows[id])
                 .id(revision).id(owner.id).id(owner.key)
+                .environment(\.homeCatalogueShape, style.shape)
         } else if let row = presentation.rows[id] {
-            content(row)
+            content(row, cards.rows[id], cards.pageControls.contains(id))
+                .environment(\.homeCatalogueShape, style.shape)
         }
     }
 
@@ -257,13 +303,13 @@ struct HomeCatalogueRows<Content: View>: View {
                 .padding(.horizontal, Theme.Space.screenInset)
                 .onAppear {
                     // Raw catalogue counts can overstate the visible page after hiding finished cards.
-                    guard store.layout.watching.allowsAutomaticCatalogueBatches else { return }
+                    guard !store.layout.hideRepeats, store.layout.watching.allowsAutomaticCatalogueBatches else { return }
                     if folder == nil ? demand.autoAdvance : demand.autoAdvanceChildren { advance() }
                 }
         }
     }
 
-    private func folder(_ group: HomeCatalogueLayout.Group, title: String, window: HomeCatalogueWindow,
+    private func folder(_ group: HomeCatalogueLayout.Group, title: String, covers: [URL], window: HomeCatalogueWindow,
                         original: HomeCatalogueStore.Owner, revision: UUID) -> some View {
         let isOpen = expanded == group.id
         let count = isOpen ? presentation.demand?.expandedCount ?? group.children.count : group.children.count
@@ -276,14 +322,14 @@ struct HomeCatalogueRows<Content: View>: View {
             }
         } label: {
             HStack(spacing: Theme.Space.md) {
-                Image(systemName: isOpen ? "folder.fill" : "folder")
-                    .foregroundStyle(Theme.Palette.accent)
+                HomeFolderCovers(urls: covers, expanded: isOpen)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                    Text(title).font(Theme.Typography.cardTitle)
+                    Text(title).font(Theme.Typography.cardTitle).lineLimit(2)
                     Text("\(count) catalogues").font(Theme.Typography.label)
                         .foregroundStyle(Theme.Palette.textSecondary)
                 }
-                Spacer()
+                Spacer(minLength: 0)
                 Image(systemName: isOpen ? "chevron.up" : "chevron.down")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -313,5 +359,39 @@ struct HomeCatalogueRows<Content: View>: View {
         focused = presentation.collapse(&folder)
         next.open(nil)
         store.show(next, replacing: window, for: original, revision: revision)
+    }
+}
+
+/// Folder headers never start a title lookup, poster request or disk-cache read.
+private struct HomeFolderCovers: View {
+    let urls: [URL]
+    let expanded: Bool
+    @Environment(\.browseRendering) private var rendering
+    #if os(tvOS)
+    private let width: CGFloat = 66
+    #else
+    private let width: CGFloat = 32
+    #endif
+
+    var body: some View {
+        let images = urls.compactMap { PosterImageLoader.cached($0, maxPixel: CGFloat(rendering.posterPixels)) }
+        if images.isEmpty {
+            Image(systemName: expanded ? "folder.fill" : "folder")
+                .foregroundStyle(Theme.Palette.accent)
+        } else {
+            HStack(spacing: -width * 0.45) {
+                ForEach(images.indices, id: \.self) { index in
+                    let shape = RoundedRectangle(cornerRadius: width * 0.14, style: .continuous)
+                    #if os(macOS)
+                    let image = Image(nsImage: images[index])
+                    #else
+                    let image = Image(uiImage: images[index])
+                    #endif
+                    image.resizable().scaledToFill()
+                        .frame(width: width, height: width * 1.5).clipShape(shape)
+                        .overlay(shape.stroke(Theme.Palette.canvas, lineWidth: 1))
+                }
+            }
+        }
     }
 }

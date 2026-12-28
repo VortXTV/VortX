@@ -1,3 +1,5 @@
+import { bindSearchIntent } from "./searchIntent";
+import { searchPageKey, type SearchVisit } from "../lib/searchIntent";
 import { bindPosterOwner } from "../lib/posterOwner";
 import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
@@ -45,6 +47,8 @@ export function renderSearchShell(host: HTMLElement, query: string, bingecat = f
         </form>
         <div class="search-suggest" id="search-suggest" role="listbox" aria-label="Suggestions" hidden></div>
       </div>
+      <button type="button" class="chip" id="search-refine" aria-controls="search-refinements" aria-expanded="false" hidden>Refine titles</button>
+      <section id="search-refinements" aria-label="Refine titles" hidden></section>
       <div class="grid" id="search-grid" role="list">${bingecat ? bingePrompt() : query ? "" : recentChips()}</div>
       <div class="search-more-wrap" id="search-more-wrap"></div>
     </div>`;
@@ -123,8 +127,11 @@ function bindBingeSearch(addons: Addon[]): (query: string) => BingeSearch {
 // Re-check the captured manifest as well as the installation before dispatch, after a reader
 // wait, and before showing a result. An old grant cannot follow a replaced definition.
 function searchGrant({ addon, def }: CatalogRef, query?: string) {
-  const transport = addon.transportUrl, provider = addon.manifest.id, type = def.type, id = def.id;
-  return () => addon.transportUrl === transport && addon.manifest.id === provider &&
+  const transport = addon.transportUrl, manifest = addon.manifest, provider = manifest.id, type = def.type, id = def.id;
+  const resources = () => JSON.stringify([manifest.resources, manifest.types, manifest.idPrefixes]);
+  const declaration = resources();
+  return () => addon.transportUrl === transport && addon.manifest === manifest && manifest.id === provider &&
+    resources() === declaration &&
     def.type === type && def.id === id && addon.manifest.catalogs?.includes(def) &&
     acceptsSearch({ addon, def }, query);
 }
@@ -133,10 +140,12 @@ let unwatchSearch: (() => void) | undefined;
 
 // Detail may leave the old form in the DOM underneath its overlay.
 let formRevision = 0;
+type OpenHit = (visit: SearchVisit) => boolean;
+const searchForms = new WeakMap<HTMLElement, { mounted(): boolean; open: OpenHit }>();
 
 /** Live search and typeahead share the same form, viewer and installed add-ons.
  * A queued timer from a replaced form must never use its replacement's providers. */
-export function bindSearchForm(getAddons: () => Addon[], submit: (query: string) => void): void {
+export function bindSearchForm(getAddons: () => Addon[], submit: (query: string) => void, open?: OpenHit): void {
   const form = document.getElementById("search-form");
   const input = document.getElementById("search-input") as HTMLInputElement | null;
   if (!form || !input) return;
@@ -145,6 +154,8 @@ export function bindSearchForm(getAddons: () => Addon[], submit: (query: string)
   const binding = ++formRevision;
   const mounted = () => binding === formRevision && document.getElementById("search-form") === form &&
     document.getElementById("search-input") === input && getAddons() === addons && viewer();
+  const grid = document.getElementById("search-grid");
+  if (grid && open) searchForms.set(grid, { mounted, open });
   let timer = 0, revision = 0;
   const cancel = () => {
     window.clearTimeout(timer);
@@ -162,7 +173,7 @@ export function bindSearchForm(getAddons: () => Addon[], submit: (query: string)
     if (!(host instanceof HTMLElement)) return;
     if (key === null) acceptNewLocalViewer();
     renderSearchShell(host, "", !!bingecat);
-    bindSearchForm(getAddons, submit);
+    bindSearchForm(getAddons, submit, open);
     if (focused) document.getElementById("search-input")?.focus();
   };
   const unsubscribe = onSearchStorageChanged(refresh);
@@ -185,8 +196,19 @@ export function bindSearchForm(getAddons: () => Addon[], submit: (query: string)
     if (!mounted()) return;
     cancel();
     hideSuggestions();
-    if (bingecat) void queryCatalogs(addons, input.value.trim(), { bingecat: bingecat(input.value.trim()) });
-    else submit(input.value.trim());
+    const query = input.value.trim();
+    if (bingecat) void queryCatalogs(addons, query, { bingecat: bingecat(query) });
+    // A cancelled edit can return to the same hash, where navigation alone emits no change.
+    else if (!paging && query && location.hash === "#/search/" + encodeURIComponent(query))
+      void queryCatalogs(addons, query, { record: true });
+    else submit(query);
+  });
+  input.addEventListener("input", () => {
+    if (!mounted() || !paging || paging.grid !== grid || input.value.trim() === paging.query) return;
+    cancelGrid();
+    grid.innerHTML = bingecat ? bingePrompt() : "";
+    const more = document.getElementById("search-more-wrap");
+    if (more) more.innerHTML = "";
   });
   // On the dedicated surface, no text goes into the address bar, recents or typeahead.
   if (bingecat) return;
@@ -238,10 +260,12 @@ interface SearchPaging {
   loading: boolean;
   current: () => boolean;
   grid: HTMLElement;
+  intent?: ReturnType<typeof bindSearchIntent>;
 }
 let paging: SearchPaging | null = null;
 
 function cancelGrid(): void {
+  paging?.intent?.dispose();
   paging?.controller.abort();
   paging = null;
 }
@@ -294,6 +318,7 @@ async function fetchPage(p: SearchPaging, retry: boolean, action?: HTMLElement):
     (!retry || !action || action.dataset.provider === String(index)));
   const results = await Promise.all(active.map(page => readResults(p, p.refs.indexOf(page))));
   if (!p.current()) return [];
+  results.forEach((items, index) => { if (items) p.intent?.append(p.refs.indexOf(active[index]), items); });
   return distinctTitles(results.flatMap(items => items ?? []), p.seen);
 }
 
@@ -342,7 +367,10 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
     catalogues: refs,
     installed: addons,
     refs: refs.map((ref, index) => {
-      const page = catalogPages(ref, query, { include: item => selection.allows?.(ref.addon, item.type) ?? true });
+      const page = catalogPages(ref, query, {
+        cardKey: searchPageKey, include: item => selection.allows?.(ref.addon, item.type) ?? true,
+        retainDuplicate: item => item.type === "movie" || item.type === "series",
+      });
       page.label = selection.labels[index];
       return page;
     }),
@@ -358,6 +386,11 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
   // same first pages for suggestions. Hiding the panel must leave the grid running.
   const pages = p.refs.map((_, index) => readResults(p, index));
   if (suggest) void updateSearchSuggestions(addons, query, { pages, current: p.current });
+  const form = searchForms.get(grid);
+  if (form && (bingecat ? refs.length : "bound" in selection && selection.bound) && current()) {
+    p.intent = bindSearchIntent(grid, { refs, query, labels: selection.labels, installed: addons,
+      dedicated: !!bingecat, current: () => p.current() && form.mounted(), owner: current, open: form.open, hideSuggestions });
+  }
   if (!refs.length) {
     const eligible = bingecat ? undefined : searchOrder(addons);
     grid.innerHTML = bingecat
@@ -373,16 +406,18 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
   let painted = false;
   let settled = 0;
   // Ordered searches paint each ready prefix once. The default still streams on arrival.
-  const ready = new Map<number, MetaItem[]>();
+  const ready = new Map<number, { index: number; metas: MetaItem[] }>();
   let next = 0;
   await Promise.all(
     pages.map(async (page, index) => {
       const metas = await page;
       if (!metas || !p.current()) return;
-      ready.set(custom ? index : next, metas);
+      ready.set(custom ? index : next, { index, metas });
       const fresh: MetaItem[] = [];
       while (ready.has(next)) {
-        for (const item of distinctTitles(ready.get(next)!, p.seen)) fresh.push(item);
+        const page = ready.get(next)!;
+        p.intent?.append(page.index, page.metas);
+        for (const item of distinctTitles(page.metas, p.seen)) fresh.push(item);
         ready.delete(next++);
       }
       if (fresh.length) {
@@ -392,6 +427,7 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
         }
         grid.insertAdjacentHTML("beforeend", fresh.map(item => posterCard(item)).join(""));
       }
+      p.intent?.refresh();
       settled++;
       if (settled === p.refs.length && !painted && !p.refs.some(page => page.failed)) {
         grid.innerHTML = `<p class="muted">No results for “${escapeHtml(query)}”.</p>`;
@@ -422,7 +458,16 @@ export async function loadMoreSearch(retry = false, action?: HTMLElement): Promi
     p.grid.textContent = "No results.";
   }
   const wrap = document.getElementById("search-more-wrap");
-  if (wrap) updatePageAction(wrap, moreButton(p), p.grid, fresh.length, action);
+  const before = p.intent?.buttons.length ?? 0;
+  p.intent?.refresh();
+  if (wrap && p.intent?.open) {
+    const focused = wrap.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
+    wrap.innerHTML = moreButton(p);
+    const same = [...wrap.querySelectorAll("button")].find(button =>
+      button.dataset.action === focused?.dataset.action && button.dataset.provider === focused?.dataset.provider);
+    if (focused) ((focused === action && p.intent.buttons[before]) || same || wrap.querySelector("button") ||
+      document.getElementById("search-refine"))?.focus();
+  } else if (wrap) updatePageAction(wrap, moreButton(p), p.grid, fresh.length, action);
 }
 
 // --- As-you-type suggestions --------------------------------------------------------------------

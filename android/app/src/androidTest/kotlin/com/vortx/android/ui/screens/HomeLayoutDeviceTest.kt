@@ -1,6 +1,8 @@
 package com.vortx.android.ui.screens
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.collectAsState
@@ -15,6 +17,7 @@ import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -36,6 +39,8 @@ import com.vortx.android.home.HomeLayoutAccess
 import com.vortx.android.home.HomeLayoutStore
 import com.vortx.android.home.CatalogLayoutEditor
 import com.vortx.android.home.HomeLayout
+import com.vortx.android.home.HomeRank
+import com.vortx.android.home.HomeRowStyle
 import com.vortx.android.home.HomeWatchedVisibility
 import com.vortx.android.engine.HomeCataloguePage
 import com.vortx.android.engine.HomeGenreRow
@@ -134,8 +139,8 @@ class HomeLayoutDeviceTest {
                 }
             }
         }
-        compose.runOnIdle { assertTrue(inputMode.requestInputMode(InputMode.Keyboard)) }
-        compose.onNodeWithTag("open-layout").performClick()
+        // The hosted TV chip is edge-to-edge. Open it through the remote, as for the replacement below.
+        enter("open-layout", pinned = true)
         compose.waitUntil(5_000) { compose.onAllNodesWithTag("watch-dim").fetchSemanticsNodes().isNotEmpty() }
         val dim = compose.onNodeWithTag("watch-dim")
         dim.performScrollTo().performSemanticsAction(SemanticsActions.RequestFocus)
@@ -143,15 +148,15 @@ class HomeLayoutDeviceTest {
         dim.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
         compose.waitForIdle()
         dim.assertIsFocused()
-        compose.onNodeWithTag("watch-split").performScrollTo().performClick()
+        enter("watch-split")
         compose.runOnIdle {
             val options = store.read(viewer.value).watch
             assertEquals(HomeWatchedVisibility.DIM, options.watched)
             assertTrue(options.split)
             showTrigger.value = false
         }
-        compose.onNodeWithTag("watch-hide").performScrollTo().performClick()
-        compose.onNodeWithTag("layout-done").performClick()
+        enter("watch-hide")
+        enter("layout-done", pinned = true)
         compose.onNodeWithTag("layout-list").assertDoesNotExist()
         compose.runOnIdle {
             assertEquals(HomeWatchedVisibility.HIDE, store.read(viewer.value).watch.watched)
@@ -289,9 +294,11 @@ class HomeLayoutDeviceTest {
         compose.runOnIdle { assertSame(film, chosen) }
     }
 
-    private fun enter(tag: String) {
+    private fun enter(tag: String, pinned: Boolean = false) {
         compose.runOnIdle { assertTrue(inputMode.requestInputMode(InputMode.Keyboard)) }
-        compose.onNodeWithTag(tag).performScrollTo().performSemanticsAction(SemanticsActions.RequestFocus)
+        val node = compose.onNodeWithTag(tag)
+        if (!pinned) node.performScrollTo()
+        node.assertIsDisplayed().performSemanticsAction(SemanticsActions.RequestFocus)
         compose.waitForIdle()
         compose.onNodeWithTag(tag).assertIsFocused().performKeyInput { pressKey(Key.Enter) }
         compose.waitForIdle()
@@ -315,5 +322,65 @@ class HomeLayoutDeviceTest {
         enter("layout-pin")
         compose.runOnIdle { assertTrue(HomeLayout.bingeCat in saved.value.pinned) }
         compose.onNodeWithTag("layout-row-${HomeLayout.bingeCat}").assertIsFocused()
+    }
+
+    @Test fun narrowTouchRowPreviewCanBeCancelledAppliedAndResetInsideAFolder() {
+        val folder = HomeLayout.folderKey("weekend")
+        saved.value = HomeLayout().group(folder, "Weekend", listOf(row.localId))
+        compose.setContent {
+            VortXTheme {
+                Column(Modifier.width(300.dp)) {
+                    HomeLayoutEditor(false, saved.value, listOf(row), false, 0, onSave = { saved.value = it; true },
+                        onAddons = null, onImport = null, onClose = {})
+                }
+            }
+        }
+        val target = "layout-row-${row.localId}"
+        fun tap(tag: String) { compose.onNodeWithTag(tag).performScrollTo().performClick() }
+        tap("layout-hide-repeats")
+        compose.onNodeWithTag("layout-list").performScrollToNode(hasTestTag(target))
+        tap(target)
+        tap("layout-style")
+        tap("layout-style-latest")
+        tap("layout-style-landscape")
+        compose.onNodeWithTag("layout-style-preview").assertExists()
+        compose.runOnIdle { assertTrue(saved.value.rowStyles.isEmpty()) }
+        compose.onNodeWithTag("layout-style-cancel").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertTrue(saved.value.rowStyles.isEmpty()) }
+        tap("layout-style")
+        tap("layout-style-earliest")
+        tap("layout-style-portrait")
+        compose.onNodeWithTag("layout-style-save").assertIsDisplayed().performClick()
+        compose.runOnIdle {
+            assertEquals(HomeRowStyle(HomeRank.EARLIEST, false), saved.value.rowStyles[row.localId])
+            assertTrue(saved.value.hideRepeats)
+        }
+        tap(target)
+        tap("layout-style")
+        tap("layout-style-defaults")
+        compose.onNodeWithTag("layout-style-save").assertIsDisplayed().performClick()
+        compose.runOnIdle {
+            assertTrue(saved.value.rowStyles.isEmpty())
+            assertTrue(saved.value.hideRepeats)
+            assertEquals(folder, saved.value.folders.single().id)
+        }
+    }
+
+    @Test fun tvRemoteKeepsRepeatFocusAndReturnsToTheSameCatalogueAfterAStyleEdit() {
+        editor(true)
+        enter("layout-hide-repeats")
+        compose.onNodeWithTag("layout-hide-repeats").assertIsFocused()
+        val target = "layout-row-${row.localId}"
+        compose.onNodeWithTag("layout-list").performScrollToNode(hasTestTag(target))
+        enter(target)
+        enter("layout-style")
+        enter("layout-style-latest")
+        enter("layout-style-landscape")
+        enter("layout-style-save", pinned = true)
+        compose.onNodeWithTag(target).assertIsFocused()
+        compose.runOnIdle {
+            assertTrue(saved.value.hideRepeats)
+            assertEquals(HomeRowStyle(HomeRank.LATEST, true), saved.value.rowStyles[row.localId])
+        }
     }
 }

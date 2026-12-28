@@ -82,6 +82,7 @@ writeFileSync(`${process.argv[2]}/ProductionTVEpisodeFocus.swift`, `import Found
     var episodeSections: [EpisodeNavigator.Section] = []
     var canRankEpisodes = false
     var spoilerSafe = true
+    var hideDetailSynopsis = false
     let meta = FixtureMeta(id: "show", type: "series")
     ${declaration('private struct EpisodeRatingsState: Equatable {')}
     var episodeRatings = EpisodeRatingsState()

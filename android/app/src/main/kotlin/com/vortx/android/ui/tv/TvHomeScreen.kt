@@ -66,7 +66,7 @@ import com.vortx.android.home.TRAKT_WATCHLIST_CATALOG_ID
 import com.vortx.android.home.UPCOMING_EPISODES_CATALOG_ID
 import com.vortx.android.home.UPCOMING_MOVIES_CATALOG_ID
 import com.vortx.android.ui.HomeRowItem
-import com.vortx.android.ui.homeRowsWithFolders
+import com.vortx.android.ui.components.rememberPresentedHomeRows
 import com.vortx.android.ui.homeFolderReturnIndex
 import com.vortx.android.ui.components.HomeFolderButton
 import com.vortx.android.ui.components.HomeLayoutButton
@@ -75,7 +75,6 @@ import com.vortx.android.ui.components.HomeGenreSurface
 import com.vortx.android.home.HomeRailSurface
 import com.vortx.android.ui.components.rememberHomeLayout
 import com.vortx.android.ui.components.LocalHomeReleaseDay
-import com.vortx.android.ui.components.rememberHomeReleaseRows
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.collectionsHubSlot
 import com.vortx.android.ui.homeCatalogItemKey
@@ -287,10 +286,7 @@ private fun TvHomeContent(
             collectionsHubOrder, forYouShowInvite,
         )
     }
-    val expandedRows = remember(baseRows, layout, expanded) {
-        if (layout == null) baseRows else homeRowsWithFolders(baseRows, layout, expanded)
-    }
-    val rows = rememberHomeReleaseRows(expandedRows, access, genres::accepts)
+    val rows = rememberPresentedHomeRows(baseRows, access, expanded, genres)
     // Only composed tiles are legal targets for focus recovery.
     val visibleCatalogs = remember(rows) { rows.filterIsInstance<HomeRowItem.CatalogRow>().map { it.catalog } }
     var browseCatalogId by remember(contentOwnerGeneration) { mutableStateOf<String?>(null) }
@@ -507,9 +503,11 @@ private fun TvHomeContent(
         }
     }
     browseCatalogId?.let { id ->
-        val catalog = visibleCatalogs.firstOrNull { it.id == id }
+        val shown = rows.filterIsInstance<HomeRowItem.CatalogRow>().firstOrNull { it.catalog.id == id }
+        val catalog = shown?.catalog
         TvHomeCatalogBrowse(
             catalog = catalog,
+            rowLandscape = shown?.style?.landscape,
             onBack = ::closeCatalog,
             onDetails = onItem,
             onItem = if (catalog != null && tvUsesLocalContinueWatchingResume(catalog)) onLocalResume
@@ -660,6 +658,7 @@ private fun TvCatalogRow(
                         TvPosterCard(
                             item = item,
                             homeCatalog = catalog,
+                            rowLandscape = row.style?.landscape,
                             modifier = (movieFocus?.modifier ?: Modifier).previewFocus(previewFocus, item),
                             showTraktHistory = !tvIsContinueWatchingCatalog(catalog),
                             onClick = { movieFocus?.open(); onClickItem(item) },
@@ -803,6 +802,7 @@ private fun TvCatalogWall(
                         TvPosterCard(
                             item = item,
                             homeCatalog = catalog,
+                            rowLandscape = row.style?.landscape,
                             modifier = (movieFocus?.modifier ?: Modifier).previewFocus(previewFocus, item),
                             showTraktHistory = !tvIsContinueWatchingCatalog(catalog),
                             onClick = {

@@ -99,6 +99,10 @@ enum VortxNativeCoreFacade {
         window.open(folder)
         store.show(window, replacing: .init(), for: owner, revision: store.revision)
         let refreshes = core.refreshCount, revision = store.revision
+        layout[style: id] = .init(ranking: .earliest, shape: .portrait)
+        layout.hideRepeats = true
+        precondition(store.save(layout, for: owner) && store.revision == revision)
+        precondition(store.window == window && core.refreshCount == refreshes)
         layout.releaseSources = [id]
         precondition(store.save(layout, for: owner) && store.revision == revision)
         precondition(store.window == window && core.refreshCount == refreshes)
@@ -158,6 +162,8 @@ enum VortxNativeCoreFacade {
         precondition(visit(store.watchRequest) == nil)
         profiles.needsPicker = false
         profiles.active?.isKids = true
+        precondition(store.layout[style: id] == .init() && !store.layout.hideRepeats)
+        precondition(!store.save(layout, for: owner))
         precondition(visit(store.watchRequest) == nil)
         profiles.active?.isKids = false
         core.binding = nil
@@ -165,10 +171,14 @@ enum VortxNativeCoreFacade {
         let other = UUID()
         profiles.active = .init(id: other)
         bind(other)
+        precondition(store.layout[style: id] == .init() && !store.layout.hideRepeats)
+        precondition(!store.save(layout, for: owner))
         precondition(visit(store.watchRequest) == nil && store.layout.releaseSources.isEmpty)
         profiles.active = .init(id: profile)
         bind(profile)
         precondition(visit(store.watchRequest) == nil && store.layout.releaseSources == [id])
+        precondition(store.layout[style: id].shape == .portrait && store.layout.hideRepeats)
+        precondition(!store.save(.init(), for: owner))
         print("PASS Home release access • no loads, owner, registry, picker, Kids, hidden, collapse, retirement and local restore")
     }
 }

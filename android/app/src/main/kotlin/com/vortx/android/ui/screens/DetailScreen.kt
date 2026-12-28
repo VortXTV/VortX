@@ -1,5 +1,12 @@
 package com.vortx.android.ui.screens
 
+import com.vortx.android.ui.details.DetailReadingControl
+import com.vortx.android.ui.details.DetailSection
+import com.vortx.android.ui.details.EpisodeReadingControl
+import com.vortx.android.ui.details.RelatedPages
+import com.vortx.android.ui.details.detailMoney
+import com.vortx.android.ui.details.readingScores
+import com.vortx.android.ui.details.rememberDetailPage
 import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.LiveBackupButton
 import com.vortx.android.iptv.LiveBackupMenu
@@ -401,7 +408,7 @@ fun DetailScreen(
     // Both are plain overlay state on this screen, so no top-level route is added and neither wave collides.
     val detailListState = rememberLazyListState()
     val castMount = remember(viewModel) { com.vortx.android.player.PlaybackOwnerEpoch.capture() }
-    var personTarget by remember { mutableStateOf<PersonSeed?>(null) }
+    var personTarget by remember(viewModel, episodeViewer, episodeTitleId) { mutableStateOf<PersonSeed?>(null) }
     var titleTarget by remember { mutableStateOf<MetaItem?>(null) }
     fun openNested(item: MetaItem) {
         // An active party needs the shell's exact title, metadata and accepted-source owner.
@@ -510,11 +517,15 @@ fun DetailScreen(
                 code to label
             }
     }
+    val advisoryViewer = com.vortx.android.advisories.rememberAdvisoryViewer()
+    val page = rememberDetailPage(viewModel, loadedMeta?.data, advisoryViewer)
+    val options = page.options
     val castImdbId = loadedMeta?.data?.id
     val castType = loadedMeta?.data?.type
     var credits by remember(viewModel, castImdbId, castType) { mutableStateOf<com.vortx.android.person.CastCredits?>(null) }
     val castMembers = credits?.members.orEmpty()
-    val castMatches = com.vortx.android.ui.components.rememberCastMatches(viewModel, loadedMeta?.data, credits, castMount)
+    val castMatches = if (options.showCredits())
+        com.vortx.android.ui.components.rememberCastMatches(viewModel, loadedMeta?.data, credits, castMount) else null
     var fallbackOverview by remember(castImdbId, castType) { mutableStateOf<String?>(null) }
     // Title language chips ("Also available in"): the languages this title's sources, the files played on this
     // device and the community say it comes in. Display only; Apple's iPhone row, placed after the credits.
@@ -612,7 +623,7 @@ fun DetailScreen(
 
     // DET financials / collection / release dates: MOVIES ONLY, off the keyless edge. Financials is gated on
     // the Home & Discover "Show budget & box office" setting. Fail-soft: null leaves each row / rail omitted.
-    var financials by remember { mutableStateOf<FinancialsClient.Financials?>(null) }
+    var financials by remember(viewModel, castImdbId, castType) { mutableStateOf<FinancialsClient.Financials?>(null) }
     var movieCollection by remember(viewModel, castImdbId) { mutableStateOf<CollectionClient.MovieCollection?>(null) }
     com.vortx.android.player.BindPostPlayCatalog(viewModel, loadedMeta?.data, recommendations, movieCollection, visibleSimilar)
     var releaseDates by remember { mutableStateOf<ReleaseDatesClient.ReleaseDates?>(null) }
@@ -747,7 +758,6 @@ fun DetailScreen(
         }
     }
     val currentDetail = (metaState as? UiState.Success)?.data
-    val advisoryViewer = com.vortx.android.advisories.rememberAdvisoryViewer()
     val watchFocus = remember(viewModel) { FocusRequester() }
     val watch = rememberMovieWatch(viewModel, currentDetail, preshowRoute, advisoryViewer, privateRoom,
         launchEnginePreference, beginManualPlayback, watchFocus, tv = false)
@@ -766,17 +776,41 @@ fun DetailScreen(
         viewModel.bestSource()?.takeIf { top -> !top.isMediaServer || visible.data.any { top in it.streams } }
     }
     val showWatchExplanation = showSourceExplanations() && watchChoice != null
+    val money = detailMoney(currentDetail, financials, showFinancials)
+    val synopsis = options.synopsis(currentDetail?.description?.takeIf(String::isNotBlank) ?: fallbackOverview)
+    val showStory = synopsis != null || currentDetail != null && !currentDetail.liveEvidence &&
+        (currentDetail.type == MediaType.MOVIE || currentDetail.type == MediaType.SERIES)
+    val showCast = options.showCredits() && currentDetail != null && (currentDetail.cast.isNotEmpty() ||
+        castMembers.isNotEmpty() || currentDetail.directors.isNotEmpty() || currentDetail.writers.isNotEmpty())
+    val relations = remember(currentDetail?.id, currentDetail?.type, currentDetail?.relations, viewModel.routeId) {
+        currentDetail?.takeUnless { isLiveType(it.type) }?.let { detail ->
+            com.vortx.android.model.MediaRelation.visible(detail.relations, setOf(detail.id, viewModel.routeId))
+                .groupBy { it.kind }
+        }.orEmpty()
+    }
+    val guide = currentDetail?.filmGuide?.forRoute(viewModel.routeId)?.takeIf {
+        viewer?.isKids == false && currentDetail.type == MediaType.MOVIE && viewModel.isRouteAdmissionCurrent()
+    }
+    val collection = movieCollection?.takeIf { it.parts.size > 1 }
+    val neighbors = collection?.releaseNeighbors()?.let { (previous, next) ->
+        listOfNotNull(previous?.let { "Previous (Release Order)" to it }, next?.let { "Next (Release Order)" to it })
+    }.orEmpty()
+    val showSimilar = visibleSimilar.isNotEmpty() && currentDetail != null && !isLiveType(currentDetail.type)
+    val relatedRows = relations.size + neighbors.size + (if (guide != null || collection != null) 1 else 0) +
+        (if (showSimilar) 1 else 0)
     val detailFacts = (if (showWatchExplanation) 1 else 0) +
         (if (ratings != null) 1 else 0) +
-        (if (financials?.let(FinancialsClient::financialsText) != null) 1 else 0) +
+        (if (money != null) 1 else 0) +
         (if (releaseDates?.let(ReleaseDatesClient::releaseDatesText) != null) 1 else 0)
     val railItemIndex = 3 + detailFacts +
         (if (sourcesOpen) 1 else 0) +
-        (if (currentDetail?.description?.takeIf(String::isNotBlank) != null || fallbackOverview != null) 1 else 0) +
-        (if (watchAvail != null && currentDetail != null && !isLiveType(currentDetail.type)) 1 else 0) +
-        (if (currentDetail != null && (currentDetail.cast.isNotEmpty() || castMembers.isNotEmpty() || currentDetail.directors.isNotEmpty() || currentDetail.writers.isNotEmpty())) 1 else 0) +
-        (if (titleLanguageChips.isNotEmpty()) 1 else 0) +
-        (if (castMatches != null) 1 else 0)
+        options.beforeEpisodes(
+            story = if (showStory) 1 else 0,
+            providers = if (watchAvail != null && currentDetail != null && !isLiveType(currentDetail.type)) 1 else 0,
+            cast = (if (showCast) 1 else 0) + (if (titleLanguageChips.isNotEmpty()) 1 else 0) +
+                (if (castMatches != null) 1 else 0),
+            related = relatedRows,
+        )
     LaunchedEffect(viewModel, currentDetail?.id, selectedEpisodeId) {
         if (currentDetail != null && viewModel.takeContinueSourceChoice(currentDetail, selectedEpisodeId)) {
             sourcesOpen = true
@@ -836,9 +870,9 @@ fun DetailScreen(
     }
     val episodeVisit = rememberEpisodeVisit(viewModel, seriesForScores?.id.orEmpty(), seasonForScores ?: -1)
     val navigation = remember(episodeVisit, seriesForScores?.videos, seriesForScores?.watchedVideoIds,
-        spoilerSafe, revealedEpisodeIds, episodeScores) {
+        spoilerSafe, revealedEpisodeIds, episodeScores, options.hideText) {
         EpisodeNavigation(seriesForScores?.videos.orEmpty(), seasonForScores ?: -1, spoilerSafe,
-            seriesForScores?.watchedVideoIds.orEmpty(), revealedEpisodeIds, episodeScores)
+            seriesForScores?.watchedVideoIds.orEmpty(), revealedEpisodeIds, episodeScores, hideSynopsis = options.hideText)
     }
     var order by remember(episodeVisit) { mutableStateOf(EpisodeOrder.ASCENDING) }
     val visibleOrder = if (order == EpisodeOrder.RATING && !navigation.canRate) EpisodeOrder.ASCENDING else order
@@ -867,6 +901,21 @@ fun DetailScreen(
     // A jump only positions the cards. The existing, separate card press still owns source selection.
     var jump by remember(viewModel, episodeViewer, seriesForScores?.id) { mutableStateOf<Episode?>(null) }
     var jumpRevision by remember(viewModel, episodeViewer, seriesForScores?.id) { mutableStateOf(0) }
+    fun jumpToEpisode(target: Episode) {
+        if (episodeVisitCurrent() && viewModel.beginEpisodeBrowse(beginDetailInteraction)) {
+            episodeChoices?.revealFor(target)
+            if (target.season != navigation.season) viewModel.selectSeason(target.season)
+            restoreEpisodeFocusId = target.id
+            jump = target
+            jumpRevision++
+        }
+    }
+    fun showPerson(person: PersonSeed) {
+        if (page.current() && options.showCredits() && onQueueInteraction()) {
+            viewModel.clearRandomEpisodePick()
+            personTarget = person
+        }
+    }
     val firstEpisodeRow = railItemIndex + unlistedDownloads.size +
         (if (seriesForScores?.supplementalEpisodes?.isNotEmpty() == true) 1 else 0) +
         (if (seasonDownload != null && onPlayDownloaded != null) 1 else 0)
@@ -921,7 +970,7 @@ fun DetailScreen(
                 state = detailListState,
                 verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.lg),
             ) {
-                item { Backdrop(m.data, heroRatings?.imdb) }
+                item { Backdrop(m.data, heroRatings?.imdb, options.artwork(m.data)) }
                 item {
                     Column {
                     ActionsCluster(
@@ -1063,7 +1112,7 @@ fun DetailScreen(
                 }
                 // DET financials (MOVIES ONLY, gated on the "Show budget & box office" setting) + theatrical
                 // / digital release dates: compact fact lines under the ratings.
-                financials?.let { FinancialsClient.financialsText(it) }?.let { text ->
+                money?.let { text ->
                     item { DetailFactLine(text) }
                 }
                 releaseDates?.let { ReleaseDatesClient.releaseDatesText(it) }?.let { text ->
@@ -1130,289 +1179,269 @@ fun DetailScreen(
                         }
                     }
                 }
-                // DET synopsis: the engine meta's description, or TMDB's overview fallback for a title
-                // Cinemeta has no description for (a brand-new / hub-seeded tt or the placeholder hero).
-                (m.data.description?.takeIf { it.isNotBlank() } ?: fallbackOverview)?.let { synopsis ->
-                    item {
-                        Text(
-                            text = synopsis,
-                            style = VortXTheme.type.body,
-                            modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
-                        )
-                    }
-                }
-                // DET-6 Where to Watch: legal region providers from TMDB (keyless edge), plus the region's
-                // JustWatch page link. Hidden for live content and an empty result, so it never leaves a
-                // blank band.
-                watchAvail?.takeIf { !isLiveType(m.data.type) }?.let { avail ->
-                    item {
-                        WhereToWatchRail(
-                            availability = avail,
-                            onOpenLink = { url -> openExternalLink(context, url) },
-                        )
-                    }
-                }
-                if (m.data.cast.isNotEmpty() || castMembers.isNotEmpty() ||
-                    m.data.directors.isNotEmpty() || m.data.writers.isNotEmpty()
-                ) {
-                    item {
-                        CreditsSection(
-                            m = m.data,
-                            castMembers = castMembers,
-                            onPersonTap = { person ->
-                                if (onQueueInteraction()) {
-                                    viewModel.clearRandomEpisodePick()
-                                    personTarget = person
+                for (section in options.sections) when (section) {
+                    DetailSection.STORY -> {
+                        if (showStory) item(key = "detail-story") {
+                            Column(Modifier.padding(horizontal = VortXTheme.spacing.edge),
+                                verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                                synopsis?.let {
+                                    Text(text = it, style = VortXTheme.type.body, maxLines = 4, overflow = TextOverflow.Ellipsis)
                                 }
-                            },
-                        )
-                    }
-                }
-                if (titleLanguageChips.isNotEmpty()) {
-                    item(key = "title-languages") {
-                        TitleLanguageChipRow(
-                            chips = titleLanguageChips,
-                            tv = false,
-                            horizontalPadding = VortXTheme.spacing.edge,
-                        )
-                    }
-                }
-                castMatches?.let { shelf ->
-                    item(key = "cast-matches") {
-                        com.vortx.android.ui.components.CastMatchShelf(
-                            shelf.page, tv = false, onHide = shelf.edits::hide,
-                            onOpen = { item ->
-                                if (onQueueInteraction() && shelf.admits(item)) {
-                                    relatedLookupJob?.cancel()
-                                    relatedLookupFence.invalidate()
-                                    viewModel.clearRandomEpisodePick()
-                                    openNested(item)
-                                }
-                            },
-                        )
-                    }
-                }
-                if (unlistedDownloads.isNotEmpty()) {
-                    items(unlistedDownloads, key = { "downloaded-${it.id}" }) { record ->
-                        Chip(
-                            label = "Play Downloaded · ${record.displayTitle}",
-                            selected = false,
-                            onClick = { playDownloaded(record) },
-                            modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
-                        )
-                    }
-                }
-                if (m.data.type == MediaType.SERIES && m.data.videos.isNotEmpty()) {
-                    item {
-                        SeriesSubtitleDetailControl(
-                            viewModel, m.data, tv = false, manual = beginDetailInteraction,
-                            modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
-                        )
-                        SeasonSelector(
-                            detail = m.data,
-                            wide = wideDetail,
-                            selectedSeason = selectedSeason ?: m.data.videos.first().season,
-                            onSelectSeason = { season -> if (beginDetailInteraction()) viewModel.selectSeason(season) },
-                            onMarkSeasonWatched = viewModel::setSeasonWatched,
-                            onMarkSeriesWatched = viewModel::setWatched,
-                        )
-                        com.vortx.android.ui.episodes.EpisodeChoiceControls(
-                            episodeChoices, tv = false, manual = beginDetailInteraction,
-                            modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
-                        )
-                        EpisodeNavigationControls(
-                            navigation, episodeVisit, visibleOrder, tv = false,
-                            isCurrent = ::episodeVisitCurrent,
-                            onOrder = { choice ->
-                                order = choice
-                                val rows = navigation.ordered(choice)
-                                restoreEpisodeFocusId = episodeOrderTarget(episodeChoices?.visible(rows) ?: rows,
-                                    restoreEpisodeFocusId, selectedEpisodeId)
-                            },
-                            onJump = { target ->
-                                if (episodeVisitCurrent() && viewModel.beginEpisodeBrowse(beginDetailInteraction)) {
-                                    episodeChoices?.revealFor(target)
-                                    if (target.season != navigation.season) viewModel.selectSeason(target.season)
-                                    restoreEpisodeFocusId = target.id
-                                    jump = target
-                                    jumpRevision++
-                                }
-                            },
-                            modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
-                        )
-                    }
-                    val seasonForEpisodes = navigation.season
-                    if (seasonDownload != null && onPlayDownloaded != null) {
-                        item(key = "downloaded-season-$seasonForEpisodes") {
-                            Chip(
-                                label = "Play Downloaded Season",
-                                selected = false,
-                                leadingIcon = VortXIcons.playFill,
-                                onClick = { playDownloaded(seasonDownload) },
-                                modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
-                            )
-                        }
-                    }
-                    // One episode card, shared by the phone rail and the tablet grid.
-                    val episodeCard: @Composable (Episode, Modifier) -> Unit = { episode, cardModifier ->
-                        val episodeFocus = remember(episode.id) { FocusRequester() }
-                        DisposableEffect(episode.id, episodeFocus, episodeFocusRequesters) {
-                            episodeFocusRequesters[episode.id] = episodeFocus
-                            onDispose {
-                                if (episodeFocusRequesters[episode.id] === episodeFocus) episodeFocusRequesters.remove(episode.id)
+                                DetailReadingControl(page, m.data, false, synopsis, heroRatings, money, castMembers, navigation,
+                                    visibleEpisodes = {
+                                        if (episodeFilters?.shuffleReady == true && episodeFilters.current())
+                                            episodeChoices?.visible(m.data.videos) ?: m.data.videos else emptyList()
+                                    }, manual = beginDetailInteraction, onPerson = ::showPerson, onJump = ::jumpToEpisode)
                             }
                         }
-                        val currentForSources = episode.id == selectedEpisodeId
-                        val watched = episode.id in m.data.watchedVideoIds
-                        // A veiled row's first tap reveals only; it never writes watched state or
-                        // enters the source path before the viewer has chosen to see the spoiler.
-                        val veiled = spoilerVeiled(spoilerSafe, watched, episode.id in revealedEpisodeIds)
-                        CinemaEpisodeCard(
-                            code = if (episode.season > 0) "S${episode.season} · E${episode.episode}" else "Episode ${episode.episode}",
-                            title = if (veiled) stringResource(R.string.episode_find_hidden) else episode.title,
-                            overview = if (veiled) "Tap to reveal" else episode.overview,
-                            airDate = episode.released?.take(10),
-                            watched = watched,
-                            progress = episodeProgress(episode, m.data),
-                            onClick = {
-                                if (!episodeVisitCurrent()) return@CinemaEpisodeCard
-                                restoreEpisodeFocusId = episode.id
-                                if (veiled) {
-                                    revealedEpisodeIds = revealedEpisodeIds + episode.id
-                                } else {
-                                    if (beginDetailInteraction()) {
-                                        if (viewModel.autoPickEnabled) sourcesOpen = true
-                                        viewModel.selectEpisode(episode.id)
+                    }
+                    DetailSection.PROVIDERS -> {
+                        watchAvail?.takeIf { !isLiveType(m.data.type) }?.let { avail ->
+                            item(key = "detail-providers") {
+                                WhereToWatchRail(
+                                    availability = avail,
+                                    onOpenLink = { url -> openExternalLink(context, url) },
+                                )
+                            }
+                        }
+                    }
+                    DetailSection.CAST -> {
+                        if (showCast) {
+                            item(key = "detail-cast") {
+                                CreditsSection(
+                                    m = m.data,
+                                    castMembers = castMembers,
+                                    onPersonTap = { person ->
+                                        if (onQueueInteraction()) {
+                                            viewModel.clearRandomEpisodePick()
+                                            personTarget = person
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                        if (titleLanguageChips.isNotEmpty()) {
+                            item(key = "title-languages") {
+                                TitleLanguageChipRow(
+                                    chips = titleLanguageChips,
+                                    tv = false,
+                                    horizontalPadding = VortXTheme.spacing.edge,
+                                )
+                            }
+                        }
+                        castMatches?.let { shelf ->
+                            item(key = "cast-matches") {
+                                com.vortx.android.ui.components.CastMatchShelf(
+                                    shelf.page, tv = false, onHide = shelf.edits::hide,
+                                    onOpen = { item ->
+                                        if (onQueueInteraction() && shelf.admits(item)) {
+                                            relatedLookupJob?.cancel()
+                                            relatedLookupFence.invalidate()
+                                            viewModel.clearRandomEpisodePick()
+                                            openNested(item)
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    DetailSection.EPISODES -> {
+                        if (unlistedDownloads.isNotEmpty()) {
+                            items(unlistedDownloads, key = { "downloaded-${it.id}" }) { record ->
+                                Chip(
+                                    label = "Play Downloaded · ${record.displayTitle}",
+                                    selected = false,
+                                    onClick = { playDownloaded(record) },
+                                    modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
+                                )
+                            }
+                        }
+                        if (m.data.type == MediaType.SERIES && m.data.videos.isNotEmpty()) {
+                            item {
+                                SeriesSubtitleDetailControl(
+                                    viewModel, m.data, tv = false, manual = beginDetailInteraction,
+                                    modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
+                                )
+                                SeasonSelector(
+                                    detail = m.data,
+                                    wide = wideDetail,
+                                    selectedSeason = selectedSeason ?: m.data.videos.first().season,
+                                    onSelectSeason = { season -> if (beginDetailInteraction()) viewModel.selectSeason(season) },
+                                    onMarkSeasonWatched = viewModel::setSeasonWatched,
+                                    onMarkSeriesWatched = viewModel::setWatched,
+                                )
+                                com.vortx.android.ui.episodes.EpisodeChoiceControls(
+                                    episodeChoices, tv = false, manual = beginDetailInteraction,
+                                    modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
+                                )
+                                EpisodeNavigationControls(
+                                    navigation, episodeVisit, visibleOrder, tv = false,
+                                    isCurrent = ::episodeVisitCurrent,
+                                    onOrder = { choice ->
+                                        order = choice
+                                        val rows = navigation.ordered(choice)
+                                        restoreEpisodeFocusId = episodeOrderTarget(episodeChoices?.visible(rows) ?: rows,
+                                            restoreEpisodeFocusId, selectedEpisodeId)
+                                    },
+                                    onJump = ::jumpToEpisode,
+                                    modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
+                                )
+                            }
+                            val seasonForEpisodes = navigation.season
+                            if (seasonDownload != null && onPlayDownloaded != null) {
+                                item(key = "downloaded-season-$seasonForEpisodes") {
+                                    Chip(
+                                        label = "Play Downloaded Season",
+                                        selected = false,
+                                        leadingIcon = VortXIcons.playFill,
+                                        onClick = { playDownloaded(seasonDownload) },
+                                        modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
+                                    )
+                                }
+                            }
+                            // One episode card, shared by the phone rail and the tablet grid.
+                            val episodeCard: @Composable (Episode, Modifier) -> Unit = { episode, cardModifier ->
+                                val episodeFocus = remember(episode.id) { FocusRequester() }
+                                DisposableEffect(episode.id, episodeFocus, episodeFocusRequesters) {
+                                    episodeFocusRequesters[episode.id] = episodeFocus
+                                    onDispose {
+                                        if (episodeFocusRequesters[episode.id] === episodeFocus) episodeFocusRequesters.remove(episode.id)
                                     }
                                 }
-                            },
-                            onToggleWatched = { viewModel.setVideoWatched(episode, episode.id !in m.data.watchedVideoIds) },
-                            onMarkThrough = markThrough?.forEpisode(episode),
-                            onPlayDownloaded = downloadedEpisode(downloads, episode)?.takeIf { onPlayDownloaded != null }
-                                ?.let { record -> { playDownloaded(record) } },
-                            runtime = m.data.runtime,
-                            quality = if (currentForSources) {
-                                (streamsState as? UiState.Success<List<StreamGroup>>)?.data
-                                    ?.let(StreamRanking::tiers)?.filter { it != "Others" }?.joinToString(" / ")
-                            } else null,
-                            episodeAction = {
-                                com.vortx.android.ui.episodes.EpisodeLabelAction(
-                                    episode, episodeChoices, tv = false, manual = beginDetailInteraction,
+                                val currentForSources = episode.id == selectedEpisodeId
+                                val watched = episode.id in m.data.watchedVideoIds
+                                // A veiled row's first tap reveals only; it never writes watched state or
+                                // enters the source path before the viewer has chosen to see the spoiler.
+                                val veiled = spoilerVeiled(spoilerSafe, watched, episode.id in revealedEpisodeIds)
+                                CinemaEpisodeCard(
+                                    code = if (episode.season > 0) "S${episode.season} · E${episode.episode}" else "Episode ${episode.episode}",
+                                    title = if (veiled) stringResource(R.string.episode_find_hidden) else episode.title,
+                                    overview = if (veiled) "Tap to reveal" else navigation.synopsis(episode),
+                                    airDate = episode.released?.take(10),
+                                    watched = watched,
+                                    progress = episodeProgress(episode, m.data),
+                                    onClick = {
+                                        if (!episodeVisitCurrent()) return@CinemaEpisodeCard
+                                        restoreEpisodeFocusId = episode.id
+                                        if (veiled) {
+                                            revealedEpisodeIds = revealedEpisodeIds + episode.id
+                                        } else {
+                                            if (beginDetailInteraction()) {
+                                                if (viewModel.autoPickEnabled) sourcesOpen = true
+                                                viewModel.selectEpisode(episode.id)
+                                            }
+                                        }
+                                    },
+                                    onToggleWatched = { viewModel.setVideoWatched(episode, episode.id !in m.data.watchedVideoIds) },
+                                    onMarkThrough = markThrough?.forEpisode(episode),
+                                    onPlayDownloaded = downloadedEpisode(downloads, episode)?.takeIf { onPlayDownloaded != null }
+                                        ?.let { record -> { playDownloaded(record) } },
+                                    runtime = m.data.runtime,
+                                    quality = if (currentForSources) {
+                                        (streamsState as? UiState.Success<List<StreamGroup>>)?.data
+                                            ?.let(StreamRanking::tiers)?.filter { it != "Others" }?.joinToString(" / ")
+                                    } else null,
+                                    episodeAction = {
+                                        EpisodeReadingControl(
+                                            page, m.data, episode, false, navigation, castMembers, beginDetailInteraction,
+                                            ::episodeVisitCurrent, ::showPerson,
+                                        )
+                                        com.vortx.android.ui.episodes.EpisodeLabelAction(
+                                            episode, episodeChoices, tv = false, manual = beginDetailInteraction,
+                                        )
+                                    },
+                                    focusRequester = episodeFocus,
+                                    scores = m.data.readingScores(episode, navigation),
+                                    thumb = { EpisodeThumb(episode, veiled = veiled, fallbackUrls = listOf(m.data.background, m.data.poster)) },
+                                    modifier = cardModifier.then(
+                                        if (currentForSources) {
+                                            Modifier.border(BorderStroke(1.dp, VortXTheme.colors.accent), VortXShapes.card)
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
                                 )
-                            },
-                            focusRequester = episodeFocus,
-                            scores = navigation.score(episode)?.ratings,
-                            thumb = { EpisodeThumb(episode, veiled = veiled, fallbackUrls = listOf(m.data.background, m.data.poster)) },
-                            modifier = cardModifier.then(
-                                if (currentForSources) {
-                                    Modifier.border(BorderStroke(1.dp, VortXTheme.colors.accent), VortXShapes.card)
-                                } else {
-                                    Modifier
-                                },
-                            ),
-                        )
-                    }
-                    if (wideDetail) {
-                        // Tablet: the whole season as rows of cards, read top to bottom with the page.
-                        itemsIndexed(episodes.chunked(episodeColumns), key = { index, row ->
-                            if (distinctEpisodeIds) "episode-row-" + row.first().id else "duplicate-episode-row-$index"
-                        }) { _, row ->
-                            Row(
-                                modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
-                                horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
-                            ) {
-                                row.forEach { episode -> episodeCard(episode, Modifier.weight(1f)) }
-                                repeat(episodeColumns - row.size) { Spacer(Modifier.weight(1f)) }
                             }
-                        }
-                    } else {
-                    // One rail per season (keyed), so switching season never inherits the old scroll offset.
-                    item(key = "episode-rail-$seasonForEpisodes") {
-                        // The phone/touch episode surface is intentionally a cinematic rail, not a long
-                        // flat list. Selection and source routing remain the existing per-episode owner.
-                        val episodeRowState = rememberLazyListState()
-                        LaunchedEffect(episodes, selectedEpisodeId, restoreEpisodeFocusId, jumpRevision) {
-                            val index = episodeRailTargetIndex(episodes.map { it.id }, restoreEpisodeFocusId ?: selectedEpisodeId)
-                                ?: episodeRailTargetIndex(episodes.map { it.id }, selectedEpisodeId)
-                            if (index != null) {
-                                episodeRowState.scrollToItem(index)
-                                kotlinx.coroutines.yield()
-                                episodeFocusRequesters[episodes[index].id]?.let { runCatching { it.requestFocus() } }
+                            if (wideDetail) {
+                                // Tablet: the whole season as rows of cards, read top to bottom with the page.
+                                itemsIndexed(episodes.chunked(episodeColumns), key = { index, row ->
+                                    if (distinctEpisodeIds) "episode-row-" + row.first().id else "duplicate-episode-row-$index"
+                                }) { _, row ->
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
+                                        horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
+                                    ) {
+                                        row.forEach { episode -> episodeCard(episode, Modifier.weight(1f)) }
+                                        repeat(episodeColumns - row.size) { Spacer(Modifier.weight(1f)) }
+                                    }
+                                }
+                            } else {
+                            // One rail per season (keyed), so switching season never inherits the old scroll offset.
+                            item(key = "episode-rail-$seasonForEpisodes") {
+                                // The phone/touch episode surface is intentionally a cinematic rail, not a long
+                                // flat list. Selection and source routing remain the existing per-episode owner.
+                                val episodeRowState = rememberLazyListState()
+                                LaunchedEffect(episodes, selectedEpisodeId, restoreEpisodeFocusId, jumpRevision) {
+                                    val index = episodeRailTargetIndex(episodes.map { it.id }, restoreEpisodeFocusId ?: selectedEpisodeId)
+                                        ?: episodeRailTargetIndex(episodes.map { it.id }, selectedEpisodeId)
+                                    if (index != null) {
+                                        episodeRowState.scrollToItem(index)
+                                        kotlinx.coroutines.yield()
+                                        episodeFocusRequesters[episodes[index].id]?.let { runCatching { it.requestFocus() } }
+                                    }
+                                }
+                                Row(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge), horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                                    Chip("Previous episodes", false, enabled = episodeRowState.canScrollBackward,
+                                        leadingIcon = VortXIcons.chevronLeft, onClick = { scope.launch {
+                                            episodeRowState.animateScrollToItem(episodeRailPageIndex(episodeRowState.firstVisibleItemIndex,
+                                                episodeRowState.layoutInfo.visibleItemsInfo.size, episodes.size, false))
+                                        } })
+                                    Chip("Next episodes", false, enabled = episodeRowState.canScrollForward,
+                                        leadingIcon = VortXIcons.chevronRight, onClick = { scope.launch {
+                                            episodeRowState.animateScrollToItem(episodeRailPageIndex(episodeRowState.firstVisibleItemIndex,
+                                                episodeRowState.layoutInfo.visibleItemsInfo.size, episodes.size, true))
+                                        } })
+                                }
+                                LazyRow(
+                                    state = episodeRowState,
+                                    contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
+                                    horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
+                                ) {
+                                    itemsIndexed(episodes, key = { index, episode ->
+                                        if (distinctEpisodeIds) episode.id else index
+                                    }) { _, episode ->
+                                        episodeCard(episode, Modifier.width(304.dp))
+                                    }
+                                }
                             }
-                        }
-                        Row(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge), horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-                            Chip("Previous episodes", false, enabled = episodeRowState.canScrollBackward,
-                                leadingIcon = VortXIcons.chevronLeft, onClick = { scope.launch {
-                                    episodeRowState.animateScrollToItem(episodeRailPageIndex(episodeRowState.firstVisibleItemIndex,
-                                        episodeRowState.layoutInfo.visibleItemsInfo.size, episodes.size, false))
-                                } })
-                            Chip("Next episodes", false, enabled = episodeRowState.canScrollForward,
-                                leadingIcon = VortXIcons.chevronRight, onClick = { scope.launch {
-                                    episodeRowState.animateScrollToItem(episodeRailPageIndex(episodeRowState.firstVisibleItemIndex,
-                                        episodeRowState.layoutInfo.visibleItemsInfo.size, episodes.size, true))
-                                } })
-                        }
-                        LazyRow(
-                            state = episodeRowState,
-                            contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
-                            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
-                        ) {
-                            itemsIndexed(episodes, key = { index, episode ->
-                                if (distinctEpisodeIds) episode.id else index
-                            }) { _, episode ->
-                                episodeCard(episode, Modifier.width(304.dp))
                             }
                         }
                     }
-                    }
-                }
-                com.vortx.android.model.MediaRelation.visible(
-                    if (isLiveType(m.data.type)) emptyList() else m.data.relations,
-                    setOf(m.data.id, viewModel.routeId),
-                )
-                    .groupBy { it.kind }.forEach { (kind, relations) ->
-                        item {
-                            SimilarRail(
-                                type = m.data.type,
-                                titles = relations.map { it.item },
-                                onOpen = openRelated,
-                                heading = kind.label,
-                            )
+                    DetailSection.RELATED -> {
+                        relations.forEach { (kind, rows) ->
+                            item(key = "relation-$kind") {
+                                SimilarRail(m.data.type, rows.map { it.item }, openRelated, kind.label)
+                            }
                         }
-                    }
-                // DET franchise/collection rail (MOVIES ONLY): the TMDB collection this movie belongs to, in
-                // release order, reusing the More-Like-This rail idiom. Hidden for a single-part collection.
-                val guide = m.data.filmGuide?.forRoute(viewModel.routeId)?.takeIf {
-                    viewer?.isKids == false && m.data.type == MediaType.MOVIE && viewModel.isRouteAdmissionCurrent()
-                }
-                if (guide != null) item {
-                    FilmOrderRail(guide, viewModel, tv = false, onOpen = openRelated)
-                }
-                movieCollection?.takeIf { it.parts.size > 1 }?.let { collection ->
-                    val (previous, next) = collection.releaseNeighbors()
-                    listOf("Previous (Release Order)" to previous, "Next (Release Order)" to next)
-                        .forEach { (heading, neighbor) ->
-                            if (neighbor != null) item {
+                        if (guide != null) item(key = "film-guide") {
+                            FilmOrderRail(guide, viewModel, tv = false, onOpen = openRelated)
+                        }
+                        neighbors.forEach { (heading, neighbor) ->
+                            item(key = "neighbor-$heading") {
                                 SimilarRail(MediaType.MOVIE, listOf(neighbor), openRelated, heading)
                             }
                         }
-                    if (guide == null) item {
-                        CollectionRail(
-                            collection = collection,
-                            onOpen = openRelated,
-                        )
-                    }
-                }
-                // DET-3 More Like This: TMDB recommendations + the add-on genre-similar leg (keyless edge) as
-                // poster tiles that open the nested detail overlay. Hidden for live content and an empty list.
-                if (visibleSimilar.isNotEmpty() && !isLiveType(m.data.type)) {
-                    item {
-                        SimilarRail(
-                            type = m.data.type,
-                            titles = visibleSimilar,
-                            onOpen = { if (recommendations?.current() == true) openRelated(it) },
-                            recommendations = recommendations,
-                        )
+                        if (guide == null && collection != null) item(key = "movie-collection") {
+                            CollectionRail(collection = collection, onOpen = openRelated)
+                        }
+                        if (showSimilar) item(key = "more-like-this") {
+                            SimilarRail(
+                                type = m.data.type,
+                                titles = visibleSimilar,
+                                onOpen = { if (recommendations?.current() == true) openRelated(it) },
+                                recommendations = recommendations,
+                            )
+                        }
                     }
                 }
                 item { Spacer(Modifier.height(VortXTheme.spacing.xl)) }
@@ -1569,7 +1598,7 @@ private fun DetailSkeleton(title: String) {
 /// (readability against the content column below) plus a leading horizontal fade (readability behind
 /// the bottom-left title block) -- with the title/logo + single-line meta row anchored bottom-left.
 @Composable
-private fun Backdrop(m: MetaDetail, imdb: Double?) {
+private fun Backdrop(m: MetaDetail, imdb: Double?, original: String?) {
     val colors = VortXTheme.colors
     // BoxWithConstraints + an explicitly computed height, NOT `.heightIn(max = 260.dp).aspectRatio(...)`
     // -- that combination is the actual bug behind the tablet "synopsis painted over the hero"
@@ -1595,7 +1624,7 @@ private fun Backdrop(m: MetaDetail, imdb: Double?) {
             // Route the backdrop through the artwork router: ERDB bakes ratings/quality onto backdrops when
             // active, otherwise the original add-on/metahub backdrop (or the poster) is used unchanged.
             val rawBackdrop = m.background?.takeIf { it.isNotBlank() } ?: m.poster
-            val backdropUrl = PosterArtwork.backdrop(m.id, rawBackdrop)
+            val backdropUrl = original ?: PosterArtwork.backdrop(m.id, rawBackdrop)
             // Dominant-color tint (item 6): the alpha-weighted average of the decoded backdrop, washed into
             // the lower hero band so the banner blends into a color drawn from the art itself, not a fixed
             // neutral. Null until it resolves (or on any miss), so the band keeps its scrim-only look.
@@ -2173,24 +2202,26 @@ private fun SimilarRail(
             )
             Text(text = heading ?: "More Like This", style = VortXTheme.type.sectionTitle)
         }
-        LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
-            contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
-        ) {
-            // No item key: TMDB ids are effectively unique here, but keying by a possibly-repeated id
-            // risks the duplicate-key crash the grid screens guard against, and this list is static.
-            items(titles) { item ->
-                com.vortx.android.ui.components.RecommendationPoster(item, recommendations, Modifier.width(120.dp)) {
-                    PosterCard(
-                        menuItem = item,
-                        menu = PosterCardMenu.TRAILER_ONLY,
-                        title = item.name,
-                        subtitle = cinemaCardFacts(item),
-                        onClick = { onOpen(item) },
-                        modifier = Modifier.width(120.dp),
-                        cinema = true,
-                        art = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating) },
-                    )
+        RelatedPages(titles, tv = false, Modifier.padding(horizontal = VortXTheme.spacing.edge)) { rows ->
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+                contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
+            ) {
+                // No item key: TMDB ids are effectively unique here, but keying by a possibly-repeated id
+                // risks the duplicate-key crash the grid screens guard against, and this list is static.
+                items(rows) { item ->
+                    com.vortx.android.ui.components.RecommendationPoster(item, recommendations, Modifier.width(120.dp)) {
+                        PosterCard(
+                            menuItem = item,
+                            menu = PosterCardMenu.TRAILER_ONLY,
+                            title = item.name,
+                            subtitle = cinemaCardFacts(item),
+                            onClick = { onOpen(item) },
+                            modifier = Modifier.width(120.dp),
+                            cinema = true,
+                            art = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating) },
+                        )
+                    }
                 }
             }
         }

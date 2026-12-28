@@ -1,12 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="home_layout_edit">Home layout</string>
-    <string name="home_layout_intro">Select a catalogue to filter by genre, make a folder, pin it, move it or hide it. Changes apply immediately to this profile on this device.</string>
+    <string name="home_layout_intro">Select a catalogue to change its title order, card shape, genre or position, group it in a folder, pin it or hide it. Changes apply immediately to this profile on this device.</string>
     <string name="home_layout_preview">Your layout</string>
     <string name="home_layout_base_hidden">Catalogues hidden by your synced profile stay hidden. You can show them in Customize Home.</string>
     <string name="home_layout_done">Done</string>
     <string name="home_layout_reset">Reset layout</string>
-    <string name="home_layout_reset_detail">Reset local watching options and remove folders, genre filters, pins and visibility changes? Your installed catalogues and saved collections stay intact.</string>
+    <string name="home_layout_reset_detail">Reset local watching options, title order, card shapes and repeats, and remove folders, genre filters, pins and visibility changes? Your installed catalogues and saved collections stay intact.</string>
+    <string name="home_style_title">Title order and cards</string>
+    <string name="home_style_order">Title order</string>
+    <string name="home_style_order_help">Date order uses the release date or year of loaded titles. Undated titles appear last.</string>
+    <string name="home_style_provider">Provider order</string>
+    <string name="home_style_latest">Latest releases first</string>
+    <string name="home_style_earliest">Earliest releases first</string>
+    <string name="home_style_art">Card shape</string>
+    <string name="home_style_profile">Profile default</string>
+    <string name="home_style_portrait">Portrait</string>
+    <string name="home_style_landscape">Landscape</string>
+    <string name="home_style_summary">%1$s • %2$s</string>
+    <string name="home_style_selected">✓ %1$s</string>
+    <string name="home_style_preview">Preview • %1$s</string>
+    <string name="home_style_defaults">Restore row defaults</string>
+    <string name="home_style_save">Apply</string>
+    <string name="home_style_hide_on">Hide repeated titles • On</string>
+    <string name="home_style_hide_off">Hide repeated titles • Off</string>
+    <string name="home_style_hide_help">Keep each title in the first visible catalogue that shows it. Closed folders and Continue Watching do not count.</string>
+    <string name="home_style_reset">Reset title order, cards and repeats</string>
+    <string name="home_style_limit">Reset unused row settings before adding more.</string>
     <string name="home_layout_error">This change could not be saved. Reopen Home layout and try again.</string>
     <string name="home_layout_genre">Filter by genre</string>
     <string name="home_layout_genre_for">Genre for %1$s</string>

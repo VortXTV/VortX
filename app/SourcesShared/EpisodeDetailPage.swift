@@ -19,7 +19,8 @@ struct EpisodeDetailPage {
 
     init(navigation: EpisodeNavigator, selected: [CoreVideo], available: [CoreVideo], season: Int,
          spoilerSafe: Bool, watched: Set<String>, revealed: Set<String> = [],
-         ratings: [Int: EpisodeScores], ratingSeason: Int?, ratingTitle: String?, title: String, hidden: Set<String> = []) {
+         ratings: [Int: EpisodeScores], ratingSeason: Int?, ratingTitle: String?, title: String, hidden: Set<String> = [],
+         hideSynopsis: Bool = false) {
         func visible(_ video: CoreVideo) -> Bool {
             !hidden.contains(video.id) && (!spoilerSafe || watched.contains(video.id) || revealed.contains(video.id))
         }
@@ -34,7 +35,7 @@ struct EpisodeDetailPage {
                                       season: season, coordinate: { ($0.season, $0.episode) },
                                       watched: { watched.contains($0.id) }, released: Self.airDate) { video in
             guard visible(video) else { return nil }
-            return .init(title: video.title, overview: video.overview, rating: score(video))
+            return .init(title: video.title, overview: hideSynopsis ? nil : video.overview, rating: score(video))
         }
     }
 }

@@ -226,6 +226,18 @@ test("a delayed episode supplier cannot replace the selected title's roles and w
   assert.ok(control("open-episode"));
 });
 
+test("credits discard hidden metadata before indexing cast, guests, roles or crew", () => {
+  const allowed = { name: "Visible actor", roles: [{ character: "Hidden part", hidden: true }, { character: "Visible part" }] };
+  const meta = detailMeta({ ...title, cast: [allowed, { name: "Hidden actor", restricted: true }],
+    credits: { hidden: true, actors: ["Hidden actor group"], director: "Hidden director" },
+    writers: [{ name: "Hidden writer", behaviorHints: { hidden: true } }, "Visible writer"],
+    links: [{ category: "cast", name: "Hidden link", restricted: true }]
+  }, "series", "tt9");
+  assert.deepEqual(meta.detailCredits, {
+    cast: [{ name: "Visible actor", character: "Visible part" }], directors: [], writers: ["Visible writer"]
+  });
+});
+
 test("a failed first provider falls back as one page and legacy credits stay bounded", async () => {
   const f = setup();
   f.answers.first = new Error("unavailable");

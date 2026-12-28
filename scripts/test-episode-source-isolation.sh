@@ -25,7 +25,10 @@ xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -wa
 "$episode_test_dir/episode-navigator"
 {
   echo 'import Foundation'
-  sed -n '/^struct CoreVideo:/,/^}$/p; /^extension ISO8601DateFormatter {/,/^}$/p' app/SourcesShared/CoreModels.swift
+  echo 'enum CoreMetaItem { enum Credit {'
+  sed -n '/^        static func text(_ raw: String?)/,/^        }$/p' app/SourcesShared/CoreModels.swift
+  echo '} }'
+  sed -n '/^struct CoreLink:/,/^}$/p; /^struct CoreVideo:/,/^}$/p; /^extension ISO8601DateFormatter {/,/^}$/p' app/SourcesShared/CoreModels.swift
   sed -n '/^struct EpisodeScores:/,/^}$/p' app/SourcesShared/VortXRatings.swift | sed '/^    var ratings: MDBListRatings {/,/^    }/d'
 } > "$episode_test_dir/EpisodeDetailModels.swift"
 xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors \

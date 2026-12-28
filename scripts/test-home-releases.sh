@@ -31,6 +31,6 @@ s=app/SourcesShared
     echo '}'
 } > "$out/Access.swift"
 swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 "$out/Models.swift" \
-    "$s"/{HomeCatalogueLayout,HomeWatching,PortableWatchHistory,ProfileAddonPreferences,HomeProjection,HomeReleases}.swift \
-    "$out/Access.swift" app/Tests/HomeReleaseTests.swift -o "$out/check"
+    "$s"/{HomeCatalogueLayout,HomeCatalogueCards,HomeWatching,PortableWatchHistory,ProfileAddonPreferences,HomeProjection,HomeReleases}.swift \
+    "$out/Access.swift" app/Tests/HomeCatalogueCardsTests.swift app/Tests/HomeReleaseTests.swift -o "$out/check"
 "$out/check"

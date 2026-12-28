@@ -8,6 +8,7 @@ import Foundation
     private static let b = HomeCatalogueLayout.catalogue("b")
 
     static func main() async throws {
+        try HomeCatalogueCardsTests.run()
         try settings()
         try HomeReleaseAccessTests.run()
         board()

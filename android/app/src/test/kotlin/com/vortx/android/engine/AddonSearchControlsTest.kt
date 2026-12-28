@@ -293,13 +293,129 @@ class AddonSearchControlsTest {
         }
     }
 
+    @Test fun hiddenInstallationsAndAgeLimitsAreDecidedBeforeRefinement() = runBlocking {
+        val transport = Recording()
+        open(transport, listOf(first, second)).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val hidden = setOf(CatalogLayoutKey.of(second, "series", "top"), CatalogLayoutKey.of(first, "movie", "top"))
+            val final = repo.searchVisiblePages("Title", kotlinx.coroutines.flow.emptyFlow(), hidden) { _, _ -> true }
+                .first { !it.loading }
+            assertEquals(setOf(first to "series", second to "movie"), transport.calls.toSet())
+            assertEquals(2, final.items.size)
+            assertTrue(final.peopleAllowed)
+        }
+        open(transport, listOf(first), ageLimit = true).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val initial = repo.searchPages("Title", kotlinx.coroutines.flow.emptyFlow()).first()
+            assertFalse(initial.peopleAllowed)
+            assertFalse(repo.searchSavedTitles("Title") { _, _ -> true }.first().current())
+        }
+    }
+
+    @Test fun editionsSurviveAcrossProvidersAndOnlyAnIdenticalRepeatStopsPaging() = runBlocking {
+        val transport = Recording().apply {
+            searchRows = { type, page ->
+                val item = JSONObject().put("id", "shared").put("type", type).put("name", "Title")
+                    .put("aliases", JSONArray(listOf("Different"))).put("edition", if (page) "Long" else "Theatrical")
+                JSONArray().put(item).put(item).put(JSONObject(item.toString()).put("hidden", true).put("id", "hidden"))
+            }
+        }
+        open(transport, listOf(first, second)).use { session ->
+            val repo = NativeCatalogRepository(addonSearch = settings()) { session }
+            repo.save(first, true, false)
+            repo.save(second, true, false)
+            val requests = Channel<SearchPageAction>(Channel.UNLIMITED)
+            val pages = Channel<SearchPageSnapshot>(Channel.UNLIMITED)
+            val pending = async(Dispatchers.Default) {
+                repo.searchPages("Different", requests.receiveAsFlow()).collect { pages.send(it) }
+            }
+            try {
+                suspend fun settled() = withTimeout(3000) { pages.receiveAsFlow().first { !it.loading } }
+                val firstPage = settled()
+                assertEquals(2, firstPage.items.size)
+                assertEquals(2, firstPage.items.map { it.liveSource }.toSet().size)
+                val labels = firstPage.items.map { requireNotNull(it.searchFacts?.provider) }
+                assertEquals(2, labels.toSet().size)
+                assertTrue(labels.all { it.startsWith("Fixture") && !it.contains("invalid") })
+                assertEquals(labels.toSet(), firstPage.actions.map { it.title.substringBefore(" · ") }.toSet())
+                assertTrue(firstPage.items.all { it.searchFacts?.aliases == setOf("Different") })
+                requests.send(firstPage.actions.first())
+                val expanded = settled()
+                assertEquals(listOf("Theatrical", "Theatrical", "Long"), expanded.items.map { it.searchFacts?.edition })
+                assertEquals(2, expanded.actions.size)
+                requests.send(expanded.actions.first())
+                val repeated = settled()
+                assertEquals(3, repeated.items.size)
+                assertEquals(1, repeated.actions.size)
+                assertEquals(4, transport.calls.size)
+            } finally { requests.close(); pending.await() }
+        }
+    }
+
+    @Test fun refreshedArtworkAndRatingsNeitherDuplicateResultsNorKeepMoreEnabled() = runBlocking {
+        val transport = Recording().apply {
+            searchRows = { type, page ->
+                JSONArray().put(JSONObject().put("id", "stable").put("type", type).put("name", "Title")
+                    .put("poster", if (page) "new" else "old").put("imdbRating", if (page) "7.9" else "7.8"))
+            }
+        }
+        open(transport, listOf(first)).use { session ->
+            val repo = NativeCatalogRepository(addonSearch = settings()) { session }
+            repo.save(first, true, false)
+            val requests = Channel<SearchPageAction>(Channel.UNLIMITED)
+            val pages = Channel<SearchPageSnapshot>(Channel.UNLIMITED)
+            val pending = async(Dispatchers.Default) {
+                repo.searchPages("Title", requests.receiveAsFlow()).collect { pages.send(it) }
+            }
+            try {
+                suspend fun settled() = withTimeout(3000) { pages.receiveAsFlow().first { !it.loading } }
+                val firstPage = settled()
+                requests.send(firstPage.actions.single())
+                val next = settled()
+                assertEquals(firstPage.items, next.items)
+                assertTrue(next.actions.isEmpty())
+                assertEquals(2, transport.calls.size)
+            } finally { requests.close(); pending.await() }
+        }
+    }
+
+    @Test fun optedInLibrarySearchUsesOnlyVisibleSavesAndRevokesOnViewerChangeWithoutTransport() = runBlocking {
+        val transport = Recording()
+        val saved = JSONObject().put("id", "saved").put("type", "series").put("kind", "standard")
+            .put("name", "Sky").put("aka", "Le Ciel").put("country", "FR")
+        val rows = JSONArray().put(saved)
+            .put(JSONObject(saved.toString()).put("id", "hidden").put("hidden", true))
+            .put(JSONObject(saved.toString()).put("id", "unavailable").put("kind", "removed"))
+            .put(JSONObject(saved.toString()).put("id", "station").put("type", "channel"))
+        open(transport, listOf(first), saves = rows).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val admitted = repo.searchSavedTitles("ciel") { mount, profile -> mount === session && profile == "owner" }.first()
+            assertEquals(listOf("saved"), admitted.items.map { it.id })
+            assertTrue(admitted.current())
+            assertEquals(setOf("FR"), admitted.items.single().searchFacts?.regions)
+            assertTrue(repo.searchSavedTitles("ciel") { _, _ -> false }.first().items.isEmpty())
+            session.retireSearch()
+            assertFalse(admitted.current())
+            val fresh = repo.searchSavedTitles("ciel") { _, _ -> true }.first()
+            session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")))
+            assertFalse(fresh.current())
+        }
+        open(transport, listOf(first), kids = true, saves = rows).use { session ->
+            val repo = NativeCatalogRepository { session }
+            assertTrue(repo.searchSavedTitles("ciel") { _, _ -> true }.first().items.isEmpty())
+        }
+        assertTrue(transport.calls.isEmpty())
+    }
+
     private fun open(transport: Recording, urls: List<String>, disabled: List<String> = emptyList(),
-        onlySeries: Boolean = false, kids: Boolean = false, malformed: String? = null): VortxNativeSession {
+        onlySeries: Boolean = false, kids: Boolean = false, malformed: String? = null, saves: JSONArray = JSONArray(),
+        ageLimit: Boolean = false): VortxNativeSession {
         val scope = VortxAccountScope("search-fixture", "owner")
         val store = NativeSearchBatchTest.Store()
         val runtime = NativeSearchBatchTest.Runtime()
         VortxNativeSession.open(scope, "Owner", runtime, store, transport, true).close()
         val state = JSONObject(store.value!!)
+        state.getJSONObject("libraries").getJSONObject("owner").put("items", saves)
         val records = JSONObject()
         urls.forEach { url ->
             val manifest = JSONObject().put("id", "same.id").put("name", "Fixture").put("resources", JSONArray(listOf("catalog")))
@@ -322,6 +438,8 @@ class AddonSearchControlsTest {
             .put("order", JSONObject().put("ids", JSONArray())))
         state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner").getJSONObject("settings")
             .put("disabledAddons", JSONArray(disabled))
+        if (ageLimit) state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner")
+            .getJSONObject("parental").put("maturityCeiling", 12)
         if (kids) state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner")
             .getJSONObject("parental").put("kids", true)
         store.value = state.toString()
@@ -329,6 +447,7 @@ class AddonSearchControlsTest {
     }
 
     private class Recording(val onCall: () -> Unit = {}) : VortxResourceTransport {
+        var searchRows: ((String, Boolean) -> JSONArray)? = null
         var reportedType: String? = null
         var onPrepare: () -> Unit = {}
         val calls = CopyOnWriteArrayList<Pair<String, String>>()
@@ -345,7 +464,7 @@ class AddonSearchControlsTest {
             onCall()
             val item = JSONObject().put("id", addon.getString("id") + type).put("type", reportedType ?: type).put("name", "Title")
             val group = JSONObject().put("addonId", addon.getString("id")).put("status", "ready")
-                .put("content", JSONObject().put("metas", JSONArray().put(item)))
+                .put("content", JSONObject().put("metas", searchRows?.invoke(type, request.toString().contains("skip")) ?: JSONArray().put(item)))
             return JSONObject().put("kind", "resource_result").put("requestId", input.getString("requestId"))
                 .put("generation", input.getLong("generation")).put("request", request).put("cancelled", false)
                 .put("groups", JSONArray().put(group)).toString()

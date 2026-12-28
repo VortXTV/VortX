@@ -1472,6 +1472,7 @@ struct iOSHomeView: View {
     /// `.focusable()` and join native arrow traversal; nil on iOS (this whole member is macOS-only).
     @FocusState private var macFocus: MacBrowseFocus?
     @State private var macGenreIDs: [String: [String]] = [:]
+    @State private var macCatalogueIDs: [String: [String]] = [:]
     /// Debounces the focus -> hero feature: focus churns rapidly as the rails enrich, so we wait for ~300ms
     /// of focus stability before cross-fading the billboard (otherwise the hero flickers every 0.3-0.5s).
     @State private var macFocusDebounceTask: Task<Void, Never>?
@@ -1650,11 +1651,13 @@ struct iOSHomeView: View {
                 if !profiles.needsPicker {
                     rails += cataloguePresentation.keyboardRails(expanded: homeLayout.window.expanded,
                         genreIDs: macGenreIDs, boardLabel: { row in
-                            LiveGuideChannel.isLinearType(row.type) ? LiveStationKeyboard.provider(row.id) : row.title
+                            LiveGuideChannel.isLinearType(row.type) ? LiveStationKeyboard.provider(row.id)
+                                : HomeCatalogueLayout.catalogue(row.id)
                         }) { row in
                             if LiveGuideChannel.isLinearType(row.type) {
                                 return macStationIDs[LiveStationKeyboard.provider(row.id)] ?? []
                             }
+                            if let ids = macCatalogueIDs[HomeCatalogueLayout.catalogue(row.id)] { return ids }
                             let cards = LiveTypes.contains(row.type) ? row.items : watchHistory.visible(row.items)
                             return cards.map(\.id)
                         }
@@ -1998,6 +2001,10 @@ struct iOSHomeView: View {
             .onPreferenceChange(HomeGenreKeyboard.self) { ids in
                 macGenreIDs = ids
                 if isActive { restoreWatchingFocus() }
+            }
+            .onPreferenceChange(HomeCatalogueKeyboard.self) { ids in
+                macCatalogueIDs = ids
+                if isActive && path.isEmpty { restoreWatchingFocus() }
             }
             // Escape steps focus up a level: drop the focused card so the keyboard browse returns to a
             // neutral state (the bottom tab strip is its own focus space, reachable via Tab / arrows).
@@ -2716,9 +2723,9 @@ struct iOSHomeView: View {
             resumeHoardTask?.cancel()
             resumeHoardTask = nil
             homeSurpriseRoute = route
-        }) { row in
+        }) { row, projected, needsPage in
             let history = LiveTypes.contains(row.type) ? HomeWatchHistory() : watchHistory
-            let cards = history.visible(row.items)
+            let cards = projected ?? history.visible(row.items)
             if LiveGuideChannel.isLinearType(row.type) {
                 LiveStationShelf(source: .provider(row.id), active: isActive,
                                  loadMore: { core.loadBoardRowNextPage(row) }) { path.append($0) }
@@ -2739,17 +2746,19 @@ struct iOSHomeView: View {
                                     onTap: handleTap,
                                     onSeeAll: {
                                         path.append(CinemaBoardCatalogTarget(rowID: row.id, title: row.title,
-                                                                             engineIndex: row.engineIndex))
+                                                                             engineIndex: row.engineIndex,
+                                                                             viewer: homeLayout.owner?.id))
                                     },
                                     showWatchedBadges: true,
-                                    onReachEnd: { core.loadBoardRowNextPage(row) }), dimming: history)
+                                    onReachEnd: { core.loadBoardRowNextPage(row) }), dimming: history,
+                         catalogueID: HomeCatalogueLayout.catalogue(row.id))
                     .onAppear {
                         if !cataloguePresentation.customised, row.id == core.boardRows.last?.id {
                             core.loadBoardNextPage()
                         }
                     }
             }
-            if history.needsPageControl(row.items) {
+            if needsPage || history.needsPageControl(row.items) {
                 HomeWatchPageControl(row: row, lastBoardRow: cards.isEmpty && !cataloguePresentation.customised
                     && row.id == core.boardRows.last?.id, owner: homeLayout.owner)
             }
@@ -2808,7 +2817,8 @@ struct iOSHomeView: View {
     /// (`.focusable()` + native traversal). On iOS this is a transparent pass-through, so iPhone / iPad
     /// rails are byte-for-byte unchanged. Returns the (possibly reconfigured) `PosterRail` directly so
     /// the `@ViewBuilder` parents see a plain View, not a `()` from a mutating statement.
-    private func homeRail(_ rail: PosterRail, dimming history: HomeWatchHistory? = nil) -> PosterRail {
+    private func homeRail(_ rail: PosterRail, dimming history: HomeWatchHistory? = nil,
+                          catalogueID: String? = nil) -> PosterRail {
         var configured = rail
         if let history, history.dimsArtwork {
             configured.items = rail.items.map { item in
@@ -2820,6 +2830,7 @@ struct iOSHomeView: View {
         if rail.upcomingCalendar == nil { configured.onWatch = watchFromQuickView }
         #if os(macOS)
         configured.macFocus = $macFocus
+        configured.macCatalogueID = catalogueID
         #endif
         return configured
     }
@@ -5084,6 +5095,8 @@ struct iOSSearchView: View {
     @ViewBuilder private var results: some View {
         let owner = recentSearches.viewer, term = query
         if hasSearchQuery && !searchDebouncePending {
+            TitleSearchRefinementLink(query: term)
+                .padding(.horizontal, Theme.Space.md)
             LiveStationShelf(source: .search(term), active: isActive, matched: { stationMatches = $0 ? term : nil }) {
                 path.append($0)
             }
@@ -5514,6 +5527,8 @@ struct iOSDiscoverView: View {
     @ViewBuilder private var mergedSearchResults: some View {
         let term = searchQuery
         if !searchDebouncePending {
+            TitleSearchRefinementLink(query: term)
+                .padding(.horizontal, Theme.Space.md)
             LiveStationShelf(source: .search(term), active: isActive, matched: { stationMatches = $0 ? term : nil }) {
                 path.append($0)
             }
@@ -7002,6 +7017,7 @@ private enum OpenLinkMagnet {
 /// the trailing remainder keeps the grid even across the width at every breakpoint (iPhone → Mac).
 struct PosterGrid: View {
     @Environment(\.movieWatchCounts) private var movieCounts
+    @Environment(\.homeCatalogueShape) private var homeCatalogueShape
     let items: [RailItem]
     let onTap: (RailItem) -> Void
     /// Explicit Watch is distinct from Details: callers can route it through the detail owner's
@@ -7040,7 +7056,7 @@ struct PosterGrid: View {
         #endif
         let minTrack = iOSPillMetrics.gridPosterWidth(preset: catalogPrefs.posterWidth, compact: compact,
                                                     container: viewportWidth,
-                                                    landscape: catalogPrefs.landscapeCards)
+                                                    landscape: homeCatalogueShape.landscape(default: catalogPrefs.landscapeCards))
         return [GridItem(.adaptive(minimum: minTrack), spacing: Theme.Space.sm, alignment: .center)]
     }
     var body: some View {
@@ -7054,7 +7070,7 @@ struct PosterGrid: View {
                     PosterCardiOS(id: item.id, type: item.type, name: item.name, poster: item.poster, fallbackArt: item.background, imdbRating: item.imdbRating,
                                   releaseInfo: item.releaseInfo, progress: item.progress, resumeSeconds: item.resumeSeconds,
                                   isWatched: showWatchedBadges && watchedIndex.ids.contains(item.id),
-                                  moviePlays: moviePlays)
+                                  moviePlays: moviePlays, homeCatalogueShape: homeCatalogueShape)
                 }
                 // S3: the shared card treatment (resting depth shadow, Mac pointer-hover lift, designed
                 // press, Reduce-Motion aware) instead of a flat button. scale 1.04 is touch-tuned, gentler
@@ -7171,6 +7187,7 @@ private struct MacPosterSourceLookup: ViewModifier {
 #endif
 
 private struct PosterRailBody: View {
+    @Environment(\.homeCatalogueShape) private var homeCatalogueShape
     @Environment(\.cwDisplay) private var cwDisplay
     @Environment(\.movieWatchCounts) private var movieCounts
     let title: String
@@ -7212,6 +7229,7 @@ private struct PosterRailBody: View {
     /// fires the card's tap). Other callers (Search) and all of iOS leave this nil, so their cards are
     /// byte-for-byte unchanged (no `.focusable`, no ring). The rail is keyed by its `title`.
     var macFocus: FocusState<MacBrowseFocus?>.Binding? = nil
+    var macCatalogueID: String?
     #endif
     @Environment(\.cinemaQuickViewPresenter) private var quickViewPresenter
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
@@ -7328,7 +7346,7 @@ private struct PosterRailBody: View {
                                   isWatched: showWatchedBadges && watchedIDs.contains(item.id),
                                   dimHomeArtwork: item.dimHomeArtwork, moviePlays: moviePlays,
                                   privateArtwork: accessibilityProvenance != nil || titleOnly, serverTitleOnly: titleOnly,
-                                  watching: watching)
+                                  watching: watching, homeCatalogueShape: homeCatalogueShape)
                 }
             }
         }
@@ -7356,7 +7374,7 @@ private struct PosterRailBody: View {
 
         #if os(macOS)
         if let macFocus {
-            let target = MacBrowseFocus.card(rail: title, item: item.recentFocusID ?? item.id)
+            let target = MacBrowseFocus.card(rail: macCatalogueID ?? title, item: item.recentFocusID ?? item.id)
             // Compare the shared focus once while constructing the cell, then give this poster a plain value.
             // The ring and scroll observer no longer subscribe every realized poster to the shared binding.
             let isFocused = macFocus.wrappedValue == target
@@ -7433,6 +7451,7 @@ struct PosterRail: View {
     var onReachEnd: (() -> Void)? = nil
     #if os(macOS)
     var macFocus: FocusState<MacBrowseFocus?>.Binding? = nil
+    var macCatalogueID: String?
     #endif
     @ObservedObject private var watchedIndex = WatchedIndex.shared
 
@@ -7442,7 +7461,7 @@ struct PosterRail: View {
                        onSeeAll: onSeeAll, upcomingCalendar: upcomingCalendar, menu: menu, onDetails: onDetails,
                        accessibilityProvenance: accessibilityProvenance, serverRow: serverRow,
                        showWatchedBadges: showWatchedBadges, recommendation: recommendation, watchedIDs: watchedIndex.ids,
-                       onReachEnd: onReachEnd, macFocus: macFocus
+                       onReachEnd: onReachEnd, macFocus: macFocus, macCatalogueID: macCatalogueID
         )
         #else
         PosterRailBody(title: title, eyebrow: eyebrow, items: items, onTap: onTap, onWatch: onWatch,
@@ -8050,6 +8069,7 @@ struct PosterCardiOS: View {
     var privateArtwork = false
     var serverTitleOnly = false
     var watching: CWDisplayDecoration? = nil
+    var homeCatalogueShape = HomeCatalogueLayout.RowStyle.Shape.profile
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @ObservedObject private var l10n = LocalizedMetadataStore.shared
     @EnvironmentObject private var theme: ThemeManager
@@ -8062,7 +8082,8 @@ struct PosterCardiOS: View {
             onNotInterested: onNotInterested, privateArtwork: privateArtwork,
             serverTitleOnly: serverTitleOnly, watching: watching,
             presentation: .init(
-                landscape: watching?.options.art != .poster && catalogPrefs.landscapeCards, width: catalogPrefs.posterWidth,
+                landscape: watching?.options.art != .poster && homeCatalogueShape.landscape(default: catalogPrefs.landscapeCards),
+                width: catalogPrefs.posterWidth,
                 radius: catalogPrefs.posterRadius,
                 hidesLabels: watching?.hidesLabels(catalogPrefs.hidePosterLabels) ?? catalogPrefs.hidePosterLabels,
                 displayName: privateArtwork ? name : (l10n.title(for: id) ?? name),

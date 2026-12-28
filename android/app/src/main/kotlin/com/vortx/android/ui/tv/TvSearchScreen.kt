@@ -110,6 +110,7 @@ fun TvSearchScreen(
 
         CompositionLocalProvider(LocalCardTrailerAdmission provides { _, _ -> controls.acceptsResult() }) {
             TvSearchResultRails(
+                controls = controls,
                 query = query,
                 items = (state as? UiState.Success)?.data.orEmpty(),
                 isLoading = searchState.isLoading,

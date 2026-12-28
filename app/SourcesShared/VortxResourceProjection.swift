@@ -10,15 +10,66 @@ enum VortxResourceProjection {
                   registry.first(where: { $0.id == group.addonId })?.transportUrl == snapshot.sourceURLs[group.addonId]
               }) else { throw VortxNativeError.invalidResponse }
     }
+    /// Scope repeats to one source and catalogue. Only a search collision needs
+    /// the extra comparison. Changing artwork alone must not keep a pager alive.
+    private struct CatalogTitles {
+        private var ordinary = Set<[String]>()
+        private var first = [[String]: VortxJSON]()
+        private var versions = [[String]: Set<Data>]()
+
+        mutating func insert(_ item: VortxJSON, type: String, id: String, searching: Bool) -> Bool {
+            let key = [type, id]
+            guard searching, type == "movie" || type == "series" else { return ordinary.insert(key).inserted }
+            guard let original = first[key] else { first[key] = item; return true }
+            if versions[key] == nil {
+                guard let signature = Self.signature(original) else { return true }
+                versions[key] = [signature]
+            }
+            guard let signature = Self.signature(item) else { return true }
+            return versions[key, default: []].insert(signature).inserted
+        }
+
+        private static let identityFields: Set<String> = [
+            "id", "type", "name", "year", "releaseYear", "releaseInfo", "releaseDate", "released", "release_date", "firstAirDate",
+            "edition", "editionID", "editionId", "edition_id", "cut", "cutID", "cutId", "cut_id", "season", "seasonNumber", "seasons",
+            "aliases", "alternateNames", "alternateTitles", "alternativeTitles", "originalTitle", "originalName", "original_title",
+            "original_name", "aka", "transliterations", "region", "country", "countries", "originCountry", "origin_country",
+            "defaultVideoId", "featuredVideoId", "runtime", "duration", "season_number",
+            "editionName", "cutName", "version", "variant", "versionId", "versionID", "version_id"
+        ]
+
+        private static func signature(_ item: VortxJSON) -> Data? {
+            guard case .object(let fields) = item else { return nil }
+            var facts = fields.filter { identityFields.contains($0.key) }
+            if case .object(let hints) = item["behaviorHints"] {
+                facts["behaviorHints"] = .object(hints.filter { identityFields.contains($0.key) })
+            }
+            // Do not retain video locators, ratings or arbitrary links as edition evidence.
+            if let videos = item["videos"]?.array {
+                let keys = ["id", "season", "episode", "seasonNumber", "season_number", "episodeNumber", "episode_number"]
+                facts["videos"] = .array(videos.map { row in .array(keys.map { row[$0] ?? .null }) })
+            }
+            if let links = item["links"]?.array {
+                facts["links"] = .array(links.compactMap { row in
+                    guard let category = row["category"]?.stringValue, category.lowercased() != "imdb" else { return nil }
+                    return .array([.string(category), row["name"] ?? .null])
+                })
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            return try? encoder.encode(facts)
+        }
+    }
+
     static func entry(_ group: VortxResourceGroup, request: VortxResourceRequest,
                       registry: [VortxResourceAddon], generation: String? = nil, excluding: Set<String> = []) throws -> VortxJSON {
-        var seen = Set<[String]>()
+        var seen = CatalogTitles()
         return try entry(group, request: request, registry: registry, generation: generation, excluding: excluding, seen: &seen)
     }
 
     private static func entry(_ group: VortxResourceGroup, request: VortxResourceRequest,
                               registry: [VortxResourceAddon], generation: String?, excluding: Set<String>,
-                              seen: inout Set<[String]>) throws -> VortxJSON {
+                              seen: inout CatalogTitles) throws -> VortxJSON {
         guard let addon = registry.first(where: { $0.id == group.addonId }) else { throw VortxNativeError.invalidResponse }
         let payload: VortxJSON
         if group.status == .ready {
@@ -26,13 +77,14 @@ enum VortxResourceProjection {
             if request.resource == .catalog {
                 // The provider counts raw entries. Visible growth is a separate question, so a
                 // boundary overlap must never change the offset sent for the next page.
+                let searching = request.extra.contains { $0.first == "search" }
                 var hasIdentity = false
                 let fresh = items.filter { item in
                     guard case .string(let type) = item["type"], !type.allSatisfy(\.isWhitespace),
                           case .string(let id) = item["id"], !id.allSatisfy(\.isWhitespace) else { return false }
                     hasIdentity = true
                     guard excluding.isEmpty || !excluding.contains(type.lowercased()) else { return false }
-                    return seen.insert([type, id]).inserted
+                    return seen.insert(item, type: type, id: id, searching: searching)
                 }
                 if !items.isEmpty && !hasIdentity {
                     payload = .object(["type": .string("Err"), "content": .object(["code": .string("invalid_response")])])
@@ -72,7 +124,7 @@ enum VortxResourceProjection {
         var rows: [[VortxJSON]] = []
         var keys: [[String]] = []
         var seenPages = Set<String>()
-        var seenTitles = [[String]: Set<[String]>]()
+        var seenTitles = [[String]: CatalogTitles]()
         for page in pages {
             try validate(page, registry: registry)
             guard page.request.resource == .catalog, page.ownerID == pages.first?.ownerID else { throw VortxNativeError.invalidResponse }
@@ -83,7 +135,7 @@ enum VortxResourceProjection {
                 let pageKey = String(decoding: try JSONEncoder().encode(key + [String(decoding: JSONEncoder().encode(page.request.extra), as: UTF8.self)]), as: UTF8.self)
                 guard seenPages.insert(pageKey).inserted else { throw VortxNativeError.invalidResponse }
                 let value = try entry(group, request: page.request, registry: registry, generation: page.requestID,
-                    excluding: exclusions[group.addonId] ?? [], seen: &seenTitles[key, default: []])
+                    excluding: exclusions[group.addonId] ?? [], seen: &seenTitles[key, default: .init()])
                 if let index = keys.firstIndex(of: key) { rows[index].append(value) }
                 else { keys.append(key); rows.append([value]) }
             }

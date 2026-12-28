@@ -220,6 +220,7 @@ data class MetaItem(
     @Transient internal val previewRelease: String? = null,
     @Transient internal val groupPreview: com.vortx.android.home.GroupPreview? = null,
     @Transient internal val discoverFacts: DiscoverFacts? = null,
+    @Transient internal val searchFacts: SearchTitleFacts? = null,
     @Transient internal val continueTiming: ContinueTiming? = null,
     @Transient internal val liveEvidence: Boolean = LiveTypes.contains(type.id),
     @Transient internal val liveAliases: Set<String> = emptySet(),
@@ -368,6 +369,7 @@ data class MetaDetail(
     @Transient internal val liveEvidence: Boolean = LiveTypes.contains(type.id),
     @Transient internal val liveAliases: Set<String> = emptySet(),
     @Transient internal val liveSource: String? = null,
+    @Transient internal val information: DetailInformation? = null,
 ) {
     // Keep a role-bearing cast intact when a separate TMDB lookup finishes later.
     internal fun displayCast(enriched: List<CastMember>): List<CastMember> = when {

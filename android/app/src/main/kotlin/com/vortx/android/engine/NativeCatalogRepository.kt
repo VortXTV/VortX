@@ -5,6 +5,7 @@ import com.vortx.android.iptv.liveEvidence
 import com.vortx.android.home.HomeWatchHistory
 import com.vortx.android.home.HomeWatchOptions
 import com.vortx.android.home.HomeCatalogueSource
+import com.vortx.android.home.HomeLayout
 import com.vortx.android.home.HomeLayoutAccess
 import com.vortx.android.iptv.LiveGroupPublication
 import com.vortx.android.iptv.LiveLockRules
@@ -351,6 +352,7 @@ internal class NativeCatalogRepository(
      * overlaps and policy-hidden titles. The UI only receives an opaque generation and a Boolean. */
     private class CatalogCursor(
         session: VortxNativeSession, spec: CatalogSpec, page: VortxResourceSnapshot, previous: CatalogCursor? = null,
+        search: Boolean = false,
     ) {
         val mount = java.lang.ref.WeakReference(session)
         val generation = java.util.UUID.randomUUID()
@@ -366,7 +368,10 @@ internal class NativeCatalogRepository(
             page.groups.forEach { group ->
                 val items = group.items(page.request.resource)
                 count = Math.addExact(count, items.size)
-                items.forEach { ids.add(it.getString("type") to it.getString("id")) }
+                items.forEach {
+                    val identity = if (search) SearchTitleFacts.identity(it) else it.getString("id")
+                    ids.add(it.getString("type") to identity)
+                }
             }
             offset = count
             more = ids.size > before && spec.accepts("skip", offset.toString())
@@ -1735,6 +1740,46 @@ internal class NativeCatalogRepository(
         update.copy(rows = if (admits(mounted, read.owner.profileID) && mounted.retainsPlaybackOwner(read.owner)) rows else emptyList())
     }.flowOn(Dispatchers.IO)
 
+    /** Opt-in lookup only. Saved rows have no installation or verified age certificate. */
+    internal fun searchSavedTitles(query: String, admits: SearchAdmission): Flow<SearchSavedTitles> = flow {
+        val needle = normalizeForSuggestion(query)
+        if (needle.length !in 2..160) {
+            emit(SearchSavedTitles())
+            return@flow
+        }
+        val original = session()
+        val owner = original.read().owner
+        val search = original.searchChanges.value
+        val locks = liveLocks?.contentChanges?.value
+        combine(sessionChanges, original.updates, original.searchChanges) { _, revision, _ -> revision }.collect { revision ->
+            fun current() = runCatching {
+                original.searchChanges.value === search && original.updates.value == revision &&
+                    liveLocks?.contentChanges?.value === locks && sessionProvider() === original &&
+                    original.retainsPlaybackOwner(owner) && admits(original, owner.profileID)
+            }.getOrDefault(false)
+            if (!current()) {
+                emit(SearchSavedTitles())
+                return@collect
+            }
+            val read = original.read()
+            if (read.owner != owner || parental(read)) {
+                emit(SearchSavedTitles())
+                return@collect
+            }
+            val matches = library(read).getJSONArray("items").objects().mapNotNull { row ->
+                if (row.opt("kind") != "standard" || !SearchTitleFacts.visible(row) ||
+                    row.opt("type") != "movie" && row.opt("type") != "series" || row.liveEvidence() ||
+                    (row.opt("id") as? String).isNullOrBlank() || (row.opt("name") as? String).isNullOrBlank()) return@mapNotNull null
+                val facts = SearchTitleFacts.read(row, null, null, saved = true)
+                if (needle !in normalizeForSuggestion(row.getString("name")) &&
+                    facts.aliases.none { needle in normalizeForSuggestion(it) }) return@mapNotNull null
+                nativeSavedLibraryItem(row).copy(searchFacts = facts)
+            }
+            val items = visibleLocal(matches, read, original)
+            emit(if (current()) SearchSavedTitles(items, ::current) else SearchSavedTitles())
+        }
+    }.catch { emit(SearchSavedTitles()) }.flowOn(Dispatchers.IO)
+
     /** Suggestions read live bookmarks only. History and remote add-ons have separate admission rules. */
     override fun searchSuggestionUpdates(query: String): Flow<List<CoreSearchSuggestion>> {
         val needle = normalizeForSuggestion(query)
@@ -1780,12 +1825,15 @@ internal class NativeCatalogRepository(
     override fun searchPages(query: String, requests: Flow<SearchPageAction>, admits: SearchAdmission?): Flow<SearchPageSnapshot> =
         searchSettlements(query, requests, admits ?: captureSearchViewer?.invoke())
 
-    private class SearchSource(index: Int, val spec: CatalogSpec, val cursor: CatalogCursor?, failed: Boolean) {
+    internal fun searchVisiblePages(
+        query: String, requests: Flow<SearchPageAction>, hidden: Set<String>, admits: SearchAdmission?,
+    ) = searchSettlements(query, requests, admits ?: captureSearchViewer?.invoke(), hidden)
+
+    private class SearchSource(index: Int, val spec: CatalogSpec, val cursor: CatalogCursor?, failed: Boolean, provider: String) {
         val action: SearchPageAction
 
         init {
-            val provider = spec.addon.manifestJson?.let { JSONObject(it).optString("name") }.orEmpty()
-            val catalog = spec.catalog.optStringOrNull("name") ?: "Catalog ${index + 1}"
+            val catalog = spec.catalog.optStringOrNull("name")?.takeIf(HomeLayout::validName) ?: "Catalog ${index + 1}"
             val title = listOf(provider, catalog, spec.type).filter(String::isNotBlank).distinct().joinToString(" · ")
             action = SearchPageAction(java.util.UUID.randomUUID(), title, failed)
         }
@@ -1793,7 +1841,7 @@ internal class NativeCatalogRepository(
 
     /** Source state lives only in the collecting query. Legacy one-shot searches still terminate. */
     private fun searchSettlements(
-        query: String, requests: Flow<SearchPageAction>?, admits: SearchAdmission?,
+        query: String, requests: Flow<SearchPageAction>?, admits: SearchAdmission?, hidden: Set<String> = emptySet(),
     ): Flow<SearchPageSnapshot> = flow {
         val session = session(); val read = session.read(); val text = query.trim()
         // A queued query may have crossed to a different mount during the dispatcher hop.
@@ -1813,14 +1861,29 @@ internal class NativeCatalogRepository(
         val choices = addons.associate { it.id to searchChoice(read.owner, it) }
         val specs = addons.flatMap { addon ->
             catalogSpecs(addon, forSearch = true).filter {
-                (!hideLive || !LiveTypes.contains(it.type)) && choices.getValue(addon.id).allows(it.type) &&
+                it.key !in hidden && (!hideLive || !LiveTypes.contains(it.type)) && choices.getValue(addon.id).allows(it.type) &&
                     it.accepts("search", text) && canLoad(it, setOf("search"))
             }
         }
+        // Several installations may share a manifest name. Use the same safe label on cards and paging.
+        val names = specs.distinctBy { it.addon.id }.associate { spec ->
+            spec.addon.id to spec.addon.manifestJson?.let { JSONObject(it).opt("name") as? String }
+                ?.trim()?.takeIf(HomeLayout::validName).orEmpty()
+        }
+        val duplicates = names.values.groupingBy { it.lowercase() }.eachCount()
+        val labels = names.entries.mapIndexed { index, (id, name) ->
+            val suffix = "#${index + 1}"
+            id to when {
+                name.isEmpty() -> suffix
+                duplicates.getValue(name.lowercase()) == 1 -> name
+                else -> "${name.take(HomeLayout.NAME_LIMIT - suffix.length - 1)} $suffix"
+            }
+        }.toMap()
+        val providerNames = specs.associate { it.key to labels.getValue(it.addon.id) }
         // A series catalog can return movies too. Apply the original installation's restrictions
         // before de-duplication, so an allowed peer still gets to contribute that title.
         val byRow = specs.groupBy { it.key }.mapValues { (_, matches) -> matches.singleOrNull()?.let { choices[it.addon.id] } }
-        fun visible(json: String) = livePolicy(read).generalRows(EngineState.parseCatalogs(json)).flatMap { row ->
+        fun visible(json: String) = livePolicy(read).generalRows(EngineState.parseSearchCatalogs(json, providerNames)).flatMap { row ->
             val choice = byRow[row.id] ?: return@flatMap emptyList()
             row.items.filter { choice.allows(it.type.id) }
         }
@@ -1828,7 +1891,7 @@ internal class NativeCatalogRepository(
         val sources = linkedMapOf<Int, SearchSource>()
         var batch: java.util.UUID? = null
         var items = emptyList<MetaItem>()
-        fun snapshot(loading: Boolean) = SearchPageSnapshot(items, loading, sources.values.map { it.action })
+        fun snapshot(loading: Boolean) = SearchPageSnapshot(items, loading, sources.values.map { it.action }, !parental(read))
         if (text.length >= 2) emit(snapshot(true))
         // An empty query starts an empty batch too, revoking the preceding native consumer slot.
         check(viewerCurrent()) { "Search viewer changed" }
@@ -1838,7 +1901,7 @@ internal class NativeCatalogRepository(
             if (!pending && requests == null) requireAnySettled(pages)
             items = session.publish("search", read.owner, pages, ticket) {
                 check(viewerCurrent()) { "Search session changed" }
-                visible(board(pages, addons, read, "search")).distinctBy { it.type to it.id }
+                distinctSearchTitles(visible(board(pages, addons, read, "search")))
             }
             if (!pending && requests != null) {
                 batch = ticket
@@ -1850,8 +1913,8 @@ internal class NativeCatalogRepository(
                     if (matches.size > 1) return@forEachIndexed
                     val page = matches.singleOrNull()
                     val failed = page == null || page.groups.none { it.status == "ready" }
-                    val cursor = if (failed) null else CatalogCursor(session, spec, checkNotNull(page))
-                    if (failed || cursor?.more == true) sources[index] = SearchSource(index, spec, cursor, failed)
+                    val cursor = if (failed) null else CatalogCursor(session, spec, checkNotNull(page), search = true)
+                    if (failed || cursor?.more == true) sources[index] = SearchSource(index, spec, cursor, failed, labels.getValue(spec.addon.id))
                 }
             }
             check(viewerCurrent()) { "Search changed" }
@@ -1883,15 +1946,15 @@ internal class NativeCatalogRepository(
                 session.publish(slot, read.owner, listOf(page)) {
                     check(current()) { "Search changed" }
                     val next = visible(board(listOf(page), listOf(spec.addon), read, slot))
-                    val cursor = CatalogCursor(session, spec, page, source.cursor)
-                    items = (items + next).distinctBy { it.type to it.id }
-                    if (cursor.more) sources[index] = SearchSource(index, spec, cursor, false) else sources.remove(index)
+                    val cursor = CatalogCursor(session, spec, page, source.cursor, search = true)
+                    items = distinctSearchTitles(items + next)
+                    if (cursor.more) sources[index] = SearchSource(index, spec, cursor, false, labels.getValue(spec.addon.id)) else sources.remove(index)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 if (!current()) throw error
-                sources[index] = SearchSource(index, spec, source.cursor, true)
+                sources[index] = SearchSource(index, spec, source.cursor, true, labels.getValue(spec.addon.id))
             }
             check(current()) { "Search changed" }
             emit(snapshot(false))

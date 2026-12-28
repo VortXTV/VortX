@@ -36,6 +36,8 @@ struct HomeCatalogueEditorLink: View {
     }
     var ids: [String] = []
     var items: [String: Item] = [:]
+    var groups: [HomeCatalogueLayout.Group] = []
+    var siblings: [String: [String]] = [:]
     var bingeCat: [String] = []
     var installed = false
     var canSearch = false
@@ -81,6 +83,13 @@ struct HomeCatalogueEditorLink: View {
             }
         }
         ids = order.sorted { $0.rank < $1.rank }.map(\.id)
+        groups = layout.groups(ids, editing: true)
+        // All rows in a pin section share the same immutable move list.
+        for peers in [groups.map(\.id)] + groups.map(\.children) where !peers.isEmpty {
+            for section in Dictionary(grouping: peers, by: { layout.pins[$0] == true }).values {
+                for id in section { siblings[id] = section }
+            }
+        }
         let genres = HomeGenreCatalogues(installed: core.addonsForManagement,
             disabled: ProfileStore.activeDisabledAddons(), only: Set(ids))
         filterable = Set(genres.entries.keys)
@@ -196,7 +205,7 @@ private struct HomeCatalogueEditor: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Remove local folders, genre filters, pins, order and visibility choices. Installed add-ons, imported collections and account preferences stay unchanged.")
+            Text("Remove local folders, genre filters, pins, order, visibility and row appearance choices. Repeated titles will show again. Release sources, installed add-ons, imported collections and account preferences stay unchanged.")
         }
         .confirmationDialog("Remove folder?", isPresented: Binding(
             get: { removal != nil }, set: { if !$0 { removal = nil } }
@@ -392,6 +401,11 @@ private struct HomeCatalogueEditor: View {
         }
         .padding(Theme.Space.md).vortxSettingsCard()
         Text("Catalogue folders").sectionTitleStyle()
+        watchToggle("Hide repeated titles", enabled: layout.hideRepeats) {
+            update { $0.hideRepeats.toggle() }
+        }
+        Text("Keep each movie or series in the first visible catalogue that has loaded it. Closed folders and Continue Watching don’t count.")
+            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
         if rails.isHidden(.addonCatalogs) {
             Text("Add-on Catalogs is hidden in Customize Home.").foregroundStyle(Theme.Palette.warn)
         }
@@ -423,17 +437,15 @@ private struct HomeCatalogueEditor: View {
             editingName = true
         } label: { Label("New folder", systemImage: "folder.badge.plus") }
         .buttonStyle(ChipButtonStyle())
-        let groups = layout.groups(inventory.ids, editing: true)
-        let ids = groups.map(\.id)
-        ForEach(groups) { group in
+        ForEach(inventory.groups) { group in
             if let folder = layout.folders.first(where: { $0.id == group.id }) {
-                folderCard(folder, siblings: ids, children: group.children)
+                folderCard(folder, siblings: inventory.siblings[group.id] ?? [], children: group.children)
                 ForEach(group.children, id: \.self) { id in
-                    catalogue(id, siblings: group.children)
+                    catalogue(id, siblings: inventory.siblings[id] ?? [])
                         .padding(.leading, Theme.Space.lg)
                 }
             } else {
-                catalogue(group.id, siblings: ids)
+                catalogue(group.id, siblings: inventory.siblings[group.id] ?? [])
             }
         }
     }
@@ -466,6 +478,11 @@ private struct HomeCatalogueEditor: View {
                 Text("\(item.addon) · Installed instance \(item.instance)")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 controls(id: id, siblings: siblings, title: item.title)
+                if item.supportsReleases {
+                    HomeRowAppearance(title: item.title, style: layout[style: id]) { style in
+                        update { $0[style: id] = style }
+                    }
+                }
                 if inventory.filterable.contains(id) || layout.genres[id] != nil {
                     let selected = layout.genres[id]?.value
                     let unavailable = inventory.unavailable.contains(id)
@@ -531,7 +548,8 @@ private struct HomeCatalogueEditor: View {
                           defaults: Set<String> = [], visibleByDefault: Bool = true) -> some View {
         let shown = layout.visible(id, byDefault: visibleByDefault)
         let pinned = layout.pins[id] ?? defaults.contains(id)
-        let sameSection = siblings.filter { (layout.pins[$0] ?? defaults.contains($0)) == pinned }
+        let sameSection = id.hasPrefix("c.")
+            ? siblings.filter { (layout.pins[$0] ?? defaults.contains($0)) == pinned } : siblings
         return FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
             Button { update { $0.visibility[id] = !shown } } label: {
                 Label(shown ? "Shown" : "Hidden", systemImage: shown ? "eye" : "eye.slash")
@@ -586,6 +604,135 @@ private struct HomeCatalogueEditor: View {
 
     private func save(_ next: HomeCatalogueLayout) {
         message = store.save(next, for: owner) ? nil : String(localized: "Could not save this layout. Reopen Home layout and try again.")
+    }
+}
+
+private struct HomeRowAppearance: View {
+    typealias RowStyle = HomeCatalogueLayout.RowStyle
+    let title: String
+    let style: RowStyle
+    let apply: (RowStyle) -> Void
+    @State private var expanded = false
+    @FocusState private var header: Bool
+    @ObservedObject private var appearance = CatalogPreferences.shared
+    #if os(tvOS)
+    @ObservedObject private var apiKeys = ApiKeys.shared
+    #endif
+
+    private var landscape: Bool {
+        #if os(tvOS)
+        style.shape.landscape(default: appearance.landscapeCards && apiKeys.hasTMDB)
+        #else
+        style.shape.landscape(default: appearance.landscapeCards)
+        #endif
+    }
+
+    private func label(_ ranking: RowStyle.Ranking) -> String {
+        switch ranking {
+        case .provider: String(localized: "Provider order")
+        case .latest: String(localized: "Latest first")
+        case .earliest: String(localized: "Earliest first")
+        }
+    }
+
+    private func label(_ shape: RowStyle.Shape) -> String {
+        switch shape {
+        case .profile: String(localized: "Profile default")
+        case .portrait: String(localized: "Portrait")
+        case .landscape: String(localized: "Landscape")
+        }
+    }
+
+    private var summary: String { "\(label(style.ranking)) · \(label(style.shape))" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            Button { expanded.toggle() } label: {
+                Label("Row appearance", systemImage: expanded ? "chevron.up" : "chevron.down")
+            }
+            .buttonStyle(ChipButtonStyle(selected: expanded))
+            .focused($header)
+            .accessibilityLabel("Row appearance for \(title)")
+            .accessibilityValue(expanded ? Text("Expanded") : Text("Collapsed"))
+            Text(summary).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            if expanded {
+                preview
+                Text("Release order").font(Theme.Typography.cardTitle)
+                FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
+                    ForEach(RowStyle.Ranking.allCases, id: \.self) { ranking in
+                        choice(label(ranking), selected: ranking == style.ranking) {
+                            apply(.init(ranking: ranking, shape: style.shape))
+                        }
+                    }
+                }
+                #if os(tvOS)
+                .focusSection()
+                #endif
+                Text("Undated titles stay at the end when sorting by release.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                Text("Card shape").font(Theme.Typography.cardTitle)
+                FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
+                    ForEach(RowStyle.Shape.allCases, id: \.self) { shape in
+                        choice(label(shape), selected: shape == style.shape) {
+                            apply(.init(ranking: style.ranking, shape: shape))
+                        }
+                    }
+                }
+                #if os(tvOS)
+                .focusSection()
+                #endif
+                Button("Reset this row") { apply(.init()); header = true }
+                    .buttonStyle(ChipButtonStyle()).disabled(style == .init())
+            }
+        }
+        #if os(tvOS)
+        .onExitCommand(perform: collapseAction)
+        #endif
+    }
+
+    #if os(tvOS)
+    private var collapseAction: (() -> Void)? {
+        guard expanded else { return nil }
+        return {
+            expanded = false
+            header = true
+        }
+    }
+    #endif
+
+    private func choice(_ text: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button { if !selected { action() } } label: {
+            Label(text, systemImage: selected ? "checkmark.circle.fill" : "circle")
+        }
+        .buttonStyle(ChipButtonStyle(selected: selected))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var preview: some View {
+        let years: [String] = switch style.ranking {
+        case .provider: ["2016", "2024", "1998"]
+        case .latest: ["2024", "2016", "1998"]
+        case .earliest: ["1998", "2016", "2024"]
+        }
+        return VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            Text("Row preview").font(Theme.Typography.label)
+            HStack(spacing: Theme.Space.xs) {
+                ForEach(years, id: \.self) { year in
+                    RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous)
+                        .fill(LinearGradient(colors: [Theme.Palette.accentSoft, Theme.Palette.surface2],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .aspectRatio(landscape ? 16 / 9 : 2 / 3, contentMode: .fit)
+                        .overlay {
+                            Text(year).font(Theme.Typography.label.monospacedDigit())
+                                .foregroundStyle(Theme.Palette.textPrimary).minimumScaleFactor(0.75)
+                        }
+                }
+            }
+            .frame(maxWidth: landscape ? 380 : 230)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Row preview")
+        .accessibilityValue(Text("\(label(style.ranking)) · \(label(landscape ? RowStyle.Shape.landscape : .portrait))"))
     }
 }
 

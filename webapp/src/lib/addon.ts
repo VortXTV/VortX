@@ -3,7 +3,7 @@ import { AddonHttpError, healthGeneration, measureService } from "./serviceHealt
 import { isLiveType, recordingDenied, recordingHeaders, recordingMetadataDenied, refuseRecording } from "./liveGuide";
 import { hideStation, stationAllowed, stationHeaders, wallHeaders } from "./liveMultiviewPolicy";
 import { readStrictJson } from "./themeJson";
-import { castEvidence } from "./castMatches";
+import { creditFields, detailCredits } from "./detailCredits";
 import { familySource, recommendationFacts, recommendationIndex } from "./familyPicker";
 import type {
   Addon,
@@ -502,7 +502,7 @@ function catalogCards(list: unknown, allows?: (row: unknown) => boolean): MetaIt
 
 /** A provider cursor belongs to one catalogue selection, including its query. The protocol counts
  * raw entries, while end detection counts distinct typed titles, before any local visibility filter. */
-export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?: string; privateCatalog?: boolean; liveGuide?: boolean; include?: (card: MetaItem) => boolean; retainDuplicate?: (card: MetaItem) => boolean;
+export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?: string; privateCatalog?: boolean; liveGuide?: boolean; cardKey?: (card: MetaItem) => string; include?: (card: MetaItem) => boolean; retainDuplicate?: (card: MetaItem) => boolean;
   observePage?: (rows: readonly unknown[], envelope: unknown, headers: Headers, strict: boolean, redirected: boolean) => void }) {
   const { genre, retainDuplicate } = options ?? {};
   const { transportUrl, manifest: { id: manifestID } } = ref.addon;
@@ -551,19 +551,20 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
         // Even a malformed repeat with no display name can withdraw a previously accepted card.
         if (!live) observe(true, data);
         if (data.metas.length && !cards.length) throw new ProviderError("Invalid catalogue");
-        const distinct = distinctTitles(cards, seen);
+        const distinct = distinctTitles(cards, seen, options?.cardKey);
         const fresh = permits ? distinct.filter(permits) : distinct;
         issue = "";
         skip += data.metas.length;
         done = !distinct.length || !acceptsOffset(ref.def, skip);
         if (done) seen.clear();
-        // Count the raw provider page even if a mixed reply contains titles excluded from Search.
-        if (options?.include) return fresh.filter(options.include);
-        // Live can receive a schedule withdrawal on a repeated station, even on the final page.
-        // Only distinct cards count towards pagination and ordinary catalogues still return those alone.
-        if (!retainDuplicate || fresh.length === cards.length) return fresh;
-        const added = new Set(fresh);
-        return cards.filter(card => added.has(card) || (!permits || permits(card)) && retainDuplicate(card));
+        // Live and Search can receive a withdrawal on a repeated title, even on the final page.
+        // Count raw rows towards skip and only distinct rows towards continuation.
+        let result = fresh;
+        if (retainDuplicate && fresh.length !== cards.length) {
+          const added = new Set(fresh);
+          result = cards.filter(card => added.has(card) || (!permits || permits(card)) && retainDuplicate(card));
+        }
+        return options?.include ? result.filter(options.include) : result;
       } catch (error) {
         if (!current()) return null;
         // A later page with no readable body may still carry a header veto.
@@ -575,10 +576,10 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
   };
 }
 
-export function distinctTitles(items: MetaItem[], seen: Set<string>): MetaItem[] {
+export function distinctTitles(items: MetaItem[], seen: Set<string>, cardKey?: (card: MetaItem) => string): MetaItem[] {
   return items.filter(item => {
     if (!item.id.trim() || typeof item.type !== "string" || !item.type.trim()) return false;
-    const key = JSON.stringify([item.type, item.id]);
+    const key = cardKey ? cardKey(item) : JSON.stringify([item.type, item.id]);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -618,7 +619,7 @@ function genreSource(addons: Addon[], type: string, { owner, visible }: Pick<Rec
   }
 }
 
-export type RecommendationPage = { current(): boolean; aliases(id: string): string[] };
+export type RecommendationPage = { current(): boolean; aliases(id: string): string[]; remaining?: MetaItem[] };
 export type RecommendationRead = RecommendationSources & {
   current(): boolean;
   admitted?: (page: RecommendationPage) => void;
@@ -664,6 +665,7 @@ export async function fetchSimilar(meta: MetaItem, addons: Addon[], request: Rec
     if (initial.blocked) return [];
     const seen = new Set([meta.id]);
     const results: MetaItem[] = [];
+    const remaining: MetaItem[] = [];
     const ids = new Map([[meta.id, [...initial.ids]]]);
     for (const row of validMetas(rows)) {
       if (row.type !== type || seen.has(row.id) || !permits(row)) continue;
@@ -673,13 +675,13 @@ export async function fetchSimilar(meta: MetaItem, addons: Addon[], request: Rec
       if (!group.blocked && group !== initial) {
         const item = detailMeta(row, type, row.id, ref.addon);
         if (item) {
-          results.push(item);
+          // The player and shared-cast rail keep their existing initial selection.
+          (seen.size <= 19 ? results : remaining).push(item);
           ids.set(item.id, [...group.ids]);
         }
       }
-      if (seen.size === 19) break;
     }
-    request.admitted?.({ current: source, aliases: id => ids.get(id) ?? [] });
+    request.admitted?.({ current: source, aliases: id => ids.get(id) ?? [], remaining });
     return results;
   } catch {
     return [];
@@ -876,56 +878,14 @@ async function readMetadata(addon: Addon, url: string, type: string, id: string,
   return text === null ? null : parse(text, !!flight.recordingBlocked, flight.stationHidden);
 }
 
-const creditFields = ["cast", "actors", "actor", "director", "directors", "writer", "writers"];
-const creditEncoder = new TextEncoder();
-
-function creditText(raw: unknown): string | undefined {
-  if (typeof raw !== "string" || raw.length > 160 || creditEncoder.encode(raw).length > 160) return;
-  const value = raw.trim();
-  if (!value || value.toLowerCase() === "null" || value.startsWith("/") || value.includes("://") ||
-      /^[A-Za-z][A-Za-z0-9+.-]*:|[<>@\\\p{Cc}\p{Cf}]/u.test(value)) return;
-  return value;
-}
-
-// Display text and cast identity remain separate. Never follow an action or profile URL.
-function detailCredits(meta: MetaItem, provider?: Addon): NonNullable<MetaItem["detailCredits"]> {
-  const evidence = castEvidence(provider);
-  const fields = meta as unknown as Record<string, unknown>;
-  const links = Array.isArray(meta.links) ? meta.links.slice(0, 256) : [];
-  function people(...keys: string[]) {
-    const names = new Map<string, { name: string; character?: string }>();
-    function add(raw: unknown) {
-      const row = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined;
-      const name = creditText(row ? row.name : raw);
-      if (!name || (names.size >= 64 && !names.has(name))) return;
-      if (keys[0] === "cast") evidence.add(name, row);
-      if (names.get(name)?.character) return;
-      const first = Array.isArray(row?.roles) ? row.roles[0] : undefined;
-      const character = creditText(row?.character) ?? creditText(row?.role) ?? creditText(first?.character);
-      names.set(name, character ? { name, character } : { name });
-    }
-    for (const key of keys) {
-      const field = fields[key];
-      if (Array.isArray(field)) field.slice(0, 128).forEach(add);
-      else add(field);
-    }
-    for (const link of links) {
-      if (typeof link?.category === "string" && keys.includes(link.category.toLowerCase())) add(link);
-    }
-    return [...names.values()];
-  }
-  const credits = {
-    cast: people("cast", "actors", "actor"),
-    directors: people("director", "directors").map(person => person.name),
-    writers: people("writer", "writers").map(person => person.name),
-  };
-  evidence.attach(credits);
-  return credits;
-}
+const creditCategories = new Set(creditFields.map(key => key.toLowerCase()));
 
 export function detailMeta(meta: MetaItem, type: string, id: string, provider?: Addon): MetaItem | null {
   if (meta.type !== type || meta.id !== id || typeof meta.name !== "string" || !meta.name.trim()) return null;
   const item = { ...meta };
+  if (typeof item.imdbRating === "number" && item.imdbRating > 0 && item.imdbRating <= 10) {
+    item.imdbRating = String(item.imdbRating);
+  }
   for (const key of ["poster", "background", "logo", "description", "releaseInfo", "imdbRating", "runtime"] as const) {
     if (typeof item[key] !== "string") delete item[key];
   }
@@ -933,7 +893,13 @@ export function detailMeta(meta: MetaItem, type: string, id: string, provider?: 
   item.detailCredits = detailCredits(meta, provider);
   for (const key of creditFields) Reflect.deleteProperty(item, key);
   item.links = Array.isArray(meta.links) ? meta.links.filter(l => typeof l?.name === "string" &&
-    typeof l.category === "string" && !creditFields.includes(l.category.toLowerCase())) : [];
+    typeof l.category === "string" && !creditCategories.has(l.category.trim().toLowerCase())) : [];
+  // Filtering out a malformed restriction link must never turn it into permission for
+  // search hints, original artwork, Home covers or episode credits. Keep no raw link.
+  if (Array.isArray(meta.links) && meta.links.length !== item.links.length &&
+      !recommendationFacts({ links: meta.links.filter(link => typeof link?.name !== "string") }, true)) {
+    Object.assign(item, { hidden: true });
+  }
   item.trailerStreams = Array.isArray(meta.trailerStreams) ? meta.trailerStreams.filter(s => !hasArchive(s) && typeof s?.ytId === "string") : [];
   return item;
 }

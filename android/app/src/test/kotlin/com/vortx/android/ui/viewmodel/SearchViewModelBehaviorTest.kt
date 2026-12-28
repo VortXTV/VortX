@@ -658,6 +658,39 @@ class SearchViewModelBehaviorTest {
         }
     }
 
+    @Test fun refinementActionsRequireTheSameVisibleItemAndQueryAndNeverDispatch() = runTest {
+        val main = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(main)
+        val scope = CoroutineScope(SupervisorJob() + main)
+        try {
+            val repo = SearchWithControls()
+            val model = SearchViewModel(repo, SearchHistoryStore(SearchTestContext()) { "local" }, scope)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.screenState.collect() }
+            model.onQueryChange("Title")
+            advanceUntilIdle()
+            val screen = model.screenState.value
+            val controls = model.controls(screen)
+            val item = (screen.content as UiState.Success).data.single()
+            val saved = item.copy(id = "saved")
+            var current = true
+            val library = com.vortx.android.data.SearchSavedTitles(listOf(saved)) { current }
+            assertTrue(controls.acceptsTitle(item, null))
+            assertTrue(!controls.acceptsTitle(item.copy(year = "1998"), null))
+            assertTrue(controls.acceptsTitle(saved, library))
+            current = false
+            assertTrue(!controls.acceptsTitle(saved, library))
+            model.onQueryChange("New title")
+            assertTrue(!controls.acceptsTitle(item, null))
+            assertTrue(!controls.acceptsPeople())
+            assertEquals(listOf("Title"), repo.queries)
+            assertTrue(model.history.value.isEmpty())
+        } finally {
+            scope.cancel()
+            runCurrent()
+            Dispatchers.resetMain()
+        }
+    }
+
     private class SearchWithControls : CatalogRepository by PreviewCatalogRepository(latencyMs = 0L), PagedCatalogSearch {
         val queries = mutableListOf<String>()
         var unload: CompletableDeferred<Unit>? = null

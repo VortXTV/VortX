@@ -560,8 +560,14 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
                   && home.contains("preparedChoice: preparedChoice"),
                   "prepared launch cannot borrow an equal URL, change installations or lose watched tracks after a wait")
         }
-        check(tvHome.contains("guard let fresh = preparedUpNextEntry") && tvHome.contains("fresh.choice == preparedChoice"),
-              "same-owner late invalidation sends TV to Details with no stale presentation")
+        let handoff = region(tvHome, "guard let eps = await launchEpisodes(requirePreparedRow: startsUpNext)",
+                             "let source = resumeSource(entry: entry, url: resolvedURL, groups: groups)")
+        check(handoff.contains("guard isActive, detailTarget == nil, upNextStartIsCurrent(upNextLock)") &&
+              handoff.contains("let fresh = preparedUpNextEntry(item, profileID: pid)") &&
+              handoff.contains("fresh.entry == entry, fresh.choice == preparedChoice") &&
+              handoff.contains("AppleCWCard(item).acceptsPrepared(exact, target: next)") &&
+              handoff.contains("resolveResume(item)\n                    return") && handoff.contains("groups = [exact]"),
+              "same-owner late invalidation resolves a fresh resume without showing stale Details")
         let preparer = source("app/SourcesiOS/iOSNextEpisodePreparer.swift")
         check(preparer.contains("sourceOwner.automaticProviders(seriesID: context.seriesID, videoID: video.id, preferring: choice)")
             && tv.contains("sourceOwner.automaticProviders(seriesID: (curMeta ?? meta)?.libraryId, videoID: next.id, preferring: choice)"),

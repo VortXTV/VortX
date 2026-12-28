@@ -2,7 +2,7 @@ import type { Addon, MetaItem } from "./types";
 
 type Credits = NonNullable<MetaItem["detailCredits"]>;
 type Credit = { name: string; folded: string; ids: string[] | null };
-export type Performer = { name: string; key: string };
+export type Performer = { name: string; key: string; verified?: boolean };
 export type CastMatch = { item: MetaItem; people: Performer[]; genres: string[] };
 
 // Keep identity evidence attached to the exact parsed credits, including a series whose episode
@@ -66,6 +66,7 @@ export function castEvidence(provider?: Addon) {
       }
       const ids = row ? identity(row, provider) : [];
       if (ids?.length || full(folded)) people.push({ name: clean(name), folded, ids });
+      return ids;
     },
     attach(credits: Credits) { evidence.set(credits, people); },
   };
@@ -83,7 +84,7 @@ function genres(item: MetaItem) {
 }
 
 // A shared number in one namespace cannot overrule contradictory evidence in another.
-function sameIDs(a: string[], b: string[]) {
+export function sameIDs(a: string[], b: string[]) {
   return a.some(id => b.includes(id)) && !conflicts([...new Set([...a, ...b])]);
 }
 
@@ -129,8 +130,9 @@ export function matchCast(seed: MetaItem, items: MetaItem[]): CastMatch[] {
         ? sameIDs(person.ids, candidate.ids)
         : [...person.names].some(name => full(name) && known.get(name) !== null && candidate.names.has(name)));
       if (at < 0) continue;
-      other.splice(at, 1);
-      people.push({ name: person.name, key: person.ids[0] ?? "name:" + fold(person.name) });
+      const [match] = other.splice(at, 1);
+      people.push({ name: person.name, key: person.ids[0] ?? "name:" + fold(person.name),
+        verified: !!person.ids.length && !!match.ids.length });
     }
     if (!people.length) continue;
     const shared = genres(item);

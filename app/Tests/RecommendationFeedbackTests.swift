@@ -6,6 +6,7 @@ private final class Values: UserDefaults, @unchecked Sendable {
     var values: [String: Any] = [:]
     var writable = true
     override func dictionaryRepresentation() -> [String: Any] { values }
+    override func object(forKey key: String) -> Any? { values[key] }
     override func data(forKey key: String) -> Data? { values[key] as? Data }
     override func string(forKey key: String) -> String? { values[key] as? String }
     override func set(_ value: Any?, forKey key: String) { if writable { values[key] = value } }
@@ -128,6 +129,15 @@ enum LiveRecordingStorage {
         precondition(store.viewer == nil)
         install(a, account)
         let viewer = store.viewer!
+        let malformed = "vortx.local.detailPresentation.v1." + a.uuidString + "." + viewer.stamp
+        defaults.set("invalid", forKey: malformed)
+        guard store.detailData(for: viewer) == Data() else {
+            print("FAIL malformed detail slot treated as first use")
+            exit(1)
+        }
+        let details = Data("independent".utf8)
+        precondition(store.saveDetailData(details, for: viewer))
+        precondition(store.detailData(for: viewer) == details)
         precondition(!store.postPlayEnabled(for: viewer))
         store.setPostPlay(true, for: viewer)
         precondition(store.postPlayEnabled(for: viewer))
@@ -185,6 +195,10 @@ enum LiveRecordingStorage {
         precondition(store.viewer != beforeUpload && store.hide(series, for: beforeUpload) == nil)
         let old = store.viewer!
         install(b, account)
+        precondition(store.detailData(for: old) == nil && !store.saveDetailData(details, for: old))
+        precondition(store.detailData(for: store.viewer!) == nil)
+        precondition(store.saveDetailData(Data("other".utf8), for: store.viewer!))
+        let secondaryDetails = "vortx.local.detailPresentation.v1." + b.uuidString + "." + store.viewer!.stamp
         precondition(!store.postPlayEnabled(for: store.viewer!))
         store.setPostPlay(true, for: store.viewer!)
         store.setPostPlay(false, for: old)
@@ -228,6 +242,7 @@ enum LiveRecordingStorage {
         else { print("FAIL deleted viewer retained trip consent"); exit(1) }
         guard defaults.string(forKey: viewingB) == nil, defaults.string(forKey: viewingA) == "keep"
         else { print("FAIL live viewing consent survived a profile deletion"); exit(1) }
+        precondition(defaults.data(forKey: secondaryDetails) == nil && store.detailData(for: store.viewer!) == details)
         guard defaults.string(forKey: guideB) == nil && defaults.string(forKey: guideA) == "keep" &&
                 defaults.string(forKey: layout) == "keep" else { print("FAIL explicit deletion of secondary guide"); exit(1) }
         guard [layoutB, groupB].allSatisfy({ defaults.string(forKey: $0) == nil }) &&
@@ -276,6 +291,7 @@ enum LiveRecordingStorage {
         core.current = .native(nil)
         precondition(store.viewer == nil && store.entries(for: previous).isEmpty)
         install(a, account, "replacement")
+        precondition(store.detailData(for: store.viewer!) == nil)
         precondition(defaults.data(forKey: liveA) == nil)
         guard defaults.string(forKey: viewingA) == nil else { print("FAIL retained replaced viewer time"); exit(1) }
         print("PASS live viewing consent and data revoked on roster deletion and binding replacement")
@@ -300,6 +316,8 @@ enum LiveRecordingStorage {
         let current = store.viewer!
         precondition(store.entries(for: current).isEmpty)
         defaults.writable = false
+        precondition(!store.saveDetailData(details, for: current))
+        print("PASS detail settings ownership, failed writes, deletion and replacement")
         precondition(store.hide(movie, for: current) == nil && store.visible(source) == source)
         defaults.writable = true
         for n in 0..<RecommendationFeedback.limit {

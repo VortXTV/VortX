@@ -634,6 +634,7 @@ fun SearchScreen(
         SearchSuggestionsRow(suggestions, controls::pick)
         CompositionLocalProvider(LocalCardTrailerAdmission provides { _, _ -> controls.acceptsResult() }) {
             SearchResultRails(
+                controls = controls,
                 query = query,
                 items = (state as? UiState.Success)?.data.orEmpty(),
                 isLoading = searchState.isLoading,
@@ -951,6 +952,7 @@ internal fun PosterGrid(
     /** Search keeps wide artwork, facts and synopsis together instead of reusing a catalog tile. */
     cinemaSearch: Boolean = false,
     homeCatalog: Catalog? = null,
+    rowLandscape: Boolean? = null,
     finishPlan: LibraryTimePlan? = null,
     onContinueDetails: ((MetaItem) -> Unit)? = null,
     onRemoveFromContinueWatching: ((MetaItem) -> Unit)? = null,
@@ -1014,7 +1016,7 @@ internal fun PosterGrid(
                             onDetails = onContinueDetails?.let { open -> { open(item) } },
                             onRemoveFromContinueWatching = onRemoveFromContinueWatching?.let { remove -> { remove(item) } },
                             cinema = true,
-                            landscape = true.takeIf { cinemaSearch || card != null },
+                            landscape = if (cinemaSearch || card != null) true else rowLandscape,
                             showLabels = card?.options?.labels ?: true.takeIf { cinemaSearch },
                             description = card?.notes ?: item.description.takeIf { cinemaSearch },
                             art = {
@@ -1022,6 +1024,7 @@ internal fun PosterGrid(
                                 else if (item.serverTitleOnly) com.vortx.android.ui.components.DefaultPosterArt(item.name)
                                 else if (card != null) ContinueShelfArt(item, card) { CinemaLandscapeArt(item, showStatus = false) }
                                 else if (cinemaSearch) CinemaLandscapeArt(item)
+                                else if (rowLandscape == true) CinemaLandscapeArt(item, showStatus = false)
                                 else PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating)
                             },
                         )

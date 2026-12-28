@@ -16,6 +16,8 @@ internal data class HomeLayout(
     /** Row -> digest of its exact installation, manifest and selected option. Never persist manifest text. */
     val genres: Map<String, String> = emptyMap(),
     val releaseSources: Set<String> = emptySet(),
+    val rowStyles: Map<String, HomeRowStyle> = emptyMap(),
+    val hideRepeats: Boolean = false,
 ) {
     data class Folder(val id: String, val name: String, val members: List<String>)
     data class Section<T>(val id: String, val folder: Folder?, val rows: List<T>)
@@ -46,6 +48,12 @@ internal data class HomeLayout(
     }
 
     fun resetLayout() = HomeLayout(releaseSources = releaseSources)
+    fun resetRowStyles() = copy(rowStyles = emptyMap(), hideRepeats = false)
+    fun setRowStyle(id: String, style: HomeRowStyle): HomeLayout {
+        val next = if (style == HomeRowStyle()) rowStyles - id else rowStyles + (id to style)
+        return copy(rowStyles = next).validatedOr(this)
+    }
+
     fun toggleReleaseSource(id: String) = copy(releaseSources = releaseSources.toggled(id)).validatedOr(this)
 
     fun selectGenre(row: String, option: String?): HomeLayout =
@@ -133,6 +141,7 @@ internal data class HomeLayout(
 
     private fun valid(): Boolean {
         if (folders.size > MAX_FOLDERS || listOf(order.size, hidden.size, pinned.size).any { it > MAX_KEYS }) return false
+        if (rowStyles.size > MAX_ROWS || rowStyles.keys.any { !rowId.matches(it) }) return false
         if (releaseSources.size > MAX_RELEASE_SOURCES || releaseSources.any { !rowId.matches(it) }) return false
         if (genres.size > MAX_GENRES || genres.any { !rowId.matches(it.key) || !genreId.matches(it.value) }) return false
         val ids = hashSetOf<String>()
@@ -157,6 +166,12 @@ internal data class HomeLayout(
             .put("pinned", JSONArray(pinned.toList())).put("hidden", JSONArray(hidden.toList()))
             .apply { if (releaseSources.isNotEmpty()) put("releaseSources", JSONArray(releaseSources.toList())) }
             .apply { if (watch != HomeWatchOptions()) put("watch", watch.encode()) }
+            .apply {
+                if (hideRepeats) put("hideRepeats", true)
+                if (rowStyles.isNotEmpty()) put("rowStyles", JSONObject().also { styles ->
+                    rowStyles.forEach { (key, style) -> styles.put(key, style.encode()) }
+                })
+            }
             .apply { if (genres.isNotEmpty()) put("genres", JSONObject(genres)) }.toString()
     }
 
@@ -213,6 +228,15 @@ internal data class HomeLayout(
                     List(saved.length()) { saved.opt(it) as? String ?: "" }
                         .takeIf { it.all(rowId::matches) }?.toSet().orEmpty()
                 }
+                val styles = buildMap {
+                    val entries = value.optJSONObject("rowStyles") ?: return@buildMap
+                    if (entries.length() > MAX_ROWS) return@buildMap
+                    for (key in entries.keys()) {
+                        if (!rowId.matches(key)) continue
+                        val style = HomeRowStyle.decode(entries.optJSONObject(key) ?: continue)
+                        if (style != HomeRowStyle()) put(key, style)
+                    }
+                }
                 val folders = value.getJSONArray("folders")
                 require(folders.length() <= MAX_FOLDERS)
                 val genres = if (!value.has("genres")) emptyMap() else value.getJSONObject("genres").let { saved ->
@@ -224,7 +248,8 @@ internal data class HomeLayout(
                     Folder(item.get("id") as String, item.get("name") as String, item.getJSONArray("rows").strings())
                 }, value.getJSONArray("order").strings(), value.getJSONArray("pinned").strings().toSet(),
                     value.getJSONArray("hidden").strings().toSet(),
-                    HomeWatchOptions.decode(value.optJSONObject("watch")), genres, releaseSources = releases).validatedOr(HomeLayout())
+                    HomeWatchOptions.decode(value.optJSONObject("watch")), genres, releaseSources = releases,
+                    rowStyles = styles, hideRepeats = value.opt("hideRepeats") == true).validatedOr(HomeLayout())
             } catch (_: Exception) { HomeLayout() }
         }
     }
@@ -245,7 +270,7 @@ internal class HomeLayoutStore(
     private var cached: Pair<Owner, HomeLayout>? = null
     private val changes = MutableStateFlow(0L)
     val revision = changes.asStateFlow()
-    // Release choices only project already published rows. Keep the catalogue visit and its page grants.
+    // Release and row presentation choices only project published rows. Keep the visit and its page grants.
     private val releaseChanges = MutableStateFlow(0L)
     val releaseRevision = releaseChanges.asStateFlow()
     fun owner(): Owner? = current()
@@ -274,8 +299,9 @@ internal class HomeLayoutStore(
         owner: Owner, layout: HomeLayout, expectedRevision: Long, expectedReleaseRevision: Long = releaseChanges.value,
     ): () -> Boolean {
         val previous = read(owner)
-        val releasesOnly = previous.releaseSources != layout.releaseSources &&
-            previous.copy(releaseSources = layout.releaseSources) == layout
+        val presentationOnly = previous != layout && previous.copy(
+            releaseSources = layout.releaseSources, rowStyles = layout.rowStyles, hideRepeats = layout.hideRepeats,
+        ) == layout
         val raw = if (layout == HomeLayout()) null else layout.encode()
         return {
             synchronized(this) {
@@ -284,7 +310,7 @@ internal class HomeLayoutStore(
                 else {
                     persist(owner.key, raw)
                     cached = owner to layout
-                    if (releasesOnly) releaseChanges.value++ else changes.value++
+                    if (presentationOnly) releaseChanges.value++ else changes.value++
                     true
                 }
             }

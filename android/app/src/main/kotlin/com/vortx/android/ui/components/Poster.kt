@@ -207,6 +207,7 @@ fun PosterRail(
     onSeeAll: (() -> Unit)? = null,
     onQuickView: ((MetaItem) -> Unit)? = null,
     modifier: Modifier = Modifier,
+    rowLandscape: Boolean? = null,
     onContinueDetails: (MetaItem) -> Unit = onItem,
 ) {
     // Poster width preset (item 5): the rail card width follows the user's Poster Style choice (Balanced
@@ -257,7 +258,7 @@ fun PosterRail(
                 widthPreset = posterStyle.width,
                 surface = PosterViewportGeometryPolicy.Surface.TOUCH,
                 cardKind = cardKind,
-                landscape = posterStyle.landscape || cardKind == PosterViewportGeometryPolicy.CardKind.CONTINUE_WATCHING,
+                landscape = (rowLandscape ?: posterStyle.landscape) || cardKind == PosterViewportGeometryPolicy.CardKind.CONTINUE_WATCHING,
             )
             val rowState = androidx.compose.foundation.lazy.rememberLazyListState()
             BrowseMotion(rowState) {
@@ -266,7 +267,10 @@ fun PosterRail(
                 contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
                 horizontalArrangement = Arrangement.spacedBy(geometry.cardGap.dp),
             ) {
-                itemsIndexed(catalog.items, key = { _, item -> "${item.type.name}|${item.id}" }) { index, item ->
+                itemsIndexed(catalog.items, key = { index, item ->
+                    if (catalog.id.startsWith("search-rail:")) com.vortx.android.ui.search.indexedSearchResultKey(index, item)
+                    else "${item.type.name}|${item.id}"
+                }) { index, item ->
                     if (onEndReached != null && catalog.pagePrompt == null && index == catalog.items.lastIndex) {
                         LaunchedEffect(catalog.engineIndex, catalog.items.size, item.type, item.id) {
                             onEndReached()
@@ -275,10 +279,11 @@ fun PosterRail(
                     val continueWatching = isHomeContinue(catalog.id)
                     val card = if (continueWatching && !catalog.readOnly) continueCard(item, tv = false) else null
                     val movieFocus = rememberMovieFocus(item, inCatalog = releaseDay == null && !continueWatching && !catalog.readOnly)
+                    val edition = com.vortx.android.ui.search.searchEditionLine(item)
                     RecommendationPoster(item, edits, Modifier.width(geometry.cardWidth.dp)) {
                         PosterCard(
                             title = item.name,
-                            subtitle = item.continueWatchingUnavailableMessage ?: cinemaCardFacts(item),
+                            subtitle = item.continueWatchingUnavailableMessage ?: edition ?: cinemaCardFacts(item),
                             onClick = {
                                 if (watch.canOpen(catalog) && releaseDay?.accepts(item) != false && edits?.current() != false) {
                                     movieFocus?.open(); onItem(item)
@@ -301,19 +306,21 @@ fun PosterRail(
                                 else if (item.serverTitleOnly) DefaultPosterArt(item.name)
                                 else if (card != null) ContinueShelfArt(item, card) { CinemaLandscapeArt(item, showStatus = false) }
                                 else if (continueWatching) CinemaLandscapeArt(item)
+                                else if (rowLandscape == true) CinemaLandscapeArt(item, showStatus = false)
                                 else PosterArt(item.poster, item.name, id = item.id, type = item.type.id,
                                     fallbackUrl = item.background, fallbackIMDb = item.imdbRating)
                                 if (!continueWatching) TraktWatchedBadge(item)
                             },
                             cinema = true,
-                            landscape = true.takeIf { continueWatching },
+                            landscape = if (continueWatching) true else rowLandscape,
                             reserveLabelSpace = continueWatching,
                             showLabels = card?.options?.labels,
                             description = card?.notes,
                             // The policy width is the artwork/card width. Keep the inter-card rhythm in the
                             // LazyRow arrangement so the measured card never loses pixels to an end inset.
                             modifier = Modifier.width(geometry.cardWidth.dp).then(movieFocus?.modifier ?: Modifier)
-                                .then(if (card != null) Modifier.semantics { contentDescription = card.accessibleName } else Modifier),
+                                .then(if (edition != null) Modifier.semantics { contentDescription = "${item.name}, $edition" }
+                                    else if (card != null) Modifier.semantics { contentDescription = card.accessibleName } else Modifier),
                         )
                     }
                 }

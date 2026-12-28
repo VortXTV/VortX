@@ -98,8 +98,9 @@ struct NextEpisodePreloadPolicyTests {
             expect(prepare.contains("PreparedEpisodeAttemptPolicy.needsNewSelection("),
                    "replace a selection that cannot last through the end before fetching media")
             if let decision = prepare.range(of: ".evaluate("), let registries = prepare.range(of: "EpisodeSourceOwner("),
-               let catalog = prepare.range(of: "allEpisodes.map") {
-                expect(decision.lowerBound < registries.lowerBound && decision.lowerBound < catalog.lowerBound,
+               let successor = prepare.range(of: "guard ownsWatchedRelease, WatchedRelease.isSuccessor(") {
+                expect(decision.lowerBound < registries.lowerBound && decision.lowerBound < successor.lowerBound &&
+                       prepare.contains("route: automaticEpisodeRoute") && !prepare.contains("allEpisodes.map"),
                        "idle TV clock ticks do not rebuild provider registries or walk the catalogue")
             } else { expect(false, "owned attempt still checks registries and successor") }
             expect(prepare.contains("if completion == .ready, let selected"),

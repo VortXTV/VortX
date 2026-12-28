@@ -128,6 +128,7 @@ private struct TVSearchContent: View {
     private var history: [String] { recentSearches.terms }
     /// Actors and crew whose name matches the query, opened onto their Person page.
     @State private var people: [TMDBClient.PersonResult] = []
+    @State private var personHint: TitleSearchPersonHint?
     @AppStorage(PlaybackSettings.Key.directLinksOnly) private var directLinksOnly = false
 
     @State private var liveStation: LiveStationChoice?
@@ -161,6 +162,7 @@ private struct TVSearchContent: View {
             }
             if hasSearchQuery && !searchDebouncePending {
                 let term = query
+                TitleSearchRefinementLink(query: term)
                 LiveStationShelf(source: .search(term), matched: { stationMatches = $0 ? term : nil }) { choice in
                     dismissSearch()
                     liveStation = choice
@@ -199,12 +201,16 @@ private struct TVSearchContent: View {
         // People lookups follow the typing, debounced; a newer query cancels the older one.
         .task(id: query.trimmingCharacters(in: .whitespacesAndNewlines)) {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            personHint = nil
             guard trimmed.count >= 2 else { people = []; return }
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
+            var hint = TitleSearchPersonHint(query: trimmed)
             let found = await TMDBClient.searchPeople(query: trimmed)
             guard !Task.isCancelled else { return }
             people = found
+            hint.accept(found)
+            personHint = hint
         }
         .onChange(of: profiles.activeID) { _, _ in refreshRecentSearches() }
         .onChange(of: profiles.needsPicker) { _, _ in refreshRecentSearches() }
@@ -287,6 +293,15 @@ private struct TVSearchContent: View {
         let owner = recentSearches.viewer, term = query
         return VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Text("People").sectionTitleStyle()
+            if let hint = personHint, let match = hint.current(for: query) {
+                NavigationLink {
+                    if let person = hint.current(for: query), person.id == match.id {
+                        PersonView(personID: person.id, name: person.name, profileURL: person.profileURL)
+                    }
+                } label: { Text("Did you mean \(match.name)?") }
+                .buttonStyle(ChipButtonStyle())
+                .accessibilityHint("Opens their filmography")
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     ForEach(people) { person in
@@ -426,6 +441,7 @@ private struct TVSearchContent: View {
         searchTask?.cancel()
         searchDebouncePending = false
         people = []
+        personHint = nil
         if !query.isEmpty { field.replace(with: "") }
     }
 }

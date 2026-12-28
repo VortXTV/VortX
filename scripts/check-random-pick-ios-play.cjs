@@ -138,7 +138,7 @@ function contract(text) {
   for (const name of ['play', 'playBest', 'playTrailerStream']) {
     const block = method(episode, name);
     before(block, 'if quickWatchScope == nil { cancelPendingAutoPick() }', 'let target = shownVideo', 'manual episode ' + name + ' retires auto before work');
-    if (name === 'play') need(/guard admitRandomPickPlayback\([^\n]+else \{ return \}\n\s+torBoxWait\?\.played\(\)\n\s+didTransferPlayback = true\n\s+presentation = \.player/.test(block), 'episode play: ticket settles only at atomic final handoff');
+    if (name === 'play') need(/guard stationRevision == LiveStationPrivacy\.shared\.revision,\n\s+admitRandomPickPlayback\([^\n]+else \{ return \}\n\s+torBoxWait\?\.played\(\)\n\s+didTransferPlayback = true\n\s+presentation = \.player/.test(block), 'episode play: ticket settles only at atomic final handoff');
     if (name === 'playBest') need(/guard admitRandomPickPlayback\([^\n]+else \{ return \}\n\s+didTransferPlayback = true\n\s+presentation = \.player/.test(block), 'episode playBest: atomic final handoff');
     if (name !== 'playTrailerStream') need(block.includes('playbackQueueToken: playbackQueueToken'), 'episode ' + name + ': source/quality selection retains queue token');
   }

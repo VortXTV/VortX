@@ -429,12 +429,123 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     var previewMPAA, previewMPAARating, previewRated: PreviewFact<String>?
     var previewMaturityRating, previewMaturity, previewParentalRating: PreviewFact<String>?
     var previewRestricted, previewIsRestricted, previewBlocked, previewIsReleased: PreviewFact<Bool>?
+    var ageRestricted, isAgeRestricted, age_restricted, is_age_restricted: PreviewFact<Bool>?
+    var excludesTitleSearch: Bool {
+        if behaviorHints?.excludesTitleSearch == true { return true }
+        let flags = [ageRestricted, isAgeRestricted, age_restricted, is_age_restricted, previewSnakeIsScheduled]
+        if flags.contains(where: { $0 != nil && $0?.value != false }) { return true }
+        return (links ?? []).contains { link in
+            guard link.category.utf8.count <= 64 else { return true }
+            let key = link.category.lowercased().filter(\.isLetter)
+            guard key == "agerestricted" || key == "isagerestricted" else { return false }
+            return link.name.utf8.count > 5 || link.name.lowercased() != "false"
+        }
+    }
     var previewScheduled, previewIsScheduled, previewSnakeIsScheduled, previewUpcoming, previewUnreleased: PreviewFact<Bool>?
     var previewAliasID: PreviewFact<String>?
-    struct StationVideo: Decodable, Sendable { let id: String }
+    struct StationVideo: Decodable, Sendable {
+        let id: String
+        var season, episode: Int?
+        var conflictingNumbers = false
+        private enum Key: CodingKey { case id, season, seasonNumber, season_number, episode, episodeNumber, episode_number }
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Key.self)
+            id = try fields.decode(String.self, forKey: .id)
+            // Retain the ID for station lock checks even when labels are withheld.
+            if CoreLink.permitsSearchHint(decoder) {
+                func claims(_ keys: [Key]) -> Set<Int> {
+                    Set(keys.compactMap { try? fields.decode(CatalogFact.self, forKey: $0).searchNumber })
+                }
+                let seasons = claims([.season, .seasonNumber, .season_number])
+                let episodes = claims([.episode, .episodeNumber, .episode_number])
+                conflictingNumbers = seasons.count > 1 || episodes.count > 1
+                if !conflictingNumbers { season = seasons.first; episode = episodes.first }
+            }
+        }
+    }
     var stationVideos: PreviewFact<[StationVideo]>?
     // Assigned only by the catalogue publisher. Provider data cannot claim another installation.
     var listingProvider: String?
+    var listingCatalog: String?
+
+    /// Optional display hints, never launch IDs. Accept both plain names and labelled rows.
+    /// Cap each field during decoding and ignore malformed entries without dropping the card.
+    struct SearchNames: Decodable, Sendable {
+        let values: [String]
+        private struct Field: CodingKey {
+            let stringValue: String
+            var intValue: Int? { nil }
+            init(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { return nil }
+        }
+        init(from decoder: Decoder) {
+            func read(_ row: Decoder) -> String? {
+                if let value = try? row.singleValueContainer().decode(String.self) { return value }
+                let accepted = ["title", "name", "iso_3166_1", "iso_639_1", "region", "country", "language", "type"]
+                guard let fields = try? row.container(keyedBy: Field.self),
+                      fields.allKeys.allSatisfy({ accepted.contains($0.stringValue) }) else { return nil }
+                for key in ["title", "name", "iso_3166_1"] {
+                    if let value = try? fields.decode(String.self, forKey: Field(stringValue: key)) { return value }
+                }
+                return nil
+            }
+            var names: [String] = []
+            if var list = try? decoder.unkeyedContainer() {
+                while list.currentIndex < 16, !list.isAtEnd, let item = try? list.superDecoder() {
+                    if let value = read(item), value.utf8.count <= 192 { names.append(value) }
+                }
+            } else if let value = read(decoder), value.utf8.count <= 192 { names.append(value) }
+            values = names
+        }
+    }
+    var aliases, alternateTitles, alternativeTitles, alternateNames, aka, transliterations: SearchNames?
+    var originalTitle, originalName, snakeOriginalTitle, snakeOriginalName: SearchNames?
+    var region, country, countries, originCountry, snakeOriginCountry: SearchNames?
+    struct SearchEdition: Decodable, Sendable {
+        let value: String?
+        let identities: [String]
+        private enum Key: CodingKey {
+            case id, title, name, label, editionId, editionID, edition_id, cutId, cutID, cut_id, versionId, versionID, version_id
+        }
+        init(from decoder: Decoder) {
+            if let fields = try? decoder.container(keyedBy: Key.self) {
+                guard CoreLink.permitsSearchHint(decoder) else { value = nil; identities = []; return }
+                let keys: [Key] = [.id, .editionId, .editionID, .edition_id, .cutId, .cutID, .cut_id, .versionId, .versionID, .version_id]
+                identities = keys.compactMap { try? fields.decode(CatalogFact.self, forKey: $0).value }
+                value = [Key.name, .title, .label].compactMap { try? fields.decode(CatalogFact.self, forKey: $0).value }.first
+            } else {
+                value = CatalogFact(from: decoder).value
+                identities = []
+            }
+        }
+    }
+    var season, seasonNumber, editionId, editionID, snakeEditionId, cutId, cutID, snakeCutId: CatalogFact?
+    var edition, cut, editionName, cutName, version, variant: SearchEdition?
+    var versionId, versionID, snakeVersionId, snakeSeasonNumber: CatalogFact?
+    var searchDefaultVideoId, searchFeaturedVideoId: PreviewFact<String>?
+    struct SearchSeasons: Decodable, Sendable {
+        let numbers: [String]
+        private enum Key: String, CodingKey { case season, number, seasonNumber, snake = "season_number" }
+        init(from decoder: Decoder) {
+            var values: [String] = []
+            if var rows = try? decoder.unkeyedContainer() {
+                while rows.currentIndex < 512, !rows.isAtEnd, let row = try? rows.superDecoder() {
+                    if let fields = try? row.container(keyedBy: Key.self) {
+                        guard CoreLink.permitsSearchHint(row) else { continue }
+                        let keys = [Key.season, .number, .seasonNumber, .snake].filter(fields.contains)
+                        let facts = keys.compactMap { try? fields.decode(CatalogFact.self, forKey: $0).value }
+                        if facts.count == keys.count, let value = facts.first, facts.allSatisfy({ $0 == value }) {
+                            values.append(value)
+                        }
+                    } else if let value = CatalogFact(from: row).value {
+                        values.append(value)
+                    }
+                }
+            }
+            numbers = values
+        }
+    }
+    var seasons: SearchSeasons?
     var previewGeoBlocked, previewHiddenRecommendations, previewSnakeSchedule: PreviewFact<Bool>?
     var previewYear, previewReleaseYear: ReleaseYear?
     var previewReleaseDate, previewFirstAirDate: ReleaseStamp?
@@ -601,6 +712,10 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     // with a nil value, so a second, conflicting spelling cannot silently win.
     struct CatalogFact: Decodable, Sendable {
         let value: String?
+        var searchNumber: Int? {
+            guard let value, value.utf8.count <= 4, value.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            return Int(value)
+        }
         init(from decoder: Decoder) {
             let input = try? decoder.singleValueContainer()
             if let raw = try? input?.decode(String.self) {
@@ -626,6 +741,17 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
         let certificates: [PreviewFact<String>]
         let releaseStamps: [ReleaseStamp]
         let years: [ReleaseYear]
+        let edition, cut, editionName, cutName, version, variant: SearchEdition?
+        let editionIDs, cutIDs, versionIDs: [String]
+        let seasonNumbers: [Int]
+        let excludesTitleSearch: Bool
+        private enum SearchKey: String, CodingKey {
+            case edition, cut, editionId, editionID, cutId, cutID
+            case editionName, cutName, version, variant, versionId, versionID, snakeVersion = "version_id"
+            case season, seasonNumber, snakeSeason = "season_number"
+            case ageRestricted, isAgeRestricted, age_restricted, is_age_restricted
+            case snakeEdition = "edition_id", snakeCut = "cut_id"
+        }
         let defaultVideoId, featuredVideoId: String?
         let allowedRegions, availableRegions, blockedRegions: PreviewFact<[String]>?
         private enum CodingKeys: String, CodingKey, CaseIterable {
@@ -660,6 +786,28 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
                 try? hints?.decode(ReleaseStamp.self, forKey: $0)
             }
             years = [CodingKeys.year, .releaseYear].compactMap { try? hints?.decode(ReleaseYear.self, forKey: $0) }
+            let fields = try? decoder.container(keyedBy: SearchKey.self)
+            excludesTitleSearch = [SearchKey.ageRestricted, .isAgeRestricted, .age_restricted, .is_age_restricted].contains { key in
+                fields?.contains(key) == true && (try? fields?.decode(Bool.self, forKey: key)) != false
+            }
+            edition = try? fields?.decode(SearchEdition.self, forKey: .edition)
+            cut = try? fields?.decode(SearchEdition.self, forKey: .cut)
+            editionName = try? fields?.decode(SearchEdition.self, forKey: .editionName)
+            cutName = try? fields?.decode(SearchEdition.self, forKey: .cutName)
+            version = try? fields?.decode(SearchEdition.self, forKey: .version)
+            variant = try? fields?.decode(SearchEdition.self, forKey: .variant)
+            versionIDs = [SearchKey.versionId, .versionID, .snakeVersion].compactMap {
+                try? fields?.decode(CatalogFact.self, forKey: $0).value
+            }
+            seasonNumbers = [SearchKey.season, .seasonNumber, .snakeSeason].compactMap {
+                try? fields?.decode(CatalogFact.self, forKey: $0).searchNumber
+            }
+            editionIDs = [SearchKey.editionId, .editionID, .snakeEdition].compactMap {
+                try? fields?.decode(CatalogFact.self, forKey: $0).value
+            }
+            cutIDs = [SearchKey.cutId, .cutID, .snakeCut].compactMap {
+                try? fields?.decode(CatalogFact.self, forKey: $0).value
+            }
             defaultVideoId = try? hints?.decode(String.self, forKey: .defaultVideoId)
             featuredVideoId = try? hints?.decode(String.self, forKey: .featuredVideoId)
             futureOnly = (try? hints?.decode(Bool.self, forKey: .upcoming)) == true
@@ -723,7 +871,8 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
                 if let raw = try? row.singleValueContainer().decode(String.self) {
                     return CoreMetaItem.Credit.text(raw)
                 }
-                guard CoreLink.acting(row), let fields = try? row.container(keyedBy: Key.self) else { return nil }
+                guard CoreLink.permitsSearchHint(row), CoreLink.acting(row),
+                      let fields = try? row.container(keyedBy: Key.self) else { return nil }
                 return CoreMetaItem.Credit.text(try? fields.decode(String.self, forKey: .name))
             }
             guard var list = try? decoder.unkeyedContainer() else {
@@ -748,6 +897,14 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
         case active_cons, activeConnections, active_connections, activeStreams, active_streams, user_info, userInfo
         case canPlay, allowPlayback, canRecord, recordingAllowed, allowTimeShift, allowTimeshift, noRecord, noRecording, rights, permissions
         case castRows = "cast", actors, actor
+        case aliases, alternateTitles, alternativeTitles, alternateNames, aka, transliterations, originalTitle, originalName
+        case snakeOriginalTitle = "original_title", snakeOriginalName = "original_name"
+        case region, country, countries, originCountry, snakeOriginCountry = "origin_country"
+        case season, seasons, seasonNumber, edition, cut, editionId, editionID, cutId, cutID
+        case snakeEditionId = "edition_id", snakeCutId = "cut_id"
+        case editionName, cutName, version, variant, versionId, versionID, snakeVersionId = "version_id"
+        case snakeSeasonNumber = "season_number"
+        case searchDefaultVideoId = "defaultVideoId", searchFeaturedVideoId = "featuredVideoId"
         case voteCount, votes, imdbVotes, status, seriesStatus, releaseStage
         case snakeLiveFlag = "is_live"
         case snakeIMDbVotes = "imdb_votes"
@@ -772,6 +929,7 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
         case previewMPAARating = "mpaaRating", previewRated = "rated"
         case previewMaturityRating = "maturityRating", previewMaturity = "maturity", previewParentalRating = "parentalRating"
         case previewRestricted = "restricted", previewIsRestricted = "isRestricted", previewBlocked = "blocked"
+        case ageRestricted, isAgeRestricted, age_restricted, is_age_restricted
         case previewIsReleased = "isReleased", previewScheduled = "scheduled", previewIsScheduled = "isScheduled"
         case previewSnakeIsScheduled = "is_scheduled"
         case previewUpcoming = "upcoming", previewUnreleased = "unreleased"
@@ -1471,12 +1629,22 @@ struct CoreMetaItem: Decodable, Sendable {
     }
     var scheduleDisabled: Bool { hasScheduledVideos?.value == false || behaviorHints?.hasScheduledVideos == false }
     private let castRows, actors, actor, director, directorRows, writer, writerRows: CreditRows?
+    let showDetailCredits: Bool
+    let episodeGuests: [String: [Credit]]
+    let originalDetailLogo: String?
+    struct BoxOffice: Equatable, Sendable {
+        let currency: String
+        let budget: Int?
+        let revenue: Int?
+    }
+    let boxOffice: BoxOffice?
 
     private enum CodingKeys: String, CodingKey {
         case id, type, name, poster, background, logo, description, releaseInfo, runtime
         case links, videos, trailerStreams, behaviorHints, hasScheduledVideos, actors, actor, director, writer, contentAdvisories
         case live, isLive, is_live, scheduled, isScheduled, is_scheduled, has_scheduled_videos
         case castRows = "cast", directorRows = "directors", writerRows = "writers"
+        case images, originalLanguage, original_language, budget, revenue, currency
     }
 
     // Preserve only the provider's decision for counts and dates. A partial or private
@@ -1495,7 +1663,6 @@ struct CoreMetaItem: Decodable, Sendable {
         releaseInfo = try row.decodeIfPresent(String.self, forKey: .releaseInfo)
         runtime = try row.decodeIfPresent(String.self, forKey: .runtime)
         links = try row.decodeIfPresent([CoreLink].self, forKey: .links)
-        videos = try row.decodeIfPresent([CoreVideo].self, forKey: .videos)
         contentAdvisories = try row.decodeIfPresent(CoreVideo.Advisories.self, forKey: .contentAdvisories)
         trailerStreams = try row.decodeIfPresent([CoreStream].self, forKey: .trailerStreams)
         behaviorHints = try row.decodeIfPresent(CoreMetaBehaviorHints.self, forKey: .behaviorHints)
@@ -1507,6 +1674,13 @@ struct CoreMetaItem: Decodable, Sendable {
         isScheduled = try row.decodeIfPresent(ScheduleFlag.self, forKey: .isScheduled)
         is_scheduled = try row.decodeIfPresent(ScheduleFlag.self, forKey: .is_scheduled)
         has_scheduled_videos = try row.decodeIfPresent(ScheduleFlag.self, forKey: .has_scheduled_videos)
+        let available = CoreLink.permitsSearchHint(decoder, detail: true) && CoreLink.permitsDetails(links)
+        showDetailCredits = available
+        var inventory = try row.decodeIfPresent([CoreVideo].self, forKey: .videos)
+        if !available, let indices = inventory?.indices {
+            for i in indices { inventory?[i].withholdPreview() }
+        }
+        videos = inventory
         castRows = try row.decodeIfPresent(CreditRows.self, forKey: .castRows)
         actors = try row.decodeIfPresent(CreditRows.self, forKey: .actors)
         actor = try row.decodeIfPresent(CreditRows.self, forKey: .actor)
@@ -1514,6 +1688,14 @@ struct CoreMetaItem: Decodable, Sendable {
         directorRows = try row.decodeIfPresent(CreditRows.self, forKey: .directorRows)
         writer = try row.decodeIfPresent(CreditRows.self, forKey: .writer)
         writerRows = try row.decodeIfPresent(CreditRows.self, forKey: .writerRows)
+        episodeGuests = showDetailCredits && type == "series" ? Self.guests(row) : [:]
+        originalDetailLogo = showDetailCredits ? Self.originalLogo(row) : nil
+        if showDetailCredits, type == "movie", let currency = try? row.decode(String.self, forKey: .currency),
+           Locale.commonISOCurrencyCodes.contains(currency) {
+            let budget = (try? row.decode(Int.self, forKey: .budget)).flatMap { $0 > 0 ? $0 : nil }
+            let revenue = (try? row.decode(Int.self, forKey: .revenue)).flatMap { $0 > 0 ? $0 : nil }
+            boxOffice = budget == nil && revenue == nil ? nil : .init(currency: currency, budget: budget, revenue: revenue)
+        } else { boxOffice = nil }
         permitsAirInventory = (try? CoreVideo.allowsAirInventory(decoder, titleID: id)) == true
     }
 
@@ -1527,7 +1709,9 @@ struct CoreMetaItem: Decodable, Sendable {
             && runtime == other.runtime && links == other.links && videos == other.videos
             && contentAdvisories == other.contentAdvisories && indicatesLive == other.indicatesLive
             && permitsAirInventory == other.permitsAirInventory
-            && castCredits == other.castCredits && directors == other.directors && writers == other.writers
+            && detailCastCredits == other.detailCastCredits && directors == other.directors && writers == other.writers
+            && showDetailCredits == other.showDetailCredits
+            && episodeGuests == other.episodeGuests && originalDetailLogo == other.originalDetailLogo && boxOffice == other.boxOffice
             && trailerStreams == other.trailerStreams
             && behaviorHints == other.behaviorHints && scheduleDisabled == other.scheduleDisabled
     }
@@ -1588,6 +1772,8 @@ struct CoreMetaItem: Decodable, Sendable {
     struct Credit: Equatable, Sendable {
         let name: String
         let character: String?
+        var additionalRoles: [String] = []
+        var roleNames: [String] { [character].compactMap { $0 } + additionalRoles }
 
         static func text(_ raw: String?) -> String? {
             guard let raw, raw.utf8.count <= 160 else { return nil }
@@ -1604,23 +1790,36 @@ struct CoreMetaItem: Decodable, Sendable {
             if let raw = try? decoder.singleValueContainer().decode(String.self) {
                 return text(raw).map { Credit(name: $0, character: nil) }
             }
-            guard let row = try? decoder.container(keyedBy: Key.self),
+            guard CoreLink.permitsSearchHint(decoder), let row = try? decoder.container(keyedBy: Key.self),
                   let name = text(try? row.decode(String.self, forKey: .name)) else { return nil }
             if cast, !CoreLink.acting(decoder) { return nil }
-            var character = text(try? row.decode(String.self, forKey: .character))
-                ?? text(try? row.decode(String.self, forKey: .role))
-            if character == nil, var roles = try? row.nestedUnkeyedContainer(forKey: .roles),
-               !roles.isAtEnd, let first = try? roles.nestedContainer(keyedBy: Key.self) {
-                character = text(try? first.decode(String.self, forKey: .character))
+            var labels: [String] = []
+            func add(_ value: String?) {
+                guard let label = text(value), !labels.contains(label) else { return }
+                labels.append(label)
             }
-            return Credit(name: name, character: character)
+            func readLabels(_ fields: KeyedDecodingContainer<Key>) {
+                add(try? fields.decode(String.self, forKey: .character))
+                add(try? fields.decode(String.self, forKey: .role))
+            }
+            readLabels(row)
+            if var roles = try? row.nestedUnkeyedContainer(forKey: .roles) {
+                while !roles.isAtEnd, roles.currentIndex < 64, let role = try? roles.superDecoder() {
+                    if let value = try? role.singleValueContainer().decode(String.self) {
+                        add(value)
+                    } else if CoreLink.permitsSearchHint(role), let fields = try? role.container(keyedBy: Key.self), CoreLink.acting(role) {
+                        readLabels(fields)
+                    }
+                }
+            }
+            return Credit(name: name, character: labels.first, additionalRoles: Array(labels.dropFirst()))
         }
     }
 
     private struct CreditRows: Decodable, Equatable, Sendable {
         let rows: [Credit]
         init(from decoder: Decoder) throws {
-            let cast = ["cast", "actors", "actor"].contains(decoder.codingPath.last?.stringValue ?? "")
+            let cast = ["cast", "actors", "actor", "guestStars", "guest_stars"].contains(decoder.codingPath.last?.stringValue ?? "")
             guard var list = try? decoder.unkeyedContainer() else {
                 rows = Credit.read(decoder, cast: cast).map { [$0] } ?? []
                 return
@@ -1633,12 +1832,69 @@ struct CoreMetaItem: Decodable, Sendable {
         }
     }
 
+    // A name is display text, not an identity. Keep separate source rows separate on Detail,
+    // even when the compact name list used elsewhere has already shown that spelling.
+    var detailCastCredits: [Credit] {
+        guard showDetailCredits else { return [] }
+        var people = [castRows, actors, actor].compactMap { $0 }.flatMap(\.rows)
+        for link in (links ?? []).prefix(256) where link.searchVisible && ["actor", "actors", "cast"].contains(link.category.lowercased()) {
+            if let name = Credit.text(link.name) { people.append(.init(name: name, character: link.character)) }
+        }
+        return people
+    }
+
+    /// Preserve only display text from the selected inventory. No add-on person ID, URL or photo
+    /// becomes a route. Only the independently validated season response can supply a person link.
+    private static func guests(_ row: KeyedDecodingContainer<CodingKeys>) -> [String: [Credit]] {
+        enum VideoKey: CodingKey { case id, guestStars, guest_stars, links }
+        guard var videos = try? row.nestedUnkeyedContainer(forKey: .videos) else { return [:] }
+        var result: [String: [Credit]] = [:]
+        while !videos.isAtEnd, let decoder = try? videos.superDecoder() {
+            guard CoreLink.permitsSearchHint(decoder, detail: true),
+                  let fields = try? decoder.container(keyedBy: VideoKey.self),
+                  fields.contains(.guestStars) || fields.contains(.guest_stars),
+                  CoreLink.permitsDetails(try? fields.decodeIfPresent([CoreLink].self, forKey: .links)),
+                  let id = try? fields.decode(String.self, forKey: .id), !id.isEmpty,
+                  let rows = try? fields.decode(CreditRows.self, forKey: fields.contains(.guestStars) ? .guestStars : .guest_stars),
+                  !rows.rows.isEmpty else { continue }
+            result[id] = rows.rows
+        }
+        return result
+    }
+
+    /// Only an explicit language match among distinct, provider-tagged logo files is an
+    /// original-language alternative. Never reinterpret a language-neutral image or a URL.
+    private static func originalLogo(_ row: KeyedDecodingContainer<CodingKeys>) -> String? {
+        enum ImageKey: CodingKey { case logos, iso_639_1, file_path }
+        let primary = try? row.decode(String.self, forKey: .original_language)
+        let alternate = try? row.decode(String.self, forKey: .originalLanguage)
+        guard let code = primary ?? alternate, !row.contains(.original_language) || primary == code,
+              !row.contains(.originalLanguage) || alternate == code,
+              code.range(of: #"^[a-z]{2}$"#, options: .regularExpression) != nil,
+              let group = try? row.superDecoder(forKey: .images), CoreLink.permitsSearchHint(group),
+              let images = try? group.container(keyedBy: ImageKey.self),
+              var logos = try? images.nestedUnkeyedContainer(forKey: .logos) else { return nil }
+        var original: String?
+        var alternatives: Set<String> = []
+        while !logos.isAtEnd, logos.currentIndex < 128, let decoder = try? logos.superDecoder() {
+            guard CoreLink.permitsSearchHint(decoder), let logo = try? decoder.container(keyedBy: ImageKey.self),
+                  let language = try? logo.decode(String.self, forKey: .iso_639_1),
+                  language.range(of: #"^[a-z]{2}$"#, options: .regularExpression) != nil,
+                  let path = try? logo.decode(String.self, forKey: .file_path),
+                  path.range(of: #"^/[A-Za-z0-9_-]{1,96}\.png\z"#, options: .regularExpression) != nil else { continue }
+            if language == code { original = original ?? path } else { alternatives.insert(path) }
+        }
+        guard let original, alternatives.contains(where: { $0 != original }) else { return nil }
+        return "https://image.tmdb.org/t/p/w500" + original
+    }
+
     var castCredits: [Credit] { credits([castRows, actors, actor], ["cast", "actors", "actor"]) }
     var cast: [String] { castCredits.map(\.name) }
     var directors: [String] { credits([director, directorRows], ["director", "directors"]).map(\.name) }
     var writers: [String] { credits([writer, writerRows], ["writer", "writers"]).map(\.name) }
 
     private func credits(_ fields: [CreditRows?], _ categories: Set<String>) -> [Credit] {
+        guard showDetailCredits else { return [] }
         var people: [Credit] = []
         var indices: [String: Int] = [:]
         func add(_ credit: Credit) {
@@ -1650,7 +1906,7 @@ struct CoreMetaItem: Decodable, Sendable {
             }
         }
         for field in fields { field?.rows.forEach(add) }
-        for link in (links ?? []).prefix(256) where categories.contains(link.category.lowercased()) {
+        for link in (links ?? []).prefix(256) where link.searchVisible && categories.contains(link.category.lowercased()) {
             guard let name = Credit.text(link.name) else { continue }
             add(Credit(name: name, character: link.character))
         }
@@ -1787,6 +2043,55 @@ struct CoreLink: Decodable, Equatable, Sendable {
         case title_id, series_id, library_id, meta_id, video_id, episode_id, parent_id, seasonNumber, episodeNumber, behaviorHints
     }
 
+    let searchVisible: Bool
+
+    /// Optional nested labels do not grant access independently of the enclosing title.
+    fileprivate static func permitsDetails(_ links: [CoreLink]?) -> Bool {
+        (links ?? []).allSatisfy { link in
+            switch link.category.lowercased().filter(\.isLetter) {
+            case "agerestricted", "isagerestricted", "adult", "isadult", "nsfw", "isnsfw", "hidden",
+                 "ishidden", "restricted", "isrestricted", "blocked", "sensitive", "explicit":
+                return link.name.lowercased() == "false"
+            case "agerating", "certification", "contentrating", "mpaa", "mpaarating", "rated",
+                 "maturityrating", "maturity", "parentalrating": return CoreLink.eligibleCertificate(link.name)
+            default: return true
+            }
+        }
+    }
+
+    static func eligibleCertificate(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= 40 else { return false }
+        let code = value.uppercased().filter { $0.isLetter || $0.isNumber }
+        return !code.isEmpty && !["NC17", "X", "XX", "XXX", "R18", "18", "18A", "X18", "TVX"].contains(code)
+    }
+
+    fileprivate static func permitsSearchHint(_ decoder: Decoder, detail: Bool = false, nested: Bool = false) -> Bool {
+        enum Policy: String, CodingKey {
+            case hidden, isHidden, is_hidden, dismissed, notInterested, hiddenFromRecommendations, removed
+            case adult, isAdult, is_adult, nsfw, isNSFW, sensitive, isSensitive, blocked, restricted, isRestricted
+            case ageRestricted, isAgeRestricted, age_restricted, is_age_restricted
+            case geoBlocked, regionBlocked, isPrivate, `private`, visible, available, regionAvailable, availableInRegion
+            case ageRating, certification, contentRating, allowedRegions, availableRegions, blockedRegions, behaviorHints
+            case spoiler, isSpoiler, explicit, isExplicit, mpaa, mpaaRating, rated, maturityRating, maturity, parentalRating
+            case behavior_hints, behaviourHints, behaviour_hints
+        }
+        guard let flags = try? decoder.container(keyedBy: Policy.self) else { return false }
+        return flags.allKeys.allSatisfy { key in
+            switch key {
+            case .available, .visible, .regionAvailable, .availableInRegion:
+                return (try? flags.decode(Bool.self, forKey: key)) == true
+            case .ageRating, .certification, .contentRating, .mpaa, .mpaaRating, .rated, .maturityRating, .maturity, .parentalRating:
+                guard detail, let value = try? flags.decode(String.self, forKey: key) else { return false }
+                return eligibleCertificate(value)
+            case .behaviorHints, .behavior_hints, .behaviourHints, .behaviour_hints:
+                guard detail, !nested, let hints = try? flags.superDecoder(forKey: key) else { return false }
+                return permitsSearchHint(hints, detail: true, nested: true)
+            case .allowedRegions, .availableRegions, .blockedRegions: return false
+            default: return (try? flags.decode(Bool.self, forKey: key)) == false
+            }
+        }
+    }
+
     /// A performer can also direct or write. Prefer an explicit acting job on this title
     /// over a biographical department, but never use a crew credit for a match.
     fileprivate static func acting(_ decoder: Decoder) -> Bool {
@@ -1815,6 +2120,7 @@ struct CoreLink: Decodable, Equatable, Sendable {
     }
 
     init(from decoder: Decoder) throws {
+        searchVisible = Self.permitsSearchHint(decoder)
         // Add-on links are untrusted: a malformed row must not erase all otherwise-valid links.
         guard let c = try? decoder.container(keyedBy: CodingKeys.self) else {
             name = ""
@@ -1843,10 +2149,25 @@ struct CoreLink: Decodable, Equatable, Sendable {
 
 struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
     let id: String
-    let title: String?
+    private(set) var title: String?
     let released: String?
-    let overview: String?
-    let thumbnail: String?
+    private(set) var overview: String?
+    private(set) var thumbnail: String?
+    private(set) var permitsDetailPreview = true
+    /// Work on a value copy so hiding fields cannot reset the provider's live or routing flags.
+    func preview(showTitle: Bool, showOverview: Bool, showArtwork: Bool) -> Self {
+        var copy = self
+        if !showTitle { copy.title = nil }
+        if !showOverview { copy.overview = nil }
+        if !showArtwork { copy.thumbnail = nil }
+        return copy
+    }
+
+    fileprivate mutating func withholdPreview() {
+        permitsDetailPreview = false
+        overview = nil
+        thumbnail = nil
+    }
     let season: Int?
     let episode: Int?
 
@@ -1884,7 +2205,7 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
     }
 
     private enum Field: String, CodingKey {
-        case id, title, released, overview, thumbnail, season, episode, type, behaviorHints, behavior_hints, contentAdvisories
+        case id, title, released, overview, thumbnail, season, episode, type, behaviorHints, behavior_hints, contentAdvisories, links
         case seasonNumber, season_number, episodeNumber, episode_number, showId, showID, show_id
         case metaId, seriesId, parentId, videoId, isReleased, isSpecial, special, isTrailer, partId, partNumber
         case is_released, is_special, is_scheduled, part_id, part_number, partID, isPart, is_part, trailer
@@ -1898,8 +2219,11 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
         id = try row.decode(String.self, forKey: .id)
         title = try row.decodeIfPresent(String.self, forKey: .title)
         released = try row.decodeIfPresent(String.self, forKey: .released)
-        overview = try row.decodeIfPresent(String.self, forKey: .overview)
-        thumbnail = try row.decodeIfPresent(String.self, forKey: .thumbnail)
+        let links = try? row.decodeIfPresent([CoreLink].self, forKey: .links)
+        let available = CoreLink.permitsSearchHint(decoder, detail: true) && CoreLink.permitsDetails(links)
+        permitsDetailPreview = available
+        overview = available ? try row.decodeIfPresent(String.self, forKey: .overview) : nil
+        thumbnail = available ? try row.decodeIfPresent(String.self, forKey: .thumbnail) : nil
         season = try row.decodeIfPresent(Int.self, forKey: .season)
         episode = try row.decodeIfPresent(Int.self, forKey: .episode)
         permitsAirInventory = (try? Self.allowsAirInventory(decoder)) == true

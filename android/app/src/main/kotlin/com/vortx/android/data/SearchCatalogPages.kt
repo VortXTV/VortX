@@ -14,6 +14,12 @@ internal data class SearchPageSnapshot(
     val items: List<MetaItem>,
     val loading: Boolean,
     val actions: List<SearchPageAction> = emptyList(),
+    val peopleAllowed: Boolean = true,
+)
+
+internal class SearchSavedTitles(
+    val items: List<MetaItem> = emptyList(),
+    val current: () -> Boolean = { false },
 )
 
 internal typealias SearchAdmission = (mount: Any, profile: String) -> Boolean
@@ -23,7 +29,8 @@ internal interface PagedCatalogSearch {
 }
 
 internal fun CatalogRepository.searchPagesForDisplay(
-    query: String, requests: Flow<SearchPageAction>, admits: SearchAdmission? = null,
+    query: String, requests: Flow<SearchPageAction>, hidden: Set<String> = emptySet(), admits: SearchAdmission? = null,
 ): Flow<SearchPageSnapshot> =
-    if (this is PagedCatalogSearch) searchPages(query, requests, admits)
+    if (this is com.vortx.android.engine.NativeCatalogRepository) searchVisiblePages(query, requests, hidden, admits)
+    else if (this is PagedCatalogSearch) searchPages(query, requests, admits)
     else searchUpdates(query).map { (items, loading) -> SearchPageSnapshot(items, loading) }

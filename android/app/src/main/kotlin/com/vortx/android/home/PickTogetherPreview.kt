@@ -56,7 +56,7 @@ data class GroupPreview internal constructor(
         internal fun fieldName(key: String) = key.trim().lowercase().replace(separators, "")
 
         private val denied = listOf(
-            "adult", "isAdult", "sensitive", "isSensitive", "explicit", "nsfw", "isNSFW", "hidden", "isHidden",
+            "ageRestricted", "isAgeRestricted", "adult", "isAdult", "sensitive", "isSensitive", "explicit", "nsfw", "isNSFW", "hidden", "isHidden",
             "live", "isLive", "hasScheduledVideos", "isScheduled", "scheduled", "regionBlocked", "geoBlocked", "blocked", "restricted",
             "private", "isPrivate", "dismissed", "unavailable", "watched", "watchlist", "inLibrary", "personalized",
             "isBlocked", "isRestricted", "isUnavailable", "isWatched", "isDismissed", "isExplicit", "isRegionBlocked",
@@ -202,7 +202,10 @@ data class GroupPreview internal constructor(
 internal fun MetaItem.withGroupEvidence(other: MetaItem): MetaItem {
     val combined = groupPreview?.let { first ->
         other.groupPreview?.takeIf { name == other.name && genres == other.genres }?.let(first::intersect)
-    }
+    } ?: if (groupPreview != null || other.groupPreview != null) {
+        // A conflicting merge is an explicit veto. A null preview denotes ordinary local content.
+        GroupPreview(null, null, sensitive = true)
+    } else null
     val live = liveEvidence || other.liveEvidence
     val aliases = if (other.liveAliases.isEmpty()) liveAliases else liveAliases + other.liveAliases
     return if (groupPreview == combined && liveEvidence == live && liveAliases == aliases) this

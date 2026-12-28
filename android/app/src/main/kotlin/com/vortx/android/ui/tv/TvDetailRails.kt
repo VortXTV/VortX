@@ -31,6 +31,7 @@ import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ratings.MdbListRatings
 import com.vortx.android.ratings.RatingsFormat
+import com.vortx.android.ui.details.RelatedPages
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 
@@ -160,25 +161,23 @@ fun TvSimilarRail(
             )
             Text(text = heading ?: "More Like This", style = VortXTheme.type.sectionTitle)
         }
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = TvDimens.edge),
-            horizontalArrangement = Arrangement.spacedBy(TvDimens.cardGap),
-        ) {
-            // No item key: TMDB ids are effectively unique here, but keying by a possibly-repeated id risks
-            // the duplicate-key crash the grid screens guard against, and this list is static per title.
-            items(titles) { item ->
-                TvPosterCard(item = item, onClick = { onOpen(item) }, onFocused = {},
-                    onNotInterested = onNotInterested?.let { hide -> { hide(item) } })
+        RelatedPages(titles, tv = true, Modifier.padding(horizontal = TvDimens.edge)) { rows ->
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = TvDimens.edge),
+                horizontalArrangement = Arrangement.spacedBy(TvDimens.cardGap),
+            ) {
+                // No item key: TMDB ids are effectively unique here, but keying by a possibly-repeated id risks
+                // the duplicate-key crash the grid screens guard against, and this list is static per title.
+                items(rows) { item ->
+                    TvPosterCard(item = item, onClick = { onOpen(item) }, onFocused = {},
+                        onNotInterested = onNotInterested?.let { hide -> { hide(item) } })
+                }
             }
         }
     }
 }
 
-/// DET financials fact line (MOVIES ONLY): the movie's budget + box office as one compact tertiary line just
-/// beneath the ratings strip, gated on the "Show budget & box office" setting. The caller passes the already
-/// formatted [FinancialsClient.financialsText] string ("Budget $200M  ·  Box Office $1.4B  ·  Profit 7.0x").
-/// The couch analogue of the phone `DetailFactLine` and the mirror of Apple `DetailView.swift`'s
-/// `financialsRow`.
+/** Reported budget and box-office amounts, each labelled with its currency. */
 @Composable
 fun TvFinancialsLine(text: String, modifier: Modifier = Modifier) {
     Text(

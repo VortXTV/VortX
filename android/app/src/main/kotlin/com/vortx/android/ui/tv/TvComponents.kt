@@ -121,17 +121,20 @@ fun TvPosterCard(
     onRemoveFromContinueWatching: (() -> Unit)? = null,
     showTraktHistory: Boolean = false,
     homeCatalog: Catalog? = null,
+    rowLandscape: Boolean? = null,
     onNotInterested: (() -> Unit)? = null,
 ) {
     val watch = LocalHomeWatch.current
     val releaseDay = LocalHomeReleaseDay.current
     val edits = LocalHomeRecommendations.current?.takeIf { homeCatalog?.isRecommendationRow() == true }
     val colors = VortXTheme.colors
-    val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
+    val profileStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
+    val posterStyle = if (rowLandscape == null) profileStyle else profileStyle.copy(landscape = rowLandscape)
     val layout = TvPosterLayoutPolicy.layout(posterStyle)
     val cardShape = if (layout.cornerRadius == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerRadius)
     val appContext = LocalContext.current.applicationContext
     var focused by remember { mutableStateOf(false) }
+    val edition = com.vortx.android.ui.search.searchEditionLine(item)
     val cardMenu = if (menu == PosterCardMenu.NONE && canOfferCardTrailer(item)) PosterCardMenu.TRAILER_ONLY else menu
     var menuOpen by remember(item, releaseDay) { mutableStateOf(false) }
     Column(
@@ -160,7 +163,7 @@ fun TvPosterCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(layout.aspectRatio)
-                .semantics { contentDescription = item.name }
+                .semantics { contentDescription = if (edition == null) item.name else "${item.name}, $edition" }
                 .onFocusChanged {
                     focused = it.isFocused
                     if (it.isFocused) onFocused()
@@ -228,7 +231,7 @@ fun TvPosterCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 8.dp),
             )
-            val subtitle = item.caption ?: listOfNotNull(item.year, item.type.label).joinToString(" · ")
+            val subtitle = edition ?: item.caption ?: listOfNotNull(item.year, item.type.label).joinToString(" · ")
             if (subtitle.isNotBlank()) {
                 Text(
                     text = subtitle,

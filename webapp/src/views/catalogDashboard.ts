@@ -1,5 +1,12 @@
 import { escapeHtml } from "../lib/dom";
-import { importLimit, type HomeLayout, type LayoutPreview } from "../lib/homeLayout";
+import { importLimit, type HomeLayout, type LayoutPreview, type RowStyle } from "../lib/homeLayout";
+
+const orders = { provider: "Provider order", latest: "Latest first", earliest: "Earliest first" };
+const shapes = { default: "Profile default", portrait: "Portrait", landscape: "Landscape" };
+
+export function styleSummary(style: RowStyle | undefined, wide: boolean) {
+  return orders[style?.order ?? "provider"] + " · " + shapes[style?.artwork ?? (wide ? "landscape" : "portrait")];
+}
 
 export function dashboardShell(): string {
   return `<section class="catalog-dashboard" id="catalog-dashboard" aria-labelledby="catalog-heading" hidden>
@@ -10,6 +17,12 @@ export function dashboardShell(): string {
       <button class="board-unhide" type="button" id="catalog-reset">Reset layout</button>
       <button class="board-unhide" type="button" id="catalog-done">Done</button>
     </header>
+    <section id="catalog-presentation" class="layout-preview" aria-labelledby="catalog-presentation-label" hidden>
+      <h3 id="catalog-presentation-label">Movies and series</h3>
+      <button type="button" id="catalog-repeats" class="board-unhide" aria-pressed="false" aria-describedby="catalog-repeat-help">Hide repeats</button>
+      <p id="catalog-repeat-help">Keep each title in its first visible catalogue. Closed folders and titles waiting for Load more don’t count.</p>
+      <p>Choose order and artwork on each row below. Release order uses loaded titles and puts unknown dates last. Profile default follows your poster orientation in Appearance.</p>
+    </section>
     <section id="home-watch-options" class="layout-preview" aria-labelledby="home-watch-label" hidden>
       <h3 id="home-watch-label">Watched on Home</h3>
       <div class="layout-line" role="group" aria-labelledby="home-watch-label" aria-describedby="home-watch-help">
@@ -144,6 +157,7 @@ interface Entry {
   source: string;
   group?: number;
   folder?: boolean;
+  presentation?: boolean;
   genre?: { expanded: boolean; options?: string[]; selected?: string };
   first: boolean;
   last: boolean;
@@ -158,6 +172,11 @@ export function layoutEntry(saved: HomeLayout, entry: Entry, choosing: boolean):
   const button = (action: string, label: string, extra = "") =>
     `<button type="button" class="board-unhide" id="${id(action)}" ${extra}>${label}</button>`;
   const input = escapeHtml(folder ? name : saved.names[key] ?? "");
+  const style = saved.rowStyles?.[key];
+  const choices = (title: string, labels: Record<string, string>, selected: string) =>
+    `<div class="layout-line catalog-choices" role="group" aria-label="${title} for ${escapeHtml(name)}">
+      <span>${title}</span>${Object.entries(labels).map(([action, label]) =>
+        button(action, label, `aria-pressed="${action === selected}"`)).join("")}</div>`;
   return `<section class="layout-entry${group !== undefined ? " layout-member" : ""}" aria-labelledby="${id("label")}">
     <div class="layout-line">
       <div class="layout-caption"><h3 id="${id("label")}">${escapeHtml(name)}</h3>
@@ -186,6 +205,10 @@ export function layoutEntry(saved: HomeLayout, entry: Entry, choosing: boolean):
       ${saved.folders.map((target, i) => i === group ? "" :
         `<button type="button" class="board-unhide" id="catalog-into-${i}">${escapeHtml(target.name)}</button>`).join("")}
       ${button("cancel", "Cancel")}
+    </div>` : ""}
+    ${entry.presentation ? `<div class="layout-line catalog-style">
+      ${choices("Order", orders, style?.order ?? "provider")}
+      ${choices("Artwork", shapes, style?.artwork ?? "default")}
     </div>` : ""}
     <div class="layout-line layout-rename">
       <input class="search-input" id="${id("name")}" maxlength="60" autocomplete="off" value="${input}"

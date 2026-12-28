@@ -190,17 +190,6 @@ struct FailedEpisodeSourcePage: View {
 /// Keep its actual inventory and identity intact, including the provider's vetoes.
 private extension CoreVideo {
     init(episodeSource video: CoreVideo, visibility: EpisodeEndPreferences) {
-        id = video.id
-        season = video.season
-        episode = video.episode
-        released = video.released
-        labelScope = video.labelScope
-        advisoryScope = video.advisoryScope
-        shuffleVeto = video.shuffleVeto
-        permitsAirInventory = video.permitsAirInventory
-        contentAdvisories = video.contentAdvisories
-        title = visibility.title ? video.title : nil
-        overview = visibility.overview ? video.overview : nil
-        thumbnail = visibility.artwork ? video.thumbnail : nil
+        self = video.preview(showTitle: visibility.title, showOverview: visibility.overview, showArtwork: visibility.artwork)
     }
 }

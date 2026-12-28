@@ -8,6 +8,10 @@ import { catalogLayoutDigest } from "./nativeSyncProjection";
 import { readStrictJson, type JsonValue } from "./themeJson";
 
 export interface HomeFolder { id: string; name: string; rows: string[] }
+export interface RowStyle {
+  order?: "latest" | "earliest";
+  artwork?: "landscape" | "portrait";
+}
 export interface HomeLayout {
   order: string[];
   names: Record<string, string>;
@@ -15,6 +19,8 @@ export interface HomeLayout {
   pinned: string[];
   hidden: string[];
   genres?: Record<string, string>;
+  rowStyles?: Record<string, RowStyle>;
+  hideRepeats?: boolean;
 }
 
 export const blankLayout = (): HomeLayout => ({ order: [], names: {}, folders: [], pinned: [], hidden: [] });
@@ -50,7 +56,16 @@ export function readLayout(raw: string | null): HomeLayout | null {
   const genres = value.genres;
   if (genres !== undefined && (!genres || typeof genres !== "object" || Array.isArray(genres) ||
       Object.keys(genres).length > 512 || !Object.entries(genres).every(([id, genre]) => rowID(id) && layoutName(genre)))) return null;
-  if (Object.keys(value).length !== (genres ? 6 : 5) || !Array.isArray(value.folders) || value.folders.length > 128) return null;
+  const styles = value.rowStyles;
+  if (styles !== undefined && (!styles || typeof styles !== "object" || Array.isArray(styles) ||
+      Object.keys(styles).length > 512 || !Object.entries(styles).every(([id, style]) =>
+        rowID(id) && style && typeof style === "object" && !Array.isArray(style) &&
+        Object.keys(style).every(key => key === "order" || key === "artwork") &&
+        (style.order === "latest" || style.order === "earliest" || style.order === undefined) &&
+        (style.artwork === "portrait" || style.artwork === "landscape" || style.artwork === undefined)))) return null;
+  if (value.hideRepeats !== undefined && typeof value.hideRepeats !== "boolean") return null;
+  const fields = 5 + Number(!!genres) + Number(!!styles) + Number(value.hideRepeats !== undefined);
+  if (Object.keys(value).length !== fields || !Array.isArray(value.folders) || value.folders.length > 128) return null;
   const ids = new Set<string>(), rows = new Set<string>();
   for (const folder of value.folders) {
     if (!folder || Object.keys(folder).length !== 3 || !layoutName(folder.name) ||

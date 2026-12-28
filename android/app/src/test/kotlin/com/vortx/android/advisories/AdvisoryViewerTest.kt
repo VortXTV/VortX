@@ -7,6 +7,8 @@ import com.vortx.android.player.PlaybackStartupEvidence
 import com.vortx.android.player.canObserveLocalBuffering
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.preshow.PreshowSettings
+import com.vortx.android.ui.details.DetailPreferences
+import com.vortx.android.ui.details.DetailSection
 import java.io.File
 import java.lang.reflect.Proxy
 import org.junit.Assert.*
@@ -131,6 +133,45 @@ class AdvisoryViewerTest {
         assertNotEquals(advisorySlot("account", 1, "viewer", "first"),
             advisorySlot("account", 1, "viewer", "second"))
         assertNull(advisorySlot("account", 1, "viewer", ""))
+    }
+
+    @Test fun tvDefaultsSaveAgainstTheSameOwnerAndReloadInAnotherLayout() {
+        val file = preferences()
+        val viewer = AdvisoryViewer("one", advisorySlot("account", 1, "one", "link")!!, file,
+            { action -> action() }) { true }
+        val tv = requireNotNull(viewer.detailOptions(tv = true))
+        assertEquals(DetailSection.EPISODES, tv.sections[1])
+        val next = tv.move(DetailSection.CAST, -1)
+        assertTrue(viewer.saveDetailOptions(tv, next, tv = true) { true })
+        assertEquals(next, viewer.detailOptions())
+    }
+
+    @Test fun detailOptionsStayWithOneViewerAndRejectStaleEdits() {
+        val file = preferences()
+        var current = true
+        var admitted = true
+        fun viewer(id: String = "one", generation: Long = 1L, binding: String = "link") =
+            AdvisoryViewer(id, advisorySlot("account", generation, id, binding)!!, file,
+                { action -> admitted && action() }) { current }
+        val original = DetailPreferences()
+        val changed = original.copy(hideText = true, originalArt = true).move(DetailSection.CAST, -1)
+        val first = viewer()
+        assertEquals(original, first.detailOptions())
+        assertFalse(first.saveDetailOptions(original, changed) { false })
+        assertTrue(first.saveDetailOptions(original, changed) { true })
+        assertFalse(first.saveDetailOptions(original, original) { true })
+        assertEquals(changed, viewer().detailOptions())
+        assertEquals(original, viewer("two").detailOptions())
+        assertEquals(original, viewer(binding = "relinked").detailOptions())
+        assertEquals(original, viewer(generation = 2).detailOptions())
+        assertEquals(PreshowSettings(), first.preshow())
+        assertTrue(saved.keys.single().startsWith(advisoryPrefix("account", "one")))
+        assertEquals(changed.encode(), saved.values.single())
+        admitted = false
+        assertFalse(first.saveDetailOptions(changed, original) { true })
+        current = false
+        assertNull(first.detailOptions())
+        assertEquals(1, commits)
     }
 
     private fun preferences(): SharedPreferences {

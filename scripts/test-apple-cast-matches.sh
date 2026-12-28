@@ -10,6 +10,8 @@ s=app/SourcesShared
 {
     echo 'import Foundation'
     echo 'import Combine'
+    echo 'import CoreFoundation'
+    sed -n '/^struct LocalizedMeta:/,/^}/p' "$s/LocalizedMetadata.swift"
     sed -n '/^enum CatalogueAdmission {/,/^}$/p' "$s/PickTogether.swift"
     sed -n '/^indirect enum VortxJSON:/,/^}$/p' "$s/VortxResourceBridge.swift"
     sed -n '/^struct CoreMeta:/,/^}$/p; /^struct CoreLink:/,/^}$/p; /^struct CoreBoardRow:/,/^}$/p' "$s/CoreModels.swift"

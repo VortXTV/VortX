@@ -113,7 +113,7 @@ class TvDetailInitialFocusTest {
             source.contains("val saveModifier = if (hasTrailer) Modifier else Modifier.focusRequester(secondaryFocus)") &&
             source.contains("modifier = trailerModifier") &&
             source.contains("modifier = saveModifier") &&
-            source.contains("LaunchedEffect(detail.id, watchEnabled)") &&
+            source.contains("LaunchedEffect(detail.id, watchEnabled, selectedEpisodeId)") &&
             source.contains("initialFocus.next(watchEnabled)")
 
     private fun readSource(): String {

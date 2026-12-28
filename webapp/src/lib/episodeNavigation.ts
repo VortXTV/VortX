@@ -16,7 +16,7 @@ export interface EpisodeNavigation {
 /** Project the already admitted, naturally ordered list. Never inspect covered text, art or scores.
  *  The drawer normally spans seasons. A search there uses the season the viewer is browsing. */
 export function episodePage(videos: readonly Video[], season: number, nav: EpisodeNavigation,
-  readable: (v: Video) => boolean, drawer = false, watched?: ReadonlySet<string>, anchor?: Video) {
+  readable: (v: Video) => boolean, drawer = false, watched?: ReadonlySet<string>, anchor?: Video, hideSynopsis = false) {
   const query = normalizeSourceSearch(nav.query.slice(0, QUERY_LIMIT)).trim();
   const address = /^(?:s(\d+)\s*e(\d+)|(\d+)\s*x\s*(\d+))$/.exec(query);
   const number = /^#?(\d+)$/.exec(query)?.[1];
@@ -30,7 +30,7 @@ export function episodePage(videos: readonly Video[], season: number, nav: Episo
     if (!query || exact !== undefined && v.episode === exact) return true;
     if (query.startsWith("#") && number) return false;
     if (number && String(v.episode ?? "").includes(number)) return true;
-    return readable(v) && [v.title, v.name, v.overview, v.description]
+    return readable(v) && (hideSynopsis ? [v.title, v.name] : [v.title, v.name, v.overview, v.description])
       .some(text => text && normalizeSourceSearch(text).includes(query));
   });
   if (nav.order === "descending") matches = [...matches].reverse();

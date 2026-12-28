@@ -39,7 +39,8 @@ func testCardArtworkIndependence() throws {
 
     let grid = ios.components(separatedBy: "struct PosterGrid: View {")[1]
         .components(separatedBy: "struct iOSGroupHeader")[0]
-    check(grid.contains("landscape: catalogPrefs.landscapeCards)"), "grid tracks follow the same orientation as the cards")
+    check(grid.contains("landscape: homeCatalogueShape.landscape(default: catalogPrefs.landscapeCards)") &&
+          grid.contains("homeCatalogueShape: homeCatalogueShape"), "grid tracks follow the same orientation as the cards")
     check(!grid.contains("hasTMDB"), "grid track sizing does not depend on a custom TMDB key")
 }
 

@@ -605,6 +605,55 @@ input:focus-visible {
   color: var(--muted-2);
 }
 
+/* Search refinements stay in the document flow for touch, keyboard and directional navigation. */
+#search-refine { margin-bottom: var(--space-md); min-height: 44px; }
+#search-refinements { color: var(--text); overflow-wrap: anywhere; }
+.search-local-bar { display: flex; align-items: end; flex-wrap: wrap; gap: var(--space-sm); }
+.search-local-bar:not(:empty), #search-refinements p, #search-hits { margin-bottom: var(--space-md); }
+.search-local-bar label { flex: 1 1 16rem; min-width: 0; max-width: 32rem; font-weight: 600; }
+#search-alternate {
+  display: block;
+  width: 100%;
+  margin-top: .35rem;
+  padding: .62rem .85rem;
+  font: 400 max(1rem, 16px) var(--font);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--muted-2);
+  border-radius: var(--radius-chip);
+}
+#search-refinements .chip, #search-alternate { min-height: 44px; min-width: 44px; max-width: 100%; white-space: normal; }
+#search-options [aria-pressed="true"] { text-decoration: underline; text-underline-offset: .2em; }
+#search-hits {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr));
+  gap: var(--space-sm);
+}
+#search-hits button {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  gap: .4rem;
+  align-content: start;
+  padding: var(--space-md);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-card);
+  font: inherit;
+  line-height: 1.4;
+  text-align: start;
+  color: var(--text);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+#search-hits button:hover { border-color: var(--accent-bright); }
+#search-hits span { font-size: .94rem; }
+#search-refine:focus-visible, #search-refinements :focus-visible { outline: 3px solid var(--accent-bright); outline-offset: 3px; }
+@media (prefers-reduced-motion: reduce) {
+  #search-refine, #search-refinements .chip { transition: none; transform: none; }
+}
+
 /* ---- Search typeahead (as-you-type suggestions: recents + quick title jumps) ---- */
 .search-bar {
   position: relative;
@@ -896,6 +945,74 @@ input:focus-visible {
 }
 .credit-names {
   color: var(--muted);
+}
+
+/* Detail reading and section controls share the in-page focus order, including TV. */
+.detail-synopsis, .detail-tools, .detail-money, .detail .credits {
+  max-width: min(100%, 760px);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.detail-synopsis .desc { white-space: pre-line; }
+.detail-synopsis .desc + button { margin-top: .65rem; }
+[data-detail-reader] { max-height: 48vh; overflow: auto; padding: .3rem; overscroll-behavior: contain; }
+.detail-tools button, .detail-synopsis button, .detail .credits button, .related-pager button {
+  min-height: 44px;
+  min-width: 44px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.detail-tools button:focus-visible, .detail-synopsis :focus-visible,
+.detail .credits button:focus-visible, .related-pager button:focus-visible {
+  outline: 3px solid var(--text);
+  outline-offset: 3px;
+}
+.detail-editor {
+  width: 100%;
+  display: grid;
+  gap: .85rem;
+  padding: clamp(.75rem, 2vw, 1.3rem);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--glass-rim);
+  border-radius: var(--radius-card);
+}
+.detail-editor > *, .detail-editor li > span { min-width: 0; }
+.detail-editor > button, .detail .credits > button { align-self: flex-start; justify-self: start; }
+.detail-editor > div, .detail-editor li, .detail-appearances, .related-pager, .detail-money {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .55rem;
+}
+.detail-editor li { padding: .4rem 0; border-top: 1px solid var(--hairline); }
+.detail-editor li > span { flex: 1 1 7rem; }
+.detail-editor ol, .detail-editor h3, .detail-money, .detail-money dd { margin: 0; padding: 0; }
+.detail-editor ol { list-style: none; }
+.detail-editor .chip[aria-pressed="true"] { text-decoration: underline; text-underline-offset: .2em; }
+.detail .credit-role { min-width: 6rem; padding-inline-end: .55rem; color: var(--muted); }
+.detail .credit-names { color: var(--text); line-height: 1.6; }
+.detail-person {
+  color: var(--text);
+  padding: .25rem;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: .25em;
+  text-decoration-color: var(--accent-bright);
+}
+.detail-person[aria-expanded="true"] { font-weight: 700; }
+.detail-appearances { padding: .65rem 0; }
+.detail-money { gap: .7rem 2rem; font-variant-numeric: tabular-nums; }
+.detail-money dt { color: var(--muted); font-size: .9rem; }
+.detail-money dd { color: var(--text); font-weight: 600; }
+.related-pager { max-width: 100%; }
+@media (prefers-reduced-motion: reduce) {
+  .detail-tools button, .detail-synopsis button, .detail .credits button, .related-pager button {
+    transition: none;
+    transform: none;
+  }
+  .tv [data-similar] .rail { scroll-behavior: auto; }
 }
 
 /* ---- Stream section ---- */

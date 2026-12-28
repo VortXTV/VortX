@@ -643,6 +643,7 @@ struct CinemaBoardCatalogTarget: Hashable {
     let rowID: String
     let title: String
     let engineIndex: Int
+    let viewer: UUID?
 }
 
 /// The full-grid counterpart to a Home add-on shelf. Paging delegates to the existing per-row engine action,
@@ -651,13 +652,17 @@ struct CinemaBoardCatalogBrowse: View {
     let target: CinemaBoardCatalogTarget
     @Binding var path: NavigationPath
     @EnvironmentObject private var core: CoreBridge
+    @ObservedObject private var home = HomeCatalogueStore.shared
+    @ObservedObject private var preferences = CatalogPreferences.shared
+    @State private var order = HomeCatalogueGridOrder()
 
     private var row: CoreBoardRow? {
-        core.boardRows.first(where: { $0.id == target.rowID })
+        guard home.owner?.id == target.viewer, home.layout.admitsCatalogue(target.rowID) else { return nil }
+        return core.boardRows.first(where: { $0.id == target.rowID && $0.engineIndex == target.engineIndex })
     }
 
-    private var items: [RailItem] {
-        (row?.items ?? []).map {
+    private func items(_ row: CoreBoardRow?, style: HomeCatalogueLayout.RowStyle) -> [RailItem] {
+        order.ranked(row?.items ?? [], by: style.ranking, region: preferences.homeCatalogueRegion).map {
             RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster, progress: 0,
                      background: $0.background, description: $0.description,
                      releaseInfo: $0.releaseInfo, imdbRating: $0.imdbRating, genres: $0.genres)
@@ -665,6 +670,9 @@ struct CinemaBoardCatalogBrowse: View {
     }
 
     var body: some View {
+        let row = row
+        let style = home.layout[style: HomeCatalogueLayout.catalogue(target.rowID)]
+        let items = items(row, style: style)
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Space.md) {
                 if items.isEmpty {
@@ -675,6 +683,11 @@ struct CinemaBoardCatalogBrowse: View {
                     PosterGrid(items: items, onTap: openDetails, onWatch: watch,
                                menu: .catalog, showWatchedBadges: true,
                                onReachEnd: { core.loadBoardRowNextPage(row) })
+                        .environment(\.homeCatalogueShape, style.shape)
+                    if style.ranking != .provider, core.canLoadHomeWatchPage(row) {
+                        Button("Load more") { core.loadBoardRowNextPage(row) }
+                            .buttonStyle(ChipButtonStyle())
+                    }
                 }
                 if let row, row.pageFailed {
                     Button("Retry") { core.loadBoardRowNextPage(row, retry: true) }

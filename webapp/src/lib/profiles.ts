@@ -648,7 +648,7 @@ export function updateProfileMeta(id: string, patch: { name?: string; avatar?: s
   );
 }
 
-const seriesDomains = { "series-mixes": "series-mix", "episode-choices": "episode-choices", "title-skips": "title-skips", offline: "offline" };
+const seriesDomains = { "detail-view": "detail-view", "series-mixes": "series-mix", "episode-choices": "episode-choices", "title-skips": "title-skips", offline: "offline" };
 type SeriesCollection = keyof typeof seriesDomains;
 const seriesPrefix = (collection: SeriesCollection, account?: string) => "vortx.web." + collection + ".v1." +
   canonicalJSONHashSync(account?.toLowerCase() ?? null, seriesDomains[collection] + "-account-v1") + ".";
@@ -717,6 +717,7 @@ function forgetLocalPlayback(id: string): void {
     try { localStorage.removeItem(seriesLocalKey("episode-choices", session, id)); } catch { /* Continue with other settings. */ }
     if (!owns()) return;
     retireTitleChoices(seriesLocalKey("title-skips", session, id));
+    try { localStorage.removeItem(seriesLocalKey("detail-view", session, id)); } catch { /* Continue with other settings. */ }
     const home = canonicalJSONHashSync([session?.account.id ?? null, id, null], "home-viewer-v1");
     if (!owns()) return;
     // A local secondary has an empty native scope, no binding and is never the owner.

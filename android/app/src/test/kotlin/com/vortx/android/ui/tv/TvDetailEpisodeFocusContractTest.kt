@@ -77,6 +77,16 @@ class TvDetailEpisodeFocusContractTest {
         assertTrue(card(episode).veiled)
     }
 
+    @Test fun aGuestOnlyPreviewRevealsWithoutOpeningSources() {
+        val episode = Episode("e", "First", 1, 1)
+        var revealed: String? = null
+        val preview = TvEpisodePreview(episode, true, false, false, hasGuests = true)
+        assertTrue(preview.veiled)
+        preview.select({ revealed = it }, { error("unexpected source picker") })
+        assertEquals(episode.id, revealed)
+        assertFalse(TvEpisodePreview(episode, true, false, true, hasGuests = true).veiled)
+    }
+
     @Test fun nothingToHideOrAnExplicitOptOutKeepsSingleSelect() {
         val bare = Episode("e", "First", 1, 1)
         val art = bare.copy(thumbnail = "art")

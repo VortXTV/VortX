@@ -17,12 +17,15 @@ internal class EpisodeNavigation(
     private val watched: Set<String> = emptySet(),
     private val revealed: Set<String> = emptySet(),
     private val scores: Map<Int, EpisodeScores> = emptyMap(),
+    private val hideSynopsis: Boolean = false,
 ) {
     val natural = all.filter { it.season == season }.sortedBy { it.episode }
     val canRate = scores.isNotEmpty() && natural.any { score(it) != null }
 
     fun isWatched(episode: Episode) = episode.id in watched
     fun visible(episode: Episode) = !protect || isWatched(episode) || episode.id in revealed
+
+    fun synopsis(episode: Episode) = episode.overview?.takeIf { !hideSynopsis && visible(episode) }
 
     fun score(episode: Episode, known: Map<Int, Map<Int, EpisodeScores>> = emptyMap()): EpisodeScores? {
         if (!visible(episode)) return null
@@ -67,7 +70,7 @@ internal class EpisodeFinderIndex(navigation: EpisodeNavigation, order: EpisodeO
     private val natural = navigation.natural.filter(::unique)
     private val season = if (order == EpisodeOrder.ASCENDING) natural else navigation.ordered(order).filter(::unique)
     private val searchable = season.filter(navigation::visible).associate { row ->
-        row.id to (fold(row.title) + "\n" + fold(row.overview.orEmpty()))
+        row.id to (fold(row.title) + "\n" + fold(navigation.synopsis(row).orEmpty()))
     }
     val ranges: List<EpisodeRange> = if (season.size <= 100) emptyList() else {
         val end = natural.last().episode.toLong()

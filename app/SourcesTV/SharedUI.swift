@@ -1072,6 +1072,7 @@ struct PosterCard: View {
     /// this a fixed-cell grid rendered full-size landscape cards inside narrower cells and neighbouring
     /// tiles overlapped (#28). Nil = the rail-standard kLandscapeCardWidth.
     var landscapeWidth: CGFloat? = nil
+    var homeCatalogueShape = HomeCatalogueLayout.RowStyle.Shape.profile
     var menu: PosterMenu = .none
     /// Account-private remote rows may reuse only already-warm local art. They must not enrich, resolve,
     /// fetch, or persist artwork based on private playback history.
@@ -1096,7 +1097,8 @@ struct PosterCard: View {
     /// a TMDB key: without one every backdrop falls back to the blurred-poster composite, so keyless
     /// users keep the clean portrait grid until they add a key (Settings > API keys).
     private var landscape: Bool {
-        watching?.options.art != .poster && (!privateArtwork || serverTitleOnly) && catalogPrefs.landscapeCards && apiKeys.hasTMDB
+        watching?.options.art != .poster && (!privateArtwork || serverTitleOnly)
+            && homeCatalogueShape.landscape(default: catalogPrefs.landscapeCards && apiKeys.hasTMDB)
     }
     private var hidesLabels: Bool { watching?.hidesLabels(catalogPrefs.hidePosterLabels) ?? catalogPrefs.hidePosterLabels }
     /// A rendered catalog card retains the minimum engine preview needed for a menu action after the

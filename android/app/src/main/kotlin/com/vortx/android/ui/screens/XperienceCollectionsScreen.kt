@@ -546,7 +546,7 @@ private fun XperienceFolder(viewModel: XperienceCollectionsViewModel, original: 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 internal fun XperienceAction(label: String, tv: Boolean, enabled: Boolean = true, detail: String? = null, modifier: Modifier = Modifier,
-    onFocus: (Boolean) -> Unit = {}, onClick: () -> Unit) {
+    onFocus: (Boolean) -> Unit = {}, leading: (@Composable () -> Unit)? = null, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     if (tv) androidx.tv.material3.Surface(onClick = onClick, enabled = enabled, modifier = modifier.onFocusChanged { focused = it.hasFocus; onFocus(it.hasFocus) },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
@@ -554,13 +554,17 @@ internal fun XperienceAction(label: String, tv: Boolean, enabled: Boolean = true
             focusedContainerColor = VortXTheme.colors.control, focusedContentColor = VortXTheme.colors.textPrimary, disabledContainerColor = VortXTheme.colors.control),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
         border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(2.dp, VortXTheme.colors.accentBright), shape = VortXShapes.control))) {
-        Column(Modifier.padding(16.dp)) {
-            Text(label, style = VortXTheme.type.body, color = if (focused) VortXTheme.colors.accentBright else VortXTheme.colors.textPrimary,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            detail?.let { Text(it, style = VortXTheme.type.body, color = if (focused) VortXTheme.colors.accentBright else VortXTheme.colors.textSecondary,
-                maxLines = 2, overflow = TextOverflow.Ellipsis) }
+        Row(Modifier.padding(16.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            leading?.invoke()
+            Column {
+                Text(label, style = VortXTheme.type.body, color = if (focused) VortXTheme.colors.accentBright else VortXTheme.colors.textPrimary,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                detail?.let { Text(it, style = VortXTheme.type.body, color = if (focused) VortXTheme.colors.accentBright else VortXTheme.colors.textSecondary,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis) }
+            }
         }
     } else GlassButton(onClick = onClick, enabled = enabled, modifier = modifier, shape = VortXShapes.control) {
+        leading?.invoke()
         Column { Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis); detail?.let { Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis) } }
     }
 }

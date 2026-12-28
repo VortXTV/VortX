@@ -176,9 +176,12 @@ internal fun rememberHomeGenreBoard(base: List<Catalog>, viewModel: HomeViewMode
     }
 }
 
-/** This grid remains in the same Home visit. The ordinary board browser cannot widen a filtered row. */
+/** Keep filtered and personalised rows on the same admitted Home visit, including their live page cursor. */
 @Composable
-internal fun HomeGenreGrid(board: HomeGenreBoard, catalog: Catalog, onClose: () -> Unit, onItem: (MetaItem) -> Unit) {
+internal fun HomeGenreGrid(
+    board: HomeGenreBoard, catalog: Catalog, onClose: () -> Unit, rowLandscape: Boolean? = null,
+    onPage: (Catalog) -> Unit = {}, onItem: (MetaItem) -> Unit,
+) {
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(Modifier.fillMaxSize().background(VortXTheme.colors.canvas).systemBarsPadding()) {
             Row(Modifier.fillMaxWidth().padding(VortXTheme.spacing.edge), verticalAlignment = Alignment.CenterVertically) {
@@ -188,12 +191,12 @@ internal fun HomeGenreGrid(board: HomeGenreBoard, catalog: Catalog, onClose: () 
             if (catalog.items.isNotEmpty() || catalog.hasNextPage) catalog.statusMessage?.let {
                 Text(it, Modifier.padding(horizontal = VortXTheme.spacing.edge).semantics { liveRegion = LiveRegionMode.Polite })
             }
-            PosterGrid(items = catalog.items, homeCatalog = catalog, onItem = { if (board.accepts(catalog, it)) { onClose(); onItem(it) } }, showMenu = true,
+            PosterGrid(items = catalog.items, homeCatalog = catalog, rowLandscape = rowLandscape, onItem = { if (board.accepts(catalog, it)) { onClose(); onItem(it) } }, showMenu = true,
                 emptyHint = catalog.statusMessage ?: stringResource(R.string.home_layout_no_results),
                 footer = if (catalog.hasNextPage) ({
                     XperienceAction(stringResource(if (catalog.pagePrompt == CatalogPagePrompt.RETRY)
                         R.string.xperience_retry else R.string.xperience_more), false,
-                        modifier = Modifier.testTag("home-genre-grid-more")) { board.page(catalog) {} }
+                        modifier = Modifier.testTag("home-genre-grid-more")) { board.page(catalog, onPage) }
                 }) else null)
         }
     }

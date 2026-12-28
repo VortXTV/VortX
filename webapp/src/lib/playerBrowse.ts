@@ -77,14 +77,14 @@ export function sourceLines(values: unknown[]) {
   return [...lines];
 }
 
-export function relatedTitles(item: MetaItem, choices: MetaItem[], exclude: readonly MetaItem[] = []) {
+export function relatedTitles(item: MetaItem, choices: MetaItem[], exclude: readonly MetaItem[] = [], limit = 24) {
   const seen = new Set([filmKey(item), ...exclude.map(filmKey)]);
   return choices.filter(row => {
     if (!row || isSchedule(row) || row.type !== item.type || !row.name?.trim() || !row.id ||
         /[\u0000-\u001f\u007f\ud800-\udfff/\\?#@=]/u.test(row.id) || seen.has(filmKey(row))) return false;
     seen.add(filmKey(row));
     return true;
-  }).slice(0, 24);
+  }).slice(0, limit);
 }
 
 export type SeasonExtras = { images: Map<number, string>; ratings: Map<number, string> };

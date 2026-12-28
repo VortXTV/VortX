@@ -16,8 +16,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
@@ -37,10 +39,15 @@ import com.vortx.android.ui.search.SearchResultSection
 import com.vortx.android.ui.search.isSearchQueryEligible
 import com.vortx.android.ui.search.searchCollectionTiles
 import com.vortx.android.ui.search.searchEmptyMessage
-import com.vortx.android.ui.search.searchResultItemKey
+import com.vortx.android.ui.search.indexedSearchResultKey
 import com.vortx.android.ui.search.searchResultSections
 import com.vortx.android.ui.search.textResourceId
 import com.vortx.android.ui.search.titleResourceId
+import com.vortx.android.ui.search.RefinedTitleRail
+import com.vortx.android.ui.search.SearchRefinementBar
+import com.vortx.android.ui.search.rememberSearchTitleRefinement
+import com.vortx.android.ui.search.visibleTitles
+import com.vortx.android.ui.viewmodel.SearchViewModel
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.launch
 
@@ -48,6 +55,7 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun TvSearchResultRails(
     query: String,
+    controls: SearchViewModel.Controls,
     items: List<MetaItem>,
     isLoading: Boolean,
     onItem: (MetaItem) -> Unit,
@@ -82,24 +90,41 @@ internal fun TvSearchResultRails(
         }
     } }.orEmpty()
     val collectionsLoading = snapshot?.streamingLoading == true
-    val sections = searchResultSections(items)
+    val access = rememberSearchTitleRefinement(query, controls, items)
+    val refinement = access.state
+    val saved = access.saved
+    val sections = if (refinement.applied.active) searchResultSections(refinement.display(access.eligible, saved.visibleTitles()))
+        else searchResultSections(items)
+    val openTitle: (MetaItem) -> Unit = { item ->
+        if ((!refinement.applied.active || access.current()) && controls.acceptsTitle(item, saved)) {
+            refinement.activate(item, controls.unfilteredTitles(saved), onItem)
+        }
+    }
+    if (refinement.conflict) com.vortx.android.ui.search.SearchEditionConflict(tv = true, dismiss = refinement::dismissConflict)
+    val people = if (controls.acceptsPeople()) key(query, controls.viewerGeneration) {
+        rememberPeopleResults(query)
+    } else emptyList()
     // A selected person takes over the results with their page (back returns here), like the phone search.
-    var personTarget by remember { mutableStateOf<PersonSeed?>(null) }
-    LaunchedEffect(query) { personTarget = null }
-    personTarget?.let { seed ->
+    var personTarget by remember(query, controls.viewerGeneration) { mutableStateOf<PersonSeed?>(null) }
+    personTarget?.takeIf { controls.acceptsPeople() }?.let { seed ->
         BackHandler { personTarget = null }
         TvPersonOverlay(seed = seed, onOpenTitle = onItem, onBack = { personTarget = null })
         return
     }
-    val people = rememberPeopleResults(query)
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(vertical = VortXTheme.spacing.md),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.lg),
     ) {
+        if (isSearchQueryEligible(query)) item("search-refine") {
+            SearchRefinementBar(refinement, access.eligible, saved, query, people, available = access.current(), onPerson = { person ->
+                if (controls.acceptsPeople()) personTarget = PersonSeed(person.id, person.name, person.profileUrl)
+            }, tv = true)
+        }
         if (liveRow != null) item("search-live-stations") { liveRow() }
         items(sections.filter { it.kind != SearchResultSectionKind.OTHER }, key = { "tv-search-rail:${it.kind}" }) { section ->
-            TvSearchPosterResultRail(section, isLoading, onItem)
+            if (refinement.applied.active) RefinedTitleRail(section, query, refinement.applied, tv = true, openTitle)
+            else TvSearchPosterResultRail(section, isLoading, openTitle)
         }
         if (isLoading && sections.isEmpty()) {
             item("tv-search-pending-movies") { LoadingRail(stringResource(SearchResultSectionKind.MOVIES.titleResourceId)) }
@@ -113,7 +138,8 @@ internal fun TvSearchResultRails(
             item("tv-search-pending-collections") { LoadingRail(stringResource(R.string.collections_title)) }
         }
         items(sections.filter { it.kind == SearchResultSectionKind.OTHER }, key = { "tv-search-rail:${it.kind}" }) { section ->
-            TvSearchPosterResultRail(section, isLoading, onItem)
+            if (refinement.applied.active) RefinedTitleRail(section, query, refinement.applied, tv = true, openTitle)
+            else TvSearchPosterResultRail(section, isLoading, openTitle)
         }
         // People after the titles, as on Apple TV, so the remote reaches the title rails first.
         if (people.isNotEmpty()) {
@@ -130,7 +156,9 @@ internal fun TvSearchResultRails(
                         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
                     ) {
                         items(people) { person ->
-                            TvCastTile(person) { personTarget = PersonSeed(person.id, person.name, person.profileUrl) }
+                            TvCastTile(person) {
+                                if (controls.acceptsPeople()) personTarget = PersonSeed(person.id, person.name, person.profileUrl)
+                            }
                         }
                     }
                 }
@@ -152,7 +180,7 @@ internal fun TvSearchResultRails(
                 Text(errorMessage, style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                     modifier = Modifier.padding(horizontal = TvDimens.edge))
             }
-        } else if (liveRow == null && !isLoading && !collectionsLoading && pageActions.isEmpty() && sections.isEmpty() && collectionTiles.isEmpty()) {
+        } else if (!refinement.applied.active && liveRow == null && !isLoading && !collectionsLoading && pageActions.isEmpty() && sections.isEmpty() && collectionTiles.isEmpty()) {
             item("tv-search-empty") {
                 searchEmptyMessage(query, UiState.Success(items))?.let { TvEmpty(stringResource(it.textResourceId)) }
             }
@@ -169,7 +197,7 @@ private fun TvSearchPosterResultRail(section: SearchResultSection, isLoading: Bo
             modifier = Modifier.padding(horizontal = TvDimens.edge))
         LazyRow(contentPadding = PaddingValues(horizontal = TvDimens.edge),
             horizontalArrangement = Arrangement.spacedBy(TvDimens.cardGap)) {
-            items(section.items, key = ::searchResultItemKey) { item ->
+            itemsIndexed(section.items, key = ::indexedSearchResultKey) { _, item ->
                 TvPosterCard(item = item, onClick = { onItem(item) }, onFocused = {}, menu = PosterCardMenu.CATALOG)
             }
         }

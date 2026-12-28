@@ -125,12 +125,22 @@ struct CinemaPeopleResults: View {
     let query: String
     let onOpen: (PersonRoute) -> Void
     @State private var people: [TMDBClient.PersonResult] = []
+    @State private var personHint: TitleSearchPersonHint?
 
     var body: some View {
         Group {
             if !people.isEmpty {
                 VStack(alignment: .leading, spacing: Theme.Space.sm) {
                     Text("People").sectionTitleStyle().padding(.horizontal, Theme.Space.md)
+                    if let hint = personHint, let match = hint.current(for: query) {
+                        Button {
+                            guard let person = hint.current(for: query), person.id == match.id else { return }
+                            onOpen(PersonRoute(id: person.id, name: person.name, profileURL: person.profileURL))
+                        } label: { Text("Did you mean \(match.name)?").frame(minHeight: 32) }
+                        .buttonStyle(ChipButtonStyle())
+                        .accessibilityHint("Opens their filmography")
+                        .padding(.horizontal, Theme.Space.md)
+                    }
                     ScrollView(.horizontal, showsIndicators: true) {
                         LazyHStack(alignment: .top, spacing: Theme.Space.md) {
                             ForEach(people) { person in
@@ -150,12 +160,16 @@ struct CinemaPeopleResults: View {
         // Debounced with the typing: a fresh query cancels the previous lookup before it lands.
         .task(id: query.trimmingCharacters(in: .whitespacesAndNewlines)) {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            personHint = nil
             guard trimmed.count >= 2 else { people = []; return }
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
+            var hint = TitleSearchPersonHint(query: trimmed)
             let found = await TMDBClient.searchPeople(query: trimmed)
             guard !Task.isCancelled else { return }
             people = found
+            hint.accept(found)
+            personHint = hint
         }
     }
 

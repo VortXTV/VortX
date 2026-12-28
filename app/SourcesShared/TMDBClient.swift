@@ -1120,14 +1120,16 @@ enum TMDBClient {
     /// Movie budget + box-office (revenue) from TMDB /movie/{id}, resolved from an IMDb id. Movies only
     /// (TMDB carries no TV financials). nil with no key / a series / nothing found / both values zero.
     static func details(imdbID: String, type: String) async -> Financials? {
-        guard type != "series", imdbID.hasPrefix("tt") else { return nil }
+        guard type == "movie", HomeProjection.identity(type: type, id: imdbID) != nil, !Task.isCancelled,
+              let match = await numericCatalogMatch(imdbID: imdbID, type: type), match.verified,
+              !Task.isCancelled else { return nil }
         let key = ApiKeys.effectiveTMDBKey()
-        guard let found = await get("/find/\(imdbID)?external_source=imdb_id&api_key=\(key)"),
-              let first = (found["movie_results"] as? [[String: Any]])?.first,
-              let tmdbID = first["id"] as? Int,
-              let movie = await get("/movie/\(tmdbID)?api_key=\(key)") else { return nil }
-        let budget = movie["budget"] as? Int ?? 0
-        let revenue = movie["revenue"] as? Int ?? 0
+        guard let movie = await get("/movie/\(match.id)?api_key=\(key)"), !Task.isCancelled,
+              HomeProjection.providerID(movie["id"]) == match.id,
+              movie["imdb_id"] == nil || movie["imdb_id"] as? String == imdbID,
+              movie["media_type"] == nil || movie["media_type"] as? String == "movie" else { return nil }
+        let budget = HomeProjection.providerID(movie["budget"]) ?? 0
+        let revenue = HomeProjection.providerID(movie["revenue"]) ?? 0
         guard budget > 0 || revenue > 0 else { return nil }
         return Financials(budget: budget, revenue: revenue)
     }
@@ -1242,6 +1244,46 @@ enum TMDBClient {
         let name: String
         let character: String?
         let profileURL: String?
+        var additionalRoles: [String] = []
+        var roleNames: [String] { [character].compactMap { $0 } + additionalRoles }
+
+        /// Only this validated provider response owns a navigable ID. Keep separate, non-navigable
+        /// rows for everyone else, including namesakes and cast without an ID.
+        static func read(_ entries: [[String: Any]]) -> [Self] {
+            var result: [Self] = []
+            var indices: [Int: Int] = [:]
+            for (index, entry) in entries.enumerated() {
+                guard LocalizedMeta.allowsDetail(entry),
+                      let name = CoreMetaItem.Credit.text(entry["name"] as? String),
+                      entry["job"] == nil || ["actor", "acting"].contains((entry["job"] as? String)?.lowercased() ?? ""),
+                      entry["department"] == nil || (entry["department"] as? String)?.lowercased() == "acting"
+                else { continue }
+                let id = HomeProjection.providerID(entry["id"]) ?? -1 - index
+                let profile = (entry["profile_path"] as? String).flatMap { path -> String? in
+                    guard id > 0, path.range(of: #"^/[a-zA-Z0-9_-]{1,96}\.(jpg|png)\z"#, options: .regularExpression) != nil
+                    else { return nil }
+                    return "https://image.tmdb.org/t/p/w185" + path
+                }
+                let prior = indices[id].map { result[$0] }
+                var names = prior?.roleNames ?? []
+                var seen = Set(names)
+                let nested = (entry["roles"] as? [Any])?.compactMap { $0 as? [String: Any] } ?? []
+                for role in [entry] + nested {
+                    guard LocalizedMeta.allowsDetail(role),
+                          role["job"] == nil || ["actor", "acting"].contains((role["job"] as? String)?.lowercased() ?? ""),
+                          role["department"] == nil || (role["department"] as? String)?.lowercased() == "acting"
+                    else { continue }
+                    if let label = CoreMetaItem.Credit.text(role["character"] as? String), seen.insert(label).inserted {
+                        names.append(label)
+                    }
+                }
+                let member = Self(id: id, name: prior?.name ?? name, character: names.first,
+                                  profileURL: prior?.profileURL ?? profile, additionalRoles: Array(names.dropFirst()))
+                if let slot = indices[id] { result[slot] = member }
+                else { indices[id] = result.count; result.append(member) }
+            }
+            return result
+        }
     }
 
     struct CreditsResult: Hashable { let cast: [CastMember]; let overview: String?; let tmdbID: Int }
@@ -1256,8 +1298,9 @@ enum TMDBClient {
         let key = ApiKeys.effectiveTMDBKey()
         let media = (type == "series") ? "tv" : "movie"
         guard let found = await get("/find/\(imdbID)?external_source=imdb_id&api_key=\(key)"),
+              LocalizedMeta.allowsDetail(found),
               let candidates = found[media == "tv" ? "tv_results" : "movie_results"] as? [[String: Any]],
-              candidates.count == 1, let first = candidates.first,
+              candidates.count == 1, let first = candidates.first, LocalizedMeta.allowsDetail(first),
               first["media_type"] == nil || first["media_type"] as? String == media,
               let tmdbID = HomeProjection.providerID(first["id"]) else { return nil }
         let overview = (first["overview"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -1266,22 +1309,11 @@ enum TMDBClient {
         guard let payload = await get(path), let cast = payload["cast"] as? [[String: Any]] else {
             return overview == nil ? nil : CreditsResult(cast: [], overview: overview, tmdbID: tmdbID)
         }
-        guard payload["id"] == nil || HomeProjection.providerID(payload["id"]) == tmdbID,
+        guard LocalizedMeta.allowsDetail(payload),
+              payload["id"] == nil || HomeProjection.providerID(payload["id"]) == tmdbID,
               payload["media_type"] == nil || payload["media_type"] as? String == media else { return nil }
-        let members: [CastMember] = cast.enumerated().compactMap { index, entry in
-            guard let name = entry["name"] as? String, !name.isEmpty,
-                  entry["job"] == nil || ["actor", "acting"].contains((entry["job"] as? String)?.lowercased() ?? ""),
-                  entry["department"] == nil || (entry["department"] as? String)?.lowercased() == "acting"
-            else { return nil }
-            // Movies carry `character`; TV aggregate credits carry `roles: [{ character }]`.
-            let character = (entry["character"] as? String)
-                ?? ((entry["roles"] as? [[String: Any]])?.first?["character"] as? String)
-            let profile = (entry["profile_path"] as? String).map { "https://image.tmdb.org/t/p/w185\($0)" }
-            // A missing ID must never look like a real person or open their page.
-            return CastMember(id: HomeProjection.providerID(entry["id"]) ?? -1 - index, name: name,
-                              character: character.flatMap { $0.isEmpty ? nil : $0 },
-                              profileURL: profile)
-        }
+        guard !Task.isCancelled else { return nil }
+        let members = CastMember.read(cast)
         return CreditsResult(cast: members, overview: overview, tmdbID: tmdbID)
     }
 
@@ -1641,6 +1673,36 @@ enum TMDBClient {
             return (a.published ?? "") > (b.published ?? "")
         }
         .prefix(limit).map { $0 }
+    }
+
+    /// Reuse guest credits from the existing fallback season response. A scores hit never
+    /// starts another request. A cross-media fallback cannot establish an episode identity.
+    static func detailSeason(metaID: String, season: Int) async -> DetailSeason {
+        guard (0...999).contains(season), !Task.isCancelled,
+              metaID.hasPrefix("tmdb:") || HomeProjection.identity(type: "series", id: metaID) != nil else { return .init() }
+        if let scores = await VortXRatingsClient.episodes(seriesID: metaID, season: season), !scores.isEmpty {
+            guard !Task.isCancelled else { return .init() }
+            var result = DetailSeason()
+            for (number, score) in scores where number > 0 {
+                let valid = EpisodeScores(imdb: EpisodeNavigator.rating(score.imdb),
+                    tmdb: score.tmdb.flatMap { (1...100).contains($0) ? $0 : nil },
+                    trakt: score.trakt.flatMap { (1...100).contains($0) ? $0 : nil })
+                if valid.headline != nil { result.scores[number] = valid }
+            }
+            return result
+        }
+        guard !Task.isCancelled else { return .init() }
+        let id: Int
+        if metaID.hasPrefix("tmdb:"), let numeric = Int(metaID.dropFirst(5)),
+           numeric > 0, metaID == "tmdb:\(numeric)" {
+            id = numeric
+        } else if let match = await numericCatalogMatch(imdbID: metaID, type: "series"), match.verified {
+            id = match.id
+        } else { return .init() }
+        let key = ApiKeys.effectiveTMDBKey()
+        guard !Task.isCancelled, let response = await get("/tv/\(id)/season/\(season)?api_key=\(key)"),
+              !Task.isCancelled else { return .init() }
+        return DetailSeason.parse(response, series: id, season: season)
     }
 
     /// Per-episode TMDB ratings for one season (episode number to vote average) from /3/tv/{id}/season/{n}.

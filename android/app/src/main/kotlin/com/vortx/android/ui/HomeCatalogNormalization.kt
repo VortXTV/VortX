@@ -1,6 +1,7 @@
 package com.vortx.android.ui
 
 import com.vortx.android.home.HomeRail
+import com.vortx.android.home.HomeRowStyle
 import com.vortx.android.home.isHomeWatchRail
 import com.vortx.android.home.HomeLayout
 import com.vortx.android.home.CatalogLayoutPolicy
@@ -47,10 +48,15 @@ internal fun collectionsHubSlot(catalogs: List<Catalog>, order: List<HomeRail>):
 
 /** One Home LazyColumn row: an add-on / client catalog, or the Collections hub band placed at its slot. */
 internal sealed interface HomeRowItem {
-    data class CatalogRow(val catalog: Catalog, val releases: com.vortx.android.home.HomeReleaseDay? = null) : HomeRowItem {
+    data class CatalogRow(
+        val catalog: Catalog, val releases: com.vortx.android.home.HomeReleaseDay? = null,
+        val style: HomeRowStyle? = null,
+    ) : HomeRowItem {
         val key = if (CatalogLayoutPolicy.isAddonCatalog(catalog)) HomeLayout.rowKey(catalog.id) else catalog.id
     }
-    data class FolderRow(val folder: HomeLayout.Folder, val members: List<Catalog>) : HomeRowItem
+    data class FolderRow(
+        val folder: HomeLayout.Folder, val members: List<Catalog>, val covers: List<MetaItem> = emptyList(),
+    ) : HomeRowItem
     data object HubRow : HomeRowItem
     /** "For you" heading with Tune, right above the first For You row. */
     data object ForYouHeader : HomeRowItem

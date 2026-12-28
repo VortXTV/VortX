@@ -8,7 +8,7 @@ import { navigate, parseRoute } from "../lib/router";
 import type { Addon, MetaItem } from "../lib/types";
 import { blockHeldActivation } from "./sourceBadgeControls";
 
-type Selection = { filters: string[]; target: string };
+type Selection = { filters: string[]; target: string; verified?: string };
 type Visit = Selection & {
   type: string;
   from: string;
@@ -67,7 +67,7 @@ export function castPage(type: string, id: string) {
       },
     };
     forgetCastVisit();
-    return { restore: { filters: previous.filters, target: previous.target } };
+    return { restore: { filters: previous.filters, target: previous.target, verified: previous.verified } };
   }
   forgetCastVisit();
   return {};
@@ -110,6 +110,11 @@ export function castRail(seed: MetaItem, titles: MetaItem[], providers: Addon[],
     });
   const people = [...new Map(matches.flatMap(row => row.people.map(person => [person.key, person] as const))).values()];
   let filters = restore?.filters ?? [];
+  // A person opened from a credit is a stronger claim than ordinary cast discovery.
+  // Keep that exact ID requirement on redraw, selection and Back until explicitly cleared.
+  let verified = restore?.verified;
+  const selected = (row: CastMatch) => filters.every(key => row.people.some(person =>
+    key === person.key && (key !== verified || person.verified)));
   let root: HTMLElement | null = null;
 
   function visible() {
@@ -125,15 +130,17 @@ export function castRail(seed: MetaItem, titles: MetaItem[], providers: Addon[],
     if (!rows) { root.remove(); return; }
     const before = root.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset : null;
     const available = new Set(rows.flatMap(row => row.people.map(person => person.key)));
-    filters = filters.filter(key => available.has(key));
-    const results = rows.filter(row => filters.every(key => row.people.some(person => key === person.key)));
+    filters = filters.filter(key => key === verified || available.has(key));
+    const results = rows.filter(selected);
     const status = !rows.length ? "No shared cast verified in these results. Try another title."
+      : !results.length && verified ? "No matching verified appearances. Clear the performer filter to browse all."
       : !results.length ? "No titles feature both. Choose one name to see more."
       : results.length === 1 ? "1 title" : results.length + " titles";
-    root.querySelector<HTMLElement>("[data-cast-choices]")!.innerHTML = available.size > 1
-      ? `<p id="cast-hint">Choose up to two performers to find titles they share.</p>
+    root.querySelector<HTMLElement>("[data-cast-choices]")!.innerHTML = available.size > 1 || verified
+      ? `<p id="cast-hint">${verified ? "Verified appearances. Clear the selected performer to browse all." :
+        "Choose up to two performers to find titles they share."}</p>
         <div class="rail cast-filters" role="group" aria-labelledby="cast-hint">
-          ${people.map(({ key, name }, i) => !available.has(key) ? "" :
+          ${people.map(({ key, name }, i) => !available.has(key) && key !== verified ? "" :
             `<button type="button" class="chip" data-action="cast-filter" data-cast-filter="${i}"
               aria-pressed="${filters.includes(key)}"${filters.length === 2 && !filters.includes(key) ? " disabled" : ""}>${escapeHtml(name)}</button>`).join("")}
         </div>` : "";
@@ -164,16 +171,16 @@ export function castRail(seed: MetaItem, titles: MetaItem[], providers: Addon[],
     const rows = visible();
     if (!rows) { root.remove(); return; }
     const person = people[Number(button.dataset.castFilter)];
-    if (person && rows.some(row => row.people.some(p => p.key === person.key))) {
+    if (person && (person.key === verified || rows.some(row => row.people.some(p => p.key === person.key)))) {
+      if (person.key === verified) verified = undefined;
       if (filters.length === 2 && !filters.includes(person.key)) return;
       filters = filters.includes(person.key) ? filters.filter(key => key !== person.key) : [...filters, person.key];
       draw();
       return;
     }
     const row = matches[Number(button.dataset.castTarget)];
-    if (!row || !rows.includes(row) || !filters.every(key => row.people.some(person => key === person.key)) ||
-        !allowed(row.item, providers)) return draw();
-    visit = { type: seed.type, from: seed.id, target: row.item.id, filters, access: access!, keys: [...seedKeys, ...row.keys] };
+    if (!row || !rows.includes(row) || !selected(row) || !allowed(row.item, providers)) return draw();
+    visit = { type: seed.type, from: seed.id, target: row.item.id, filters, verified, access: access!, keys: [...seedKeys, ...row.keys] };
     navigate({ name: "detail", type: row.item.type, id: row.item.id });
   }
 
@@ -182,7 +189,22 @@ export function castRail(seed: MetaItem, titles: MetaItem[], providers: Addon[],
     root?.remove();
     root = null;
   }, { once: true });
+  function linkedIDs() {
+    return new Set(visible()?.flatMap(row => row.people.filter(p => p.verified).map(p => p.key)));
+  }
   return {
+    linkedIDs,
+    showPerson(ids: string[]) {
+      const keys = linkedIDs();
+      const key = ids.find(id => keys.has(id));
+      if (!key || !root?.isConnected || covered()) return;
+      verified = key;
+      filters = [key];
+      draw();
+      const target = root.querySelector<HTMLElement>('[data-cast-filter][aria-pressed="true"], [data-cast-target]');
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    },
     html: `<section class="rail-section detail-rail" data-cast-matches aria-labelledby="rail-cast">
       <h2 class="rail-title" id="rail-cast">More with this cast</h2>
       <div data-cast-choices></div>

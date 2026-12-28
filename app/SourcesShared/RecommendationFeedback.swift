@@ -6,6 +6,7 @@ import Foundation
 @MainActor final class RecommendationFeedback: ObservableObject {
     static let shared = RecommendationFeedback()
     static let limit = 100
+    private static let detailPrefix = "vortx.local.detailPresentation.v1."
     private static let readingPrefix = "vortx.local.readingGlossary.v1."
     private static let prefix = "vortx.local.hiddenRecommendations.v1."
     private static let drawPrefix = "vortx.local.discoverDraws.v1."
@@ -111,6 +112,7 @@ import Foundation
         let prefix: String
         if key.hasPrefix(postPlayPrefix) { return UUID(uuidString: String(key.dropFirst(postPlayPrefix.count))) }
         if key.hasPrefix(drawPrefix) { prefix = drawPrefix }
+        else if key.hasPrefix(detailPrefix) { prefix = detailPrefix }
         else if key.hasPrefix(readingPrefix) { prefix = readingPrefix }
         else if key.hasPrefix(tripPrefix) { prefix = tripPrefix }
         else if key.hasPrefix(introPrefix) { prefix = introPrefix }
@@ -196,7 +198,7 @@ import Foundation
             CaptionLookStorage.reconcile(binding: (active.profileID, stamp))
         }
         installation = (target, stamp, key)
-        let slots = [Self.drawPrefix, Self.introPrefix, Self.readingPrefix, Self.tripPrefix].map { $0 + active.profileID.uuidString + "." }
+        let slots = [Self.drawPrefix, Self.introPrefix, Self.readingPrefix, Self.tripPrefix, Self.detailPrefix].map { $0 + active.profileID.uuidString + "." }
             + ["vortx.live.layout." + active.profileID.uuidString + ".stationPlayback."]
         let guide = "vortx.live.layout." + active.profileID.uuidString + "."
         let replaced = defaults.dictionaryRepresentation().keys.filter { key in
@@ -223,6 +225,25 @@ import Foundation
     /// A stable, opaque slot for roster reconciliation. Live access still requires viewer.
     func admittedStamp(for target: PlaybackMutationTarget) -> String? {
         installation?.target == target ? installation?.stamp : nil
+    }
+
+    private func detailKey(for owner: Viewer) -> String? {
+        guard viewer == owner, case .native(let binding?) = owner.target else { return nil }
+        return Self.detailPrefix + binding.profileID.uuidString + "." + owner.stamp
+    }
+
+    func detailData(for owner: Viewer) -> Data? {
+        guard let key = detailKey(for: owner), let raw = defaults.object(forKey: key) else { return nil }
+        // Missing settings opt in to defaults. A present, malformed record keeps both covers.
+        return raw as? Data ?? Data()
+    }
+
+    func saveDetailData(_ data: Data, for owner: Viewer) -> Bool {
+        guard data.count <= 1024, let key = detailKey(for: owner) else { return false }
+        VortXSyncManager.suppressHousekeeping { [defaults] in defaults.set(data, forKey: key) }
+        guard detailData(for: owner) == data else { return false }
+        objectWillChange.send()
+        return true
     }
 
     func readingKey(for target: PlaybackMutationTarget) -> String? {

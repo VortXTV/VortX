@@ -24,6 +24,16 @@ extension HomeWatchOptions {
 /// This overlay never becomes part of the account's catalogue order, a backup or an export.
 /// A source key includes the configured instance, but only its digest enters this document.
 struct HomeCatalogueLayout: Codable, Equatable {
+    struct RowStyle: Codable, Equatable, Sendable {
+        enum Ranking: String, Codable, CaseIterable, Sendable { case provider, latest, earliest }
+        enum Shape: String, Codable, CaseIterable, Sendable {
+            case profile, portrait, landscape
+
+            func landscape(default value: Bool) -> Bool { self == .profile ? value : self == .landscape }
+        }
+        var ranking: Ranking = .provider
+        var shape: Shape = .profile
+    }
     struct Folder: Identifiable, Codable, Equatable {
         let id: String
         var title: String
@@ -61,6 +71,31 @@ struct HomeCatalogueLayout: Codable, Equatable {
     var pins: [String: Bool] = [:]
     var visibility: [String: Bool] = [:]
     private var bingeCatFolder: String?
+    private var rowStyles: [String: RowStyle]?
+    private var suppressRepeats: Bool?
+    var hideRepeats: Bool {
+        get { suppressRepeats == true }
+        set { suppressRepeats = newValue ? true : nil }
+    }
+    subscript(style id: String) -> RowStyle {
+        get { rowStyles?[id] ?? .init() }
+        set {
+            guard id.hasPrefix("r.") else { return }
+            if newValue == .init() {
+                rowStyles?[id] = nil
+                if rowStyles?.isEmpty == true { rowStyles = nil }
+            } else {
+                if rowStyles == nil { rowStyles = [:] }
+                rowStyles?[id] = newValue
+            }
+        }
+    }
+
+    // A change to these choices does not retire the viewer's open folder or fetch new pages.
+    mutating func adoptRowStyles(from next: Self) {
+        rowStyles = next.rowStyles
+        suppressRepeats = next.suppressRepeats
+    }
     // Source choices are local display preferences. They never widen Home's load window.
     private var latestReleases: Set<String>?
     var releaseSources: Set<String> {
@@ -239,6 +274,8 @@ struct HomeCatalogueLayout: Codable, Equatable {
               folders.allSatisfy({ $0.id.hasPrefix("f.") && UUID(uuidString: String($0.id.dropFirst(2))) != nil
                   && Self.cleanTitle($0.title) == $0.title }),
               bingeCatFolder.map(folderIDs.contains) ?? true,
+              (rowStyles?.count ?? 0) <= Self.maxEntries,
+              rowStyles?.keys.allSatisfy({ $0.hasPrefix("r.") && validID($0) }) != false,
               releaseSources.count <= Self.maxEntries,
               releaseSources.allSatisfy({ $0.hasPrefix("r.") && validID($0) }),
               [order.count, members.count, pins.count, visibility.count].allSatisfy({ $0 <= Self.maxEntries }),
@@ -271,5 +308,14 @@ struct HomeCatalogueLayout: Codable, Equatable {
         if self == Self() { defaults.removeObject(forKey: key) }
         else { defaults.set(data, forKey: key) }
         return true
+    }
+}
+
+extension HomeCatalogueLayout.RowStyle {
+    init(from decoder: Decoder) throws {
+        self.init()
+        guard let values = try? decoder.container(keyedBy: CodingKeys.self) else { return }
+        ranking = (try? values.decode(Ranking.self, forKey: .ranking)) ?? .provider
+        shape = (try? values.decode(Shape.self, forKey: .shape)) ?? .profile
     }
 }

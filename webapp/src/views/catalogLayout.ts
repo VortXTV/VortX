@@ -2,17 +2,37 @@ import { acceptsCatalog, catalogRefs, supportsCatalogGenre, supportsResource, ty
 import { escapeHtml } from "../lib/dom";
 import { catalogKey, openHomeViewer } from "../lib/homeChoices";
 import {
-  blankLayout, exportFolders, exportGuard, folderID, hiddenByLayout, importXperience, isBingeCat, layoutGenre, layoutName,
+  blankLayout, exportFolders, exportGuard, folderID, importXperience, isBingeCat, layoutGenre, layoutName,
   readLayout, visibleBingeSearch, type HomeLayout, type HomeFolder,
 } from "../lib/homeLayout";
 import { newProfileEditEventID } from "../lib/nativeProfileEvents";
 import { catalogLayoutDigest } from "../lib/nativeSyncProjection";
 import { isRailHidden } from "../lib/store";
 import type { Addon } from "../lib/types";
-import { bindImport, layoutEntry } from "./catalogDashboard";
+import { playerPosterSetting, viewerLocal } from "../lib/viewerLocal";
+import { bindImport, layoutEntry, styleSummary } from "./catalogDashboard";
+import { catalogRows, ordinary, previewAllowed, type MountedTitle } from "./catalogRows";
 
 // Detail overlays the mounted board. Remember only its initiating cell, for that board's lifetime.
-const returns = new WeakMap<HTMLElement, { binding: string; folder: string; row: string; href: string }>();
+const returns = new WeakMap<HTMLElement, { binding: string; folder?: string; row: string; href: string }>();
+
+// A local Home read must not initialise the navigation roster. A different tab may
+// be about to select a newly created Kids profile. Only native Auto needs that roster.
+function profileLandscape(): boolean {
+  const posters = viewerLocal("player-posters");
+  if (!posters) return false;
+  if (posters.binding) return playerPosterSetting()?.landscape === true;
+  try { return localStorage.getItem(posters.key) === "landscape" && posters.current(); }
+  catch { return false; }
+}
+
+function hiddenRows(saved: HomeLayout) {
+  const hidden = new Set(saved.hidden);
+  for (const folder of saved.folders) {
+    if (hidden.has(folder.id)) for (const key of folder.rows) hidden.add(key);
+  }
+  return hidden;
+}
 
 /** Installation and request indices never change, even when mounted rows change parents.
  *  Synced exclusions precede local layout and are not editable here. */
@@ -58,11 +78,12 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
     return genre ? !allowedGenre(i, genre) : required[i];
   };
   const names: Record<number, string | undefined> = {};
+  const initiallyHidden = hiddenRows(saved);
   indices.forEach(i => {
     names[i] = saved.names[keys[i]];
     const genre = saved.genres?.[keys[i]];
     if (genre) genres.set(i, genre);
-    if (blocked.has(i) || hiddenByLayout(saved, keys[i]) || needsGenre(i)) hidden.add(i);
+    if (blocked.has(i) || initiallyHidden.has(keys[i]) || needsGenre(i)) hidden.add(i);
     else hidden.delete(i);
   });
 
@@ -70,7 +91,8 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
   if (refs.length > 512 || new Set(keys).size !== keys.length) return { ...fallback, readable, allowedGenre };
 
   function bind(current: () => boolean, title: (ref: CatalogRef) => string, visibility: (index: number, hide: boolean, changed: boolean) => void,
-    retire: () => void, resetWatch: () => void, refreshReleases: () => void) {
+    retire: () => void, resetWatch: () => void, refreshReleases: (repeatsChanged?: boolean) => void,
+    trackImage?: (card: HTMLElement) => void) {
     const edit = document.getElementById("edit-catalogs")!, dashboard = document.getElementById("catalog-dashboard")!;
     const list = document.getElementById("catalog-list")!, home = document.getElementById("home-catalogs")!;
     const status = document.getElementById("catalog-status")!, binge = document.getElementById("catalog-bingecat")!;
@@ -78,12 +100,19 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
     const rows = refs.map((_, i) => document.getElementById("rail-" + i)?.closest<HTMLElement>(".rail-section"));
     const available = indices.filter(i => rows[i]);
     const index = new Map(available.map(i => [keys[i], i]));
+    const managed = (i: number) => ordinary(refs[i].def.type);
+    const profileWide = profileLandscape();
+    const panels = new Map<HTMLElement, number[]>();
+    let displayed: number[] = [];
+    const repeats = document.getElementById("catalog-repeats")!;
+    document.getElementById("catalog-presentation")!.hidden = !available.some(managed);
     // Removing a hidden installation from the candidates must not silently retarget its
     // portable coordinates to another installation with the same catalogue.
     const coordinates = ({ addon, def }: CatalogRef) => JSON.stringify([addon.manifest.id, def.type, def.id]);
     const unavailable = new Set(refs.filter((_, i) => !rows[i]).map(coordinates));
     const safeRefs = available.map(i => refs[i]).filter(ref => !unavailable.has(coordinates(ref)));
     const active = () => current() && document.getElementById("edit-catalogs") === edit && !!viewer?.current();
+    const presentation = catalogRows(keys, rows, profileWide, () => active() && readable(), trackImage);
     const installed = addons.filter(addon => isBingeCat(addon.transportUrl));
     const bingeRows = available.filter(i => installed.includes(refs[i].addon));
     const browse = new Set(catalogRefs(installed).map(ref => ref.def));
@@ -91,16 +120,17 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
     let editing = false, choosing: number | undefined, filtering: number | undefined, opened: string | undefined;
     const binding = viewer!.binding;
     const returning = back?.binding === binding && index.has(back.row) && !hidden.has(index.get(back.row)!) &&
-      saved.folders.some(f => f.id === back.folder && f.rows.includes(back.row)) ? back : undefined;
+      saved.folders.find(f => f.rows.includes(back.row))?.id === back.folder ? back : undefined;
     if (returning) opened = returning.folder;
     home.addEventListener("click", event => {
-      if (!opened || !active() || event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      if (!active() || event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       const card = (event.target as HTMLElement).closest("a.poster");
+      if (!card || card.closest("[hidden]")) return;
       const row = card?.closest(".rail-section");
       const i = rows.findIndex(candidate => candidate === row);
       const href = card?.getAttribute("href");
-      if (i >= 0 && href && saved.folders.some(f => f.id === opened && f.rows.includes(keys[i]))) {
-        returns.set(home, { binding, folder: opened, row: keys[i], href });
+      if (i >= 0 && href) {
+        returns.set(home, { binding, folder: folderOf(keys[i])?.id, row: keys[i], href });
       }
     });
     // Missing options means the declared extra accepts text. An explicit empty list permits no values.
@@ -114,13 +144,15 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
       if (!layoutGenre(genre, publishable)) return label + " · Genre unavailable";
       return label + " · " + genre + (allowedGenre(i, genre) ? "" : " (unavailable)");
     };
-    const members = (folder: HomeFolder) => folder.rows.filter(key => index.has(key)).sort(byPin);
-    const byPin = (a: string, b: string) => Number(saved.pinned.includes(b)) - Number(saved.pinned.includes(a));
-    const folderOf = (id: string) => saved.folders.find(folder => folder.rows.includes(id));
+    const parents = new Map<string, HomeFolder>(), folderIndex = new Map<string, number>();
+    let pinned = new Set<string>();
+    const byPin = (a: string, b: string) => Number(pinned.has(b)) - Number(pinned.has(a));
+    const pinsFirst = (ids: string[]) => [...ids.filter(id => pinned.has(id)), ...ids.filter(id => !pinned.has(id))];
+    const members = (folder: HomeFolder) => pinsFirst(folder.rows.filter(key => index.has(key)));
+    const folderOf = (id: string) => parents.get(id);
     const roots = () => {
       const all = new Set([...saved.order, ...available.map(i => keys[i]), ...saved.folders.map(folder => folder.id)]);
-      const folders = new Set(saved.folders.map(folder => folder.id));
-      return [...all].filter(id => folders.has(id) || (index.has(id) && !folderOf(id))).sort(byPin);
+      return pinsFirst([...all].filter(id => folderIndex.has(id) || (index.has(id) && !folderOf(id))));
     };
 
     const output = document.getElementById("xperience-output") as HTMLTextAreaElement;
@@ -240,18 +272,41 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
       }
     }
 
+    function updatePanel(panel: HTMLElement) {
+      showEmptyState(panel);
+      const target = panel.closest(".home-folder")?.querySelector<HTMLElement>(".folder-covers");
+      if (target) presentation.covers(panels.get(panel) ?? [], target);
+    }
+
+    function arrange(watchChanged = false) {
+      const refreshPins = presentation.arrange(displayed, saved, watchChanged);
+      for (const panel of panels.keys()) updatePanel(panel);
+      return refreshPins;
+    }
+
     function paintHome() {
+      pinned = new Set(saved.pinned);
+      parents.clear();
+      folderIndex.clear();
+      panels.clear();
+      displayed = [];
+      saved.folders.forEach((folder, i) => {
+        folderIndex.set(folder.id, i);
+        folder.rows.forEach(key => parents.set(key, folder));
+      });
+      repeats.setAttribute("aria-pressed", String(saved.hideRepeats === true));
       if (!refs.length) return;
       home.innerHTML = "";
+      const removed = hiddenRows(saved);
       for (const i of available) {
         const row = rows[i]!, label = name(i);
         row.querySelector(".rail-title")!.textContent = label;
         row.querySelector(".rail-hide")!.setAttribute("aria-label", "Hide " + label);
         const addon = refs[i].addon.manifest.name;
         row.querySelector("[data-feature]")!.setAttribute("aria-label", "Feature " + label + " from " + (layoutName(addon) ? addon : "catalogue"));
-        row.hidden = hiddenByLayout(saved, keys[i]) || needsGenre(i);
+        row.hidden = removed.has(keys[i]) || needsGenre(i);
       }
-      if (available.some(i => !hiddenByLayout(saved, keys[i]) && needsGenre(i))) {
+      if (available.some(i => !removed.has(keys[i]) && rows[i]!.hidden)) {
         const notice = document.createElement("p");
         notice.id = "home-genre-notice";
         notice.className = "muted";
@@ -261,16 +316,22 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
       }
       for (const id of roots()) {
         const i = index.get(id);
-        if (i !== undefined) { home.appendChild(rows[i]!); continue; }
-        const number = saved.folders.findIndex(folder => folder.id === id);
+        if (i !== undefined) {
+          home.appendChild(rows[i]!);
+          if (managed(i)) displayed.push(i);
+          continue;
+        }
+        const number = folderIndex.get(id)!;
         const group = saved.folders[number];
         const all = members(group).map(key => index.get(key)!);
+        displayed.push(...all.filter(managed));
         const shown = all.filter(i => !rows[i]!.hidden);
         const section = document.createElement("section");
         section.className = "home-folder";
         section.hidden = !shown.length;
         section.innerHTML = `<h2><button type="button" class="home-folder-toggle" id="home-folder-${number}" data-home-folder
           aria-expanded="${opened === id && !!shown.length}" aria-controls="home-folder-rows-${number}">
+          <span class="folder-covers"></span>
           <span class="layout-caption"><strong>${escapeHtml(group.name)}</strong>
             <span>${escapeHtml(shown.slice(0, 3).map(name).join(" · "))}</span></span>
           <span>${shown.length} row${shown.length === 1 ? "" : "s"}</span>
@@ -282,7 +343,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
         const button = section.querySelector("button")!;
         panel.hidden = opened !== id || !shown.length;
         for (const i of all) panel.appendChild(rows[i]!);
-        showEmptyState(panel);
+        panels.set(panel, all);
         button.addEventListener("click", () => {
           if (!active() || !button.isConnected) return;
           const open = panel.hidden;
@@ -294,11 +355,12 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
           opened = open ? id : undefined;
           panel.hidden = !open;
           button.setAttribute("aria-expanded", String(open));
+          arrange();
           if (open) {
             const first = shown.find(i => !rows[i]!.classList.contains("rail-empty"));
             (first !== undefined && rows[first]!.querySelector<HTMLElement>("a.poster:not([hidden]), .catalog-more") || button).focus();
           } else button.focus();
-          refreshReleases();
+          refreshReleases(saved.hideRepeats);
         });
         home.appendChild(section);
       }
@@ -307,11 +369,12 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
         const genre = saved.genres?.[keys[i]];
         const changed = genres.get(i) !== genre;
         if (hidden.has(i) === hide && !changed) continue;
+        if (changed) presentation.clear(i);
         if (genre) genres.set(i, genre); else genres.delete(i);
         if (hide) hidden.add(i); else hidden.delete(i);
         visibility(i, hide, changed);
       }
-      refreshReleases();
+      refreshReleases(arrange());
     }
 
     const admittedLayout = JSON.stringify(received);
@@ -336,17 +399,22 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
 
     function previewOrder(ids: string[]) {
       const preview = document.getElementById("catalog-preview")!;
+      const focus = document.activeElement;
+      const previous = focus && preview.contains(focus) ? focus.id : undefined;
       preview.innerHTML = "";
       for (const id of ids) {
         const i = index.get(id);
-        const group = saved.folders.find(folder => folder.id === id);
+        const number = folderIndex.get(id);
+        const group = number === undefined ? undefined : saved.folders[number];
         const section = i === undefined ? null : rows[i];
-        const opener = group ? document.getElementById("home-folder-" + saved.folders.indexOf(group)) : null;
+        const opener = group ? document.getElementById("home-folder-" + number) : null;
         if (section?.hidden || section?.classList.contains("rail-empty") || (group && !opener) || opener?.closest("[hidden]")) continue;
         const button = document.createElement("button");
+        button.id = group ? "preview-folder-" + number : "preview-row-" + i;
         button.type = "button";
         button.className = "board-unhide";
-        button.textContent = group ? group.name + " · Folder" : name(i!);
+        button.textContent = group ? group.name + " · Folder" : name(i!) +
+          (managed(i!) ? " · " + styleSummary(saved.rowStyles?.[id], profileWide) : "");
         button.addEventListener("click", () => {
           if (!active() || !editing || !button.isConnected) return;
           edit.click();
@@ -358,6 +426,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
         preview.appendChild(button);
       }
       if (!preview.children.length) preview.textContent = "No catalogues are visible.";
+      if (previous) (document.getElementById(previous) ?? preview.querySelector("button") ?? repeats).focus();
     }
 
     function paintEditor(focus?: string) {
@@ -394,10 +463,10 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
               expanded, selected: selected && layoutGenre(selected, publishable) ? selected : undefined,
               options: expanded && options ? [...new Set(options.filter(value => layoutGenre(value, publishable)))] : undefined,
             } : undefined;
-            return layoutEntry(saved, { ...flags, number: row, name: name(row), group, genre,
+            return layoutEntry(saved, { ...flags, number: row, name: name(row), group, genre, presentation: managed(row),
               source: source + " · Add-on " + (addons.indexOf(addon) + 1) }, choosing === row);
           }
-          const number = saved.folders.findIndex(folder => folder.id === key);
+          const number = folderIndex.get(key)!;
           const folder = saved.folders[number], children = members(folder);
           return layoutEntry(saved, { ...flags, number, name: folder.name, folder: true,
             source: `Folder · ${children.length} row${children.length === 1 ? "" : "s"}` }, false) + entries(children, number);
@@ -455,6 +524,18 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
         return;
       }
       if (!id) return;
+      if (!folder && managed(i) && ["provider", "earliest", "latest", "default", "portrait", "landscape"].includes(action)) {
+        const rowStyles = { ...saved.rowStyles };
+        const style = { ...rowStyles[id] };
+        if (action === "provider") delete style.order;
+        else if (action === "latest" || action === "earliest") style.order = action;
+        else if (action === "default") delete style.artwork;
+        else if (action === "portrait" || action === "landscape") style.artwork = action;
+        if (style.order || style.artwork) rowStyles[id] = style;
+        else delete rowStyles[id];
+        commit({ ...saved, rowStyles }, name(i) + " · " + styleSummary(style, profileWide), button.id);
+        return;
+      }
       if (action === "genre" || action === "cancelgenre") {
         choosing = undefined;
         filtering = filtering === i ? undefined : i;
@@ -535,6 +616,10 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
       }
     });
     document.getElementById("catalog-done")!.addEventListener("click", () => edit.click());
+    repeats.addEventListener("click", () => {
+      if (editing) commit({ ...saved, hideRepeats: !saved.hideRepeats },
+        saved.hideRepeats ? "Repeats shown." : "Repeats hidden.", repeats.id);
+    });
     document.getElementById("catalog-reset")!.addEventListener("click", () => {
       if (editing && commit(blankLayout(), received ? "Synced Home layout restored." : "Home layout reset.", "catalog-reset")) resetWatch();
     });
@@ -560,23 +645,42 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
     window.addEventListener("storage", storage);
     document.addEventListener("keydown", escape);
     paintHome();
-    const origin = returning ? home.querySelector<HTMLElement>('[data-home-folder][aria-expanded="true"]') : null;
+    const origin = returning?.folder ? home.querySelector<HTMLElement>('[data-home-folder][aria-expanded="true"]') :
+      returning ? edit : null;
     origin?.focus();
     return {
       releaseRows,
-      refreshPreview() { if (editing) previewOrder(roots()); },
+      managed,
+      refreshWatch() {
+        arrange(true);
+        if (editing) previewOrder(roots());
+      },
       withdrawn(i: number) {
         if (!active() || !genres.has(i) || allowedGenre(i, genres.get(i)!)) return;
         paintHome();
         if (editing) paintEditor("catalog-genre-" + i);
         status.textContent = "This genre is unavailable. Clear it or choose another genre.";
       },
-      rendered(i: number) {
+      rendered(i: number, batch: MountedTitle[], more: boolean) {
+        const { addon, def } = refs[i];
+        const result = managed(i) ? presentation.append(i, batch, more,
+          previewAllowed(def) && previewAllowed(addon.manifest)) : undefined;
         const panel = rows[i]?.closest<HTMLElement>(".home-folder-rows");
-        if (panel) showEmptyState(panel);
-        if (!returning || !origin || document.activeElement !== origin || returning.row !== keys[i] || !active()) return;
+        if (panel) updatePanel(panel);
+        if (result && result.touched.size > 1) {
+          const changed = new Set<HTMLElement>();
+          for (const n of result.touched) {
+            const group = rows[n]?.closest<HTMLElement>(".home-folder-rows");
+            if (group && group !== panel) changed.add(group);
+          }
+          for (const group of changed) updatePanel(group);
+          refreshReleases(true);
+        }
+        if (editing && (rows[i]?.classList.contains("rail-empty") || (result?.touched.size ?? 0) > 1)) previewOrder(roots());
+        if (!returning || !origin || document.activeElement !== origin || returning.row !== keys[i] || !active()) return result;
         const cards = rows[i]?.querySelectorAll<HTMLElement>("a.poster:not([hidden])") ?? [];
         Array.from(cards).find(card => card.getAttribute("href") === returning.href)?.focus();
+        return result;
       },
       dispose() {
         clearImport();

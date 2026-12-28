@@ -19,6 +19,7 @@ trap 'rm -rf "$out"' EXIT
     sed -n "/^struct $type:/,/^}$/p" app/SourcesShared/CoreModels.swift
   done
   sed -n '/^enum CoreLoadable</,/^}$/p' app/SourcesShared/CoreModels.swift
+  sed -n '/^enum LiveTypes {/,/^}$/p' app/SourcesShared/CoreModels.swift
   sed -n '/^struct CatalogOrderSnapshot:/,/^}$/p' app/SourcesShared/CatalogPreferences.swift
   sed -n '/^indirect enum VortxJSON:/,/^}$/p' app/SourcesShared/VortxResourceBridge.swift
   sed -n '/^enum CatalogLayoutKey {/,/^}/p' app/SourcesShared/CatalogPreferences.swift

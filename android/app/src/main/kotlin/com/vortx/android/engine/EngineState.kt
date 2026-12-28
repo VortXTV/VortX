@@ -9,6 +9,9 @@ import com.vortx.android.iptv.LiveGuidePolicy
 import com.vortx.android.model.AddonOrder
 import com.vortx.android.model.AuthState
 import com.vortx.android.model.Catalog
+import com.vortx.android.model.creditText
+import com.vortx.android.model.creditRoles
+import com.vortx.android.model.roleLabel
 import com.vortx.android.model.ContinueSchedule
 import com.vortx.android.model.ContinueTiming
 import com.vortx.android.model.cwItemIsFinished
@@ -29,6 +32,7 @@ import com.vortx.android.model.MediaType
 import com.vortx.android.model.MediaRelation
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
+import com.vortx.android.model.SearchTitleFacts
 import com.vortx.android.model.continueWatchingEpisodeFromVideoIdentity
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
@@ -73,8 +77,11 @@ internal object EngineState {
     internal fun parseDiscoverCatalogs(json: String, catalogue: GroupPreview? = null): List<Catalog> =
         parseCatalogs(json, emptyMap(), discover = true, catalogue = catalogue)
 
+    internal fun parseSearchCatalogs(json: String, providers: Map<String, String>): List<Catalog> =
+        parseCatalogs(json, providers, discover = false, search = true)
+
     private fun parseCatalogs(
-        json: String, titleMap: Map<String, String>, discover: Boolean, catalogue: GroupPreview? = null,
+        json: String, titleMap: Map<String, String>, discover: Boolean, catalogue: GroupPreview? = null, search: Boolean = false,
     ): List<Catalog> {
         val root = json.toJsonObjectOrNull() ?: return emptyList()
         val catalogs = root.optJSONArray("catalogs") ?: return emptyList()
@@ -113,6 +120,12 @@ internal object EngineState {
                     val evidence = if (!discover && LiveTypes.contains(raw.optString("type"))) null
                         else GroupPreview.from(raw).withinCatalogue(catalogue)
                     val item = parseMetaPreview(raw, evidence, discover, source)
+                    if (search) {
+                        if (SearchTitleFacts.visible(raw)) {
+                            items += item.copy(searchFacts = SearchTitleFacts.read(raw, source, titleMap[rowId]))
+                        }
+                        continue
+                    }
                     if (discover) {
                         items += item
                         continue
@@ -610,6 +623,7 @@ internal object EngineState {
             directTrailer = if (youtube == null) com.vortx.android.trailer.DirectTrailer.from(metaObj, type, archiveKeys.keys) else null,
             relations = parseRelations(metaObj),
             movieVideoId = VortxResourceProjection.movieVideoId(metaObj),
+            information = com.vortx.android.model.DetailInformation.selected(metaObj),
             contentAdvisories = com.vortx.android.advisories.ContentAdvisories.selected(metaObj),
             seriesFinaleId = if (type == MediaType.SERIES) metaObj.seriesFinaleId() else null,
         )
@@ -1087,9 +1101,11 @@ internal object EngineState {
         val videos = meta.optJSONArray("videos") ?: return emptyList()
         val series = meta.opt("type") == "series"
         val parent = (meta.opt("id") as? String)?.takeIf { series && meta.shuffleOnDemand() }
+        val titleVisible = SearchTitleFacts.visible(meta)
         val out = mutableListOf<Episode>()
         for (i in 0 until videos.length()) {
             val v = videos.optJSONObject(i) ?: continue
+            val previewAllowed = titleVisible && SearchTitleFacts.visible(v)
             out += Episode(
                 id = v.optString("id"),
                 title = v.optStringOrNull("title") ?: "Episode ${v.optInt("episode", i + 1)}",
@@ -1098,8 +1114,8 @@ internal object EngineState {
                 hasExplicitSeason = v.opt("season")?.toString()?.toIntOrNull() != null,
                 hasExplicitEpisode = v.opt("episode")?.toString()?.toIntOrNull() != null,
                 shuffleBlocked = series && (parent == null || !v.shuffleAllowed(parent)),
-                overview = v.optStringOrNull("overview"),
-                thumbnail = v.optStringOrNull("thumbnail"),
+                overview = if (previewAllowed) v.optStringOrNull("overview") else null,
+                thumbnail = if (previewAllowed) v.optStringOrNull("thumbnail") else null,
                 released = v.optStringOrNull("released"),
             )
         }
@@ -1195,29 +1211,19 @@ internal object EngineState {
         return null
     }
 
-    private val unsafeCredit = Regex("""^[A-Za-z][A-Za-z0-9+.-]*:|[<>@\\\p{Cc}\p{Cf}]""")
-
-    private fun creditText(raw: Any?): String? {
-        if (raw !is String || raw.length > 160 || raw.toByteArray().size > 160) return null
-        return raw.trim().takeUnless {
-            it.isEmpty() || it.equals("null", ignoreCase = true) || it.startsWith("/") ||
-                "://" in it || unsafeCredit.containsMatchIn(it)
-        }
-    }
-
     // Read only the selected item's display fields. Its IDs and photos never become person actions.
     private fun parseCredits(meta: JSONObject, vararg categories: String): List<CastMember> {
-        val people = linkedMapOf<String, CastMember>()
+        if (!SearchTitleFacts.visible(meta)) return emptyList()
+        val people = linkedMapOf<Pair<String, String?>, CastMember>()
+        val cast = "cast" in categories
         fun add(raw: Any?) {
             val row = raw as? JSONObject
-            if (row != null && "cast" in categories &&
-                !com.vortx.android.person.TMDBPersonClient.performance(row)) return
+            if (row != null && (!SearchTitleFacts.visible(row) ||
+                    cast && !com.vortx.android.person.TMDBPersonClient.performance(row))) return
             val name = creditText(row?.opt("name") ?: raw) ?: return
-            val prior = people[name]
-            if (prior?.character != null || (prior == null && people.size >= 64)) return
-            val character = creditText(row?.opt("character")) ?: creditText(row?.opt("role"))
-                ?: creditText(row?.optJSONArray("roles")?.optJSONObject(0)?.opt("character"))
-            people[name] = CastMember(prior?.id ?: -(people.size + 1), name, character, null)
+            if (people.size >= 64) return
+            val character = if (cast) row?.creditRoles()?.roleLabel() else null
+            if (name to character !in people) people[name to character] = CastMember(-(people.size + 1), name, character, null)
         }
         for (key in categories) {
             val raw = meta.opt(key)

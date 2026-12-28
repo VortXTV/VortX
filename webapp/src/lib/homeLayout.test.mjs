@@ -246,3 +246,17 @@ test("genre and search agree on split, empty and mixed catalogue grants", async 
     assert.equal(supportsCatalogGenre({ addon, def }, "Drama"), expected, label);
   }
 });
+
+test("Catalogue presentation only admits known profile options under hashed row keys", async () => {
+  const { blankLayout } = await import("./homeLayout.ts");
+  const key = catalogKey(row);
+  const layout = { ...blankLayout(), hideRepeats: true, rowStyles: { [key]: { order: "latest", artwork: "portrait" } } };
+  const read = patch => readLayout(JSON.stringify({ ...layout, ...patch }));
+  assert.deepEqual(read({}), layout);
+  for (const invalid of [null, [], "", { public: { artwork: "portrait" } }, { [key]: null },
+    { [key]: { order: "other" } }, { [key]: { artwork: "square" } }, { [key]: { order: "earliest", url: "private" } }]) {
+    assert.equal(read({ rowStyles: invalid }), null);
+  }
+  for (const invalid of [null, 1, "on", {}]) assert.equal(read({ hideRepeats: invalid }), null);
+  assert.equal(read({ extra: true }), null);
+});

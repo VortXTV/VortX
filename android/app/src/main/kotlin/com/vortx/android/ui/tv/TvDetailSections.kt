@@ -71,6 +71,9 @@ import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.viewmodel.PersonViewModel
+import com.vortx.android.ui.details.DetailPage
+import com.vortx.android.ui.details.EpisodeReadingControl
+import com.vortx.android.ui.details.readingScores
 import com.vortx.android.ui.components.EpisodeNavigation
 import com.vortx.android.ui.components.EpisodeNavigationControls
 import com.vortx.android.ui.components.EpisodeOrder
@@ -114,6 +117,9 @@ internal fun TvSeasonEpisodeSection(
     visit: EpisodeVisit,
     visitCurrent: () -> Boolean,
     onJumpEpisode: (Episode) -> Unit,
+    readingPage: DetailPage,
+    castMembers: List<CastMember>,
+    onPerson: (PersonSeed) -> Unit,
     spoilerSafe: Boolean,
     revealedEpisodeIds: Set<String>,
     onRevealEpisode: (String) -> Unit,
@@ -138,8 +144,10 @@ internal fun TvSeasonEpisodeSection(
             value = VortXRatingsClient.episodes(detail.id, activeSeason) ?: emptyMap()
         }
     }
-    val navigation = remember(visit, detail.videos, spoilerSafe, detail.watchedVideoIds, revealedEpisodeIds, episodeScores) {
-        EpisodeNavigation(detail.videos, activeSeason, spoilerSafe, detail.watchedVideoIds, revealedEpisodeIds, episodeScores)
+    val navigation = remember(visit, detail.videos, spoilerSafe, detail.watchedVideoIds, revealedEpisodeIds,
+        episodeScores, readingPage.options.hideText) {
+        EpisodeNavigation(detail.videos, activeSeason, spoilerSafe, detail.watchedVideoIds, revealedEpisodeIds, episodeScores,
+            hideSynopsis = readingPage.options.hideText)
     }
     var order by remember(visit) { mutableStateOf(EpisodeOrder.ASCENDING) }
     val visibleOrder = if (order == EpisodeOrder.RATING && !navigation.canRate) EpisodeOrder.ASCENDING else order
@@ -278,9 +286,11 @@ internal fun TvSeasonEpisodeSection(
                     row.forEachIndexed { column, episode ->
                         val index = rowIndex * TV_EPISODE_COLUMNS + column
                         val watched = episode.id in detail.watchedVideoIds
-                        val preview = TvEpisodePreview(episode, spoilerSafe, watched, episode.id in revealedEpisodeIds)
+                        val preview = TvEpisodePreview(episode, spoilerSafe, watched, episode.id in revealedEpisodeIds,
+                            hasGuests = readingPage.options.showCredits() &&
+                                !detail.information?.episode(episode)?.guests.isNullOrEmpty() && readingPage.editable)
                         TvEpisodeCard(
-                            episode = preview.visible,
+                            episode = preview.visible.copy(overview = navigation.synopsis(episode)),
                             veiled = preview.veiled,
                             titleHidden = preview.titleHidden,
                             watched = watched,
@@ -290,6 +300,8 @@ internal fun TvSeasonEpisodeSection(
                             onMarkThrough = onMarkThrough?.forEpisode(episode),
                             onPlayDownloaded = downloadedEpisode(downloads, episode)?.let { record -> { playDownloaded(record) } },
                             episodeAction = {
+                                EpisodeReadingControl(readingPage, detail, episode, true, navigation, castMembers,
+                                    onEditEpisodes, visitCurrent, onPerson)
                                 com.vortx.android.ui.episodes.EpisodeLabelAction(
                                     episode, episodeChoices, tv = true, manual = onEditEpisodes,
                                 )
@@ -299,7 +311,7 @@ internal fun TvSeasonEpisodeSection(
                             // keep native grid navigation.
                             upFocusRequester = if (rowIndex == 0) seasonFocus else FocusRequester.Default,
                             modifier = Modifier.weight(1f),
-                            scores = navigation.score(episode)?.ratings,
+                            scores = detail.readingScores(episode, navigation),
                         )
                     }
                     repeat(TV_EPISODE_COLUMNS - row.size) { Spacer(Modifier.weight(1f)) }
@@ -399,10 +411,12 @@ private fun TvSeasonPosterTile(
 }
 
 // Remove both fields before the card can request an image or expose a summary to TalkBack.
-internal class TvEpisodePreview(episode: Episode, spoilerSafe: Boolean, watched: Boolean, revealed: Boolean) {
+internal class TvEpisodePreview(
+    episode: Episode, spoilerSafe: Boolean, watched: Boolean, revealed: Boolean, hasGuests: Boolean = false,
+) {
     val titleHidden = spoilerVeiled(spoilerSafe, watched, revealed)
     val veiled = titleHidden &&
-        (!episode.thumbnail.isNullOrBlank() || !episode.overview.isNullOrBlank())
+        (hasGuests || !episode.thumbnail.isNullOrBlank() || !episode.overview.isNullOrBlank())
     val visible = if (veiled) episode.copy(thumbnail = null, overview = null) else episode
 
     fun select(reveal: (String) -> Unit, open: (String) -> Unit) {

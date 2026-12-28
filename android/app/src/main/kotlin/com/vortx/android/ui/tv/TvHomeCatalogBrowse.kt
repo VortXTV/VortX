@@ -34,6 +34,7 @@ internal fun TvHomeCatalogBrowse(
     onItem: (MetaItem) -> Unit,
     onDetails: (MetaItem) -> Unit,
     onLoadNextPage: (Catalog) -> Unit,
+    rowLandscape: Boolean? = null,
     onRemoveFromContinueWatching: (MetaItem) -> Unit,
 ) {
     val backFocus = remember { FocusRequester() }
@@ -84,7 +85,8 @@ internal fun TvHomeCatalogBrowse(
                         onRemoveFromContinueWatching = if (menu == PosterCardMenu.CONTINUE_WATCHING) ({ onRemoveFromContinueWatching(item) }) else null,
                     )
                 } else {
-                    TvPosterCard(item, onClick = { onItem(item) }, onFocused = {}, width = null, menu = menu, homeCatalog = catalog)
+                    TvPosterCard(item, onClick = { onItem(item) }, onFocused = {}, width = null, menu = menu, homeCatalog = catalog,
+                        rowLandscape = rowLandscape)
                 }
             }
         }

@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import Combine
 
 /// Discover pack, part 1 (app side): localized TITLE + POSTER + LOGO in the user's language across EVERY
@@ -33,6 +34,70 @@ struct LocalizedMeta: Codable, Hashable {
     let title: String
     let posterPath: String
     let logoPath: String
+    // Local cache only. A pool record with one untagged logo cannot prove an alternative.
+    var originalPath: String?
+    var originalType: String?
+
+    private static func logoPathIsValid(_ path: String) -> Bool {
+        path.range(of: #"^/[a-zA-Z0-9_-]{1,96}\.png\z"#, options: .regularExpression) != nil
+    }
+
+    /// Inspect the original response before projecting it down to a name or image path.
+    static func allowsDetail(_ record: [String: Any]) -> Bool {
+        func permits(_ key: String, _ value: Any?) -> Bool {
+            switch key.lowercased().filter(\.isLetter) {
+            case "agerestricted", "isagerestricted", "adult", "isadult", "nsfw", "isnsfw",
+                 "hidden", "ishidden", "restricted", "isrestricted", "blocked", "sensitive", "explicit",
+                 "spoiler", "isspoiler", "private", "isprivate", "removed", "regionblocked":
+                return (value as? Bool) == false || (value as? String)?.lowercased() == "false"
+            case "visible", "available", "regionavailable": return (value as? Bool) == true
+            case "agerating", "certification", "contentrating", "mpaa", "mpaarating", "rated",
+                 "maturityrating", "maturity", "parentalrating":
+                guard let text = value as? String, text.utf8.count <= 40 else { return false }
+                let code = text.uppercased().filter { $0.isLetter || $0.isNumber }
+                return !code.isEmpty && !["NC17", "X", "XX", "XXX", "R18", "18", "18A", "X18", "TVX"].contains(code)
+            default: return true
+            }
+        }
+        guard record.allSatisfy({ permits($0.key, $0.value) }) else { return false }
+        for key in ["behaviorHints", "behavior_hints", "behaviourHints", "behaviour_hints"] where record[key] != nil {
+            guard let hints = record[key] as? [String: Any],
+                  hints.allSatisfy({ permits($0.key, $0.value) }) else { return false }
+        }
+        for case let row as [String: Any] in record["links"] as? [Any] ?? [] {
+            if let key = row["category"] as? String, !permits(key, row["name"]) { return false }
+        }
+        return true
+    }
+
+    mutating func admitOriginalLogo(_ response: [String: Any], id: String, kind: String, number: String, language: String) {
+        originalPath = nil
+        originalType = nil
+        guard kind == "movie" || kind == "tv", Self.allowsDetail(response),
+              let value = response["id"] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+              value.stringValue == number, let numeric = Int(number), numeric > 0,
+              response["media_type"] == nil || response["media_type"] as? String == kind,
+              id == "tmdb:\(kind):\(number)" ||
+                (id.range(of: #"^tt[0-9]{7,10}\z"#, options: .regularExpression) != nil && response["imdb_id"] as? String == id),
+              let original = response["original_language"] as? String, original != language,
+              original.range(of: #"^[a-z]{2}\z"#, options: .regularExpression) != nil,
+              let images = response["images"] as? [String: Any], Self.allowsDetail(images),
+              let logos = images["logos"] as? [[String: Any]],
+              Self.logoPathIsValid(logoPath),
+              logos.contains(where: { Self.allowsDetail($0) && $0["iso_639_1"] as? String == language && $0["file_path"] as? String == logoPath })
+        else { return }
+        for logo in logos where logo["iso_639_1"] as? String == original {
+            guard Self.allowsDetail(logo), let path = logo["file_path"] as? String, path != logoPath, Self.logoPathIsValid(path) else { continue }
+            originalPath = path
+            originalType = kind == "tv" ? "series" : "movie"
+            break
+        }
+    }
+
+    func originalLogo(type: String) -> String? {
+        guard type == originalType, let path = originalPath, Self.logoPathIsValid(path) else { return nil }
+        return "https://image.tmdb.org/t/p/w500" + path
+    }
 
     var localizedTitle: String? { title.isEmpty ? nil : title }
     /// The full poster URL (the pool stores TMDB image PATHS only; the client prepends the CDN host + size).
@@ -154,6 +219,12 @@ final class LocalizedMetadataStore: ObservableObject {
         guard Self.isEnabled, isResolvableID(id) else { return nil }
         request(id)
         return entries[scopedKey(id)]?.logoURL
+    }
+
+    /// Consult only the existing localized response. Reading a setting never requests artwork.
+    func originalLogo(for id: String, type: String) -> String? {
+        guard Self.isEnabled, isResolvableID(id) else { return nil }
+        return entries[scopedKey(id)]?.originalLogo(type: type)
     }
 
     /// Enqueue a batch of ids for resolution (call when a rail / grid / hub page appears). Cheap + idempotent;
@@ -316,7 +387,8 @@ final class LocalizedMetadataStore: ObservableObject {
         let images = obj["images"] as? [String: Any]
         let poster = Self.pickImagePath(images?["posters"] as? [[String: Any]], lang: base)
         let logo = Self.pickImagePath(images?["logos"] as? [[String: Any]], lang: base)
-        let meta = LocalizedMeta(title: title, posterPath: poster, logoPath: logo)
+        var meta = LocalizedMeta(title: title, posterPath: poster, logoPath: logo)
+        meta.admitOriginalLogo(obj, id: id, kind: ref.kind, number: ref.tmdbID, language: base)
         return meta.isEmpty ? nil : meta
     }
 

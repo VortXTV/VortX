@@ -9,6 +9,7 @@ import { trailerTitle } from "../lib/trailer";
 import { icon } from "../lib/icons";
 import { type CWEntry, hiddenRailCount, isRailHidden, libraryText, retirePosterSaves, savedPosterItems } from "../lib/store";
 import { catalogLayout } from "./catalogLayout";
+import type { MountedTitle } from "./catalogRows";
 import { bindPosterOwner } from "../lib/posterOwner";
 import { openHomeChoices } from "../lib/homeChoices";
 import { retireContinueEpisodes, type ContinueView } from "../lib/continueView";
@@ -183,10 +184,10 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
   let releases: ReturnType<typeof bindHomeReleases>;
   const watch = bindHomeWatch(viewer, readable, viewingRails, () => {
     repaint.forEach(refresh => refresh());
+    layout?.refreshWatch();
     board.refreshWatch();
     releases?.refresh();
     stations?.refresh();
-    layout?.refreshPreview();
   }, resume);
   const board = personaliseBoard(metadata, refs, readable, posterCard, pool => mountFeatured(pool, readable, () => order.bound),
     retire, viewer, watch);
@@ -215,7 +216,11 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
         void fill(refs[i], i);
       }
     }
-  }, retire, watch.reset, () => { releases?.refresh(); stations?.refresh(); });
+  }, retire, watch.reset, repeatsChanged => {
+    if (repeatsChanged) board.refreshWatch();
+    releases?.refresh();
+    stations?.refresh();
+  }, artwork?.track);
   if (layout && viewer) releases = bindHomeReleases(viewer, layout.releaseRows, posterCard, watch);
   releaseBoard = () => {
     artwork?.dispose();
@@ -245,7 +250,6 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
       const empty = !lastVisible && !pending.length && pages.done;
       section?.classList.toggle("rail-empty", empty);
       section?.classList.toggle("home-filtered", empty && painted);
-      layout?.rendered(i);
     }
     repaint.set(i, () => {
       if (!painted) return;
@@ -275,32 +279,33 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
       failure?.remove();
       failure = undefined;
       const items = pending.splice(0, 30);
-      const html = items.map(item => posterCard(item, undefined, false, false, false, !!artwork)).join("");
+      const managed = layout?.managed(i);
+      const html = items.map(item => posterCard(item, undefined, false, false, false, !!artwork || managed)).join("");
       let firstVisible: HTMLElement | undefined;
+      const added: MountedTitle[] = [];
       if (!painted) body.innerHTML = "";
       if (html) {
         const batch = document.createElement("div");
         batch.innerHTML = html;
-        const shown: MetaItem[] = [];
         Array.from(batch.children).forEach((node, index) => {
           const card = node as HTMLElement;
           if (watch.decorate(card)) {
             firstVisible ??= card;
             lastVisible = card;
-            shown.push(items[index]);
           }
           body.appendChild(card);
-          artwork?.track(card);
+          added.push({ card, item: items[index] });
+          if (!managed) artwork?.track(card);
           releases?.track(card, items[index]);
           stations?.track(card, items[index]);
         });
         painted = true;
-        if (focused) firstVisible?.focus();
-        board.rendered(i, shown);
       }
       if (!painted) board.omit(i);
-      if (pending.length || !pages.done) {
-        const button = document.createElement("button");
+      const more = pending.length > 0 || !pages.done;
+      let next: HTMLButtonElement | undefined;
+      if (more) {
+        const button = next = document.createElement("button");
         button.type = "button";
         button.className = "chip catalog-more";
         if (pages.failed) {
@@ -313,11 +318,15 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
         button.textContent = pages.failed ? "Retry" : "Load more";
         button.addEventListener("click", () => void advance(button));
         body.appendChild(button);
-        if (focused && !firstVisible) button.focus();
-      } else if (focused && !firstVisible) {
-        (lastVisible ?? document.getElementById("edit-catalogs"))?.focus();
       }
-      visibility();
+      if (!managed) visibility();
+      const projected = layout?.rendered(i, added, more);
+      if (projected) {
+        firstVisible = projected.first;
+        lastVisible = projected.last;
+      }
+      if (focused) (firstVisible ?? next ?? lastVisible ?? document.getElementById("edit-catalogs"))?.focus();
+      if (added.length) board.rendered(i, added.filter(({ card }) => !card.hidden).map(({ item }) => item));
       releases?.rendered(i);
       stations?.rendered(i);
     }

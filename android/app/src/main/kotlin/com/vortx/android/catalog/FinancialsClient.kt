@@ -1,6 +1,10 @@
 package com.vortx.android.catalog
 
-import java.util.Locale
+import com.vortx.android.model.MovieMoney
+import com.vortx.android.model.wholeAmount
+import com.vortx.android.person.TMDBPersonClient
+import org.json.JSONObject
+import java.text.NumberFormat
 
 /// DET "Financials": a movie's budget + box office (revenue), the Android port of Apple
 /// `TMDBClient.details` / the detail view's `financialsRow`. Resolved from an IMDb id through the keyless
@@ -18,39 +22,30 @@ object FinancialsClient {
     suspend fun financials(imdbId: String, isSeries: Boolean): Financials? {
         if (isSeries || !imdbId.startsWith("tt")) return null
         val found = CatalogTmdbEdge.getJson("/find/$imdbId?external_source=imdb_id") ?: return null
-        val tmdbId = found.optJSONArray("movie_results")?.optJSONObject(0)
-            ?.optInt("id", 0)?.takeIf { it > 0 } ?: return null
+        val tmdbId = TMDBPersonClient.creditTitle(found, "movie") ?: return null
         val movie = CatalogTmdbEdge.getJson("/movie/$tmdbId") ?: return null
-        val budget = movie.optLong("budget", 0L)
-        val revenue = movie.optLong("revenue", 0L)
+        if (movie.has("imdb_id") && movie.opt("imdb_id") != imdbId) return null
+        return fromMovie(tmdbId, movie)
+    }
+
+    internal fun fromMovie(tmdbId: Int, movie: JSONObject): Financials? {
+        if (movie.opt("id") != tmdbId || tmdbId <= 0 ||
+            movie.has("currency") && movie.opt("currency") != "USD" ||
+            movie.has("media_type") && movie.opt("media_type") != "movie") return null
+        val budget = movie.wholeAmount("budget") ?: 0L
+        val revenue = movie.wholeAmount("revenue") ?: 0L
         if (budget <= 0L && revenue <= 0L) return null
         return Financials(budget = budget, revenue = revenue)
     }
 
-    /// "Budget $200M  ·  Box Office $1.4B  ·  Profit 7.0x" -- both values (each hidden when zero) plus a
-    /// profit multiple when both are positive. Null when neither value formats. Mirrors Apple
-    /// `financialsText`.
-    fun financialsText(f: Financials): String? {
-        val parts = ArrayList<String>(3)
-        shortMoney(f.budget)?.let { parts += "Budget $it" }
-        shortMoney(f.revenue)?.let { parts += "Box Office $it" }
-        if (f.budget > 0L && f.revenue > 0L) {
-            parts += String.format(Locale.US, "Profit %.1fx", f.revenue.toDouble() / f.budget.toDouble())
-        }
-        return if (parts.isEmpty()) null else parts.joinToString("  ·  ")
-    }
+    /** Gross box office alone cannot establish profit. */
+    fun financialsText(f: Financials) = financialsText(MovieMoney("USD", f.budget, f.revenue), "Budget", "Box Office")
 
-    /// Compact USD for the facts row: "$1.5K" / "$200M" / "$2.4B". Null for a non-positive amount.
-    /// Locale-fixed (US) so the "$" and decimal read the same on every device. Mirrors Apple
-    /// `TMDBClient.shortMoney`.
-    fun shortMoney(value: Long): String? {
-        if (value <= 0L) return null
-        val v = value.toDouble()
-        return when {
-            v >= 1_000_000_000 -> String.format(Locale.US, "$%.1fB", v / 1_000_000_000)
-            v >= 1_000_000 -> String.format(Locale.US, "$%.0fM", v / 1_000_000)
-            v >= 1_000 -> String.format(Locale.US, "$%.0fK", v / 1_000)
-            else -> "$$value"
-        }
+    internal fun financialsText(money: MovieMoney, budget: String, revenue: String): String? {
+        val numbers = NumberFormat.getIntegerInstance()
+        fun amount(label: String, value: Long?) =
+            value?.takeIf { it > 0 }?.let { "$label ${money.currency} ${numbers.format(it)}" }
+        return listOfNotNull(amount(budget, money.budget), amount(revenue, money.revenue))
+            .joinToString("  ·  ").ifEmpty { null }
     }
 }

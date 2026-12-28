@@ -65,6 +65,7 @@ fun MergedDiscoverSearchScreen(
         if (hasQuery || liveRow != null) {
             CompositionLocalProvider(LocalCardTrailerAdmission provides { _, _ -> controls.acceptsResult() }) {
                 SearchResultRails(
+                    controls = controls,
                     query = query,
                     items = (searchState.content as? UiState.Success)?.data.orEmpty(),
                     isLoading = searchState.isLoading,

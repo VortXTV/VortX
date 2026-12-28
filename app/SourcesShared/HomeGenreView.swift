@@ -97,6 +97,8 @@ struct HomeGenreView: View {
     let owner: HomeCatalogueStore.Owner
     let revision: UUID
     let isActive: Bool
+    let page: HomeReleasePage?
+    let ordered: [CoreMeta]?
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var store = HomeCatalogueStore.shared
     @ObservedObject private var liveProtection = LiveTVPreferences.shared
@@ -111,7 +113,7 @@ struct HomeGenreView: View {
     var body: some View {
         VStack(alignment: .leading) {
             if let visit, visit.current {
-                HomeGenrePage(visit: visit, results: visit.results, grid: false)
+                HomeGenrePage(visit: visit, results: visit.results, grid: false, page: page, ordered: ordered)
             } else if appeared, isActive, scenePhase == .active, owner == store.owner, revision == store.revision {
                 VStack(alignment: .leading, spacing: Theme.Space.sm) {
                     Text("This genre filter is unavailable. Check the add-on or clear the filter.")
@@ -174,6 +176,13 @@ private struct HomeGenrePage: View {
     let visit: HomeGenreVisit
     @ObservedObject var results: HomeGenreResults
     let grid: Bool
+    var page: HomeReleasePage?
+    var ordered: [CoreMeta]?
+    @Environment(\.homeCatalogueShape) private var homeCatalogueShape
+    #if os(tvOS)
+    @ObservedObject private var apiKeys = ApiKeys.shared
+    #endif
+    @State private var gridOrder = HomeCatalogueGridOrder()
     @Environment(\.homeGenreHistory) private var watchHistory
     @ObservedObject private var store = HomeCatalogueStore.shared
     @ObservedObject private var liveProtection = LiveTVPreferences.shared
@@ -185,7 +194,7 @@ private struct HomeGenrePage: View {
 
     var body: some View {
         let history = results.items.first.map { LiveTypes.contains($0.type) } == true ? HomeWatchHistory() : watchHistory
-        let cards = history.visible(results.items.excludingUnboundLive(LiveStationPrivacy.membership, provider: visit.source.stationProvider))
+        let cards = displayed(history)
         Group {
             if !visit.current {
                 Text("These catalogues changed. Return to Home and try again.")
@@ -193,7 +202,7 @@ private struct HomeGenrePage: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.Space.md) {
                         Text(title).screenTitleStyle()
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 300))], spacing: Theme.Space.md) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: min(cardWidth, 240), maximum: 360))], spacing: Theme.Space.md) {
                             ForEach(cards, id: \.catalogIdentity) { item in card(item) }
                         }
                         controls(empty: cards.isEmpty)
@@ -248,8 +257,22 @@ private struct HomeGenrePage: View {
         }
     }
 
+    private func displayed(_ history: HomeWatchHistory) -> [CoreMeta] {
+        let ranking = store.layout[style: visit.row].ranking
+        let source: [CoreMeta]
+        if grid {
+            source = gridOrder.ranked(results.items, by: ranking, region: prefs.homeCatalogueRegion)
+        } else if let ordered, page?.origin == ObjectIdentifier(results), page?.count == results.items.count {
+            source = ordered
+        } else {
+            source = results.items
+        }
+        return history.visible(source.excludingUnboundLive(LiveStationPrivacy.membership, provider: visit.source.stationProvider))
+    }
+
     private var releasePage: [String: HomeReleasePage] {
-        guard !grid, store.layout.releaseSources.contains(visit.row),
+        let style = store.layout[style: visit.row]
+        guard !grid, store.layout.releaseSources.contains(visit.row) || store.layout.hideRepeats || style.ranking != .provider,
               visit.current, !results.items.isEmpty else { return [:] }
         let page = HomeReleasePage(origin: ObjectIdentifier(results), count: results.items.count) { [visit] in
             visit.current ? visit.results.items.excludingUnboundLive(LiveStationPrivacy.membership, provider: visit.source.stationProvider) : nil
@@ -258,11 +281,18 @@ private struct HomeGenrePage: View {
     }
 
     private var title: String { "\(visit.source.title) · \(visit.filter.value)" }
+    private var landscape: Bool {
+        #if os(tvOS)
+        homeCatalogueShape.landscape(default: prefs.landscapeCards && apiKeys.hasTMDB)
+        #else
+        homeCatalogueShape.landscape(default: prefs.landscapeCards)
+        #endif
+    }
     private var cardWidth: CGFloat {
         #if os(tvOS)
-        300
+        landscape ? 380 : 250
         #else
-        180
+        landscape ? 228 : 152
         #endif
     }
 
@@ -277,6 +307,8 @@ private struct HomeGenrePage: View {
             Text("No titles for this genre.")
         } else if results.offset != nil {
             Button("Load more") { visit.load() }.buttonStyle(ChipButtonStyle())
+        } else if empty && store.layout.hideRepeats {
+            Text("No additional titles to show.")
         } else if empty {
             Text("Watched titles are hidden.")
         } else if results.items.count >= XperienceCatalogClient.maximumItems {
@@ -308,7 +340,8 @@ private struct HomeGenrePage: View {
                         .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 120, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: (landscape ? cardWidth * 9 / 16 : cardWidth * 1.5) - Theme.Space.md * 2,
+                   alignment: .leading)
             .padding(Theme.Space.md).vortxSettingsCard()
         }
         .buttonStyle(RowFocusStyle())

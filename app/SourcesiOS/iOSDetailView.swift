@@ -573,7 +573,6 @@ struct iOSDetailView: View {
         loadCollection()
         loadRatings()
         loadWatchProviders()
-        loadFinancials()
         loadReleaseDates()
         loadSimilarFallback()
     }
@@ -731,7 +730,10 @@ struct iOSDetailView: View {
     @State private var torrentPrime: Task<Void, Never>?  // outstanding torrent /create retry loop, cancelled on disappear / new pick
     @State private var similarItems: [MetaPreview] = []
     @State private var similarViewer: RecommendationFeedback.Viewer?
+    @State private var similarTitle: String?
     @ObservedObject private var feedback = RecommendationFeedback.shared
+    private var detailOptions: DetailPresentation { feedback.detailOptions }
+    @State private var detailSeason: DetailSeasonSelection?
     @State private var recommendationNotice: RecommendationNotice?
     /// The title's trailers, featurettes, clips and behind-the-scenes videos (Trailers & Extras).
     @State private var titleVideos: [TMDBClient.TitleVideo] = []
@@ -760,11 +762,12 @@ struct iOSDetailView: View {
     @State private var castMembers: [TMDBClient.CastMember] = []
     @State private var castMatchRoute: CastMatchRoute?
     @State private var creditsKey: String?
+    @State private var creditsViewer: RecommendationFeedback.Viewer?
     /// TMDB's overview for this title, used when the engine meta carries no description (a hub-seeded
     /// tt id not yet in Cinemeta loads meta=nil, which used to leave the synopsis empty).
     @State private var fallbackOverview: String?
     @State private var watchAvail: TMDBClient.WatchAvailability?
-    @State private var financials: TMDBClient.Financials?
+    @State private var financials: (id: String, values: TMDBClient.Financials)?
     @State private var releaseDates: TMDBClient.ReleaseDates?   // theatrical + digital, TMDB-fetched (movies only)
     @AppStorage("vortx.detail.showFinancials") private var showFinancials = true   // budget + box office on movie detail (movies only, needs a TMDB key)
     /// #37: a trailer id fetched from Cinemeta when the engine's detail meta carries none. Some catalog
@@ -1000,12 +1003,7 @@ struct iOSDetailView: View {
                                         .frame(maxWidth: geo.size.width > Theme.Space.wideLayoutMinWidth ? Theme.Space.contentColumn : .infinity)
                                         .frame(maxWidth: .infinity))
                                 }
-                                AnyView(whereToWatchSection)
-                                AnyView(collectionSection)
-                                AnyView(relationsSection)
-                                AnyView(collectionChronologySection)
-                                AnyView(extrasSection)
-                                AnyView(moreLikeThisSection)
+                                AnyView(orderedDetailSections)
                             }
                         }
                         .padding(.bottom, Theme.Space.xl)
@@ -1063,6 +1061,7 @@ struct iOSDetailView: View {
                             meta: m,
                             video: autoPlayEpisode,
                             season: autoPlayEpisode.season ?? season,
+                            detailSeason: detailSeason,
                             seasonEpisodes: sortedEpisodes(m.videos ?? []),
                             initialStartAtSeconds: autoPlayEpisode.id == validInitialVideoID
                                 ? validInitialResumeSeconds
@@ -1152,6 +1151,14 @@ struct iOSDetailView: View {
         detailScene
 
         .castMatchDestination($castMatchRoute)
+        .environment(\.detailInteraction, {
+            guard presentation == nil else { return }
+            cancelPendingQuickWatch()
+            trackerPlaybackTask?.cancel()
+            if !isEpisodic { WatchPartyLobby.shared.sources.manualPick(videoID: moviePlaybackMeta.videoId) }
+        })
+        .task(id: financialTitle) { await loadFinancials() }
+        .onValueChange(of: detailOptions.hideCast) { hidden in if hidden { castMatchRoute = nil } }
         // BEGIN RANDOM PICK EPISODE LIFECYCLE
         .sheet(isPresented: randomEpisodePreviewPresented) {
             if let ticket = randomEpisodePreview {
@@ -1223,7 +1230,7 @@ struct iOSDetailView: View {
                 // Catalog IDs need the provider's defaultVideoId before requesting streams.
                 core.loadMeta(type: effectiveType, id: metaRequestID)
             }
-            if let m = meta { loadSimilar(m); loadRatings(); loadWatchProviders(); loadFinancials(); loadReleaseDates(); resolveTrailerIfNeeded(m); resolvePreferredTrailerIfNeeded(m) }
+            if let m = meta { loadSimilar(m); loadRatings(); loadWatchProviders(); loadReleaseDates(); resolveTrailerIfNeeded(m); resolvePreferredTrailerIfNeeded(m) }
             // These resolve from the tt id alone, so a hub-seeded title whose Cinemeta meta never
             // arrives still gets its cast, synopsis fallback, and a More-Like-This rail (#7/#29).
             loadCredits()
@@ -1252,7 +1259,7 @@ struct iOSDetailView: View {
             resolvedTrailerID = nil   // new title: drop the previous fallback before re-resolving
             resolvedPreferredTrailerID = nil   // new title: drop the previous language-preferred pick too
             langChips = []; langChipsKey = nil   // new title: reset the language chips before recomputing
-            if let m = meta { loadSimilar(m); loadRatings(); loadWatchProviders(); loadFinancials(); loadReleaseDates(); resolveTrailerIfNeeded(m); resolvePreferredTrailerIfNeeded(m) }
+            if let m = meta { loadSimilar(m); loadRatings(); loadWatchProviders(); loadReleaseDates(); resolveTrailerIfNeeded(m); resolvePreferredTrailerIfNeeded(m) }
             loadCredits()   // meta may have surfaced the imdb defaultVideoId for a tmdb:/kitsu: catalog id
             loadCollection()   // ditto: the imdb id may only now be known for a tmdb:/kitsu: catalog id
             refreshLanguageChips()
@@ -1711,12 +1718,7 @@ struct iOSDetailView: View {
                             .frame(maxWidth: geo.size.width > Theme.Space.wideLayoutMinWidth ? Theme.Space.contentColumn : .infinity)
                             .frame(maxWidth: .infinity)
                     }
-                    whereToWatchSection
-                    collectionSection
-                    relationsSection
-                    collectionChronologySection
-                    extrasSection
-                    moreLikeThisSection
+                    orderedDetailSections
                 }
                 .padding(.bottom, Theme.Space.xl)
                 .frame(width: geo.size.width, alignment: .leading)
@@ -1745,8 +1747,8 @@ struct iOSDetailView: View {
                 releaseDatesRow
                 // #9: a clamped synopsis reads WITH the ratings block on the hero art; the full
                 // description still flows below the action row for anyone who wants all of it.
-                if let synopsis = heroOverview {
-                    Text(synopsis)
+                if !detailOptions.hideSynopsis, let synopsis = heroOverview {
+                    Text(verbatim: synopsis)
                         .font(Theme.Typography.body)
                         .foregroundStyle(Theme.Palette.textSecondary)
                         .lineLimit(3).truncationMode(.tail)
@@ -1801,15 +1803,9 @@ struct iOSDetailView: View {
                 .buttonStyle(ChipButtonStyle(selected: isWatched))
                 .accessibilityHint("Changes this movie's watched status")
             }
-            // H2: only show the full description below when it is meaningfully longer than the hero's
-            // 3-line excerpt, so a short synopsis is not printed twice on the same screen.
-            if showsFullDescriptionBelow, let overview = heroOverview {
-                Text(overview)
-                    .font(Theme.Typography.body)
-                    .foregroundStyle(Theme.Palette.textSecondary)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: Theme.Space.readableColumn, alignment: .leading)
+            FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
+                DetailSynopsisButton(synopsis: heroOverview)
+                DetailOptionsButton(offersOriginal: originalDetailLogo != nil)
             }
             if let meta, meta.behaviorHints?.hasScheduledVideos != true, presentation == nil {
                 ContentAdvisoryButton(subject: .init(type: meta.type, id: meta.id)) {
@@ -1817,7 +1813,7 @@ struct iOSDetailView: View {
                     trackerPlaybackTask?.cancel()
                 }
             }
-            creditsRows
+            if detailOptions.order.first == .cast && !detailOptions.hideCast { creditsRows }
             languageChips
         }
         .padding(.horizontal, Theme.Space.md)
@@ -1837,18 +1833,30 @@ struct iOSDetailView: View {
     /// The synopsis to render: the engine meta's description, else TMDB's overview (a hub-seeded tt id
     /// not yet in Cinemeta loads meta=nil, which used to leave both synopsis blocks empty).
     private var heroOverview: String? {
-        if let d = meta?.description, !d.isEmpty { return d }
+        if let d = meta?.description, !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return d }
+        guard let imdb = ratingsImdbID, creditsViewer == feedback.viewer, creditsKey == effectiveType + ":" + imdb else { return nil }
         return fallbackOverview
     }
 
-    /// H2: the hero band already shows a 3-line synopsis excerpt, so only repeat the FULL description in the
-    /// section below the action row when it is MEANINGFULLY longer than that excerpt (~3 lines at the readable
-    /// column width) - otherwise the two blocks are identical and the description reads as doubled. Chars,
-    /// not rendered lines, is a good-enough proxy here.
-    private static let heroSynopsisExcerptChars = 200
-    private var showsFullDescriptionBelow: Bool {
-        guard let o = heroOverview else { return false }
-        return o.count > Self.heroSynopsisExcerptChars
+    /// Keep the existing early cast position until the viewer moves it. Sources, watch
+    /// actions and episode selection have stable anchors outside the sortable sections.
+    @ViewBuilder private var orderedDetailSections: some View {
+        let options = detailOptions
+        ForEach(options.order, id: \.self) { section in
+            switch section {
+            case .cast:
+                if options.order.first != .cast && !options.hideCast {
+                    creditsRows.padding(.horizontal, Theme.Space.md)
+                }
+            case .providers: whereToWatchSection
+            case .collection:
+                collectionSection
+                collectionChronologySection
+            case .relations: relationsSection
+            case .extras: extrasSection
+            case .related: moreLikeThisSection
+            }
+        }
     }
 
     /// Circular translucent chrome overlaid on the hero art: a back chevron (top-left) that pops this
@@ -2220,14 +2228,22 @@ struct iOSDetailView: View {
         }
     }
 
+    private var originalDetailLogo: String? {
+        guard let item = meta, item.showDetailCredits else { return nil }
+        return item.originalDetailLogo ?? l10n.originalLogo(for: metaRequestID, type: effectiveType)
+    }
+
     /// The title block: the addon-provided logo when present (the editorial signature on the tvOS hero),
     /// otherwise the serif hero type.
     @ViewBuilder private var titleOrLogo: some View {
         // fanart.tv clearlogo first (when enabled), else the ERDB-aware add-on/metahub logo, else serif text.
         // When meta is nil (unreleased/new title not yet in Cinemeta) fall through to the detail id and the
         // hub card's seed logo (metahub-by-tt), so the hero shows the show LOGO instead of blanking.
-        ResolvedTitleLogo(id: meta?.behaviorHints?.defaultVideoId ?? meta?.id ?? id, type: meta?.type ?? type,
-                          fallbackLogo: l10n.logo(for: id) ?? meta?.logo ?? seedLogo ?? FeaturedHeroItem.metahubLogo(forId: id),
+        let original = detailOptions.preferOriginalArtwork ? originalDetailLogo : nil
+        let logoID = meta?.behaviorHints?.defaultVideoId ?? meta?.id ?? id
+        let fallback = meta?.logo ?? seedLogo ?? FeaturedHeroItem.metahubLogo(forId: id)
+        ResolvedTitleLogo(id: original == nil ? logoID : nil, type: meta?.type ?? type,
+                          fallbackLogo: original ?? l10n.logo(for: id) ?? fallback,
                           maxWidth: 320, maxHeight: 110, accessibilityName: l10n.title(for: id) ?? meta?.name ?? title) {
             heroTitle
         }
@@ -2314,7 +2330,7 @@ struct iOSDetailView: View {
         if !railCastMembers.isEmpty || !directors.isEmpty || !writers.isEmpty {
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 Button {
-                    withAnimation(.easeOut(duration: 0.25)) { castExpanded.toggle() }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { castExpanded.toggle() }
                 } label: {
                     // S9: same header component as Episodes / Sources / More Like This; the disclosure
                     // chevron rides at the trailing edge of the standardized header row (mirrors the way
@@ -2346,15 +2362,14 @@ struct iOSDetailView: View {
         }
     }
 
-    /// Keep the selected page's roles together. Negative IDs never route add-on names to a TMDB person.
+    /// Only provider identities can navigate. Preserve the selected page's explicit roles
+    /// separately when that page has no IDs that can be matched to the provider.
     private var railCastMembers: [TMDBClient.CastMember] {
-        let people = meta?.castCredits ?? []
-        if !castMembers.isEmpty, let imdb = ratingsImdbID, creditsKey == effectiveType + ":" + imdb,
-           !people.contains(where: { $0.character != nil }) { return castMembers }
-        return people.enumerated().map {
-            TMDBClient.CastMember(id: -1 - $0.offset, name: $0.element.name,
-                                  character: $0.element.character, profileURL: nil)
-        }
+        guard let item = meta, item.showDetailCredits else { return [] }
+        let local = item.detailCastCredits
+        let people = DetailPresentation.cast(from: local)
+        guard let imdb = ratingsImdbID, creditsViewer == feedback.viewer, creditsKey == effectiveType + ":" + imdb, !castMembers.isEmpty else { return people }
+        return local.contains(where: { $0.character != nil }) ? people + castMembers : castMembers
     }
 
     #if os(macOS)
@@ -2403,7 +2418,10 @@ struct iOSDetailView: View {
                 }
                 .padding(.vertical, 2)
             }
-            CastMatchButton(id: id, requestID: metaRequestID, type: effectiveType, route: $castMatchRoute)
+            FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
+                DetailCreditsButton(rows: railCastMembers.map { .init(member: $0, targets: []) })
+                CastMatchButton(id: id, requestID: metaRequestID, type: effectiveType, route: $castMatchRoute)
+            }
         }
     }
 
@@ -2530,6 +2548,7 @@ struct iOSDetailView: View {
                     heroPrimaryRow {
                         NavigationLink {
                             iOSEpisodeStreams(meta: m, video: primary.video, season: primary.video.season ?? 1,
+                                  detailSeason: detailSeason,
                                   seasonEpisodes: sortedEpisodes(m.videos ?? []),
                                   initialStartAtSeconds: primaryResumeSeconds,
                                   initialResumeFromLink: initialResumeFromLink && primary.video.id == validInitialVideoID && validInitialResumeSeconds != nil,
@@ -2559,7 +2578,7 @@ struct iOSDetailView: View {
                 if let m = meta, let video = primary?.video {
                     WatchPartyEntry(meta: .init(libraryId: m.id, videoId: video.id, type: "series", name: m.name,
                         poster: m.poster, season: video.season, episode: video.episode),
-                        overview: video.overview ?? m.description, artwork: m.poster,
+                        overview: detailOptions.hideSynopsis ? nil : heroOverview, artwork: m.poster,
                         onInteraction: { cancelPendingQuickWatch() })
                 }
                 // Offline (#30): open the pre-download quality picker for the primary episode, the series twin
@@ -3002,7 +3021,7 @@ struct iOSDetailView: View {
             // Secondary actions wrap beneath the CTA. FlowLayout keeps each chip at its natural width and
             // drops overflow onto the next line under the hero's hard width cap.
             FlowLayout(spacing: Theme.Space.sm) {
-                WatchPartyEntry(meta: moviePlaybackMeta, overview: meta?.description, artwork: meta?.poster,
+                WatchPartyEntry(meta: moviePlaybackMeta, overview: detailOptions.hideSynopsis ? nil : meta?.description, artwork: meta?.poster,
                                 onInteraction: { cancelPendingQuickWatch() })
                 qualityMenu(groups)
                 movieAudioLanguageMenu
@@ -3547,13 +3566,18 @@ struct iOSDetailView: View {
         return RatingRequestKey(id: imdb, type: effectiveType)
     }
 
-    /// Fetch the movie budget + box office (no-op for series / no key / no imdb id). Fail-soft; the row hides on a miss.
-    private func loadFinancials() {
-        guard showFinancials, type != "series", let imdb = ratingsImdbID, financials == nil else { return }
-        Task {
-            let f = await TMDBClient.details(imdbID: imdb, type: type)
-            await MainActor.run { financials = f }
-        }
+    private var financialTitle: String? {
+        guard showFinancials, effectiveType == "movie", let item = meta, item.type == "movie",
+              !item.indicatesLive else { return nil }
+        if let known = item.boxOffice, known.currency != "USD" || (known.budget != nil && known.revenue != nil) { return nil }
+        return ratingsImdbID
+    }
+
+    private func loadFinancials() async {
+        guard let id = financialTitle, financials?.id != id,
+              let values = await TMDBClient.details(imdbID: id, type: "movie"),
+              !Task.isCancelled, id == financialTitle else { return }
+        financials = (id, values)
     }
 
     /// Fetch the full cast (who-played-who + headshots) and TMDB's overview fallback from the keyless
@@ -3561,18 +3585,21 @@ struct iOSDetailView: View {
     /// refetch; works with meta=nil (hub-seeded tt not yet in Cinemeta). Fail-soft: a miss leaves the
     /// meta-cast fallback rail + empty overview.
     private func loadCredits() {
-        guard !LiveTypes.contains(effectiveType), let imdb = ratingsImdbID else { return }
+        guard !LiveTypes.contains(effectiveType), let imdb = ratingsImdbID,
+              HomeProjection.identity(type: effectiveType, id: imdb) != nil else { return }
         let requestedType = effectiveType
         let key = requestedType + ":" + imdb
-        guard creditsKey != key else { return }
+        guard creditsKey != key || creditsViewer != feedback.viewer else { return }
         creditsKey = key
+        creditsViewer = feedback.viewer
         castMembers = []
         fallbackOverview = nil
         let viewer = RecommendationFeedback.shared.viewer
         Task {
             guard let result = await TMDBClient.credits(imdbID: imdb, type: requestedType) else { return }
             await MainActor.run {
-                guard creditsKey == key, effectiveType == requestedType, ratingsImdbID == imdb else { return }
+                guard !Task.isCancelled, creditsKey == key, effectiveType == requestedType,
+                      ratingsImdbID == imdb, viewer == feedback.viewer else { return }
                 if !result.cast.isEmpty { castMembers = result.cast }
                 CastMatchCredits.remember(result, type: requestedType, imdb: imdb, for: viewer)
                 if fallbackOverview == nil { fallbackOverview = result.overview }
@@ -3627,28 +3654,12 @@ struct iOSDetailView: View {
         }
     }
 
-    /// Movie budget + box office (+ profit multiple), a fact line under the ratings. Opt-out via the
-    /// "Show budget & box office" setting; movies-only, hidden when TMDB has no figures.
     @ViewBuilder private var financialsRow: some View {
-        if showFinancials, type != "series", let f = financials {
-            let text = Self.financialsText(f)
-            if !text.isEmpty {
-                Text(text)
-                    .font(Theme.Typography.label)
-                    .foregroundStyle(Theme.Palette.textSecondary)
-                    .lineLimit(1).truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+        if showFinancials, effectiveType == "movie", let item = meta, !item.indicatesLive,
+           let amounts = DetailPresentation.amounts(item.boxOffice,
+               tmdb: financials?.id == financialTitle ? financials?.values : nil) {
+            DetailMoneyRow(amounts: amounts)
         }
-    }
-
-    /// "Budget $200M  ·  Box Office $1.4B  ·  Profit 7.0x" - both values (Arvio shows budget only) plus a profit multiple.
-    private static func financialsText(_ f: TMDBClient.Financials) -> String {
-        var parts: [String] = []
-        if let b = TMDBClient.shortMoney(f.budget) { parts.append("Budget \(b)") }
-        if let r = TMDBClient.shortMoney(f.revenue) { parts.append("Box Office \(r)") }
-        if f.budget > 0, f.revenue > 0 { parts.append(String(format: "Profit %.1fx", Double(f.revenue) / Double(f.budget))) }
-        return parts.joined(separator: "  ·  ")
     }
 
     /// "In theaters Mar 1, 2024  ·  Digital May 21, 2024" - both dates, each shown only when TMDB has it. Movies only.
@@ -5020,6 +5031,12 @@ struct iOSDetailView: View {
                                     watched: { episodeRailHistoryReady ? localWatchedSet : nil },
                                     scores: chartScores, offer: initialTraktNextEpisodeOffer,
                                     begin: { cancelPendingQuickWatch() }, jump: jumpToChartEpisode)
+                if initialTraktNextEpisodeOffer == nil, playbackQueueToken == nil {
+                    DetailGuestButton(item: meta, season: season, source: detailSeason,
+                        watched: episodeRailHistoryReady ? localWatchedSet : [], revealed: revealedEpisodeIds,
+                        hidden: revealAllEpisodes ? [] : wholeEpisodePage?.index.hidden ?? [],
+                        spoilerSafe: spoilerSafe, jump: jumpToChartEpisode)
+                }
             }
             if meta?.type == "series", meta?.indicatesLive == false, !selectingEpisodes,
                playbackQueueToken == nil, initialTraktNextEpisodeOffer == nil, profiles.active?.isKids == false,
@@ -5090,7 +5107,7 @@ struct iOSDetailView: View {
                 season: season, spoilerSafe: spoilerSafe, watched: watched, revealed: revealedEpisodeIds,
                 ratings: episodeRatings.byEpisode, ratingSeason: episodeRatings.season,
                 ratingTitle: episodeRatings.title, title: metaRequestID,
-                hidden: revealAllEpisodes ? [] : choices?.index.hidden ?? [])
+                hidden: revealAllEpisodes ? [] : choices?.index.hidden ?? [], hideSynopsis: detailOptions.hideSynopsis)
             let visibleEpisodes = choices?.index.present(page.episodes, reveal: revealAllEpisodes, id: \.id) ?? page.episodes
             let focusRequest = EpisodeRailFocusRequest(scope: episodeRailScope, season: season,
                 ids: visibleEpisodes.map(\.id), watched: localWatchedSet, ready: episodeRailHistoryReady,
@@ -5321,11 +5338,13 @@ struct iOSDetailView: View {
                 guard let id = meta?.id else { return }
                 let shown = season
                 let scope = EpisodeChart.Scope(title: id, viewer: episodeRailScope)
-                let scores = await TMDBClient.seasonEpisodeScores(metaID: id, season: shown)
+                let owner = feedback.viewer
+                let result = await TMDBClient.detailSeason(metaID: id, season: shown)
+                let scores = result.scores
                 guard !Task.isCancelled, meta?.id == id, season == shown else { return }
-                if scope == EpisodeChart.Scope(title: id, viewer: episodeRailScope) {
-                    chartScores.record(scores, season: shown, scope: scope)
-                }
+                guard owner == feedback.viewer, scope == EpisodeChart.Scope(title: id, viewer: episodeRailScope) else { return }
+                detailSeason = .init(viewer: owner, request: scope.request, season: shown, result: result)
+                chartScores.record(scores, season: shown, scope: scope)
                 episodeRatings = EpisodeRatings(title: id, season: shown, byEpisode: scores,
                                                 top: TMDBClient.topRatedEpisodes(scores.compactMapValues(\.headline)))
             }
@@ -5605,6 +5624,8 @@ struct iOSDetailView: View {
         if let m = meta {
             NavigationLink {
                 iOSEpisodeStreams(meta: m, video: v, season: v.season ?? season,
+                                  detailSeason: detailSeason,
+                                  rowReveal: .init(item: m, video: v),
                                   seasonEpisodes: facts.seriesOrder,
                                   initialStartAtSeconds: v.id == validInitialVideoID
                                       ? validInitialResumeSeconds
@@ -5704,7 +5725,7 @@ struct iOSDetailView: View {
         let model = GlassEpisodeCard.Model(
             number: v.episodeNumber,
             title: wholeEpisodePage?.labeledTitle(title, id: v.id) ?? title,
-            overview: hidden ? nil : v.overview,
+            overview: hidden || detailOptions.hideSynopsis ? nil : v.overview,
             spoilerHint: hidden ? String(localized: "Tap to reveal") : nil,
             runtime: [episodeRuntimeLabel(v), episodeQualityLabel(v)].compactMap { $0 }.joined(separator: " · "),
             aired: EpisodeAirDate.short(v.released),
@@ -5968,7 +5989,7 @@ struct iOSDetailView: View {
         // ImageIO downsample straight to the on-screen size (tvOS twin: EpisodeThumbImage in DetailView).
         if cardArt {
             // The glass episode card draws its own chips, progress and clip: just the art, spoiler-blurred.
-            iOSEpisodeThumbImage(url: v.thumbnail, fallbackURLs: [meta?.background, meta?.poster])
+            iOSEpisodeThumbImage(url: blurArt ? nil : v.thumbnail, fallbackURLs: blurArt ? [] : [meta?.background, meta?.poster])
                 .frame(width: width, height: height)
                 .blur(radius: blurArt ? 14 : 0)
                 .overlay {
@@ -5978,7 +5999,7 @@ struct iOSDetailView: View {
                     }
                 }
         } else {
-        iOSEpisodeThumbImage(url: v.thumbnail, fallbackURLs: [meta?.background, meta?.poster])
+        iOSEpisodeThumbImage(url: blurArt ? nil : v.thumbnail, fallbackURLs: blurArt ? [] : [meta?.background, meta?.poster])
         .frame(width: width, height: height)
         .blur(radius: blurArt ? 14 : 0)
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
@@ -6222,29 +6243,32 @@ struct iOSDetailView: View {
     // MARK: More Like This
 
     @ViewBuilder private var moreLikeThisSection: some View {
-        let visible = similarViewer == feedback.viewer ? feedback.visible(similarItems) : []
+        let visible = similarViewer == feedback.viewer && similarTitle == metaRequestID ? feedback.visible(similarItems) : []
         if !visible.isEmpty, let actions = RecommendationActions(similarViewer, notice: $recommendationNotice) {
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 iOSRailHeader(eyebrow: type == "series" ? "Similar Series" : "Similar Movies",
                               title: "More Like This")
                     .padding(.horizontal, Theme.Space.md)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: Theme.Space.sm) {
-                        ForEach(visible.prefix(20), id: \.recommendationIdentity) { item in
-                            NavigationLink {
-                                iOSDetailView(id: item.id, type: item.type, title: item.name)
-                            } label: {
-                                // Reuse the shared catalog card so the related rail honors the same poster
-                                // orientation (landscape/portrait) and hide-labels settings as every other
-                                // rail, instead of a hardcoded portrait tile (Bug: related rail stayed portrait).
-                                PosterCardiOS(id: item.id, type: item.type, name: item.name,
-                                              poster: item.poster, progress: 0, onNotInterested: { actions.hide(item) })
+                DetailRelatedPages(items: visible) { page in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: Theme.Space.sm) {
+                            ForEach(page, id: \.recommendationIdentity) { item in
+                                NavigationLink {
+                                    iOSDetailView(id: item.id, type: item.type, title: item.name)
+                                } label: {
+                                    // Reuse the shared catalog card so the related rail honors the same poster
+                                    // orientation (landscape/portrait) and hide-labels settings as every other
+                                    // rail, instead of a hardcoded portrait tile (Bug: related rail stayed portrait).
+                                    PosterCardiOS(id: item.id, type: item.type, name: item.name,
+                                                  poster: item.poster, progress: 0, onNotInterested: { actions.hide(item) })
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
+                        .padding(.horizontal, Theme.Space.md)
                     }
-                    .padding(.horizontal, Theme.Space.md)
                 }
+                .id(metaRequestID)
             }
         }
     }
@@ -6253,9 +6277,10 @@ struct iOSDetailView: View {
         guard let viewer = feedback.viewer else { return }
         guard !LiveTypes.contains(type), !meta.genres.isEmpty else { return }
         let postPlay = PostPlayCatalog.capture(id: meta.id, type: meta.type)
+        let requestedTitle = metaRequestID
         Task {
             let items = await AddonClient.similar(type: type, excludingId: id, genres: meta.genres, title: meta.name)
-            guard !Task.isCancelled, feedback.viewer == viewer else { return }
+            guard !Task.isCancelled, feedback.viewer == viewer, requestedTitle == metaRequestID else { return }
             var merged = items
             // Prepend TMDB recommendations (deduped) for richer "more like this". No key gate: the
             // recommendations call routes through the keyless catalogs edge when the user has no key.
@@ -6265,7 +6290,8 @@ struct iOSDetailView: View {
                     .filter { $0.id != id && $0.id != imdb && !existing.contains($0.id) }
                 merged = recs + items
             }
-            guard !Task.isCancelled, feedback.viewer == viewer else { return }
+            guard !Task.isCancelled, feedback.viewer == viewer, requestedTitle == metaRequestID else { return }
+            similarTitle = requestedTitle
             similarViewer = viewer
             similarItems = merged
             postPlay?.setRelated(merged)
@@ -6277,13 +6303,15 @@ struct iOSDetailView: View {
     /// so the rail still populates (#29). The full `loadSimilar` overwrites this once meta arrives.
     private func loadSimilarFallback() {
         guard let viewer = feedback.viewer else { return }
-        guard (similarItems.isEmpty || similarViewer != viewer), meta == nil,
+        guard (similarItems.isEmpty || similarViewer != viewer || similarTitle != metaRequestID), meta == nil,
               let imdb = ratingsImdbID, !LiveTypes.contains(type) else { return }
         let postPlay = PostPlayCatalog.capture(id: metaRequestID, type: effectiveType)
+        let requestedTitle = metaRequestID
         Task {
             let recs = await AddonClient.tmdbSimilar(type: type, imdbID: imdb)
                 .filter { $0.id != id && $0.id != imdb }
-            guard !Task.isCancelled, feedback.viewer == viewer, similarItems.isEmpty || similarViewer != viewer else { return }
+            guard !Task.isCancelled, feedback.viewer == viewer, requestedTitle == metaRequestID, similarItems.isEmpty || similarViewer != viewer || similarTitle != metaRequestID else { return }
+            similarTitle = requestedTitle
             similarViewer = viewer
             similarItems = recs
             postPlay?.setRelated(recs)
@@ -6473,6 +6501,10 @@ struct iOSEpisodeStreams: View {
     let meta: CoreMetaItem
     let video: CoreVideo
     let season: Int
+    var detailSeason: DetailSeasonSelection? = nil
+    var rowReveal: DetailEpisodeReveal? = nil
+    @State private var detailReveal: DetailEpisodeReveal?
+    @ObservedObject private var detailFeedback = RecommendationFeedback.shared
     let seasonEpisodes: [CoreVideo]   // ALL episodes across seasons, ordered (season, episode), for in-player Next/Prev/list + auto-advance ACROSS the season boundary (so the last episode of a season rolls into the next season's first)
     var initialStartAtSeconds: Double? = nil
     var initialResumeFromLink = false
@@ -6502,6 +6534,23 @@ struct iOSEpisodeStreams: View {
     @State private var currentVideo: CoreVideo? = nil
     @State private var episodeTargetGeneration = 0
     private var shownVideo: CoreVideo { currentVideo ?? video }
+    private var episodeHidden: Bool {
+        DetailEpisodeReveal.hidden(item: meta, video: shownVideo, row: rowReveal, revealed: detailReveal)
+    }
+    private var shownTitle: String {
+        episodeHidden ? "S\(shownSeason) · E\(shownVideo.episodeNumber)" : shownVideo.episodeTitle
+    }
+    private var episodeInformation: some View {
+        DetailEpisodeInformation(item: meta, video: shownVideo, source: detailSeason, hidden: episodeHidden) {
+            detailReveal = .init(item: meta, video: shownVideo)
+        }
+        .environment(\.detailInteraction, {
+            guard presentation == nil else { return }
+            didAutoPick = true
+            cancelPendingAutoPick()
+            WatchPartyLobby.shared.sources.manualPick(videoID: shownVideo.id)
+        })
+    }
     /// The season the page shows: follows `shownVideo` so a cross-season binge advance re-labels correctly.
     private var shownSeason: Int { shownVideo.season ?? season }
 
@@ -6626,7 +6675,8 @@ struct iOSEpisodeStreams: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                     macEpisodeBanner(width: geo.size.width, height: episodeBandHeight(viewport: geo.size.height))
-                    episodeOverviewText
+                    episodeInformation
+                        .padding(.horizontal, Theme.Space.md)
                     sourceListView(width: geo.size.width)
                 }
                 .padding(.bottom, Theme.Space.xl)
@@ -6657,7 +6707,7 @@ struct iOSEpisodeStreams: View {
         .background(Theme.Palette.canvas.ignoresSafeArea())
         // iOS-only: a macOS navigationTitle on this pushed episode-streams view crashes the shared NSToolbar.
         #if os(iOS)
-        .navigationTitle(shownVideo.episodeTitle)
+        .navigationTitle(shownTitle)
         .inlineNavigationTitle()
         .toolbar(.hidden, for: .navigationBar)
         .background(RestoreSwipeBack().frame(width: 0, height: 0).allowsHitTesting(false))
@@ -7066,7 +7116,7 @@ struct iOSEpisodeStreams: View {
                     Text(meta.name.uppercased())
                         .font(Theme.Typography.eyebrow).tracking(1.5)
                         .foregroundStyle(Theme.Palette.accent)
-                    Text(shownVideo.episodeTitle)
+                    Text(shownTitle)
                         .font(Theme.Typography.hero).tracking(-1)
                         .foregroundStyle(Theme.Palette.textPrimary)
                         .lineLimit(3).minimumScaleFactor(0.6)
@@ -7098,15 +7148,8 @@ struct iOSEpisodeStreams: View {
                 .padding(.bottom, Theme.Space.md)
             }
             #endif
-            if let overview = shownVideo.overview, !overview.isEmpty {
-                Text(overview)
-                    .font(Theme.Typography.body)
-                    .foregroundStyle(Theme.Palette.textSecondary)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: Theme.Space.readableColumn, alignment: .leading)
-                    .padding(.horizontal, Theme.Space.md)
-            }
+            episodeInformation
+                .padding(.horizontal, Theme.Space.md)
         }
         .frame(width: width, alignment: .leading)
     }
@@ -7202,7 +7245,7 @@ struct iOSEpisodeStreams: View {
         let suspended = presentation != nil
         let earlyWatch = sourceList.earlyWatchOffer.flatMap { canWatchEpisodeEarly ? $0 : nil }
         let target = PlaybackMeta(libraryId: meta.id, videoId: shownVideo.id, type: "series",
-                                  name: meta.name, poster: shownVideo.thumbnail ?? meta.poster,
+                                  name: meta.name, poster: episodeHidden ? meta.poster : (shownVideo.thumbnail ?? meta.poster),
                                   season: shownVideo.season, episode: shownVideo.episode)
         return VStack(alignment: .leading, spacing: Theme.Space.md) {
         if !suspended {
@@ -7217,7 +7260,9 @@ struct iOSEpisodeStreams: View {
                 cancelPendingAutoPick()
                 WatchPartyLobby.shared.sources.manualPick(videoID: shownVideo.id)
             }
-            WatchPartyEntry(meta: target, overview: shownVideo.overview ?? meta.description, artwork: meta.poster,
+            WatchPartyEntry(meta: target,
+                            overview: episodeHidden || detailFeedback.detailOptions.hideSynopsis ? nil : (shownVideo.overview ?? meta.description),
+                            artwork: meta.poster,
                             onInteraction: { cancelPendingAutoPick() })
             WatchPartySourceChoice(meta: target, list: sourceList, pin: sourcePin, play: { stream, origin, grant in
                 guard presentation == nil, playbackQueueToken == nil, shownVideo.id == target.videoId,
@@ -7255,7 +7300,7 @@ struct iOSEpisodeStreams: View {
             libraryModel: sourceList,
             playbackMeta: PlaybackMeta(
                 libraryId: meta.id, videoId: shownVideo.id, type: "series", name: meta.name,
-                poster: shownVideo.thumbnail ?? meta.poster, season: shownVideo.season,
+                poster: episodeHidden ? meta.poster : (shownVideo.thumbnail ?? meta.poster), season: shownVideo.season,
                 episode: shownVideo.episode
             ),
             handoffRoute: .init(generation: quickWatchRouteGeneration, episodeGeneration: episodeTargetGeneration),
@@ -7347,7 +7392,7 @@ struct iOSEpisodeStreams: View {
                 Text(meta.name.uppercased())
                     .font(Theme.Typography.eyebrow).tracking(1.5)
                     .foregroundStyle(Theme.Palette.accent)
-                Text(shownVideo.episodeTitle)
+                Text(shownTitle)
                     .font(Theme.Typography.hero).tracking(-1)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(3).minimumScaleFactor(0.6)
@@ -7363,19 +7408,6 @@ struct iOSEpisodeStreams: View {
         .cinemaHeroCard()
         .padding(.horizontal, CinemaHeroCardGeometry.inset)
         .padding(.top, Theme.Space.xs)
-    }
-
-    /// The episode overview, in the same scrolling canvas as the Mac hero (iOS keeps it inside `hero`).
-    @ViewBuilder private var episodeOverviewText: some View {
-        if let overview = shownVideo.overview, !overview.isEmpty {
-            Text(overview)
-                .font(Theme.Typography.body)
-                .foregroundStyle(Theme.Palette.textSecondary)
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: Theme.Space.readableColumn, alignment: .leading)
-                .padding(.horizontal, Theme.Space.md)
-        }
     }
 
     /// Match the scrolling detail hero: cinematic first screen, a visible next section, no pinned canvas.
@@ -7395,7 +7427,7 @@ struct iOSEpisodeStreams: View {
         Color.clear
             .frame(height: height)
             .frame(maxWidth: .infinity)
-            .overlay(alignment: .top) { FallbackArtwork(urls: [shownVideo.thumbnail, meta.background, meta.poster]) }
+            .overlay(alignment: .top) { FallbackArtwork(urls: [episodeHidden ? nil : shownVideo.thumbnail, meta.background, meta.poster]) }
             .clipped()
         .overlay(
             LinearGradient(stops: [
@@ -7419,10 +7451,6 @@ struct iOSEpisodeStreams: View {
         if !genres.isEmpty { facts.append(genres.prefix(3).joined(separator: " · ")) }
         return HStack(spacing: 6) {
             Text("S\(shownSeason) · E\(shownVideo.episode ?? 0)")
-            if let imdb = meta.imdbRating {
-                Image(systemName: "star.fill").foregroundStyle(Theme.Palette.accent)
-                Text(imdb)
-            }
             // One truncating tail line (see iOSDetailView.metaRow) so this row's minimum width stays tiny
             // and can't force the episode hero wider than the iPhone screen (right-edge clip).
             if !facts.isEmpty {

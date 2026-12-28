@@ -203,6 +203,19 @@ require(removal.contains("HomeCatalogueStore.shared.purge(account: binding.crede
 let dedicated = source("app/SourcesShared/HomeBingeCatView.swift")
 let transfer = source("app/SourcesShared/HomeCatalogueExportView.swift")
 let filtered = source("app/SourcesShared/HomeGenreView.swift")
+let tvCard = source("app/SourcesTV/SharedUI.swift")
+require(layout.contains("Hide repeated titles") && layout.contains("Reset this row") &&
+        layout.contains("Row preview") && layout.contains("RowStyle.Shape.allCases") &&
+        layout.contains("RowStyle.Ranking.allCases") && layout.contains("constrainOversizedItems: true"),
+        "catalogue row controls wrap, preview their choices and reset independently")
+require(projected.contains("HomeCatalogueCardCache()") && projected.contains("PosterImageLoader.cached(") &&
+        !projected.contains("PosterImageLoader.load(") && !projected.contains("AsyncImage") &&
+        projected.contains("cards.pageControls.contains(id)") && projected.contains("cards.rows[id]"),
+        "the shared Home uses the projected cards, explicit paging and memory-only folder art")
+require(touch.contains("homeCatalogueShape") && touch.contains("HomeCatalogueKeyboard.self") &&
+        tv.contains("homeCatalogueShape") && tvCard.contains("homeCatalogueShape") &&
+        filtered.contains("homeCatalogueShape") && filtered.contains("store.layout.hideRepeats"),
+        "phone, tablet, Mac keyboard, TV wall, TV rail and genre rows consume the shared choices")
 let results = source("app/SourcesShared/HomeGenreResults.swift")
 require(touch.contains("cataloguePresentation.keyboardRails(") &&
         touch.contains(".onPreferenceChange(HomeGenreKeyboard.self)") &&

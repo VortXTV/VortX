@@ -55,6 +55,7 @@ import com.vortx.android.home.CatalogLayoutEditor.Entry
 import com.vortx.android.home.CatalogLayoutStore
 import com.vortx.android.home.HomeLayout
 import com.vortx.android.home.HomeLayoutAccess
+import com.vortx.android.home.HomeRowStyle
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.HomeRowItem
@@ -262,6 +263,16 @@ internal fun HomeLayoutEditor(
                     HomeWatchControls(tv, layout.watch) { options ->
                         failed = !onSave(layout.copy(watch = options))
                     }
+                    Text(stringResource(R.string.home_style_title), Modifier.semantics { heading() }, style = VortXTheme.type.sectionTitle)
+                    Text(stringResource(R.string.home_style_hide_help), style = VortXTheme.type.body)
+                    XperienceAction(stringResource(if (layout.hideRepeats) R.string.home_style_hide_on else R.string.home_style_hide_off),
+                        tv, modifier = Modifier.fillMaxWidth().testTag("layout-hide-repeats").semantics { this.selected = layout.hideRepeats }) {
+                        failed = !onSave(layout.copy(hideRepeats = !layout.hideRepeats))
+                    }
+                    if (layout.rowStyles.isNotEmpty() || layout.hideRepeats) {
+                        XperienceAction(stringResource(R.string.home_style_reset), tv, modifier = Modifier.fillMaxWidth()
+                            .testTag("layout-reset-styles")) { save(layout.resetRowStyles(), null) }
+                    }
                     Text(stringResource(R.string.home_releases_heading), Modifier.semantics { heading() },
                         style = VortXTheme.type.sectionTitle)
                     Text(stringResource(R.string.home_releases_help), style = VortXTheme.type.body)
@@ -314,6 +325,7 @@ internal fun HomeLayoutEditor(
                         add(entry.installation?.let { stringResource(R.string.home_layout_install_number, entry.addonName, it) }
                             ?: entry.addonName)
                     }
+                    layout.rowStyles[row.id]?.let { add(homeRowSummary(it)) }
                     if (row.id in layout.releaseSources) add(stringResource(R.string.home_releases_heading))
                     layout.genres[row.id]?.let { selected ->
                         val genre = entry?.genres?.get(selected)
@@ -356,18 +368,26 @@ private fun HomeLayoutRowActions(
     val nameLabel = stringResource(if (editingFolder) R.string.home_layout_folder_rename else R.string.home_layout_folder_create)
     val pin = remember { FocusRequester() }
     val genreButton = remember { FocusRequester() }
-    var returnToGenre by remember(id) { mutableStateOf(false) }
-    LaunchedEffect(tv, naming, choosing) {
-        if (tv && !naming && !choosing) {
+    val styleButton = remember { FocusRequester() }
+    var editingStyle by remember(id) { mutableStateOf(false) }
+    var returnFocus by remember(id) { mutableStateOf<FocusRequester?>(null) }
+    LaunchedEffect(tv, naming, choosing, editingStyle) {
+        if (tv && !naming && !choosing && !editingStyle) {
             withFrameNanos { }
-            (if (returnToGenre) genreButton else pin).focusIfAttached()
-            returnToGenre = false
+            (returnFocus ?: pin).focusIfAttached()
+            returnFocus = null
         }
+    }
+    if (editingStyle) {
+        HomeRowStyleDialog(tv, title, layout.rowStyles[id] ?: HomeRowStyle(),
+            dismiss = { returnFocus = styleButton; editingStyle = false },
+            save = { onSave(layout.setRowStyle(id, it), id) })
+        return
     }
     if (choosing) {
         val clear = remember { FocusRequester() }
         LaunchedEffect(tv) { if (tv) { withFrameNanos { }; clear.focusIfAttached() } }
-        fun back() { returnToGenre = true; choosing = false }
+        fun back() { returnFocus = genreButton; choosing = false }
         AlertDialog(onDismissRequest = ::back,
             title = { Text(stringResource(R.string.home_layout_genre_for, title), maxLines = 2) },
             text = {
@@ -421,6 +441,11 @@ private fun HomeLayoutRowActions(
             XperienceAction(stringResource(if (id in layout.hidden) R.string.home_layout_show else R.string.home_layout_hide),
                 tv) { onSave(layout.toggleHidden(id), id) }
             if (row.entry?.type == "movie" || row.entry?.type == "series") {
+                val available = id in layout.rowStyles || layout.rowStyles.size < HomeLayout.MAX_ROWS
+                XperienceAction(stringResource(R.string.home_style_title), tv, enabled = available,
+                    detail = if (available) homeRowSummary(layout.rowStyles[id] ?: HomeRowStyle())
+                        else stringResource(R.string.home_style_limit),
+                    modifier = Modifier.fillMaxWidth().focusRequester(styleButton).testTag("layout-style")) { editingStyle = true }
                 val selected = id in layout.releaseSources
                 val hidden = id in layout.hidden || folder?.id in layout.hidden
                 val full = layout.releaseSources.size >= HomeLayout.MAX_RELEASE_SOURCES
@@ -470,13 +495,15 @@ internal fun HomeFolderButton(
     modifier: Modifier = Modifier, onClick: () -> Unit,
 ) {
     val count = row.members.size
+    val covers = row.covers
     val detail = buildList {
         add(pluralStringResource(R.plurals.home_layout_count, count, count))
         if (pinned) add(stringResource(R.string.home_layout_pinned))
-        val titles = row.members.map { it.title }.filter(HomeLayout::validLabel).take(3)
+        val titles = row.members.asSequence().map { it.title }.filter(HomeLayout::validLabel).take(3).toList()
         if (titles.isNotEmpty()) add(titles.joinToString(" • "))
     }.joinToString(" • ")
     val action = stringResource(if (expanded) R.string.home_layout_folder_close else R.string.home_layout_folder_open)
     XperienceAction(stringResource(R.string.home_layout_folder_expand, row.folder.name, action), tv, detail = detail,
-        modifier = modifier.fillMaxWidth(), onClick = onClick)
+        modifier = modifier.fillMaxWidth(),
+        leading = if (covers.isEmpty()) null else ({ FolderCovers(covers, tv) }), onClick = onClick)
 }

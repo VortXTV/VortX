@@ -353,7 +353,7 @@ struct DevicePlaybackMemoryTests {
             Fixture.subtitleMemoryPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
             "vortx.streams.shortlist.v1.", "vortx.streams.sourceLimits.patternSync.", Fixture.captionPrefix, "vortx.local.trackOptions.v1.",
             "vortx.local.movieWatchCounts.v1.", "vortx.local.cinemaIntro.v1.", "vortx.local.sceneCare.v1.", "vortx.local.readingGlossary.v1.",
-        ] + Fixture.skipPrefixes + ["vortx.local.episodeEnd.v1.", "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.", "vortx.local.postPlay.v1.", "vortx.local.seekPreviews.v1.", "vortx.local.downloadTrips.v1."] + Fixture.livePrefixes
+        ] + Fixture.skipPrefixes + ["vortx.local.episodeEnd.v1.", "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.", "vortx.local.postPlay.v1.", "vortx.local.seekPreviews.v1.", "vortx.local.downloadTrips.v1.", "vortx.local.detailPresentation.v1."] + Fixture.livePrefixes
         Fixture.removeEverything()
 
         let looks = "stremiox.profile.subtitleLooks.v1.synthetic." + owner.uuidString

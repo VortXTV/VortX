@@ -10,7 +10,9 @@ import Foundation
         let touch = read("Sources/PlayerScreen"), tv = read("SourcesTV/TVPlayerView")
         let settings = read("SourcesShared/EpisodeEndControls")
         let sources = read("SourcesShared/FailedEpisodeSources")
-        check(sources.contains("shuffleVeto = video.shuffleVeto") && sources.contains("permitsAirInventory = video.permitsAirInventory"),
+        let model = read("SourcesShared/CoreModels")
+        check(sources.contains("self = video.preview(showTitle: visibility.title, showOverview: visibility.overview, showArtwork: visibility.artwork)")
+              && model.contains("var copy = self\n        if !showTitle { copy.title = nil }\n        if !showOverview { copy.overview = nil }\n        if !showArtwork { copy.thumbnail = nil }\n        return copy"),
               "A redacted next episode must preserve provider restrictions")
         for (name, player, preferences) in [("Touch", touch, read("SourcesiOS/iOSSettingsView")),
                                             ("TV", tv, read("SourcesTV/SettingsView"))] {

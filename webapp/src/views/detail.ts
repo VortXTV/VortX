@@ -10,6 +10,7 @@ import type { ResumeVisit } from "./homeWatch";
 import { continueInventoryAvailable, rememberContinueEpisodes } from "../lib/continueView";
 import type { MixVisit } from "./seriesMixes";
 import type { FocusedMovie } from "../lib/focusLookup";
+import type { SearchVisit } from "../lib/searchIntent";
 import { addonOrder, captureMetadataScope } from "../lib/addonOrder";
 import { streamLookup, type BackupSearch, type StreamLookup } from "../lib/streamBackups";
 import type { Addon, MetaItem, Stream, Video } from "../lib/types";
@@ -83,6 +84,8 @@ import { episodeFailure, episodeNames, episodeOptions, episodeToggle, labelButto
 import { cinemaCards, cinemaFilm, cinemaPreferences, cinemaTrailer } from "../lib/cinemaIntro";
 import { showCinemaIntro } from "./cinemaIntro";
 import { detailAdvisories } from "./contentAdvisories";
+import { bindEpisodeCredits } from "../lib/detailCredits";
+import { bindDetailReaders, DetailPresentation } from "./detailPresentation";
 import { bindEpisodeCovers } from "./episodeCovers";
 import { castPage, castRail, forgetCastVisit } from "./castRail";
 import { openSeasonFiles } from "../lib/seasonFilesView";
@@ -195,6 +198,9 @@ interface DetailState {
   resuming?: boolean;
   castPage: ReturnType<typeof castPage>;
   castRail?: ReturnType<typeof castRail>;
+  presentation?: DetailPresentation;
+  relatedOverflow?: MetaItem[];
+  relatedPage?: number;
   presentations: WeakMap<Stream, { language: string; row: SourceRowFacts }>;
   renderedVariants?: Stream[];
   renderedFocus?: { source?: Stream; variant?: Stream };
@@ -300,6 +306,7 @@ export async function openDetail(
   focused?: FocusedMovie,
   mix?: MixVisit,
   resume?: ResumeVisit,
+  search?: SearchVisit,
 ): Promise<void> {
   state?.comments?.close();
   seasonDialog?.dispose();
@@ -425,6 +432,8 @@ export async function openDetail(
   };
   const current = () => {
     if (!sameOwner() || activeProfile().restricted || (!locks.current() && listingBlocked(openedState, liveLocks()))) return false;
+    if (search && (search.type !== type || search.id !== id || !routeHere() || !search.current() ||
+        search.provider && !installed.includes(search.provider))) return false;
     if (station && (listing.length !== 1 || !liveChannel?.accepts?.(station, listing[0].transportUrl))) return false;
     const allowed = new Set(installedUrls().map(url => url.trim().replace(/^stremio:\/\//i, "https://")));
     return installed.length === transports.length &&
@@ -434,7 +443,7 @@ export async function openDetail(
   openedState.postersCurrent = sameOwner;
   const grant = captureMetadataScope();
   const metadataCurrent = () => current() && (!grant || grant());
-  const detail = () => fetchMeta(installed, type, id, {
+  const detail = () => fetchMeta(search?.provider ? [search.provider] : installed, type, id, {
     current, owner: grant, signal: openedState.metadata.signal, remaining: list => { remaining = list; },
     acceptsStation: transport => acceptsStation(openedState, transport),
     received: (addon, incomplete) => {
@@ -445,7 +454,7 @@ export async function openDetail(
   });
   // Only a deliberate poster activation can transfer this read. IMDb movies cannot be
   // retargeted by movieVideoID. Keep conditional backups on the ordinary metadata-first path.
-  const offer = focused && !link && !liveChannel && !station && type === "movie" && focused.id === id &&
+  const offer = focused && !search && !link && !liveChannel && !station && type === "movie" && focused.id === id &&
     focused.installed === installed && metadataCurrent() && focused.current() ? focused : undefined;
   if (offer) openedState.metadata.signal.addEventListener("abort", offer.cancel, { once: true });
   else focused?.cancel();
@@ -461,6 +470,11 @@ export async function openDetail(
   }
   if (!meta && metadataCurrent()) meta = await detail();
   if (state !== openedState || hostEl !== host || host.isConnected === false || (offered && !routeHere())) return;
+  if (search && (!meta || !metadataCurrent() || !search.accepts(meta))) {
+    cancelLookups(openedState);
+    host.innerHTML = '<div class="detail"><div class="detail-loading" role="status">This edition could not be verified. Go back to choose another result.</div></div>';
+    return;
+  }
   if (!meta || !metadataCurrent()) {
     if (type === "series" && metadataCurrent()) rememberContinueEpisodes(id, undefined, [], undefined, grant);
     cancelLookups(openedState);
@@ -484,6 +498,9 @@ export async function openDetail(
   state.sourcesCurrent = current;
   if (!kids && !station && !liveChannel && meta.id === id && meta.type === type) {
     state.advisories = detailAdvisories(meta, metadataCurrent);
+    if ((type === "series" || type === "movie") && !isSchedule(meta)) {
+      state.presentation = new DetailPresentation(meta, metadataCurrent);
+    }
     state.comments = traktReader(state, host, () => {
       // A new hash can already be visible while its replacement Detail is still loading.
       const here = parseRoute();
@@ -632,6 +649,8 @@ function listedEpisodes(owner: DetailState, meta: MetaItem, source: "original" |
     owner.prefix = prefixInventory(owner.meta, meta, videos, owner.liveEpisodes, owner.ambiguousEpisodes);
   }
   owner.advisories?.observeEpisodes(meta, videos, owner.ambiguousEpisodes, owner.liveEpisodes);
+  if (owner.presentation) bindEpisodeCredits(meta, videos.filter(v =>
+    chartable(v, owner.liveEpisodes) && !owner.ambiguousEpisodes?.has(v.id)), owner.episodeSource ?? owner.metaSource, owner.meta ?? undefined);
   if (Array.isArray(meta.videos) && videos.length < meta.videos.length) owner.incompleteEpisodes = true;
   return videos;
 }
@@ -787,7 +806,8 @@ async function loadSimilar(meta: MetaItem, providers: Addon[], request: Recommen
     state.castRail = castRail(meta, similar, providers, request, source, state.castPage.restore,
       () => document.hidden || isPlayerOpen() || !!dismissBadges || !!hostEl?.querySelector(".trailer-overlay"));
   }
-  if (!similar.length && !state.castRail) return;
+  if (!similar.length && !state.castRail && !source.remaining?.length) return;
+  state.relatedOverflow = source.remaining;
   state.similarAliases = source.aliases;
   state.similar = similar;
   if (!state.openEpisode) render();
@@ -1319,6 +1339,7 @@ function sourcesCurrent(owner: DetailState): boolean {
     owner.similarCurrent = undefined;
     owner.similarAliases = undefined;
     owner.similar = [];
+    owner.relatedOverflow = undefined;
     owner.metadata.abort();
     hostEl?.querySelector("#rail-more")?.closest(".rail-section")?.remove();
   }
@@ -1374,8 +1395,12 @@ function refreshChart(): void {
 // A sync can preserve playback and defer the route redraw. Retire a lost source scope immediately,
 // including a chooser mounted outside the page. Re-adding the installation requires a fresh listing.
 if (typeof window !== "undefined") {
-  const checkSources = () => { if (state?.sourcesCurrent) sourcesCurrent(state); };
+  const checkSources = () => {
+    if (state?.sourcesCurrent) sourcesCurrent(state);
+    if (state?.presentation && !state.presentation.current()) redactReading();
+  };
   window.addEventListener?.("vortx:progress-removed", refreshChart);
+  window.addEventListener?.("vortx:progress-removed", redactAppearances);
   window.addEventListener?.("pagehide", () => {
     hostEl?.querySelector<HTMLButtonElement>("[data-cancel-prefix]")?.click();
     if (state?.privatePlayback) setPrivatePlayback(state, false);
@@ -1389,6 +1414,14 @@ if (typeof window !== "undefined") {
     if ((key === LIVE_LOCKS_KEY || key === null) && state && hostEl &&
         (state.liveChannel || listingBlocked(state, liveLocks()))) return withholdStation(hostEl);
     state?.advisories?.verify();
+    if (state?.presentation && (!key || key === state.presentation.key)) {
+      redactReading();
+      if (!sourcesCurrent(state)) return;
+      state.presentation.refresh();
+      if (!isPlayerOpen() && !hostEl?.querySelector(".trailer-overlay")) render();
+    }
+    if (!key || key.startsWith("vortx.web.cw.removed.") || key.startsWith("vortx.history.") ||
+        key.startsWith("vortx.web.settings.") || key.startsWith("vortx.web.episode-choices.")) redactAppearances();
     if (!key || key === "vortx.session.v1" || key.startsWith("vortx.web.") || key.startsWith("vortx.live.lineup.")) {
       checkSources();
       if (state?.liveChannel && !state.liveChannel.alternatives?.().length) hostEl?.querySelector("[data-live-alternatives]")?.remove();
@@ -1507,6 +1540,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
     return true;
   }
   if (hit.action === "chart-status") return true;
+  if (hit.action.startsWith("detail-")) return presentationAction(state, hit.node);
   if (hit.action === "source-compatible" && !hostEl?.contains(hit.node)) return true;
   if (handleEpisodeOptions(state, hit.action, hit.node)) return true;
   if ((hit.action === "open-episode" || hit.action === "select-season") &&
@@ -1766,7 +1800,8 @@ function render(focus?: DetailState["renderedFocus"]): void {
   // Every draw replaces the overlay's buttons, so on the TV the remote's place is carried across it.
   const editing = state.renderedSources ? hostEl.querySelector<HTMLInputElement>(".source-query") : null;
   const caret = editing && editing === document.activeElement ? [editing.selectionStart, editing.selectionEnd] : null;
-  const keepFocus = !focus && (tvFocusOn() || focusWishes[0]?.action === "source-shortlist" || document.activeElement?.closest?.(".content-advisories") || document.activeElement?.closest?.("[data-similar]") || focusWishes[0]?.action === "season-chart" ||
+  const keepFocus = !focus && (tvFocusOn() || focusWishes[0]?.action.startsWith("detail-") ||
+    document.activeElement?.closest?.(".detail-tools, .detail-synopsis, .credits") || focusWishes[0]?.action === "source-shortlist" || document.activeElement?.closest?.(".content-advisories") || document.activeElement?.closest?.("[data-similar]") || focusWishes[0]?.action === "season-chart" ||
     (state.labels && (focusWishes.some(wish => wish.action === "episode-options") ||
       document.activeElement?.closest?.(".episode-options, .episode-label-row"))) ||
     (state.episodeChart && document.activeElement?.closest(".episode-chart")) ||
@@ -1797,6 +1832,7 @@ function render(focus?: DetailState["renderedFocus"]): void {
   else renderMovie(hostEl, state.meta);
   bindTrip(hostEl, state);
   paintAdvisories(state);
+  if (state.presentation) bindDetailReaders(hostEl);
   state.paintSimilar?.();
   hostEl.querySelector<HTMLElement>("[data-similar]")?.addEventListener("keydown", blockHeldActivation);
   const surface = hostEl.querySelector<HTMLElement>(".detail");
@@ -1940,12 +1976,70 @@ function bindTrip(host: HTMLElement, owner: DetailState) {
   });
 }
 
+function redactReading() {
+  hostEl?.querySelectorAll(".credits, .detail-synopsis, .detail-money, .detail-tools, [data-cast-matches], .episode-overview")
+    .forEach(node => node.remove());
+}
+
+function redactAppearances() {
+  if (!state?.presentation?.readingAppearances) return;
+  hostEl?.querySelector(".detail-appearances")?.remove();
+  if (!isPlayerOpen() && !desktop.nativePlaybackOwned() && !hostEl?.querySelector(".trailer-overlay")) render();
+}
+
+function visibleAppearances(owner: DetailState) {
+  if (!owner.meta || !owner.chartCurrent?.() || owner.mix || owner.privatePlayback ||
+      (owner.labels && !owner.labels.current())) return [];
+  const eligible = (owner.meta.videos ?? []).filter(v => chartable(v, owner.liveEpisodes) &&
+    !owner.ambiguousEpisodes?.has(v.id) && episodeHasAired(v) && !owner.labels?.applies(v, "hide"));
+  if (getSettings("episode-preview").spoilerSafe === false) return eligible;
+  const watched = completedEpisodeIds(owner.id, eligible.map(v => v.id), owner.prefix?.accepts);
+  return eligible.filter(v => watched.has(v.id));
+}
+
+function presentationAction(owner: DetailState, node: HTMLElement) {
+  const view = owner.presentation, host = hostEl;
+  const route = parseRoute();
+  if (route.name !== "detail" || route.type !== owner.type || route.id !== owner.id ||
+      !host?.contains(node) || !view?.current() || document.hidden || isPlayerOpen() || desktop.nativePlaybackOwned() ||
+      dismissBadges || seasonDialog || owner.torrentCheck || host.querySelector(".trailer-overlay") ||
+      !node.closest(".detail-tools, .detail-synopsis, .credits") || node.dataset.action === "detail-reader") return true;
+  disarmLinkFocus();
+  const target = view.activate(node, owner.castRail?.showPerson);
+  if (node.dataset.action === "detail-cast") return true;
+  if (target) {
+    // Jump by the actual admitted row, without starting a source search or changing the route.
+    owner.episodeChart = undefined;
+    owner.episodeNavigation = { order: "episode", query: "", page: 0, returning: target };
+    owner.selectedSeason = target.season ?? 0;
+    if (owner.openEpisode) return closeEpisode();
+    render();
+  } else {
+    const wish = { ...node.dataset } as ControlData;
+    renderFocusing(wish, { action: "detail-move", section: wish.section }, { action: "detail-options" });
+  }
+  return true;
+}
+
+function readingSections(owner: DetailState, meta: MetaItem, sources: string, episodes = "", related = "", concealed = false) {
+  if (owner.presentation) return owner.presentation.layout(meta, owner.openEpisode ?? undefined, {
+    sources, episodes, related, cast: !owner.openEpisode ? owner.castRail?.html : undefined,
+    linked: !owner.openEpisode && !owner.presentation.hideCast ? owner.castRail?.linkedIDs() : undefined,
+    visible: () => visibleAppearances(owner),
+  }, concealed);
+  const open = owner.openEpisode;
+  const overview = !concealed && (open ? open.overview || open.description : meta.description);
+  return (overview ? `<p class="desc t-body">${escapeHtml(overview)}</p>` : "") + sources +
+    (open ? "" : creditsRow(meta) + episodes + (owner.castRail?.html ?? "") + related);
+}
+
 function renderMovie(host: HTMLElement, meta: MetaItem): void {
   if (!state) return;
   const guide = canShowOrder(meta) ? filmOrder(meta, state.releaseOrder, completedMovieIds) : null;
   const { groups, preview } = titleSources();
-  const bg = httpUrl(meta.background) || httpUrl(meta.poster);
-  const logo = httpUrl(meta.logo);
+  const art = state.presentation?.artwork;
+  const bg = art?.background || httpUrl(meta.background) || httpUrl(meta.poster);
+  const logo = art?.logo || httpUrl(meta.logo);
   const extra = `${hasTrailer(meta) ? trailerButton() : ""}${libraryButton(meta)}${shareButton()}`;
   host.innerHTML = detailShell(
     bg,
@@ -1955,13 +2049,7 @@ function renderMovie(host: HTMLElement, meta: MetaItem): void {
      ${streamStatusNote(groups)}${providerIssues()}${preview}
      ${state.advisories ? '<div data-advisories></div>' : ""}
      ${linkedChannels(state)}
-     ${meta.description ? `<p class="desc t-body">${escapeHtml(meta.description)}</p>` : ""}
-     ${streamPanel(groups)}
-     ${creditsRow(meta)}
-     ${state.castRail?.html ?? ""}
-     ${tripSlot}
-     ${filmOrderRow(guide)}
-     ${moreLikeThis(guide?.parts)}`,
+     ${readingSections(state, meta, streamPanel(groups) + tripSlot, "", filmOrderRow(guide) + moreLikeThis(guide?.parts))}`,
   );
   host.querySelector<HTMLElement>("[data-live-alternatives]")?.addEventListener("keydown", blockHeldActivation);
   const owner = state;
@@ -2040,16 +2128,16 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
     state.selectedSeason = defaultSeason(seasons);
   }
   const open = state.openEpisode;
-  const logo = httpUrl(meta.logo);
+  const art = state.presentation?.artwork;
+  const logo = art?.logo || httpUrl(meta.logo);
 
   if (open) {
     // Opening source choices is not a request to reveal the next episode.
     const concealed = state.choosingNext === open ||
       (state.homeEpisode === open && getSettings("episode-preview").spoilerSafe !== false);
     const shown = concealed ? { id: open.id, season: open.season, episode: open.episode } : open;
-    const bg = httpUrl(shown.thumbnail) || httpUrl(meta.background) || httpUrl(meta.poster);
+    const bg = httpUrl(shown.thumbnail) || art?.background || httpUrl(meta.background) || httpUrl(meta.poster);
     const { groups, preview } = titleSources();
-    const overview = shown.overview || shown.description;
     host.innerHTML = detailShell(
       bg,
       `<button class="back" data-action="close-episode">${icon("back")}<span>Episodes</span></button>`,
@@ -2058,9 +2146,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
        <div data-episode-watch>${state.privatePlayback ? "" : openWatchButton(state, open)}</div>
        ${streamStatusNote(groups)}${providerIssues()}${preview}
        ${state.advisories ? '<div data-advisories></div>' : ""}
-       ${overview ? `<p class="desc t-body">${escapeHtml(overview)}</p>` : ""}
-       ${streamPanel(groups)}
-       ${tripSlot}`,
+       ${readingSections(state, meta, streamPanel(groups) + tripSlot, "", "", concealed)}`,
     );
     const viewer = state;
     if (viewer.prefix) viewer.refreshEpisodeMarks = () => {
@@ -2075,7 +2161,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
     };
     return;
   }
-  const bg = httpUrl(meta.background) || httpUrl(meta.poster);
+  const bg = art?.background || httpUrl(meta.background) || httpUrl(meta.poster);
   const labels = state.labels = seriesLabels(state);
   const filtered = labels && (labels.flags.recap.hide || labels.flags.filler.hide) ?
     videos.filter(v => !labels.applies(v, "hide")) : videos;
@@ -2103,16 +2189,11 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
      <div class="hero-actions">${find || seriesPrimaryButton(videos)}${extra}${state.comments?.button() ?? ""}</div>
      ${state.advisories ? '<div data-advisories></div>' : ""}
      ${reminderNote ? `<p class="muted small" role="status">${reminderNote}</p>` : ""}
-     ${meta.description ? `<p class="desc t-body">${escapeHtml(meta.description)}</p>` : ""}
-     ${creditsRow(meta)}
-     ${videos.length && !owner.episodeChart ? tripSlot : ""}
-     ${videos.length ? `<div class="episodes-section">${owner.episodeChart
+     ${readingSections(state, meta, videos.length && !owner.episodeChart ? tripSlot : "", videos.length ? `<div class="episodes-section">${owner.episodeChart
        ? '<section class="episode-chart" aria-label="Ratings and progress"></section>'
        : seasonSelector(seasons, !!owner.chartCurrent && videos.some(v =>
            !owner.ambiguousEpisodes?.has(v.id) && chartable(v, owner.liveEpisodes))) +
-         options + '<div class="episode-nav"></div><div class="episodes"></div>'}</div>` : ""}
-     ${state.castRail?.html ?? ""}
-     ${moreLikeThis()}`,
+         options + '<div class="episode-nav"></div><div class="episodes"></div>'}</div>` : "", moreLikeThis())}`,
   );
   if (owner.episodeChart) {
     const root = host.querySelector<HTMLElement>(".episode-chart")!;
@@ -2174,8 +2255,15 @@ function filmOrderRow(order: ReturnType<typeof filmOrder>): string {
 
 /** The "More Like This" rail: keyless genre-similar posters, reusing the board's poster card + rail. */
 function moreLikeThis(guide?: MetaItem[]): string {
-  if (!state?.similar.length || !state.similarCurrent?.()) return "";
-  const titles = guide && state.meta ? relatedTitles(state.meta, state.similar, guide) : state.similar;
+  if (!state?.meta || !state.similarCurrent?.() || (!state.similar.length && !state.relatedOverflow?.length)) return "";
+  const choices = state.similar.concat(state.relatedOverflow ?? []);
+  const seen = new Set<string>();
+  const titles = (guide ? relatedTitles(state.meta, choices, guide, choices.length) : choices).filter(item => {
+    const aliases = state?.similarAliases?.(item.id) ?? [item.id];
+    if (aliases.some(id => seen.has(id))) return false;
+    aliases.forEach(id => seen.add(id));
+    return true;
+  });
   if (!titles.length) return "";
   const owner = state;
   // A drawer or another tab may change these choices under the player. Refresh this row
@@ -2190,17 +2278,39 @@ function moreLikeThis(guide?: MetaItem[]): string {
     const href = focused?.getAttribute("href");
     const undo = list.entries.find(row => row.key === owner.undoPick);
     if (!undo) owner.undoPick = undefined;
-    const cards = titles.filter(item => !list.has(item));
+    const available = !list.entries.length ? titles : titles.filter(item => !(owner.similarAliases?.(item.id) ?? [item.id])
+      .some(id => list.has({ id, type: item.type, name: "" })));
+    const size = 18;
+    const last = Math.max(0, Math.ceil(available.length / size) - 1);
+    const page = owner.relatedPage = Math.min(owner.relatedPage ?? 0, last);
+    const cards = available.slice(page * size, (page + 1) * size);
+    const pageButton = (step: number, label: string) => `<button type="button" class="chip" data-action="related-page"
+      data-step="${step}"${page + step < 0 || page + step > last ? " disabled" : ""}>${label}</button>`;
+    const pager = last ? `<div class="related-pager" role="group" aria-label="Related title pages">
+      ${pageButton(-1, "Previous")}<span aria-live="polite">Page ${page + 1} of ${last + 1}</span>${pageButton(1, "Next")}</div>` : "";
     section.hidden = !cards.length && !undo;
     section.innerHTML = `
       <div class="rail-head pick-head">
-        <h2 class="rail-title" id="rail-more">More Like This</h2>
+        <h2 class="rail-title" id="rail-more">More Like This</h2>${pager}
         <span role="status">${undo ? "Hidden from recommendations." : ""}</span>
         ${undo ? `<button type="button" class="board-unhide" data-action="undo-pick" data-undo-pick aria-label="Undo hiding ${escapeHtml(undo.label)}">Undo</button>` : ""}
       </div>
       <div class="rail" role="list">${cards.map(item => `<div class="card-wrap home-pick">${posterCard(item)}
         <button class="board-unhide" type="button" data-action="hide-pick" data-dismiss-pick="${pickKey(item)}"
           aria-label="Not interested in ${escapeHtml(pickLabel(item))}">Not interested</button></div>`).join("")}</div>`;
+    for (const button of section.querySelectorAll<HTMLButtonElement>('[data-action="related-page"]')) {
+      button.addEventListener("click", event => {
+        event.stopPropagation();
+        const step = Number(button.dataset.step);
+        const route = parseRoute();
+        if (route.name !== "detail" || route.type !== owner.type || route.id !== owner.id ||
+            button.disabled || !button.isConnected || state !== owner || !owner.similarCurrent?.() ||
+            owner.relatedPage !== page || Math.abs(step) !== 1 || document.hidden || isPlayerOpen() ||
+            desktop.nativePlaybackOwned() || dismissBadges || hostEl?.querySelector(".trailer-overlay")) return;
+        owner.relatedPage = page + step;
+        owner.paintSimilar?.();
+      });
+    }
     const actions = Array.from(section.querySelectorAll<HTMLButtonElement>("[data-dismiss-pick]"));
     const restore = section.querySelector<HTMLButtonElement>("[data-undo-pick]");
     function change(event: Event, button: HTMLButtonElement, item?: MetaItem) {
@@ -2221,6 +2331,8 @@ function moreLikeThis(guide?: MetaItem[]): string {
     actions.forEach((button, index) => button.addEventListener("click", event => change(event, button, cards[index])));
     restore?.addEventListener("click", event => change(event, restore));
     if (focused && !isPlayerOpen()) {
+      if (focused.getAttribute("data-action") === "related-page" && restoreControlFocus(section, null,
+        [{ action: "related-page", step: focused.getAttribute("data-step")! }, { action: "related-page" }])) return;
       const same = href ? Array.from(section.querySelectorAll<HTMLElement>(".poster")).find(a => a.getAttribute("href") === href)
         : actions.find(button => button.dataset.dismissPick === key);
       (same ?? restore ?? actions[0] ?? hostEl?.querySelector<HTMLElement>(".hero-actions button"))?.focus({ preventScroll: true });
@@ -2251,7 +2363,7 @@ function titleBlock(meta: MetaItem, logo: string, episode?: Video): string {
     : logo
       ? `<img class="detail-logo" src="${escapeHtml(logo)}" alt="${escapeHtml(meta.name)}" />`
       : `<h1 class="detail-title t-hero">${escapeHtml(meta.name)}</h1>`;
-  return `<div class="detail-titleblock${episode ? " episode-caption" : ""}">${titleHtml}${episode ? episodeMetaRow(episode, meta) : metaRow(meta)}${ratingsRow()}</div>`;
+  return `<div class="detail-titleblock${episode ? " episode-caption" : ""}">${titleHtml}${episode ? episodeMetaRow(episode, meta) : metaRow(meta) + ratingsRow()}</div>`;
 }
 
 /** Cross-provider ratings line (IMDb / RT / TMDB), shown only once MDBList ratings have loaded. */
@@ -2268,8 +2380,10 @@ function metaRow(meta: MetaItem): string {
   if (meta.runtime) facts.push(formatRuntime(meta.runtime));
   const g = genres(meta).slice(0, 3);
   if (g.length) facts.push(g.join(" · "));
-  const imdb = imdbRating(meta);
-  const star = imdb ? `<span class="rating">★ ${escapeHtml(imdb)}</span>` : "";
+  const raw = meta as MetaItem & { rating?: unknown; vote_average?: unknown };
+  const imdb = rating(imdbRating(meta));
+  const score = imdb || rating(raw.rating) || rating(raw.vote_average);
+  const star = score ? `<span class="rating">${imdb ? "IMDb " : ""}★ ${score}/10</span>` : "";
   const line = facts.length ? `<span class="meta-facts">${escapeHtml(facts.join("  ·  "))}</span>` : "";
   if (!star && !line) return "";
   return `<div class="meta-row t-label">${star}${line}</div>`;
@@ -2280,8 +2394,8 @@ function episodeMetaRow(episode: Video, meta: MetaItem): string {
   const date = episode.released && episode.released.length >= 10 ? episode.released.slice(0, 10) : "";
   if (date) facts.push(date);
   if (meta.runtime) facts.push(formatRuntime(meta.runtime));
-  const imdb = imdbRating(meta);
-  const star = imdb ? `<span class="rating">★ ${escapeHtml(imdb)}</span>` : "";
+  const score = rating(episode.rating);
+  const star = score ? `<span class="rating">Episode ★ ${score}/10</span>` : "";
   return `<div class="meta-row t-label">${star}<span class="meta-facts">${escapeHtml(facts.join("  ·  "))}</span></div>`;
 }
 
@@ -3240,7 +3354,7 @@ function mountEpisodes(host: HTMLElement, owner: DetailState, videos: Video[], s
   };
   const returning = owner.episodeNavigation?.returning;
   delete owner.episodeNavigation?.returning;
-  const project = (anchor?: Video) => episodePage(episodes, season, nav, readable, false, watched, anchor);
+  const project = (anchor?: Video) => episodePage(episodes, season, nav, readable, false, watched, anchor, owner.presentation?.hideText);
   const initial = project(returning);
   nav.page = initial.page;
   if (!initial.canRate && nav.order === "rating") nav.order = "episode";
@@ -3328,7 +3442,7 @@ function episodeContent(v: Video, prog: number, conceal: boolean, kind?: Episode
   const date = v.released && v.released.length >= 10 ? v.released.slice(0, 10) : "";
   const score = !conceal && rating(v.rating);
   const meta = [code, watched && "✓ Watched", date, score && "★ " + score].filter(Boolean).join(" · ");
-  const overview = !conceal && (v.overview || v.description);
+  const overview = !conceal && !state?.presentation?.hideText && (v.overview || v.description);
   const overviewHtml = overview ? `<span class="episode-overview">${escapeHtml(overview)}</span>` : "";
   // A watched-progress track for an episode that has been started (keyed by the episode video id).
   const bar =

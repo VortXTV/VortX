@@ -2,6 +2,9 @@ package com.vortx.android.person
 
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import com.vortx.android.model.creditRoles
+import com.vortx.android.model.creditText
+import com.vortx.android.model.roleLabel
 import com.vortx.android.net.VortXEdgeAuth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -90,11 +93,14 @@ object TMDBPersonClient {
 
     /// Full cast with character names + headshots for the detail page's cast rail, resolved from an IMDb
     /// id. Keep the verified title alias from the existing lookup for local comparisons.
-    internal suspend fun credits(imdbId: String, type: MediaType): CastCredits {
+    internal suspend fun credits(
+        imdbId: String, type: MediaType, onOverview: ((String?) -> Unit)? = null,
+    ): CastCredits {
         if (!imdbId.startsWith("tt")) return CastCredits()
         val media = mediaPath(type)
         val found = getJson("/find/$imdbId?external_source=imdb_id") ?: return CastCredits()
         val tmdbId = creditTitle(found, media) ?: return CastCredits()
+        onOverview?.invoke(creditOverview(found, media))
         val path = if (media == "tv") "/tv/$tmdbId/aggregate_credits" else "/movie/$tmdbId/credits"
         return castSheet(tmdbId, getJson(path))
     }
@@ -117,24 +123,20 @@ object TMDBPersonClient {
     internal fun castSheet(tmdbId: Int, payload: JSONObject?): CastCredits {
         if (payload?.opt("id") != tmdbId) return CastCredits(tmdbId)
         val cast = payload.optJSONArray("cast") ?: return CastCredits(tmdbId)
-        val out = ArrayList<CastMember>(cast.length())
+        val members = linkedMapOf<Int, CastMember>()
+        val roles = mutableMapOf<Int, MutableSet<String>>()
         for (i in 0 until cast.length()) {
             val entry = cast.optJSONObject(i) ?: continue
             if (!performance(entry)) continue
             val id = (entry.opt("id") as? Int)?.takeIf { it > 0 } ?: continue
-            val name = (entry.opt("name") as? String)?.takeIf { it.isNotBlank() } ?: continue
-            // Movies carry `character`; TV aggregate credits carry `roles: [{ character }]`.
-            val character = entry.optStringOrNull("character")
-                ?: entry.optJSONArray("roles")?.optJSONObject(0)?.optStringOrNull("character")
-            val profile = entry.optStringOrNull("profile_path")?.let { "$IMAGE_BASE/w185$it" }
-            out += CastMember(
-                id = id,
-                name = name,
-                character = character,
-                profileUrl = profile,
-            )
+            val name = creditText(entry.opt("name")) ?: continue
+            if (id !in members) {
+                val profile = entry.optStringOrNull("profile_path")?.let { "$IMAGE_BASE/w185$it" }
+                members[id] = CastMember(id, name, null, profile)
+            }
+            roles.getOrPut(id) { linkedSetOf() }.addAll(entry.creditRoles())
         }
-        return CastCredits(tmdbId, out)
+        return CastCredits(tmdbId, members.values.map { it.copy(character = roles[it.id]?.roleLabel()) })
     }
 
     /// TMDB's overview for a title, resolved from an IMDb id off the keyless edge (the `/find` result's
@@ -146,9 +148,14 @@ object TMDBPersonClient {
         if (!imdbId.startsWith("tt")) return null
         val media = mediaPath(type)
         val found = getJson("/find/$imdbId?external_source=imdb_id") ?: return null
-        val resultsKey = if (media == "tv") "tv_results" else "movie_results"
-        val first = found.optJSONArray(resultsKey)?.optJSONObject(0) ?: return null
-        return first.optStringOrNull("overview")
+        return creditOverview(found, media)
+    }
+
+    internal fun creditOverview(found: JSONObject, media: String): String? {
+        creditTitle(found, media) ?: return null
+        val rows = found.optJSONArray(if (media == "tv") "tv_results" else "movie_results")
+        val text = rows?.optJSONObject(0)?.opt("overview") as? String ?: return null
+        return text.trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
     }
 
     /// Full person record via `/person/{id}` for the Person page header, ported from

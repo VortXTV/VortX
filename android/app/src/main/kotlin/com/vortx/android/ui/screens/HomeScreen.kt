@@ -73,7 +73,7 @@ import com.vortx.android.home.isHomeContinue
 import com.vortx.android.ui.home.PhoneHeroPolicy
 import com.vortx.android.ui.home.PhoneHeroRequest
 import com.vortx.android.ui.HomeRowItem
-import com.vortx.android.ui.homeRowsWithFolders
+import com.vortx.android.ui.components.rememberPresentedHomeRows
 import com.vortx.android.ui.homeFolderReturnIndex
 import com.vortx.android.ui.components.HomeFolderButton
 import com.vortx.android.ui.components.HomeLayoutButton
@@ -83,7 +83,6 @@ import com.vortx.android.ui.components.HomeGenreSurface
 import com.vortx.android.home.HomeRailSurface
 import com.vortx.android.ui.components.rememberHomeLayout
 import com.vortx.android.ui.components.LocalHomeReleaseDay
-import com.vortx.android.ui.components.rememberHomeReleaseRows
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.collectionsHubSlot
 import com.vortx.android.ui.homeRowKey
@@ -253,15 +252,14 @@ private fun HomeContent(
             hubOrder, forYouUi.showInvite,
         )
     }
-    val expandedRows = remember(baseRows, layout, expanded) {
-        if (layout == null) baseRows else homeRowsWithFolders(baseRows, layout, expanded)
-    }
-    val rows = rememberHomeReleaseRows(expandedRows, access, genres::accepts)
+    val rows = rememberPresentedHomeRows(baseRows, access, expanded, genres)
     var genreGrid by remember(access) { mutableStateOf<String?>(null) }
     genreGrid?.let { id ->
-        val selected = rows.filterIsInstance<HomeRowItem.CatalogRow>().firstOrNull { it.key == id }?.catalog
-        if (selected != null && genres.filtered(selected))
-            HomeGenreGrid(genres, selected, { genreGrid = null }, onCatalogItem ?: onItem)
+        val selected = rows.filterIsInstance<HomeRowItem.CatalogRow>().firstOrNull { it.key == id }
+        if (selected != null && (genres.filtered(selected.catalog) || selected.style != null))
+            HomeGenreGrid(genres, selected.catalog, { genreGrid = null }, rowLandscape = selected.style?.landscape,
+                onPage = viewModel::loadNextPage, onItem = onCatalogItem ?: onItem)
+        else LaunchedEffect(id) { genreGrid = null }
     }
     fun toggleFolder(id: String) {
         if (expanded == id) { returning = id; expanded = null } else expanded = id
@@ -402,6 +400,7 @@ private fun HomeContent(
                     }
                     PosterRail(
                         catalog = catalog,
+                        rowLandscape = row.style?.landscape,
                         // Only ordinary catalog taps are redirected to the optional Quick View. Continue
                         // Watching keeps its established direct-detail/resume behavior and long-press menu.
                         onItem = { item ->
@@ -427,7 +426,7 @@ private fun HomeContent(
                         },
                         // Engine/CW rows retain repository paging; client rails open their published Home
                         // projection. Every shelf therefore has a complete grid without a duplicate fetch.
-                        onSeeAll = if (genres.filtered(catalog)) ({ genreGrid = row.key })
+                        onSeeAll = if (genres.filtered(catalog) || row.style != null) ({ genreGrid = row.key })
                             else onBrowseCatalog?.let { browse -> { browse(catalog) } },
                         onQuickView = onQuickView?.let { open -> { item -> if (genres.accepts(catalog, item)) open(item) } },
                     )

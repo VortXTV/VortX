@@ -20,6 +20,7 @@ import com.vortx.android.preshow.PreshowSettings
 import com.vortx.android.profile.ContinueWatchingOwnerGate
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.UserProfile
+import com.vortx.android.ui.details.DetailPreferences
 import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
 import com.vortx.android.ui.profilepicker.rememberAdmittedPickerRoster
 import kotlinx.coroutines.CancellationException
@@ -52,6 +53,24 @@ internal class AdvisoryViewer(
     val current: () -> Boolean,
 ) {
     // The same local viewer binding, backup exclusion and profile retirement cover these switches.
+    fun detailOptions(tv: Boolean = false): DetailPreferences? {
+        if (!current()) return null
+        return try {
+            DetailPreferences.read(file.getString("$slot.detail", null), tv).takeIf { current() }
+        } catch (_: ClassCastException) { null }
+    }
+
+    fun saveDetailOptions(
+        original: DetailPreferences, next: DetailPreferences, tv: Boolean = false, detailCurrent: () -> Boolean,
+    ): Boolean =
+        ContinueWatchingOwnerGate.serialized {
+            admit?.invoke {
+                if (detailOptions(tv) != original || !detailCurrent() || !current()) return@invoke false
+                file.edit().putString("$slot.detail", next.encode()).apply()
+                true
+            } == true
+        }
+
     fun preshow(): PreshowSettings? {
         if (!current()) return null
         return try {

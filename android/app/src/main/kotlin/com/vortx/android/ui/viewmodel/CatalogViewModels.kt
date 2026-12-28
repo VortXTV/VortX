@@ -16,6 +16,7 @@ import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.data.ContinueWatchingSnapshot
 import com.vortx.android.data.HomeUpdate
 import com.vortx.android.data.SearchPageAction
+import com.vortx.android.data.SearchSavedTitles
 import com.vortx.android.data.searchPagesForDisplay
 import com.vortx.android.home.BecauseYouWatchedModel
 import com.vortx.android.home.CollectionsHubBrowseState
@@ -106,6 +107,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -1760,6 +1763,7 @@ internal data class SearchScreenState(
     val isLoading: Boolean = false,
     val pageActions: List<SearchPageAction> = emptyList(),
     val viewerGeneration: Long = 0,
+    val peopleAllowed: Boolean = false,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -1844,10 +1848,10 @@ class SearchViewModel(
                 }
                 dispatched = request
                 emitAll(
-                    repo.searchPagesForDisplay(q, pageRequests.receiveAsFlow()) { mount, profile ->
+                    repo.searchPagesForDisplay(q, pageRequests.receiveAsFlow(), request.viewer?.hidden.orEmpty().toSet()) { mount, profile ->
                         historyStore.admits(request.viewer, mount, profile)
                     }
-                        .map { (items, isLoading, actions) ->
+                        .map { (items, isLoading, actions, peopleAllowed) ->
                             if (!current(request)) return@map idle
                             // A raw station hit lacks the exact visible membership and safe route.
                             val titles = items.filterNot { LiveTypes.contains(it.type.id) }
@@ -1856,7 +1860,8 @@ class SearchViewModel(
                             } else {
                                 UiState.Success(titles)
                             }
-                            SearchScreenState(rawQuery, content, isLoading, actions)
+                            SearchScreenState(rawQuery, content, isLoading, actions,
+                                peopleAllowed = peopleAllowed && request.viewer?.kids == false)
                         }
                         .catch { error ->
                             if (!current(request)) return@catch emit(idle)
@@ -1917,7 +1922,9 @@ class SearchViewModel(
         val request = _request.value
         if (!current(request) || viewer != request.viewer || screen.query != request.text ||
             engineQuery != (viewer to screen.query)) return@combine emptyList()
-        val rows = home?.rows.orEmpty().filterNot { it.type?.let(LiveTypes::contains) == true }
+        val rows = home?.rows.orEmpty().filterNot {
+            it.type?.let(LiveTypes::contains) == true || it.id in viewer?.hidden.orEmpty()
+        }
         val continueWatching = rows.firstOrNull { it.id == CONTINUE_WATCHING_ROW_ID }?.items.orEmpty()
             .filterNot { LiveTypes.contains(it.type.id) }
         val board = rows.filterNot { it.id == CONTINUE_WATCHING_ROW_ID }.flatMap { it.items }
@@ -1962,7 +1969,8 @@ class SearchViewModel(
     /** Bind each rendered field to its viewer. Delayed input must not act as the next account. */
     internal fun controls(displayed: SearchScreenState) = Controls(displayed)
     internal inner class Controls(private val displayed: SearchScreenState) {
-        private fun active() = displayed.viewerGeneration == viewerGeneration && current(_request.value)
+        val viewerGeneration get() = displayed.viewerGeneration
+        private fun active() = viewerGeneration == this@SearchViewModel.viewerGeneration && current(_request.value)
         fun type(text: String) { if (active()) onQueryChange(text) }
         fun submit() { if (active()) submitQuery() }
         fun pick(term: String) {
@@ -1973,6 +1981,31 @@ class SearchViewModel(
             else _request.value = request.copy(text = term, debounce = false)
         }
         fun acceptsResult() = active() && displayed.query == _request.value.text
+        fun acceptsPeople() = acceptsResult() && displayed.peopleAllowed && screenState.value.peopleAllowed
+        fun acceptsRecommendations(owner: ContinueWatchingOwner): Boolean {
+            val viewer = _request.value.viewer ?: return false
+            return acceptsResult() && !viewer.kids && viewer.profile == owner.profileId &&
+                viewer.account != null && owner.principal.equals("account.${viewer.account.id}", ignoreCase = true)
+        }
+        fun acceptsTitle(item: MetaItem, saved: SearchSavedTitles?): Boolean {
+            if (!acceptsResult()) return false
+            if (saved != null && saved.items.any { it === item }) return saved.current()
+            val latest = screenState.value
+            return latest.query == displayed.query && latest.viewerGeneration == viewerGeneration &&
+                item in (latest.content as? UiState.Success)?.data.orEmpty()
+        }
+        fun unfilteredTitles(saved: SearchSavedTitles?): List<MetaItem> =
+            (screenState.value.content as? UiState.Success)?.data.orEmpty() +
+                saved?.takeIf { it.current() }?.items.orEmpty()
+        fun savedTitles(): Flow<SearchSavedTitles> {
+            val viewer = _request.value.viewer
+            if (!acceptsResult() || viewer == null || viewer.kids || repo !is NativeCatalogRepository) {
+                return flowOf(SearchSavedTitles())
+            }
+            return repo.searchSavedTitles(displayed.query) { mount, profile ->
+                acceptsResult() && historyStore.admits(viewer, mount, profile)
+            }
+        }
         fun open(): Boolean {
             if (!acceptsResult()) return false
             recordHistory()

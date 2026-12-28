@@ -766,8 +766,8 @@ struct HomeView: View {
                 resumeHoardTask?.cancel()
                 resumeHoardTask = nil
                 homeSurpriseRoute = route
-            }) { row in
-                boardSection(row, watchHistory: watchHistory)
+            }) { row, projected, needsPage in
+                boardSection(row, projected: projected, needsPage: needsPage, watchHistory: watchHistory)
             }
             .environment(\.homeGenreHistory, watchHistory)
         case .editorialCollections:
@@ -832,9 +832,10 @@ struct HomeView: View {
     /// the LAST populated section. Unchanged from the previous inline `ForEach(core.boardRows)` body; see the
     /// long note there (kept below) for why the `.onAppear` sits at the section level for both layouts.
     @ViewBuilder
-    private func boardSection(_ row: CoreBoardRow, watchHistory: HomeWatchHistory) -> some View {
+    private func boardSection(_ row: CoreBoardRow, projected: [CoreMeta]?, needsPage: Bool,
+                              watchHistory: HomeWatchHistory) -> some View {
         let history = LiveTypes.contains(row.type) ? HomeWatchHistory() : watchHistory
-        let cards = history.visible(row.items)
+        let cards = projected ?? history.visible(row.items)
         Group {
             if !cards.isEmpty || row.pageFailed {
                 if LiveGuideChannel.isLinearType(row.type) {
@@ -861,7 +862,7 @@ struct HomeView: View {
                 core.loadBoardNextPage()
             }
         }
-        if history.needsPageControl(row.items) {
+        if needsPage || history.needsPageControl(row.items) {
             HomeWatchPageControl(row: row, lastBoardRow: cards.isEmpty && !row.pageFailed
                 && !cataloguePresentation.customised && row.id == core.boardRows.last?.id, owner: homeLayout.owner)
         }
@@ -1885,6 +1886,7 @@ struct CoreContinueWatchingRow: View {
 
 /// One engine catalog row from the board (all installed-addon catalogs).
 struct CoreCatalogRowView: View {
+    @Environment(\.homeCatalogueShape) private var homeCatalogueShape
     let row: CoreBoardRow
     var focusModel: FocusedItemModel? = nil
     let cards: [CoreMeta]
@@ -1902,7 +1904,7 @@ struct CoreCatalogRowView: View {
                     ForEach(cards, id: \.catalogIdentity) { item in
                         PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                                    isWatched: watchedIndex.ids.contains(item.id), dimHomeArtwork: watchHistory.dims(item),
-                                   menu: .catalog,
+                                   homeCatalogueShape: homeCatalogueShape, menu: .catalog,
                                    onFocus: focusModel.map { model in
                                        { model.focus(item.focusedHero) }
                                    })
@@ -1933,6 +1935,7 @@ struct CoreCatalogRowView: View {
 /// `PosterCard` is reused unchanged (no extra shadows). Each wall's grid is a `.focusSection()`; see the
 /// comment on that modifier below for why grids get one while rails deliberately do not.
 struct CoreCatalogWallSection: View {
+    @Environment(\.homeCatalogueShape) private var homeCatalogueShape
     let row: CoreBoardRow
     var focusModel: FocusedItemModel? = nil
     let cards: [CoreMeta]
@@ -1946,7 +1949,7 @@ struct CoreCatalogWallSection: View {
     /// `TVCategoryBrowse` so the wall and the browse grid can never drift apart; see its doc comment for
     /// the #104 footprint math and the 145 cell-vs-card overlap regression.
     private var columns: [GridItem] {
-        catalogPrefs.landscapeCards && apiKeys.hasTMDB
+        homeCatalogueShape.landscape(default: catalogPrefs.landscapeCards && apiKeys.hasTMDB)
             ? Array(repeating: GridItem(.fixed(TVGridMetrics.landscapeCellWidth), spacing: Theme.Space.lg), count: TVGridMetrics.landscapeColumns)
             : Array(repeating: GridItem(.fixed(TVGridMetrics.posterCellWidth), spacing: Theme.Space.lg), count: TVGridMetrics.posterColumns)
     }
@@ -1959,7 +1962,7 @@ struct CoreCatalogWallSection: View {
                     PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                                dimHomeArtwork: watchHistory.dims(item),
                                width: TVGridMetrics.posterCellWidth, landscapeWidth: TVGridMetrics.landscapeCellWidth,
-                               menu: .catalog,
+                               homeCatalogueShape: homeCatalogueShape, menu: .catalog,
                                onFocus: focusModel.map { model in
                                    { model.focus(item.focusedHero) }
                                })
