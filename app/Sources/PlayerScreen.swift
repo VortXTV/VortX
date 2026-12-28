@@ -2386,6 +2386,7 @@ struct PlayerScreen: View {
     var initialEnginePlayerVideoId: String? = nil
     /// Session-only engine route chosen on the detail/source surface. nil keeps the persisted automatic route.
     var initialEnginePreference: PlayerEngineRouter.Override? = nil
+    var privatePlayback: PrivatePlaybackSession? = nil
     var playbackQueueToken: PlaybackTitleQueue.Token? = nil
     var isTrailer: Bool = false                             // a trailer preview: always plays in-app, never auto-routes external
     /// True when the LAUNCH source was an explicit user choice (a tapped source-list row / quality pick),
@@ -2528,7 +2529,7 @@ struct PlayerScreen: View {
     /// only corrected on the next tick, so the card would briefly show the start of a film resumed at 40
     /// minutes.
     private func updateNowPlaying(at elapsed: Double? = nil, force: Bool = false) {
-        guard hasStartedPlaying else { return }
+        guard privatePlayback == nil, hasStartedPlaying else { return }
         NowPlayingCenter.update(item: nowPlayingItem,
                                 elapsed: elapsed ?? currentTime,
                                 duration: duration,
@@ -3450,7 +3451,7 @@ struct PlayerScreen: View {
         // whole movie (micro stutter + audio crackle on every stream).
         .onAppear {
             FullscreenPlaybackGate.shared.playerDidAppear(playbackGateToken)
-            if !isTrailer { RecentPlayback.shared.record(.begin, screen: playbackGateToken) }
+            if privatePlayback == nil, !isTrailer { RecentPlayback.shared.record(.begin, screen: playbackGateToken) }
             LoopbackPlaybackAssertion.begin(for: url)
         }
     }
@@ -3652,9 +3653,10 @@ struct PlayerScreen: View {
             embeddedContributionLoad?.retire(); embeddedContributionLoad = nil
             embeddedContributionTask?.cancel(); embeddedContributionTask = nil
             FullscreenPlaybackGate.shared.playerDidDisappear(playbackGateToken)
-            RecentPlayback.shared.record(.closed, screen: playbackGateToken)
+            if privatePlayback == nil { RecentPlayback.shared.record(.closed, screen: playbackGateToken) }
             LoopbackPlaybackAssertion.end()
         }
+        .privatePlaybackLifetime(privatePlayback, controlsVisible: controlsVisible, close: leavePlayback)
     }
 
     #if os(iOS) || os(macOS)
@@ -3880,6 +3882,7 @@ struct PlayerScreen: View {
             aetherSurface
         } else if useAVPlayerEngine {
             AVPlayerEngineView(coordinator: coordinator)
+                .localPlaybackOnly(privatePlayback != nil)
                 // Pass the launching stream's Dolby Vision flag (same plumbing as mpvSurface and the tvOS
                 // surface). Without it the first iOS/macOS native-DV MP4/MOV mount never armed the DV
                 // watchdogs (audio-over-black, hev1/dvhe repair, DV diagnostics) that key off
@@ -4159,12 +4162,14 @@ struct PlayerScreen: View {
         .tint(Theme.Palette.accent)
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
         .overlay {
-            GoogleCastPlaybackOverlay(manager: googleCast, close: leavePlayback,
-                                      chooseSource: castSourceRecovery)
+            if privatePlayback == nil {
+                GoogleCastPlaybackOverlay(manager: googleCast, close: leavePlayback,
+                                          chooseSource: castSourceRecovery)
+            }
         }
         .alert("Google Cast", isPresented: Binding(
-            get: { googleCast.state.message != nil },
-            set: { if !$0 { googleCast.dismissMessage() } }
+            get: { privatePlayback == nil && googleCast.state.message != nil },
+            set: { if privatePlayback == nil, !$0 { googleCast.dismissMessage() } }
         )) { Button("OK") { googleCast.dismissMessage() } }
         message: { Text(googleCast.state.message ?? "") }
         #endif
@@ -4178,7 +4183,7 @@ struct PlayerScreen: View {
         .onAppear {
             refreshAutoSkipSettings()
             #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
-            googleCast.attach()
+            if privatePlayback == nil { googleCast.attach() }
             #endif
             startGameController()
             playbackExited = false
@@ -4192,7 +4197,9 @@ struct PlayerScreen: View {
             // in onDisappear. Depth-counted, so a trailer-over-detail then a real player stays active.
             core.setPlayerActive(true)
             // Progress-only sync uploads wait while this player plays; pause and close flush them.
-            VortXSyncManager.shared.holdPlaybackProgressUploads(owner: playbackGateToken)
+            if privatePlayback == nil {
+                VortXSyncManager.shared.holdPlaybackProgressUploads(owner: playbackGateToken)
+            }
             if let downloadedPlayback {
                 #if os(macOS)
                 // A rejected new mount must still unwind the original fullscreen owner correctly.
@@ -4217,7 +4224,7 @@ struct PlayerScreen: View {
             // header-free direct/debrid stream. Torrents, header-gated streams (external apps can't apply our
             // request headers), loopback URLs, and trailers (a direct trailer URL is structurally identical
             // to a debrid movie URL, so it would otherwise be hijacked) stay in the built-in player.
-            if downloadedPlayback == nil, !isTrailer, (headers?.isEmpty ?? true),
+            if privatePlayback == nil, downloadedPlayback == nil, !isTrailer, (headers?.isEmpty ?? true),
                trackerResume?.isCurrent(for: curMeta) != false,
                let externalHandoffLoadToken = coordinator.player?.activeLoadToken {
                 let externalHandoff = ExternalPlayer.HandoffIdentity(
@@ -4282,9 +4289,11 @@ struct PlayerScreen: View {
             srcProbe("LOAD START host=\(url.host ?? "-") resume=\(resumeSeconds > 5 ? "Y@\(Int(resumeSeconds))s" : "N") explicit=\(startedFromExplicitPick ? "Y" : "N") debridRef=\(recordDebridRef != nil ? "Y(\(recordDebridRef!.service))" : "N") trailer=\(isTrailer ? "Y" : "N") willRouteAV=\(srcProbeRouteAV)")
             // Diagnostic-only: a notable transition (a source begins loading) surfaced in the heartbeat too.
             VXProbe.event("player", "open title=\(VXProbeRedaction.identityToken(curTitle))")
-            scrubThumbnails.configure(localCacheKey: trickplayLocalCacheKey)
-            configureCommunityTrickplayProvisional()
-            startTrickplayCaptureTimer()   // wall-clock capture backstop (fires on both engines)
+            if privatePlayback == nil {
+                scrubThumbnails.configure(localCacheKey: trickplayLocalCacheKey)
+                configureCommunityTrickplayProvisional()
+                startTrickplayCaptureTimer()   // wall-clock capture backstop (fires on both engines)
+            }
             scheduleHide(); startLoadTimeout(); startIdleWatch()
             if let downloadedPlayback {
                 consecutiveAutoAdvances = downloadedPlayback.consecutiveAutoAdvances
@@ -4327,7 +4336,7 @@ struct PlayerScreen: View {
             embeddedContributionLoad?.retire(); embeddedContributionLoad = nil
             embeddedContributionTask?.cancel(); embeddedContributionTask = nil
             #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
-            googleCast.detach()
+            if privatePlayback == nil { googleCast.detach() }
             #endif
             stopGameController()
             invalidateSubtitleAlignmentPresentation()
@@ -4337,9 +4346,11 @@ struct PlayerScreen: View {
             invalidateEpisodeWorkForExit()
             invalidateLocalTrickplayCapture()
             cancelAssetSanityObservationDeadline()
-            core.setPlayerActive(false)   // balance the onAppear +1; re-enables the In-Library re-decode
-            VortXSyncManager.shared.releasePlaybackProgressUploads(
-                owner: playbackGateToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackReleaseSettle)
+            core.setPlayerActive(false, flushProgressOnExit: privatePlayback == nil)   // balance the onAppear +1; re-enables the In-Library re-decode
+            if privatePlayback == nil {
+                VortXSyncManager.shared.releasePlaybackProgressUploads(
+                    owner: playbackGateToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackReleaseSettle)
+            }
             hideTask?.cancel(); hideTask = nil; loadTimeout?.cancel(); autoRetryTask?.cancel()
             stallWatchdog?.cancel(); recoveryDeadline?.cancel(); skipFetchTask?.cancel()
             cancelPostFrameResumeSeekWatchdog()
@@ -4621,6 +4632,7 @@ struct PlayerScreen: View {
     private func automaticHistoryDuration(
         owner: PlayerLoadToken?, castDurationSeconds: Double? = nil
     ) -> Double? {
+        guard privatePlayback == nil else { return nil }
         guard let metadata = curMeta, metadata.type == "movie" || metadata.usesSeriesLifecycle,
               !isLive, !isTrailer, downloadedPlayback == nil, !(curURL ?? url).isFileURL else {
             return castDurationSeconds ?? duration
@@ -4723,7 +4735,7 @@ struct PlayerScreen: View {
         guard assetSanityAttempt.isAccepted(owner: loadToken) else { return }
         if assetSanityStartEffectsToken != loadToken {
             assetSanityStartEffectsToken = loadToken
-            if let meta = curMeta, pendingAdvance == nil,
+            if privatePlayback == nil, let meta = curMeta, pendingAdvance == nil,
                assetSanityDeferredStartToken == loadToken,
                coordinator.player?.activeLoadToken == loadToken {
                 onPlaybackIdentityCommitted(meta)
@@ -4742,7 +4754,7 @@ struct PlayerScreen: View {
         applyTrackerResume(owner: loadToken, duration: historyDuration)
         if let m = curMeta {
             _ = PlaybackTitleQueue.shared.acceptStarted(playbackQueueToken, meta: m)
-            if playbackQueueToken == nil, !effectivelyLive, !isTrailer, downloadedPlayback == nil {
+            if privatePlayback == nil, playbackQueueToken == nil, !effectivelyLive, !isTrailer, downloadedPlayback == nil {
                 onSeriesMixStarted?(m)
             }
             if !effectivelyLive {
@@ -5234,7 +5246,7 @@ struct PlayerScreen: View {
                     cancelAVReplacementFirstFrameDeadlineIfOwned(by: event.loadToken)
                     directAVNoFrameRecovery = nil
                     firstFrameRenderedAt = ProcessInfo.processInfo.systemUptime
-                    RecentPlayback.shared.record(.started, screen: playbackGateToken)
+                    if privatePlayback == nil { RecentPlayback.shared.record(.started, screen: playbackGateToken) }
                     if isLive, !playbackExited, !castOwnsPlayback, !isTrailer, downloadedPlayback == nil,
                        ownsLivePresentation(), coordinator.player?.activeLoadToken == event.loadToken {
                         liveNavigation?.confirmPlayback(curMeta)
@@ -5602,13 +5614,15 @@ struct PlayerScreen: View {
                 isPaused = b
                 if b { localNNTPStallRecovery.suspend() }
                 // The engine writes position ticks at most every 30 s; make the latest one durable on pause.
-                if b { core.flushNativeProgress() }
-                // A pause uploads the progress held while playing once it has lasted the pause settle;
-                // playing again holds it once more, so a short pause uploads nothing.
-                if b {
-                    VortXSyncManager.shared.releasePlaybackProgressUploads(
-                        owner: playbackGateToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackPauseSettle)
-                } else { VortXSyncManager.shared.holdPlaybackProgressUploads(owner: playbackGateToken) }
+                if privatePlayback == nil {
+                    if b { core.flushNativeProgress() }
+                    // A pause uploads the progress held while playing once it has lasted the pause settle;
+                    // playing again holds it once more, so a short pause uploads nothing.
+                    if b {
+                        VortXSyncManager.shared.releasePlaybackProgressUploads(
+                            owner: playbackGateToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackPauseSettle)
+                    } else { VortXSyncManager.shared.holdPlaybackProgressUploads(owner: playbackGateToken) }
+                }
                 #if os(iOS) || os(macOS)
                 if b {
                     suspendAVReplacementFirstFrameDeadline()
@@ -5932,6 +5946,7 @@ struct PlayerScreen: View {
 
     /// The chooser's installed players: none while it is closed, one LaunchServices pass per opening.
     private var externalChooserTargets: [ExternalPlayer.Target] {
+        guard privatePlayback == nil else { return [] }
         guard showExternalChooser else {
             externalPlayerTargets.targets = nil   // look again next time: a player may be installed meanwhile
             return []
@@ -6007,6 +6022,7 @@ struct PlayerScreen: View {
     /// direct-HTTP MKV frequently doesn't). Fail-soft + idempotent: no-op without a tt id / parseable
     /// runtime; the real mpv duration later re-keys the exact bucket and unblocks uploads.
     private func configureCommunityTrickplayProvisional() {
+        guard privatePlayback == nil else { return }
         guard let m = curMeta else { return }
         if duration.isFinite, duration > 0 {
             guard let historyDuration = automaticHistoryDuration(owner: coordinator.player?.activeLoadToken) else { return }
@@ -6418,6 +6434,7 @@ struct PlayerScreen: View {
     /// launched with (a proxied loopback URL is rebuilt from these on resume), not the internal
     /// `initialPlayback` rewrite. No-op for ad-hoc plays with no `recordMeta` (e.g. paste-a-link).
     private func recordLastStream(loadToken: PlayerLoadToken) {
+        guard privatePlayback == nil else { return }
         guard !effectivelyLive, !playbackExited,
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
         // Unified-identity guard (binge-desync fix): this records the (videoId, url) pair Continue Watching
@@ -6540,7 +6557,7 @@ struct PlayerScreen: View {
                                 nativeSource: UsenetNodeClient.PlaybackSource = .mounted) -> PlayerLoadToken? {
         guard nativeSource.admits(u, mounted: activeNativeLease) else { return nil }
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
-        googleCast.retire() // revoke the old Cast/relay before replacing any physical local load
+        if privatePlayback == nil { googleCast.retire() } // revoke the old Cast/relay before replacing any physical local load
         #endif
         // Every accepted source/rebind path funnels through this load command. Retire position telemetry from
         // the outgoing decoder while preserving per-media cancel/completion memory in the policy state.
@@ -6642,7 +6659,7 @@ struct PlayerScreen: View {
             reusing: loadToken
         )
         let issuedToken = candidateToken == player.activeLoadToken ? candidateToken : nil
-        if issuedToken != nil { RecentPlayback.shared.record(.load, screen: playbackGateToken) }
+        if privatePlayback == nil, issuedToken != nil { RecentPlayback.shared.record(.load, screen: playbackGateToken) }
         if issuedToken == nil { avSurfaceResumeOrigin = priorSurfaceResumeOrigin }
         if let issuedToken {
             invalidateSkipLookup(retiringSource: true)
@@ -7344,7 +7361,7 @@ struct PlayerScreen: View {
     /// (stop-before-dismiss): engine down first, then the surface state change.
     private func presentTerminalLoadFailure() {
         failedEpisodeSources = captureEpisodeSourceRecovery()
-        RecentPlayback.shared.record(.failed, screen: playbackGateToken)
+        if privatePlayback == nil { RecentPlayback.shared.record(.failed, screen: playbackGateToken) }
         pendingAdvance?.debridRef?.nativeUsenetLease?.close()
         curDebridRef?.nativeUsenetLease?.close()
         deferredResumeAttempt.invalidate()
@@ -7392,7 +7409,7 @@ struct PlayerScreen: View {
         nextSourceJoin?.withdraw()
         repeatedBuffering.reset()
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
-        if googleCast.state.owned { googleCast.setPaused(true); return }
+        if castOwnsPlayback { googleCast.setPaused(true); return }
         #endif
         watchedDwell.reset()
         // A surface handoff may temporarily have no controller. The next mount still owes this input.
@@ -7404,7 +7421,7 @@ struct PlayerScreen: View {
 
     private func viewerPlay() {
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
-        if googleCast.state.owned { googleCast.setPaused(false); return }
+        if castOwnsPlayback { googleCast.setPaused(false); return }
         #endif
         // Keep an in-flight handoff: a later Pause before construction must also reach the new surface.
         recoveryPauseIntent = false
@@ -7446,7 +7463,7 @@ struct PlayerScreen: View {
 
     private func viewerToggle() {
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
-        if googleCast.state.owned { googleCast.togglePause(); return }
+        if castOwnsPlayback { googleCast.togglePause(); return }
         #endif
         // The old controller cannot echo transport while it is being replaced.
         let paused = engineSurfaceTransfer != nil ? playbackDeadlineClock.isPaused : isPaused
@@ -7461,6 +7478,7 @@ struct PlayerScreen: View {
     }
 
     private var watchPartyCommittedLoad: WatchPartyPlayerLoad? {
+        guard privatePlayback == nil else { return nil }
         guard watchPartyEnabled, !effectivelyLive, !playbackExited, !loadFailed, !switchingEpisode,
               !stillWatchingPrompt, hasStartedPlaying, pendingAdvance == nil, supersededAdvance == nil,
               !hasUncommittedIssuedMedia, !reconnecting, !isTrailer, !castOwnsPlayback,
@@ -8805,7 +8823,7 @@ struct PlayerScreen: View {
             srcProbeLoadStart = Date()
             bufferGraceUsed = 0; lastBufferedAtWatchdog = -1; bufferedTime = 0
             avToMPVHandoff = nil
-            RecentPlayback.shared.record(.load, screen: playbackGateToken)
+            if privatePlayback == nil { RecentPlayback.shared.record(.load, screen: playbackGateToken) }
             avEngineFailed = true
             avDemotedAt = Date()
             if airPlayFailed {
@@ -8942,7 +8960,7 @@ struct PlayerScreen: View {
             firstFrameRenderedAt = nil; pendingLibmpvResumeSeek = nil
             bufferGraceUsed = 0; lastBufferedAtWatchdog = -1; bufferedTime = 0
             avDemotedAt = Date()
-            RecentPlayback.shared.record(.load, screen: playbackGateToken)
+            if privatePlayback == nil { RecentPlayback.shared.record(.load, screen: playbackGateToken) }
             aetherLatch = true
             aetherEngineFailed = false
             engineLatch = false
@@ -9090,7 +9108,7 @@ struct PlayerScreen: View {
         engineSurfaceHeadersOverride = curHeaders
         engineSurfaceUsesActiveTuple = true
         avSurfaceResumeOrigin = resume
-        RecentPlayback.shared.record(.load, screen: playbackGateToken)
+        if privatePlayback == nil { RecentPlayback.shared.record(.load, screen: playbackGateToken) }
         aetherLatch = toAether
         if toAether {
             aetherEngineFailed = false
@@ -9180,7 +9198,7 @@ struct PlayerScreen: View {
         engineSurfaceHeadersOverride = curHeaders
         engineSurfaceUsesActiveTuple = true
         avSurfaceResumeOrigin = resume
-        RecentPlayback.shared.record(.load, screen: playbackGateToken)
+        if privatePlayback == nil { RecentPlayback.shared.record(.load, screen: playbackGateToken) }
         aetherEngineFailed = true           // useAetherEngine now reads false: playerSurface mounts libmpv
         avDemotedAt = Date()                // grace window swallows a stale event from the outgoing engine
         appliedSize = false; appliedVolume = false; appliedAutoTracks = false
@@ -9599,6 +9617,7 @@ struct PlayerScreen: View {
     /// Mirrors TVPlayerView.seriesStickyKey (which reads `curMeta ?? meta`, the same launch/live pair that
     /// `sourcePin` reads on each surface).
     private var seriesStickyKey: String? {
+        guard privatePlayback == nil else { return nil }
         guard let m = curMeta, m.type == "series" else { return nil }
         return m.libraryId
     }
@@ -9609,6 +9628,7 @@ struct PlayerScreen: View {
     }
 
     private func rememberAcceptedSeriesChoice() {
+        guard privatePlayback == nil else { return }
         guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core),
               let key = seriesStickyKey,
               automaticHistoryDuration(owner: coordinator.player?.activeLoadToken) != nil else { return }
@@ -9664,6 +9684,7 @@ struct PlayerScreen: View {
     }
 
     private func rememberWatchedSourceClass(seriesKey key: String) {
+        guard privatePlayback == nil else { return }
         guard downloadedPlayback == nil else { return }
         let origin = mountedOrigin
         if let origin { mountedInstallation = origin.installation }
@@ -9886,6 +9907,7 @@ struct PlayerScreen: View {
         resumeOverride: Double? = nil,
         allowBeyondFailureBudget: Bool = false
     ) -> Bool {
+        guard privatePlayback == nil else { return false }
         guard downloadedPlayback == nil else { return false }
         // A trailer has no content stream of its own; nextUntriedStream() would fall back to whatever the
         // engine last loaded for this title, so a dead /yt route would silently play the ACTUAL movie.
@@ -10045,6 +10067,7 @@ struct PlayerScreen: View {
                               preparedRemux: VortXPreparedRemuxAttachment? = nil,
                               expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil,
                               finalTransport: URL? = nil) -> Bool {
+        guard privatePlayback == nil else { return false }
         let edition = ServerEditionPlayback.shared.switching(from: curSourceStream, to: stream, route: newURL,
             target: playbackMutationTarget, explicit: explicitPick || pendingAdvance != nil)
         guard edition != .refuse else { return false }
@@ -10701,6 +10724,7 @@ struct PlayerScreen: View {
     }
 
     private func requestManualEpisodeNavigation(_ direction: AppleManualEpisodeNavigationIntent.Direction) {
+        guard privatePlayback == nil else { return }
         guard isEpisodePlaybackContext, !playbackExited, let m = curMeta else { return }
         let intent = AppleManualEpisodeNavigationIntent(
             direction: direction,
@@ -10897,6 +10921,7 @@ struct PlayerScreen: View {
     /// minutes old. A refresh keeps the same source: the old value stays retained until a same-source re-warm
     /// succeeds, and a definite HTTP error on that re-warm drops it so the advance resolves cold.
     private func warmNextIfNeeded() {
+        guard privatePlayback == nil else { return }
         guard nextSourceJoin?.isWaiting != true else { return }
         guard downloadedPlayback == nil else { return }
         guard let warm = warmNextEpisode, canNextEpisode, let i = episodeIndex else { return }
@@ -11447,6 +11472,7 @@ struct PlayerScreen: View {
     private func goToEpisode(_ videoId: String, autoAdvance: Bool = false,
                              origin: EpisodeResolutionBudget.Origin? = nil,
                              inheritedBudget: EpisodeResolutionBudget? = nil) -> Bool {
+        guard privatePlayback == nil else { return false }
         guard downloadedPlayback == nil else { return false }
         // Between taking the preload and issuing the load there is no pendingAdvance yet.
         // Play Now and EOF can both arrive in that window. Keep the original task and deadline.
@@ -12116,6 +12142,7 @@ struct PlayerScreen: View {
     }
 
     private var canControlAirPlay: Bool {
+        guard privatePlayback == nil else { return false }
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
         if googleCast.state.connecting || googleCast.state.suspended || googleCast.state.owned { return false }
         #endif
@@ -12287,7 +12314,9 @@ struct PlayerScreen: View {
             pictureInPicture: {
                 AnyView(HStack(spacing: 4) {
                     #if !CINEMA_UI_SMOKE_RENDERER
-                    GoogleCastActionButton(enabled: true, action: beginGoogleCast).frame(width: 44, height: 44)
+                    if privatePlayback == nil {
+                        GoogleCastActionButton(enabled: true, action: beginGoogleCast).frame(width: 44, height: 44)
+                    }
                     #endif
                     if let controller = coordinator.player as? AVPlayerEngineController {
                         AVPlayerPictureInPictureButton(controller: controller) { scheduleHide() }
@@ -12320,7 +12349,7 @@ struct PlayerScreen: View {
     private var touchOptionsPanel: PlayerTouchOptionsPanel {
         PlayerTouchOptionsPanel(actions: touchOptionsActions,
             volume: { AnyView(volumeControl) },
-            routePicker: { AnyView(airPlayOptions) },
+            routePicker: { privatePlayback == nil ? AnyView(airPlayOptions) : AnyView(EmptyView()) },
             dismiss: { touchOptionsVisible = false })
     }
 
@@ -12363,6 +12392,7 @@ struct PlayerScreen: View {
 
     /// Capture the exact accepted physical source, episode and account before any asynchronous preflight.
     private func beginGoogleCast() {
+        guard privatePlayback == nil else { return }
         touchOptionsVisible = false
         let airPlayActive: @MainActor @Sendable () -> Bool = {
             (coordinator.player as? AVPlayerEngineController)?.player.isExternalPlaybackActive == true
@@ -12496,11 +12526,13 @@ struct PlayerScreen: View {
             actions.append(PlayerTouchOptionAction(id: "customize", title: String(localized: "Customize player controls"),
                 icon: "slider.horizontal.3", action: toolbar.customize))
         }
-        actions.append(PlayerTouchOptionAction(id: "external", title: PlayerTimeChrome.control("Play in another app"),
-            icon: "arrow.up.forward.app") {
-                hideTask?.cancel(); hideTask = nil
-                showExternalChooser = true
-            })
+        if privatePlayback == nil {
+            actions.append(PlayerTouchOptionAction(id: "external", title: PlayerTimeChrome.control("Play in another app"),
+                icon: "arrow.up.forward.app") {
+                    hideTask?.cancel(); hideTask = nil
+                    showExternalChooser = true
+                })
+        }
         return actions
     }
 
@@ -12752,20 +12784,24 @@ struct PlayerScreen: View {
             // can't pocket-tap); the state machinery compiles everywhere harmlessly.
             iconButton("lock.open", label: PlayerTimeChrome.control("Lock player controls")) { engageLock() }
             #elseif os(macOS)
-            iconButton("airplayvideo", label: PlayerTimeChrome.control("AirPlay")) {
-                hideTask?.cancel()
-                hideTask = nil
-                touchOptionsVisible = true
-            }
-            .popover(isPresented: $touchOptionsVisible, arrowEdge: .bottom) {
-                airPlayOptions.padding(16).frame(width: 290).preferredColorScheme(.dark)
+            if privatePlayback == nil {
+                iconButton("airplayvideo", label: PlayerTimeChrome.control("AirPlay")) {
+                    hideTask?.cancel()
+                    hideTask = nil
+                    touchOptionsVisible = true
+                }
+                .popover(isPresented: $touchOptionsVisible, arrowEdge: .bottom) {
+                    airPlayOptions.padding(16).frame(width: 290).preferredColorScheme(.dark)
+                }
             }
             #endif
             volumeControl   // D5: in-player volume slider + mute (libmpv `volume` / AVPlayer.volume), persisted
             iconButton("gearshape", label: PlayerTimeChrome.control("Player settings")) { openPanel(.playerSettings) }   // decoder toggle + playback info (tvOS parity #22)
-            iconButton("arrow.up.forward.app", label: PlayerTimeChrome.control("Play in another app")) {       // hand off to Infuse / VLC / Share
-                hideTask?.cancel(); hideTask = nil
-                showExternalChooser = true
+            if privatePlayback == nil {
+                iconButton("arrow.up.forward.app", label: PlayerTimeChrome.control("Play in another app")) {       // hand off to Infuse / VLC / Share
+                    hideTask?.cancel(); hideTask = nil
+                    showExternalChooser = true
+                }
             }
         }
         // NO GlassEffectContainer here (the old .glassChromeCluster() wrap). Two reasons: (1) the controls
@@ -12882,7 +12918,7 @@ struct PlayerScreen: View {
         let handlerStart = DispatchTime.now().uptimeNanoseconds
         #endif
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
-        if googleCast.state.owned { googleCast.seek(to: target); return }
+        if castOwnsPlayback { googleCast.seek(to: target); return }
         #endif
         // A manual transport seek (and an automatic seek after its decision) retires any position-driven
         // countdown that was built from the old playhead. Cancelled/completed segment memory lives in the
@@ -12932,7 +12968,7 @@ struct PlayerScreen: View {
     private func seekBy(_ delta: Double) {
         if delta.isFinite && currentTime.isFinite { nextSourceJoin?.withdraw() }
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
-        if googleCast.state.owned { pendingPlayerStep = nil; googleCast.seek(by: delta); return }
+        if castOwnsPlayback { pendingPlayerStep = nil; googleCast.seek(by: delta); return }
         #endif
         guard delta.isFinite, currentTime.isFinite else { return }
         if handleDeferredResumeUserSeek(.relative(delta)) {
@@ -13994,7 +14030,7 @@ struct PlayerScreen: View {
     /// The receiver plays while Google Cast owns playback: only play, pause and skips are ours to send.
     private var castOwnsPlayback: Bool {
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
-        googleCast.state.owned
+        privatePlayback == nil && googleCast.state.owned
         #else
         false
         #endif
@@ -14439,6 +14475,7 @@ struct PlayerScreen: View {
     /// Establish a local scope when metadata or the actual source becomes authoritative. A late identity fill
     /// may establish a previously nil scope, but it never clears timing or advances the timing generation.
     private func establishSubtitleTimingScopeIfAvailable() {
+        guard privatePlayback == nil else { return }
         guard pendingAdvance == nil else { return }
         guard subtitleTimingScope == nil else { return }
         subtitleTimingScope = subtitleTimingScope(
@@ -15086,6 +15123,7 @@ struct PlayerScreen: View {
     /// source switch recomputes it. `force` rebuilds even when the key is unchanged (e.g. once the real
     /// duration/fps land and sharpen it). Kept consistent so fetch/upload/offset all agree.
     private func refreshSubFingerprint(force: Bool = false) {
+        guard privatePlayback == nil else { return }
         let key = (curURL ?? url).absoluteString
         if !force, key == subFingerprintKey, subFingerprint != nil { return }
         subFingerprintKey = key
@@ -15481,6 +15519,7 @@ struct PlayerScreen: View {
     /// full-file read on every restart and episode switch. The extractor hard-refuses remote inputs too;
     /// checking here skips spawning the task.
     private func uploadEmbeddedSubtitlesIfNeeded() {
+        guard privatePlayback == nil else { return }
         guard !embeddedUploadDone, playbackMutationTarget.stillOwnsCurrentContext(core: core),
               let player = coordinator.player, let token = player.activeLoadToken,
               let originalLoad = player.captureSubtitleContributionLoad(for: token),
@@ -16161,7 +16200,7 @@ struct PlayerScreen: View {
                     rows.append(Row(label: String(localized: "Programme restart unavailable for this source"), isEnabled: false))
                 }
             }
-            if !isTrailer {
+            if !isTrailer, privatePlayback == nil {
                 rows.append(Row(label: "Playback queue", detail: "\(PlaybackTitleQueue.shared.count)  ›") { openPanel(.queue) })
             }
             // Decoder toggle is libmpv-only: AVPlayer always decodes in hardware and setHardwareDecoding is a
@@ -16393,6 +16432,7 @@ struct PlayerScreen: View {
     /// to the bare resident groups for movies / before the per-id set has populated. This is what makes the
     /// in-player Sources button reliably appear on a Continue-Watching resume.
     private var currentSourceGroups: [CoreStreamSourceGroup] {
+        guard privatePlayback == nil else { return [] }
         guard downloadedPlayback == nil else { return [] }
         let target = pendingAdvance?.meta ?? curMeta
         if let meta = target, isEpisodePlaybackContext {
@@ -16647,6 +16687,7 @@ struct PlayerScreen: View {
     // five times on the main thread (the subtitle-settings lag), only once, 0.7s after the last press.
     @State private var stylePrefsSaveTask: Task<Void, Never>?
     private func schedulePlaybackPrefsSave() {
+        guard privatePlayback == nil else { return }
         stylePrefsSaveTask?.cancel()
         stylePrefsSaveTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(700))
@@ -16688,6 +16729,7 @@ struct PlayerScreen: View {
     }
 
     private var mayBrowsePlayer: Bool {
+        guard privatePlayback == nil else { return false }
         guard let meta = curMeta, !isTrailer, downloadedPlayback == nil, !watchPartySleepHold,
               !playbackExited && !effectivelyLive && !castOwnsPlayback && watchPartyPanelModel?.connected != true,
               PlayerBrowseMenu.viewerReady else { return false }
@@ -16753,6 +16795,12 @@ struct PlayerScreen: View {
     }
 
     private func openPanel(_ p: Panel) {
+        if privatePlayback != nil {
+            switch p {
+            case .sources, .sourceAudio, .quality, .episodes, .queue, .queueItem: return
+            default: break
+            }
+        }
         if panel?.isSourcePicker == true, panel != p { movieFiles.cancel() }
         playerBrowser = nil
         hideTask?.cancel(); hideTask = nil
@@ -16776,6 +16824,7 @@ struct PlayerScreen: View {
     /// the cover down - so a stuck load can never trap the user with a Task still spinning. Routed from
     /// the always-present pre-start close button, the error-overlay Back, and the top-bar chevron.
     @MainActor private func leavePlayback() {
+        privatePlayback?.end()
         if downloadedPlayback != nil, playbackExited {
             guard ownsDownloadedPresentation?() == true else { return }
             exitPlayerFullScreenIfNeeded()
@@ -16784,7 +16833,7 @@ struct PlayerScreen: View {
         }
         invalidateWatchPartyOwner()
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
-        let exitingCastOwner = googleCast.state.owned
+        let exitingCastOwner = castOwnsPlayback
         let castExitReceipt: (position: Double, duration: Double)? = exitingCastOwner
             ? acceptedCastProgress.flatMap { receipt in
                 guard receipt.owner == coordinator.player?.activeLoadToken, receipt.isCurrent(),
@@ -16794,7 +16843,7 @@ struct PlayerScreen: View {
             } : nil
         if let receipt = castExitReceipt { currentTime = receipt.position; duration = receipt.duration }
         acceptedCastProgress = nil
-        googleCast.retire()
+        if privatePlayback == nil { googleCast.retire() }
         #else
         let exitingCastOwner = false
         let castExitReceipt: (position: Double, duration: Double)? = nil
@@ -17151,6 +17200,7 @@ struct PlayerScreen: View {
     /// Movies keep their historical engine-write behavior. Series writes require a confirmed explicit load
     /// whose video id matches the episode currently published by the first-frame identity commit.
     private var engineWritesOpen: Bool {
+        guard privatePlayback == nil else { return false }
         guard isEpisodePlaybackContext else { return true }
         return EpisodePlaybackIdentity.engineWritesAllowed(
             boundVideoID: enginePlayerVideoId,
@@ -17290,6 +17340,7 @@ struct PlayerScreen: View {
     /// tmdb-only titles are not dropped (the same gap the trickplay identity fix closed). Fail-soft: an
     /// unresolvable tmdb id contributes nothing. Gated + consent-open inside `LanguageIndexClient.contribute`.
     private func contributeContainerLanguagesIfNeeded() {
+        guard privatePlayback == nil else { return }
         guard downloadSubtitleSession == nil, !langContributeDone, LanguageIndexClient.isEnabled else { return }
         let audio = audioTracks.map { $0.lang }.filter { !$0.isEmpty }
         let subs = subtitleTracks.map { $0.lang }.filter { !$0.isEmpty }
@@ -17447,7 +17498,7 @@ struct PlayerScreen: View {
     private func noteInteraction() {
         idleDeadline = Date().addingTimeInterval(Self.idleWatchTimeout)
         consecutiveAutoAdvances = 0
-        PlaybackTitleQueue.shared.noteInteraction(playbackQueueToken)
+        if privatePlayback == nil { PlaybackTitleQueue.shared.noteInteraction(playbackQueueToken) }
     }
 
     /// Start the single idle-watch poll. One long-lived loop (not a per-interaction Task) re-checks the

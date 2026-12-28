@@ -272,6 +272,7 @@ struct TVPlayerView: View {
     /// untouched. The engine records its own position from here on, so VortX stays the sole authority.
     var startAtSeconds: Double? = nil
     var trackerResume: AcceptedTrackerResume? = nil
+    var privatePlayback: PrivatePlaybackSession? = nil
     /// Publishes only a media identity that reached the first-frame commit point. The detail page uses it to
     /// return to the episode actually watched while engine Continue Watching persistence catches up.
     var playbackQueueToken: PlaybackTitleQueue.Token? = nil
@@ -300,6 +301,7 @@ struct TVPlayerView: View {
     /// pin. Series only: the durable per-show memory is what the binge loop needs, and keying movies here would
     /// spend the store's per-profile cap on titles that never get a next episode.
     private var seriesStickyKey: String? {
+        guard privatePlayback == nil else { return nil }
         guard let m = curMeta ?? meta, m.type == "series" else { return nil }
         return m.libraryId
     }
@@ -369,6 +371,7 @@ struct TVPlayerView: View {
     }
 
     private func rememberAcceptedSeriesChoice() {
+        guard privatePlayback == nil else { return }
         guard let key = seriesStickyKey else { return }
         if let choice = manualSourceToRemember, currentPickWasExplicit {
             SeriesSourceSticky.record(seriesKey: key, addon: choice.addon, bingeGroup: choice.bingeGroup,
@@ -418,6 +421,7 @@ struct TVPlayerView: View {
     }
 
     private func rememberWatchedSourceClass(seriesKey key: String) {
+        guard privatePlayback == nil else { return }
         guard downloadedPlayback == nil else { return }
         let origin = mountedOrigin
         if let origin { mountedInstallation = origin.installation }
@@ -1487,9 +1491,11 @@ struct TVPlayerView: View {
             // onDisappear. Depth-counted so a nested mount cannot clear it early.
             core.setPlayerActive(true)
             FullscreenPlaybackGate.shared.playerDidAppear(progressUploadHoldToken)
-            if !isTrailer { RecentPlayback.shared.record(.begin, screen: progressUploadHoldToken) }
+            if privatePlayback == nil, !isTrailer { RecentPlayback.shared.record(.begin, screen: progressUploadHoldToken) }
             // Progress-only sync uploads wait while this player plays; pause and close flush them.
-            VortXSyncManager.shared.holdPlaybackProgressUploads(owner: progressUploadHoldToken)
+            if privatePlayback == nil {
+                VortXSyncManager.shared.holdPlaybackProgressUploads(owner: progressUploadHoldToken)
+            }
             if let downloadedPlayback {
                 guard downloadedPlayback.ownsCurrentContext(core: core),
                       let revalidated = downloadedPlayback.revalidated(), revalidated.url == url else {
@@ -1525,9 +1531,11 @@ struct TVPlayerView: View {
                 maybeRouteToDefaultExternalPlayer()
             }
             refreshSourceOptionCounts()   // seed the cached control-bar gates for this playback
-            scrubThumbnails.configure(localCacheKey: trickplayLocalCacheKey)
-            configureCommunityTrickplayProvisional()
-            startTrickplayCaptureTimer()   // wall-clock capture backstop (fires on both engines)
+            if privatePlayback == nil {
+                scrubThumbnails.configure(localCacheKey: trickplayLocalCacheKey)
+                configureCommunityTrickplayProvisional()
+                startTrickplayCaptureTimer()   // wall-clock capture backstop (fires on both engines)
+            }
             if curHint == nil { curHint = sourceHint }
             if curBinge == nil { curBinge = bingeGroup }
             establishSubtitleTimingScopeIfAvailable()
@@ -1826,6 +1834,7 @@ struct TVPlayerView: View {
         }
         .task(id: jellyfinWatchLoad) { await syncJellyfinWatchIfNeeded() }
         .onDisappear { handlePlayerDisappear() }
+        .privatePlaybackLifetime(privatePlayback, controlsVisible: showInfo, close: leavePlayback)
     }
 
     // MARK: - Video surface (engine-routed under the same chrome)
@@ -2033,6 +2042,7 @@ struct TVPlayerView: View {
         } else if useAVPlayerEngine {
             if let resumeOrigin = initialAVResumeOrigin {
                 AVPlayerEngineView(coordinator: coordinator)
+                    .localPlaybackOnly(privatePlayback != nil)
                     // AVFoundation and the remux server apply required headers themselves. A loopback proxy
                     // would hide the original container from remux routing and defeat the resume-origin mount.
                     .play(engineSurfacePlayback.url, headers: engineSurfacePlayback.headers,
@@ -2160,6 +2170,7 @@ struct TVPlayerView: View {
 
     /// Read the duration of the same player item whose history we would update.
     private func automaticHistoryDuration(owner: PlayerLoadToken?) -> Double? {
+        guard privatePlayback == nil else { return nil }
         if let owner, owner == exitAcceptedLoadToken { return exitAcceptedHistoryDuration }
         let isOnlineTitle = curMeta != nil && !isCurrentLiveStream && !isTrailer
             && downloadedPlayback == nil && !(curURL ?? url).isFileURL
@@ -2272,7 +2283,7 @@ struct TVPlayerView: View {
         if pendingAdvance == nil, assetSanityDeferredStartToken == loadToken,
            coordinator.player?.activeLoadToken == loadToken, let meta = curMeta {
             _ = PlaybackTitleQueue.shared.acceptStarted(playbackQueueToken, meta: meta)
-            if playbackQueueToken == nil, !isCurrentLiveStream, !isTrailer, downloadedPlayback == nil {
+            if privatePlayback == nil, playbackQueueToken == nil, !isCurrentLiveStream, !isTrailer, downloadedPlayback == nil {
                 onSeriesMixStarted?(meta)
             }
         }
@@ -2523,10 +2534,12 @@ struct TVPlayerView: View {
         let integrityOwner = exitAcceptedLoadToken ?? coordinator.player?.activeLoadToken
         let assetSanityAccepted = assetSanityAttempt.isAccepted(owner: integrityOwner)
         FullscreenPlaybackGate.shared.playerDidDisappear(progressUploadHoldToken)
-        RecentPlayback.shared.record(.closed, screen: progressUploadHoldToken)
-        core.setPlayerActive(false)   // balance the onAppear +1; re-enables the In-Library re-decode
-        VortXSyncManager.shared.releasePlaybackProgressUploads(
-            owner: progressUploadHoldToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackReleaseSettle)
+        if privatePlayback == nil { RecentPlayback.shared.record(.closed, screen: progressUploadHoldToken) }
+        core.setPlayerActive(false, flushProgressOnExit: privatePlayback == nil)   // balance the onAppear +1; re-enables the In-Library re-decode
+        if privatePlayback == nil {
+            VortXSyncManager.shared.releasePlaybackProgressUploads(
+                owner: progressUploadHoldToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackReleaseSettle)
+        }
         LoopbackPlaybackAssertion.end()   // #130: release the loopback-playback background assertion
         nextVideo.stop()
         invalidateNextEpisodePreparation(reason: "player view disappeared", keepPersistedPick: true)
@@ -2826,7 +2839,7 @@ struct TVPlayerView: View {
                     resumeAVPostReplacementFirstFrameDeadlineIfOwned(by: loadToken)
                 }
                 // Playing again holds progress-only sync uploads until the next pause or close.
-                if !b { VortXSyncManager.shared.holdPlaybackProgressUploads(owner: progressUploadHoldToken) }
+                if !b, privatePlayback == nil { VortXSyncManager.shared.holdPlaybackProgressUploads(owner: progressUploadHoldToken) }
                 // #157: reflect play/pause on the system card AT ONCE. The play head stops ticking while
                 // paused, so without this the published rate would stay at "playing" and the Control Center
                 // clock would keep running against a frozen picture.
@@ -2842,7 +2855,7 @@ struct TVPlayerView: View {
                     if b { ScrobbleCoordinator.shared.playbackPaused(m, position: pos, duration: historyDuration, sessionToken: playbackSessionID) }
                     else { ScrobbleCoordinator.shared.playbackResumed(m, position: pos, duration: historyDuration, sessionToken: playbackSessionID) }
                 }
-                if b {
+                if b, privatePlayback == nil {
                     saveProgress(at: currentTime)   // persist on pause
                     // Keep the ENGINE's library copy in step too (same floor rule as the 20s tick).
                     // The engine previously only heard the throttled tick + the exit flush, so its
@@ -2864,7 +2877,7 @@ struct TVPlayerView: View {
                     // (held again on play, above, so a short pause uploads nothing).
                     VortXSyncManager.shared.releasePlaybackProgressUploads(
                         owner: progressUploadHoldToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackPauseSettle)
-                } else if pendingBoundaryAdvanceAfterPlay {
+                } else if !b, pendingBoundaryAdvanceAfterPlay {
                     pendingBoundaryAdvanceAfterPlay = false
                     autoAdvance()
                 }
@@ -2955,7 +2968,7 @@ struct TVPlayerView: View {
                     directAVNoFrameRecovery = nil
                     libmpvStartupNudgeIssued = false
                     firstFrameRenderedAt = ProcessInfo.processInfo.systemUptime
-                    RecentPlayback.shared.record(.started, screen: progressUploadHoldToken)
+                    if privatePlayback == nil { RecentPlayback.shared.record(.started, screen: progressUploadHoldToken) }
                     if isCurrentLiveStream, !leftPlayback, !isTrailer, downloadedPlayback == nil,
                        ownsLivePresentation(), coordinator.player?.activeLoadToken == event.loadToken {
                         liveNavigation?.confirmPlayback(curMeta ?? meta)
@@ -3008,7 +3021,7 @@ struct TVPlayerView: View {
                     if deferredTrackList {
                         handleProperty(MPVProperty.trackList, nil, loadToken: event.loadToken)
                     }
-                    if let m = curMeta {
+                    if privatePlayback == nil, let m = curMeta {
                         onPlaybackIdentityCommitted(m)
                     }
                     loadTimeout?.cancel(); recoveryDeadline?.cancel(); recoveryDeadline = nil; loadFailed = false
@@ -5145,6 +5158,7 @@ struct TVPlayerView: View {
     /// Episode panels and failover use only the explicitly targeted stream id. Movies retain the resident
     /// fallback because their engine request has no sibling episode slots to leak across.
     private var currentSourceGroups: [CoreStreamSourceGroup] {
+        guard privatePlayback == nil else { return [] }
         guard downloadedPlayback == nil else { return [] }
         if isEpisodePlaybackContext, let id = sourceTargetMeta?.videoId {
             if let owned = isolatedEpisodeSources[id] {
@@ -5162,6 +5176,7 @@ struct TVPlayerView: View {
     /// A covered detail page can still own the shared slot. Never offer its fallback rows
     /// as manual choices for a different title, including when only one result exists.
     private var sourcePanelGroups: [CoreStreamSourceGroup] {
+        guard privatePlayback == nil else { return [] }
         guard downloadedPlayback == nil, let target = sourcePanelTarget else { return [] }
         if isEpisodePlaybackContext, let owned = isolatedEpisodeSources[target.videoID] {
             guard owned.titleID == target.titleID, isolatedEpisodeSourceOwner?.isCurrent == true else { return [] }
@@ -5636,7 +5651,7 @@ struct TVPlayerView: View {
                 rows.append(OptionRow(label: String(localized: "Next channel"), detail: next.name) { openLiveChannel(next) })
             }
         }
-        if !isTrailer {
+        if !isTrailer, privatePlayback == nil {
             rows.append(OptionRow(label: "Playback queue", detail: "\(PlaybackTitleQueue.shared.count)  ›") { openPanel(.queue) })
             if canOpenWatchParty, !more.contains(.watchParty) {
                 rows.append(OptionRow(label: "Watch Party", detail: "›") { openWatchPartyPanel() })
@@ -5646,7 +5661,7 @@ struct TVPlayerView: View {
         // headers (it is either playing through our embedded /proxy/ on a loopback URL, or as a
         // bare CDN URL whose headers live on mpv); an external player gets neither and cannot
         // replay it, so it would just fail. Hide handoff in that case.
-        if !isTrailer, !isTorrentPlayback, audioSidecarURL == nil, downloadedPlayback == nil,
+        if privatePlayback == nil, !isTrailer, !isTorrentPlayback, audioSidecarURL == nil, downloadedPlayback == nil,
            let url = curURL, url.user == nil, url.password == nil,
            SourcePlayerChoicePolicy.canHandOffExternally(url: url, isTorrent: false,
                isUsenet: activeNativeLease != nil || curSourceStream?.isUsenet == true, requestHeaders: curHeaders) {
@@ -5953,6 +5968,7 @@ struct TVPlayerView: View {
     /// URL an external app can't replay. Trailers also stay native so their resolver path retains the
     /// in-app YouTube fallback. Keep local playback available until the system confirms launch.
     private func maybeRouteToDefaultExternalPlayer() {
+        guard privatePlayback == nil else { return }
         guard downloadedPlayback == nil, initialEnginePreference == nil, let player = ExternalPlayers.defaultPlayer(),
               !isTrailer, !isTorrentPlayback, audioSidecarURL == nil,
               let u = curURL, u.user == nil, u.password == nil,
@@ -6135,7 +6151,7 @@ struct TVPlayerView: View {
             )
         }
         let issuedToken = candidateToken == player.activeLoadToken ? candidateToken : nil
-        if issuedToken != nil { RecentPlayback.shared.record(.load, screen: progressUploadHoldToken) }
+        if privatePlayback == nil, issuedToken != nil { RecentPlayback.shared.record(.load, screen: progressUploadHoldToken) }
         // A source can be accepted before curURL is published. Keep PiP on
         // a refused switch, and detach it immediately on an ineligible load.
         if issuedToken != nil, let direct = player as? AVPlayerEngineController,
@@ -6349,6 +6365,7 @@ struct TVPlayerView: View {
                               addon: String? = nil, selectedBase: String? = nil,
                               preservingSubtitleChoice: SubtitleChoice? = nil,
                               preservingAudioChoice: PlayerRecoveryAudioChoice? = nil) -> Bool {
+        guard privatePlayback == nil else { return false }
         let edition = ServerEditionPlayback.shared.switching(from: curSourceStream, to: stream, route: newURL,
             target: playbackMutationTarget, explicit: userInitiated || pendingAdvance != nil)
         guard edition != .refuse else { return false }
@@ -6686,6 +6703,7 @@ struct TVPlayerView: View {
         resumeOverride: Double? = nil,
         allowBeyondFailureBudget: Bool = false
     ) -> Bool {
+        guard privatePlayback == nil else { return false }
         guard downloadedPlayback == nil else { return false }
         // FIX I: a TRAILER never fails over to the engine's content streams. The trailer request carries no
         // content stream of its own; nextUntriedStream() would return whatever the engine last loaded for
@@ -6798,6 +6816,7 @@ struct TVPlayerView: View {
     /// load-error overlay (playback already stopped), never mid-play, so the warmed next-episode lane is never
     /// disturbed. Resets the tried-source budget so the re-queried set gets a clean set of attempts.
     private func refindSourcesAndRetry() {
+        guard privatePlayback == nil else { return }
         guard !leftPlayback, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
         guard let m = refindTarget else { retryPlaybackByUser(); return }
         @MainActor func sameTarget() -> Bool {
@@ -6911,6 +6930,7 @@ struct TVPlayerView: View {
     // five times on the main thread (the subtitle-settings lag), only once, 0.7s after the last press.
     @State private var stylePrefsSaveTask: Task<Void, Never>?
     private func schedulePlaybackPrefsSave() {
+        guard privatePlayback == nil else { return }
         stylePrefsSaveTask?.cancel()
         stylePrefsSaveTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(700))
@@ -7180,6 +7200,7 @@ struct TVPlayerView: View {
     }
 
     private var mayBrowsePlayer: Bool {
+        guard privatePlayback == nil else { return false }
         guard let meta = curMeta, !isTrailer, downloadedPlayback == nil, !watchPartySleepHold,
               !leftPlayback && !isCurrentLiveStream && !showWatchParty && watchPartyModel?.connected != true,
               PlayerBrowseMenu.viewerReady else { return false }
@@ -7255,6 +7276,12 @@ struct TVPlayerView: View {
     }
 
     private func openPanel(_ kind: PanelKind, preferredAccessibilityID: String? = nil) {
+        if privatePlayback != nil {
+            switch kind {
+            case .sources, .sourceAudio, .quality, .episodes, .queue, .queueItem: return
+            default: break
+            }
+        }
         if panelKind == .subtitleImport && kind != .subtitleImport { subtitleTransfer.cancel() }
         // Cancelling a claimed Next can roll back to another episode. Discard the old submenu tap.
         if showOptions && panelKind != kind && cancelPanelSelection() { return }
@@ -8691,7 +8718,7 @@ struct TVPlayerView: View {
     /// (stop-before-dismiss): engine down first, then the surface state change.
     private func presentTerminalLoadFailure() {
         failedEpisodeSources = captureEpisodeSourceRecovery()
-        RecentPlayback.shared.record(.failed, screen: progressUploadHoldToken)
+        if privatePlayback == nil { RecentPlayback.shared.record(.failed, screen: progressUploadHoldToken) }
         pendingAdvance?.debridRef?.nativeUsenetLease?.close()
         curDebridRef?.nativeUsenetLease?.close()
         cancelEmptySourceRecovery()
@@ -9102,7 +9129,7 @@ struct TVPlayerView: View {
             }
             bufferGraceUsed = 0; lastBufferedAtWatchdog = -1; bufferedTime = 0
             avToMPVHandoff = nil
-            RecentPlayback.shared.record(.load, screen: progressUploadHoldToken)
+            if privatePlayback == nil { RecentPlayback.shared.record(.load, screen: progressUploadHoldToken) }
             avEngineFailed = true
             engineSwitchedAt = Date()
             DiagnosticsLog.log("playback", "fallback attempt=\(handoff.attemptID) stage=teardown outcome=ack next=mpv-mount")
@@ -9247,7 +9274,7 @@ struct TVPlayerView: View {
             firstFrameRenderedAt = nil; pendingLibmpvResumeSeek = nil
             bufferGraceUsed = 0; lastBufferedAtWatchdog = -1; bufferedTime = 0
             engineSwitchedAt = Date()
-            RecentPlayback.shared.record(.load, screen: progressUploadHoldToken)
+            if privatePlayback == nil { RecentPlayback.shared.record(.load, screen: progressUploadHoldToken) }
             aetherLatch = true
             aetherEngineFailed = false
             engineLatch = false
@@ -9421,7 +9448,7 @@ struct TVPlayerView: View {
         engineSurfaceHeadersOverride = curHeaders
         engineSurfaceUsesActiveTuple = true
         avSurfaceResumeOrigin = reconcileResume
-        RecentPlayback.shared.record(.load, screen: progressUploadHoldToken)
+        if privatePlayback == nil { RecentPlayback.shared.record(.load, screen: progressUploadHoldToken) }
         aetherLatch = toAether
         if toAether {
             aetherEngineFailed = false
@@ -9513,7 +9540,7 @@ struct TVPlayerView: View {
         engineSurfaceHeadersOverride = curHeaders
         engineSurfaceUsesActiveTuple = true
         avSurfaceResumeOrigin = reconcileResume
-        RecentPlayback.shared.record(.load, screen: progressUploadHoldToken)
+        if privatePlayback == nil { RecentPlayback.shared.record(.load, screen: progressUploadHoldToken) }
         aetherEngineFailed = true           // useAetherEngine now reads false: playerSurface mounts libmpv
         engineSwitchedAt = Date()           // grace window swallows a stale event from the outgoing engine
         hasStartedPlaying = false; buffering = true; appliedVolume = false; appliedSize = false; appliedResume = false
@@ -9577,6 +9604,7 @@ struct TVPlayerView: View {
     /// runtime; the real mpv duration later re-keys the exact bucket and unblocks uploads. Mirrors the
     /// duration-event call's identity (libraryId + season/episode).
     private func configureCommunityTrickplayProvisional() {
+        guard privatePlayback == nil else { return }
         guard let m = curMeta else { return }
         if duration.isFinite, duration > 0 {
             guard let historyDuration = automaticHistoryDuration(owner: coordinator.player?.activeLoadToken) else { return }
@@ -10241,6 +10269,7 @@ struct TVPlayerView: View {
     /// links, a magnet rebuilt from the info hash for torrents (the local server
     /// URL is meaningless off this Apple TV).
     private var shareLink: String? {
+        guard privatePlayback == nil else { return nil }
         guard let u = curURL else { return nil }
         if isTorrentPlayback {
             let hash = u.pathComponents.count >= 2 ? u.pathComponents[1] : ""
@@ -11217,6 +11246,7 @@ struct TVPlayerView: View {
     /// Establish a local scope when metadata or the actual source becomes authoritative. A late identity fill
     /// may establish a previously nil scope, but it never clears timing or advances the timing generation.
     private func establishSubtitleTimingScopeIfAvailable() {
+        guard privatePlayback == nil else { return }
         guard pendingAdvance == nil else { return }
         guard subtitleTimingScope == nil else { return }
         subtitleTimingScope = subtitleTimingScope(
@@ -12125,6 +12155,7 @@ struct TVPlayerView: View {
     /// source switch recomputes it. `force` rebuilds even when the key is unchanged (e.g. once the real
     /// duration/fps land). Kept consistent so fetch/upload/offset all agree.
     private func refreshSubFingerprint(force: Bool = false) {
+        guard privatePlayback == nil else { return }
         let key = (curURL ?? url).absoluteString
         if !force, key == subFingerprintKey, subFingerprint != nil { return }
         subFingerprintKey = key
@@ -12359,6 +12390,7 @@ struct TVPlayerView: View {
     /// distorted audio" regression, stacking a further never-cancelled full-file read on every restart and
     /// episode switch. The extractor hard-refuses remote inputs too; checking here skips spawning the task.
     private func uploadEmbeddedSubtitlesIfNeeded() {
+        guard privatePlayback == nil else { return }
         guard !embeddedUploadDone, playbackMutationTarget.stillOwnsCurrentContext(core: core),
               let player = coordinator.player, let token = player.activeLoadToken,
               let originalLoad = player.captureSubtitleContributionLoad(for: token),
@@ -12396,6 +12428,7 @@ struct TVPlayerView: View {
     /// resumes that never open the detail view). Resolves a `tmdb:` library id to its `tt` id first so
     /// tmdb-only titles are not dropped. Fail-soft: an unresolvable tmdb id contributes nothing.
     private func contributeContainerLanguagesIfNeeded() {
+        guard privatePlayback == nil else { return }
         guard !langContributeDone, LanguageIndexClient.isEnabled else { return }
         let audio = audioTracks.map { $0.lang }.filter { !$0.isEmpty }
         let subs = subtitleTracks.map { $0.lang }.filter { !$0.isEmpty }
@@ -12466,7 +12499,7 @@ struct TVPlayerView: View {
     /// only corrected on the next tick, so the card would briefly show the start of a film resumed at 40
     /// minutes.
     private func refreshNowPlaying(at elapsed: Double? = nil, force: Bool = false) {
-        guard hasStartedPlaying else { return }
+        guard privatePlayback == nil, hasStartedPlaying else { return }
         NowPlayingCenter.update(item: nowPlayingItem,
                                 elapsed: elapsed ?? currentTime,
                                 duration: duration,
@@ -13294,6 +13327,7 @@ struct TVPlayerView: View {
     }
 
     private func requestManualEpisodeNavigation(_ direction: AppleManualEpisodeNavigationIntent.Direction) {
+        guard privatePlayback == nil else { return }
         guard isEpisodePlaybackContext, !leftPlayback, let m = curMeta else { return }
         let intent = AppleManualEpisodeNavigationIntent(
             direction: direction,
@@ -13756,6 +13790,7 @@ struct TVPlayerView: View {
     private func play(episode v: CoreVideo, retryingAudio: Bool = false,
                       origin: EpisodeResolutionBudget.Origin = .manual,
                       inheritedBudget: EpisodeResolutionBudget? = nil) -> Bool {
+        guard privatePlayback == nil else { return false }
         episodeInventoryUnavailable = false
         if inheritedBudget == nil, nextSourceJoin?.isWaiting != true || nextSourceJoin?.episodeID != v.id {
             playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
@@ -14871,6 +14906,7 @@ struct TVPlayerView: View {
     /// cold start there is what used to cost 30 to 60 seconds. Torrents start
     /// their peer search at the same moment.
     private func warmNextIfReady() {
+        guard privatePlayback == nil else { return }
         guard NextEpisodePreloadPolicy.isTransportWarmEligible(
             position: currentTime,
             duration: duration
@@ -15433,6 +15469,7 @@ struct TVPlayerView: View {
     /// exit (Back-to-exit, the close button, the terminal auto-advance) routes through here, so no
     /// engine is leaked.
     private func leavePlayback() {
+        privatePlayback?.end()
         if downloadedPlayback != nil, leftPlayback { onClose(); return }
         invalidateWatchParty()
         invalidateSubtitlePresentationForReplacement()
@@ -15965,6 +16002,7 @@ struct TVPlayerView: View {
     // MARK: - Watch Party caller ownership
 
     private var watchPartyCommittedLoad: WatchPartyPlayerLoad? {
+        guard privatePlayback == nil else { return nil }
         guard watchPartyEnabled, hasStartedPlaying, !leftPlayback, !loadFailed, !reconnecting,
               !switchingEpisode, !stillWatching, pendingAdvance == nil, supersededAdvance == nil,
               !hasUncommittedIssuedMedia, !isTrailer, !isCurrentLiveStream, playSpeed == 1,
@@ -16559,7 +16597,7 @@ struct TVPlayerView: View {
     private func noteInteraction() {
         idleDeadline = Date().addingTimeInterval(Self.idleWatchTimeout)
         consecutiveAutoAdvances = 0
-        PlaybackTitleQueue.shared.noteInteraction(playbackQueueToken)
+        if privatePlayback == nil { PlaybackTitleQueue.shared.noteInteraction(playbackQueueToken) }
     }
 
     /// Fire the timed prompt iff the session looks unattended AND is actually playing. Never interrupts a

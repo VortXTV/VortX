@@ -887,6 +887,19 @@ internal object EngineState {
 
     // ---- element parsers ----
 
+    private fun JSONObject.previewRelease(): String? {
+        if (opt("type") != "movie" && opt("type") != "series") return null
+        for (field in listOf("released", "releaseDate", "releaseInfo")) {
+            if (isNull(field)) continue
+            val raw = opt(field)
+            if (raw is Int && raw in 1000..9999) continue
+            val value = (raw as? String)?.trim() ?: return null
+            if (value.isEmpty() || value.length == 4 && value.all { it in '0'..'9' }) continue
+            return value.takeIf { it.length in 10..40 }
+        }
+        return null
+    }
+
     /// Mirrors Apple `CoreMeta`: `posterShape`/`logo`/`background` are top-level preview fields, while
     /// `imdbRating`/`genres` are read from `links` (the engine emits no top-level rating/genres for a
     /// preview -- category "imdb" carries the rating in its name, category "Genres" carries each genre).
@@ -905,6 +918,7 @@ internal object EngineState {
         name = obj.optString("name"),
         poster = obj.optStringOrNull("poster"),
         year = obj.optStringOrNull("releaseInfo"),
+        previewRelease = obj.previewRelease(),
         description = obj.optStringOrNull("description"),
         posterShape = obj.optStringOrNull("posterShape"),
         logo = obj.optStringOrNull("logo"),

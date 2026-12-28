@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -71,6 +72,8 @@ import com.vortx.android.ui.components.HomeGenreGrid
 import com.vortx.android.ui.components.HomeGenreSurface
 import com.vortx.android.home.HomeRailSurface
 import com.vortx.android.ui.components.rememberHomeLayout
+import com.vortx.android.ui.components.LocalHomeReleaseDay
+import com.vortx.android.ui.components.rememberHomeReleaseRows
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.collectionsHubSlot
 import com.vortx.android.ui.homeRowKey
@@ -239,9 +242,10 @@ private fun HomeContent(
             hubOrder, forYouUi.showInvite,
         )
     }
-    val rows = remember(baseRows, layout, expanded) {
+    val expandedRows = remember(baseRows, layout, expanded) {
         if (layout == null) baseRows else homeRowsWithFolders(baseRows, layout, expanded)
     }
+    val rows = rememberHomeReleaseRows(expandedRows, access, genres::accepts)
     var genreGrid by remember(access) { mutableStateOf<String?>(null) }
     genreGrid?.let { id ->
         val selected = rows.filterIsInstance<HomeRowItem.CatalogRow>().firstOrNull { it.key == id }?.catalog
@@ -362,6 +366,12 @@ private fun HomeContent(
                 }
                 is HomeRowItem.CatalogRow -> {
                     val catalog = row.catalog
+                    if (row.releases != null) {
+                        CompositionLocalProvider(LocalHomeReleaseDay provides row.releases) {
+                            PosterRail(catalog, onItem = onCatalogItem ?: onItem, onQuickView = onQuickView)
+                        }
+                        return@itemsIndexed
+                    }
                     genres.Load(catalog)
                     // The leading Continue Watching rail carries the editorial kicker, like tvOS.
                     val eyebrow = if (isHomeContinue(catalog.id)) "Pick up where you left off" else when (catalog.id) {

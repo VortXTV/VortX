@@ -68,6 +68,7 @@ import com.vortx.android.player.PlayerEngineRouter
 import com.vortx.android.player.PlayerEpisodeHistoryIdentity
 import com.vortx.android.player.PlayerLaunchPolicy
 import com.vortx.android.player.PlayerScreen
+import com.vortx.android.player.PrivatePlayer
 import com.vortx.android.player.PlayerSourceMenu
 import com.vortx.android.player.PlayerBrowseHost
 import com.vortx.android.player.PlayerEpisodeHandoffRequest
@@ -523,7 +524,8 @@ fun TvApp(
         } }
         val playerDetail = detail
         val playerVm: DetailViewModel? = if (
-            playable != null && playerDetail != null && !playable.isTrailer && playable.downloadedPlaybackAdmission == null
+            playable != null && playerDetail != null && !playable.isTrailer && playable.downloadedPlaybackAdmission == null &&
+                playable.privateSession == null
         ) {
             viewModel(
                 viewModelStoreOwner = detailVmOwner,
@@ -684,6 +686,12 @@ fun TvApp(
             // rather than inheriting the browse shell's scope below. This keeps TV focus surfaces and their
             // pressed/selected locals available without changing the phone PlayerScreen host.
             TvMaterialTheme(colorScheme = tvDarkColorScheme()) {
+            if (playable.privateSession != null) {
+                PrivatePlayer(playable, playingEngineOverride, isTvPlayer = true) {
+                    if (playing === playable) playing = null
+                }
+                return@TvMaterialTheme
+            }
             // History identity for the engine playback session; an in-player episode switch advances it so
             // the finished episode's history session ends and the new episode's begins.
             var historyIdentity by remember(playable) {
@@ -1175,6 +1183,18 @@ fun TvApp(
                             detail = null
                         },
                         onPlay = { resolved, loadedMeta, requestedEngine ->
+                            if (resolved.privateSession != null) {
+                                if (playing == null && detailGeneration == routeGeneration && detail?.type == current.type &&
+                                    detail?.id == current.id && detailVm.isRouteAdmissionCurrent() && !fileRecoveryPausedNow() &&
+                                    pendingQueuePlay == null && resolved.privateSession.current()) {
+                                    playingEngineOverride = PlayerLaunchPolicy.effectivePreference(
+                                        requested = requestedEngine, playable = resolved, mpvAvailable = MpvEngineFactory.isBundled,
+                                    )
+                                    playingMeta = null
+                                    playing = resolved
+                                } else resolved.privateSession.close()
+                                return@TvDetailScreen
+                            }
                             val request = pendingLibraryPlay
                             val currentRoute = detailGeneration == routeGeneration &&
                                 detail?.type == current.type && detail?.id == current.id &&
@@ -1393,6 +1413,7 @@ fun TvApp(
                         onPlayLocal = { local ->
                             val downloaded = local.downloadedPlaybackAdmission != null
                             if (playing == null && detail == null && !fileRecoveryPausedNow() &&
+                                local.privateSession?.current() != false &&
                                 local.providerIsCurrent() && (!downloaded || isDownloadedPlaybackAdmissionCurrent(local))) {
                                 retireLibraryPlayRoute()
                                 autoAdvanceStreak[0] = 0
@@ -1424,6 +1445,7 @@ internal class TvPlaybackHistorySession(
     private val ownerToken: ContinueWatchingOwner?,
 ) {
     private val handle = if (historyIdentity.playable.isTrailer) null else playbackSessions.newHandle()
+        .takeIf { historyIdentity.playable.privateSession == null }
 
     /// The immutable playback identity captured at construction (the TV port of Apple binding the
     /// launch `PlaybackMeta` once). Begin hands exactly this context to the repository, so later
@@ -1457,7 +1479,7 @@ internal class TvPlaybackHistorySession(
 /// download (a `file://` URL) and a loopback with no extractable hash share nothing. Mirrors Apple's in-player
 /// `shareLink`, which is what the TV player's QR row encodes.
 private fun tvStreamShareLink(playable: Playable): String? {
-    if (playable.isTrailer) return null
+    if (playable.privateSession != null || playable.isTrailer) return null
     val url = playable.url
     if (playable.isTorrent) {
         val hash = TV_INFO_HASH_REGEX.find(url)?.value ?: return null

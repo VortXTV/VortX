@@ -337,6 +337,7 @@ internal suspend fun refreshMountedDownloadSeasonBoundaries(
     routeGenerationCurrent: () -> Boolean,
     routeCurrentOnMain: () -> Boolean,
 ) {
+    if (playable.privateSession != null) return
     val admission = playable.downloadedPlaybackAdmission ?: return
     val launchFile = admission.seasonBoundaryLaunchFile ?: return
     val target = admission.target
@@ -372,6 +373,7 @@ internal suspend fun refreshMountedDownloadSeasonBoundaries(
 }
 
 internal suspend fun nextDownloadedPlayback(context: Context, ended: Playable): Playable? {
+    if (ended.privateSession != null) return null
     val current = ended.playbackContext ?: return null
     val admission = ended.downloadedPlaybackAdmission ?: return null
     if (!isDownloadedPlaybackOwnerCurrent(ended) || !ended.url.startsWith("file:")) return null
@@ -419,12 +421,34 @@ internal suspend fun refreshDownloadedPlaybackAdmission(context: Context, playab
     )).takeIf(::isDownloadedPlaybackAdmissionCurrent)
 }
 
+/** Use the normal file and owner checks, without a resume lookup, metadata writes or a next-file refresh. */
+internal suspend fun openPrivateDownload(
+    context: Context,
+    record: DownloadRecord,
+    selection: DownloadedSelection,
+): Playable? = if (record.serverOriginal != null) null else openDownloadedPlayback(
+    context, record, selection, episodeTitle = null, refreshSeasonBoundaryOnMount = false, persistCapabilities = false,
+)
+
+internal fun DownloadedMediaCapabilityResolution.recordForPlayback(
+    original: DownloadRecord,
+    persist: ((DownloadRecord) -> DownloadRecord?)?,
+    available: (DownloadRecord) -> Boolean,
+): DownloadRecord? {
+    // File admission compares the whole index record. A private capability probe changes only
+    // the in-memory decoder input, so the file must still match the untouched original row.
+    val indexed = if (shouldPersist && persist != null) persist(record) ?: return null else original
+    if (!available(indexed)) return null
+    return if (persist == null) record else indexed
+}
+
 private suspend fun openDownloadedPlayback(
     context: Context,
     record: DownloadRecord,
     selection: DownloadedSelection,
     episodeTitle: String?,
     refreshSeasonBoundaryOnMount: Boolean,
+    persistCapabilities: Boolean = true,
 ): Playable? {
     val target = record.playbackContext(selection.owner)
     val initial = readDownloadedAdmission(context, target, record.id, selection) ?: return null
@@ -434,12 +458,13 @@ private suspend fun openDownloadedPlayback(
         val resolution = DownloadedMediaCapabilityResolver.resolve(record, file, AndroidDownloadedMediaCapabilityProbe)
         coroutineContext.ensureActive()
         if (!initial.selection.isCurrent()) return@withContext null
-        val accepted = if (resolution.shouldPersist) {
-            DownloadStore.updateIf(record.id, predicate = { it == record }) { resolution.record }
-        } else {
-            record
-        } ?: return@withContext null
-        if (DownloadStore.completedPlaybackFile(accepted) != file) return@withContext null
+        val accepted = resolution.recordForPlayback(
+            record,
+            persist = if (!persistCapabilities) null else { updated ->
+                DownloadStore.updateIf(record.id, predicate = { it == record }) { updated }
+            },
+            available = { DownloadStore.completedPlaybackFile(it) == file },
+        ) ?: return@withContext null
         accepted.localPlayable(file.toURI().toString(), selection.owner).copy(episodeTitle = episodeTitle)
     } ?: return null
     val launchFile = if (refreshSeasonBoundaryOnMount && target.type == "series") DownloadedSeasonFile(record) else null

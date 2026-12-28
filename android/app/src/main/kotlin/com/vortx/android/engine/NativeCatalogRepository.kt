@@ -2928,10 +2928,12 @@ internal class NativeCatalogRepository(
         })
         Unit
     }
-    override suspend fun saveToLibrary(item: MetaItem) = attempt {
+    override suspend fun saveToLibrary(item: MetaItem) = saveLibraryCard(item, null) { true }
+    internal suspend fun saveLibraryCard(item: MetaItem, expected: ContinueWatchingOwner?, current: () -> Boolean) = attempt {
         val session = session()
         val read = session.read()
-        dispatchLibraryMirror(session, read.owner, addAction(item, read), true, item.type, item.id)
+        check(current() && (expected == null || owner(read.owner) == expected && !parental(read)))
+        dispatchLibraryMirror(session, read.owner, addAction(item, read), true, item.type, item.id, current)
     }
 
     private suspend fun dispatchLibraryMirror(session: VortxNativeSession, owner: VortxNativeOwner,

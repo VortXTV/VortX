@@ -426,6 +426,7 @@ internal fun PlayerChrome(
         PlayerShortcut.EPISODES -> episodeChoices.size > 1 || failedEpisode != null || episodeSwitchPending ||
             browseHost?.vm?.routeType == com.vortx.android.model.MediaType.SERIES
         PlayerShortcut.CHAPTERS -> chapters.isNotEmpty()
+        PlayerShortcut.SOURCES -> playable.privateSession == null
         PlayerShortcut.SHARE -> PlayerHandoff.canRouteExternally(playable)
         else -> true
     }
@@ -516,7 +517,7 @@ internal fun PlayerChrome(
     fun applyPreferredAudioLanguage(code: String) {
         val next = trackPrefs.copy(audioLanguages = LanguagePriority.normalized(listOf(code) + trackPrefs.audioLanguages))
         trackPrefs = next
-        trackStore.save(next)
+        if (playable.privateSession == null) trackStore.save(next)
         TrackSelector.select(state.audioTracks, state.subtitleTracks, next, trackStore.matchAudioSub)
             .audioId?.let { onSelectAudio(it) }
     }
@@ -534,13 +535,13 @@ internal fun PlayerChrome(
                 audioLanguages = LanguagePriority.normalized(listOf(code) + trackPrefs.audioLanguages),
             )
             trackPrefs = next
-            trackStore.save(next)
+            if (playable.privateSession == null) trackStore.save(next)
         }
         onSelectAudio(track.id)
     }
     fun applySubtitlePreferences(next: TrackPreferences) {
         trackPrefs = next
-        trackStore.save(next)
+        if (playable.privateSession == null) trackStore.save(next)
         val subtitleId = TrackSelector
             .select(state.audioTracks, state.subtitleTracks, next, trackStore.matchAudioSub)
             .subtitleId
@@ -581,7 +582,8 @@ internal fun PlayerChrome(
                 ) {
                     GlassIcon(
                         Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = stringResource(R.string.player_close_back),
+                        contentDescription = stringResource(R.string.player_close_back) +
+                            if (playable.privateSession != null) " · " + stringResource(R.string.private_play_end) else "",
                         tint = Color.White,
                     )
                 }
@@ -976,7 +978,7 @@ internal fun PlayerChrome(
                         )
                     }
                     // TV: the persistent preferred-audio-language pick (phone edits this in Settings).
-                    if (isTvPlayer) {
+                    if (isTvPlayer && playable.privateSession == null) {
                         add(
                             SheetOption(
                                 label = "Preferred audio language",
@@ -1117,7 +1119,7 @@ internal fun PlayerChrome(
                         )
                     }
                     // TV: preferred subtitle language + the Off / Forced only / Always on policy.
-                    if (isTvPlayer) {
+                    if (isTvPlayer && playable.privateSession == null) {
                         add(
                             SheetOption(
                                 label = "Subtitle language & forced",
@@ -1128,7 +1130,7 @@ internal fun PlayerChrome(
                             ),
                         )
                     }
-                    add(
+                    if (playable.privateSession == null) add(
                         SheetOption(
                             label = subtitleSettingsTitle,
                             selected = false,
@@ -1513,7 +1515,7 @@ internal fun PlayerChrome(
                             ),
                         )
                     }
-                    add(
+                    if (playable.privateSession == null) add(
                         SheetOption(
                             label = "Keep playing in background",
                             selected = keepPlayingBackground,
@@ -1910,6 +1912,7 @@ internal fun PlayerChrome(
             PlayerErrorOverlay(
                 emberAccent = emberAccent,
                 isTvPlayer = isTvPlayer,
+                privateSession = playable.privateSession != null,
                 onRetry = if (sourceOptions.ranked.size > 1) {
                     { openSheet = ControlSheet.SOURCES }
                 } else {
@@ -3233,6 +3236,7 @@ private fun PlayerLevelSlider(
 /// ranked source list, plus a plain back. Shown when [PlayerState.hasError] is set.
 @Composable
 private fun PlayerErrorOverlay(
+    privateSession: Boolean,
     emberAccent: Color,
     isTvPlayer: Boolean,
     onRetry: () -> Unit,
@@ -3258,7 +3262,8 @@ private fun PlayerErrorOverlay(
             Text("This source didn't play", style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                 color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text(
-                detail ?: "It may be offline or unsupported. Pick another source to keep watching.",
+                if (privateSession) stringResource(R.string.private_play_error)
+                else detail ?: "It may be offline or unsupported. Pick another source to keep watching.",
                 style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                 color = Color.White.copy(alpha = 0.75f),
                 fontSize = 14.sp,
@@ -3268,7 +3273,7 @@ private fun PlayerErrorOverlay(
                 modifier = Modifier.then(tvOverlayFocusTrapModifier(isTvPlayer)),
             ) {
                 Text(
-                    text = "Choose another source",
+                    text = if (privateSession) stringResource(R.string.private_play_end) else "Choose another source",
                     color = VortXTheme.colors.glassAction(tint = emberAccent).ink,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 15.sp,
@@ -3276,10 +3281,10 @@ private fun PlayerErrorOverlay(
                         .vortxGlassProminent(shape = RoundedCornerShape(8.dp), tint = emberAccent)
                         .focusRequester(recoveryFocus)
                         .then(tvOverlayFocusExitModifier(isTvPlayer))
-                        .clickable(onClick = onRetry)
+                        .clickable(onClick = if (privateSession) onBack else onRetry)
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                 )
-                Text(
+                if (!privateSession) Text(
                     text = "Back",
                     color = Color.White,
                     style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),

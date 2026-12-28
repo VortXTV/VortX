@@ -15,6 +15,7 @@ internal data class HomeLayout(
     val watch: HomeWatchOptions = HomeWatchOptions(),
     /** Row -> digest of its exact installation, manifest and selected option. Never persist manifest text. */
     val genres: Map<String, String> = emptyMap(),
+    val releaseSources: Set<String> = emptySet(),
 ) {
     data class Folder(val id: String, val name: String, val members: List<String>)
     data class Section<T>(val id: String, val folder: Folder?, val rows: List<T>)
@@ -43,6 +44,9 @@ internal data class HomeLayout(
         }
         return result.sortedWith(compareByDescending<Section<T>> { it.id in pinned }.thenBy { ranks[it.id] ?: Int.MAX_VALUE })
     }
+
+    fun resetLayout() = HomeLayout(releaseSources = releaseSources)
+    fun toggleReleaseSource(id: String) = copy(releaseSources = releaseSources.toggled(id)).validatedOr(this)
 
     fun selectGenre(row: String, option: String?): HomeLayout =
         copy(genres = if (option == null) genres - row else genres + (row to option)).validatedOr(this)
@@ -129,6 +133,7 @@ internal data class HomeLayout(
 
     private fun valid(): Boolean {
         if (folders.size > MAX_FOLDERS || listOf(order.size, hidden.size, pinned.size).any { it > MAX_KEYS }) return false
+        if (releaseSources.size > MAX_RELEASE_SOURCES || releaseSources.any { !rowId.matches(it) }) return false
         if (genres.size > MAX_GENRES || genres.any { !rowId.matches(it.key) || !genreId.matches(it.value) }) return false
         val ids = hashSetOf<String>()
         val members = hashSetOf<String>()
@@ -150,12 +155,14 @@ internal data class HomeLayout(
         }
         return JSONObject().put("version", 1).put("folders", groups).put("order", JSONArray(order))
             .put("pinned", JSONArray(pinned.toList())).put("hidden", JSONArray(hidden.toList()))
+            .apply { if (releaseSources.isNotEmpty()) put("releaseSources", JSONArray(releaseSources.toList())) }
             .apply { if (watch != HomeWatchOptions()) put("watch", watch.encode()) }
             .apply { if (genres.isNotEmpty()) put("genres", JSONObject(genres)) }.toString()
     }
 
     companion object {
         const val MAX_ROWS = 4096
+        const val MAX_RELEASE_SOURCES = 128
         const val MAX_FOLDERS = 100
         const val MAX_GENRES = 512
         private val genreId = Regex("g:[a-f0-9]{64}")
@@ -201,6 +208,11 @@ internal data class HomeLayout(
                     require(length() <= MAX_KEYS)
                     return List(length()) { get(it) as String }
                 }
+                val saved = value.optJSONArray("releaseSources")
+                val releases = if (saved == null || saved.length() > MAX_RELEASE_SOURCES) emptySet() else {
+                    List(saved.length()) { saved.opt(it) as? String ?: "" }
+                        .takeIf { it.all(rowId::matches) }?.toSet().orEmpty()
+                }
                 val folders = value.getJSONArray("folders")
                 require(folders.length() <= MAX_FOLDERS)
                 val genres = if (!value.has("genres")) emptyMap() else value.getJSONObject("genres").let { saved ->
@@ -212,7 +224,7 @@ internal data class HomeLayout(
                     Folder(item.get("id") as String, item.get("name") as String, item.getJSONArray("rows").strings())
                 }, value.getJSONArray("order").strings(), value.getJSONArray("pinned").strings().toSet(),
                     value.getJSONArray("hidden").strings().toSet(),
-                    HomeWatchOptions.decode(value.optJSONObject("watch")), genres).validatedOr(HomeLayout())
+                    HomeWatchOptions.decode(value.optJSONObject("watch")), genres, releaseSources = releases).validatedOr(HomeLayout())
             } catch (_: Exception) { HomeLayout() }
         }
     }
@@ -233,6 +245,9 @@ internal class HomeLayoutStore(
     private var cached: Pair<Owner, HomeLayout>? = null
     private val changes = MutableStateFlow(0L)
     val revision = changes.asStateFlow()
+    // Release choices only project already published rows. Keep the catalogue visit and its page grants.
+    private val releaseChanges = MutableStateFlow(0L)
+    val releaseRevision = releaseChanges.asStateFlow()
     fun owner(): Owner? = current()
     fun isCurrent(owner: Owner) = owner == current()
     @Synchronized fun read(owner: Owner): HomeLayout {
@@ -249,19 +264,27 @@ internal class HomeLayoutStore(
         changes.value++
     }
 
-    fun save(owner: Owner, layout: HomeLayout, expectedRevision: Long = changes.value): Boolean =
-        prepare(owner, layout, expectedRevision).invoke()
+    fun save(
+        owner: Owner, layout: HomeLayout, expectedRevision: Long = changes.value,
+        expectedReleaseRevision: Long = releaseChanges.value,
+    ): Boolean = prepare(owner, layout, expectedRevision, expectedReleaseRevision).invoke()
 
     /** Encoding is done outside the import gateway's short final publication admission. */
-    fun prepare(owner: Owner, layout: HomeLayout, expectedRevision: Long): () -> Boolean {
+    fun prepare(
+        owner: Owner, layout: HomeLayout, expectedRevision: Long, expectedReleaseRevision: Long = releaseChanges.value,
+    ): () -> Boolean {
+        val previous = read(owner)
+        val releasesOnly = previous.releaseSources != layout.releaseSources &&
+            previous.copy(releaseSources = layout.releaseSources) == layout
         val raw = if (layout == HomeLayout()) null else layout.encode()
         return {
             synchronized(this) {
-                if ((raw?.length ?: 0) > HomeLayout.MAX_CHARS || expectedRevision != changes.value || !isCurrent(owner)) false
+                if ((raw?.length ?: 0) > HomeLayout.MAX_CHARS || expectedRevision != changes.value ||
+                    expectedReleaseRevision != releaseChanges.value || !isCurrent(owner)) false
                 else {
                     persist(owner.key, raw)
                     cached = owner to layout
-                    changes.value++
+                    if (releasesOnly) releaseChanges.value++ else changes.value++
                     true
                 }
             }
@@ -277,12 +300,22 @@ internal class HomeLayoutAccess(
     private val mounted: Any? = null,
     private val unchanged: () -> Boolean = { true },
 ) {
+    val releaseRevision = store.releaseRevision
+    private val releasesAtOpen = releaseRevision.value
     val layout = store.read(owner)
     val hiddenRowsAndFolders = syncedHidden + layout.hidden + layout.folders.filter { it.id in layout.hidden }.flatMap { it.members }
     fun visible(row: String) = row !in hiddenRowsAndFolders
     fun isCurrent() = store.isCurrent(owner)
     fun isSnapshotCurrent() = isCurrent() && revision == store.revision.value && unchanged()
     fun admits(mount: Any, profile: String) = mounted === mount && owner.profile == profile && isSnapshotCurrent()
-    fun save(next: HomeLayout) = isSnapshotCurrent() && store.save(owner, next, revision)
-    fun prepare(next: HomeLayout) = store.prepare(owner, next, revision)
+    fun isReleaseCurrent() = isSnapshotCurrent() && releasesAtOpen == releaseRevision.value
+    fun forReleases() = if (releasesAtOpen == releaseRevision.value) this
+        else HomeLayoutAccess(store, owner, revision, syncedHidden, mounted, unchanged)
+
+    // All writers replace the entire document, including delayed folder imports.
+    fun save(next: HomeLayout) = isReleaseCurrent() && store.save(owner, next, revision, releasesAtOpen)
+    fun prepare(next: HomeLayout): () -> Boolean {
+        val write = store.prepare(owner, next, revision, releasesAtOpen)
+        return { isReleaseCurrent() && write() }
+    }
 }

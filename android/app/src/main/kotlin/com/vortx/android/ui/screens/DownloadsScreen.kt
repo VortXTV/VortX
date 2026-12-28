@@ -48,9 +48,12 @@ import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
+import com.vortx.android.party.WatchPartyRoom
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.components.Chip
+import com.vortx.android.ui.components.PrivatePlaybackAction
+import com.vortx.android.ui.components.rememberPrivateDownloadPlayback
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.library.OfflineControls
 import com.vortx.android.ui.library.OfflineTimeLabel
@@ -84,6 +87,7 @@ fun DownloadsScreen(
     // Opens the download QUEUE manager (reorder / pause / concurrency cap / storage), the Android port of
     // Apple's `DownloadQueueView`. Additive default keeps every existing call site unchanged.
     onManageQueue: () -> Unit = {},
+    partyRoom: WatchPartyRoom? = null,
     readyOnly: Boolean = false,
     readyViewerIsCurrent: () -> Boolean = { false },
     onChooseSource: ((MetaItem) -> Unit)? = null,
@@ -95,6 +99,14 @@ fun DownloadsScreen(
     val readyScope = rememberCoroutineScope()
     val context = LocalContext.current
     var readyLaunch by remember { mutableStateOf<Job?>(null) }
+    // A previously tapped public download must not take over while private consent is on screen.
+    var playGeneration by remember { mutableStateOf(0L) }
+    val visit = playGeneration
+    val openPublic: (Playable) -> Unit = { if (visit == playGeneration) onPlay(it) }
+    val privatePlay = rememberPrivateDownloadPlayback(partyRoom, onPlay, { !readyOnly || readyViewerIsCurrent() }) {
+        readyLaunch?.cancel()
+        playGeneration++
+    }
     val openReady: ((DownloadRecord) -> Unit)? = if (!readyOnly) null else ({ record ->
         readyLaunch?.cancel()
         val selection = captureDownloadedSelection()
@@ -194,9 +206,9 @@ fun DownloadsScreen(
             }
             items(groups, key = { it.id }) { group ->
                 if (group.isShow) {
-                    ShowFolder(group, onPlay, openReady, onChooseSource, planner.plan)
+                    ShowFolder(group, openPublic, openReady, onChooseSource, planner.plan, privatePlay)
                 } else {
-                    group.records.firstOrNull()?.let { DownloadRow(it, null, onPlay, openReady, onChooseSource, planner.plan) }
+                    group.records.firstOrNull()?.let { DownloadRow(it, null, openPublic, openReady, onChooseSource, planner.plan, privatePlay) }
                 }
             }
         }
@@ -256,7 +268,7 @@ private fun EmptyDownloads(modifier: Modifier) {
 /// the per-episode actions behind an extra tap, and on a TV remote behind an extra focus stop.
 @Composable
 private fun ShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit, openReady: ((DownloadRecord) -> Unit)?,
-                       onChooseSource: ((MetaItem) -> Unit)?, plan: OfflineTimePlan) {
+                       onChooseSource: ((MetaItem) -> Unit)?, plan: OfflineTimePlan, privatePlay: (DownloadRecord) -> Unit) {
     val colors = VortXTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
         Row(
@@ -291,7 +303,7 @@ private fun ShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit, openRea
             modifier = Modifier.padding(start = VortXTheme.spacing.md),
         ) {
             group.records.forEach { record ->
-                key(record.id) { DownloadRow(record, episodeTitle(record), onPlay, openReady, onChooseSource, plan) }
+                key(record.id) { DownloadRow(record, episodeTitle(record), onPlay, openReady, onChooseSource, plan, privatePlay) }
             }
         }
     }
@@ -369,6 +381,7 @@ private fun DownloadRow(
     openReady: ((DownloadRecord) -> Unit)?,
     onChooseSource: ((MetaItem) -> Unit)?,
     plan: OfflineTimePlan,
+    privatePlay: (DownloadRecord) -> Unit,
 ) {
     val colors = VortXTheme.colors
     val retry = rememberDownloadRetryAction(record, onChooseSource)
@@ -425,6 +438,11 @@ private fun DownloadRow(
                 Chip(label = "Play", selected = false, leadingIcon = VortXIcons.playFill, onClick = { openReady(record) })
             } else {
                 DownloadRowActions(record, retry, onPlay)
+            }
+        }
+        if (record.state == DownloadState.COMPLETED && record.serverOriginal == null) {
+            Box(Modifier.padding(start = VortXTheme.spacing.sm, bottom = VortXTheme.spacing.sm)) {
+                PrivatePlaybackAction(tv = false, enabled = true) { privatePlay(record) }
             }
         }
         if (record.state == DownloadState.FAILED) {

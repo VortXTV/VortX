@@ -129,6 +129,7 @@ import com.vortx.android.player.PlayerEngineRouter
 import com.vortx.android.player.PlayerEpisodeHistoryIdentity
 import com.vortx.android.player.PlayerLaunchPolicy
 import com.vortx.android.player.PlayerScreen
+import com.vortx.android.player.PrivatePlayer
 import com.vortx.android.player.PlayerSourceMenu
 import com.vortx.android.player.PlayerBrowseHost
 import com.vortx.android.data.ContinueWatchingOwner
@@ -1101,6 +1102,12 @@ fun VortXApp(
         }
 
         if (playable != null) {
+            if (playable.privateSession != null) {
+                PrivatePlayer(playable, playingEngineOverride, isTvPlayer = false) {
+                    if (playing === playable) playing = null
+                }
+                return@VortXTheme
+            }
             // History identity for the engine playback session. An in-player episode switch stays inside
             // the mounted player (it never changes [playing]), so it advances THIS identity instead, which
             // rekeys the session effects below so the new episode gets its own begin/end history session.
@@ -1857,6 +1864,7 @@ fun VortXApp(
                 return@VortXTheme
             }
             DownloadsScreen(
+                partyRoom = partyRoom,
                 readyOnly = readyViewer != null,
                 onChooseSource = { chooseDownloadSource(it, fromQueue = false) },
                 readyViewerIsCurrent = { readyDownloadsViewer === readyViewer && readyViewer?.isCurrent() == true },
@@ -1867,6 +1875,7 @@ fun VortXApp(
                 onPlay = {
                     if (showDownloads && !showDownloadQueue && playing == null && isDownloadedPlaybackAdmissionCurrent(it)
                         && readyDownloadsViewer === readyViewer && readyViewer?.isCurrent() != false
+                        && (it.privateSession == null || (!fileRecoveryPausedNow() && it.privateSession.current()))
                     ) {
                         playingEngineOverride = automaticEngineFor(it)
                         playingMeta = null
@@ -2006,7 +2015,13 @@ fun VortXApp(
             BackHandler { showPlayLink = false }
             PlayLinkScreen(
                 repo = repo,
+                partyRoom = partyRoom,
                 onPlay = { playable ->
+                    if (playable.privateSession != null && (!showPlayLink || playing != null ||
+                        fileRecoveryPausedNow() || !playable.privateSession.current())) {
+                        playable.privateSession.close()
+                        return@PlayLinkScreen
+                    }
                     playingEngineOverride = automaticEngineFor(playable)
                     playingMeta = null
                     playing = playable
@@ -2312,7 +2327,19 @@ fun VortXApp(
                     // deep-link MetaItem. This keeps auto-add title/poster truth tied to engine metadata.
                     onPlay = { playable, loadedMeta, requestedEngine ->
                         if (mixLaunch != null && (!randomTitlePlayIsCurrent() || !acceptsMixEpisode(loadedMeta) || playable.isTrailer)) {
+                            playable.privateSession?.close()
                             playable.playbackLease?.close()
+                            return@DetailScreen
+                        }
+                        if (playable.privateSession != null) {
+                            if (playing == null && randomDetailRouteIsCurrent() && detailVm.isRouteAdmissionCurrent() &&
+                                !fileRecoveryPausedNow() && pendingQueueToken == null && playable.privateSession.current()) {
+                                playingEngineOverride = PlayerLaunchPolicy.effectivePreference(
+                                    requested = requestedEngine, playable = playable, mpvAvailable = MpvEngineFactory.isBundled,
+                                )
+                                playingMeta = null
+                                playing = playable
+                            } else playable.privateSession.close()
                             return@DetailScreen
                         }
                         val queued = queueTokenForDetail

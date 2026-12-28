@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.graphics.toArgb
 import com.vortx.android.VortXApplication
 import com.vortx.android.data.CatalogRepository
+import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXMotion
@@ -120,7 +121,7 @@ fun PosterCard(
     )
     val elevationSpec = if (active) VortXTheme.elevation.glow(colors.accent) else VortXTheme.elevation.rest
 
-    var menuOpen by remember { mutableStateOf(false) }
+    var menuOpen by remember(LocalHomeReleaseDay.current) { mutableStateOf(false) }
     val appContext = LocalContext.current.applicationContext
 
     Column(
@@ -248,10 +249,26 @@ internal fun PosterQuickActionMenu(
     onQuickView: (() -> Unit)? = null,
     repository: () -> CatalogRepository?,
 ) {
-    fun fire(action: suspend (CatalogRepository) -> Unit) {
+    val releaseDay = LocalHomeReleaseDay.current
+    val owner = if (releaseDay == null) null else LocalHomeWatch.current?.owner
+    // A null watched flag is the explicit Add to Library action.
+    fun fire(watched: Boolean?) {
         val repo = repository() ?: return
-        posterActionScope.launch { runCatching { action(repo) } }
         onDismiss()
+        posterActionScope.launch {
+            try {
+                if (releaseDay == null) {
+                    if (watched == null) repo.saveToLibrary(item) else repo.setCatalogWatched(item, watched)
+                } else if (owner != null && repo is NativeCatalogRepository && releaseDay.accepts(item)) {
+                    if (watched == null) repo.saveLibraryCard(item, owner) { releaseDay.accepts(item) }
+                    else repo.markLibraryCard(item, watched, owner) { releaseDay.accepts(item) }
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // The menu has dismissed. The next owner-scoped update remains authoritative.
+            }
+        }
     }
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         when (menu) {
@@ -260,20 +277,20 @@ internal fun PosterQuickActionMenu(
                 onQuickView?.let { quickView ->
                     DropdownMenuItem(
                         text = { Text("Quick view") },
-                        onClick = { onDismiss(); quickView() },
+                        onClick = { onDismiss(); if (releaseDay?.accepts(item) != false) quickView() },
                     )
                 }
                 DropdownMenuItem(
                     text = { Text("Add to Library") },
-                    onClick = { fire { it.saveToLibrary(item) } },
+                    onClick = { fire(watched = null) },
                 )
                 DropdownMenuItem(
                     text = { Text("Mark as Watched") },
-                    onClick = { fire { it.setCatalogWatched(item, true) } },
+                    onClick = { fire(watched = true) },
                 )
                 DropdownMenuItem(
                     text = { Text("Mark as Unwatched") },
-                    onClick = { fire { it.setCatalogWatched(item, false) } },
+                    onClick = { fire(watched = false) },
                 )
             }
             PosterCardMenu.CONTINUE_WATCHING -> {

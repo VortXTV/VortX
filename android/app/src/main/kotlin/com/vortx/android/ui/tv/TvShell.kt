@@ -327,7 +327,7 @@ fun TvShell(
                         TvLibraryRoute.LANDING -> Unit
                         TvLibraryRoute.DOWNLOADS -> Column(modifier = Modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
                             TvLibraryRouteHeader("Downloads", onBack = ::closeLibraryRoute)
-                            TvDownloadsScreen(onPlay = onPlayDownloaded, modifier = Modifier.weight(1f), onChooseSource = onItem)
+                            TvDownloadsScreen(onPlay = onPlayDownloaded, modifier = Modifier.weight(1f), onChooseSource = onItem, repo = repo, partyRoom = partyRoom)
                         }
                         TvLibraryRoute.WATCHLIST -> TvWatchlistScreen(
                             store = WatchlistStore.shared(appContext),
@@ -345,7 +345,7 @@ fun TvShell(
                     }
                 }
                 TvDestination.DOWNLOADS ->
-                    TvDownloadsScreen(onPlay = onPlayDownloaded, onChooseSource = onItem)
+                    TvDownloadsScreen(onPlay = onPlayDownloaded, onChooseSource = onItem, repo = repo, partyRoom = partyRoom)
                 TvDestination.SEARCH ->
                     TvSearchScreen(
                         viewModel = viewModel<SearchViewModel>(factory = factory),
@@ -387,6 +387,8 @@ fun TvShell(
 
         if (showPlayLinkSheet) {
             TvPlayLinkSheet(
+                repo = repo,
+                partyRoom = partyRoom,
                 onPlay = {
                     showPlayLinkSheet = false
                     onPlayLocal(it)

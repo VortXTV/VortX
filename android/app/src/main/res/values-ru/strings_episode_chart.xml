@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="episode_chart">Обзор сезонов</string>
+    <string name="episode_chart_close">Закрыть обзор сезонов</string>
+    <string name="episode_chart_loading">Готовим обзор…</string>
+    <string name="episode_chart_scope">Показаны только серии с номерами. Будущие и недоступные серии не учитываются в прогрессе. Оценки по десятибалльной шкале появляются при открытии сезонов.</string>
+    <string name="episode_chart_empty">В списке нет серий с указанными номерами сезона и серии.</string>
+    <string name="episode_chart_season">Сезон %1$d</string>
+    <string name="episode_chart_specials">Спецвыпуски</string>
+    <string name="episode_chart_progress">Просмотрено %1$d из %2$d</string>
+    <string name="episode_chart_none">Нет доступных серий</string>
+    <string name="episode_chart_range">%1$d–%2$d</string>
+    <string name="episode_chart_code">С%1$d</string>
+    <string name="episode_chart_hidden">Скрыто</string>
+    <string name="episode_chart_missing">Нет оценки</string>
+    <string name="episode_chart_upcoming">Скоро</string>
+    <string name="episode_chart_unavailable">Недоступно</string>
+    <string name="episode_chart_watched">Просмотрено</string>
+    <string name="episode_chart_unwatched">Не просмотрено</string>
+    <string name="episode_chart_rating">%1$.1f</string>
+    <string name="episode_chart_rating_spoken">%1$s из 10</string>
+    <string name="episode_chart_cell">%1$s, серия %2$d, %3$s</string>
+    <string name="episode_chart_status">%1$s, %2$s</string>
+</resources>

@@ -116,6 +116,7 @@ object SeriesSubtitleContinuity {
 
 /** The show identity that keys per-series memory (the same id source memory uses); null for a movie. */
 fun seriesSubtitleKey(playable: Playable): String? {
+    if (playable.privateSession != null) return null
     playable.playbackContext?.takeIf { it.type == "series" }?.contentId?.takeIf { it.isNotBlank() }?.let { return it }
     val ref = playable.mediaRef?.takeIf { it.isSeries } ?: return null
     return ref.imdb?.takeIf { it.isNotBlank() } ?: ref.tmdb?.let { "tmdb:$it" }

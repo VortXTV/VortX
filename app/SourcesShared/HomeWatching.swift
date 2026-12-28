@@ -141,6 +141,7 @@ struct HomeWatchHistory: Sendable {
     }
 
     var hidesCards: Bool { visibility == .hide && !completed.isEmpty }
+    var releaseExclusions: Set<HomeWatchKey> { hidesCards ? completed.subtracting(protected) : [] }
     var dimsArtwork: Bool { visibility == .dim && !completed.isEmpty }
 
     func dims(_ card: some HomeWatchCard) -> Bool {

@@ -24,6 +24,15 @@ export function dashboardShell(): string {
       </div>
       <p id="home-recent-help">Uses confirmed profile history and completions recorded in this session. File imports stay in Watch history.</p>
     </section>
+    <section id="home-release-options" class="layout-preview" aria-labelledby="release-heading" hidden>
+      <h3 id="release-heading">Latest releases</h3>
+      <p id="release-help">Choose rows for releases from today and yesterday. Only visible titles count. Hidden rows and closed folders stay out. Reset layout keeps these choices.</p>
+      <div class="layout-line" id="release-sources" role="group" aria-labelledby="release-heading" aria-describedby="release-help"></div>
+      <div class="layout-line">
+        <button type="button" class="board-unhide" id="release-clear" hidden>Clear selection</button>
+        <span id="release-status" role="status"></span>
+      </div>
+    </section>
     <section class="layout-preview" aria-label="Home preview">
       <h3>View on Home</h3>
       <div id="catalog-preview"></div>

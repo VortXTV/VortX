@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="episode_chart">Season chart</string>
+    <string name="episode_chart_close">Close season chart</string>
+    <string name="episode_chart_loading">Preparing chart…</string>
+    <string name="episode_chart_scope">Only numbered episodes are shown. Progress excludes upcoming and unavailable episodes. Scores out of 10 appear as you visit seasons.</string>
+    <string name="episode_chart_empty">No episodes with season and episode numbers are listed.</string>
+    <string name="episode_chart_season">Season %1$d</string>
+    <string name="episode_chart_specials">Specials</string>
+    <string name="episode_chart_progress">%1$d of %2$d watched</string>
+    <string name="episode_chart_none">None available</string>
+    <string name="episode_chart_range">%1$d–%2$d</string>
+    <string name="episode_chart_code">E%1$d</string>
+    <string name="episode_chart_hidden">Hidden</string>
+    <string name="episode_chart_missing">No score</string>
+    <string name="episode_chart_upcoming">Upcoming</string>
+    <string name="episode_chart_unavailable">Unavailable</string>
+    <string name="episode_chart_watched">Watched</string>
+    <string name="episode_chart_unwatched">Unwatched</string>
+    <string name="episode_chart_rating">%1$.1f</string>
+    <string name="episode_chart_rating_spoken">%1$s out of 10</string>
+    <string name="episode_chart_cell">%1$s, episode %2$d, %3$s</string>
+    <string name="episode_chart_status">%1$s, %2$s</string>
+</resources>

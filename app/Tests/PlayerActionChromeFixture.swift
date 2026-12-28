@@ -78,6 +78,7 @@ enum SkipEditPolicy {
     var speed = 1.0, sleepLabel = "Sleep"
     var isEpisodePlaybackContext = true, hasChapters = true, sleepArmed = false
     var currentWatchPartyContext: Int?
+    var privatePlayback: UUID?
     var isLive = false, showSkipDBEdit = false
     let curMeta: Meta? = Meta()
     let partyLobby = Party()

@@ -1196,3 +1196,238 @@ test("episode search leaves composing Escape to the IME and an ordinary Escape o
     assert.equal(host.querySelectorAll(".episode").length, 3);
   } finally { cleanUp(host); }
 });
+
+const chartToggle = '[data-action="season-chart"]';
+const chartCell = (season, episode) => `[data-action="chart-jump"][data-season="${season}"][data-episode="${episode}"]`;
+
+async function chartFixture(videos, tv = false, extra = {}) {
+  const requests = [];
+  const host = await overlay({ tv, streams: async id => { requests.push(id); return SOURCES; } });
+  const f = globalThis.tvFocusFixture;
+  Object.assign(f, { meta: async id => ({ id, type: "series", name: "Show", videos }), ...extra });
+  host.addEventListener("click", event => void handleDetailClick(event.target));
+  await openDetail(host, [], "series", "tt1111111"); await flush();
+  return { host, f, requests };
+}
+
+test("season chart counts only listed completions, withholds private scores and excludes ambiguous identities", async () => {
+  const videos = [
+    { id: "s", season: 0, episode: 3, rating: 8.8 },
+    { id: "done", season: 1, episode: 4, imdbRating: "8.43" },
+    { id: "new", season: 1, episode: 8, title: "Plot twist", thumbnail: "https://art.invalid/spoiler", rating: 9.7 },
+    { id: "blank", season: 1, episode: 41, rating: 11 },
+    { id: "later", season: 1, episode: 42, rating: 8.1, released: "2999-01-01" },
+    { id: "bad", season: 1, episode: 43, rating: 8.2, released: "2024-02-31" },
+    { id: "live", season: 1, episode: 44, rating: 8.5, live: true },
+    { id: "partial", episode: 45 }, { id: "partial2", season: 4 },
+    { id: "dup", season: 1, episode: 46 }, { id: "dup", season: 2, episode: 47 },
+    { id: "dupa", season: 1, episode: 48 }, { id: "dupb", season: 1, episode: 48 },
+  ];
+  const { host, requests } = await chartFixture(videos, false, {
+    progress: { new: 1 }, finished: { tt1111111: ["done", "blank", "later", "bad"], other: ["new"] },
+  });
+  try {
+    assert.equal(host.querySelector(".episode-chart"), null);
+    await press(host, chartToggle);
+    const chart = host.querySelector(".episode-chart");
+    assert.equal(chart.querySelectorAll(".chart-season").length, 2);
+    assert.equal(chart.querySelectorAll("[data-action=chart-jump]").length, 6);
+    assert.match(chart.textContent, /Specials\s*0 of 1 watched/);
+    assert.match(chart.textContent, /Season 1\s*2 of 3 watched/);
+    assert.match(chart.textContent, /listed episodes/i);
+    assert.match(chart.querySelector(chartCell(1, 4)).getAttribute("aria-label"), /watched.*8\.4 out of 10/);
+    assert.match(chart.querySelector(chartCell(1, 8)).textContent, /Hidden/);
+    assert.match(chart.querySelector(chartCell(1, 41)).textContent, /Unrated/);
+    for (const [episode, status] of [[42, "Unaired"], [43, "Unknown"]]) {
+      const cell = chart.querySelector(chartCell(1, episode));
+      assert.equal(cell.disabled, true);
+      assert.ok(cell.textContent.includes(status));
+      await handleDetailClick(cell);
+      assert.ok(host.contains(chart));
+    }
+    assert.doesNotMatch(chart.innerHTML, /9\.7|8\.8|8\.1|8\.2|Plot twist|art\.invalid|data-video-id|<img/);
+    assert.deepEqual(requests, []);
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+  } finally { cleanUp(host); }
+});
+
+for (const tv of [false, true]) {
+  test(`season chart keeps search separate, restores Back and jumps to the exact distant episode without fetching (tv=${tv})`, async () => {
+    const trailer = Promise.withResolvers();
+    const { host, f, requests } = await chartFixture(navigationEpisodes(), tv, { trailer: trailer.promise });
+    try {
+      host.querySelector('[data-episode-order="descending"]').click();
+      filterEpisodes(host.querySelector(".episode-query"), "S0E14");
+      await press(host, chartToggle);
+      assert.equal(document.activeElement, host.querySelector(chartToggle));
+      assert.equal(host.querySelectorAll(".chart-season").length, 3);
+      assert.ok(host.querySelectorAll("[data-action=chart-jump]").length < 30);
+      assert.equal(host.querySelector(".episode-query"), null);
+      const escape = keydown("Escape");
+      host.querySelector(chartCell(0, 14)).dispatchEvent(escape);
+      assert.equal(escape.defaultPrevented, true);
+      assert.equal(document.activeElement, host.querySelector(chartToggle));
+      assert.equal(host.querySelector(".episode-query").value, "S0E14");
+      assert.equal(host.querySelector('[data-episode-order="descending"]').getAttribute("aria-pressed"), "true");
+      await press(host, chartToggle);
+      const pages = host.querySelectorAll('[data-action="chart-page"][data-season="1"]');
+      assert.ok(pages.length > 2 && pages.length <= 7);
+      const stale = host.querySelector(chartCell(1, 1));
+      pages.at(-1).click();
+      assert.equal(document.activeElement.getAttribute("aria-pressed"), "true");
+      assert.ok(host.querySelector(chartCell(1, 1243)));
+      await handleDetailClick(stale);
+      const last = host.querySelector(chartCell(1, 1243));
+      last.focus();
+      trailer.resolve("https://video.invalid/trailer"); await flush();
+      assert.equal(document.activeElement, host.querySelector(chartCell(1, 1243)));
+      const next = document.activeElement;
+      const touch = (type, clientY) => next.dispatchEvent(new FakeEvent(type, {
+        pointerType: "touch", pointerId: 7, clientX: 14, clientY, bubbles: true, detail: 1,
+      }));
+      touch("pointerdown", 200); touch("pointermove", 60); touch("pointerup", 60); touch("click", 60);
+      assert.ok(host.contains(next));
+      next.click();
+      assert.equal(host.querySelector(".episode-chart"), null);
+      assert.equal(host.querySelector(".episode-query").value, "");
+      assert.equal(document.activeElement.dataset.videoId, "provider-1243");
+      assert.ok(document.activeElement.classList.contains("episode"));
+      assert.doesNotMatch(document.activeElement.innerHTML, /Volume|secret ending/);
+      assert.equal(host.querySelector('[data-episode-page="12"]').getAttribute("aria-pressed"), "true");
+      assert.deepEqual(requests, []);
+      assert.deepEqual(f.played, []);
+      await press(host, chartToggle);
+      await press(host, chartCell(0, 14));
+      assert.equal(document.activeElement.dataset.videoId, "special");
+      assert.ok(host.querySelector('[data-action="select-season"][data-season="0"]').classList.contains("selected"));
+      assert.deepEqual(requests, []);
+    } finally { cleanUp(host); }
+  });
+}
+
+test("season chart pages many seasons, rechecks spoiler policy and retires with its viewer", async () => {
+  const videos = Array.from({ length: 321 }, (_, i) => ({ id: "v" + i, season: i + 1, episode: 2, vote_average: 9.6 }));
+  const { host, f, requests } = await chartFixture(videos, true);
+  try {
+    globalThis.tvFocusSettings = { spoilerSafe: false };
+    await press(host, chartToggle);
+    assert.ok(host.querySelectorAll(".chart-season").length <= 10);
+    assert.match(host.querySelector(chartCell(1, 2)).textContent, /9\.6/);
+    const pages = host.querySelectorAll('[data-action="chart-page"]:not([data-season])');
+    assert.ok(pages.length > 2 && pages.length <= 7);
+    globalThis.tvFocusSettings = { spoilerSafe: true };
+    pages.at(-1).click();
+    const last = host.querySelector(chartCell(321, 2));
+    assert.match(last.textContent, /Hidden/);
+    assert.doesNotMatch(host.querySelector(".episode-chart").innerHTML, /9\.6/);
+    f.account = 9;
+    last.click();
+    assert.equal(host.querySelector(".episodes-section"), null);
+    assert.deepEqual(requests, []);
+    assert.deepEqual(f.played, []);
+  } finally { cleanUp(host); }
+});
+
+test("season chart stays off schedules and listings without unambiguous numbered episodes", async () => {
+  for (const row of [{ season: 1 }, { episode: 1 }, { season: 1, episode: 1, isLive: true }]) {
+    const { host } = await chartFixture([{ id: "unknown", ...row }]);
+    try { assert.equal(host.querySelector(chartToggle), null); }
+    finally { cleanUp(host); }
+  }
+});
+
+test("season chart keeps the exact sparse card marked through a delayed repaint and clears it on a new sort", async () => {
+  const trailer = Promise.withResolvers();
+  const videos = [
+    { id: "partial", season: 1 },
+    ...Array.from({ length: 99 }, (_, i) => ({ id: "row-" + i, season: 1, episode: i + 1 })),
+    { id: "distant", season: 1, episode: 99999, rating: 8.3, title: "Keep private" },
+    { id: "later", season: 2, episode: 1, released: "2999-01-01", rating: 8.2 },
+  ];
+  const { host, requests } = await chartFixture(videos, false, { trailer: trailer.promise });
+  try {
+    await press(host, chartToggle);
+    assert.match(host.querySelector(".episode-chart").textContent, /0 watched · No available episodes/);
+    host.querySelectorAll('[data-action="chart-page"][data-season="1"]').at(-1).click();
+    assert.match(host.querySelector(chartCell(1, 99999)).getAttribute("aria-label"), /unwatched, score hidden/i);
+    await press(host, chartCell(1, 99999));
+    const marked = () => host.querySelector('.episode[aria-current="true"]');
+    assert.equal(marked()?.dataset.videoId, "distant");
+    assert.equal(host.querySelectorAll(".episode").length, 1, "the incomplete neighbour still occupies a list slot");
+    trailer.resolve("https://video.invalid/trailer"); await flush();
+    assert.equal(marked()?.dataset.videoId, "distant");
+    assert.equal(document.activeElement, marked());
+    assert.doesNotMatch(marked().innerHTML, /Keep private|8\.3/);
+    host.querySelector('[data-episode-order="descending"]').click();
+    assert.equal(marked(), null);
+    assert.deepEqual(requests, []);
+  } finally { cleanUp(host); }
+});
+
+test("season chart Escape dismisses an overlaid trailer first and a held key stays in Detail", async () => {
+  const { host } = await chartFixture([{ id: "first", season: 1, episode: 1 }]);
+  try {
+    await press(host, chartToggle);
+    const trailer = document.createElement("div");
+    trailer.className = "trailer-overlay";
+    trailer.innerHTML = '<button data-action="close-trailer">Close</button>';
+    host.querySelector(".detail").appendChild(trailer);
+    trailer.querySelector("button").dispatchEvent(keydown("Escape"));
+    assert.equal(host.querySelector(".trailer-overlay"), null);
+    const back = host.querySelector(chartToggle);
+    assert.equal(back.getAttribute("aria-expanded"), "true");
+    back.dispatchEvent(keydown("Escape", { repeat: true }));
+    assert.ok(host.contains(back));
+  } finally { cleanUp(host); }
+});
+
+test("season chart repaints with current finish markers and no score geometry for a newly covered episode", async () => {
+  const trailer = Promise.withResolvers();
+  const { host, f, requests } = await chartFixture([
+    { id: "first", season: 1, episode: 1, rating: 8.4 },
+    { id: "second", season: 1, episode: 2, rating: 7.6 },
+  ], false, { trailer: trailer.promise, finished: { tt1111111: ["first"] } });
+  try {
+    await press(host, chartToggle);
+    const first = () => host.querySelector(chartCell(1, 1));
+    const second = () => host.querySelector(chartCell(1, 2));
+    assert.match(first().textContent, /8\.4/);
+    assert.match(second().textContent, /Hidden/);
+    first().focus();
+    f.finished.tt1111111 = ["second"];
+    trailer.resolve("https://video.invalid/trailer"); await flush();
+    assert.equal(document.activeElement, first());
+    assert.match(first().textContent, /Hidden/);
+    assert.doesNotMatch(first().innerHTML, /8\.4|84%/);
+    assert.match(second().textContent, /7\.6/);
+    assert.match(second().innerHTML, /76%/);
+    assert.deepEqual(requests, []);
+  } finally { cleanUp(host); }
+});
+
+test("season chart retains a non-playing remote stop per unavailable row and no extra stop on playable rows", async () => {
+  const videos = Array.from({ length: 6 }, (_, i) => ({
+    id: "later-" + i, season: i + 1, episode: 4, released: i === 5 ? undefined : i % 2 ? "2024-02-31" : "2999-01-01",
+    rating: 9.2, title: "A revelation",
+  }));
+  const { host, requests, f } = await chartFixture(videos, true);
+  try {
+    await press(host, chartToggle);
+    const rows = host.querySelectorAll(".chart-season");
+    assert.equal(rows.length, 6);
+    for (const [i, row] of rows.entries()) {
+      const stop = row.querySelector('[tabindex="0"]');
+      if (i === 5) { assert.equal(stop, null); continue; }
+      assert.ok(stop);
+      assert.match(stop.getAttribute("aria-label"), /episode 4, (Unknown|Unaired)/);
+      assert.doesNotMatch(stop.getAttribute("aria-label"), /9\.2|revelation/);
+      assert.equal(row.querySelector(".chart-cell").disabled, true);
+      stop.focus();
+      stop.click();
+      assert.equal(document.activeElement, stop);
+      assert.ok(host.contains(row));
+    }
+    assert.deepEqual(requests, []);
+    assert.deepEqual(f.played, []);
+  } finally { cleanUp(host); }
+});

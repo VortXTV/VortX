@@ -179,9 +179,10 @@ private fun HomeLayoutDialog(access: HomeLayoutAccess, state: HomeLayoutDialogSt
                 }
             }
         } else {
-            HomeLayoutEditor(tv, access.layout, editor.entries, inventory.bingeCatInstalled, queries.count { it.localId !in grouped },
+            val edit = rememberReleaseLayout(access) ?: return@Dialog
+            HomeLayoutEditor(tv, edit.layout, editor.entries, inventory.bingeCatInstalled, queries.count { it.localId !in grouped },
                 bingeCatRows = grouped,
-                onSave = { next -> inventory === editor.inventory && access.save(next) },
+                onSave = { next -> inventory === editor.inventory && edit.save(next) },
                 onAddons = onAddons?.let { { close(); it() } },
                 onImport = onImport?.let { { close(); it() } },
                 onClose = ::close,
@@ -261,6 +262,16 @@ internal fun HomeLayoutEditor(
                     HomeWatchControls(tv, layout.watch) { options ->
                         failed = !onSave(layout.copy(watch = options))
                     }
+                    Text(stringResource(R.string.home_releases_heading), Modifier.semantics { heading() },
+                        style = VortXTheme.type.sectionTitle)
+                    Text(stringResource(R.string.home_releases_help), style = VortXTheme.type.body)
+                    if (layout.releaseSources.isNotEmpty()) {
+                        XperienceAction(stringResource(R.string.home_releases_clear), tv,
+                            detail = stringResource(R.string.home_releases_count, layout.releaseSources.size),
+                            modifier = Modifier.fillMaxWidth().testTag("layout-release-clear")) {
+                            save(layout.copy(releaseSources = emptySet()), null)
+                        }
+                    }
                     if (entries.any { it.hidden }) Text(stringResource(R.string.home_layout_base_hidden), style = VortXTheme.type.label)
                     if (missing.isNotEmpty()) {
                         XperienceAction(stringResource(R.string.home_layout_genre_missing), tv,
@@ -287,7 +298,7 @@ internal fun HomeLayoutEditor(
                     }
                     catalogueActions()
                     onImport?.let { XperienceAction(stringResource(R.string.home_layout_xperience), tv, onClick = it) }
-                    XperienceAction(stringResource(R.string.home_layout_reset), tv, enabled = layout != HomeLayout()) { reset = true }
+                    XperienceAction(stringResource(R.string.home_layout_reset), tv, enabled = layout != layout.resetLayout()) { reset = true }
                     Text(stringResource(R.string.home_layout_preview), Modifier.semantics { heading() }, style = VortXTheme.type.sectionTitle)
                     if (rows.isEmpty()) Text(stringResource(R.string.catalog_layout_empty), style = VortXTheme.type.body)
                 }
@@ -303,6 +314,7 @@ internal fun HomeLayoutEditor(
                         add(entry.installation?.let { stringResource(R.string.home_layout_install_number, entry.addonName, it) }
                             ?: entry.addonName)
                     }
+                    if (row.id in layout.releaseSources) add(stringResource(R.string.home_releases_heading))
                     layout.genres[row.id]?.let { selected ->
                         val genre = entry?.genres?.get(selected)
                         add(if (genre == null) stringResource(R.string.home_layout_genre_unavailable)
@@ -322,7 +334,7 @@ internal fun HomeLayoutEditor(
     if (reset) AlertDialog(onDismissRequest = { reset = false },
         title = { Text(stringResource(R.string.home_layout_reset)) },
         text = { Text(stringResource(R.string.home_layout_reset_detail)) },
-        confirmButton = { XperienceAction(stringResource(R.string.home_layout_reset), tv) { reset = false; save(HomeLayout(), null) } },
+        confirmButton = { XperienceAction(stringResource(R.string.home_layout_reset), tv) { reset = false; save(layout.resetLayout(), null) } },
         dismissButton = { XperienceAction(stringResource(R.string.xperience_cancel), tv) { reset = false } })
     val row = rows.firstOrNull { it.id == selected }
     if (row != null) HomeLayoutRowActions(tv, layout, row, onDismiss = { selected = null; restore = row.id }, onSave = ::save)
@@ -408,6 +420,19 @@ private fun HomeLayoutRowActions(
                 tv, modifier = Modifier.focusRequester(pin).testTag("layout-pin")) { onSave(layout.togglePin(id), id) }
             XperienceAction(stringResource(if (id in layout.hidden) R.string.home_layout_show else R.string.home_layout_hide),
                 tv) { onSave(layout.toggleHidden(id), id) }
+            if (row.entry?.type == "movie" || row.entry?.type == "series") {
+                val selected = id in layout.releaseSources
+                val hidden = id in layout.hidden || folder?.id in layout.hidden
+                val full = layout.releaseSources.size >= HomeLayout.MAX_RELEASE_SOURCES
+                if (selected || !hidden) {
+                    XperienceAction(stringResource(if (selected) R.string.home_releases_remove else R.string.home_releases_add),
+                        tv, enabled = selected || !full,
+                        detail = if (full && !selected) stringResource(R.string.home_releases_limit) else null,
+                        modifier = Modifier.fillMaxWidth().testTag("layout-release-source")) {
+                        onSave(layout.toggleReleaseSource(id), id)
+                    }
+                }
+            }
             if (!editingFolder && (options.isNotEmpty() || selection != null)) {
                 val detail = when {
                     selection == null -> stringResource(R.string.home_layout_genre_all)

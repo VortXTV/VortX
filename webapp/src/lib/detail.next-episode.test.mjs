@@ -52,11 +52,17 @@ globalThis.sessionStorage = new Storage();
 globalThis.localStorage = new Storage();
 // Preparing an episode must never open a link: no request leaves except the add-on stream listing (a fixture).
 globalThis.fetch = async (url) => { throw new Error(`a request left the page: ${url}`); };
-const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
+const { openDetail: openPage, closeDetail, handleDetailClick } = await import("../views/detail.ts");
+let currentHost;
+function openDetail(host, ...args) {
+  currentHost = host;
+  return openPage(host, ...args);
+}
 const { close: closePlayer } = await import(`data:text/javascript,${encodeURIComponent(mocks["../lib/player"])}`);
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 /** Press a control with `data`, as a click on it would (the page resolves rows by their data, as it drew them). */
 function action(name, data = {}) {
+  if (name === "play-best") return handleDetailClick(currentHost.querySelector('[data-action="play-best"]'));
   const control = dom.document.createElement("button");
   control.setAttribute("data-action", name);
   for (const [key, value] of Object.entries(data)) control.setAttribute(`data-${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`, value);

@@ -788,6 +788,35 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun releaseMenuRechecksViewerAndSourceBeforeSaving() = runBlocking {
+        val runtime = Runtime()
+        val store = Store()
+        val transport = Transport().apply { observeRequest = { fail("A release preview cannot fetch resources") } }
+        open(runtime, store, transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val expected = repo.continueWatchingOwner()
+            val initial = runtime.playbackReads
+            val admission = requireNotNull(repo.homeWatchUpdates(expected, HomeWatchOptions()) { mount, profile ->
+                mount === session && profile == "owner"
+            }.first())
+            assertEquals(initial, runtime.playbackReads)
+            val title = MetaItem("tt1000001", MediaType.MOVIE, "Synthetic")
+            val previous = store.value
+            val before = runtime.dispatched
+            assertTrue(repo.saveLibraryCard(title, expected) { runtime.dispatched == before }.isFailure)
+            assertTrue(runtime.dispatched > before)
+            assertEquals(previous, store.value)
+            assertTrue(repo.saveLibraryCard(title, expected) { admission.current() }.isSuccess)
+            session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")))
+            val guest = store.value
+            assertFalse(admission.current())
+            assertTrue(repo.saveLibraryCard(title, expected) { true }.isFailure)
+            assertTrue(repo.markLibraryCard(title, true, expected) { true }.isFailure)
+            assertEquals(guest, store.value)
+            assertEquals(0, session.read().state.getJSONObject("libraries").getJSONObject("guest").getJSONArray("items").length())
+        }
+    }
+
     @Test fun homeWatchUpdatesReadOnlyTheAdmittedMountAndRejectLateProfileResults() = runBlocking {
         val runtime = Runtime()
         val transport = Transport().apply { observeRequest = { fail("Home history must not load resources") } }

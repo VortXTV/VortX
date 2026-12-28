@@ -231,6 +231,12 @@ function back(canExit = true): boolean {
   if (previewBack) { previewBack.click(); return true; }
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) {
+    const chart = detail.querySelector<HTMLButtonElement>('[data-action="season-chart"][aria-expanded="true"]');
+    if (chart) {
+      const trailer = detail.querySelector<HTMLButtonElement>('.trailer-overlay [data-action="close-trailer"]');
+      (trailer ?? chart).click();
+      return true;
+    }
     const clear = detail.querySelector<HTMLButtonElement>(".episode-clear:not([hidden])");
     if (clear) { clear.click(); return true; }
     navigate({ name: detail.querySelector("[data-mix-return]") ? "library" : "home" });

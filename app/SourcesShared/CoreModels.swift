@@ -386,6 +386,17 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     /// `links` instead, the same place CoreMetaItem (the full detail meta) reads them.
     let links: [CoreLink]?
 
+    /// A sparse or malformed release field must never discard the rest of the catalogue.
+    struct ReleaseStamp: Decodable, Sendable {
+        let value: String?
+        init(from decoder: Decoder) {
+            let text = try? decoder.singleValueContainer().decode(String.self)
+            value = text.flatMap { (10...35).contains($0.utf8.count) ? $0 : nil }
+        }
+    }
+    var released: ReleaseStamp?
+    var releaseDate: ReleaseStamp?
+
     /// A malformed optional schedule hint must never hide a channel or opt it out of guide reads.
     struct ScheduleHints: Decodable, Sendable {
         let hasScheduledVideos: Bool?
@@ -423,7 +434,7 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     var providerNumbers: Set<Int> { Set([channelNumber?.value, tvgChno?.value].compactMap { $0 }) }
     private enum CodingKeys: String, CodingKey {
         case id, type, name, poster, posterShape, logo, background, description, releaseInfo, links, channelNumber, behaviorHints
-        case hasScheduledVideos
+        case hasScheduledVideos, released, releaseDate
         case tvgChno = "tvg-chno"
     }
 

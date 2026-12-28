@@ -65,6 +65,7 @@ import com.vortx.android.home.HOME_RECENT_ID
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.components.HomeHistoryArt
+import com.vortx.android.ui.components.LocalHomeReleaseDay
 import com.vortx.android.ui.components.LocalHomeWatch
 import com.vortx.android.ui.components.canOpen
 import com.vortx.android.model.StreamSource
@@ -117,13 +118,14 @@ fun TvPosterCard(
     homeCatalog: Catalog? = null,
 ) {
     val watch = LocalHomeWatch.current
+    val releaseDay = LocalHomeReleaseDay.current
     val colors = VortXTheme.colors
     val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
     val layout = TvPosterLayoutPolicy.layout(posterStyle)
     val cardShape = if (layout.cornerRadius == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerRadius)
     val appContext = LocalContext.current.applicationContext
     var focused by remember { mutableStateOf(false) }
-    var menuOpen by remember { mutableStateOf(false) }
+    var menuOpen by remember(releaseDay) { mutableStateOf(false) }
     Column(
         modifier = modifier.then(
             when {
@@ -145,7 +147,7 @@ fun TvPosterCard(
             )
         }
         Surface(
-            onClick = { if (watch.canOpen(homeCatalog)) onClick() },
+            onClick = { if (watch.canOpen(homeCatalog) && releaseDay?.accepts(item) != false) onClick() },
             onLongClick = if (menu != PosterCardMenu.NONE) ({ menuOpen = true }) else null,
             modifier = Modifier
                 .fillMaxWidth()
@@ -172,10 +174,10 @@ fun TvPosterCard(
                 ),
             ),
         ) {
-            if (homeCatalog?.id == HOME_RECENT_ID) HomeHistoryArt(item)
+            if (releaseDay != null || homeCatalog?.id == HOME_RECENT_ID) HomeHistoryArt(item)
             else TvPosterArt(item = item, landscape = posterStyle.landscape)
             if (showTraktHistory) TraktWatchedBadge(item)
-            if (item.watched || homeCatalog != null && watch?.board?.dimmed(homeCatalog, item) == true) {
+            if (item.watched || homeCatalog != null && watch?.board?.dimmed(releaseDay?.source(item) ?: homeCatalog, item) == true) {
                 Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)))
                 Icon(
                     imageVector = VortXIcons.checkmarkCircle,

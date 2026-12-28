@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_releases_heading">Latest releases</string>
+    <string name="home_releases_help">Choose a movie or series catalogue below to show today’s and yesterday’s releases. Only loaded titles from visible rows and open folders appear. Your choices stay on this device for this profile, even if you reset the layout.</string>
+    <string name="home_releases_count">Selected catalogues · %1$d</string>
+    <string name="home_releases_add">Include in Latest releases</string>
+    <string name="home_releases_remove">Remove from Latest releases</string>
+    <string name="home_releases_clear">Clear release sources</string>
+    <string name="home_releases_limit">Remove a source before adding another.</string>
+    <string name="home_releases_today">Released today</string>
+    <string name="home_releases_yesterday">Released yesterday</string>
+</resources>

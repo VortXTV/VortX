@@ -86,6 +86,7 @@ import com.vortx.android.person.TMDBPersonClient
 import com.vortx.android.player.NextEpisodePreloadPolicy
 import com.vortx.android.player.PlaybackBehaviorSettings
 import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.player.isPrivateDirectSource
 import com.vortx.android.player.PlayerLoadDiagnostics
 import com.vortx.android.player.PlayerProgressSnapshot
 import com.vortx.android.player.PlaybackOwnerToken
@@ -1389,6 +1390,7 @@ class DetailViewModel(
     }
 
     fun acceptPlayerMount(playable: Playable) {
+        if (playable.privateSession != null) return
         val pending = pendingMount
         if (pending != null && pending.playable.mountIdentity !== playable.mountIdentity) return
         pendingMount = null
@@ -1400,7 +1402,7 @@ class DetailViewModel(
 
     /** A parent detail or a pending retry must never provide a release hint for another mount. */
     internal fun partyAcceptedSource(playable: Playable): StreamSource? = acceptedMount?.takeIf {
-        playable.mountIdentity != null && playable.mountIdentity === it.playable.mountIdentity &&
+        playable.privateSession == null && playable.mountIdentity != null && playable.mountIdentity === it.playable.mountIdentity &&
             playable.watchPartyVideoId == it.playable.watchPartyVideoId && playable.url == it.playable.url &&
             it.owner == repo.continueWatchingOwner() && playable.providerIsCurrent() && isRouteAdmissionCurrent()
     }?.source
@@ -3038,6 +3040,35 @@ class DetailViewModel(
     fun play(source: StreamSource) {
         clearRandomEpisodePick()
         play(source, manualPick = true, startPositionOverrideMs = linkStartOverrideMs())
+    }
+
+    /** Only foreground rows, with their original binding. Never arm an automatic pick or a provider job. */
+    internal fun privatePlaybackSources(): List<StreamSource> = visiblePlayerGroups().flatMap { group ->
+        group.streams.filter { !it.nativePlaybackToken.isNullOrBlank() && it.isPrivateDirectSource() }
+    }
+
+    internal fun privateSelectionCurrent(detail: MetaDetail, target: String?): Boolean =
+        isRouteAdmissionCurrent() && (_meta.value as? UiState.Success)?.data === detail &&
+            _selectedEpisodeId.value == target && _playback.value is Playback.Idle
+
+    internal suspend fun resolvePrivateSource(source: StreamSource, detail: MetaDetail, target: String?): Playable? {
+        val request = sourceRequestFence.currentToken() ?: return null
+        val viewer = seriesOwner ?: return null
+        val actionOwner = debridKeys.ownerToken()
+        val revision = DebridKeys.credentialRevision.value
+        val episode = currentModelEpisode() ?: detail.supplementalEpisodes.singleOrNull { it.id == target }
+        if (type != MediaType.MOVIE && (type != MediaType.SERIES || episode == null)) return null
+        fun current() = PlaybackOwnerEpoch.isCurrent(viewer) && isActionOwnerCurrent(actionOwner) &&
+            revision == DebridKeys.credentialRevision.value && privateSelectionCurrent(detail, target) &&
+            sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
+            request.targetId == target && privatePlaybackSources().any { it === source }
+        if (!current()) return null
+        val video = resolveForOwner(source, episode, actionOwner).getOrNull() ?: return null
+        if (!current()) {
+            video.playbackLease?.close()
+            return null
+        }
+        return video.copy(expectedDurationMs = expectedRuntimeMs(), userForcedSource = true)
     }
 
     /** Re-evaluate the settled, visible foreground batch. No row from a background lookup

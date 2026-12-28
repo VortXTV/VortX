@@ -229,6 +229,7 @@ internal class PlayerProgressTimeline(
         publish(PlayerProgressSnapshot(owner, positionMs, durationMs), confirmed = true)
     }
     fun exit(state: PlayerState, playable: Playable, viewerExit: Boolean = false) {
+        if (playable.privateSession != null) return
         // Back can beat collection of the latest settled handback sample.
         localResumeTicket?.let { ticket ->
             val live = mountedState?.invoke()

@@ -2218,6 +2218,7 @@ final class CoreBridge: ObservableObject {
     // landing. Toggled from PlayerScreen (iOS/Mac) and TVPlayerView (tvOS) on appear/disappear.
     @Published private(set) var playerActive = false
     private var playerActiveDepth = 0
+    private var playerProgressFlushPending = false
     /// The Rust event callback must not read the SwiftUI-published `playerActive` directly. Keep a
     /// lock-backed copy that is updated in the same main-queue transition and can be safely captured
     /// once for a complete worker-thread library receipt.
@@ -3421,7 +3422,22 @@ final class CoreBridge: ObservableObject {
         widenBoardRange(to: boardRowsLoaded + step)
     }
 
-    private var homeCatalogueIndex: HomeCatalogueIndex?
+    private var homeCatalogueIndex: HomeCatalogueIndex? {
+        didSet { homeReleaseBoard = nil }
+    }
+    private var homeReleaseBoard: NativeHomeReleaseBoard?
+
+    /// A range request or an admitted plan does not prove who published the retained cards.
+    @MainActor var currentHomeReleaseBoard: HomeReleaseBoard? {
+        guard homeCatalogueAdmitted, let publication = homeReleaseBoard,
+              let target = captureNativeAcceptedNavigationTarget(),
+              target.navigation.owner.facade.sourceID == publication.sourceID,
+              target.receipt.owner.accountGeneration == publication.accountGeneration,
+              target.receipt.owner.profileID == publication.profileID,
+              target.receipt.owner.profileGeneration == publication.profileGeneration,
+              target.receipt.registry.generation == publication.registryGeneration else { return nil }
+        return publication.board
+    }
     private var homeCatalogueOwner: HomeCatalogueStore.Owner?
     private var homeCatalogueWindowActive = false
 
@@ -6714,7 +6730,23 @@ final class CoreBridge: ObservableObject {
         let hidden: Set<String>
         let order: CatalogOrderSnapshot
     }
+    private struct NativeHomeReleaseBoard: Sendable {
+        let sourceID, accountGeneration, profileGeneration, registryGeneration: UUID
+        let profileID: String
+        let board: HomeReleaseBoard
+
+        init(_ receipt: VortxNativeCoreFacade.ChangeReceipt) {
+            sourceID = receipt.sourceID
+            accountGeneration = receipt.accountGeneration
+            profileID = receipt.profileID
+            profileGeneration = receipt.profileGeneration
+            registryGeneration = receipt.registryGeneration
+            board = HomeReleaseBoard(receipt.values["board"], registry: receipt.registryGeneration)
+        }
+    }
+
     private struct NativeLegacyBoardSample: Sendable {
+        let releaseBoard: NativeHomeReleaseBoard
         let state: CoreBoardState?
         let index: HomeCatalogueIndex?
         let rows: [CoreBoardRow]
@@ -7077,6 +7109,7 @@ final class CoreBridge: ObservableObject {
             self.boardRows = sample.rows
             guard self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "board"),
                   self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "ctx") else { return }
+            self.homeReleaseBoard = sample.releaseBoard
             #if os(tvOS)
             if self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "addon_management") {
                 self.shelfCatalogBoard = sample.shelf
@@ -7137,9 +7170,9 @@ final class CoreBridge: ObservableObject {
         }.map(\.element)
         let index = board.map { HomeCatalogueIndex(board: $0, disabled: preferences.disabled) }
         #if os(tvOS)
-        return .init(state: board, index: index, rows: ordered, shelf: NativeShelfCatalogBoard(receipt: receipt, board: board))
+        return .init(releaseBoard: .init(receipt), state: board, index: index, rows: ordered, shelf: NativeShelfCatalogBoard(receipt: receipt, board: board))
         #else
-        return .init(state: board, index: index, rows: ordered)
+        return .init(releaseBoard: .init(receipt), state: board, index: index, rows: ordered)
         #endif
     }
 
@@ -8289,7 +8322,9 @@ extension CoreBridge {
         }
         func credentialBoundary() { core?.receiveNativeCredentialBoundary() }
         func flushOnQuit() { core?.flushNativeProgress(waitUpTo: 2) }
-        func applyPlayerActive(_ on: Bool) { core?.applyPlayerActiveOnOwner(on) }
+        func applyPlayerActive(_ on: Bool, flushProgressOnExit: Bool) {
+            core?.applyPlayerActiveOnOwner(on, flushProgressOnExit: flushProgressOnExit)
+        }
     }
 
     @MainActor private func nativeCallbackSourceIsCurrent(_ origin: NativeCallbackOrigin) -> Bool {
@@ -8383,14 +8418,21 @@ extension CoreBridge {
 
     /// Preserve the existing queued player-depth transition, including nested
     /// public calls from observers, without sending a mixed weak Bridge capture.
-    @MainActor func setPlayerActive(_ on: Bool) {
+    @MainActor func setPlayerActive(_ on: Bool, flushProgressOnExit: Bool = true) {
         let receiver = nativeCallbackReceiver
-        DispatchQueue.main.async { MainActor.assumeIsolated { receiver.applyPlayerActive(on) } }
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { receiver.applyPlayerActive(on, flushProgressOnExit: flushProgressOnExit) }
+        }
     }
-    @MainActor private func applyPlayerActiveOnOwner(_ on: Bool) {
+    @MainActor private func applyPlayerActiveOnOwner(_ on: Bool, flushProgressOnExit: Bool) {
         playerActiveDepth = max(0, playerActiveDepth + (on ? 1 : -1))
         let active = playerActiveDepth > 0
-        if !active, playerActive { flushNativeProgress() }
+        // Keep a normal player's pending flush if its close overlaps a private presentation.
+        if !on, playerActive, flushProgressOnExit { playerProgressFlushPending = true }
+        if !active, playerProgressFlushPending {
+            playerProgressFlushPending = false
+            flushNativeProgress()
+        }
         if playerActive != active { playerActive = active }
         playerActiveSnapshotState.withLock { $0 = active }
     }

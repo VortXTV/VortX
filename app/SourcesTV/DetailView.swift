@@ -2313,6 +2313,8 @@ struct CoreSeasonedEpisodes: View {
     /// TMDB ratings for the season on screen (episode number to rating) and its Top rated episodes.
     private struct EpisodeRatingsState: Equatable { var title: String? = nil; var season: Int? = nil; var byEpisode: [Int: EpisodeScores] = [:]; var top: Set<Int> = [] }
     @State private var episodeRatings = EpisodeRatingsState()
+    @State private var chartScores = EpisodeChart.Scores()
+    @State private var chartJump: EpisodeChartJump?
     /// The episode grid's column count; the first row owns the Up escape to the season posters.
     static let episodeColumns = 4
     /// Four glass cards across the 1920pt screen inside the screen edges.
@@ -2467,6 +2469,24 @@ struct CoreSeasonedEpisodes: View {
         pendingFocusEpisode = nil
     }
 
+    private func jumpToChartEpisode(_ jump: EpisodeChartJump) {
+        let target = jump.target
+        guard presenter.request == nil, meta.id == target.title,
+              jump.isCurrent(core: core, profiles: profiles, offer: initialTraktNextEpisodeOffer) else { return }
+        if target.season != season {
+            // The ordinary season change rebuilds the grid and clears any pending focus request.
+            chartJump = jump
+            selectSeason(target.season)
+            return
+        }
+        noteEpisodeInteraction()
+        if episodeNavigation.filtered {
+            episodeNavigation.search("")
+            refreshEpisodePage()
+        }
+        requestEpisodeFocus(target.videoID)
+    }
+
     private var episodeFinder: some View {
         let owner = episodeScope, shown = season, lifetime = episodeNavigationLifetime
         func current() -> Bool {
@@ -2516,8 +2536,18 @@ struct CoreSeasonedEpisodes: View {
             // single-season shows with no season or series level mark-watched at all.
             if !seasons.isEmpty {
                 if meta.type == "series" {
-                    SeriesSubtitleDetailControl(series: meta.id, title: meta.name, onFocus: noteEpisodeInteraction)
-                        .id("series-subtitles-" + meta.id)
+                    HStack(spacing: Theme.Space.sm) {
+                        if meta.behaviorHints?.hasScheduledVideos != true {
+                            EpisodeChartControl(title: meta.id, viewer: episodeScope, videos: videos,
+                                                watched: { episodeHistoryReady ? localWatched : nil },
+                                                scores: chartScores, offer: initialTraktNextEpisodeOffer,
+                                                begin: noteEpisodeInteraction, jump: jumpToChartEpisode)
+                        }
+                        SeriesSubtitleDetailControl(series: meta.id, title: meta.name, onFocus: noteEpisodeInteraction)
+                            .id("series-subtitles-" + meta.id)
+                    }
+                    .padding(.horizontal, Theme.Space.screenEdge)
+                    .focusSection()
                 }
                 ScrollViewReader { chips in
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -2657,8 +2687,12 @@ struct CoreSeasonedEpisodes: View {
         // Per-episode scores (IMDb, TMDB, Trakt) for the season on screen: the card's plate and Top rated.
         .task(id: "\(meta.id)#\(season)") {
             let id = meta.id, shown = season
+            let scope = EpisodeChart.Scope(title: id, viewer: episodeScope)
             let scores = await TMDBClient.seasonEpisodeScores(metaID: id, season: shown)
             guard !Task.isCancelled, meta.id == id, season == shown else { return }
+            if scope == EpisodeChart.Scope(title: id, viewer: episodeScope) {
+                chartScores.record(scores, season: shown, scope: scope)
+            }
             episodeRatings = EpisodeRatingsState(title: id, season: shown, byEpisode: scores,
                                                  top: TMDBClient.topRatedEpisodes(scores.compactMapValues(\.headline)))
         }
@@ -2696,6 +2730,8 @@ struct CoreSeasonedEpisodes: View {
         }
         .onChange(of: episodeScope) {
             focusInteractionGeneration &+= 1
+            chartScores = .init()
+            chartJump = nil
             manualWatchedAction.cancel()
             focusedEpisode = nil
             lastFocusedEpisode = nil
@@ -2711,6 +2747,7 @@ struct CoreSeasonedEpisodes: View {
         // then focus that row (tvOS auto-scrolls focus into view) so Back returns to the CURRENT episode, not
         // the one originally launched. Async so the row exists after a season switch and the shell is frontmost.
         .onChange(of: presenter.request == nil) {
+            guard presenter.request?.privatePlayback == nil, !presenter.closedPrivatePlayback else { return }
             reanchorGridToEngineEpisode(preferPlaybackCloseReceipt: true)
         }
         // Binge-desync fix #4: ALSO re-derive on app foreground, not just player dismissal. This page can
@@ -2731,6 +2768,10 @@ struct CoreSeasonedEpisodes: View {
             if seasonClampPending { seasonClampPending = false }
             else { didApplyInitial = true }
             recomputeEpisodes()
+            if let jump = chartJump {
+                chartJump = nil
+                if jump.target.season == season { jumpToChartEpisode(jump) }
+            }
         }
         // Metadata can replace a same-sized inventory with populated artwork, corrected seasons, or titles.
         // Observe content, not just count, so cached rows refresh too. The resolver retains a valid manually
@@ -3308,6 +3349,7 @@ struct CoreEpisodeStreams: View {
         // resolves + plays THAT episode's streams. Guarded on a real move to a known episode, so a no-op close
         // (paused, same episode) leaves the page untouched.
         .onChange(of: presenter.request == nil) {
+            guard presenter.request?.privatePlayback == nil, !presenter.closedPrivatePlayback else { return }
             reanchorPageToEngineEpisode(preferPlaybackCloseReceipt: true)
         }
         // Binge-desync fix #4: ALSO re-derive on app foreground, not just player dismissal. This pushed
@@ -3613,6 +3655,7 @@ struct CoreStreamList: View {
     @State private var launchEnginePreference: PlayerEngineRouter.Override? = nil
     @State private var showPlayerPicker = false
     @State private var sourceHandoff = SourcePlayerChoicePolicy.Handoff()
+    @State private var privateOffer: PrivatePlaybackOffer?
     @State private var sourcePlaybackMessage: String?
     @StateObject private var movieFiles = MovieFileChooser()
     @State private var usenetResolutionInFlight = false
@@ -4331,6 +4374,7 @@ struct CoreStreamList: View {
         // first focusable view, which on the movie page is the Trailer chip laid out higher up.
         .defaultFocus($watchFocused, true)
         .movieFileDialog(movieFiles)
+        .privatePlaybackPrompt($privateOffer)
         .alert("Playback", isPresented: Binding(
             get: { sourcePlaybackMessage != nil },
             set: { if !$0 { sourcePlaybackMessage = nil } }
@@ -5653,6 +5697,29 @@ struct CoreStreamList: View {
             }
         }
         #endif
+        if !isLive, liveChannelPage == nil, meta != nil, !stream.isYouTubeTrailer, let url = playableURL(for: stream) {
+            Button {
+                let current = sourceHandoff.activate {
+                    presenter.request == nil && playbackQueueToken == nil && !watchPreparation.isActive
+                        && !usenetResolutionInFlight && initialTraktNextEpisodeOffer == nil
+                        && !WatchPartyLobby.shared.isPartyPage(watchPartyPage)
+                        && targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration)
+                        && admittedSourceOrigin(for: stream, clicked: origin) != nil
+                }
+                privateOffer = PrivatePlaybackOffer(stream: stream, url: url, sourceCurrent: current) { session in
+                    didAutoPick = true
+                    downloadLaunchID = nil
+                    trackerPlaybackTask?.cancel()
+                    randomPlayIntent?.revoke()
+                    presenter.request = PlaybackRequest(
+                        url: session.url, title: String(localized: "Private playback"),
+                        sourceHint: session.sourceHint, headers: session.headers,
+                        initialEnginePreference: launchEnginePreference, wasExplicitPick: true,
+                        startFromZero: true, privatePlayback: session)
+                    return true
+                }
+            } label: { Label("Play privately", systemImage: "eye.slash") }
+        }
         if let url = playableURL(for: stream),
            SourcePlayerChoicePolicy.canHandOffExternally(
                url: url,

@@ -44,6 +44,8 @@ import com.vortx.android.search.classifyPlayLink
 import com.vortx.android.search.parseMagnet
 import com.vortx.android.search.playLinkPreview
 import com.vortx.android.ui.components.PrimaryButton
+import com.vortx.android.ui.components.PrivatePlaybackAction
+import com.vortx.android.ui.components.rememberPrivateLinkPlayback
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
@@ -76,6 +78,7 @@ fun PlayLinkScreen(
     onPlay: (Playable) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
 ) {
     val context = LocalContext.current.applicationContext
     val savedLinks = remember { SavedLinksStore(context) }
@@ -239,6 +242,16 @@ fun PlayLinkScreen(
                     leadingIcon = VortXIcons.bookmark,
                     onClick = { saveCurrent() },
                 )
+            }
+            val direct = remember(input, directLinksOnly) {
+                classifyPlayLink(input, directLinksOnly) as? PlayLinkTarget.Direct
+            }
+            if (direct != null) {
+                val privatePlay = rememberPrivateLinkPlayback(direct, repo, partyRoom, onPlay)
+                PrivatePlaybackAction(tv = false, enabled = !working) {
+                    focusManager.clearFocus()
+                    privatePlay()
+                }
             }
             status?.let {
                 Text(

@@ -65,7 +65,8 @@ internal class PlayerSourceSwitchCoordinator {
         state: PlayerSourceSwitchState, episode: Episode, fromEnd: Boolean = false,
     ): PlayerSourceSwitchAuthority? = synchronized(lock) {
         val live = liveAuthority.get() ?: return@synchronized null
-        if (live.outerSessionId != state.outerSessionId || fromEnd && offeredEnd !== live) return@synchronized null
+        if (state.playable.privateSession != null || live.outerSessionId != state.outerSessionId ||
+            fromEnd && offeredEnd !== live) return@synchronized null
         // Keep the first resolver and its original gesture, warm claim and admission checks.
         val pending = state.pendingEpisodeSwitch
         if (pending != null && pending.authority == live.request && pending.episode.id == episode.id) return@synchronized null
@@ -525,7 +526,7 @@ internal fun requestPlayerSourceSwitch(
 ): PlayerSourceSwitchState {
     // Do not revoke the episode's authority while its context can still be live, even if cancellation
     // would be requested next. A non-cooperative resolver may not roll that context back immediately.
-    if (state.pendingEpisodeSwitch != null) return state
+    if (state.playable.privateSession != null || state.pendingEpisodeSwitch != null) return state
     return coordinator.beginRequest(state.outerSessionId)?.let { authority ->
         beginPlayerSourceSwitch(state, source, authority)
     } ?: state
@@ -536,7 +537,7 @@ internal fun beginPlayerSourceSwitch(
     source: StreamSource,
     authority: PlayerSourceSwitchAuthority,
     automatic: Boolean,
-): PlayerSourceSwitchState = state.copy(
+): PlayerSourceSwitchState = if (state.playable.privateSession != null) state else state.copy(
     pendingSwitch = PendingPlayerSourceSwitch(authority, source, automatic),
     pendingEpisodeSwitch = null,
     errorMessage = null,
@@ -550,7 +551,7 @@ internal fun beginPlayerEpisodeSwitch(
     retry: Boolean = false,
     providerGesture: (() -> Boolean)? = if (automatic || retry) null else captureProviderGesture(),
     advance: Boolean = false,
-): PlayerSourceSwitchState = state.copy(
+): PlayerSourceSwitchState = if (state.playable.privateSession != null) state else state.copy(
     pendingSwitch = null,
     pendingEpisodeSwitch = PendingPlayerEpisodeSwitch(authority, episode, automatic, retry, providerGesture, advance),
     errorMessage = null,
@@ -579,7 +580,8 @@ internal fun completePlayerEpisodeSwitch(
 ): PlayerEpisodeSwitchCompletion {
     if (
         pending.authority.outerSessionId != state.outerSessionId ||
-        state.pendingEpisodeSwitch != pending
+        state.pendingEpisodeSwitch != pending || state.playable.privateSession != null ||
+        result.getOrNull()?.playable?.privateSession != null
     ) {
         result.getOrNull()?.discard()
         return PlayerEpisodeSwitchCompletion(state, requestAccepted = false)
@@ -713,7 +715,8 @@ internal fun completePlayerSourceSwitch(
 ): PlayerSourceSwitchCompletion {
     if (
         pending.authority.outerSessionId != state.outerSessionId ||
-        state.pendingSwitch != pending
+        state.pendingSwitch != pending || state.playable.privateSession != null ||
+        result.getOrNull()?.playable?.privateSession != null
     ) {
         result.getOrNull()?.discard()
         return PlayerSourceSwitchCompletion(state, requestAccepted = false)
@@ -808,6 +811,7 @@ internal suspend fun resolveAndApplyPlayerSourceSwitch(
     val resolutionContext = currentCoroutineContext()
     val result = try {
         val state = currentState()
+        if (state.playable.privateSession != null) return
         val binge = pending.automatic
         if (binge && !state.admitsAutomaticSource(pending.source)) {
             Result.failure(IllegalStateException("Choose another source to continue."))
@@ -867,7 +871,9 @@ internal suspend fun resolveAndApplyPlayerEpisodeSwitch(
 ) {
     val resolutionContext = currentCoroutineContext()
     val result = try {
-        if (currentState().playable.serverAccessEnded()) {
+        val state = currentState()
+        if (state.playable.privateSession != null) return
+        if (state.playable.serverAccessEnded()) {
             Result.failure(IllegalStateException("Choose another source to continue."))
         } else resolver(pending.episode)
     } catch (cancelled: CancellationException) {

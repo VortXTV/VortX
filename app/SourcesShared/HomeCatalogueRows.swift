@@ -17,6 +17,7 @@ import SwiftUI
     private var publication: AnyCancellable?
     private var historyPublication: AnyCancellable?
     @Published private(set) var watchRevision: UInt64 = 0
+    @Published private(set) var releaseRevision: UInt64 = 0
 
     private init() {
         historyPublication = CoreBridge.shared.homeHistoryPublished.sink { [weak self] target in
@@ -83,11 +84,14 @@ import SwiftUI
         var previous = self.layout
         let watchChanged = previous.watching != layout.watching
         previous.watching = layout.watching
+        let releasesChanged = previous.releaseSources != layout.releaseSources
+        previous.releaseSources = layout.releaseSources
         guard layout.persist(in: .standard, key: original.key, current: { owner == original }) else { return false }
         cached = (original.key, layout)
         // A retained card must stay retired after toggling off and on, even if playback
         // changed while the reader was off. Keep the open folder and Top Shelf intact.
         if watchChanged { watchRevision &+= 1 }
+        if releasesChanged { releaseRevision &+= 1 }
         if previous == layout { return true }
         if !retainingWindow { position = nil }
         revision = UUID()
@@ -177,7 +181,11 @@ struct HomeCataloguePresentation {
 struct HomeCatalogueRows<Content: View>: View {
     let presentation: HomeCataloguePresentation
     let isActive: Bool
+    let watchHistory: HomeWatchHistory
+    let watchRequest: HomeWatchRequest?
+    let onRelease: (HomeSurpriseRoute) -> Void
     @ViewBuilder let content: (CoreBoardRow) -> Content
+    @State private var releasePages: [String: HomeReleasePage] = [:]
     @FocusState private var focused: String?
     @ObservedObject private var store = HomeCatalogueStore.shared
     private var expanded: String? { store.window.expanded }
@@ -186,6 +194,11 @@ struct HomeCatalogueRows<Content: View>: View {
         let original = store.owner
         let revision = store.revision
         let window = presentation.demand?.window ?? store.window
+        if let original, !store.layout.releaseSources.isEmpty {
+            HomeReleaseRail(owner: original, presentation: presentation, history: watchHistory,
+                            watchRequest: watchRequest, filtered: releasePages, onOpen: onRelease)
+                .id(original.id).id(original.key).id(store.releaseRevision)
+        }
         ForEach(presentation.groups) { group in
             if let title = presentation.folders[group.id], let original {
                 folder(group, title: title, window: window, original: original, revision: revision)
@@ -201,6 +214,7 @@ struct HomeCatalogueRows<Content: View>: View {
                 catalogue(group.id, owner: original, revision: revision)
             }
         }
+        .onPreferenceChange(HomeReleasePages.self) { releasePages = $0 }
         #if os(tvOS)
         .onExitCommand(perform: exitAction(window, original: original, revision: revision))
         #endif

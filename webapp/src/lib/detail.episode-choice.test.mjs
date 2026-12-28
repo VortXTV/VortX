@@ -845,3 +845,116 @@ test("episode bars share one read per season render and follow the current profi
     else saved.set(key, before);
   }
 });
+
+test("season chart uses this series' saved completions, never enlists another provider and retires with its grant", async () => {
+  const f = setup();
+  activeProfile();
+  const before = new Map(saved);
+  f.answers.first = { ...title, videos: [1, 2].map(n => ({
+    id: "tt9:1:" + n, season: 1, episode: n, rating: n === 1 ? 7.1 : 9.2,
+  })) };
+  try {
+    await f.open("#/detail/series/tt9");
+    store.recordProgress({ ...title, resumeId: "tt9:1:1" }, 95, 100);
+    store.recordProgress({ ...title, resumeId: "tt9:1:2" }, 94, 100);
+    await press(control("season-chart"));
+    const chart = host.querySelector(".episode-chart");
+    assert.match(chart.textContent, /1 of 2 watched/);
+    assert.match(chart.textContent, /7\.1/);
+    assert.doesNotMatch(chart.innerHTML, /9\.2/);
+    const button = control("chart-jump");
+    permit([]);
+    await press(button);
+    assert.equal(host.querySelector(".episode-chart"), null);
+    assert.deepEqual(f.requests, ["first/meta/series/tt9.json"]);
+    assert.deepEqual(plays, []);
+    permit(f.list);
+    activeProfile().kids = true;
+    await f.open("#/detail/series/tt9");
+    assert.equal(control("season-chart"), null);
+    await press(button);
+    assert.equal(host.querySelector(".episode-chart"), null);
+    assert.deepEqual(plays, []);
+  } finally {
+    saved.clear();
+    for (const [key, value] of before) saved.set(key, value);
+  }
+});
+
+for (const [id, conflicts, safe] of [
+  ["tt9", [
+    { id: "Alpha", season: 1, episode: 1 }, { id: "alpha", season: 1, episode: 2 },
+    { id: "Beta", season: 1, episode: 3 }, { id: "beta", episode: 3 },
+    { id: "Gamma", season: 1, episode: 4 }, { id: "gamma", season: 10, episode: 1, live: true },
+    { id: "IMDB:tt9", season: 1, episode: 5 }, { id: "tt9:1:8", season: 1, episode: 6 },
+    { id: "tt8:1:7", season: 1, episode: 7 },
+  ], "opaque"],
+  ["kitsu:2", [
+    { id: "kitsu:2:4", season: 1, episode: 5 }, { id: "kitsu:3:7", season: 1, episode: 7 },
+  ], "kitsu:2:8"],
+  ["tvdb:123", [
+    { id: "tvdb:123:1:4", season: 1, episode: 5 }, { id: "tvdb:456:1:6", season: 1, episode: 6 },
+    { id: "tvdb:456:7", season: 1, episode: 7 },
+  ], "tvdb:123:1:8"],
+  ["custom:show", [
+    { id: "custom:show:1:4", season: 1, episode: 5 }, { id: "custom:show:4", season: 1, episode: 6 },
+    { id: "CUSTOM:SHOW:2:7", season: 1, episode: 7 },
+  ], "custom:show:1:8"],
+]) {
+  test("season chart rejects shared finish keys and mismatched episode addresses for " + id, async () => {
+    const f = setup();
+    activeProfile();
+    const savedBefore = new Map(saved);
+    const meta = { ...title, id, videos: [
+      ...conflicts.map(row => ({ ...row, rating: 9.2, title: "Ambiguous reveal" })),
+      { id: safe, season: 1, episode: 8, rating: 7.3 },
+    ] };
+    try {
+      f.answers.first = meta;
+      await openDetail(host, f.list, "series", id, null);
+      for (const video of meta.videos) {
+        if (video.id === "alpha" || video.id === "beta" || video.id === "gamma") continue;
+        store.recordProgress({ ...meta, resumeId: video.id }, 95, 100);
+      }
+      await press(control("season-chart"));
+      const chart = host.querySelector(".episode-chart");
+      assert.doesNotMatch(chart.innerHTML, /9\.2|92%/);
+      assert.match(chart.textContent, /1 of 1 watched/);
+      assert.match(chart.textContent, /7\.3/);
+      await press(control("chart-jump"));
+      assert.equal(document.activeElement.dataset.videoId, safe);
+      assert.doesNotMatch(host.innerHTML, /Ambiguous reveal|9\.2/);
+      assert.equal(f.requests.length, 1);
+      assert.deepEqual(plays, []);
+    } finally {
+      saved.clear();
+      for (const [key, value] of savedBefore) saved.set(key, value);
+    }
+  });
+}
+
+test("season chart rechecks saved completions when a covering trailer closes", async () => {
+  const f = setup();
+  f.answers.first = { ...title, videos: [{ id: "covered", season: 1, episode: 1, rating: 9.9 }] };
+  await f.open("#/detail/series/tt9");
+  const key = "vortx.web.cw.removed.v1", before = saved.get(key);
+  try {
+    store.recordProgress({ ...title, resumeId: "covered" }, 95, 100);
+    await press(control("season-chart"));
+    const chart = host.querySelector(".episode-chart");
+    assert.match(chart.innerHTML, /9\.9/);
+    const trailer = document.createElement("div");
+    trailer.className = "trailer-overlay";
+    trailer.innerHTML = '<button data-action="close-trailer">Close</button>';
+    host.querySelector(".detail").appendChild(trailer);
+    saved.delete(key);
+    await press(control("close-trailer"));
+    assert.ok(host.contains(chart));
+    assert.doesNotMatch(chart.innerHTML, /9\.9|99%/);
+    assert.match(chart.textContent, /0 of 1 watched/);
+    assert.deepEqual(plays, []);
+  } finally {
+    if (before === undefined) saved.delete(key);
+    else saved.set(key, before);
+  }
+});

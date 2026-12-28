@@ -32,6 +32,7 @@ struct HomeCatalogueEditorLink: View {
         let title: String
         let addon: String
         let instance: Int
+        let supportsReleases: Bool
     }
     var ids: [String] = []
     var items: [String: Item] = [:]
@@ -73,7 +74,8 @@ struct HomeCatalogueEditorLink: View {
                 let id = HomeCatalogueLayout.catalogue(key)
                 guard items[id] == nil else { continue }
                 if recognised && byID[id]?.browseable != true { continue }
-                items[id] = .init(title: byID[id]?.title ?? info.title, addon: recognised ? "BingeCat" : info.addonName, instance: index + 1)
+                items[id] = .init(title: byID[id]?.title ?? info.title, addon: recognised ? "BingeCat" : info.addonName, instance: index + 1,
+                                  supportsReleases: catalog.type == "movie" || catalog.type == "series")
                 order.append((id, rank.rank(key)))
                 if recognised { bingeCat.append(id) }
             }
@@ -176,7 +178,7 @@ private struct HomeCatalogueEditor: View {
                 bingeCat
                 catalogueSection
                 Button("Reset layout", role: .destructive) { resetting = true }
-                    .buttonStyle(ChipButtonStyle()).disabled(layout == .init())
+                    .buttonStyle(ChipButtonStyle()).disabled(layout == layout.resetKeepingReleaseSources)
             }
             .frame(maxWidth: 1100, alignment: .leading)
             .padding(.horizontal, Theme.Space.screenInset)
@@ -189,7 +191,7 @@ private struct HomeCatalogueEditor: View {
         .onDisappear { imports.stop() }
         .confirmationDialog("Reset layout?", isPresented: $resetting, titleVisibility: .visible) {
             Button("Reset layout", role: .destructive) {
-                update { $0 = .init() }
+                update { $0 = $0.resetKeepingReleaseSources }
                 choosingFolder = nil
             }
             Button("Cancel", role: .cancel) {}
@@ -378,6 +380,16 @@ private struct HomeCatalogueEditor: View {
     }
 
     @ViewBuilder private var catalogueSection: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            Text("Latest releases").sectionTitleStyle()
+            Text("Choose movie and series catalogues below. Home shows releases from today and yesterday only when those catalogues are visible and loaded.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            if !layout.releaseSources.isEmpty {
+                Button("Clear release sources") { update { $0.releaseSources = [] } }
+                    .buttonStyle(ChipButtonStyle())
+            }
+        }
+        .padding(Theme.Space.md).vortxSettingsCard()
         Text("Catalogue folders").sectionTitleStyle()
         if rails.isHidden(.addonCatalogs) {
             Text("Add-on Catalogs is hidden in Customize Home.").foregroundStyle(Theme.Palette.warn)
@@ -472,6 +484,23 @@ private struct HomeCatalogueEditor: View {
                     }
                     .buttonStyle(ChipButtonStyle(selected: selected != nil))
                     .accessibilityHint("Filter \(item.title) on Home")
+                }
+                if item.supportsReleases {
+                    let selected = layout.releaseSources.contains(id)
+                    Button {
+                        guard owner == store.owner, layout.releaseSources.contains(id) == selected,
+                              selected || HomeCatalogueInventory(core: .shared).items[id]?.supportsReleases == true else { return }
+                        update { next in
+                            if selected { next.releaseSources.remove(id) }
+                            else { next.releaseSources.insert(id) }
+                        }
+                    } label: {
+                        Label("Latest releases", systemImage: selected ? "checkmark.circle.fill" : "circle")
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: selected))
+                    .accessibilityLabel("Latest releases from \(item.title)")
+                    .accessibilityValue(selected ? Text("On") : Text("Off"))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
                 if !layout.folders.isEmpty {
                     Button { choosingFolder = choosingFolder == id ? nil : id } label: {

@@ -200,7 +200,7 @@ internal class NextVideoPlayback(
         }
 
         fun eligible(value: Playable): Boolean =
-            value.url.startsWith("https://") && value.headers.isEmpty() && value.userAgent == null &&
+            value.privateSession == null && value.url.startsWith("https://") && value.headers.isEmpty() && value.userAgent == null &&
                 value.audioUrl == null && !value.isTrailer && !value.communityJsTransport && !value.isLive &&
                 !value.viaStreamingServer && !value.isTorrent && value.downloadedPlaybackAdmission == null
     }

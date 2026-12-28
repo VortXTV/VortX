@@ -61,6 +61,9 @@ private enum PlayerActionLayoutTests {
         let touch = screen.bottomTransportToolbar
         precondition(touch.available(phone.toolbar).compactMap { touch.button(for: $0) }.map(\.title) == ["Subtitles", "Audio", "Speed", "Sources", "Episodes", "Quality", "Chapters"])
         precondition(screen.touchOptionsActions.map(\.id) == ["restart", "aspect", "sleep", "grab", "editor", "lock", "info", "settings", "customize", "external"])
+        screen.privatePlayback = UUID()
+        precondition(!screen.touchOptionsActions.contains { $0.id == "external" })
+        screen.privatePlayback = nil
         screen.playerActionLayout.edit(.sleep, .toggle)
         screen.playerActionLayout.edit(.sleep, .earlier)
         screen.playerActionLayout.edit(.subs, .toggle)

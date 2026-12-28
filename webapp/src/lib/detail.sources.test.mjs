@@ -59,9 +59,18 @@ globalThis.document = { title: "" };
 globalThis.sessionStorage = new Storage();
 const browserStorage = globalThis.localStorage = new Storage();
 browserStorage.setItem("vortx.web.profiles.v1", JSON.stringify([{ id: "local", name: "Viewer", look: {} }]));
-const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
+const { openDetail: openPage, closeDetail, handleDetailClick } = await import("../views/detail.ts");
+let currentHost;
+function openDetail(host, ...args) {
+  currentHost = host;
+  return openPage(host, ...args);
+}
 const flush = () => new Promise(resolve => setImmediate(resolve));
-const action = (name, data = {}) => handleDetailClick(new Element({ action: name, ...data }));
+const action = (name, data = {}) => {
+  const control = new Element({ action: name, ...data });
+  if (name === "play-best" && currentHost.innerHTML.includes('data-action="play-best"')) control.parentNode = currentHost;
+  return handleDetailClick(control);
+};
 const group = (base, count = 1) => ({ transportUrl: base, addonName: base,
   streams: Array.from({ length: count }, (_, i) => ({ url: `https://media.invalid/${base}/${i}`, name: "1080p" })) });
 const movie = id => ({ id, type: "movie", name: id });

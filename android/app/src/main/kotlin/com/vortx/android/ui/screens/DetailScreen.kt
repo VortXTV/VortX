@@ -134,6 +134,8 @@ import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
+import com.vortx.android.ui.components.PrivatePlaybackAction
+import com.vortx.android.ui.components.rememberPrivateDetailPlayback
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.TrackPreferences
@@ -290,6 +292,8 @@ fun DetailScreen(
     onQueueInteraction: () -> Boolean = onAutoWatchCancelled,
     partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
     onPartyTitle: ((MetaItem) -> Unit)? = null,
+    privateRoom: com.vortx.android.party.WatchPartyRoom? = partyRoom,
+    beginPrivate: () -> Boolean = onQueueInteraction,
 ) {
     DisposableEffect(viewModel, autoWatch, partyRoom) {
         viewModel.browsingMovie = !autoWatch
@@ -412,6 +416,8 @@ fun DetailScreen(
             onBack = { titleTarget = null },
             onPlay = onPlay,
             onPlayDownloaded = onPlayDownloaded,
+            privateRoom = privateRoom,
+            beginPrivate = { beginPrivate().also { if (it) nestedVm.abandonPlaybackRoute() } },
             modifier = modifier,
         )
         return
@@ -712,6 +718,10 @@ fun DetailScreen(
         }
     }
     val currentDetail = (metaState as? UiState.Success)?.data
+    val privatePlay = rememberPrivateDetailPlayback(
+        viewModel, currentDetail, selectedEpisodeId, downloads, privateRoom,
+        begin = { downloadLaunch?.cancel(); beginPrivate() },
+    ) { video -> if (currentDetail != null) onPlay(video, currentDetail, launchEnginePreference) }
     val pickerState = rememberSourcePicker(viewModel, currentDetail, selectedEpisodeId, streamsState)
     val hasServerCopies = remember(pickerState) {
         (pickerState as? UiState.Success)?.data?.any { group -> group.streams.any { it.isMediaServer } } == true
@@ -868,6 +878,7 @@ fun DetailScreen(
                         launchEnginePreference = launchEnginePreference,
                         onSelectLaunchEngine = { launchEnginePreference = it },
                         onWatch = { beginManualPlayback { viewModel.playBest() } },
+                        onPrivatePlay = privatePlay.takeUnless { autoWatch || playback is Playback.Ready },
                         onPlayDownloaded = heroDownload(
                             downloads, m.data.type,
                             if (selectedEpisodeId == null) viewModel.primaryEpisode()?.first
@@ -1632,6 +1643,7 @@ private fun ActionsCluster(
     launchEnginePreference: PlayerEngineRouter.Override,
     onSelectLaunchEngine: (PlayerEngineRouter.Override) -> Unit,
     onWatch: () -> Unit,
+    onPrivatePlay: (() -> Unit)?,
     onPlayDownloaded: (() -> Unit)?,
     playFromStartEnabled: Boolean,
     onPlayFromStart: () -> Unit,
@@ -1694,6 +1706,9 @@ private fun ActionsCluster(
                 selected = launchEnginePreference,
                 onSelect = onSelectLaunchEngine,
             )
+            if (onPrivatePlay != null && (m.type == MediaType.MOVIE || m.type == MediaType.SERIES)) {
+                PrivatePlaybackAction(tv = false, enabled = !resolving, onClick = onPrivatePlay)
+            }
             onPlayDownloaded?.let { Chip(label = "Play Downloaded", selected = false, leadingIcon = VortXIcons.playFill, onClick = it) }
             Chip(
                 label = if (inLibrary) "Saved" else "Save",

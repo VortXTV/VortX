@@ -1,4 +1,4 @@
-import { acceptsCatalog, catalogRefs, supportsCatalogGenre, type CatalogRef } from "../lib/addon";
+import { acceptsCatalog, catalogRefs, supportsCatalogGenre, supportsResource, type CatalogRef } from "../lib/addon";
 import { escapeHtml } from "../lib/dom";
 import { catalogKey, openHomeViewer } from "../lib/homeChoices";
 import {
@@ -7,6 +7,7 @@ import {
 } from "../lib/homeLayout";
 import { newProfileEditEventID } from "../lib/nativeProfileEvents";
 import { catalogLayoutDigest } from "../lib/nativeSyncProjection";
+import { isRailHidden } from "../lib/store";
 import type { Addon } from "../lib/types";
 import { bindImport, layoutEntry } from "./catalogDashboard";
 
@@ -69,7 +70,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
   if (refs.length > 512 || new Set(keys).size !== keys.length) return { ...fallback, readable, allowedGenre };
 
   function bind(current: () => boolean, title: (ref: CatalogRef) => string, visibility: (index: number, hide: boolean, changed: boolean) => void,
-    retire: () => void, resetWatch: () => void) {
+    retire: () => void, resetWatch: () => void, refreshReleases: () => void) {
     const edit = document.getElementById("edit-catalogs")!, dashboard = document.getElementById("catalog-dashboard")!;
     const list = document.getElementById("catalog-list")!, home = document.getElementById("home-catalogs")!;
     const status = document.getElementById("catalog-status")!, binge = document.getElementById("catalog-bingecat")!;
@@ -297,6 +298,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
             const first = shown.find(i => !rows[i]!.classList.contains("rail-empty"));
             (first !== undefined && rows[first]!.querySelector<HTMLElement>("a.poster:not([hidden]), .catalog-more") || button).focus();
           } else button.focus();
+          refreshReleases();
         });
         home.appendChild(section);
       }
@@ -309,6 +311,27 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
         if (hide) hidden.add(i); else hidden.delete(i);
         visibility(i, hide, changed);
       }
+      refreshReleases();
+    }
+
+    const admittedLayout = JSON.stringify(received);
+    function releaseRows(selected?: string[]) {
+      if (!active() || JSON.stringify(viewer!.current()?.catalogLayout) !== admittedLayout) return null;
+      try { if (localStorage.getItem(key) !== raw) return null; } catch { return null; }
+      const candidates = selected ? selected.flatMap(key => index.get(key) ?? []) : available;
+      return candidates.flatMap(i => {
+        const row = rows[i]!, { addon, def } = refs[i];
+        if ((def.type !== "movie" && def.type !== "series") || !row.isConnected || row.closest("[hidden]") ||
+            row.classList.contains("rail-empty") || hidden.has(i) || keys[i] !== catalogKey(refs[i]) ||
+            isRailHidden([def.type, def.id, addon.manifest.id ?? ""].join(":"))) return [];
+        const genre = genres.get(i);
+        if (!addon.manifest.catalogs?.includes(def) || !supportsResource(addon, "catalog", def.type) ||
+            !(genre ? supportsCatalogGenre(refs[i], genre) : acceptsCatalog(def, "browse"))) return [];
+        const title = name(i);
+        const label = layoutName(title) ? title : def.type === "movie" ? "Movies" : "Series";
+        const source = layoutName(addon.manifest.name) ? addon.manifest.name : "Catalogue";
+        return [{ i, key: keys[i], type: def.type, label: label + " · " + source, row }];
+      });
     }
 
     function previewOrder(ids: string[]) {
@@ -540,6 +563,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
     const origin = returning ? home.querySelector<HTMLElement>('[data-home-folder][aria-expanded="true"]') : null;
     origin?.focus();
     return {
+      releaseRows,
       refreshPreview() { if (editing) previewOrder(roots()); },
       withdrawn(i: number) {
         if (!active() || !genres.has(i) || allowedGenre(i, genres.get(i)!)) return;

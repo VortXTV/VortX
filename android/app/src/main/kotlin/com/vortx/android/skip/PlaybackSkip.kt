@@ -19,7 +19,7 @@ internal fun MetaDetail.skipIdentity(
 }
 
 internal fun Playable.mountedSkipIdentity(): MountedSkipIdentity? {
-    if (isLive || isTrailer) return null
+    if (privateSession != null || isLive || isTrailer) return null
     val context = playbackContext
     val selected = skipIdentity
     if (selected == null) {

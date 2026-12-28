@@ -87,7 +87,7 @@ internal class LastStreamStore(
         progressOwner: String,
     ) {
         source ?: return
-        if (progressOwner.isBlank() || playable.isTrailer || playable.isLive) return
+        if (playable.privateSession != null || progressOwner.isBlank() || playable.isTrailer || playable.isLive) return
         val receipt = PositionReceipt(owner() ?: return, activeProfileId(), progressOwner)
         latestPosition = null
         // A server lease is deliberately process-local. Continuing this title needs a fresh

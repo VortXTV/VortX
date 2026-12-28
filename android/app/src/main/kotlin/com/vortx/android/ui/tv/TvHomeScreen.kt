@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import com.vortx.android.ui.components.TraktHomeBadges
 import com.vortx.android.ui.components.showEmptyCatalogContinuation
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -69,6 +70,8 @@ import com.vortx.android.ui.components.HomeGenreBoard
 import com.vortx.android.ui.components.HomeGenreSurface
 import com.vortx.android.home.HomeRailSurface
 import com.vortx.android.ui.components.rememberHomeLayout
+import com.vortx.android.ui.components.LocalHomeReleaseDay
+import com.vortx.android.ui.components.rememberHomeReleaseRows
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.collectionsHubSlot
 import com.vortx.android.ui.homeCatalogItemKey
@@ -264,9 +267,10 @@ private fun TvHomeContent(
             collectionsHubOrder, forYouShowInvite,
         )
     }
-    val rows = remember(baseRows, layout, expanded) {
+    val expandedRows = remember(baseRows, layout, expanded) {
         if (layout == null) baseRows else homeRowsWithFolders(baseRows, layout, expanded)
     }
+    val rows = rememberHomeReleaseRows(expandedRows, access, genres::accepts)
     // Only composed tiles are legal targets for focus recovery.
     val visibleCatalogs = remember(rows) { rows.filterIsInstance<HomeRowItem.CatalogRow>().map { it.catalog } }
     var browseCatalogId by remember(contentOwnerGeneration) { mutableStateOf<String?>(null) }
@@ -306,7 +310,9 @@ private fun TvHomeContent(
     }
     // Hold the row key during a swipe. Always read its current card, including its lookup permission.
     val heroFocus = rememberSettledHeroFocus(focusState.focused, contentOwnerGeneration, catalogLayout)
-    val heroItem = tvHomeFocusedHero(heroRows, heroFocus)
+    val releaseHero = heroFocus?.rowId?.let { com.vortx.android.home.isHomeReleaseRail(it) } == true
+    val heroItem = if (releaseHero) TvHomeFocusState(visibleCatalogs, heroFocus).focusedItem()
+        else tvHomeFocusedHero(heroRows, heroFocus)
 
     // Seed D-pad focus on the first tile of the first row so a fresh TV entry lands somewhere actionable
     // instead of nowhere (a TV has no touch to bootstrap focus). Guarded: requestFocus throws if the node
@@ -379,7 +385,7 @@ private fun TvHomeContent(
 
     // Enrich the focused item post-focus (backdrop + clearlogo + synopsis/rating/genres + the trailer id
     // that lights the ambient trailer) through the existing engine meta route -- see TvHeroEnrichment.kt.
-    val enrichedHeroItem = if (heroItem != null && (heroItem.serverTitleOnly ||
+    val enrichedHeroItem = if (releaseHero || heroItem != null && (heroItem.serverTitleOnly ||
         !com.vortx.android.home.continueWatchingMayUseGenericEnrichment(heroItem)))
         heroItem else rememberEnrichedHeroItem(heroItem)
     Box(modifier = modifier.fillMaxSize().background(colors.canvas)) {
@@ -387,7 +393,7 @@ private fun TvHomeContent(
         // Hook site: the living-backdrop cinematic hero (backdrop crossfade + Ken Burns + ambient trailer +
         // metadata overlay) lives in TvAmbientHero.kt. It follows the enriched focus-driven hero item.
         TvAmbientHero(enrichedHeroItem, modifier = Modifier.fillMaxWidth().height(heroHeight),
-            trailerVisible = browseCatalogId == null)
+            trailerVisible = !releaseHero && browseCatalogId == null)
         // Outside the lazy rail list: existing row indices and D-pad focus recovery stay unchanged.
         TvHomeQuickActions(partyRoom, onAddons, onImportedCollections, onItem,
             onLayoutFocused = { hasReceivedFocus = true }, onSurprise = onSurprise)
@@ -430,10 +436,10 @@ private fun TvHomeContent(
                         is HomeRowItem.FolderRow -> folderCard(row, index)
                         is HomeRowItem.CatalogRow -> {
                             val catalog = row.catalog
-                            genres.Load(catalog)
+                            if (row.releases == null) genres.Load(catalog)
                             if (index == pagingIndex) LaunchedEffect(allCatalogs.size, row.key) { onLoadMoreRows() }
                             TvCatalogRow(
-                                catalog = catalog,
+                                row = row,
                                 onItem = onItem,
                                 onClickItem = if (tvUsesLocalContinueWatchingResume(catalog)) onLocalResume
                                     else { item -> if (genres.accepts(catalog, item)) onItem(item) },
@@ -515,7 +521,7 @@ private fun TvHomeContent(
 /// left/right within the row and up/down between rows; the focused tile drives the hero via [onFocused].
 @Composable
 private fun TvCatalogRow(
-    catalog: Catalog,
+    row: HomeRowItem.CatalogRow,
     onItem: (MetaItem) -> Unit,
     onClickItem: (MetaItem) -> Unit,
     onFocused: (MetaItem) -> Unit,
@@ -529,7 +535,9 @@ private fun TvCatalogRow(
     onRowDisposed: (String, LazyListState) -> Unit = { _, _ -> },
     onBrowseCatalog: (Catalog, FocusRequester) -> Unit,
 ) {
-    val visibleItems = remember(catalog.items) { tvHomeItems(catalog.items) }
+    val catalog = row.catalog
+    val releaseDay = row.releases
+    val visibleItems = remember(catalog.items, releaseDay) { tvHomeItems(catalog.items) }
     val rowState = rememberLazyListState()
     val seeAllFocus = remember(catalog.id) { FocusRequester() }
     DisposableEffect(catalog.id, rowState) {
@@ -556,7 +564,8 @@ private fun TvCatalogRow(
     }
 
     Column(modifier = Modifier.focusGroup()) {
-        TvCatalogHeader(catalog, onSeeAll = { onBrowseCatalog(catalog, seeAllFocus) }, seeAllFocus = seeAllFocus)
+        TvCatalogHeader(catalog, onSeeAll = if (releaseDay == null) ({ onBrowseCatalog(catalog, seeAllFocus) }) else null,
+            seeAllFocus = seeAllFocus)
         catalog.statusMessage?.let { Text(it, style = VortXTheme.type.label, modifier = Modifier.padding(horizontal = TvDimens.edge)) }
         if (onEndReached != null && showEmptyCatalogContinuation(catalog)) {
             GlassButton(onClick = onEndReached, modifier = Modifier.padding(horizontal = TvDimens.edge)) {
@@ -584,7 +593,7 @@ private fun TvCatalogRow(
                         else -> null
                     }
                     val movieFocus = com.vortx.android.ui.components.rememberMovieFocus(item,
-                        inCatalog = !usesContinueWatchingCard && !catalog.readOnly)
+                        inCatalog = releaseDay == null && !usesContinueWatchingCard && !catalog.readOnly)
                     if (usesContinueWatchingCard) {
                         TvCinemaCard(
                             item = item,
@@ -596,25 +605,27 @@ private fun TvCatalogRow(
                             continueWatching = true,
                             onRemoveFromContinueWatching = if (menu == PosterCardMenu.CONTINUE_WATCHING) ({ onRemoveFromContinueWatching(item) }) else null,
                         )
-                    } else TvPosterCard(
-                        item = item,
-                        homeCatalog = catalog,
-                        modifier = movieFocus?.modifier ?: Modifier,
-                        showTraktHistory = !tvIsContinueWatchingCatalog(catalog),
-                        onClick = { movieFocus?.open(); onClickItem(item) },
-                        onFocused = {
-                            onFocused(item)
-                            if (menu == PosterCardMenu.CONTINUE_WATCHING) focusedCwItem = item
-                        },
-                        focusRequester = cardFocus,
-                        menu = menu,
-                        onDetails = if (menu == PosterCardMenu.CONTINUE_WATCHING) ({ onItem(item) }) else null,
-                        onRemoveFromContinueWatching = if (menu == PosterCardMenu.CONTINUE_WATCHING) {
-                            { onRemoveFromContinueWatching(item) }
-                        } else {
-                            null
-                        },
-                    )
+                    } else CompositionLocalProvider(LocalHomeReleaseDay provides row.releases) {
+                        TvPosterCard(
+                            item = item,
+                            homeCatalog = catalog,
+                            modifier = movieFocus?.modifier ?: Modifier,
+                            showTraktHistory = !tvIsContinueWatchingCatalog(catalog),
+                            onClick = { movieFocus?.open(); onClickItem(item) },
+                            onFocused = {
+                                onFocused(item)
+                                if (menu == PosterCardMenu.CONTINUE_WATCHING) focusedCwItem = item
+                            },
+                            focusRequester = cardFocus,
+                            menu = menu,
+                            onDetails = if (menu == PosterCardMenu.CONTINUE_WATCHING) ({ onItem(item) }) else null,
+                            onRemoveFromContinueWatching = if (menu == PosterCardMenu.CONTINUE_WATCHING) {
+                                { onRemoveFromContinueWatching(item) }
+                            } else {
+                                null
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -647,6 +658,8 @@ private fun TvCatalogWall(
 ) {
     val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
     val layout = TvPosterLayoutPolicy.layout(posterStyle)
+    // Clock-driven release rows never advance the underlying board.
+    val pagingSize = remember(rows) { rows.count { it !is HomeRowItem.CatalogRow || it.releases == null } }
     val firstAction = remember(rows) {
         if (rows.firstOrNull() is HomeRowItem.FolderRow) null else rows.firstNotNullOfOrNull { row ->
             val catalog = (row as? HomeRowItem.CatalogRow)?.catalog ?: return@firstNotNullOfOrNull null
@@ -678,11 +691,11 @@ private fun TvCatalogWall(
                     span = { GridItemSpan(maxLineSpan) },
                 ) {
                     if (catalogIndex == rows.lastIndex) {
-                        LaunchedEffect(rows.size, catalog.id) { onLoadMoreRows() }
+                        LaunchedEffect(pagingSize, catalog.id) { onLoadMoreRows() }
                     }
-                    genres.Load(catalog)
+                    if (row.releases == null) genres.Load(catalog)
                     TvCatalogRow(
-                        catalog = catalog,
+                        row = row,
                         onItem = onItem,
                         onClickItem = if (tvUsesLocalContinueWatchingResume(catalog)) onLocalResume
                             else { item -> if (genres.accepts(catalog, item)) onItem(item) },
@@ -707,7 +720,7 @@ private fun TvCatalogWall(
                         span = { GridItemSpan(maxLineSpan) },
                     ) {
                         if (catalogIndex == rows.lastIndex) {
-                            LaunchedEffect(rows.size, catalog.id) { onLoadMoreRows() }
+                            LaunchedEffect(pagingSize, catalog.id) { onLoadMoreRows() }
                         }
                         genres.Load(catalog)
                         val seeAllFocus = remember(catalog.id) { FocusRequester() }

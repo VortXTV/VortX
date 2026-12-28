@@ -736,7 +736,13 @@ struct HomeView: View {
                 upcomingMoviesSection
             }
         case .addonCatalogs:
-            HomeCatalogueRows(presentation: cataloguePresentation, isActive: isActive) { row in
+            HomeCatalogueRows(presentation: cataloguePresentation, isActive: isActive, watchHistory: watchHistory,
+                              watchRequest: homeWatchSnapshot?.request, onRelease: { route in
+                continueWatchingRequestID = nil
+                resumeHoardTask?.cancel()
+                resumeHoardTask = nil
+                homeSurpriseRoute = route
+            }) { row in
                 boardSection(row, watchHistory: watchHistory)
             }
             .environment(\.homeGenreHistory, watchHistory)

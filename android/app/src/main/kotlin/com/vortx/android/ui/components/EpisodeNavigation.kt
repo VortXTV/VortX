@@ -19,13 +19,20 @@ internal class EpisodeNavigation(
     val natural = all.filter { it.season == season }.sortedBy { it.episode }
     val canRate = scores.isNotEmpty() && natural.any { score(it) != null }
 
-    fun visible(episode: Episode) = !protect || episode.id in watched || episode.id in revealed
+    fun isWatched(episode: Episode) = episode.id in watched
+    fun visible(episode: Episode) = !protect || isWatched(episode) || episode.id in revealed
 
-    fun score(episode: Episode): EpisodeScores? {
-        if (episode.season != season || !visible(episode)) return null
-        return scores[episode.episode]?.takeIf { row ->
+    fun score(episode: Episode, known: Map<Int, Map<Int, EpisodeScores>> = emptyMap()): EpisodeScores? {
+        if (!visible(episode)) return null
+        val seasonScores = if (episode.season == season && scores.isNotEmpty()) scores
+            else known[episode.season] ?: return null
+        return seasonScores[episode.episode]?.takeIf { row ->
             row.headline?.let { it.isFinite() && it > 0 && it <= 10 } == true
         }
+    }
+
+    fun retainScores(known: MutableMap<Int, Map<Int, EpisodeScores>>) {
+        if (scores.isNotEmpty()) known[season] = scores
     }
 
     fun ordered(order: EpisodeOrder): List<Episode> = when (order) {
@@ -88,8 +95,16 @@ internal class EpisodeFinderIndex(navigation: EpisodeNavigation) {
 
 /** A retained click from an old dialog must not navigate a new visit, even after switching back. */
 internal class EpisodeVisit(
-    private val viewer: Any?, private val path: Any, private val title: String, private val season: Int,
+    private val viewer: Any?, private val path: Any, val title: String, private val season: Int,
+    private val ratings: MutableMap<Int, Map<Int, EpisodeScores>> = mutableMapOf(),
 ) {
+    // Shared only across seasons of this mounted title and viewer. No user progress is retained.
+    fun observeScores(navigation: EpisodeNavigation) {
+        if (mounted && navigation.season == season) navigation.retainScores(ratings)
+    }
+
+    fun scoreSnapshot() = if (mounted) ratings.toMap() else emptyMap()
+
     private var mounted = true
     fun retire() { mounted = false }
     fun current(viewer: Any?, path: Any, title: String, season: Int) =

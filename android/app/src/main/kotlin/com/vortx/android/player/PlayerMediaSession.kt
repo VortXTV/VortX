@@ -244,6 +244,7 @@ internal fun PlayerMediaSessionEffect(
     setUserPlaying: (Boolean) -> Unit,
     onUserSeek: () -> Unit,
 ) {
+    if (playable.privateSession != null) return
     val context = LocalContext.current
     val currentSpeed by rememberUpdatedState(speed)
     DisposableEffect(engine, playable.url) {

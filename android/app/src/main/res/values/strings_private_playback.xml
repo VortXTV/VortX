@@ -1,0 +1,15 @@
+<resources>
+    <string name="private_play_action">Play privately</string>
+    <string name="private_play_title">Private playback</string>
+    <string name="private_play_end">End private playback</string>
+    <string name="private_play_scope">One video from the start. VortX keeps your previous progress and won’t save this viewing or send it to watch trackers. Back or leaving the app ends the session.</string>
+    <string name="private_play_limits">Choose a direct stream or device download. Providers can still see requests. No casting, external players, media servers, Watch Party or autoplay.</string>
+    <string name="private_play_unavailable">No direct stream or download is ready. For a series, select an episode first.</string>
+    <string name="private_play_denied">Leave Watch Party and check the active profile before starting private playback.</string>
+    <string name="private_play_failed">This video couldn’t open privately. Close this window and choose a source again.</string>
+    <string name="private_play_error">Private playback stopped. End this session before choosing another source.</string>
+    <string name="private_play_direct">Play this link privately</string>
+    <string name="private_play_download">Play device download</string>
+    <string name="private_play_opening">Opening privately…</string>
+    <string name="private_play_cancel">Cancel</string>
+</resources>

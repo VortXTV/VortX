@@ -31,6 +31,13 @@ struct AVPlayerEngineView: PlatformViewRepresentable {
     @ObservedObject var coordinator: MPVMetalPlayerView.Coordinator
     private var resumeOriginSeconds = 0.0
     private var startsPaused = false
+    private var localOnly = false
+
+    func localPlaybackOnly(_ enabled: Bool) -> Self {
+        var copy = self
+        copy.localOnly = enabled
+        return copy
+    }
 
     init(coordinator: MPVMetalPlayerView.Coordinator) {
         self.coordinator = coordinator
@@ -78,6 +85,7 @@ struct AVPlayerEngineView: PlatformViewRepresentable {
     private func makeHostView() -> AVPlayerLayerHostView {
         let view = AVPlayerLayerHostView()
         let engine = AVPlayerEngineController()
+        engine.localPlaybackOnly = localOnly
         engine.playDelegate = coordinator
         coordinator.player = engine            // weak; the host view below retains the engine
         view.engine = engine

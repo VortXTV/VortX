@@ -61,6 +61,17 @@ struct HomeCatalogueLayout: Codable, Equatable {
     var pins: [String: Bool] = [:]
     var visibility: [String: Bool] = [:]
     private var bingeCatFolder: String?
+    // Source choices are local display preferences. They never widen Home's load window.
+    private var latestReleases: Set<String>?
+    var releaseSources: Set<String> {
+        get { latestReleases ?? [] }
+        set { latestReleases = newValue.isEmpty ? nil : newValue }
+    }
+    var resetKeepingReleaseSources: Self {
+        var reset = Self()
+        reset.releaseSources = releaseSources
+        return reset
+    }
     // Absent in earlier layouts. Returning to defaults leaves the original document unchanged.
     private var homeWatching: HomeWatchOptions?
     var watching: HomeWatchOptions {
@@ -206,6 +217,8 @@ struct HomeCatalogueLayout: Codable, Equatable {
               folders.allSatisfy({ $0.id.hasPrefix("f.") && UUID(uuidString: String($0.id.dropFirst(2))) != nil
                   && Self.cleanTitle($0.title) == $0.title }),
               bingeCatFolder.map(folderIDs.contains) ?? true,
+              releaseSources.count <= Self.maxEntries,
+              releaseSources.allSatisfy({ $0.hasPrefix("r.") && validID($0) }),
               [order.count, members.count, pins.count, visibility.count].allSatisfy({ $0 <= Self.maxEntries }),
               genres.count <= Self.maxEntries, genres.allSatisfy({ id, genre in
                   id.hasPrefix("r.") && validID(id) && genre.source.hasPrefix("r.") && validID(genre.source)

@@ -10,6 +10,7 @@ import { catalogLayout } from "./catalogLayout";
 import { bindPosterOwner } from "../lib/posterOwner";
 import { openHomeChoices } from "../lib/homeChoices";
 import { bindHomeWatch } from "./homeWatch";
+import { bindHomeReleases } from "./homeReleases";
 import { isBingeCat } from "../lib/homeLayout";
 import { dashboardShell } from "./catalogDashboard";
 import { personaliseBoard } from "./homePersonalisation";
@@ -69,7 +70,7 @@ export function renderBoardShell(host: HTMLElement, addons: Addon[]) {
     <button class="board-unhide" id="home-taste" type="button" hidden>Use my history and Library for Top Picks</button>
     <button class="board-unhide" id="home-restore-picks" type="button" hidden>Restore dismissed picks</button>
     <button id="rail-unhide" class="board-unhide" data-action="show-hidden"${hidden ? "" : " hidden"}>Show ${hidden} hidden row${hidden === 1 ? "" : "s"}</button></div>`;
-  host.innerHTML = `<div class="board">${tools}${layout?.editable ? dashboardShell() : ""}<section class="featured" id="featured" aria-label="Featured" hidden></section>${order.bound ? '<div id="home-viewing" hidden></div>' : ""}${topPicksPlaceholder()}<div id="home-catalogs">${refs.length ? rails : emptyBoard()}</div></div>`;
+  host.innerHTML = `<div class="board">${tools}${layout?.editable ? dashboardShell() : ""}<section class="featured" id="featured" aria-label="Featured" hidden></section>${order.bound ? '<div id="home-viewing" hidden></div><section class="rail-section" id="home-releases" aria-labelledby="rail-releases" hidden></section>' : ""}${topPicksPlaceholder()}<div id="home-catalogs">${refs.length ? rails : emptyBoard()}</div></div>`;
   const board = host.querySelector?.<HTMLElement>(".board");
   if (board) bindPosterOwner(board, order.current);
   return { ...order, layout };
@@ -156,9 +157,11 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
   if (!readable()) { retire(); return; }
   const viewer = order.bound ? openHomeChoices() : null;
   const repaint = new Map<number, () => void>();
+  let releases: ReturnType<typeof bindHomeReleases>;
   const watch = bindHomeWatch(viewer, readable, viewingRails, () => {
     repaint.forEach(refresh => refresh());
     board.refreshWatch();
+    releases?.refresh();
     layout?.refreshPreview();
   });
   const board = personaliseBoard(metadata, refs, readable, posterCard, pool => mountFeatured(pool, readable, () => order.bound),
@@ -188,9 +191,11 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
         void fill(refs[i], i);
       }
     }
-  }, retire, watch.reset);
+  }, retire, watch.reset, () => releases?.refresh());
+  if (layout && viewer) releases = bindHomeReleases(viewer, layout.releaseRows, posterCard, watch);
   releaseBoard = () => {
     readers.forEach(reader => reader.abort());
+    releases?.dispose();
     watch.dispose();
     layout?.dispose();
     board.dispose();
@@ -258,6 +263,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
             shown.push(items[index]);
           }
           body.appendChild(card);
+          releases?.track(card, items[index]);
         });
         painted = true;
         if (focused) firstVisible?.focus();
@@ -283,6 +289,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
         (lastVisible ?? document.getElementById("edit-catalogs"))?.focus();
       }
       visibility();
+      releases?.rendered(i);
     }
     await advance();
   }

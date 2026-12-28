@@ -23,7 +23,7 @@ object PlayerHandoff {
      * remote URL).
      */
     fun canRouteExternally(playable: Playable): Boolean {
-        if (playable.isTorrent || playable.isTrailer) return false
+        if (playable.privateSession != null || playable.isTorrent || playable.isTrailer) return false
         val url = playable.url
         val isRemote = url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
         val isLoopback = url.contains("127.0.0.1") || url.contains("://localhost")
@@ -32,6 +32,7 @@ object PlayerHandoff {
 
     /** Share the current stream link through the system share sheet (title as subject, URL as the text). */
     fun shareStream(context: Context, playable: Playable) {
+        if (playable.privateSession != null) return
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, playable.title)
@@ -47,6 +48,7 @@ object PlayerHandoff {
      * or User-Agent still plays. Mirrors Apple's deep-link hand-off, in Android's Intent idiom.
      */
     fun openInExternalPlayer(context: Context, playable: Playable, subtitle: HandoffSubtitle? = null) {
+        if (playable.privateSession != null) return
         launch(context, Intent.createChooser(externalPlayerIntent(playable, positionMs = 0L, subtitle), "Open in another player"),
             "No external player is installed")
     }
@@ -65,6 +67,7 @@ object PlayerHandoff {
         subtitle: HandoffSubtitle? = null,
         launch: (Intent) -> Unit,
     ) {
+        if (playable.privateSession != null) return
         val chooser = Intent.createChooser(externalPlayerIntent(playable, positionMs, subtitle), "Open in another player")
         runCatching { launch(chooser) }
             .onFailure { Toast.makeText(context.applicationContext, "No external player is installed", Toast.LENGTH_SHORT).show() }

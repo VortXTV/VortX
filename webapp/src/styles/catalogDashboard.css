@@ -245,3 +245,14 @@
 .home-watched:not(:focus):not(:hover) .poster-art {
   opacity: 0.45;
 }
+
+#release-sources {
+  margin-block: var(--space-sm);
+}
+.release-day {
+  display: block;
+  margin-block-start: 0.2rem;
+  color: var(--text);
+  font-size: 0.85rem;
+  font-weight: 600;
+}

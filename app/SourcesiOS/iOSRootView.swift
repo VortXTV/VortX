@@ -1415,6 +1415,7 @@ struct iOSHomeView: View {
     /// Debounces the focus -> hero feature: focus churns rapidly as the rails enrich, so we wait for ~300ms
     /// of focus stability before cross-fading the billboard (otherwise the hero flickers every 0.3-0.5s).
     @State private var macFocusDebounceTask: Task<Void, Never>?
+    @State private var macReleaseIDs: [String] = []
     #endif
 
     /// All Home rail items in display order (Continue Watching first, then catalog rows), as
@@ -1577,6 +1578,9 @@ struct iOSHomeView: View {
             case .becauseYouWatched:
                 if let rail = suggestions.watched { add(rail.title, rail.items) }
             case .addonCatalogs:
+                if !profiles.needsPicker, !macReleaseIDs.isEmpty {
+                    rails.append((HomeReleaseKeyboard.rail, macReleaseIDs))
+                }
                 if !profiles.needsPicker {
                     rails += cataloguePresentation.keyboardRails(expanded: homeLayout.window.expanded,
                         genreIDs: macGenreIDs) { row in
@@ -1895,6 +1899,11 @@ struct iOSHomeView: View {
             .onMoveCommand {
                 SourceFocus.shared.directionMoved()
                 advanceMacFocus($0)
+            }
+            .environment(\.homeReleaseFocus, $macFocus)
+            .onPreferenceChange(HomeReleaseKeyboard.self) { ids in
+                macReleaseIDs = ids
+                if isActive { restoreWatchingFocus() }
             }
             .onPreferenceChange(HomeGenreKeyboard.self) { ids in
                 macGenreIDs = ids
@@ -2592,7 +2601,13 @@ struct iOSHomeView: View {
 
     @ViewBuilder
     private func addonCatalogHomeRails(_ watchHistory: HomeWatchHistory) -> some View {
-        HomeCatalogueRows(presentation: cataloguePresentation, isActive: isActive) { row in
+        HomeCatalogueRows(presentation: cataloguePresentation, isActive: isActive, watchHistory: watchHistory,
+                          watchRequest: homeWatchSnapshot?.request, onRelease: { route in
+            continueWatchingRequestID = nil
+            resumeHoardTask?.cancel()
+            resumeHoardTask = nil
+            homeSurpriseRoute = route
+        }) { row in
             let history = LiveTypes.contains(row.type) ? HomeWatchHistory() : watchHistory
             let cards = history.visible(row.items)
             if !cards.isEmpty {

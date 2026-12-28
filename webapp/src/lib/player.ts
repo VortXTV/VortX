@@ -7,6 +7,7 @@ import { clearAnimationManifest, clearFrameRendition } from "./animationScale";
 import type { ErrorData } from "hls.js";
 import { el } from "./dom";
 import { cwPosition, recordProgress, captureProgressAdmission } from "./store";
+import { activeProfile } from "./profiles";
 import { editingKey, playerShortcuts } from "./playerSeek";
 import { getSettings, type SubtitlesMode } from "./settings";
 import { subtitleInstallation, type SubtitleTrack } from "./addon";
@@ -74,6 +75,8 @@ export type SourceOutcome = { kind: "played"; width?: number; height?: number } 
  *  failure), the intro/outro skip segments, and a next-episode hook. All optional so `play(url, title)`
  *  still works for simple callers. */
 export interface PlayOptions {
+  /** One local film or episode. All replacement sources inherit this decision. */
+  privatePlayback?: boolean;
   /** Omitted for ordinary playback. Only an explicit protected selection can carry a host permit. */
   protection?: BrowserPlaybackApproval | null;
   item?: CWItem;
@@ -128,7 +131,7 @@ export interface PlayOptions {
   /** Optional display facts for the current source, requested only by the settings sheet. */
   sourcePresentation?: (url: string) => SourceRowFacts | null;
   /** Reopen the current title's source list without trying another stream. */
-  onShowSources?: () => boolean;
+  onShowSources?: (position?: number) => boolean;
   browse?: PlayerBrowse;
   /** Detail supplies a pre-filtered chain and the owner of this one selection. */
   continuity?: {
@@ -284,12 +287,43 @@ let sourceGen = 0;
 let initialSkipSource = 0;
 let receiveTiming: ((timing: SkipTimeline) => void) | null = null;
 
+// Recheck new addresses returned during repair as well as those present at launch.
+function privateDirect(url: string, options: PlayOptions): boolean {
+  return /^https?:\/\//i.test(url) && !/\.(?:torrent|nzb)(?:[?#]|$)/i.test(url) &&
+    options.sourceFacts?.get(url)?.p2p !== true;
+}
+
+// A direct caller need not have Detail's continuity guard.
+function capturePrivateViewer(): () => boolean {
+  const admitted = captureProgressAdmission();
+  const { id, nativeBinding, badgeAccount } = activeProfile();
+  return () => {
+    if (!admitted()) return false;
+    const viewer = activeProfile();
+    return !viewer.kids && !viewer.restricted && viewer.id === id &&
+      viewer.nativeBinding === nativeBinding && viewer.badgeAccount === badgeAccount;
+  };
+}
+
 /** Open the player overlay and play `url`. `title` is shown as thin chrome over the transport. `opts` adds
  *  Continue Watching, subtitles, a source-fallback chain (D6 auto-advance on undecodable audio), skip
  *  segments, and a next-episode hook (D7 full player chrome). */
 export async function play(url: string, title: string, opts: PlayOptions = {}): Promise<void> {
   const host = el(PLAYER_HOST_ID);
   if (!host) return;
+  const privateAdmission = opts.privatePlayback ? capturePrivateViewer() : undefined;
+  if (privateAdmission) {
+    if (opts.live || opts.protection !== undefined || !opts.item || !["movie", "series"].includes(opts.item.type) ||
+        !privateDirect(url, opts) || !privateAdmission() || (opts.continuity && !opts.continuity.current())) return;
+    // Snapshot the choice before mounting anything. A caller, a saved profile or a
+    // later fallback cannot re-enable a writer or hand off to a different episode.
+    opts = {
+      ...opts, privatePlayback: true, fallbacks: opts.fallbacks?.filter(address => privateDirect(address, opts)),
+      browse: undefined, preloadedRow: undefined, onSourceOutcome: undefined,
+      onNextEpisode: undefined, onPrepareNextEpisode: undefined, onPreloadNextEpisode: undefined,
+      receiverEligible: undefined, momentSource: undefined, seriesSubtitleCurrent: undefined,
+    };
+  }
   // Keep the original launcher through fallback sources and automatic episode changes.
   if (host.classList.contains("hidden")) {
     const active = document.activeElement;
@@ -308,7 +342,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   beginSessionMemory(opts.item);
   manualAudio = null;
   subAbort = new AbortController();
-  subtitleTiming = newSubtitleTimingSession(myToken, opts.item);
+  subtitleTiming = newSubtitleTimingSession(myToken, opts.privatePlayback ? undefined : opts.item);
   host.classList.remove("hidden");
   host.setAttribute("aria-hidden", "false");
   host.innerHTML = "";
@@ -318,7 +352,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   // is just this single url.
   sessionTitle = title;
   sessionOptions = opts;
-  sessionProgressAdmission = captureProgressAdmission();
+  sessionProgressAdmission = privateAdmission ?? captureProgressAdmission();
   const start = opts.startSeconds;
   sessionStartSeconds = start !== undefined && Number.isFinite(start) && start >= 0 ? start : null;
   sessionFallbacks = opts.fallbacks && opts.fallbacks.length ? opts.fallbacks.slice() : [url];
@@ -346,6 +380,11 @@ function beginSource(host: HTMLElement, myToken: number, guard: PlayOptions["con
   // takeover) is honored on every mobile engine - a prerequisite for our own chrome to be visible at all.
   v.setAttribute("playsinline", "");
   v.setAttribute("webkit-playsinline", "");
+  if (sessionOptions.privatePlayback) {
+    v.disableRemotePlayback = true;
+    v.setAttribute("x-webkit-airplay", "deny");
+    v.disablePictureInPicture = true;
+  }
   // Do NOT force crossOrigin="anonymous" on the media element: it puts every media fetch in CORS mode, so a
   // debrid/CDN host (or a signed 302 redirect) that omits Access-Control-Allow-Origin FAILS to load - a
   // prime cause of "doesn't play on mobile" (mobile enforces this on redirected media more strictly). It was
@@ -358,6 +397,17 @@ function beginSource(host: HTMLElement, myToken: number, guard: PlayOptions["con
   const isCurrentSource = () => myToken === playToken && myGen === sourceGen &&
     el(PLAYER_HOST_ID) === host && host.querySelector("video") === v;
   const ownsPlay = () => isCurrentSource() && sessionProgressAdmission() && (!guard || guard.current());
+  if (sessionOptions.privatePlayback && subAbort) {
+    const retire = () => { if (isCurrentSource()) close(); };
+    const verify = () => { if (!ownsPlay()) retire(); };
+    const events = ["vortx:profile-changed", "vortx:addons-changed", "storage"];
+    for (const event of events) window.addEventListener(event, verify);
+    window.addEventListener("pagehide", retire);
+    subAbort.signal.addEventListener("abort", () => {
+      for (const event of events) window.removeEventListener(event, verify);
+      window.removeEventListener("pagehide", retire);
+    }, { once: true });
+  }
   return { host, vid: v, isCurrentSource, ownsPlay, prepared: !!prepared };
 }
 
@@ -696,6 +746,7 @@ async function mountAndLoad(
         !opts.live && !vid.srcObject && opts.replayEligible?.(url) !== false && (hls ? hls.media === vid && hls.url === url && hls.latestLevelDetails?.live === false :
           vid.src === url && (!vid.currentSrc || vid.currentSrc === url)),
     } : undefined,
+    privatePlayback: opts.privatePlayback,
     canPreviewFrame: capture && file ? clearPicture : undefined,
     canSaveFrame: capture ? () => {
       if (playlist) return !!clearStream && clearStream === hls && !!attachedPicture && vid.src === attachedPicture &&
@@ -717,7 +768,10 @@ async function mountAndLoad(
     } : undefined,
     animationSource: animationRoute ? () => clearStream && clearStream === hls && !dismissLower &&
       playedHeight !== null && credited() && ownsPlay() ? clearStream : null : undefined,
-    onShowSources: opts.onShowSources ? () => ownsPlay() && !!opts.onShowSources?.() : undefined,
+    onShowSources: opts.onShowSources ? () => ownsPlay() && !!opts.onShowSources?.(
+      opts.privatePlayback && vid.readyState > 0 && !vid.seeking && Number.isFinite(vid.currentTime) &&
+        vid.currentTime >= 0 && vid.currentTime < vid.duration - START_END_MARGIN_SECONDS ? vid.currentTime : undefined,
+    ) : undefined,
     browse: browse ? { ...browse, play: video => advanceTo(() => browse.play(video)) } : undefined,
     address: url,
     sourcePresentation: () => ownsPlay() ? opts.sourcePresentation?.(url) ?? null : null,
@@ -853,12 +907,13 @@ async function mountAndLoad(
     vid.textTracks?.addEventListener?.("change", updateTiming);
   }
   if (opts.item) {
-    controller.finishOnClose = wireProgress(vid, opts.item, ownsPlay,
+    wireResume(vid, opts.item, ownsPlay, source.prepared);
+    if (!opts.privatePlayback) controller.finishOnClose = wireProgress(vid, opts.item, ownsPlay,
       () => credited() && (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))),
       () => {
         refreshTiming?.(true);
         return vid.currentTime < protectedUntil;
-      }, source.prepared);
+      });
   }
   wireKeyboard(host, vid, selectSubtitle, ownsPlay, nextEpisode);
   wireMobileAudio(vid, ownsPlay);
@@ -1077,6 +1132,11 @@ async function mountAndLoad(
       });
   }
 
+  // Mounting controls can synchronously change the viewer or start a different play.
+  if (opts.privatePlayback && !ownsPlay()) {
+    if (isCurrentSource()) close();
+    return;
+  }
   // Never hand an unapproved stream to a key system or a fallback route.
   if (protectedPlay) {
     if (automaticRetry || sessionIndex !== 0) return refuse("denied");
@@ -1324,7 +1384,8 @@ function wireUsenetRecovery(host: HTMLElement, video: HTMLVideoElement, owns: ()
     try {
       const target = await recovery.next(floor, signal, mounted);
       if (!mounted()) return;
-      if (!target || !allowed() || sessionFallbacks.includes(target)) return choose();
+      if (!target || !allowed() || sessionFallbacks.includes(target) ||
+          (sessionOptions.privatePlayback && !privateDirect(target, sessionOptions))) return choose();
       finished = true;
       requiredHeight = Math.max(requiredHeight ?? 1, playedHeight ?? 1);
       requiredFloor = floor;
@@ -1679,10 +1740,8 @@ function startAtLinkTime(video: HTMLVideoElement, token: number): boolean {
   return true;
 }
 
-/** Record Continue Watching progress for `item` while it plays, and resume from the saved position.
- *  Save at most every 5s. A credits sample can finish on Back or confirmed end, never on truncation. */
-function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boolean,
-  canRecord: () => boolean = () => true, storyAhead: () => boolean = () => false, prepared = false): () => void {
+/** A private session may read an existing resume point without installing a single writer. */
+function wireResume(video: HTMLVideoElement, item: CWItem, admitted: () => boolean, prepared: boolean): void {
   const token = playToken;
   const requiredResume = !!sessionOptions.continuity && (sessionIndex > 0 || sessionOptions.continuity.requiredStart !== undefined);
   const resume = () => {
@@ -1694,6 +1753,11 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
   };
   if (prepared && video.readyState >= 1) resume();
   else video.addEventListener("loadedmetadata", resume, { once: true });
+}
+
+/** Save at most every 5s. A credits sample can finish on Back or confirmed end, never on truncation. */
+function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boolean,
+  canRecord: () => boolean = () => true, storyAhead: () => boolean = () => false): () => void {
   let last = 0;
   let offered = false;
   let completed = false;
@@ -2525,10 +2589,10 @@ function runTimingEffect(session: SubtitleTimingSession, effect: TimingEffect): 
       controller?.timingNotice(effect.text);
       return session;
     case "save":
-      saveTiming(timingKey(session.resumeId, effect.subtitleKey), effect.record);
+      if (session.resumeId) saveTiming(timingKey(session.resumeId, effect.subtitleKey), effect.record);
       return session;
     case "forget":
-      saveTiming(timingKey(session.resumeId, effect.subtitleKey), null);
+      if (session.resumeId) saveTiming(timingKey(session.resumeId, effect.subtitleKey), null);
       return session;
     default:
       return session;

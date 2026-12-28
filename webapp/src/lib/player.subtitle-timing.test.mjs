@@ -448,6 +448,35 @@ test("a saved timing restores on the next play of the same title, under a key th
   player.close();
 });
 
+test("private playback keeps hand timing out of a previous subtitle preset, including a source retry", async t => {
+  t.after(() => player.close());
+  const url = "https://subs.test/private/fr.srt";
+  serve(url, FILE_CUES);
+  const hints = () => ({ item: { id: "tt9999998", type: "movie", name: "Film" },
+    subtitles: Promise.resolve([{ id: "fr", lang: "fr", label: "FR", url }]) });
+  const current = () => state.controls.at(-1).video;
+  const loaded = () => waitFor(() => current().children[0]?.track.mode === "showing", "the fixture file shows");
+  const files = ["https://media.test/one.mp4", "https://media.test/two.mp4"];
+  await player.play(files[0], "Film", hints());
+  await loaded();
+  assert.equal(hooks.subtitleTimingAction({ type: "step", deltaSeconds: 0.5 }), true);
+  player.close();
+  const before = [...values];
+  await player.play(files[0], "Film", { ...hints(), privatePlayback: true, fallbacks: files });
+  await loaded();
+  assert.equal(hooks.subtitleTimingAction({ type: "step", deltaSeconds: 0.3 }), true);
+  const temporary = status();
+  current().dispatchEvent(new Event("error"));
+  await loaded();
+  assert.equal(status(), temporary);
+  assert.equal(hooks.subtitleTimingAction({ type: "backToAutomatic" }), true);
+  player.close();
+  assert.deepEqual([...values], before);
+  await player.play(files[0], "Film", hints());
+  await loaded();
+  assert.equal(status(), fill("ST_HAND", "+0.5"));
+});
+
 // A viewer's own subtitle file (design S6, task W6): it is added through the controls, shown at once, timed
 // like any app file, carried by the play session across a source fallback, and dropped when the title ends.
 

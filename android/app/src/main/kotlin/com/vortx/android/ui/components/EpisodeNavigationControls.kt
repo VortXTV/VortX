@@ -19,7 +19,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -35,6 +37,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.R
 import com.vortx.android.model.Episode
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.ratings.EpisodeScores
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -46,7 +49,8 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun rememberEpisodeVisit(path: Any, title: String, season: Int): EpisodeVisit {
     val viewer = ProfileStore.sharedOrNull()?.preparedPlaybackChanges?.collectAsStateWithLifecycle()?.value
-    val visit = remember(viewer, path, title, season) { EpisodeVisit(viewer, path, title, season) }
+    val ratings = remember(viewer, path, title) { mutableMapOf<Int, Map<Int, EpisodeScores>>() }
+    val visit = remember(viewer, path, title, season) { EpisodeVisit(viewer, path, title, season, ratings) }
     DisposableEffect(visit) { onDispose(visit::retire) }
     return visit
 }
@@ -75,18 +79,43 @@ internal fun EpisodeNavigationControls(
     onJump: (Episode) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (navigation.all.size <= 1) return
+    if (navigation.all.isEmpty()) return
+    SideEffect { visit.observeScores(navigation) }
     var finding by remember(visit) { mutableStateOf(false) }
+    var chartOpen by remember(visit) { mutableStateOf(false) }
+    val chartTrigger = remember(visit) { FocusRequester() }
+    val input = LocalInputModeManager.current
+    var restoreChartFocus by remember(visit) { mutableStateOf(false) }
+    LaunchedEffect(restoreChartFocus) {
+        if (restoreChartFocus) {
+            withFrameNanos { }
+            if (isCurrent()) {
+                try {
+                    chartTrigger.requestFocus()
+                } catch (_: IllegalStateException) {
+                    // The host may have recycled the lazy row while the window was closing.
+                }
+            }
+            restoreChartFocus = false
+        }
+    }
     LazyRow(
         modifier = modifier.fillMaxWidth(),
         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        item {
+        if (navigation.all.size > 1) item {
             val label = stringResource(R.string.episode_find)
             val open = { if (isCurrent()) finding = true }
             if (tv) TvFilterChip(label, false, open, leadingIcon = VortXIcons.search)
             else Chip(label, false, open, leadingIcon = VortXIcons.search)
+        }
+        item(key = "episode-chart") {
+            val label = stringResource(R.string.episode_chart)
+            val open = { if (isCurrent()) chartOpen = true }
+            val trigger = Modifier.focusRequester(chartTrigger)
+            if (tv) TvFilterChip(label, false, open, trigger, leadingIcon = VortXIcons.starFill)
+            else Chip(label, false, open, trigger.chartFocus(), leadingIcon = VortXIcons.starFill)
         }
         if (navigation.natural.size > 1) {
             for (choice in EpisodeOrder.entries) {
@@ -105,6 +134,19 @@ internal fun EpisodeNavigationControls(
         }
     }
     if (finding) EpisodeFinderDialog(navigation, tv, onJump = onJump, dismiss = { finding = false })
+    if (chartOpen) {
+        if (!isCurrent()) SideEffect { chartOpen = false }
+        else EpisodeSeasonChartDialog(navigation, visit, tv,
+            dismiss = {
+                chartOpen = false
+                restoreChartFocus = tv || input.inputMode == InputMode.Keyboard
+            },
+            onJump = { target ->
+                chartOpen = false
+                if (isCurrent()) onJump(target)
+            },
+        )
+    }
 }
 
 /** A separate window keeps typing, Back and remote navigation local to the finder. */

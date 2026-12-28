@@ -209,8 +209,9 @@ fun PosterRail(
     // of ids for a localized-metadata resolve (item 9), a cheap no-op for English / when the feature is off.
     val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
     val watch = LocalHomeWatch.current
-    LaunchedEffect(catalog.items) {
-        if (!catalog.readOnly) {
+    val releaseDay = LocalHomeReleaseDay.current
+    LaunchedEffect(catalog.items, releaseDay) {
+        if (releaseDay == null && !catalog.readOnly) {
             val ids = catalog.items.mapNotNull { if (it.serverTitleOnly) null else it.id }
             if (ids.isNotEmpty()) LocalizedMetadataStore.resolve(ids)
         }
@@ -262,15 +263,17 @@ fun PosterRail(
                     }
                     val menu = posterMenuFor(catalog)
                     val continueWatching = isHomeContinue(catalog.id)
-                    val movieFocus = rememberMovieFocus(item, inCatalog = !continueWatching && !catalog.readOnly)
+                    val movieFocus = rememberMovieFocus(item, inCatalog = releaseDay == null && !continueWatching && !catalog.readOnly)
                     PosterCard(
                         title = item.name,
                         subtitle = item.continueWatchingUnavailableMessage ?: cinemaCardFacts(item),
-                        onClick = { if (watch.canOpen(catalog)) { movieFocus?.open(); onItem(item) } },
+                        onClick = {
+                            if (watch.canOpen(catalog) && releaseDay?.accepts(item) != false) { movieFocus?.open(); onItem(item) }
+                        },
                         // Continue Watching items carry a watched fraction; the card draws its accent
                         // progress track for them (null on plain catalog items = no track).
                         progress = item.progress,
-                        watched = item.watched || watch?.board?.dimmed(catalog, item) == true,
+                        watched = item.watched || watch?.board?.dimmed(releaseDay?.source(item) ?: catalog, item) == true,
                         menuItem = item.takeIf { menu != PosterCardMenu.NONE },
                         menu = menu,
                         onDetails = if (menu == PosterCardMenu.CONTINUE_WATCHING) ({ onItem(item) }) else null,
@@ -279,7 +282,7 @@ fun PosterRail(
                         ) ({ onRemoveFromContinueWatching(item) }) else null,
                         onQuickView = onQuickView?.let { quickView -> { quickView(item) } },
                         art = {
-                            if (catalog.id == HOME_RECENT_ID) HomeHistoryArt(item)
+                            if (releaseDay != null || catalog.id == HOME_RECENT_ID) HomeHistoryArt(item)
                             else if (item.serverTitleOnly) DefaultPosterArt(item.name)
                             else if (continueWatching) CinemaLandscapeArt(item)
                             else PosterArt(item.poster, item.name, id = item.id, type = item.type.id,

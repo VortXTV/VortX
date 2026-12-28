@@ -216,6 +216,8 @@ data class MetaItem(
     @Transient internal val serverTitleOnly: Boolean = false,
     @Transient internal val providerNumbers: Set<Int> = emptySet(),
     @Transient internal val liveScheduleDisabled: Boolean = false,
+    /** Full release value from this catalogue preview only. Never infer a date from the display year. */
+    @Transient internal val previewRelease: String? = null,
 ) {
     /// The formatted "resume 1:03" affordance for a Continue Watching card, or null when there is
     /// nothing to resume (mirrors Apple `CoreCWItem.resumeSeconds` -> `resumeTimecode`).
@@ -911,8 +913,11 @@ data class Playable(
     @Transient val skipIdentity: com.vortx.android.skip.MountedSkipIdentity? = null,
     @Transient val torrentObservation: com.vortx.android.engine.LocalTorrentObservation? = null,
     @Transient val liveProgramme: com.vortx.android.iptv.LiveProgrammeAccess? = null,
+    /** Bound once before launch and retained across decoder changes. Never serialized or restored. */
+    @Transient val privateSession: com.vortx.android.player.PrivatePlaybackSession? = null,
 ) {
-    internal fun providerIsCurrent(): Boolean = runCatching { providerAdmission?.invoke() != false }.getOrDefault(false)
+    internal fun providerIsCurrent(): Boolean =
+        privateSession?.alive != false && runCatching { providerAdmission?.invoke() != false }.getOrDefault(false)
 
     override fun toString(): String =
         "Playable(url=${redactedTransportUrl(url)}, title=$title, viaStreamingServer=$viaStreamingServer, " +

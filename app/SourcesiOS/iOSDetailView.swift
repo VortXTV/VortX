@@ -793,6 +793,7 @@ struct iOSDetailView: View {
     /// IN-APP through the native libmpv player; there is no longer a YouTube web-embed presentation.
     private enum Presentation: Identifiable {
         case player(PlayerLaunch)
+        case privatePlayback(PrivatePlaybackSession)
         /// The trailer, played in the SAME native mpv player as a stream (`isTrailer: true`). The url is a
         /// direct (non-YouTube) trailer stream, a DEVICE-DIRECT yt stream (yt-direct; `audioSidecar` set
         /// when it is a video-only adaptive pick whose audio rides mpv's --audio-file sidecar), OR the
@@ -804,6 +805,7 @@ struct iOSDetailView: View {
         case trailerEmbed(youTubeID: String, title: String)
         var id: String {
             switch self {
+            case .privatePlayback(let session): "private-\(session.id)"
             case .player(let l): "player-\(l.id)"
             case .trailerPlayer(_, let t, _): "trailer-\(t)"
             case .trailerEmbed(let yt, _): "trailerEmbed-\(yt)"
@@ -1326,6 +1328,15 @@ struct iOSDetailView: View {
         }
         .episodePlayerCover(item: $presentation) { item in
             switch item {
+            case .privatePlayback(let session):
+                PlayerScreen(url: session.url, title: String(localized: "Private playback"), headers: session.headers,
+                             recordQualityText: session.sourceHint, initialEnginePreference: launchEnginePreference,
+                             privatePlayback: session, startedFromExplicitPick: true, onClose: {
+                    guard presentation?.id == item.id else { return }
+                    presentation = nil
+                })
+                .ignoresSafeArea()
+                .id(session.id)
             case .player(let launch):
                 PlayerScreen(
                     url: launch.url, title: launch.title, headers: launch.debridRef == nil ? launch.headers : nil, resumeSeconds: launch.resume,
@@ -3108,6 +3119,15 @@ struct iOSDetailView: View {
             playWithEngine: { stream, url, preference in
                 Task { await playStream(stream, url: url, enginePreference: preference) }
             },
+            playPrivately: { session in
+                guard presentation == nil, playbackQueueToken == nil, !preparing, liveChannelPage == nil,
+                      !LiveTypes.contains(effectiveType), initialTraktNextEpisodeOffer == nil,
+                      !WatchPartyLobby.shared.isPartyPage(watchPartyPage) else { return false }
+                cancelPendingQuickWatch()
+                downloadLaunchID = nil
+                presentation = .privatePlayback(session)
+                return true
+            },
             launchEnginePreference: launchEnginePreference,
             onLaunchEnginePreferenceChange: { launchEnginePreference = $0 },
             bestStream: sourceList.best,
@@ -4752,6 +4772,10 @@ struct iOSDetailView: View {
     /// TMDB ratings for the season on screen (episode number to rating), and its Top rated episodes.
     struct EpisodeRatings: Equatable { var title: String? = nil; var season: Int? = nil; var byEpisode: [Int: EpisodeScores] = [:]; var top: Set<Int> = [] }
     @State private var episodeRatings = EpisodeRatings()
+    @State private var chartScores = EpisodeChart.Scores()
+    @State private var chartJump: EpisodeChartJump?
+    @FocusState private var chartFocus: String?
+    @AccessibilityFocusState private var chartAccessibilityFocus: String?
     @State private var episodeNavigation = EpisodeNavigator()
     @State private var episodeNavigationLifetime = UUID()
     @State private var episodeRailInitialPosition = EpisodeRailInitialPositionPolicy()
@@ -4786,9 +4810,60 @@ struct iOSDetailView: View {
         }
     }
 
+    private func jumpToChartEpisode(_ jump: EpisodeChartJump) {
+        let target = jump.target
+        guard !selectingEpisodes, !episodeSectionSuspended, meta?.id == target.title,
+              jump.isCurrent(core: core, profiles: profiles, offer: initialTraktNextEpisodeOffer) else { return }
+        didApplySeason = true
+        episodeRailInitialPosition.userInteracted(scope: episodeRailScope, season: target.season)
+        if episodeNavigation.filtered { episodeNavigation.search("") }
+        season = target.season
+        chartJump = jump
+    }
+
+    private func positionChartEpisode(pageProxy: ScrollViewProxy, railProxy: ScrollViewProxy? = nil) async {
+        guard let jump = chartJump else { return }
+        let target = jump.target
+        defer { if chartJump?.id == jump.id { chartJump = nil } }
+        func current() -> Bool {
+            !Task.isCancelled && chartJump?.id == jump.id && season == target.season &&
+                meta?.id == target.title && !selectingEpisodes && !episodeSectionSuspended &&
+                jump.isCurrent(core: core, profiles: profiles, offer: initialTraktNextEpisodeOffer)
+        }
+        // Let the season and any previous search retire before addressing the new lazy grid or rail.
+        await Task.yield()
+        guard current() else { return }
+        if let railProxy {
+            pageProxy.scrollTo(Self.episodesTopAnchor, anchor: .top)
+            railProxy.scrollTo(target.videoID, anchor: .leading)
+        } else {
+            pageProxy.scrollTo(target.videoID, anchor: .center)
+        }
+        await Task.yield()
+        guard current() else { return }
+        chartFocus = target.videoID
+        chartAccessibilityFocus = target.videoID
+        // Keep the selected card ring visible for touch users while the grid settles.
+        try? await Task.sleep(for: .seconds(2))
+    }
+
+    @ViewBuilder private func chartHighlight(_ videoID: String) -> some View {
+        if chartJump?.target.videoID == videoID {
+            RoundedRectangle(cornerRadius: Theme.Radius.card)
+                .strokeBorder(Theme.Palette.accent, lineWidth: 3)
+                .allowsHitTesting(false).accessibilityHidden(true)
+        }
+    }
+
     private func episodeHeader(_ videos: [CoreVideo], count: Int) -> some View {
         let heading = iOSRailHeader(eyebrow: "\(count) episode\(count == 1 ? "" : "s")", title: "Episodes")
         let actions = Group {
+            if let meta, meta.type == "series", meta.behaviorHints?.hasScheduledVideos != true, !selectingEpisodes {
+                EpisodeChartControl(title: meta.id, viewer: episodeRailScope, videos: videos,
+                                    watched: { episodeRailHistoryReady ? localWatchedSet : nil },
+                                    scores: chartScores, offer: initialTraktNextEpisodeOffer,
+                                    begin: { cancelPendingQuickWatch() }, jump: jumpToChartEpisode)
+            }
             Button(action: selectRandomEpisode) {
                 Label("Random episode", systemImage: "shuffle")
             }
@@ -4929,6 +5004,7 @@ struct iOSDetailView: View {
                     Text("No matching episodes").foregroundStyle(Theme.Palette.textSecondary)
                 } else if wideDetailLayout {
                     AnyView(episodeGrid(visibleEpisodes, watched: watched, viewportWidth: viewportWidth, facts: cardFacts))
+                        .task(id: chartJump?.id) { await positionChartEpisode(pageProxy: pageProxy) }
                         // The grid's counterpart of the rail's opening scroll: the page opens on the episode the
                         // viewer is on (Naruto opened on episode 1 on Mac). Same one-shot claim per season, so a
                         // late history update never moves the page again; episode 1 keeps the hero in view.
@@ -4962,6 +5038,9 @@ struct iOSDetailView: View {
                                     ForEach(visibleEpisodes, id: \.id) { v in
                                         episodeRow(v, isWatched: watched.contains(v.id), progress: episodeProgress(v),
                                                    cardWidth: cardWidth, facts: cardFacts)
+                                            .focused($chartFocus, equals: v.id)
+                                            .accessibilityFocused($chartAccessibilityFocus, equals: v.id)
+                                            .overlay { chartHighlight(v.id) }
                                             .overlay(alignment: .bottomTrailing) {
                                                 episodeActionsOverlay(v, isWatched: watched.contains(v.id))
                                             }
@@ -5010,6 +5089,9 @@ struct iOSDetailView: View {
                                 }
                             }
                         }
+                        .task(id: chartJump?.id) {
+                            await positionChartEpisode(pageProxy: pageProxy, railProxy: railProxy)
+                        }
                         .task(id: focusRequest) {
                             // Allow the lazy rail to lay out before its initial scroll. Cancellation and
                             // the one-shot policy prevent a late history update from stealing the position.
@@ -5041,8 +5123,12 @@ struct iOSDetailView: View {
             .task(id: "\(meta?.id ?? "")#\(season)") {
                 guard let id = meta?.id else { return }
                 let shown = season
+                let scope = EpisodeChart.Scope(title: id, viewer: episodeRailScope)
                 let scores = await TMDBClient.seasonEpisodeScores(metaID: id, season: shown)
                 guard !Task.isCancelled, meta?.id == id, season == shown else { return }
+                if scope == EpisodeChart.Scope(title: id, viewer: episodeRailScope) {
+                    chartScores.record(scores, season: shown, scope: scope)
+                }
                 episodeRatings = EpisodeRatings(title: id, season: shown, byEpisode: scores,
                                                 top: TMDBClient.topRatedEpisodes(scores.compactMapValues(\.headline)))
             }
@@ -5069,6 +5155,8 @@ struct iOSDetailView: View {
             .onDisappear { manualWatchedAction.cancel(); retireEpisodeNavigation() }
             .onValueChange(of: episodeRailScope) { _ in
                 manualWatchedAction.cancel()
+                chartScores = .init()
+                chartJump = nil
                 retireEpisodeNavigation()
                 didApplySeason = false
                 applyEpisodeSeason(seasons)
@@ -5113,6 +5201,9 @@ struct iOSDetailView: View {
             ForEach(episodes, id: \.id) { v in
                 episodeRow(v, isWatched: watched.contains(v.id), progress: episodeProgress(v),
                            cardWidth: grid.cardWidth, facts: facts)
+                    .focused($chartFocus, equals: v.id)
+                    .accessibilityFocused($chartAccessibilityFocus, equals: v.id)
+                    .overlay { chartHighlight(v.id) }
                     .overlay(alignment: .bottomTrailing) {
                         episodeActionsOverlay(v, isWatched: watched.contains(v.id))
                     }
@@ -6176,9 +6267,11 @@ struct iOSEpisodeStreams: View {
     /// (see the note on `presentation`); reuses the movie view's `PlayerLaunch` / `TrailerLaunch` payloads.
     enum Presentation: Identifiable {
         case player(iOSDetailView.PlayerLaunch)
+        case privatePlayback(PrivatePlaybackSession)
         case trailer(iOSDetailView.TrailerLaunch)
         var id: String {
             switch self {
+            case .privatePlayback(let session): "private-\(session.id)"
             case .player(let l): "player-\(l.id)"
             case .trailer(let t): "trailer-\(t.id)"
             }
@@ -6194,6 +6287,7 @@ struct iOSEpisodeStreams: View {
     @State private var downloadLaunchID: UUID?
     @State private var playbackReturnReceipt = EpisodeReturnReceiptState<UUID, PlaybackMeta>()
     @State private var handingOffToSources = false
+    @State private var returningFromPrivatePlayback = false
     @Environment(\.manualEpisodeSourceID) private var manualEpisodeSourceID
     @State private var requestedManualSources = false
     @State private var playbackReturnTarget: PlaybackNavigationOwner?
@@ -6420,12 +6514,15 @@ struct iOSEpisodeStreams: View {
         // lands on the CURRENT episode and Watch-Now plays it, not the launch episode.
         .onValueChange(of: presentation?.id) { _ in
             if case .player(let launch) = presentation {
+                returningFromPrivatePlayback = false
                 beginPlaybackReturn(launch)
             } else if presentation == nil {
                 if let requestID = playbackReturnReceipt.activeRequestID {
                     _ = playbackReturnReceipt.close(requestID: requestID)
                 }
-                if handingOffToSources {
+                if returningFromPrivatePlayback {
+                    returningFromPrivatePlayback = false
+                } else if handingOffToSources {
                     handingOffToSources = false
                 } else {
                     reanchorToEngineEpisode()
@@ -6454,6 +6551,15 @@ struct iOSEpisodeStreams: View {
         }
         .episodePlayerCover(item: $presentation, willChooseSources: { handingOffToSources = true }) { item in
             switch item {
+            case .privatePlayback(let session):
+                PlayerScreen(url: session.url, title: String(localized: "Private playback"), headers: session.headers,
+                             recordQualityText: session.sourceHint, initialEnginePreference: launchEnginePreference,
+                             privatePlayback: session, startedFromExplicitPick: true, onClose: {
+                    guard presentation?.id == item.id else { return }
+                    presentation = nil
+                })
+                .ignoresSafeArea()
+                .id(session.id)
             case .player(let launch):
                 PlayerScreen(
                     url: launch.url, title: launch.title, headers: launch.debridRef == nil ? launch.headers : nil, resumeSeconds: launch.resume,
@@ -6924,6 +7030,17 @@ struct iOSEpisodeStreams: View {
             },
             playWithEngine: { stream, url, preference in
                 Task { await play(stream, url: url, enginePreference: preference) }
+            },
+            playPrivately: { session in
+                guard presentation == nil, playbackQueueToken == nil, !preparing,
+                      initialTraktNextEpisodeOffer == nil,
+                      !WatchPartyLobby.shared.isPartyPage(watchPartyPage) else { return false }
+                cancelPendingAutoPick()
+                didAutoPick = true
+                downloadLaunchID = nil
+                returningFromPrivatePlayback = true
+                presentation = .privatePlayback(session)
+                return true
             },
             allowsExternalHandoff: initialTraktNextEpisodeOffer == nil,
             launchEnginePreference: launchEnginePreference,
@@ -8424,6 +8541,7 @@ struct iOSSourceList: View {
     /// Explicit one-launch engine route from a source-row context menu. Optional for compatibility with
     /// narrow callers; normal taps continue through `play` and inherit the visible session picker.
     var playWithEngine: ((CoreStream, URL, PlayerEngineRouter.Override) -> Void)? = nil
+    var playPrivately: (@MainActor (PrivatePlaybackSession) -> Bool)? = nil
     /// An external player cannot retain a native-only episode-offer receipt. Ordinary
     /// source routes keep their existing handoff; offered episodes use guarded in-app play.
     var allowsExternalHandoff = true
@@ -8543,6 +8661,7 @@ struct iOSSourceList: View {
     @State private var qualityTier: String? = nil       // second-level quality sheet (a resolution tier)
     @State private var sortMode: SourceSort = .addon     // how the rows within each add-on are ordered
     @State private var sourceHandoff = SourcePlayerChoicePolicy.Handoff()
+    @State private var privateOffer: PrivatePlaybackOffer?
     @State private var externalPlayerTargets: [ExternalPlayer.Target] = []
     @State private var externalPlayerErrorMessage = ""
     @State private var showExternalPlayerError = false
@@ -8710,7 +8829,7 @@ struct iOSSourceList: View {
         if isSuspended {
             return AnyView(Color.clear.frame(height: 1))
         }
-        return AnyView(sourceListBody)
+        return AnyView(sourceListBody.privatePlaybackPrompt($privateOffer))
     }
 
     /// "Re-find sources" control: re-query the add-ons fresh so expired sources are replaced. Rendered by
@@ -9455,6 +9574,16 @@ struct iOSSourceList: View {
                 playSourceRow(stream, url, origin: origin, preference: .avfoundation)
             }
         }
+        if let playPrivately, !stream.isYouTubeTrailer {
+            Button {
+                let route = handoffRoute
+                let current = sourceHandoff.activate {
+                    guard handoffRouteIsCurrent(route), let libraryModel else { return false }
+                    return SourceOrigin.current(for: stream, clicked: origin, groups: libraryModel.groups) != nil
+                }
+                privateOffer = PrivatePlaybackOffer(stream: stream, url: url, sourceCurrent: current, present: playPrivately)
+            } label: { Label("Play privately", systemImage: "eye.slash") }
+        }
         if allowsExternalHandoff, SourcePlayerChoicePolicy.canHandOffExternally(
             url: url,
             isTorrent: stream.isTorrent,
@@ -9561,6 +9690,7 @@ extension iOSSourceList: @MainActor Equatable {
             && lhs.showsPrimaryPlayButton == rhs.showsPrimaryPlayButton
             && lhs.retryServerSelection == rhs.retryServerSelection
             && lhs.allowsExternalHandoff == rhs.allowsExternalHandoff
+            && (lhs.playPrivately != nil) == (rhs.playPrivately != nil)
             && lhs.progressStreamID == rhs.progressStreamID
             && lhs.continuity == rhs.continuity
             && lhs.pinContext == rhs.pinContext

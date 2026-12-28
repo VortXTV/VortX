@@ -270,3 +270,28 @@ test("a TV search clears before leaving Detail and a held OK cannot open the new
     assert.deepEqual(state.calls, ["navigate:home"]);
   } finally { delete globalThis.window.webOS; }
 });
+
+test("controller Back closes the season chart before clearing episode search or leaving Detail", () => {
+  reset({ route: "detail" });
+  const detail = document.getElementById("detail-host");
+  detail.classList.add("active");
+  detail.innerHTML = '<button data-action="season-chart" aria-expanded="true">Episodes</button><button class="episode-clear">Clear</button>';
+  const actions = [];
+  detail.addEventListener("click", event => actions.push(event.target.textContent));
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.deepEqual(actions, ["Episodes"]);
+  assert.deepEqual(state.calls, []);
+});
+
+test("controller Back above the season chart dismisses the trailer first", () => {
+  reset({ route: "detail" });
+  const detail = document.getElementById("detail-host");
+  detail.classList.add("active");
+  detail.innerHTML = '<button data-action="season-chart" aria-expanded="true">Episodes</button>' +
+    '<div class="trailer-overlay"><button data-action="close-trailer">Close</button></div>';
+  const actions = [];
+  detail.addEventListener("click", event => actions.push(event.target.textContent));
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.deepEqual(actions, ["Close"]);
+  assert.deepEqual(state.calls, []);
+});

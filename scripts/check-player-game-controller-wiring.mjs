@@ -95,11 +95,13 @@ check(phoneStart.includes('gameController.onAction = { handleControllerAction($0
   'iOS and Mac: presses reach the player while it is shown');
 const phoneStop = declaration(phone, 'private func stopGameController() {');
 check(phoneStop.includes('gameController.stop()') && phoneStop.includes('gameController.onAction = nil'), 'iOS and Mac: stopping lets go');
-const phoneAppear = phone.indexOf('refreshAutoSkipSettings()\n            #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER\n            googleCast.attach()');
-check(phoneAppear > 0 && phone.indexOf('startGameController()', phoneAppear) - phoneAppear < 400,
+const phoneAppear = phone.indexOf('refreshAutoSkipSettings()\n            #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER\n            if privatePlayback == nil { googleCast.attach() }');
+const phoneStartOffset = phone.indexOf('startGameController()', phoneAppear) - phoneAppear;
+check(phoneAppear > 0 && phoneStartOffset > 0 && phoneStartOffset < 400,
   'iOS and Mac: the controller starts with the player');
-const phoneDisappear = phone.indexOf('googleCast.detach()');
-check(phoneDisappear > 0 && phone.indexOf('stopGameController()', phoneDisappear) - phoneDisappear < 200,
+const phoneDisappear = phone.indexOf('if privatePlayback == nil { googleCast.detach() }');
+const phoneStopOffset = phone.indexOf('stopGameController()', phoneDisappear) - phoneDisappear;
+check(phoneDisappear > 0 && phoneStopOffset > 0 && phoneStopOffset < 200,
   'iOS and Mac: the controller stops with the player');
 const phoneAction = declaration(phone, 'private func handleControllerAction(_ event: ControllerInputEvent) {');
 check(phoneAction.includes('guard keyboardPresentationAvailable'), 'iOS and Mac: nothing acts over a sheet or after leaving');

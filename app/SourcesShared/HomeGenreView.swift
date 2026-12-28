@@ -234,11 +234,21 @@ private struct HomeGenrePage: View {
                 .padding(.horizontal, Theme.Space.screenInset)
             }
         }
+        .preference(key: HomeReleasePages.self, value: releasePage)
         .onDisappear { if grid { results.cancel() } }
         .onValueChange(of: scenePhase) { phase in if phase != .active { results.cancel() } }
         .onReceive(CoreBridge.shared.$addons.dropFirst().receive(on: DispatchQueue.main)) { _ in
             if !visit.current { results.retire() }
         }
+    }
+
+    private var releasePage: [String: HomeReleasePage] {
+        guard !grid, store.layout.releaseSources.contains(visit.row),
+              visit.current, !results.items.isEmpty else { return [:] }
+        let page = HomeReleasePage(origin: ObjectIdentifier(results), count: results.items.count) { [visit] in
+            visit.current ? visit.results.items : nil
+        }
+        return [visit.row: page]
     }
 
     private var title: String { "\(visit.source.title) · \(visit.filter.value)" }

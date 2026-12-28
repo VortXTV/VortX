@@ -54,6 +54,8 @@ import com.vortx.android.downloads.openDownloadedPlayback
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
+import com.vortx.android.ui.components.PrivatePlaybackAction
+import com.vortx.android.ui.components.rememberPrivateDetailPlayback
 import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlayerEngineRouter
 import com.vortx.android.player.PlayerLaunchChoice
@@ -338,6 +340,7 @@ fun TvDetailScreen(
                 partyRoom = partyRoom,
                 viewModel = viewModel,
                 detail = meta.data,
+                onPrivatePlay = { onPlay(it, meta.data, launchEnginePreference) },
                 torBoxStatuses = torBoxStatuses,
                 streamsState = streamsState,
                 playback = playback,
@@ -370,6 +373,7 @@ private fun TvDetailContent(
     partyRoom: com.vortx.android.party.WatchPartyRoom?,
     viewModel: DetailViewModel,
     detail: MetaDetail,
+    onPrivatePlay: (Playable) -> Unit,
     torBoxStatuses: Map<String, TorBoxUsenetWaitBoard.Status>,
     streamsState: UiState<List<com.vortx.android.model.StreamGroup>>,
     playback: Playback,
@@ -421,6 +425,9 @@ private fun TvDetailContent(
     // episode below retargets the hero Watch/Resume + the source list, exactly as the phone screen does.
     val selectedSeason by viewModel.selectedSeason.collectAsStateWithLifecycle()
     val selectedEpisodeId by viewModel.selectedEpisodeId.collectAsStateWithLifecycle()
+    val privatePlay = rememberPrivateDetailPlayback(
+        viewModel, detail, selectedEpisodeId, downloads, partyRoom, onQueueInteraction, onPrivatePlay,
+    )
     var sourceSort by remember(viewModel, selectedEpisodeId) { mutableStateOf("addon") }
     val pickerState = rememberSourcePicker(viewModel, detail, selectedEpisodeId, streamsState)
     val randomEpisodePick by viewModel.randomEpisodePickState.collectAsStateWithLifecycle()
@@ -731,6 +738,9 @@ private fun TvDetailContent(
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                 ) {
+                    if (detail.type == MediaType.MOVIE || detail.type == MediaType.SERIES) item(key = "private-play") {
+                        PrivatePlaybackAction(tv = true, enabled = !resolving && !playbackPending, onClick = privatePlay)
+                    }
                     if (partyRoom != null) item(key = "watch-party") { TvWatchPartyAction(partyRoom) }
                     item {
                         TraktManualCheckInAction(

@@ -123,6 +123,7 @@ interface OfferedSubtitle {
 
 export interface PlayerControlsCtx {
   replay?: ReplaySource;
+  privatePlayback?: boolean;
   browse?: PlayerBrowse;
   address?: string;
   title: string;
@@ -281,9 +282,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-spinner" id="pl-spinner" aria-hidden="true"></div>
 
       <div class="pl-top">
-        <button class="pl-icon pl-back" data-action="close-player" aria-label="Back" aria-keyshortcuts="Escape" title="Back (Escape)">${icon("chevron-left") || "‹"}<span>Back</span></button>
+        <button class="pl-icon pl-back" data-action="close-player" aria-label="${ctx.privatePlayback ? "Back, end private playback" : "Back"}" aria-keyshortcuts="Escape" title="Back (Escape)">${icon("chevron-left") || "‹"}<span>Back</span></button>
         <div class="pl-title" id="pl-title"></div>
         ${ctx.browse && !ctx.live ? '<button type="button" id="pl-sources" class="pb-sources-btn" aria-haspopup="dialog">Sources</button>' : ""}
+        ${ctx.privatePlayback && ctx.onShowSources ? '<button type="button" id="pl-sources" class="pb-sources-btn">Sources</button>' : ""}
         ${ctx.liveChannel ? `
           <button type="button" class="pl-icon pl-channel" id="pl-channel-previous" hidden>CH−</button>
           <button type="button" class="pl-icon pl-channel" id="pl-channel-next" hidden>CH+</button>
@@ -356,7 +358,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   host.appendChild(stageRoot);
   // Set the (untrusted, add-on-supplied) title as plain text so it can never be reinterpreted as HTML.
   const titleEl = stageRoot.querySelector<HTMLElement>("#pl-title");
-  if (titleEl) titleEl.textContent = ctx.title;
+  if (titleEl) titleEl.textContent = ctx.privatePlayback ? "Private playback · " + ctx.title : ctx.title;
 
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => host.querySelector<T>("#" + id);
   const stage = $("pl-stage")!;
@@ -411,6 +413,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // ---- play/pause ----
   const mounted = () => !disposed && stage.isConnected && video.isConnected !== false;
   const ownsVideo = () => mounted() && (ctx.canSeek?.() ?? true);
+  if (ctx.privatePlayback) $("pl-sources")?.addEventListener("click", () => {
+    if (ownsVideo() && !document.hidden && !ctx.onShowSources?.()) flash("Sources unavailable.");
+  });
   const resume = () => {
     if (ownsVideo() && !ctx.onResumeFailedSource?.()) void video.play().catch(() => undefined);
   };
@@ -550,6 +555,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const muteButton = $("pl-mute")!;
     muteButton.innerHTML = off ? icon("volume-x") || "🔇" : video.volume < 0.5 ? icon("volume-1") || "🔉" : icon("volume-2") || "🔊";
     muteButton.setAttribute("aria-label", `${off ? "Unmute" : "Mute"} (M)`);
+    if (ctx.privatePlayback) return;
     try {
       // Persist the user's real intent, NOT an autoplay auto-mute: while auto-muted, save muted:false so the
       // next session starts sound-on (the tap-to-unmute path still restores audio this session). A genuine
@@ -573,6 +579,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // and still moving while paused), as the viewer chose; pressing it moves to the next one and remembers it. A
   // live stream keeps the plain label.
   const clockStyle = clockStyleFor();
+  let privateTimeLabel = ctx.privatePlayback ? getSettings().timeLabelMode : undefined;
   const timeLabelEl = $("pl-dur")!;
   // The label button is reset inline (the template is plain markup); the global button:focus-visible ring still
   // shows on it, which an inline `all: unset` would remove. The hint says what pressing it does.
@@ -583,7 +590,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     $("pl-cur")!.textContent = fmt(video.currentTime);
     const label = timeLabel(
       {
-        mode: getSettings().timeLabelMode,
+        mode: privateTimeLabel ?? getSettings().timeLabelMode,
         positionSeconds: video.currentTime,
         durationSeconds: video.duration,
         rate: video.playbackRate,
@@ -616,7 +623,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     window.clearTimeout(clockTimer);
     clockTimer = 0;
     const s = getSettings();
-    if (s.timeLabelMode !== "endsAt" && !s.showClock) return;
+    if ((privateTimeLabel ?? s.timeLabelMode) !== "endsAt" && !s.showClock) return;
     clockTimer = window.setTimeout(() => {
       renderTime();
       renderClock();
@@ -624,6 +631,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }, CLOCK_TICK_MS);
   };
   timeLabelEl.addEventListener("click", () => {
+    if (ctx.privatePlayback) {
+      privateTimeLabel = nextTimeLabelMode(privateTimeLabel ?? getSettings().timeLabelMode);
+      renderTime();
+      scheduleClockTick();
+      return;
+    }
     updateSettings({ timeLabelMode: nextTimeLabelMode(getSettings().timeLabelMode) });
   });
   const captions = captionEditor();
@@ -1051,9 +1064,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     sections.push(`<div class="pl-menu-h">Speed · ${escapeHtml(rateText())}</div>${explanation(note)}
       ${control("slower", "Slower by 0.05×", !enabled || rate <= 0.5)}
       ${control("faster", "Faster by 0.05×", !enabled || rate >= 2)}
-      ${control("remember", "Remember speed on this device · " + (remember ? "On" : "Off"),
-        !current || !speed.canSave() || (!remember && (!enabled || !normalSpeed(rate) || holdUnrestored)), remember)}
-      ${control("reset", "Reset to 1× and forget", !current || (!enabled && !remember))}
+      ${ctx.privatePlayback ? explanation("Speed changes stay in this private playback.") :
+        control("remember", "Remember speed on this device · " + (remember ? "On" : "Off"),
+          !current || !speed.canSave() || (!remember && (!enabled || !normalSpeed(rate) || holdUnrestored)), remember)}
+      ${control("reset", ctx.privatePlayback ? "Reset to 1×" : "Reset to 1× and forget", !current || (!enabled && !remember))}
       ${menuItems(speedRows, "player-speed", !enabled)}`);
     if (scaling && (scaling.active() || allowScaling(source))) {
       sections.push(`<div class="pl-menu-h">Picture</div>
@@ -1170,11 +1184,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     subsMenu.innerHTML =
       `<div class="pl-menu-h">Subtitles</div>${explanation(selection?.reason)}${series}${rows}${offered}${tracks.length || offeredFiles.length ? "" : '<div class="pl-menu-empty">No subtitles for this source</div>'}${addFile}` +
       legacy + timing.groupMarkup(anyShowing) +
+      (ctx.privatePlayback ? explanation("Private playback uses your saved subtitle style. Timing changes stay in this player.") :
       `<div class="pl-menu-h">Size</div>${menuItems(sizeRows, "player-subsize")}` +
       `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}` +
       `<div class="pl-menu-h">Subtitle style</div>${sample(s)}<p class="caption-note">${renderer.status() ||
         "Horizontal web text. Your browser may override styling."} These styles stay on this device for this profile.</p>` +
-      captionRows(captions, (label, buttons) => `<div class="pl-menu-h">${label}</div>${buttons}`, !renderer.status());
+      captionRows(captions, (label, buttons) => `<div class="pl-menu-h">${label}</div>${buttons}`, !renderer.status()));
     if (!captions.current()) {
       subsMenu.querySelectorAll<HTMLButtonElement>('[data-action="player-subsize"],[data-action="player-subbg"]')
         .forEach(button => { button.disabled = true; });
@@ -1483,7 +1498,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       const fit = value === "cover" || value === "fill" ? value : "contain";
       video.style.objectFit = fit;
       try {
-        localStorage.setItem(ASPECT_KEY, fit);
+        if (!ctx.privatePlayback) localStorage.setItem(ASPECT_KEY, fit);
       } catch {
         /* best-effort */
       }
@@ -1494,7 +1509,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (sleepMins > 0) sleepTimer = window.setTimeout(() => video.pause(), sleepMins * 60_000);
       buildSettingsMenu();
     } else if (action === "player-subsize" || action === "player-subbg" || action === "caption-style") {
-      if (skipDisposed || !subsMenu.contains(btn) || btn.hasAttribute("disabled") || !captions.current()) return;
+      if (ctx.privatePlayback || skipDisposed || !subsMenu.contains(btn) || btn.hasAttribute("disabled") || !captions.current()) return;
       if (action === "player-subsize") captions.individual({ subtitleScale: Number(value) });
       else if (action === "player-subbg") captions.individual({ subtitleEdge: value === "box" ? "box" : "outline" });
       else captions.edit(value);
@@ -1658,7 +1673,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const actionViewer = viewerLocal("player-actions");
   const actions = mountActionBar(stage, settingsMenu, {
     native: false,
-    canEdit: () => !!actionViewer?.current(),
+    canEdit: () => !ctx.privatePlayback && !!actionViewer?.current(),
     current: () => ownsVideo() && !document.hidden && !stillWatching.isPrompting() && !browser?.panel() && !info && !timing.earOpen(),
     close: closeMenus,
     eligible: key => {
@@ -1702,6 +1717,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const rate = video.playbackRate;
     const failed = "Could not save this speed on this device.";
     if (value === "remember") {
+      if (ctx.privatePlayback) return;
       const forget = speed.remembered();
       if (!forget && (!onDemand() || !normalSpeed(rate) || holdUnrestored)) return;
       const saved = speed.save(forget ? null : rate);
@@ -1718,7 +1734,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!speedCurrent()) return;
     holdUnrestored = false;
     speed.normal = target;
-    const saved = !speed.remembered() || speed.save(reset ? null : target);
+    const saved = ctx.privatePlayback || !speed.remembered() || speed.save(reset ? null : target);
     reportSpeed(!saved ? failed : reset ? "Speed reset." : "");
   };
   const stepSpeed = (direction: 1 | -1): boolean => {

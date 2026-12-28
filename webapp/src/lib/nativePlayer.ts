@@ -52,6 +52,8 @@ interface NativeItem {
 
 export interface NativePlayOptions {
   live?: boolean;
+  /** Native torrent playback cannot offer a private session. */
+  privatePlayback?: boolean;
   browse?: PlayerBrowse;
   item?: NativeItem;
   startSeconds?: number;
@@ -494,6 +496,7 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
 
 /** Play a torrent stream in native mpv inside the desktop shell. */
 export async function playNative(stream: Stream, title: string, options: NativePlayOptions = {}): Promise<void> {
+  if (options.privatePlayback) return;
   const file = torrentFile(stream);
   if (!file || (options.checkedFile ? !options.checkedFile.permits(file, options.item?.resumeId ?? options.item?.id)
       : options.item?.type === "series")) return;

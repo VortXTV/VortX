@@ -119,11 +119,12 @@ internal fun rememberPlayerPip(
     isActivelyPlaying: Boolean,
     isPaused: Boolean,
     durationKnown: Boolean,
+    enabled: Boolean = true,
 ): PlayerPipHandle {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
-    val supported = remember(activity) {
-        activity != null &&
+    val supported = remember(activity, enabled) {
+        enabled && activity != null &&
             runCatching { activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) }
                 .getOrDefault(false) &&
             activityDeclaresPip(activity)

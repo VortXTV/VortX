@@ -77,6 +77,7 @@ struct PlaybackRequest: Identifiable {
     /// position from here as playback proceeds. Takes precedence over `startFromZero` (a caller sets one).
     var startAtSeconds: Double? = nil
     var trackerResume: AcceptedTrackerResume? = nil
+    var privatePlayback: PrivatePlaybackSession? = nil
     /// Identity for a queue-admitted launch. The queue token is not a source URL or a watch receipt;
     /// TVPlayerView uses it only to acknowledge accepted first-frame/completion ownership.
     var playbackQueueToken: PlaybackTitleQueue.Token? = nil
@@ -102,9 +103,12 @@ final class PlayerPresenter: ObservableObject {
     @Published private(set) var playbackCloseAttempt: PlaybackMeta?
     private var receiptState = EpisodeReturnReceiptState<UUID, PlaybackMeta>()
 
+    // A private close has no episode receipt. Avoid jumping to an older ordinary resume point.
+    private(set) var closedPrivatePlayback = false
     private(set) var requestGeneration = UUID()
     @Published var request: PlaybackRequest? {
         didSet {
+            closedPrivatePlayback = request == nil && oldValue?.privatePlayback != nil
             if request?.id != oldValue?.id { requestGeneration = UUID() }
             if request?.torrent == true && PlaybackSettings.torrentsDisabled {
                 request = nil
@@ -370,6 +374,7 @@ struct RootView: View {
                              initialPreparedChoice: req.preparedChoice,
                              startFromZero: req.startFromZero, startAtSeconds: req.startAtSeconds,
                              trackerResume: req.trackerResume,
+                             privatePlayback: req.privatePlayback,
                              playbackQueueToken: req.playbackQueueToken,
                              onPlaybackIdentityCommitted: {
                                  presenter.recordCommittedPlayback($0, requestID: req.id)
@@ -392,7 +397,7 @@ struct RootView: View {
                              },
                              onClose: {
                                  guard presenter.request?.id == req.id else { return }
-                                 core.unloadEnginePlayer()
+                                 if req.privatePlayback == nil { core.unloadEnginePlayer() }
                                  presenter.close(requestID: req.id)
                              })
                     .environment(\.chooseEpisodeSources, { request in

@@ -1206,6 +1206,46 @@ input:focus-visible {
 .episode:hover {
   box-shadow: inset 0 0 0 1px var(--accent-bright), var(--glass-lift);
 }
+.episode[aria-current="true"] { box-shadow: var(--glass-active), var(--glass-lift); }
+/* Season chart uses the viewer's text and surface colours. The check and
+   spoken count carry the same information as the accent track. */
+.episode-chart, .chart-season { display: grid; min-width: 0; gap: .75rem; }
+.episode-chart { width: 100%; font-variant-numeric: tabular-nums; color: var(--text); }
+.episode-chart :is(h2, h3, p) { margin: 0; }
+.chart-head, .chart-ranges { display: flex; flex-wrap: wrap; gap: .5rem .75rem; align-items: center; }
+.chart-ranges { margin-inline-start: auto; gap: .5rem; }
+.episode-chart .chip { min-height: 44px; min-width: 44px; justify-content: center; }
+.chart-ranges .chip { font-size: .88rem; padding: .45rem .65rem; }
+.chart-key { color: var(--muted); font-size: .92rem; line-height: 1.55; }
+.chart-season { border-top: 1px solid var(--hairline); padding: .8rem 0; }
+.chart-season h3 { font-size: 1.06rem; }
+.chart-progress, .chart-score { background: var(--surface-3); border-radius: var(--radius-pill); }
+.chart-progress { width: 6rem; height: .38rem; }
+.chart-score { width: 78%; height: 3px; margin: 0 auto; }
+.chart-progress span, .chart-score span { display: block; height: 100%; border-radius: inherit; background: var(--accent-bright); }
+.chart-cells {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 5.25rem), 1fr));
+  gap: .6rem;
+}
+.chart-cells:focus-visible { outline: 2px solid var(--accent-bright); outline-offset: 3px; }
+.chart-cell {
+  display: grid;
+  gap: .2rem;
+  padding: .55rem .25rem;
+  border-radius: var(--radius-chip);
+  min-height: 48px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: .88rem;
+  text-align: center;
+  overflow-wrap: anywhere;
+  box-shadow: var(--glass-rim);
+}
+.chart-cell.watched { background: var(--surface-2); }
+.chart-cell:not(:disabled):hover { box-shadow: var(--glass-active); }
+.chart-cell:disabled { color: var(--muted); cursor: default; box-shadow: none; }
+
 .episode-thumb {
   flex: 0 0 auto;
   width: 150px;

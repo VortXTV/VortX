@@ -1013,9 +1013,13 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     var nextVideoRemuxInput: NextVideoInput?
     private var mountedNextVideo: NextVideoInput?
 
+    /// Set by the presenting surface before the first load and retained across item replacements.
+    var localPlaybackOnly = false
+
     /// Check the physical asset too. A playlist produced locally or by a paired
     /// host is private even if the original movie had a public address.
     private func permitsAirPlayVideo(for item: AVPlayerItem) -> Bool {
+        guard !localPlaybackOnly else { return false }
         guard let source = lastLoadURL, let asset = item.asset as? AVURLAsset,
               asset.url == source, multipartPlayback == nil,
               nativeMediaAdmission == nil else { return false }
@@ -1023,6 +1027,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     func canPrepareBufferedAirPlayVideo(_ source: URL, owner: PlayerLoadToken) -> Bool {
+        guard !localPlaybackOnly else { return false }
         guard let item, let asset = item.asset as? AVURLAsset,
               let mountedNextVideo, !isRemuxMounted, didStart, !fatalErrorEmitted, !terminalLatch.hasEmitted,
               owns(item, loadToken: owner), lastLoadURL == source, nativeMediaAdmission == nil,
@@ -1797,7 +1802,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         // takes the ordinary local branch below. There is no state in which a bad host is worse than no host.
         let externalConsumed = bypassExternalEngine
         bypassExternalEngine = false
-        if adoptedPrepared == nil,
+        if !localPlaybackOnly, adoptedPrepared == nil,
            wantsRemux, VortXRemuxHLSServer.deliveryEnabled, !externalConsumed,
            !PlayerEngineRouter.isLoopbackURL(url),
            case .external = VortXExternalEngine.shared.mountPlan {

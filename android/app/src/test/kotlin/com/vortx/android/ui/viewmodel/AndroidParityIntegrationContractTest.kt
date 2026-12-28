@@ -133,7 +133,7 @@ class AndroidParityIntegrationContractTest {
             Requirement(Source.TV_HOME, "reconcileTvHomeFocus(focusState, visibleCatalogs)"),
             Requirement(Source.TV_HOME, "if (it.isFocused) onLayoutFocused()"),
             Requirement(Source.TV_HOME, "onLayoutFocused = { hasReceivedFocus = true }"),
-            Requirement(Source.TV_COMPONENTS, "if (item.watched || homeCatalog != null && watch?.board?.dimmed(homeCatalog, item) == true)"),
+            Requirement(Source.TV_COMPONENTS, "if (item.watched || homeCatalog != null && watch?.board?.dimmed(releaseDay?.source(item) ?: homeCatalog, item) == true)"),
             Requirement(Source.PHONE_APP, "playbackSessions.newHandle()"),
             Requirement(Source.PHONE_APP, "PlaybackProgressCache(playbackSessions, playbackSession)"),
             Requirement(Source.PHONE_APP, "playbackSessions.begin(playbackSession, historyPlayable.playbackContext, historyOwnerToken)"),

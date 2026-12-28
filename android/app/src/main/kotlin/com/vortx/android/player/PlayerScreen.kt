@@ -415,12 +415,13 @@ fun PlayerScreen(
     val partyPlayback = !currentPlayable.isTrailer && !currentPlayable.isLive &&
         currentPlayable.downloadedPlaybackAdmission == null && partyTitleToken != null
     fun partyFollower() = partyPlayback && watchPartyRoom?.session?.state?.value?.followingHost == true
+    fun pauseWhenBackgrounded() = playable.privateSession != null || !KeepPlayingBackgroundSetting.isEnabled(context)
     // Source/episode replacements are still the same viewing session. Keep the viewer's explicit
     // play/pause decision across their accepted revision; otherwise a paused viewer selecting a new
     // source gets a fresh default-"play" controller and the replacement starts unexpectedly.
     val playbackIntent = remember(outerPlaybackSessionId) {
         val background = !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-        val pauseInBackground = !KeepPlayingBackgroundSetting.isEnabled(context)
+        val pauseInBackground = pauseWhenBackgrounded()
         PlaybackIntentController(
             PlaybackIntentState(
                 userWantsPlay = !partyFollower(),
@@ -478,7 +479,7 @@ fun PlayerScreen(
         }
     }
     val subtitleContentKey = remember(playbackSessionKey) {
-        subtitleOffsetContentKey(currentPlayable.mediaRef)
+        if (currentPlayable.privateSession == null) subtitleOffsetContentKey(currentPlayable.mediaRef) else null
     }
 
     // LOCAL SESSION BINDING (audit AND-DL-01): a local file play (an offline download) arrives with an
@@ -532,7 +533,7 @@ fun PlayerScreen(
     DisposableEffect(subtitleTimingHost) { onDispose { subtitleTimingHost.close() } }
     // Capture BEFORE the original manager/UI/account/profile proof; never adopt a successor epoch.
     val originalOwnerCandidate = remember {
-        playable.downloadedPlaybackAdmission?.ownerToken ?: PlaybackOwnerEpoch.capture()
+        playable.privateSession?.owner ?: playable.downloadedPlaybackAdmission?.ownerToken ?: PlaybackOwnerEpoch.capture()
     }
     val subtitleApplication = context.applicationContext as? VortXApplication
     val subtitleSyncManager = subtitleApplication?.syncManager
@@ -557,7 +558,8 @@ fun PlayerScreen(
     }
     val currentSubtitleSessionKey by rememberUpdatedState(playbackSessionKey)
     val trackViewer = remember {
-        com.vortx.android.sources.TrackViewer.current(subtitleApplication)?.takeIf { it.epoch === originalPlaybackOwner }
+        if (playable.privateSession != null) null else
+            com.vortx.android.sources.TrackViewer.current(subtitleApplication)?.takeIf { it.epoch === originalPlaybackOwner }
     }
     fun withCurrentSubtitleOwnerState(action: () -> Boolean): Boolean {
         val original = originalPlaybackOwner ?: return false
@@ -749,7 +751,8 @@ fun PlayerScreen(
     // The Downloads list can unmount as soon as playback opens. Own this work in the actual player.
     LaunchedEffect(playbackSessionKey, downloadedFileMounted) {
         val admission = currentPlayable.downloadedPlaybackAdmission ?: return@LaunchedEffect
-        if (!downloadedFileMounted || playerExitRequested || admission.seasonBoundaryLaunchFile == null ||
+        if (currentPlayable.privateSession != null || !downloadedFileMounted || playerExitRequested ||
+            admission.seasonBoundaryLaunchFile == null ||
             originalPlaybackOwner !== admission.ownerToken || !admission.ownerToken.isActive
         ) return@LaunchedEffect
         val request = downloadBoundaryFence.begin()
@@ -769,7 +772,7 @@ fun PlayerScreen(
         val smbPlayback = currentPlayable.playbackLease as? com.vortx.android.network.NetworkShareSmbRelay.Playback
         val needsDownloadAdmission = currentPlayable.downloadedPlaybackAdmission != null && !downloadedFileMounted
         fun downloadAdmissionCurrent() =
-            isActive && smbPlayback?.isCurrent() != false &&
+            isActive && currentPlayable.privateSession?.alive != false && smbPlayback?.isCurrent() != false &&
                 (!needsDownloadAdmission || isDownloadedPlaybackAdmissionCurrent(currentPlayable)) &&
                 com.vortx.android.player.warm.NextVideoPlayback.permitsOpen(currentPlayable)
         if (!downloadAdmissionCurrent()) {
@@ -816,7 +819,7 @@ fun PlayerScreen(
                     lifecycleStarted = {
                         lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                     },
-                    pausePlaybackInBackground = { !KeepPlayingBackgroundSetting.isEnabled(context) },
+                    pausePlaybackInBackground = ::pauseWhenBackgrounded,
                     playbackIntent = playbackIntent,
                     mayStart = ::downloadAdmissionCurrent,
                 ) {
@@ -851,7 +854,7 @@ fun PlayerScreen(
                         lifecycleStarted = {
                             lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                         },
-                        pausePlaybackInBackground = { !KeepPlayingBackgroundSetting.isEnabled(context) },
+                        pausePlaybackInBackground = ::pauseWhenBackgrounded,
                         playbackIntent = playbackIntent,
                         mayStart = ::downloadAdmissionCurrent,
                     ) {
@@ -886,7 +889,7 @@ fun PlayerScreen(
                     lifecycleStarted = {
                         lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                     },
-                    pausePlaybackInBackground = { !KeepPlayingBackgroundSetting.isEnabled(context) },
+                    pausePlaybackInBackground = ::pauseWhenBackgrounded,
                     playbackIntent = playbackIntent,
                     mayStart = ::downloadAdmissionCurrent,
                 )
@@ -915,7 +918,7 @@ fun PlayerScreen(
                     lifecycleStarted = {
                         lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                     },
-                    pausePlaybackInBackground = { !KeepPlayingBackgroundSetting.isEnabled(context) },
+                    pausePlaybackInBackground = ::pauseWhenBackgrounded,
                     playbackIntent = playbackIntent,
                     mayStart = ::downloadAdmissionCurrent,
                 )
@@ -939,7 +942,7 @@ fun PlayerScreen(
             lifecycleStarted = {
                 lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
             },
-            pausePlaybackInBackground = { !KeepPlayingBackgroundSetting.isEnabled(context) },
+            pausePlaybackInBackground = ::pauseWhenBackgrounded,
             playbackIntent = playbackIntent,
             refreshAudioRoute = {
                 if (engine.audioOutputModeAvailable) engine.setAudioOutputMode(audioOutputMode)
@@ -1073,7 +1076,7 @@ fun PlayerScreen(
                 Lifecycle.Event.ON_STOP -> {
                     playbackIntent.setBlocked(
                         PlaybackBlocker.BACKGROUND,
-                        !KeepPlayingBackgroundSetting.isEnabled(context),
+                        pauseWhenBackgrounded(),
                     )
                     engine.onEnterBackground()
                 }
@@ -1573,7 +1576,7 @@ fun PlayerScreen(
     }
     // Which failure class ended this source, for the diagnostic log (no title, URL or source name).
     LaunchedEffect(playbackSessionKey, effectiveError) {
-        if (!effectiveError) return@LaunchedEffect
+        if (!effectiveError || currentPlayable.privateSession != null) return@LaunchedEffect
         val reason = when {
             playerState.hasError -> "engine_error"
             stallError -> "stall"
@@ -1613,7 +1616,7 @@ fun PlayerScreen(
 
     val progressTimeline = remember(castOwner) {
         PlayerProgressTimeline(castOwner, originalPlaybackOwner,
-            admitted = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } &&
+            admitted = { currentPlayable.privateSession == null && currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } &&
                 !currentPlayable.serverAccessEnded() && ServerSwitchHistory.admits(playbackSessionKey,
                     sourceSwitchState.sessionKey, engineHolder.get() === engine, engine.state.value.startupEvidence) },
             valid = { pos, dur -> !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
@@ -1653,6 +1656,7 @@ fun PlayerScreen(
     }
 
     LaunchedEffect(castManager, castOwner, currentPlayable, streamCastable, engine, playbackIntent) {
+        if (currentPlayable.privateSession != null) return@LaunchedEffect
         castManager.setNowPlaying(owner = castOwner,
             playable = if (streamCastable) currentPlayable else null,
             positionProvider = { engine.state.value.positionMs.coerceAtLeast(0L) },
@@ -1865,6 +1869,7 @@ fun PlayerScreen(
     // the explicit entry. Fail-soft: an unsupported device/host yields supported=false and the
     // player renders exactly as before.
     val pip = rememberPlayerPip(
+        enabled = currentPlayable.privateSession == null,
         engine = engine,
         onToggleUserPlayback = {
             userTogglePlayback()
@@ -2012,6 +2017,7 @@ fun PlayerScreen(
         ) return@LaunchedEffect
         if (currentPlayable.serverPlaybackIssue()?.stopRetry == true || currentPlayable.serverAccessEnded()) return@LaunchedEffect
         val dispatch = currentOnSourceFailed ?: return@LaunchedEffect
+        if (currentPlayable.privateSession != null) return@LaunchedEffect
         sourceFailureDispatched = true
         if (!awaitingQuality && latestState.isRejectedPlayerEnd(currentPlayable)) {
             dispatch(progressTimeline.retryPositionMs(latestState, currentPlayable, admission.position.positionMs))
@@ -2103,7 +2109,7 @@ fun PlayerScreen(
     val subtitlePoolScope = rememberCoroutineScope()
     val latestSubtitleEngine by rememberUpdatedState(engine)
     val poolSignedIn = subtitleSyncManager?.isSignedIn == true
-    val poolConsent = MoatConsent.contributeAndConsume(context)
+    val poolConsent = currentPlayable.privateSession == null && MoatConsent.contributeAndConsume(context)
     // Observation may advance; every request below captures an immutable epoch before its first await.
     var currentPoolEpoch by remember(playbackSessionKey, engine) { mutableStateOf(SourceIndexLifecycle.currentEpoch()) }
     val poolThin = playerState.subtitleTracks.size + addonSubtitles.size < 2
@@ -2190,7 +2196,7 @@ fun PlayerScreen(
         val intent = PlaybackAudioIntent.fromTrack(track)
         admission.holdAudio(intent)
         engine.selectAudioTrack(id)
-        currentOnAudioIntentChanged(intent)
+        if (currentPlayable.privateSession == null) currentOnAudioIntentChanged(intent)
     }
 
     // Keep the callbacks on the current mount. A subtitle timing operation must recheck the
@@ -2258,7 +2264,7 @@ fun PlayerScreen(
             true
         }
     fun admitCurrentPoolEngine(expectedEpoch: Long, action: () -> Boolean): Boolean =
-        SourceIndexLifecycle.currentEpoch() == expectedEpoch &&
+        currentPlayable.privateSession == null && SourceIndexLifecycle.currentEpoch() == expectedEpoch &&
             subtitleSyncManager?.isSignedIn == true && MoatConsent.contributeAndConsume(context) &&
             admitCurrentSubtitleEngine(action)
     suspend fun awaitSubtitleMount(mount: Job?) {
@@ -2686,7 +2692,9 @@ fun PlayerScreen(
                 if (!admits()) ReferenceOutcome.EngineUnavailable else SubtitleAlignmentWork.align(srt, reference.timings,
                     reference.facts.language, reference.facts.forced, budgetMs = SubtitleCandidateFallback.BUDGET_MS)
 
-            override fun diagnostic(line: String) = DiagnosticsLog.probe("subs") { line }
+            override fun diagnostic(line: String) {
+                if (currentPlayable.privateSession == null) DiagnosticsLog.probe("subs") { line }
+            }
         }
     }
     SideEffect { subtitleTimingPorts.current = subtitleTimingPort }
@@ -2730,7 +2738,7 @@ fun PlayerScreen(
                 latestSubtitleEngine === engine && action()
             }
             try {
-                if (currentPlayable.isTrailer) return@LaunchedEffect
+                if (currentPlayable.privateSession != null || currentPlayable.isTrailer) return@LaunchedEffect
                 val ref = currentPlayable.mediaRef ?: return@LaunchedEffect
                 val (type, videoId) = SubtitleAddonService.queryFor(ref) ?: return@LaunchedEffect
                 val repo = (context.applicationContext as? VortXApplication)?.catalogRepository ?: return@LaunchedEffect
@@ -2842,7 +2850,7 @@ fun PlayerScreen(
                     mountShownSubtitleTiming(decision.track.takeIf { it >= 0 && decision.visible }
                         ?.let { id -> subtitleTracks.firstOrNull { it.id == id } })
                 }
-                DiagnosticsLog.log("subs", "load decision source=${decision.source.label} track=${decision.track} " +
+                if (currentPlayable.privateSession == null) DiagnosticsLog.log("subs", "load decision source=${decision.source.label} track=${decision.track} " +
                     "visible=${decision.visible} external=${decision.external}")
             }
             trackSelectionPhases = trackSelectionPhases.apply(defaults)
@@ -2856,7 +2864,7 @@ fun PlayerScreen(
             cancelPreparation = ::cancelAddonSubtitlePreparation,
             onAccepted = { video, width, height ->
                 admission.pendingPicture = false
-                onBingeDimensions(video, width, height)
+                if (video.privateSession == null) onBingeDimensions(video, width, height)
             },
             onRejected = { qualityMismatch = true },
         )
@@ -3259,7 +3267,7 @@ fun PlayerScreen(
         // A junk-length file must never key (or feed) the SHARED community pool: its duration bucket
         // is the wrong file's, not the episode's. Same never-poison rule as the progress writes.
         if (durationMs <= 0L || isJunkDuration(durationMs, currentPlayable)) return@LaunchedEffect
-        trickplay.configure(currentPlayable.mediaRef, durationMs / 1000.0)
+        if (currentPlayable.privateSession == null) trickplay.configure(currentPlayable.mediaRef, durationMs / 1000.0)
     }
 
     // CAPTURE. A wall-clock driver, deliberately NOT a position-delta driver: Apple runs both (a timePos
@@ -3277,6 +3285,7 @@ fun PlayerScreen(
     // circuit breaker that guarantees the guard is not repeatedly stressed after an adverse response.
     val trickplayCapture = remember(engine, playbackSessionKey) { TrickplayCaptureCircuitBreaker() }
     LaunchedEffect(engine, playbackSessionKey) {
+        if (currentPlayable.privateSession != null) return@LaunchedEffect
         while (true) {
             delay((TrickplaySession.CAPTURE_INTERVAL_S * 1000).toLong())
             val s = latestState
@@ -3347,6 +3356,10 @@ fun PlayerScreen(
                     if (currentPlayable.userForcedSource) retirePlayer() else runtimeMismatch = true
                     return@LaunchedEffect
                 }
+            }
+            if (currentPlayable.privateSession != null) {
+                retirePlayer()
+                return@LaunchedEffect
             }
             // Queue and episode callbacks can retire the owner before disposal can confirm the last tick.
             progressTimeline.finish(s.positionMs, s.durationMs)
@@ -3583,7 +3596,8 @@ fun PlayerScreen(
         return true
     }
 
-    if (!isLocalSession && !currentPlayable.isTrailer && !currentPlayable.isLive && currentPlayable.mountIdentity != null &&
+    if (currentPlayable.privateSession == null && !isLocalSession && !currentPlayable.isTrailer && !currentPlayable.isLive &&
+        currentPlayable.mountIdentity != null &&
         !awaitingQuality && !partyFollower() && playerState.hasPlaybackReceipt() && evidenceActive() &&
         !isJunkDuration(playerState.durationMs, currentPlayable) &&
         admission.canRemember(engine, playerState.audioTracks, trackSelectionPhases.audio)) {
@@ -3652,7 +3666,7 @@ fun PlayerScreen(
             }
         }
     })
-    val playingRow = sourceSwitchState.currentSource
+    val playingRow = sourceSwitchState.currentSource?.takeIf { currentPlayable.privateSession == null }
     if (playingRow?.isUsenet == true && playingRow.fileIdx != null && currentPlayable.mountIdentity != null &&
         !awaitingQuality && engine is ExoPlayerEngine && evidenceActive() &&
         playerState.startupEvidence == PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME) {
@@ -3701,7 +3715,7 @@ fun PlayerScreen(
         jellyfinSession(expected)?.takeIf { (engine as? ExoPlayerEngine)?.serverReadKey(expected) != null }
     })
     val jellyfinProgress = remember(serverLease, engine, playbackSessionKey, sourceSwitchState.revision) {
-        serverLease?.let { lease ->
+        serverLease?.takeIf { currentPlayable.privateSession == null }?.let { lease ->
             JellyfinProgressChoice(lease, playback = { jellyfinPlayback(lease) }, captureSource = {
                 val witness = sourceSwitchCoordinator.captureSourceWitness(outerPlaybackSessionId)
                 val duration = jellyfinPlayback(lease)?.durationMs
@@ -4442,7 +4456,7 @@ fun PlayerScreen(
             onSelectPooledSubtitle = ::selectPooledSubtitle,
             onChangeSubtitleStyle = { next ->
                 showControls()
-                if (captionSettings.apply(next) { SubtitleStyle.save(context, next) }) {
+                if (currentPlayable.privateSession == null && captionSettings.apply(next) { SubtitleStyle.save(context, next) }) {
                     admitCaptionAction { engine.applySubtitleStyle(); true }
                 }
             },
@@ -4562,7 +4576,7 @@ fun PlayerScreen(
             },
             // Leave the More sheet and its TV focus trap before opening the device chooser.
             castButton = {
-                if (castManager.isEnabled) {
+                if (currentPlayable.privateSession == null && castManager.isEnabled) {
                     CastButton(state = castState, emberAccent = emberAccent,
                         onClick = {
                             controlSheet.value = ControlSheet.NONE
@@ -4852,7 +4866,7 @@ fun PlayerScreen(
                 restorePartyFocus = isTvPlayer
             }
         }
-        if (castManager.isEnabled) {
+        if (currentPlayable.privateSession == null && castManager.isEnabled) {
             if (castChooserOpen) {
                 CastRouteChooserSheet(
                     manager = castManager, owner = castOwner, playable = currentPlayable, engine = engine,
@@ -5452,6 +5466,7 @@ private fun PlaybackScrobbleEffect(
     viewer: com.vortx.android.sources.TrackViewer?,
     rejected: Boolean,
 ) {
+    if (currentPlayable.privateSession != null) return
     val app = LocalContext.current.applicationContext as? VortXApplication
     val latestRejected by key(playbackSessionKey) { rememberUpdatedState(rejected) }
     // A missing credential is also a decision. A later pause, relink or disposal must never
@@ -5487,6 +5502,7 @@ private fun rememberPlayerAdmission(key: PlayerPlaybackSessionKey, playable: Pla
 /** A rejected switch keeps the original history session. A server retry gets a fresh session even on the same file. */
 internal object ServerSwitchHistory {
     fun publish(previous: PlayerSourceSwitchState, replacement: PlayerSourceSwitchState, notify: (Playable, Long) -> Unit) {
+        if (previous.playable.privateSession != null || replacement.playable.privateSession != null) return
         if (previous.pendingSwitch == null || replacement.pendingSwitch != null ||
             previous.outerSessionId != replacement.outerSessionId || replacement.revision != previous.revision + 1) return
         if (previous.playable.playbackLease is MediaServerPlayback || replacement.playable.playbackLease is MediaServerPlayback)
@@ -5496,6 +5512,7 @@ internal object ServerSwitchHistory {
     /** The old clock can still fire between accepting a switch and updating the host's Compose callbacks. */
     fun admits(expected: PlayerPlaybackSessionKey, current: PlayerPlaybackSessionKey, engineMatches: Boolean,
                evidence: PlaybackStartupEvidence): Boolean {
+        if (expected.playable.privateSession != null || current.playable.privateSession != null) return false
         if (expected.playable.playbackLease !is MediaServerPlayback) return current.playable.playbackLease !is MediaServerPlayback
         if (!expected.ownsPlaybackReceipt(current, engineMatches)) return false
         return evidence == PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME ||
