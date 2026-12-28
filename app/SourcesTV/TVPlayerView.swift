@@ -13242,9 +13242,23 @@ struct TVPlayerView: View {
                     deadline: deadline,
                     isSignedIn: VortXSyncManager.shared.isSignedIn, refind: refind, isCurrent: admitted), admitted() else { return nil }
                 retainEpisodeSources(settledGroups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner)
-                let groups = sourceOwner.automaticGroups(settledGroups, choice: choice,
+                var groups = sourceOwner.automaticGroups(settledGroups, choice: choice,
                                                          season: v.season, episode: v.episode,
                                                          cachedHashes: debridCachedHashes, directOnly: false)
+                // The release proof admits nothing, though the watched add-on may well have answered: its
+                // release tag can be per torrent, or its rows never name the audio language. Say which check
+                // dropped the rows, then rank the watched add-on's rows for this episode the way a manual Play
+                // would, rather than ending the advance on "This source didn't load".
+                if groups.isEmpty, !settledGroups.isEmpty {
+                    let target = VXProbeRedaction.identityToken(v.id)
+                    DiagnosticsLog.log("binge", "next release proof admitted none target=\(target) \(sourceOwner.automaticRejections(settledGroups, choice: choice, season: v.season, episode: v.episode, cachedHashes: debridCachedHashes, directOnly: false))")
+                    let fallback = sourceOwner.watchedAddonGroups(settledGroups, choice: choice,
+                                                                  season: v.season, episode: v.episode)
+                    if !fallback.isEmpty {
+                        DiagnosticsLog.log("binge", "next falling back to watched add-on rows target=\(target) rows=\(fallback.reduce(0) { $0 + $1.streams.count })")
+                        groups = fallback
+                    }
+                }
                 // Same sticky + provider-health terms the preload ranks with, so the fallback lane cannot
                 // quietly pick a different provider than the preload would have for the same episode. This
                 // is an ADVANCE: preserve the manually chosen release before generic quality scoring,

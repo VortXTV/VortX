@@ -125,18 +125,31 @@ struct WatchedRelease: Sendable {
     }
 
     private func isCandidate(_ stream: CoreStream, cachedHashes: Set<String>, directOnly: Bool) -> Bool {
-        guard stream.behaviorHints?.bingeGroup == release else { return false }
+        candidateRejection(stream, cachedHashes: cachedHashes, directOnly: directOnly) == nil
+    }
+
+    /// The first release-identity check `stream` fails, or nil when it is a candidate. `isCandidate` is
+    /// defined by this, so a diagnostic built on it always names the check that actually dropped the row.
+    func candidateRejection(_ stream: CoreStream, cachedHashes: Set<String> = [], directOnly: Bool = false) -> String? {
+        guard stream.behaviorHints?.bingeGroup == release else { return "release" }
         let signature = StreamRanking.signature(stream)
-        guard let rank = StreamRanking.knownResolution(signature),
-              (rank == 4000 ? 2160 : rank) >= floor,
-              !StreamRanking.continuityLanguageMismatch(stream, desired: language) else { return false }
-        guard StreamRanking.advertisesAudio(stream, language: language) else { return false }
+        guard let rank = StreamRanking.knownResolution(signature) else { return "unlabelled" }
+        guard (rank == 4000 ? 2160 : rank) >= floor else { return "resolution" }
+        if StreamRanking.continuityLanguageMismatch(stream, desired: language) { return "language" }
+        guard StreamRanking.advertisesAudio(stream, language: language) else { return "audioUnproven" }
         if stream.isTorrent {
-            guard !directOnly, let hash = stream.infoHash?.lowercased(), !hash.isEmpty else { return false }
-            return cachedHashes.contains(hash)
+            guard !directOnly, let hash = stream.infoHash?.lowercased(), !hash.isEmpty else { return "torrent" }
+            return cachedHashes.contains(hash) ? nil : "uncached"
         }
-        guard let direct = EpisodePreparationSelection(stream) else { return false }
-        return Self.admitsDirectURL(direct.url)
+        guard let direct = EpisodePreparationSelection(stream) else { return "notDirect" }
+        return Self.admitsDirectURL(direct.url) ? nil : "redirectURL"
+    }
+
+    /// Why `groups(advancing: true)` would drop `stream`, for diagnostics only. Nil means the row passes
+    /// alone and was dropped only by a duplicate identity or by the multiple-candidate tie rule.
+    func advanceRejection(_ stream: CoreStream, cachedHashes: Set<String>, directOnly: Bool) -> String? {
+        if let reason = candidateRejection(stream, cachedHashes: cachedHashes, directOnly: directOnly) { return reason }
+        return admits(file: StreamRanking.episodeFile(stream)) ? nil : "file"
     }
 
     func admits(saved pick: PreparedEpisodePick) -> Bool {
@@ -366,6 +379,61 @@ extension EpisodeSourceOwner {
               let numbers = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode) else { return [] }
         return proof.groups(groups, cachedHashes: cachedHashes, directOnly: directOnly, advancing: true) {
             WatchedRelease.matchesEpisode($0, season: numbers.season, episode: numbers.episode)
+        }
+    }
+
+    /// Diagnostic for an `automaticGroups` call that admitted nothing: per-check counts of the watched
+    /// installation's rows, e.g. `otherAddons=0 audioUnproven=1 release=1`. Never used to decide playback.
+    func automaticRejections(_ groups: [CoreStreamSourceGroup], choice: SeriesSourceSticky.Snapshot?,
+                             season: Int?, episode: Int?, cachedHashes: Set<String> = [],
+                             directOnly: Bool = true) -> String {
+        guard let proof = watchedRelease(choice) else { return "proof=unavailable" }
+        guard let numbers = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode) else {
+            return "episode=unproven"
+        }
+        var otherAddons = 0
+        var counts: [String: Int] = [:]
+        for group in groups {
+            guard PlaybackInstallation.token(for: group.id, profile: proof.profile) == proof.installation else {
+                otherAddons += group.streams.count
+                continue
+            }
+            for row in group.streams {
+                let reason = WatchedRelease.matchesEpisode(row, season: numbers.season, episode: numbers.episode)
+                    ? proof.advanceRejection(row, cachedHashes: cachedHashes, directOnly: directOnly) ?? "identity"
+                    : "episode"
+                counts[reason, default: 0] += 1
+            }
+        }
+        return (["otherAddons=\(otherAddons)"] + counts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" })
+            .joined(separator: " ")
+    }
+
+    /// The watched add-on installation's rows for the target episode, without the release-identity proof.
+    /// A cold automatic advance falls back to these only when `automaticGroups` admits nothing, so an add-on
+    /// whose release tag is per torrent (Torrentio's `torrentio|<hash>`) or whose rows never name English
+    /// audio still advances like a manual Play would, instead of ending on a load failure. The caller still
+    /// ranks them with the strict-episode floor, language order and debrid resolution of the normal lane.
+    func watchedAddonGroups(_ groups: [CoreStreamSourceGroup], choice: SeriesSourceSticky.Snapshot?,
+                            season: Int?, episode: Int?) -> [CoreStreamSourceGroup] {
+        guard let choice, isCurrent, SeriesSourceSticky.admits(choice),
+              let numbers = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode) else { return [] }
+        let installation: String
+        if let known = choice.installation {
+            installation = known
+        } else {
+            guard let addon = choice.addon, !addon.isEmpty else { return [] }
+            let named = installed.filter { $0.name.caseInsensitiveCompare(addon) == .orderedSame }
+            guard named.count == 1,
+                  let token = PlaybackInstallation.token(for: named[0].base, profile: choice.profile) else { return [] }
+            installation = token
+        }
+        return groups.compactMap { group in
+            guard PlaybackInstallation.token(for: group.id, profile: choice.profile) == installation else { return nil }
+            let rows = group.streams.filter {
+                WatchedRelease.matchesEpisode($0, season: numbers.season, episode: numbers.episode)
+            }
+            return rows.isEmpty ? nil : CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: rows)
         }
     }
 }
