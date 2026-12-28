@@ -84,6 +84,7 @@ fun TvLibraryScreen(
     onRandomPlay: (MetaItem, () -> Boolean) -> Unit = { item, _ -> onItem(item) },
     pickerActive: Boolean = true,
     onLocalResume: (MetaItem) -> Unit = onItem,
+    onMixPlay: ((com.vortx.android.ui.library.SeriesMixLaunch) -> Boolean)? = null,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val landingState by landingViewModel.state.collectAsStateWithLifecycle()
@@ -168,7 +169,12 @@ fun TvLibraryScreen(
                 onSmartCollections = onSmartCollections,
                 entryFocusRequesters = entryFocusRequesters,
                 onNetworkShares = onNetworkShares,
-                randomPickHeader = randomPickHeader,
+                randomPickHeader = {
+                    Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                        if (pickerActive) com.vortx.android.ui.library.SeriesMixButton(s.data.owner, onMixPlay, tv = true)
+                        randomPickHeader()
+                    }
+                },
             )
         }
     }

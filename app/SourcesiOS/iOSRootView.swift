@@ -3173,6 +3173,7 @@ struct iOSLibraryView: View {
         case queue        // the download-queue manager (reorder / pause / concurrency), pushed from Downloads
         case watchlist
         case smartCollections
+        case seriesMixes
         case networkShares   // Network shares (NAS / WebDAV / web folder), saved on this device
     }
 
@@ -3278,6 +3279,12 @@ struct iOSLibraryView: View {
                     }
                     .buttonStyle(.plain)
                     if profiles.active?.isKids != true {
+                        NavigationLink(value: LibraryRoute.seriesMixes) {
+                            iOSLibraryHubCard(title: String(localized: "Series Mixes"),
+                                              subtitle: String(localized: "Take turns watching episodes from your saved shows"),
+                                              systemImage: "rectangle.stack.play.fill")
+                        }
+                        .buttonStyle(.plain)
                         NavigationLink(value: LibraryRoute.smartCollections) {
                             iOSLibraryHubCard(title: "Collections", subtitle: "VortX, your rules, folders and optional imports",
                                               systemImage: "line.3.horizontal.decrease.circle.fill")
@@ -3412,6 +3419,7 @@ struct iOSLibraryView: View {
                 case .peerSource(let selection): PeerDownloadDestination(selection: selection)
                 case .watchlist: CinemaWatchlist(onOpen: handleTap, onWatch: watchFromQuickView)
                 case .smartCollections: iOSSmartCollectionsView(onOpen: handleTap)
+                case .seriesMixes: SeriesMixLibraryView()
                 case .networkShares: iOSNetworkSharesView(onPlay: { downloadPlayer = $0 })
                 }
             }

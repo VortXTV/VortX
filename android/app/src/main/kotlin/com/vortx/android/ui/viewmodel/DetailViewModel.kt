@@ -822,6 +822,7 @@ class DetailViewModel(
     private val initialPreferredEpisode: PreferredEpisode? = null,
     private val continueWatchingAdmission: com.vortx.android.home.ContinueWatchingAdmission? = null,
     private val liveStation: com.vortx.android.iptv.LiveStationSelection? = null,
+    private val seriesMix: com.vortx.android.ui.library.SeriesMixLaunch? = null,
 ) : ViewModel() {
 
     private val app = appContext.applicationContext
@@ -1849,7 +1850,7 @@ class DetailViewModel(
         loadMetaOnce(initialProfile)?.let { return publishMeta(it) }
         if (sourceSticky.currentProfileId() != initialProfile) return null
 
-        if (liveStation != null) {
+        if (liveStation != null || seriesMix != null) {
             _metaUnavailable.value = true
             return null
         }
@@ -1887,6 +1888,16 @@ class DetailViewModel(
         seriesOwner?.let(PlaybackOwnerEpoch::isCurrent) == true && seriesViewer != null && seriesAccess() === seriesViewer
 
     private suspend fun routeMeta(): Result<MetaDetail> {
+        if (seriesMix != null) {
+            // A mix must not recover to a different title or fall back to the show's primary episode.
+            if (repo !is NativeCatalogRepository || !seriesMix.current()) {
+                return Result.failure(IllegalStateException("Series mix unavailable"))
+            }
+            return repo.liveMeta(type, metaId, null, mixOwner = seriesMix.owner).mapCatching { detail ->
+                check(seriesMix.acceptsMixEpisode(UiState.Success(detail), initialPreferredEpisode?.videoIdentity))
+                detail
+            }
+        }
         if (repo is NativeCatalogRepository && ordinarySeriesOpening() && sourceRequestFence.currentToken() == null) {
             val candidate = NativeCatalogRepository.SeriesOpening()
             return repo.liveMeta(type, metaId, null, candidate).also { if (it.isSuccess) seriesOpening = candidate }

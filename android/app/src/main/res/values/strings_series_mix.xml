@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="series_mix_title">Series Mixes</string>
+    <string name="series_mix_help">Take turns between saved series. Choose how each show plays. Mixes stay on this device for this profile.</string>
+    <string name="series_mix_need_shows">Save at least two series to your Library to create a mix.</string>
+    <string name="series_mix_new">New mix</string>
+    <string name="series_mix_name">Mix name</string>
+    <string name="series_mix_invalid_name">Choose a unique name of up to 60 characters without links.</string>
+    <string name="series_mix_save">Save mix (%1$d/20)</string>
+    <string name="series_mix_edit_help">Add 2 to 20 series. Each takes a turn from top to bottom. In order loops after the last episode. Unwatched skips episodes you have seen.</string>
+    <string name="series_mix_saved">Saved series</string>
+    <string name="series_mix_find">Find a saved series</string>
+    <string name="series_mix_full">This mix is full. Remove a series to add another.</string>
+    <string name="series_mix_no_matches">No more matching series.</string>
+    <string name="series_mix_add">Add %1$s</string>
+    <string name="series_mix_member">%1$d. %2$s</string>
+    <string name="series_mix_ordered">In order</string>
+    <string name="series_mix_shuffle">Shuffle</string>
+    <string name="series_mix_unwatched">Unwatched</string>
+    <string name="series_mix_up">Move up</string>
+    <string name="series_mix_down">Move down</string>
+    <string name="series_mix_remove">Remove</string>
+    <string name="series_mix_edit">Edit</string>
+    <string name="series_mix_delete">Delete</string>
+    <string name="series_mix_confirm_delete">Delete “%1$s”? Your saved series and watch history will stay in your Library.</string>
+    <string name="series_mix_cancel">Cancel</string>
+    <string name="series_mix_back">Back to mixes</string>
+    <string name="series_mix_close">Close</string>
+    <string name="series_mix_start">Start mix</string>
+    <string name="series_mix_next">Next</string>
+    <string name="series_mix_preview">%1$s · Season %2$d, episode %3$d</string>
+    <string name="series_mix_play">Play episode</string>
+    <string name="series_mix_redraw">Redraw</string>
+    <string name="series_mix_queue">Add to queue</string>
+    <string name="series_mix_queued">Added one episode to your playback queue.</string>
+    <string name="series_mix_queue_error">Could not add this episode. Check your playback queue.</string>
+    <string name="series_mix_watch_help">Play advances the mix when the episode opens. Redrawing or adding it to the queue keeps your place. Return to Series Mixes for the next turn.</string>
+    <string name="series_mix_unavailable">Unavailable series</string>
+    <string name="series_mix_repair">Edit this mix to include at least two available series.</string>
+    <string name="series_mix_none">No eligible episodes found. Check your metadata add-ons or edit the mix.</string>
+    <string name="series_mix_loading">Loading…</string>
+    <string name="series_mix_retry">Try again</string>
+    <string name="series_mix_changed">The mix or Library changed. Reopen the mix to try again.</string>
+    <string name="series_mix_load_error">Could not load your mixes and saved series.</string>
+    <string name="series_mix_error">Could not finish this action. Please try again.</string>
+    <string name="series_mix_progress_error">The episode opened, but your place in this mix could not be saved.</string>
+</resources>

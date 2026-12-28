@@ -54,6 +54,7 @@ import com.vortx.android.player.PlaybackSeekReceipt
 import com.vortx.android.player.boundedSeekBy
 import com.vortx.android.player.followUpSeekMs
 import com.vortx.android.player.PlayerTrack
+import com.vortx.android.player.ReplayCaption
 import com.vortx.android.player.PlaybackStartupEvidence
 import com.vortx.android.player.MpvStartupSample
 import com.vortx.android.player.StartupSampleBudget
@@ -292,9 +293,12 @@ class MpvPlayer private constructor(
         extraBufferCapacity = 32, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private val timingGate = SubtitleTimingEventGate { timingEvents.tryEmit(it) }
     private val referenceRetention = SubtitleReferenceRetention()
+    private val replay by lazy {
+        MpvReplay(mpv::getPropertyString, mpv::setPropertyString, mpv::command, subtitleGenerationGate)
+    }
     private val subtitlePort = object : MpvSubtitlePort {
-        override fun command(args: Array<String>) { mpv.command(args) }
-        override fun setProperty(name: String, value: String) { mpv.setPropertyString(name, value) }
+        override fun command(args: Array<String>) { replay.end(); mpv.command(args) }
+        override fun setProperty(name: String, value: String) { replay.end(); mpv.setPropertyString(name, value) }
         override fun trackList(): String? = mpv.getPropertyString(PROP_TRACK_LIST)
         override fun sid(): Int? = mpv.getPropertyInt(PROP_SID)
     }
@@ -896,6 +900,7 @@ class MpvPlayer private constructor(
         var retireAlignment: (() -> Unit)? = null
         val (loadGeneration, initialSubtitleSelection) = synchronized(subtitleGenerationGate) {
             if (released.get() || originalPlaybackOwner?.isActive != true) return
+            replay.end()
             retireAlignment = automaticSubtitleAlignment.takeRetirement()
             val generation = subtitleLoadGeneration.incrementAndGet()
             videoStartupProbe.retire()
@@ -1170,6 +1175,39 @@ class MpvPlayer private constructor(
         runCatching { mpv.setPropertyString(OPT_DEMUXER_MAX_BYTES_CACHE, value) }
     }
 
+    override fun canReplay(load: Long): Boolean = synchronized(subtitleGenerationGate) {
+        !released.get() && originalPlaybackOwner?.isActive == true && load == _state.value.seekLoad &&
+            metadataLoadIdentity.capture(subtitleLoadGeneration.get(), currentPlayingEntryID()) != null &&
+            mpv.getPropertyBoolean("seekable") == true && mpv.getPropertyBoolean(PROP_EOF_REACHED) == false
+    }
+
+    override fun canStepFrame(backward: Boolean): Boolean = synchronized(subtitleGenerationGate) {
+        val state = _state.value
+        state.isPaused && !state.seekPending && !state.isBuffering && canReplay(state.seekLoad) && replay.canStep(backward)
+    }
+
+    override fun stepFrame(backward: Boolean): Boolean = synchronized(subtitleGenerationGate) {
+        canStepFrame(backward) && replay.step(backward)
+    }
+
+    override val hasTemporarySubtitle: Boolean get() = synchronized(subtitleGenerationGate) { replay.active }
+
+    override fun replaySubtitleTracks(): List<PlayerTrack> = synchronized(subtitleGenerationGate) {
+        if (downloadedCaptions.active || !canReplay(_state.value.seekLoad)) return@synchronized emptyList()
+        val id = replay.hiddenId() ?: return@synchronized emptyList()
+        _state.value.subtitleTracks.filter { it.id == id && !it.selected }
+    }
+
+    override fun showReplaySubtitle(track: PlayerTrack, request: PlayerSubtitleSelection): ReplayCaption? =
+        synchronized(subtitleGenerationGate) {
+            if (track !in replaySubtitleTracks()) return@synchronized null
+            replay.show(track.id) { isSubtitleSelectionCurrentLocked(request) && !downloadedCaptions.active }
+        }
+
+    override fun castSubtitleKey(trackId: Int): String? = synchronized(subtitleGenerationGate) {
+        if (replay.active) null else mountedSubtitleKey(trackId)
+    }
+
     override fun play() { mpv.setPropertyString(PROP_PAUSE, "no") }
     override fun pause() {
         videoStartupProbe.retire()
@@ -1220,6 +1258,7 @@ class MpvPlayer private constructor(
     override fun beginSubtitleSelection(): PlayerSubtitleSelection? {
         val captured = synchronized(subtitleGenerationGate) {
             if (released.get() || originalPlaybackOwner?.isActive != true) return null
+            replay.end()
             val request = subtitleSelections.beginChoice() ?: return null
             downloadedCaptions.clear()
             request to automaticSubtitleAlignment.takeRetirement()
@@ -1294,6 +1333,7 @@ class MpvPlayer private constructor(
     override fun applySubtitleDecision(track: Int?, visible: Boolean, request: PlayerSubtitleSelection): Boolean =
         synchronized(subtitleGenerationGate) {
             if (!isSubtitleSelectionCurrentLocked(request)) return@synchronized false
+            replay.end()
             downloadedCaptions.clear()
             for ((name, value) in mpvPrimarySubtitleWrites(mpv.getPropertyInt(PROP_SID), track, visible)) {
                 mpv.setPropertyString(name, value)

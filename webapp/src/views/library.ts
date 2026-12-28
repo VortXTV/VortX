@@ -4,10 +4,11 @@ import {
   nativeWatchlistItems, profileLocalKey, type CWEntry,
 } from "../lib/store";
 import { continueWatchingIdentityKeys } from "../lib/continue-watching-dedupe";
-import type { MetaItem } from "../lib/types";
 import type { LibraryTiming } from "../lib/libraryTime";
 import { openHomeViewer } from "../lib/homeChoices";
 import { onSessionAuthority } from "../lib/vault";
+import type { Addon, MetaItem } from "../lib/types";
+import { mountSeriesMixes, type MixControls } from "./seriesMixes";
 import { removableCard, posterCard } from "./board";
 import { mdblistSectionHtml, mountMdblistLists } from "./mdblistLists";
 
@@ -86,7 +87,7 @@ function finishControls(): string {
 }
 
 /** Library sort choices affect only the active profile's view on this device. */
-export function renderLibrary(host: HTMLElement): void {
+export function renderLibrary(host: HTMLElement, addons: Addon[] = [], mixes?: MixControls): void {
   // A watchlist edit can repaint the same visit. Navigation and viewer changes start at Off.
   const previous = visit?.resume(host) ?? 0;
   const restore = previous ? preserveFocus(host) : undefined;
@@ -194,10 +195,12 @@ export function renderLibrary(host: HTMLElement): void {
     </section>`;
   }).join("");
   const note = native ? `<p>Account Watchlist changes sync automatically and stay queued offline. Save keeps a separate browser-local bookmark; native Account Library membership is managed in VortX.</p>` : "";
-  host.innerHTML = `<div class="board">${viewer && hasTitles ? finishControls() : ""}${sections}${note}${mdblistSectionHtml()}</div>`;
+  const mixSection = '<section class="rail-section" id="series-mixes" aria-labelledby="mix-title" hidden></section>';
+  host.innerHTML = `<div class="board">${viewer && hasTitles ? finishControls() : ""}${sections}${note}${mixSection}${mdblistSectionHtml()}</div>`;
   const board = host.querySelector?.<HTMLElement>(".board");
   if (board) bindPosterOwner(board, capturePosterViewer());
   for (const mount of bind) mount();
+  mountSeriesMixes(host, addons, mixes);
   mountMdblistLists(host);
 
   const controls = host.querySelector?.<HTMLElement>(".library-finish");

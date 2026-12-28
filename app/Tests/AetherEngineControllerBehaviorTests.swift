@@ -222,6 +222,21 @@ enum SubtitleFileFetcher {
     static func main() async {
         do {
             let (controller, fake) = fresh()
+            check(!controller.replayMediaEligible, "replay waits for the first frame")
+            fake.onFirstFrame?()
+            fake.canSeek = false
+            check(!controller.replayMediaEligible, "an unseekable source cannot replay")
+            fake.canSeek = true
+            fake.isSeeking = true
+            check(controller.replayMediaEligible && !controller.replayTransportReady, "replay waits for seek settlement")
+            fake.isSeeking = false
+            controller.setMuted(true)
+            check(controller.replayTransportReady && controller.replayAudioMuted == true, "replay sees the driver mute")
+            controller.invalidateLoadToken()
+            check(!controller.replayMediaEligible, "a retired mount cannot replay")
+        }
+        do {
+            let (controller, fake) = fresh()
             var deliveries = 0
             func ask(_ time: Double) {
                 controller.requestScrubImage(at: time, current: { true }) { _ in deliveries += 1 }

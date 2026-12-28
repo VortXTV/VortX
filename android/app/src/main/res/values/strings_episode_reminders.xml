@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="reminders_episode_today">A new episode is scheduled for today.</string>
+    <string name="reminders_master">New episode alerts</string>
+    <string name="reminders_master_detail">Notify me about new episodes of series saved in my Library.</string>
+    <string name="reminders_title">Episode reminders</string>
+    <string name="reminders_detail">Choose series, a daily limit and quiet hours for this profile.</string>
+    <string name="reminders_scope">For %1$s on this device. Alerts use local time. Episodes skipped during quiet hours or after the daily limit stay in the calendar.</string>
+    <string name="reminders_limit">Daily limit</string>
+    <string name="reminders_unlimited">No limit</string>
+    <string name="reminders_quiet">Quiet hours</string>
+    <string name="reminders_start">Start %1$02d:00</string>
+    <string name="reminders_end">End %1$02d:00</string>
+    <string name="reminders_earlier">Move %1$s one hour earlier</string>
+    <string name="reminders_later">Move %1$s one hour later</string>
+    <string name="reminders_series">Saved series</string>
+    <string name="reminders_window">Checks cover the first %1$d enabled series in this list. Turn some off to include others.</string>
+    <string name="reminders_empty">Save a series in your Library to choose alerts for it here.</string>
+    <string name="reminders_loading">Loading saved series…</string>
+    <string name="reminders_invalid">These preferences could not be read. Alerts are paused. Save new choices to replace them.</string>
+    <string name="reminders_unavailable">Episode reminders are unavailable for this profile.</string>
+    <string name="reminders_save_error">Could not save these changes. Reopen episode reminders and try again.</string>
+    <string name="reminders_blocked">Android notifications are off. Allow notifications in Android settings to receive alerts.</string>
+    <string name="reminders_save">Save</string>
+    <string name="reminders_cancel">Cancel</string>
+    <string name="reminders_retry">Try again</string>
+</resources>

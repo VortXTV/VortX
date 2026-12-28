@@ -126,10 +126,18 @@ struct LibraryView: View {
                     VStack(alignment: .leading, spacing: Theme.Space.md) {
                         Color.clear.frame(height: 0).scrollToTopAnchor()   // re-select Library tab -> scroll here
                         Text("Library").screenTitleStyle().padding(.horizontal, Theme.Space.screenEdge)
-                        Button(action: selectRandomLibraryItem) {
-                            Label("Random pick", systemImage: "shuffle")
+                        HStack(spacing: Theme.Space.sm) {
+                            Button(action: selectRandomLibraryItem) {
+                                Label("Random pick", systemImage: "shuffle")
+                            }
+                            .buttonStyle(ChipButtonStyle())
+                            if profiles.active?.isKids == false {
+                                NavigationLink { SeriesMixLibraryView() } label: {
+                                    Label("Series Mixes", systemImage: "rectangle.stack.play.fill")
+                                }
+                                .buttonStyle(ChipButtonStyle())
+                            }
                         }
-                        .buttonStyle(ChipButtonStyle())
                         .padding(.horizontal, Theme.Space.screenEdge)
                         .alert("No timed titles fit.", isPresented: $noTimedPick) {
                             Button("OK", role: .cancel) {}

@@ -1,0 +1,18 @@
+<resources>
+    <string name="player_replay_tools">Инструменты повтора</string>
+    <string name="player_replay_start">Задать начало (A)</string>
+    <string name="player_replay_end">Задать конец (B)</string>
+    <string name="player_replay_clear">Сбросить повтор A–B</string>
+    <string name="player_replay_range">A %1$s · B %2$s</string>
+    <string name="player_replay_first">A %1$s · Выберите конец</string>
+    <string name="player_replay_wait">Выберите B минимум через 2 секунды после A, до автопропуска и последних 2 секунд.</string>
+    <string name="player_replay_start_first">Сначала задайте начало</string>
+    <string name="player_replay_subtitles">Повторить с субтитрами</string>
+    <string name="player_replay_about">На 10 секунд назад. Временные субтитры исчезнут при возврате к исходной позиции.</string>
+    <string name="player_replay_no_track">Подходящие субтитры не загружены</string>
+    <string name="player_replay_mute">Субтитры без звука</string>
+    <string name="player_replay_viewing">Для этого видео при отключении звука в плеере</string>
+    <string name="player_replay_previous">Предыдущий кадр</string>
+    <string name="player_replay_next">Следующий кадр</string>
+    <string name="player_replay_unavailable">Повтор недоступен. Проверьте воспроизведение и повторите попытку.</string>
+</resources>

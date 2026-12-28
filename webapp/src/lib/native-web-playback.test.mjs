@@ -173,6 +173,283 @@ afterEach(async()=>{
   Object.assign(globalThis,real);
 });
 
+async function nativeReplayFixture(supported = ["mpv_set_replay_range", "mpv_step_frame"]) {
+  const f = await setup("#/watch/movie/tt5");
+  const invoke = globalThis.__TAURI__.core.invoke;
+  const actions = [];
+  const state = { sample: { positionMs: 20123, durationMs: 1800000, paused: false } };
+  globalThis.__TAURI__.core.invoke = async (name, args) => {
+    const reply = await invoke(name, args);
+    if (name === "server_base_url") reply.methods.push("mpv_replay_position", ...supported);
+    if (name === "mpv_replay_position") return state.sample;
+    if (supported.includes(name)) {
+      actions.push([name, args]);
+      if (state.failed) throw Error("unavailable");
+      if (name === "mpv_set_replay_range") state.armed = args.startMs !== null;
+      if (state.pending) await state.pending;
+    }
+    return reply;
+  };
+  assert.ok(await desktop.primeTorrentServer());
+  await press();
+  const button = action => f.player.querySelector('[data-replay="' + action + '"]');
+  const shown = action => !!button(action) && !button(action).closest("[hidden]");
+  const open = async () => {
+    if (f.player.querySelector(".pa-native").hidden) f.player.querySelector("[data-player-more]").click();
+    await flush();
+    if (shown("tools") && button("tools").getAttribute("aria-expanded") === "false") button("tools").click();
+  };
+  const pick = async action => {
+    await open();
+    assert.ok(shown(action), "native replay action " + action);
+    button(action).focus();
+    button(action).click();
+    await flush();
+  };
+  return { f, state, actions, button, open, shown, pick };
+}
+
+test("native marks take fresh session-bound samples and Clear crosses the same narrow bridge", async () => {
+  const ui = await nativeReplayFixture();
+  const { state, f, actions } = ui;
+  await ui.pick("a");
+  assert.match(ui.button("tools").textContent, /A 0:20/);
+  state.sample.positionMs = 21500;
+  await ui.pick("b");
+  assert.deepEqual(actions, []);
+  state.sample.positionMs = 36789;
+  await ui.pick("b");
+  assert.deepEqual(actions, [["mpv_set_replay_range", { sessionId: "1", startMs: 20123, endMs: 36789 }]]);
+  assert.match(ui.button("tools").textContent, /A 0:20.*B 0:36/);
+  assert.ok(!ui.shown("frame") && !ui.shown("captions") && !ui.shown("mute"));
+  await ui.pick("clear");
+  assert.deepEqual(actions.at(-1), ["mpv_set_replay_range", { sessionId: "1", startMs: null, endMs: null }]);
+  assert.equal(ui.shown("clear"), false);
+  await ui.pick("a");
+  state.sample.positionMs = 101000;
+  await ui.pick("b");
+  f.progress({ payload: { sessionId: "1", positionMs: 1720000, durationMs: 1800000 } });
+  await flush();
+  assert.deepEqual(actions.at(-1), ["mpv_set_replay_range", { sessionId: "1", startMs: null, endMs: null }]);
+  assert.ok(!ui.shown("clear"));
+});
+
+function leaveAndReturn() {
+  for (const id of ["other", "owner"]) {
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: "vortx.web.activeProfile.v1", newValue: id }));
+  }
+}
+
+test("leaving and returning between polls clears the shell repeat immediately", async () => {
+  const ui = await nativeReplayFixture();
+  await ui.pick("a");
+  ui.state.sample.positionMs = 35500;
+  await ui.pick("b");
+  assert.equal(ui.state.armed, true);
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: "unrelated" }));
+  assert.equal(ui.state.armed, true);
+  leaveAndReturn();
+  await flush();
+  assert.equal(ui.state.armed, false);
+  assert.equal(ui.actions.length, 2);
+  assert.deepEqual(ui.actions[1], ["mpv_set_replay_range", { sessionId: "1", startMs: null, endMs: null }]);
+  assert.ok(!ui.shown("tools"));
+});
+
+test("a pending frame sample loses permission even if the same viewer returns before the reply", async () => {
+  const ui = await nativeReplayFixture();
+  ui.state.sample.paused = true;
+  await ui.open();
+  assert.ok(ui.shown("frame"));
+  const waiting = later();
+  ui.state.sample = waiting.promise;
+  ui.button("frame").click();
+  await flush();
+  assert.equal(ui.f.commands.at(-1), "mpv_replay_position");
+  leaveAndReturn();
+  waiting.release({ positionMs: 24500, durationMs: 1800000, paused: true });
+  await flush();
+  assert.deepEqual(ui.actions, []);
+  assert.ok(!ui.shown("frame"));
+});
+
+test("native frame step needs both a reported pause and capability, including at activation", async () => {
+  const ui = await nativeReplayFixture(["mpv_step_frame"]);
+  ui.state.sample.paused = true;
+  await ui.open();
+  assert.ok(!ui.shown("a"));
+  assert.ok(ui.shown("frame"));
+  ui.state.sample.paused = false;
+  ui.button("frame").click();
+  await flush();
+  assert.deepEqual(ui.actions, []);
+  native.dismissNativeBrowser();
+  ui.state.sample.paused = true;
+  await ui.pick("frame");
+  assert.deepEqual(ui.actions, [["mpv_step_frame", { sessionId: "1" }]]);
+  assert.equal(ui.f.commands.includes("mpv_seek_relative"), false);
+});
+
+test("late marks cannot mutate a replacement session or an account that lost ownership", async () => {
+  const ui = await nativeReplayFixture(["mpv_set_replay_range"]);
+  await ui.pick("a");
+  const waiting = later();
+  ui.state.sample = waiting.promise;
+  ui.button("b").click();
+  ui.button("b").click();
+  await flush();
+  ui.f.account++;
+  waiting.release({ positionMs: 50000, durationMs: 1800000, paused: true });
+  await flush();
+  assert.deepEqual(ui.actions, []);
+  await pollStatus();
+  ui.button("a")?.click();
+  await flush();
+  assert.deepEqual(ui.actions, []);
+});
+
+test("unadvertised native replay, including a legacy shell, stays out of the menu", async () => {
+  const f = await setup();
+  await press();
+  f.player.querySelector("[data-player-more]").click();
+  await flush();
+  assert.ok(!f.player.querySelector('[data-replay="tools"]'));
+  assert.ok(!f.commands.includes("mpv_replay_position"));
+});
+
+test("an in-range native seek retains repeat and an outside seek follows the shell's actual range", async () => {
+  const ui = await nativeReplayFixture();
+  await ui.pick("a");
+  ui.state.sample.positionMs = 53123;
+  await ui.pick("b");
+  Object.assign(ui.state.sample, { startMs: 20123, endMs: 53123, positionMs: 30123 });
+  const seek = () => ui.f.player.onclick({ target: ui.f.player.querySelector('[data-native-action="fwd10"]') });
+  seek();
+  await flush();
+  assert.equal(ui.actions.length, 1, "no redundant unconditional clear on a relative seek");
+  assert.match(ui.button("tools").textContent, /A 0:20.*B 0:53/);
+  ui.state.sample = { positionMs: 57000, durationMs: 1800000, paused: false };
+  seek();
+  await flush();
+  assert.doesNotMatch(ui.button("tools").textContent, /B 0:53/);
+});
+
+test("a delayed native range cannot rearm after Clear or a transfer to another file", async () => {
+  const ui = await nativeReplayFixture();
+  await ui.pick("a");
+  ui.state.sample.positionMs = 44000;
+  const waiting = later();
+  ui.state.pending = waiting.promise;
+  await ui.pick("b");
+  assert.equal(ui.actions.length, 1);
+  ui.button("clear").click();
+  native.dismissNativeBrowser();
+  await ui.open();
+  assert.ok(!ui.shown("a"), "a late cleanup cannot collide with a newer set on the same file");
+  assert.equal(ui.state.armed, false, "Clear must reach the shell before the install replies");
+  assert.equal(ui.actions.length, 2);
+  waiting.release();
+  await flush();
+  assert.ok(!ui.shown("clear"));
+  assert.equal(ui.actions.length, 3, "late installation success still requires a compensating Clear");
+  assert.deepEqual(ui.actions.at(-1), ["mpv_set_replay_range", { sessionId: "1", startMs: null, endMs: null }]);
+});
+
+test("a rejected range has visible feedback, and a live native item gets no replay contract", async () => {
+  const ui = await nativeReplayFixture();
+  await ui.pick("a");
+  ui.state.sample.positionMs = 30000;
+  ui.state.failed = true;
+  await ui.pick("b");
+  assert.doesNotMatch(ui.button("tools").textContent, /B 0:30/);
+  assert.match(ui.f.player.querySelector("[data-replay-status]").textContent, /Could not repeat/);
+  await native.playNative(torrent, "Scheduled", { live: true, item: { id: "s", type: "movie", name: "Scheduled" } });
+  await ui.open();
+  assert.ok(!ui.button("tools"));
+});
+
+test("a lost native range reply must not suppress status monitoring or restore a cancelled range", async t => {
+  const ui = await nativeReplayFixture();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await ui.pick("a");
+  ui.state.sample.positionMs = 44000;
+  const waiting = later();
+  ui.state.pending = waiting.promise;
+  await ui.pick("b");
+  t.mock.timers.tick(8000);
+  await flush();
+  assert.equal(ui.state.armed, false, "do not await a potentially lost reply to clear the native loop");
+  assert.equal(ui.actions.length, 2);
+  const before = ui.f.commands.filter(key => key === "mpv_status").length;
+  await pollStatus();
+  assert.equal(ui.f.commands.filter(key => key === "mpv_status").length, before + 1);
+  waiting.release();
+  await flush();
+  assert.equal(ui.actions.length, 3, "also clear a late native success");
+  assert.deepEqual(ui.actions.at(-1), ["mpv_set_replay_range", { sessionId: "1", startMs: null, endMs: null }]);
+  assert.ok(!ui.shown("clear"));
+});
+
+test("a permanently lost B reply cannot strand native playback or disable later marks", async t => {
+  const ui = await nativeReplayFixture();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await ui.pick("a");
+  ui.state.sample.positionMs = 44000;
+  ui.state.pending = new Promise(() => {});
+  await ui.pick("b");
+  ui.state.pending = null;
+  assert.equal(ui.state.armed, true);
+  t.mock.timers.tick(5100);
+  await flush();
+  assert.deepEqual(ui.actions[1], ["mpv_set_replay_range", { sessionId: "1", startMs: null, endMs: null }]);
+  assert.equal(ui.state.armed, false);
+  native.dismissNativeBrowser();
+  await ui.pick("a");
+  assert.match(ui.button("tools").textContent, /A 0:44/);
+});
+
+test("a failed timeout cleanup keeps the shell's confirmed repeat available for an explicit Clear", async t => {
+  const ui = await nativeReplayFixture();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await ui.pick("a");
+  ui.state.sample.positionMs = 44000;
+  ui.state.pending = new Promise(() => {});
+  await ui.pick("b");
+  ui.state.pending = null;
+  ui.state.failed = true;
+  Object.assign(ui.state.sample, { positionMs: 30000, startMs: 20123, endMs: 44000 });
+  t.mock.timers.tick(5100);
+  await flush();
+  assert.equal(ui.state.armed, true);
+  assert.ok(ui.shown("clear"));
+  assert.match(ui.button("tools").textContent, /A 0:20.*B 0:44/);
+  ui.state.failed = false;
+  await ui.pick("clear");
+  assert.equal(ui.state.armed, false);
+  assert.ok(!ui.shown("clear"));
+});
+
+test("a late reply for a timed-out range cannot erase a newer repeat in the same native file", async t => {
+  const ui = await nativeReplayFixture();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const waiting = later();
+  await ui.pick("a");
+  ui.state.sample.positionMs = 44000;
+  ui.state.pending = waiting.promise;
+  await ui.pick("b");
+  ui.state.pending = null;
+  t.mock.timers.tick(5100);
+  await flush();
+  native.dismissNativeBrowser();
+  await ui.pick("a");
+  ui.state.sample.positionMs = 52000;
+  await ui.pick("b");
+  waiting.release();
+  await flush();
+  assert.equal(ui.state.armed, true);
+  assert.deepEqual(ui.actions.at(-1), ["mpv_set_replay_range", { sessionId: "1", startMs: 44000, endMs: 52000 }]);
+});
+
 const unindexed = { infoHash: torrent.infoHash, name: torrent.name };
 const episodeLink = "#/watch/series/tt9?s=1&e=1&t=94";
 

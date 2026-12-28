@@ -177,3 +177,69 @@ test("a repeated startup check cannot strand a playing session or invalidate its
   await desktop.setNativePaused(true);
   assert.equal(calls.at(-1)[0], "mpv_set_paused");
 });
+
+test("only negotiated replay capabilities can address the exact active session", async () => {
+  globalThis.fetch = async () => ({ ok: true });
+  const extras = ["mpv_replay_position", "mpv_set_replay_range", "mpv_step_frame"];
+  for (const advertised of [base, reply, { ...reply, methods: methods.concat(extras.slice(1)) }]) {
+    globalThis.__TAURI__ = shell(advertised);
+    assert.ok(await desktop.primeTorrentServer());
+    assert.ok(await desktop.playTorrent(stream));
+    assert.equal(desktop.captureNativeReplay(), undefined);
+    await desktop.stopTorrent();
+  }
+  globalThis.__TAURI__ = shell({ ...reply, methods: methods.concat(extras) });
+  const invoke = globalThis.__TAURI__.core.invoke;
+  let position;
+  globalThis.__TAURI__.core.invoke = async (name, args) => {
+    await Promise.resolve();
+    const value = await invoke(name, args);
+    if (name === "mpv_replay_position") return position;
+    return value;
+  };
+  assert.ok(await desktop.primeTorrentServer());
+  assert.equal(desktop.captureNativeReplay(), undefined);
+  assert.ok(await desktop.playTorrent(stream));
+  const replay = desktop.captureNativeReplay();
+  const good = { positionMs: 30123, durationMs: 600000, paused: true };
+  for (position of [null, {}, { ...good, positionMs: -1 }, { ...good, durationMs: NaN },
+    { ...good, positionMs: 700000 }, { ...good, paused: 1 }, { ...good, positionMs: 1.5 }]) {
+    assert.equal(await replay.position(), null);
+  }
+  position = { ...good, private: "ignored" };
+  assert.deepEqual(await replay.position(), good);
+  for (const extra of [{ startMs: 2000 }, { startMs: 1000, endMs: 2000 }, { startMs: 1000, endMs: 590000 }]) {
+    position = { ...good, ...extra };
+    assert.equal(await replay.position(), null);
+  }
+  position = { ...good, startMs: 1000, endMs: 49000 };
+  assert.deepEqual(await replay.position(), position);
+  assert.deepEqual(calls.at(-1), ["mpv_replay_position", { sessionId: "53" }]);
+  for (const args of [[-1, 5000], [null, 5000], [1, null], [0, 1999], [0, Infinity], [0, 3000.5]]) {
+    const count = calls.length;
+    assert.equal(await replay.range(...args), false);
+    assert.equal(calls.length, count);
+  }
+  assert.ok(await replay.range(0, 2500));
+  assert.deepEqual(calls.at(-1), ["mpv_set_replay_range", { sessionId: "53", startMs: 0, endMs: 2500 }]);
+  assert.ok(await replay.range(null, null));
+  assert.deepEqual(calls.at(-1), ["mpv_set_replay_range", { sessionId: "53", startMs: null, endMs: null }]);
+  assert.ok(await replay.step());
+  assert.deepEqual(calls.at(-1), ["mpv_step_frame", { sessionId: "53" }]);
+  const late = Promise.withResolvers();
+  position = late.promise;
+  const read = replay.position();
+  await desktop.stopTorrent();
+  assert.ok(await desktop.playTorrent(stream));
+  late.resolve(good);
+  assert.equal(await read, null, "even a reused session number cannot restore a retired reader");
+  const count = calls.length;
+  assert.equal(await replay.range(0, 5000), false);
+  assert.equal(await replay.step(), false);
+  assert.equal(calls.length, count);
+  const captured = desktop.captureNativeReplay();
+  globalThis.__TAURI__ = shell({ ...reply, methods: methods.concat(extras) });
+  assert.equal(await captured.step(), false);
+  assert.equal(await captured.position(), null);
+  assert.equal(calls.length, count);
+});

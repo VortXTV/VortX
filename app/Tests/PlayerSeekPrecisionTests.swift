@@ -92,6 +92,7 @@ import Foundation
 
     static func main() {
         checkRemoteSteps()
+        check(PlayerSeekPrecision.landsExactly(reason: "replay"), "replay requests the marked boundary")
         // Apple TV names a manual skip "skip"; iOS and Mac name the skipped segment kind.
         check(PlayerSeekPrecision.landsExactly(reason: "skip"), "Apple TV Skip Intro and Skip Credits land exactly")
         for kind in [SkipSegment.Kind.intro, .recap, .credits, .preview] {

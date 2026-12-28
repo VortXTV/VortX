@@ -62,6 +62,7 @@ import {
 import { TIMING_COPY } from "../lib/subtitleTimingContract";
 import { AUTO_SKIP_CHOICES, parseAutoSkipDelay, type AutoSkipKinds } from "../lib/autoSkip";
 import { autoSkipKindSetting } from "../lib/autoSkipKinds";
+import { ALERT_CAPS, episodeAlertSettings } from "../lib/episodeAlerts";
 import { viewerLocal } from "../lib/viewerLocal";
 import { STILL_WATCHING_EPISODE_CHOICES, parseStillWatchingEpisodes } from "../lib/stillWatching";
 import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
@@ -153,6 +154,7 @@ let releasesNotice = "";
 let captions: ReturnType<typeof captionEditor>;
 let previews: ReturnType<typeof previewEditor>;
 let retryEditor: ReturnType<typeof badSourceAutoRetrySetting> = null;
+let alertEditor: ReturnType<typeof episodeAlertSettings> = null;
 let skipEditor: ReturnType<typeof autoSkipKindSetting> = null;
 let sourceEditor: ReturnType<typeof sourcePreferenceEditor> = null;
 let markEditor: ReturnType<typeof sourceMarks> = null;
@@ -214,6 +216,8 @@ export function renderSettings(target: HTMLElement): void {
   const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
   previews = unavailable || active.kids ? undefined : previewEditor(active.id, active.nativeBinding);
   retryEditor = unavailable || active.kids ? null : badSourceAutoRetrySetting(active.id, active.nativeBinding);
+  alertEditor = unavailable || active.kids ? null : episodeAlertSettings();
+  if (alertEditor?.viewer.id !== active.id || alertEditor.viewer.binding !== active.nativeBinding) alertEditor = null;
   const skipViewer = unavailable || active.kids ? null : viewerLocal("auto-skip-kinds");
   skipEditor = skipViewer && skipViewer.id === active.id && skipViewer.binding === active.nativeBinding
     ? autoSkipKindSetting(skipViewer) : null;
@@ -244,7 +248,7 @@ export function renderSettings(target: HTMLElement): void {
         "On Apple devices and Android phones, open Settings → Integrations. On Android TV, open Settings → Trakt & SIMKL. Android offers optional read-only watched badges on the owner’s Home screen. Playback here does not scrobble to Trakt."))}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
       ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled, skipEditor?.values)}
-      ${notificationsSection(s.episodeAlerts)}
+      ${unavailable || active.kids ? "" : notificationsSection()}
       ${streamsSection(s)}
       ${usenetReleasesSection()}
       ${appearanceSection(s.accentID, s.background, s.textScale, s.performance, badgeEditor ? look : null)}
@@ -578,12 +582,33 @@ function trailerLanguageRow(code: string | undefined): string {
   return row("Trailer language", select, "Automatic follows your audio language, then your browser's language.");
 }
 
-function notificationsSection(episodeAlerts: boolean): string {
-  return group(
-    "Notifications",
-    row("New episode alerts", toggle("toggle-alerts", episodeAlerts)),
-    "Get a browser notification when a new episode of a series you opened is about to air. Your browser will ask for notification permission the first time you turn this on.",
-  );
+function notificationsSection(): string {
+  const master = "New episode alerts";
+  if (!alertEditor) return group("Notifications", row(master, toggle("toggle-alerts", false, true, master),
+    "Reminders need an active profile and access to local storage."));
+  const { value, browser } = alertEditor;
+  const cap = "Daily alert limit";
+  const quiet = "Quiet hours";
+  const step = (action: string, name: string, n: number) => {
+    const time = String(n).padStart(2, "0") + ":00";
+    return row(name, `<div class="stepper" role="group" aria-label="${name}">
+      <button class="stepper-btn" data-action="${action}" data-dir="-1" aria-label="${name} earlier, currently ${time}">−</button>
+      <span class="stepper-value" aria-live="polite">${time}</span>
+      <button class="stepper-btn" data-action="${action}" data-dir="1" aria-label="${name} later, currently ${time}">+</button>
+    </div>`);
+  };
+  const controls = value.enabled ? row(cap, segmented(ALERT_CAPS.map(n => ({
+    value: String(n), label: n ? String(n) : "No limit", on: value.cap === n,
+  })), "alert-cap", "cap", cap), "Resets at local midnight.") +
+    row(quiet, toggle("alert-quiet", value.quiet, false, quiet), "Skip alerts during these hours in local time.") +
+    (value.quiet ? step("alert-from", "Quiet from", value.from) + step("alert-until", "Quiet until", value.until) : "") : "";
+  return group("Notifications",
+    row(master, toggle("toggle-alerts", value.enabled, false, master),
+      "Choose Episode alerts on a series page. Reopen the series to refresh its schedule.",
+      value.enabled ? "Turning this off clears your series reminders." : undefined) +
+    controls + '<p class="settings-footer" role="status" data-alert-status></p>',
+    browser ? "While VortX is open and visible, reminders appear in VortX or as private browser notifications if you allow them. Turning this on may ask for permission."
+      : "Reminders appear in VortX only while it’s open and visible. Only episodes with a confirmed airtime can trigger a reminder.");
 }
 
 /** One-tap quality presets: each bundles several Streams knobs. "Custom" = none match exactly. */
@@ -1104,7 +1129,17 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
     case "toggle-controller":
       return commit({ controllerEnabled: !getSettings().controllerEnabled });
     case "toggle-alerts":
-      return toggleAlerts();
+    case "alert-cap":
+    case "alert-quiet":
+    case "alert-from":
+    case "alert-until": {
+      if (!alertEditor || !host?.contains(hit.node)) return true;
+      const saved = alertEditor.edit(hit.action, d.cap ?? d.dir);
+      rerender();
+      const status = host.querySelector("[data-alert-status]");
+      if (!saved && status) status.textContent = "Could not save this choice. Check your profile and browser storage.";
+      return true;
+    }
     case "source-move":
       return moveSource(d.type as SourceType, Number(d.dir) || 0);
     case "caption-style":
@@ -1220,17 +1255,6 @@ function changeTint(node: HTMLElement, category?: string, colour?: string): bool
 /** Persist a settings patch, re-render the screen, and report the click as consumed. */
 function commit(patch: Partial<Settings>): boolean {
   updateSettings(patch);
-  rerender();
-  return true;
-}
-
-/** Toggle new-episode alerts; request browser notification permission the first time it is turned on. */
-function toggleAlerts(): boolean {
-  const next = !getSettings().episodeAlerts;
-  updateSettings({ episodeAlerts: next });
-  if (next && "Notification" in window && Notification.permission === "default") {
-    void Notification.requestPermission();
-  }
   rerender();
   return true;
 }

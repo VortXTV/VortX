@@ -2690,264 +2690,275 @@ fun PlayerScreen(
         }
     }
     SideEffect { subtitleTimingPorts.current = subtitleTimingPort }
-    // Pauses and resumes, with the playhead itself, and seeks drive the hand timing tools (design S3).
-    LaunchedEffect(engine, subtitleTimingHost) {
-        engine.state.map { it.isPaused }.distinctUntilChanged().collect { paused ->
-            subtitleTimingHost.playback(paused, engine.currentPositionMs)
-        }
-    }
-    LaunchedEffect(subtitleTimingHost) {
-        subtitleTimingSeeks.collect { positionMs -> subtitleTimingHost.seeked(positionMs) }
-    }
-    // The player's timing events drive the machine (design S1). A picked community row stops showing
-    // "Loading..." once its file is on screen; from then on the status line owns "Checking timing...".
-    LaunchedEffect(engine, subtitleTimingHost) {
-        engine.subtitleTimingEvents.collect { event ->
-            if (!admitCurrentSubtitleEngine { true }) return@collect
-            if (event is PlayerSubtitleTimingEvent.Mounted && poolLoadingSelection === event.request) {
-                poolLoadingId = null
-                poolLoadingSelection = null
+    // Keep track and progress effects in separate JVM methods. Their state and keys belong to this player.
+    @Composable
+    @androidx.compose.runtime.NonRestartableComposable
+    fun BindTrackEffects() {
+        // Pauses and resumes, with the playhead itself, and seeks drive the hand timing tools (design S3).
+        LaunchedEffect(engine, subtitleTimingHost) {
+            engine.state.map { it.isPaused }.distinctUntilChanged().collect { paused ->
+                subtitleTimingHost.playback(paused, engine.currentPositionMs)
             }
+        }
+        LaunchedEffect(subtitleTimingHost) {
+            subtitleTimingSeeks.collect { positionMs -> subtitleTimingHost.seeked(positionMs) }
+        }
+        // The player's timing events drive the machine (design S1). A picked community row stops showing
+        // "Loading..." once its file is on screen; from then on the status line owns "Checking timing...".
+        LaunchedEffect(engine, subtitleTimingHost) {
+            engine.subtitleTimingEvents.collect { event ->
+                if (!admitCurrentSubtitleEngine { true }) return@collect
+                if (event is PlayerSubtitleTimingEvent.Mounted && poolLoadingSelection === event.request) {
+                    poolLoadingId = null
+                    poolLoadingSelection = null
+                }
+                subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
+                subtitleTimingHost.onPlayerEvent(event)
+            }
+        }
+        // Opening the Timing page reads what the player can do now, and gives a track the player already shows a
+        // timing state when nothing has mounted one yet (a file's own default track, for example).
+        LaunchedEffect(engine, subtitleTimingHost, controlSheet.value == ControlSheet.SUBTITLE_SETTINGS) {
+            if (controlSheet.value != ControlSheet.SUBTITLE_SETTINGS || !admitCurrentSubtitleEngine { true }) return@LaunchedEffect
             subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
-            subtitleTimingHost.onPlayerEvent(event)
-        }
-    }
-    // Opening the Timing page reads what the player can do now, and gives a track the player already shows a
-    // timing state when nothing has mounted one yet (a file's own default track, for example).
-    LaunchedEffect(engine, subtitleTimingHost, controlSheet.value == ControlSheet.SUBTITLE_SETTINGS) {
-        if (controlSheet.value != ControlSheet.SUBTITLE_SETTINGS || !admitCurrentSubtitleEngine { true }) return@LaunchedEffect
-        subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
-        if (subtitleTimingHost.ui.value.activeKey == null) {
-            latestState.subtitleTracks.firstOrNull { it.selected }?.let(::mountShownSubtitleTiming)
-        }
-    }
-    LaunchedEffect(playbackSessionKey, engine) {
-        fun admitLookup(action: () -> Boolean): Boolean = withCurrentSubtitleOwnerState {
-            latestSubtitleEngine === engine && action()
-        }
-        try {
-            if (currentPlayable.isTrailer) return@LaunchedEffect
-            val ref = currentPlayable.mediaRef ?: return@LaunchedEffect
-            val (type, videoId) = SubtitleAddonService.queryFor(ref) ?: return@LaunchedEffect
-            val repo = (context.applicationContext as? VortXApplication)?.catalogRepository ?: return@LaunchedEffect
-            if (!admitLookup { true }) return@LaunchedEffect
-            val installed = repo.installedAddons().getOrNull().orEmpty()
-            if (!admitLookup { true }) return@LaunchedEffect
-            val sources = SubtitleAddonService.installedSources(installed)
-            val store = TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context))
-            if (sourceSwitchState.currentSource?.streamSubtitles?.isNotEmpty() == true &&
-                com.vortx.android.profile.ProfileStore.sharedOrNull()?.active?.isKids == false) {
-                val attached = StreamSubtitleChoices.inventory(sourceSwitchState, installed,
-                    context.getString(com.vortx.android.R.string.track_tag_forced))
-                val found = TrackSelector.keepingPreferredSubtitleLanguages(attached, store.subtitlesOnlyPreferred,
-                    store.current.subtitleLanguages, AddonSubtitle::lang)
-                admitLookup { streamSubtitles = found; true }
+            if (subtitleTimingHost.ui.value.activeKey == null && !engine.hasTemporarySubtitle) {
+                latestState.subtitleTracks.firstOrNull { it.selected }?.let(::mountShownSubtitleTiming)
             }
-            if (sources.isEmpty()) return@LaunchedEffect
-            val lookupContext = currentCoroutineContext()
-            SubtitleAddonService.discoverForPlayback(
-                sources, type, videoId, currentPlayable.subtitleMetadata,
-                publish = { rows ->
-                    lookupContext.ensureActive()
-                    val found = TrackSelector.keepingPreferredSubtitleLanguages(
-                        items = rows,
-                        enabled = store.subtitlesOnlyPreferred,
-                        preferredLanguages = store.current.subtitleLanguages,
-                        language = AddonSubtitle::lang,
-                    )
-                    admitLookup {
-                        addonSubtitles = found
-                        addonLookupSettled = true
-                        true
+        }
+        LaunchedEffect(playbackSessionKey, engine) {
+            fun admitLookup(action: () -> Boolean): Boolean = withCurrentSubtitleOwnerState {
+                latestSubtitleEngine === engine && action()
+            }
+            try {
+                if (currentPlayable.isTrailer) return@LaunchedEffect
+                val ref = currentPlayable.mediaRef ?: return@LaunchedEffect
+                val (type, videoId) = SubtitleAddonService.queryFor(ref) ?: return@LaunchedEffect
+                val repo = (context.applicationContext as? VortXApplication)?.catalogRepository ?: return@LaunchedEffect
+                if (!admitLookup { true }) return@LaunchedEffect
+                val installed = repo.installedAddons().getOrNull().orEmpty()
+                if (!admitLookup { true }) return@LaunchedEffect
+                val sources = SubtitleAddonService.installedSources(installed)
+                val store = TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context))
+                if (sourceSwitchState.currentSource?.streamSubtitles?.isNotEmpty() == true &&
+                    com.vortx.android.profile.ProfileStore.sharedOrNull()?.active?.isKids == false) {
+                    val attached = StreamSubtitleChoices.inventory(sourceSwitchState, installed,
+                        context.getString(com.vortx.android.R.string.track_tag_forced))
+                    val found = TrackSelector.keepingPreferredSubtitleLanguages(attached, store.subtitlesOnlyPreferred,
+                        store.current.subtitleLanguages, AddonSubtitle::lang)
+                    admitLookup { streamSubtitles = found; true }
+                }
+                if (sources.isEmpty()) return@LaunchedEffect
+                val lookupContext = currentCoroutineContext()
+                SubtitleAddonService.discoverForPlayback(
+                    sources, type, videoId, currentPlayable.subtitleMetadata,
+                    publish = { rows ->
+                        lookupContext.ensureActive()
+                        val found = TrackSelector.keepingPreferredSubtitleLanguages(
+                            items = rows,
+                            enabled = store.subtitlesOnlyPreferred,
+                            preferredLanguages = store.current.subtitleLanguages,
+                            language = AddonSubtitle::lang,
+                        )
+                        admitLookup {
+                            addonSubtitles = found
+                            addonLookupSettled = true
+                            true
+                        }
+                    },
+                    awaitRetry = {
+                        snapshotFlow { controlSheet.value }.first { it == ControlSheet.SUBTITLE }
+                        lookupContext.ensureActive()
+                        admitLookup { true }
+                    },
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A terminal lookup failure may use the pool, but canceled old work may not publish.
+            } finally {
+                currentCoroutineContext().ensureActive()
+                admitLookup { addonLookupSettled = true; true }
+            }
+        }
+        // Preference-driven auto track selection (the Android port of Apple TrackSelector). Audio and subtitle
+        // inventories can arrive independently, so each type gets one default decision once *its own*
+        // selectable inventory appears. A viewer's manual or external subtitle pick holds that type until this
+        // loaded engine is replaced; a late inventory must not clobber manual Off or a selected add-on track.
+        // Read once per load alongside the preferences: when ON, the auto audio pick follows the subtitle chain
+        // (Apple `matchAudioSub`). Separate from [trackPreferences] because it is not part of the value struct.
+        LaunchedEffect(playbackSessionKey, engine, playerState.audioTracks, playerState.subtitleTracks, trackSelectionPhases) {
+            val audioTracks = latestState.audioTracks
+            val subtitleTracks = latestState.subtitleTracks
+            val match = TrackSelector.suppressFullCaptions(audioTracks, trackPreferences)
+            var retireAutomaticCaption = false
+            if (match != null && subtitleSeriesKey?.let(seriesSubtitleMemory::choice) == null) {
+                val next = trackSelectionPhases.followAudio(match)
+                if (next != trackSelectionPhases) {
+                    if (trackSelectionPhases.automaticAddon || trackSelectionPhases.poolAttempted) {
+                        retireAutomaticCaption = true
+                        automaticPoolRequest?.cancel()
+                        cancelAddonSubtitlePreparation()
                     }
-                },
-                awaitRetry = {
-                    snapshotFlow { controlSheet.value }.first { it == ControlSheet.SUBTITLE }
-                    lookupContext.ensureActive()
-                    admitLookup { true }
-                },
+                    trackSelectionPhases = next
+                }
+            }
+            val defaults = trackSelectionPhases.automaticDefaults(
+                hasSelectableAudio = audioTracks.isNotEmpty(),
+                hasSelectableSubtitle = subtitleTracks.isNotEmpty(),
             )
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            // A terminal lookup failure may use the pool, but canceled old work may not publish.
-        } finally {
-            currentCoroutineContext().ensureActive()
-            admitLookup { addonLookupSettled = true; true }
-        }
-    }
-    // Preference-driven auto track selection (the Android port of Apple TrackSelector). Audio and subtitle
-    // inventories can arrive independently, so each type gets one default decision once *its own*
-    // selectable inventory appears. A viewer's manual or external subtitle pick holds that type until this
-    // loaded engine is replaced; a late inventory must not clobber manual Off or a selected add-on track.
-    // Read once per load alongside the preferences: when ON, the auto audio pick follows the subtitle chain
-    // (Apple `matchAudioSub`). Separate from [trackPreferences] because it is not part of the value struct.
-    LaunchedEffect(playbackSessionKey, engine, playerState.audioTracks, playerState.subtitleTracks, trackSelectionPhases) {
-        val audioTracks = latestState.audioTracks
-        val subtitleTracks = latestState.subtitleTracks
-        val match = TrackSelector.suppressFullCaptions(audioTracks, trackPreferences)
-        var retireAutomaticCaption = false
-        if (match != null && subtitleSeriesKey?.let(seriesSubtitleMemory::choice) == null) {
-            val next = trackSelectionPhases.followAudio(match)
-            if (next != trackSelectionPhases) {
-                if (trackSelectionPhases.automaticAddon || trackSelectionPhases.poolAttempted) {
-                    retireAutomaticCaption = true
-                    automaticPoolRequest?.cancel()
-                    cancelAddonSubtitlePreparation()
-                }
-                trackSelectionPhases = next
+            if (defaults.isEmpty && !retireAutomaticCaption) return@LaunchedEffect
+            // Inherited audio waits for its own matching inventory, independent of the subtitle default.
+            if (defaults.selectAudio && admission.intent == null && admission.preferredTracks(audioTracks).isEmpty()) {
+                val pick = TrackSelector.select(audioTracks, subtitleTracks, trackPreferences, matchAudioSub,
+                    com.vortx.android.player.audio.AudioRoute.current(context))
+                pick.audioId?.let { engine.selectAudioTrack(it) }
+                val id = pick.audioId ?: audioTracks.singleOrNull { it.selected }?.id
+                trackSelectionPhases = trackSelectionPhases.copy(audioChoice = id?.let { TrackChoice(it, pick.audioReason) })
             }
+            // An app-drawn caption may be active without any embedded rows. Clear it on a language
+            // change while leaving the subtitle phase open for a late forced track.
+            if (retireAutomaticCaption && !defaults.selectSubtitle) {
+                engine.captureSubtitleSelection()?.let { original ->
+                    if (engine.applySubtitleDecision(null, false, original)) {
+                        subtitleTimingHost.subtitleOff()
+                        trackSelectionPhases = trackSelectionPhases.copy(subtitleChoice = TrackChoice(
+                            TrackSelector.SUBTITLE_OFF, if (match == true) R.string.track_reason_same_audio
+                            else R.string.track_reason_unmatched))
+                    }
+                }
+            }
+            if (defaults.selectSubtitle) {
+                // Decided once, as this load's subtitle inventory arrives and before the forward cache fills. The
+                // series memory wins over the global policy; libmpv holds the chosen track selected and switches
+                // only its visibility, so a later On never reselects a demuxer stream (no rebuffer).
+                val decision = subtitleLoadDecision(audioTracks, subtitleTracks)
+                engine.captureSubtitleSelection()?.let { original ->
+                    if (engine.applySubtitleDecision(decision.track.takeIf { it >= 0 }, decision.visible, original)) {
+                        val id = if (decision.visible) decision.track else TrackSelector.SUBTITLE_OFF
+                        trackSelectionPhases = trackSelectionPhases.copy(subtitleChoice = TrackChoice(id, decision.reason))
+                    }
+                }
+                if (retireAutomaticCaption || !subtitleTimingHost.ui.value.externalActive) {
+                    mountShownSubtitleTiming(decision.track.takeIf { it >= 0 && decision.visible }
+                        ?.let { id -> subtitleTracks.firstOrNull { it.id == id } })
+                }
+                DiagnosticsLog.log("subs", "load decision source=${decision.source.label} track=${decision.track} " +
+                    "visible=${decision.visible} external=${decision.external}")
+            }
+            trackSelectionPhases = trackSelectionPhases.apply(defaults)
         }
-        val defaults = trackSelectionPhases.automaticDefaults(
-            hasSelectableAudio = audioTracks.isNotEmpty(),
-            hasSelectableSubtitle = subtitleTracks.isNotEmpty(),
+
+        MountedAudioEffect(admission, engine, playerState, trackPreferences, matchAudioSub, effectiveError) { trackSelectionPhases.audio }
+        AutomaticSourceEffects(
+            switchHost, sourceSwitchCoordinator, engine, playerState, playbackIntent,
+            sourceOptions.ranked, automaticSwitches, currentOnSwitchSource != null,
+            admission, qualityMismatch, playerExitRequested || isLocalSession,
+            cancelPreparation = ::cancelAddonSubtitlePreparation,
+            onAccepted = { video, width, height ->
+                admission.pendingPicture = false
+                onBingeDimensions(video, width, height)
+            },
+            onRejected = { qualityMismatch = true },
         )
-        if (defaults.isEmpty && !retireAutomaticCaption) return@LaunchedEffect
-        // Inherited audio waits for its own matching inventory, independent of the subtitle default.
-        if (defaults.selectAudio && admission.intent == null && admission.preferredTracks(audioTracks).isEmpty()) {
-            val pick = TrackSelector.select(audioTracks, subtitleTracks, trackPreferences, matchAudioSub,
-                com.vortx.android.player.audio.AudioRoute.current(context))
-            pick.audioId?.let { engine.selectAudioTrack(it) }
-            val id = pick.audioId ?: audioTracks.singleOrNull { it.selected }?.id
-            trackSelectionPhases = trackSelectionPhases.copy(audioChoice = id?.let { TrackChoice(it, pick.audioReason) })
-        }
-        // An app-drawn caption may be active without any embedded rows. Clear it on a language
-        // change while leaving the subtitle phase open for a late forced track.
-        if (retireAutomaticCaption && !defaults.selectSubtitle) {
-            engine.captureSubtitleSelection()?.let { original ->
-                if (engine.applySubtitleDecision(null, false, original)) {
-                    subtitleTimingHost.subtitleOff()
-                    trackSelectionPhases = trackSelectionPhases.copy(subtitleChoice = TrackChoice(
-                        TrackSelector.SUBTITLE_OFF, if (match == true) R.string.track_reason_same_audio
-                        else R.string.track_reason_unmatched))
-                }
-            }
-        }
-        if (defaults.selectSubtitle) {
-            // Decided once, as this load's subtitle inventory arrives and before the forward cache fills. The
-            // series memory wins over the global policy; libmpv holds the chosen track selected and switches
-            // only its visibility, so a later On never reselects a demuxer stream (no rebuffer).
-            val decision = subtitleLoadDecision(audioTracks, subtitleTracks)
-            engine.captureSubtitleSelection()?.let { original ->
-                if (engine.applySubtitleDecision(decision.track.takeIf { it >= 0 }, decision.visible, original)) {
-                    val id = if (decision.visible) decision.track else TrackSelector.SUBTITLE_OFF
-                    trackSelectionPhases = trackSelectionPhases.copy(subtitleChoice = TrackChoice(id, decision.reason))
-                }
-            }
-            if (retireAutomaticCaption || !subtitleTimingHost.ui.value.externalActive) {
-                mountShownSubtitleTiming(decision.track.takeIf { it >= 0 && decision.visible }
-                    ?.let { id -> subtitleTracks.firstOrNull { it.id == id } })
-            }
-            DiagnosticsLog.log("subs", "load decision source=${decision.source.label} track=${decision.track} " +
-                "visible=${decision.visible} external=${decision.external}")
-        }
-        trackSelectionPhases = trackSelectionPhases.apply(defaults)
-    }
 
-    MountedAudioEffect(admission, engine, playerState, trackPreferences, matchAudioSub, effectiveError) { trackSelectionPhases.audio }
-    AutomaticSourceEffects(
-        switchHost, sourceSwitchCoordinator, engine, playerState, playbackIntent,
-        sourceOptions.ranked, automaticSwitches, currentOnSwitchSource != null,
-        admission, qualityMismatch, playerExitRequested || isLocalSession,
-        cancelPreparation = ::cancelAddonSubtitlePreparation,
-        onAccepted = { video, width, height ->
-            admission.pendingPicture = false
-            onBingeDimensions(video, width, height)
-        },
-        onRejected = { qualityMismatch = true },
-    )
-
-    LaunchedEffect(playbackSessionKey, engine, trackSelectionPhases, addonSubtitles, playerState.audioTracks, playerState.subtitleTracks) {
-        if (addonSubtitles.isEmpty() || !trackSelectionPhases.mayAttemptAddon(latestState.subtitleTracks.isNotEmpty())) {
-            return@LaunchedEffect
-        }
-        val inventory = addonSubtitles
-        val useRanking = RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, true) &&
-            !currentPlayable.isLive && !currentPlayable.isTrailer && !isLocalSession &&
-            currentPlayable.downloadedPlaybackAdmission == null && inventory.all { it.originalInstalledBase != null } &&
-            trackViewer != null && trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication))
-        val external = automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks)
-        // This exception belongs to the installed inventory only. Pool lookup and selection retain the original policy.
-        fun installedDialogue() = SeriesSubtitleContinuity.installedDialogueLanguages(
-            subtitleLoadDecision(latestState.audioTracks, latestState.subtitleTracks).external,
-            latestState.audioTracks, latestState.subtitleTracks, trackPreferences, matchAudioSub)
-        fun forcedRequest() = subtitleLoadDecision(latestState.audioTracks, latestState.subtitleTracks).forcedInstallation
-        val installation = if (useRanking) forcedRequest() else null
-        val languages = when {
-            installation != null -> emptyList()
-            external != null -> external
-            useRanking -> installedDialogue()
-            else -> null
-        }
-        if (languages == null) {
-            trackSelectionPhases = trackSelectionPhases.recordAddonAttempt()
-            return@LaunchedEffect
-        }
-        val original = engine.captureSubtitleSelection() ?: return@LaunchedEffect
-        val sub = if (useRanking) {
-            val settings = TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context))
-            fun stillPreferred() = settings.current == trackPreferences && settings.matchAudioSub == matchAudioSub &&
-                settings.prefersAddonSubtitles == preferAddonSubtitles
-            if (!stillPreferred() || !admitCaptionAction { engine.isSubtitleSelectionCurrent(original) }) return@LaunchedEffect
-            val before = latestState
-            val (fallback, chosen) = withContext(Dispatchers.Default) {
-                if (installation != null) {
-                    val match = AutomaticCaptionChoice.rememberedForced(inventory, installation, subtitleSeriesKey,
-                        trackPreferences.rejectTerms) ?: return@withContext null
-                    return@withContext match to match
-                }
-                val first = AutomaticCaptionChoice.firstLanguageMatch(inventory, languages) ?: return@withContext null
-                first to AutomaticCaptionChoice.choose(inventory, first, languages, trackPreferences.preferSdh,
-                    trackPreferences.rejectTerms)
-            } ?: return@LaunchedEffect
-            if (!trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication)) ||
-                !stillPreferred() || !admitCaptionAction { engine.isSubtitleSelectionCurrent(original) } ||
-                inventory !== addonSubtitles || before.audioTracks != latestState.audioTracks ||
-                before.subtitleTracks != latestState.subtitleTracks ||
-                !trackSelectionPhases.mayAttemptAddon(latestState.subtitleTracks.isNotEmpty()) ||
-                automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks) != external ||
-                forcedRequest() != installation ||
-                (external == null && installation == null && installedDialogue() != languages)) {
+        LaunchedEffect(playbackSessionKey, engine, trackSelectionPhases, addonSubtitles, playerState.audioTracks, playerState.subtitleTracks) {
+            if (addonSubtitles.isEmpty() || !trackSelectionPhases.mayAttemptAddon(latestState.subtitleTracks.isNotEmpty())) {
                 return@LaunchedEffect
             }
-            if (RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, true)) {
-                chosen ?: return@LaunchedEffect
-            } else {
-                if (external == null) return@LaunchedEffect
-                AutomaticCaptionChoice.choose(listOf(fallback), fallback, languages, trackPreferences.preferSdh,
-                    trackPreferences.rejectTerms) ?: return@LaunchedEffect
+            val inventory = addonSubtitles
+            val useRanking = RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, true) &&
+                !currentPlayable.isLive && !currentPlayable.isTrailer && !isLocalSession &&
+                currentPlayable.downloadedPlaybackAdmission == null && inventory.all { it.originalInstalledBase != null } &&
+                trackViewer != null && trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication))
+            val external = automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks)
+            // This exception belongs to the installed inventory only. Pool lookup and selection retain the original policy.
+            fun installedDialogue() = SeriesSubtitleContinuity.installedDialogueLanguages(
+                subtitleLoadDecision(latestState.audioTracks, latestState.subtitleTracks).external,
+                latestState.audioTracks, latestState.subtitleTracks, trackPreferences, matchAudioSub)
+            fun forcedRequest() = subtitleLoadDecision(latestState.audioTracks, latestState.subtitleTracks).forcedInstallation
+            val installation = if (useRanking) forcedRequest() else null
+            val languages = when {
+                installation != null -> emptyList()
+                external != null -> external
+                useRanking -> installedDialogue()
+                else -> null
             }
-        } else languages.asSequence().mapNotNull { language ->
-            inventory.firstOrNull { TrackSelector.matches(it.lang, language) }
-        }.firstOrNull() ?: return@LaunchedEffect
-        // Reserve before mounting: the engine publishes a new inventory for the sidecar, which recomposes
-        // this effect. The reservation prevents a second automatic overlay for the same loaded engine.
-        trackSelectionPhases = trackSelectionPhases.recordAddonSelection()
-        mountAddonSubtitle(sub, original, restoredForced = installation != null)
-    }
+            if (languages == null) {
+                trackSelectionPhases = trackSelectionPhases.recordAddonAttempt()
+                return@LaunchedEffect
+            }
+            val original = engine.captureSubtitleSelection() ?: return@LaunchedEffect
+            val sub = if (useRanking) {
+                val settings = TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context))
+                fun stillPreferred() = settings.current == trackPreferences && settings.matchAudioSub == matchAudioSub &&
+                    settings.prefersAddonSubtitles == preferAddonSubtitles
+                if (!stillPreferred() || !admitCaptionAction { engine.isSubtitleSelectionCurrent(original) }) return@LaunchedEffect
+                val before = latestState
+                val (fallback, chosen) = withContext(Dispatchers.Default) {
+                    if (installation != null) {
+                        val match = AutomaticCaptionChoice.rememberedForced(inventory, installation, subtitleSeriesKey,
+                            trackPreferences.rejectTerms) ?: return@withContext null
+                        return@withContext match to match
+                    }
+                    val first = AutomaticCaptionChoice.firstLanguageMatch(inventory, languages) ?: return@withContext null
+                    first to AutomaticCaptionChoice.choose(inventory, first, languages, trackPreferences.preferSdh,
+                        trackPreferences.rejectTerms)
+                } ?: return@LaunchedEffect
+                if (!trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication)) ||
+                    !stillPreferred() || !admitCaptionAction { engine.isSubtitleSelectionCurrent(original) } ||
+                    inventory !== addonSubtitles || before.audioTracks != latestState.audioTracks ||
+                    before.subtitleTracks != latestState.subtitleTracks ||
+                    !trackSelectionPhases.mayAttemptAddon(latestState.subtitleTracks.isNotEmpty()) ||
+                    automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks) != external ||
+                    forcedRequest() != installation ||
+                    (external == null && installation == null && installedDialogue() != languages)) {
+                    return@LaunchedEffect
+                }
+                if (RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, true)) {
+                    chosen ?: return@LaunchedEffect
+                } else {
+                    if (external == null) return@LaunchedEffect
+                    AutomaticCaptionChoice.choose(listOf(fallback), fallback, languages, trackPreferences.preferSdh,
+                        trackPreferences.rejectTerms) ?: return@LaunchedEffect
+                }
+            } else languages.asSequence().mapNotNull { language ->
+                inventory.firstOrNull { TrackSelector.matches(it.lang, language) }
+            }.firstOrNull() ?: return@LaunchedEffect
+            // Reserve before mounting: the engine publishes a new inventory for the sidecar, which recomposes
+            // this effect. The reservation prevents a second automatic overlay for the same loaded engine.
+            trackSelectionPhases = trackSelectionPhases.recordAddonSelection()
+            mountAddonSubtitle(sub, original, restoredForced = installation != null)
+        }
 
-    // Tier 2 follows settled native/add-on decisions. Reserve once, but do not key the
-    // running request to poolAttempted: its own reservation must not cancel its download.
-    LaunchedEffect(playbackSessionKey, engine, subtitlePoolQuery, pooledSubtitles, pooledPublicationEpoch,
-        addonLookupSettled, trackSelectionPhases.audio, trackSelectionPhases.subtitle, trackSelectionPhases.audioMatch,
-        poolSignedIn, poolConsent, currentPoolEpoch) {
-        if (!poolSignedIn || !poolConsent || currentPlayable.isTrailer || currentPlayable.isLive) return@LaunchedEffect
-        val languages = automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks)
-            ?: return@LaunchedEffect
-        if (!trackSelectionPhases.mayAttemptPool(latestState.subtitleTracks.isNotEmpty(), addonLookupSettled,
-                languages.any { language -> addonSubtitles.any { TrackSelector.matches(it.lang, language) } })) return@LaunchedEffect
-        val query = subtitlePoolQuery ?: return@LaunchedEffect
-        val readEpoch = pooledPublicationEpoch?.takeIf { it == currentPoolEpoch } ?: return@LaunchedEffect
-        val sub = languages.asSequence().mapNotNull { language ->
-            pooledSubtitles.firstOrNull { it.contentKey == query.contentKey && TrackSelector.matches(it.lang, language) }
-        }.firstOrNull() ?: return@LaunchedEffect
-        selectAutomaticPooledSubtitle(sub, readEpoch)
-    }
+        // Tier 2 follows settled native/add-on decisions. Reserve once, but do not key the
+        // running request to poolAttempted: its own reservation must not cancel its download.
+        LaunchedEffect(playbackSessionKey, engine, subtitlePoolQuery, pooledSubtitles, pooledPublicationEpoch,
+            addonLookupSettled, trackSelectionPhases.audio, trackSelectionPhases.subtitle, trackSelectionPhases.audioMatch,
+            poolSignedIn, poolConsent, currentPoolEpoch) {
+            if (!poolSignedIn || !poolConsent || currentPlayable.isTrailer || currentPlayable.isLive) return@LaunchedEffect
+            val languages = automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks)
+                ?: return@LaunchedEffect
+            if (!trackSelectionPhases.mayAttemptPool(latestState.subtitleTracks.isNotEmpty(), addonLookupSettled,
+                    languages.any { language -> addonSubtitles.any { TrackSelector.matches(it.lang, language) } })) return@LaunchedEffect
+            val query = subtitlePoolQuery ?: return@LaunchedEffect
+            val readEpoch = pooledPublicationEpoch?.takeIf { it == currentPoolEpoch } ?: return@LaunchedEffect
+            val sub = languages.asSequence().mapNotNull { language ->
+                pooledSubtitles.firstOrNull { it.contentKey == query.contentKey && TrackSelector.matches(it.lang, language) }
+            }.firstOrNull() ?: return@LaunchedEffect
+            selectAutomaticPooledSubtitle(sub, readEpoch)
+        }
 
-    // Apply the persisted subtitle appearance to whichever engine is live (mpv sub-* properties / ExoPlayer
-    // SubtitleView style). The mpv engine also applies it pre-init; this covers the ExoPlayer path and any
-    // future live Settings change once the player-settings screen lands (Round 6).
-    LaunchedEffect(engine) { engine.applySubtitleStyle() }
+        // Apply the persisted subtitle appearance to whichever engine is live (mpv sub-* properties / ExoPlayer
+        // SubtitleView style). The mpv engine also applies it pre-init; this covers the ExoPlayer path and any
+        // future live Settings change once the player-settings screen lands (Round 6).
+        LaunchedEffect(engine) { engine.applySubtitleStyle() }
+    }
+    BindTrackEffects()
+
+    fun evidenceActive() = !playerExitRequested && !castOwned && !effectiveError && !sourceSwitchState.isSwitching &&
+        sourceSwitchState.sessionKey == playbackSessionKey && originalPlaybackOwner?.isActive == true &&
+        builtEngine === engine && engineHolder.get() === engine &&
+        !engine.state.value.hasError && !engine.state.value.hasEnded && engine.state.value.engineFallbackReason == null
 
     // Keep the existing title lookup and editor independent. Server evidence never enters the
     // shared cache, submit form or provider requests, including when the title has no IMDb mapping.
@@ -3014,6 +3025,32 @@ fun PlayerScreen(
             if (waitingForMarkers) Double.POSITIVE_INFINITY else skipTimeline.protectedUntil)
     }
     val latestSkipSegments by rememberUpdatedState(skipSegments)
+
+    val replay = rememberPlayerReplay(
+        engine, playbackSessionKey, playerState, controlSheet, trackPreferences,
+        eligible = !currentPlayable.isLive && !currentPlayable.isTrailer && !castState.isConnected &&
+            (currentPlayable.downloadedPlaybackAdmission == null || downloadedFileMounted) &&
+            !castChooserOpen && !pip.isInPip && !controlsLocked && !stillWatchingPrompt && !showSkipEditor &&
+            !awaitingQuality && canObserveLocalBuffering(partyUi?.phase, partyPanelOpen) && evidenceActive(),
+        muted = playerMuted || playerVolume <= 0.0,
+        automaticTails = remember(skipSegments, waitingForMarkers, autoSkipDelaySeconds, autoSkipKinds,
+            autoSkipCountdown.cancelledSegments, autoSkipCountdown.completedSegments) {
+            replayAutomaticTails(skipSegments, waitingForMarkers, autoSkipDelaySeconds, autoSkipKinds, autoSkipCountdown)
+        },
+        canIssue = {
+            evidenceActive() && !pip.isInPip && !controlsLocked && !castChooserOpen && !stillWatchingPrompt &&
+                !showSkipEditor && currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded() &&
+                !castManager.state.value.isConnected &&
+                sourceSwitchState.playable === currentPlayable && sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
+                admitCaptionAction { true }
+        },
+        captionsReady = { poolLoadingId == null && addonSubtitlePreparationJob?.isActive != true &&
+            (trackSelectionPhases.subtitle != DefaultTrackPhase.WAITING_FOR_INVENTORY || engine.hasUnlistedPrimarySubtitle) },
+        gestureSeek = { gestureHud is PlayerGestureHud.Seek },
+        wantsPlayback = { playbackIntent.snapshot().shouldPlay },
+        seek = ::seekLocalTo,
+    )
 
     // A settings change invalidates only the in-flight countdown.
     val autoSkipPreferences = context.applicationContext
@@ -3093,6 +3130,7 @@ fun PlayerScreen(
         autoSkipDelaySeconds,
         autoSkipKinds,
         followingPartyHost,
+        replay?.looping,
         waitingForMarkers,
         skipSegments,
         playerState.positionMs,
@@ -3108,14 +3146,15 @@ fun PlayerScreen(
         engine,
     ) {
         val positionMs = latestState.positionMs.coerceAtLeast(0L)
-        val suppressAutomaticSkip = partySession?.state?.value?.followingHost == true
+        val activeSegment = activeSkipSegment(skipSegments, positionMs)
+        val tailSegment = activeSegment?.isReplayTail == true
+        val suppressAutomaticSkip = partySession?.state?.value?.followingHost == true ||
+            (replay?.looping == true && !tailSegment)
         if (skipWasFollowing != suppressAutomaticSkip) {
             invalidateAutoSkipPending(positionMs)
             skipWasFollowing = suppressAutomaticSkip
         }
-        val activeSegment = activeSkipSegment(skipSegments, positionMs)
-        val awaitingSceneBoundary = waitingForMarkers &&
-            (activeSegment?.kind == SkipSegment.Kind.CREDITS || activeSegment?.kind == SkipSegment.Kind.PREVIEW)
+        val awaitingSceneBoundary = waitingForMarkers && tailSegment
         val engineMounted = builtEngine === engine && engineHolder.get() === engine
         val playbackActive = engineMounted && !suppressAutomaticSkip &&
             playbackIntent.snapshot().shouldPlay &&
@@ -3277,149 +3316,154 @@ fun PlayerScreen(
     // the episode. A truncated file goes through the existing runtime-mismatch recovery path.
     var queueCompletionAttempted by remember(playbackSessionKey) { mutableStateOf(false) }
     var downloadedCompletionAttempted by remember(playbackSessionKey, engine) { mutableStateOf(false) }
-    LaunchedEffect(
-        playbackSessionKey, playerState.hasEnded, sourceSwitchState.isSwitching, playerExitRequested,
-        downloadedEndRevision, engine.takeIf { isLocalSession }, awaitingQuality, playerState.seekRevision, playerState.seekPending,
-        isLocalSession && (playerState.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch),
-        isLocalSession && sleepAtEpisodeEnd,
-        isLocalSession && isDownloadedNaturalCompletion(currentPlayable, playerState),
-    ) {
-        if (isLocalSession && !playerState.hasEnded) downloadedCompletionAttempted = false
-        val s = latestState
-        if (
-            !playerState.hasEnded || awaitingQuality || s.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch ||
-                sourceTerminalFence.suppress(
-                    revision = sourceSwitchState.revision,
-                    replacementPending = sourceSwitchState.isSwitching,
-                    terminal = playerState.hasEnded,
-                ) ||
-                playerExitRequested
-        ) return@LaunchedEffect
-        if (currentPlayable.serverAccessEnded() || !progressTimeline.admitsEnd(s)) return@LaunchedEffect
-        if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable) ||
-            skipTimeline.endsBeforeStory(s.positionMs, s.durationMs, pending = waitingForMarkers)) {
-            if (isJunkDuration(s.durationMs, currentPlayable) ||
-                !progressTimeline.completedCreditsSkip(s, skipTimeline, waitingForMarkers)) {
-                // Let an explicitly chosen file play out, then return to details without auto-advancing.
-                engine.disarmNextEpisodePrefetch("junk")
-                if (currentPlayable.userForcedSource) retirePlayer() else runtimeMismatch = true
-                return@LaunchedEffect
+    @Composable
+    @androidx.compose.runtime.NonRestartableComposable
+    fun BindProgressEffects() {
+        LaunchedEffect(
+            playbackSessionKey, playerState.hasEnded, sourceSwitchState.isSwitching, playerExitRequested,
+            downloadedEndRevision, engine.takeIf { isLocalSession }, awaitingQuality, playerState.seekRevision, playerState.seekPending,
+            isLocalSession && (playerState.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch),
+            isLocalSession && sleepAtEpisodeEnd,
+            isLocalSession && isDownloadedNaturalCompletion(currentPlayable, playerState),
+        ) {
+            if (isLocalSession && !playerState.hasEnded) downloadedCompletionAttempted = false
+            val s = latestState
+            if (
+                !playerState.hasEnded || awaitingQuality || s.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch ||
+                    sourceTerminalFence.suppress(
+                        revision = sourceSwitchState.revision,
+                        replacementPending = sourceSwitchState.isSwitching,
+                        terminal = playerState.hasEnded,
+                    ) ||
+                    playerExitRequested
+            ) return@LaunchedEffect
+            if (currentPlayable.serverAccessEnded() || !progressTimeline.admitsEnd(s)) return@LaunchedEffect
+            if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable) ||
+                skipTimeline.endsBeforeStory(s.positionMs, s.durationMs, pending = waitingForMarkers)) {
+                if (isJunkDuration(s.durationMs, currentPlayable) ||
+                    !progressTimeline.completedCreditsSkip(s, skipTimeline, waitingForMarkers)) {
+                    // Let an explicitly chosen file play out, then return to details without auto-advancing.
+                    engine.disarmNextEpisodePrefetch("junk")
+                    if (currentPlayable.userForcedSource) retirePlayer() else runtimeMismatch = true
+                    return@LaunchedEffect
+                }
             }
-        }
-        // Queue and episode callbacks can retire the owner before disposal can confirm the last tick.
-        progressTimeline.finish(s.positionMs, s.durationMs)
-        // Sleep timer set to "End of episode": this one finished, so STOP here (leave the player) rather
-        // than auto-advancing to the next episode. Mirrors the Apple sleepAtEpisodeEnd branch.
-        if (sleepAtEpisodeEnd) {
-            sleepAtEpisodeEnd = false
-            engine.disarmNextEpisodePrefetch("sleep")
-            retirePlayer()
-            return@LaunchedEffect
-        }
-        if (isLocalSession) {
-            if (downloadedCompletionAttempted) return@LaunchedEffect
-            downloadedCompletionAttempted = true
-            val onLocalEnd = currentOnDownloadedNaturalEnd
-            if (currentPlayable.downloadedPlaybackAdmission == null || onLocalEnd == null ||
-                !isDownloadedNaturalCompletion(currentPlayable, s)) {
+            // Queue and episode callbacks can retire the owner before disposal can confirm the last tick.
+            progressTimeline.finish(s.positionMs, s.durationMs)
+            // Sleep timer set to "End of episode": this one finished, so STOP here (leave the player) rather
+            // than auto-advancing to the next episode. Mirrors the Apple sleepAtEpisodeEnd branch.
+            if (sleepAtEpisodeEnd) {
+                sleepAtEpisodeEnd = false
+                engine.disarmNextEpisodePrefetch("sleep")
                 retirePlayer()
                 return@LaunchedEffect
             }
-            val admission = DownloadedNaturalEndAdmission {
-                !playerExitRequested && !sourceSwitchState.isSwitching && !sleepAtEpisodeEnd &&
-                    sourceSwitchState.sessionKey == playbackSessionKey && engineHolder.get() === engine &&
-                    originalPlaybackOwner?.isActive == true && !stallError && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
-                    isDownloadedNaturalCompletion(currentPlayable, engine.state.value)
-            }
-            activeDownloadedEnd = admission
-            try {
-                if (admission.isCurrent() && onLocalEnd(currentPlayable, admission)) return@LaunchedEffect
-                currentCoroutineContext().ensureActive()
-                if (admission.isCurrent()) retirePlayer()
-            } finally {
-                admission.retire()
-                if (activeDownloadedEnd === admission) activeDownloadedEnd = null
-            }
-            return@LaunchedEffect
-        }
-        // The queue never inherits the manual-forced-source exemption. Ordinary series Up Next keeps
-        // its existing behavior, while a queued title requires this original non-junk natural end.
-        if (!queueCompletionAttempted && !currentPlayable.isTrailer && !currentPlayable.userForcedSource &&
-            !isJunkEof(s.positionMs, s.durationMs, currentPlayable)
-        ) {
-            queueCompletionAttempted = true
-            if (currentOnQueueNaturalEnd?.invoke() == true) {
-                engine.disarmNextEpisodePrefetch("queue")
+            if (isLocalSession) {
+                if (downloadedCompletionAttempted) return@LaunchedEffect
+                downloadedCompletionAttempted = true
+                val onLocalEnd = currentOnDownloadedNaturalEnd
+                if (currentPlayable.downloadedPlaybackAdmission == null || onLocalEnd == null ||
+                    !isDownloadedNaturalCompletion(currentPlayable, s)) {
+                    retirePlayer()
+                    return@LaunchedEffect
+                }
+                val admission = DownloadedNaturalEndAdmission {
+                    !playerExitRequested && !sourceSwitchState.isSwitching && !sleepAtEpisodeEnd &&
+                        sourceSwitchState.sessionKey == playbackSessionKey && engineHolder.get() === engine &&
+                        originalPlaybackOwner?.isActive == true && !stallError && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
+                        isDownloadedNaturalCompletion(currentPlayable, engine.state.value)
+                }
+                activeDownloadedEnd = admission
+                try {
+                    if (admission.isCurrent() && onLocalEnd(currentPlayable, admission)) return@LaunchedEffect
+                    currentCoroutineContext().ensureActive()
+                    if (admission.isCurrent()) retirePlayer()
+                } finally {
+                    admission.retire()
+                    if (activeDownloadedEnd === admission) activeDownloadedEnd = null
+                }
                 return@LaunchedEffect
             }
+            // The queue never inherits the manual-forced-source exemption. Ordinary series Up Next keeps
+            // its existing behavior, while a queued title requires this original non-junk natural end.
+            if (!queueCompletionAttempted && !currentPlayable.isTrailer && !currentPlayable.userForcedSource &&
+                !isJunkEof(s.positionMs, s.durationMs, currentPlayable)
+            ) {
+                queueCompletionAttempted = true
+                if (currentOnQueueNaturalEnd?.invoke() == true) {
+                    engine.disarmNextEpisodePrefetch("queue")
+                    return@LaunchedEffect
+                }
+            }
+            if (sourceSwitchState.sessionKey != playbackSessionKey ||
+                !sourceSwitchCoordinator.offerEpisodeHandoff(outerPlaybackSessionId)) return@LaunchedEffect
+            BingeHandoffTrace.recorder.armAtEof()
+            currentOnEnded()
         }
-        if (sourceSwitchState.sessionKey != playbackSessionKey ||
-            !sourceSwitchCoordinator.offerEpisodeHandoff(outerPlaybackSessionId)) return@LaunchedEffect
-        BingeHandoffTrace.recorder.armAtEof()
-        currentOnEnded()
-    }
 
-    // Periodic progress writeback while playing, so Continue Watching updates live. The engine's state
-    // position advances ~1s on both engines (mpv's time-pos observer, ExoPlayer's position ticker), so a
-    // throttled read here is accurate; the host debounces the engine dispatch.
-    //
-    // NEVER-POISON GATE: a junk-length file must not attribute progress to the real episode -- a tick
-    // of (pos~=10s, dur~=10s) reads as a NEAR-END ratio and the repo's end-of-session write would mark
-    // the episode WATCHED off it. Gated on the [runtimeMismatch] verdict AND the synchronous
-    // [isJunkDuration] read of the same snapshot, so even the first tick after the duration lands can
-    // never race the verdict state and slip a poisoned ratio through. A genuine mid-play error is NOT
-    // gated (a real 30-minute watch that then dies still deserves its resume point).
-    LaunchedEffect(engine) {
-        while (true) {
-            delay(PROGRESS_REPORT_MS)
-            val s = engine.state.value
-            if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
-                !s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs)) {
-                if (currentPlayable.serverAccessEnded()) continue
-                if (s.seekPending) continue
-                progressTimeline.local(s.positionMs, s.durationMs, buffering = s.isBuffering)
-                // PLR-8: drive the host's next-episode preload with the live position/duration. The host
-                // decides (via its policy) when to warm; a movie / trailer / no-successor host no-ops.
-                // A LOCAL session never drives it: warming resolves through the host's detail ViewModel,
-                // which for a download play can belong to an earlier streamed title (AND-DL-01).
-                val castOwned = castManager.state.value.let { it.isConnected && it.owner == castOwner }
-                if (!isLocalSession && !castOwned && !sourceSwitchState.isSwitching && !playerExitRequested &&
-                    !currentPlayable.serverAccessEnded()) {
-                    val playingVideo = currentPlayable.takeIf {
-                        !s.isBuffering && !s.hasError && !sleepAtEpisodeEnd && !partyFollower() &&
-                            !stillWatchingPrompt && !it.isTrailer && !it.isLive && !isJunkDuration(s.durationMs, it)
+        // Periodic progress writeback while playing, so Continue Watching updates live. The engine's state
+        // position advances ~1s on both engines (mpv's time-pos observer, ExoPlayer's position ticker), so a
+        // throttled read here is accurate; the host debounces the engine dispatch.
+        //
+        // NEVER-POISON GATE: a junk-length file must not attribute progress to the real episode -- a tick
+        // of (pos~=10s, dur~=10s) reads as a NEAR-END ratio and the repo's end-of-session write would mark
+        // the episode WATCHED off it. Gated on the [runtimeMismatch] verdict AND the synchronous
+        // [isJunkDuration] read of the same snapshot, so even the first tick after the duration lands can
+        // never race the verdict state and slip a poisoned ratio through. A genuine mid-play error is NOT
+        // gated (a real 30-minute watch that then dies still deserves its resume point).
+        LaunchedEffect(engine) {
+            while (true) {
+                delay(PROGRESS_REPORT_MS)
+                val s = engine.state.value
+                if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
+                    !s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs)) {
+                    if (currentPlayable.serverAccessEnded()) continue
+                    if (s.seekPending) continue
+                    progressTimeline.local(s.positionMs, s.durationMs, buffering = s.isBuffering)
+                    // PLR-8: drive the host's next-episode preload with the live position/duration. The host
+                    // decides (via its policy) when to warm; a movie / trailer / no-successor host no-ops.
+                    // A LOCAL session never drives it: warming resolves through the host's detail ViewModel,
+                    // which for a download play can belong to an earlier streamed title (AND-DL-01).
+                    val castOwned = castManager.state.value.let { it.isConnected && it.owner == castOwner }
+                    if (!isLocalSession && !castOwned && !sourceSwitchState.isSwitching && !playerExitRequested &&
+                        !currentPlayable.serverAccessEnded()) {
+                        val playingVideo = currentPlayable.takeIf {
+                            !s.isBuffering && !s.hasError && !sleepAtEpisodeEnd && !partyFollower() &&
+                                !stillWatchingPrompt && !it.isTrailer && !it.isLive && !isJunkDuration(s.durationMs, it)
+                        }
+                        val prepared = currentOnWarmNext(s.positionMs, s.durationMs, playingVideo)
+                        // NEXT EPISODE PREFETCH (BingePrefetchHandoff.kt): in the last 150 s, let the engine open the
+                        // prepared next episode ahead of the advance, once per file. The advance input mirrors the
+                        // end-of-episode branch; the host's value already accounts for the queue and the resolver.
+                        BingePrefetchArmTick.nextToArm(
+                            enabled = BingePrefetchConfig.isEnabled(RemoteConfig::isFeatureOn),
+                            engineSupports = engine.supportsNextEpisodePrefetch,
+                            live = currentPlayable.isLive,
+                            positionMs = s.positionMs,
+                            durationMs = s.durationMs,
+                            autoplayAdvances = BingePrefetchArmTick.autoplayAdvances(
+                                sleepAtEpisodeEnd = sleepAtEpisodeEnd, localSession = isLocalSession,
+                                trailer = currentPlayable.isTrailer, castOwned = castOwned,
+                                runtimeMismatch = runtimeMismatch, knownAudioMismatch = knownAudioMismatch,
+                                qualityMismatch = qualityMismatch, hasError = s.hasError,
+                            ),
+                            advanceInFlight = sourceSwitchState.isSwitching || playerExitRequested,
+                            prepared = prepared,
+                        )?.let(engine::armNextEpisodePrefetch)
                     }
-                    val prepared = currentOnWarmNext(s.positionMs, s.durationMs, playingVideo)
-                    // NEXT EPISODE PREFETCH (BingePrefetchHandoff.kt): in the last 150 s, let the engine open the
-                    // prepared next episode ahead of the advance, once per file. The advance input mirrors the
-                    // end-of-episode branch; the host's value already accounts for the queue and the resolver.
-                    BingePrefetchArmTick.nextToArm(
-                        enabled = BingePrefetchConfig.isEnabled(RemoteConfig::isFeatureOn),
-                        engineSupports = engine.supportsNextEpisodePrefetch,
-                        live = currentPlayable.isLive,
-                        positionMs = s.positionMs,
-                        durationMs = s.durationMs,
-                        autoplayAdvances = BingePrefetchArmTick.autoplayAdvances(
-                            sleepAtEpisodeEnd = sleepAtEpisodeEnd, localSession = isLocalSession,
-                            trailer = currentPlayable.isTrailer, castOwned = castOwned,
-                            runtimeMismatch = runtimeMismatch, knownAudioMismatch = knownAudioMismatch,
-                            qualityMismatch = qualityMismatch, hasError = s.hasError,
-                        ),
-                        advanceInFlight = sourceSwitchState.isSwitching || playerExitRequested,
-                        prepared = prepared,
-                    )?.let(engine::armNextEpisodePrefetch)
                 }
             }
         }
-    }
 
-    // Save-on-exit also runs on engine replacement. Preserve resume without confirming a watch.
-    DisposableEffect(engine) {
-        onDispose { progressTimeline.exit(engine.state.value, currentPlayable) }
-    }
+        // Save-on-exit also runs on engine replacement. Preserve resume without confirming a watch.
+        DisposableEffect(engine) {
+            onDispose { progressTimeline.exit(engine.state.value, currentPlayable) }
+        }
 
-    PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline, trackViewer,
-        awaitingQuality || runtimeMismatch || knownAudioMismatch || qualityMismatch)
+        PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline, trackViewer,
+            awaitingQuality || runtimeMismatch || knownAudioMismatch || qualityMismatch)
+    }
+    BindProgressEffects()
 
     // TV re-reveal path: when the chrome hides, its focusable buttons leave composition and D-pad input
     // would dead-end. Parking focus on the root box lets the next key press land in [onKeyEvent] below,
@@ -3538,11 +3582,6 @@ fun PlayerScreen(
         }
         return true
     }
-
-    fun evidenceActive() = !playerExitRequested && !castOwned && !effectiveError && !sourceSwitchState.isSwitching &&
-        sourceSwitchState.sessionKey == playbackSessionKey && originalPlaybackOwner?.isActive == true &&
-        builtEngine === engine && engineHolder.get() === engine &&
-        !engine.state.value.hasError && !engine.state.value.hasEnded && engine.state.value.engineFallbackReason == null
 
     if (!isLocalSession && !currentPlayable.isTrailer && !currentPlayable.isLive && currentPlayable.mountIdentity != null &&
         !awaitingQuality && !partyFollower() && playerState.hasPlaybackReceipt() && evidenceActive() &&
@@ -4283,6 +4322,7 @@ fun PlayerScreen(
                 }
             },
             scrubOwner = remember(playbackSessionKey, engine) { Any() },
+            replay = replay,
             beginExternalHandoff = handoff@{
                 val source = sourceSwitchState
                 val seekRevision = skipSeekRevision

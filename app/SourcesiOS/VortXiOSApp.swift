@@ -228,7 +228,7 @@ struct VortXiOSApp: App {
                     // adoptBackgroundEvents, but that only fires when iOS wakes us to deliver FINISHED events,
                     // not on an ordinary user-tapped launch.)
                     DownloadManager.shared.reconnectInFlightDownloads()
-                    if core.library == nil { core.loadLibrary() }   // so the F5 sweep below has data to work with
+                    if core.library == nil { core.loadLibrary() }
                     // Account-owns-everything launch wiring (additive, fail-soft):
                     //  - hydrate the engine from the VortX account's owned add-ons when it boots degraded
                     //    (no stream add-on), so a logged-out / post-update device never shows zero;
@@ -245,17 +245,7 @@ struct VortXiOSApp: App {
                         }
                     }
                 }
-                .task(id: core.library?.catalog.count ?? 0) {
-                    // F5 library-wide sweep: once the library is loaded, schedule the next-episode alert for
-                    // EVERY series in it, not just the ones the user opens (alerts are on by default). Re-runs
-                    // when the library count changes; each series holds a single pending request, so the whole
-                    // sweep stays under iOS's 64 pending-notification cap.
-                    let series = (core.library?.catalog ?? []).filter { $0.type == "series" }
-                    guard NewEpisodeNotifications.isEnabled, !series.isEmpty else { return }
-                    let names = Dictionary(series.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-                    let bases = account.addons.filter { $0.providesMeta }.map(\.baseUrl)
-                    await NewEpisodeNotifications.sweepLibrary(seriesIDs: series.map(\.id), seriesNames: names, metaBases: bases)
-                }
+                .modifier(EpisodeReminderLifecycle())
                 // macOS: present the player full-window at the scene ROOT (above the dimmed app), not as a
                 // separate floating window. The overlay is applied HERE, INSIDE the environmentObjects
                 // below, so those objects wrap the overlay's ZStack and the hoisted player (a sibling of

@@ -61,4 +61,10 @@ class EpisodeNotificationOwnerTest {
         assertFalse(first.retainsWork(setOf(future), setOf(series), emptySet(), 150))
         assertFalse(first.retainsWork(setOf("vortx.newepisode.owner:$profile"), setOf(series), emptySet(), 150))
     }
+
+    @Test
+    fun `a due retry older than a day is retired even for a followed series`() {
+        val due = first.eventKey(series, 100)
+        assertFalse(first.retainsWork(setOf(due), setOf(series), emptySet(), 86_400_100))
+    }
 }

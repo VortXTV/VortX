@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="series_mix_title">Миксы сериалов</string>
+    <string name="series_mix_help">Чередуйте сохранённые сериалы и выбирайте режим для каждого из них. Миксы доступны только в этом профиле на этом устройстве.</string>
+    <string name="series_mix_need_shows">Чтобы создать микс, сохраните в медиатеке хотя бы два сериала.</string>
+    <string name="series_mix_new">Новый микс</string>
+    <string name="series_mix_name">Название микса</string>
+    <string name="series_mix_invalid_name">Придумайте уникальное название до 60 символов без ссылок.</string>
+    <string name="series_mix_save">Сохранить микс (%1$d/20)</string>
+    <string name="series_mix_edit_help">Добавьте от 2 до 20 сериалов. Они будут чередоваться в порядке списка. В режиме «По порядку» после последней серии снова идёт первая. Режим «Непросмотренные» пропускает знакомые серии.</string>
+    <string name="series_mix_saved">Сохранённые сериалы</string>
+    <string name="series_mix_find">Найти сохранённый сериал</string>
+    <string name="series_mix_full">Микс заполнен. Чтобы добавить сериал, уберите другой.</string>
+    <string name="series_mix_no_matches">Других подходящих сериалов нет.</string>
+    <string name="series_mix_add">Добавить «%1$s»</string>
+    <string name="series_mix_member">%1$d. %2$s</string>
+    <string name="series_mix_ordered">По порядку</string>
+    <string name="series_mix_shuffle">Вперемешку</string>
+    <string name="series_mix_unwatched">Непросмотренные</string>
+    <string name="series_mix_up">Выше</string>
+    <string name="series_mix_down">Ниже</string>
+    <string name="series_mix_remove">Убрать</string>
+    <string name="series_mix_edit">Изменить</string>
+    <string name="series_mix_delete">Удалить</string>
+    <string name="series_mix_confirm_delete">Удалить микс «%1$s»? Сериалы и история просмотров останутся в медиатеке.</string>
+    <string name="series_mix_cancel">Отмена</string>
+    <string name="series_mix_back">К миксам</string>
+    <string name="series_mix_close">Закрыть</string>
+    <string name="series_mix_start">Начать микс</string>
+    <string name="series_mix_next">Дальше</string>
+    <string name="series_mix_preview">%1$s · Сезон %2$d, серия %3$d</string>
+    <string name="series_mix_play">Смотреть серию</string>
+    <string name="series_mix_redraw">Выбрать другую</string>
+    <string name="series_mix_queue">В очередь</string>
+    <string name="series_mix_queued">Серия добавлена в очередь воспроизведения.</string>
+    <string name="series_mix_queue_error">Не удалось добавить серию. Проверьте очередь воспроизведения.</string>
+    <string name="series_mix_watch_help">Микс переходит к следующему сериалу при запуске серии. Выбор другой серии и добавление в очередь сохраняют текущую позицию. Чтобы продолжить, вернитесь в «Миксы сериалов».</string>
+    <string name="series_mix_unavailable">Сериал недоступен</string>
+    <string name="series_mix_repair">Измените микс так, чтобы в нём было хотя бы два доступных сериала.</string>
+    <string name="series_mix_none">Подходящих серий нет. Проверьте дополнения с метаданными или измените микс.</string>
+    <string name="series_mix_loading">Загрузка…</string>
+    <string name="series_mix_retry">Повторить</string>
+    <string name="series_mix_changed">Микс или медиатека изменились. Откройте микс заново.</string>
+    <string name="series_mix_load_error">Не удалось загрузить миксы и сохранённые сериалы.</string>
+    <string name="series_mix_error">Не удалось завершить действие. Попробуйте ещё раз.</string>
+    <string name="series_mix_progress_error">Серия запущена, но сохранить позицию в миксе не удалось.</string>
+</resources>

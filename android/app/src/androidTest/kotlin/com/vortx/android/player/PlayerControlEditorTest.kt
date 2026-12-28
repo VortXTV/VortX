@@ -41,7 +41,7 @@ class PlayerControlEditorTest {
 
     @After fun clean() { context.deleteSharedPreferences(file) }
 
-    private fun mount(tv: Boolean = false, controls: PlayerControlStore = store) {
+    private fun mount(tv: Boolean = false, controls: PlayerControlStore = store, replay: PlayerReplay? = null) {
         val owner = Any()
         val style = SubtitleStyle.defaults()
         val captions = CaptionSettings(style, CaptionLooks(), null, { null }, { CaptionLooks() }, { style },
@@ -58,7 +58,7 @@ class PlayerControlEditorTest {
                     onSelectAudioOutputMode = {}, onBack = { fail("Unexpected exit") }, onTogglePause = { fail("Pause") },
                     onSeek = { fail("Seek") }, onSeekBy = { fail("Seek") }, onSelectAudio = {}, onSelectSubtitle = {},
                     onSetSpeed = { rate = it }, onSelectScaleMode = {}, onErrorRetry = {}, controlSheet = sheet,
-                    isTvPlayer = tv, controlStore = controls, modifier = Modifier.fillMaxSize(),
+                    isTvPlayer = tv, controlStore = controls, replay = replay, modifier = Modifier.fillMaxSize(),
                 )
             }
         }
@@ -119,6 +119,41 @@ class PlayerControlEditorTest {
         dialog.performKeyInput { pressKey(Key.Escape) }
         icon(R.string.player_controls_more).assertIsFocused()
         compose.runOnIdle { assertEquals(ControlSheet.NONE, sheet.value) }
+    }
+
+    private fun replayMenu(actions: MutableList<ReplayAction>) = PlayerReplay(
+        ReplayMenu(Any(), null, null, captionsOnMute = false, hasCaptions = true, backward = false, forward = false,
+            enabled = { it != ReplayAction.END }, pick = actions::add),
+        mutableStateOf(false), looping = false,
+    )
+
+    @Test fun replayOpensFromTouchMoreAndDoesNotAdvertiseUnavailableSteps() {
+        val actions = mutableListOf<ReplayAction>()
+        mount(replay = replayMenu(actions))
+        icon(R.string.player_controls_more).performClick()
+        option(R.string.player_replay_tools).performClick()
+        option(R.string.player_replay_start).assertHeightIsAtLeast(48.dp)
+        compose.onNodeWithText(context.getString(R.string.player_replay_next)).assertDoesNotExist()
+        compose.onNodeWithText(context.getString(R.string.player_replay_previous)).assertDoesNotExist()
+        option(R.string.player_replay_mute).performClick()
+        option(R.string.player_replay_start).performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(ReplayAction.MUTE, ReplayAction.START), actions)
+            assertEquals(ControlSheet.NONE, sheet.value)
+        }
+    }
+
+    @Test fun remoteSelectOpensReplayAndReturnsFocusToMoreAfterSeeking() {
+        val actions = mutableListOf<ReplayAction>()
+        mount(tv = true, replay = replayMenu(actions))
+        compose.runOnIdle { assertTrue(input.requestInputMode(InputMode.Keyboard)) }
+        icon(R.string.player_controls_more).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus)
+            .performKeyInput { pressKey(Key.DirectionCenter) }
+        option(R.string.player_replay_tools).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus)
+            .performKeyInput { pressKey(Key.DirectionCenter) }
+        option(R.string.player_replay_subtitles).assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
+        icon(R.string.player_controls_more).assertIsFocused()
+        compose.runOnIdle { assertEquals(listOf(ReplayAction.SUBTITLES), actions) }
     }
 
     @Test fun retiringAFocusedChapterButtonRestoresMore() {

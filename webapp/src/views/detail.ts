@@ -1,6 +1,7 @@
 import { bindPosterOwner } from "../lib/posterOwner";
 import { hasArchive, archiveNotice } from "../lib/archiveSource";
 import type { LiveChannelLookup } from "../lib/liveGuide";
+import type { MixVisit } from "./seriesMixes";
 import type { FocusedMovie } from "../lib/focusLookup";
 import { addonOrder, captureMetadataScope } from "../lib/addonOrder";
 import { streamLookup, type BackupSearch, type StreamLookup } from "../lib/streamBackups";
@@ -58,6 +59,7 @@ import { actionOf, escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { icon } from "../lib/icons";
 import { previewTarget } from "../lib/hostedPreview";
 import { episodePage, guardEpisodeScroll, mountEpisodeTools, type EpisodeNavigation } from "../lib/episodeNavigation";
+import { seriesAlerts } from "../lib/episodeAlerts";
 import { bindEpisodeCovers } from "./episodeCovers";
 import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen, type SourceOutcome } from "../lib/player";
 import { usenetRecovery } from "../lib/usenetRecovery";
@@ -141,6 +143,7 @@ interface DetailState {
   sourceSearch: SourceSearchQuery;
   renderedSources?: SourceListSnapshot;
   marks?: ReturnType<typeof sourceMarks>;
+  mix?: MixVisit;
   presentations: WeakMap<Stream, { language: string; row: SourceRowFacts }>;
   renderedVariants?: Stream[];
   renderedFocus?: { source?: Stream; variant?: Stream };
@@ -159,6 +162,8 @@ interface DetailState {
   episodeNavigation?: EpisodeNavigation;
   openEpisode: Video | null;
   liveEpisodes: WeakSet<Video>;
+  alerts?: ReturnType<typeof seriesAlerts>;
+  alertError?: boolean;
   incompleteEpisodes?: boolean;
   episodeChoice?: { remaining: Addon[]; current: () => boolean; pending: Addon | null; link: DetailLink | null;
     grant: ReturnType<typeof captureMetadataScope> };
@@ -218,6 +223,7 @@ export async function openDetail(
   link: DetailLink | null = detailLinkOf(parseRoute(), type, id),
   liveChannel?: LiveChannelLookup,
   focused?: FocusedMovie,
+  mix?: MixVisit,
 ): Promise<void> {
   dismissBadges?.();
   dismissBadges = null;
@@ -277,6 +283,11 @@ export async function openDetail(
   };
   host.innerHTML = `<div class="detail"><div class="detail-loading">Loading…</div></div>`;
 
+  const mixUnavailable = () => {
+    host.innerHTML = `<div class="detail"><div class="detail-loading">This mix episode is unavailable.
+      <a class="chip" href="#/library" data-mix-return>Back to Series Mixes</a></div></div>`;
+  };
+  if (mix && !mix.current()) return mixUnavailable();
   const openedState = state;
   const transports = installed.map(addon => addon.transportUrl);
   const admitted = captureProgressAdmission();
@@ -322,6 +333,7 @@ export async function openDetail(
   if (state !== openedState || hostEl !== host || host.isConnected === false) return;
   if (!meta || !metadataCurrent()) {
     cancelLookups(openedState);
+    if (mix) return mixUnavailable();
     host.innerHTML = `<div class="detail"><div class="detail-loading">Could not load this title.</div></div>`;
     return;
   }
@@ -332,11 +344,18 @@ export async function openDetail(
   if (series) {
     const videos = listedEpisodes(state, meta, "original");
     state.meta = { ...meta, videos };
+    if (!kids && !station && !liveChannel && meta.id === id) state.alerts = seriesAlerts(state.meta, state.liveEpisodes);
     if (!videos.length && !kids && remaining.length && !isSchedule(meta)) {
       state.episodeChoice = { remaining, current: metadataCurrent, grant, pending: null, link };
     }
   }
   if (link) landLink(state, state.meta, link, series);
+  if (mix) {
+    const video = state.openEpisode;
+    if (!video || video.id !== mix.videoId || isSchedule(meta) || state.liveEpisodes.has(video) ||
+        !episodeHasAired(video) || !mix.current()) return mixUnavailable();
+    state.mix = mix;
+  }
   // A movie loads its streams immediately; a series waits until an episode is opened (a link may have opened one).
   const sourceId = state.openEpisode?.id ?? (series ? null : id);
   if (sourceId !== null) void loadStreams(type, sourceId, undefined, undefined, false,
@@ -1261,6 +1280,12 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       return openEpisode(hit.node);
     case "close-episode":
       return closeEpisode();
+    case "series-alerts":
+      if (state.alerts && hostEl?.contains(hit.node) && !state.openEpisode && !activeProfile().kids) {
+        state.alertError = !state.alerts.toggle();
+        renderFocusing({ action: "series-alerts" });
+      }
+      return true;
     case "toggle-library":
       if (state.meta) {
         toggleLibrary(state.meta);
@@ -1417,7 +1442,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
       bg,
       `<button class="back" data-action="close-episode">${icon("back")}<span>Episodes</span></button>`,
       `${titleBlock(meta, logo, open)}
-       ${heroActions(groups, "")}
+       ${heroActions(groups, state.mix ? '<a class="chip" href="#/library" data-mix-return>Series Mixes</a>' : "")}
        ${streamStatusNote(groups)}${providerIssues()}${preview}
        ${overview ? `<p class="desc t-body">${escapeHtml(overview)}</p>` : ""}
        ${streamPanel(groups)}`,
@@ -1425,7 +1450,12 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
     return;
   }
   const bg = httpUrl(meta.background) || httpUrl(meta.poster);
-  const extra = `${hasTrailer(meta) ? trailerButton() : ""}${libraryButton(meta)}${shareButton()}`;
+  const alerts = state.alerts?.current() ? state.alerts : null;
+  const reminder = alerts ? `<button class="chip${alerts.selected ? " selected" : ""}" data-action="series-alerts"
+      aria-pressed="${alerts.selected}" aria-label="Episode alerts for this series">Episode alerts · ${alerts.selected ? "On" : "Off"}</button>` : "";
+  const reminderNote = state.alertError ? "Could not save this choice. Reopen the series and check browser storage."
+    : alerts?.selected && !alerts.scheduled ? "No upcoming airtimes listed. Reopen this series to refresh reminders." : "";
+  const extra = `${hasTrailer(meta) ? trailerButton() : ""}${libraryButton(meta)}${reminder}${shareButton()}`;
   const owner = state;
   const active = document.activeElement;
   const before = owner.episodeNavigation && active instanceof HTMLElement && host.contains(active) &&
@@ -1440,6 +1470,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
     `${titleBlock(meta, logo)}
      ${videos.length ? "" : `<p class="desc t-body" role="status">${choice?.pending ? "Looking for episodes…" : "No episodes listed for this series."}</p>`}
      <div class="hero-actions">${find || seriesPrimaryButton(videos)}${extra}</div>
+     ${reminderNote ? `<p class="muted small" role="status">${reminderNote}</p>` : ""}
      ${meta.description ? `<p class="desc t-body">${escapeHtml(meta.description)}</p>` : ""}
      ${creditsRow(meta)}
      ${seasonSelector(seasons)}
@@ -2679,6 +2710,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
     const nativeMeta = owner?.meta;
     const token = currentPlayToken();
     await playNative(file, title, {
+      live: (!!nativeMeta && isSchedule(nativeMeta)) || (!!episode && !!owner?.liveEpisodes.has(episode)) ||
+        isSchedule(stream as Parameters<typeof isSchedule>[0]),
       browse: browser(() => token, null, () => stream),
       checkedFile,
       canControl: () => ownsSelection() && ownsProfile() && currentPlayToken() === token,
@@ -2696,6 +2729,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
         if (ownsSelection()) void playEpisodeById(native, owner, token, () => current() && ownsProfile(), null);
       } : undefined,
     });
+    if (owner?.mix && how === "viewer" && episode?.id === owner.mix.videoId && ownsSelection() &&
+        ownsProfile() && token === currentPlayToken() && desktop.nativePlaybackActive()) owner.mix.played();
     return;
   }
   if (!stream.url || !/^https?:\/\//i.test(stream.url)) return;
@@ -2853,6 +2888,11 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
       ? (url, now) => url === stream.url && currentStation() ? station.programme?.(provider, now) : undefined
       : undefined,
     live: liveProgramme,
+    replayEligible: url => {
+      const row = byUrl.get(url);
+      return !!owner && !!meta && owner.meta === meta && owner.id === meta.id && owner.type === meta.type &&
+        !isSchedule(meta) && !liveProgramme && !!row && row.url === url && !isSchedule(row as Parameters<typeof isSchedule>[0]);
+    },
     liveChannel: station ? step => currentStation() ? station(step) : undefined : undefined,
     item: meta
       ? {
@@ -3025,6 +3065,9 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
       if (station && !stationConfirmed && outcome.kind === "played" && played && currentStation()) {
         stationConfirmed = true;
         station.confirmPlayback?.();
+      }
+      if (owner?.mix && how === "viewer" && episode?.id === owner.mix.videoId && played && outcome.kind === "played") {
+        owner.mix.played();
       }
       rememberSourceOutcome(played, outcome);
       if (outcome.kind === "failed") { if (!recovery) watched = null; }
@@ -3472,6 +3515,7 @@ async function closeEpisode(): Promise<boolean> {
   cancelLookups(state);
   streamReqToken++; // do not publish the closed episode's in-flight sources onto the series page
   state.openEpisode = null;
+  state.mix = undefined;
   state.groups = [];
   state.streamsLoading = false;
   liftBingeHold(state);

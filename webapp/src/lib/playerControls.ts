@@ -1,4 +1,5 @@
 import type { PlayerBrowse } from "./playerBrowse";
+import { mountVideoReplay, type ReplaySource } from "./videoReplay";
 import { mountPlayerBrowser } from "./playerBrowseView";
 import { mountActionBar, type Shortcut } from "./playerActions";
 import { infoKey, openInfo } from "./playbackInfo";
@@ -39,7 +40,7 @@ import {
   type AutoSkipState,
 } from "./autoSkip";
 import { skipLabel } from "./skip";
-import { nearCredits } from "./nextEpisodeTiming";
+import { NEAR_CREDITS_REMAINING_SECONDS, nearCredits } from "./nextEpisodeTiming";
 import { STILL_WATCHING_COPY, STILL_WATCHING_POLL_MS, createStillWatchingGuard } from "./stillWatching";
 import { createTimingSurfaces, type TimingAction, type TimingSnapshot } from "./playerTiming";
 import { NOTICE_SECONDS, TIMING_COPY } from "./subtitleTimingContract";
@@ -121,6 +122,7 @@ interface OfferedSubtitle {
 }
 
 export interface PlayerControlsCtx {
+  replay?: ReplaySource;
   browse?: PlayerBrowse;
   address?: string;
   title: string;
@@ -628,7 +630,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const renderer = mountCaptions(video, stage, captions, () => {
     if (openMenu === "subs") buildSubsMenu();
   });
+  const captionPolicy = (s: ReturnType<typeof getSettings>) =>
+    JSON.stringify([s.subtitlesMode, s.subtitleLang, s.subtitleFallbackLang, s.subOnlyPreferred]);
+  let previousPolicy = ctx.replay && captionPolicy(getSettings());
   const offSettings = onSettingsChange((settings) => {
+    if (ctx.replay && previousPolicy !== captionPolicy(settings)) {
+      previousPolicy = captionPolicy(settings);
+      ctx.replay.captions.cancel();
+      replay?.refresh();
+    }
     if (!settings.verticalSwipes && !touchVolume.hidden) endHold();
     touchVolume.hidden = !settings.verticalSwipes;
     renderer.refresh();
@@ -1209,6 +1219,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     buildSettingsMenu();
     settingsMenu.hidden = false;
     openMenu = "settings";
+    replay?.refresh();
     actions.more.setAttribute("aria-expanded", "true");
     show();
     if (shortcut || document.documentElement.classList.contains("tv")) {
@@ -1341,7 +1352,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     show();
     // Removal restores focus to Save. A held remote button must not activate that new target.
     if (openMenu === "settings" && e.repeat && (e.key === "Enter" || e.key === " ") &&
-        e.target instanceof HTMLElement && settingsMenu.contains(e.target) && e.target.dataset.action?.startsWith("player-moment-")) {
+        e.target instanceof HTMLElement && settingsMenu.contains(e.target) && (e.target.dataset.action?.startsWith("player-moment-") || e.target.hasAttribute("data-replay"))) {
       e.preventDefault();
       e.stopImmediatePropagation();
       return;
@@ -1765,7 +1776,22 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     finishZoom(false);
     if (zoom !== 1) { zoom = 1; applyZoom(zoom); }
   };
-  const zoomOutput = observeOutput(video, resetZoom);
+  const zoomOutput = observeOutput(video, () => { resetZoom(); replay?.refresh(); });
+  let replayRetired = false;
+  const replay = ctx.replay && !ctx.live ? mountVideoReplay(video, settingsMenu, ctx.replay,
+    () => !replayRetired && mounted() && speedCurrent() && onDemand() && zoomOutput.local() && !stillWatching.isPrompting(),
+    () => previewTime !== null || scrubPointer !== null || !!pinch,
+    () => ctx.autoAdvance?.status() === "ready" && (
+      (video.duration > NEAR_CREDITS_REMAINING_SECONDS && nearCredits(video.currentTime, video.duration)) ||
+      skipSegments.some(s => s.kind === "credits" && video.currentTime >= s.start && video.currentTime < s.end)),
+    () => { closeMenus(); actions.more.focus(); }, flash) : undefined;
+  const refreshReplay = (event: Event) => replay?.refresh(event.type);
+  const replayTrackEvents = ["change", "removetrack"];
+  if (replay) {
+    for (const event of ["timeupdate", "progress", "seeking", "seeked", "play", "pause", "volumechange", "durationchange",
+      "loadeddata", "ended", "emptied", "loadstart", "error"]) onMedia(event, refreshReplay);
+    for (const event of replayTrackEvents) video.textTracks?.addEventListener?.(event, refreshReplay);
+  }
   const checkZoomOutput = () => {
     if ((pinch || zoom !== 1) && (!zoomOutput.local() || !captionPlaneClear())) resetZoom();
   };
@@ -2090,6 +2116,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const offMoments = moments ? onProfilesChange(refreshMoments) : undefined;
   const refreshSpeed = () => {
+    replay?.refresh();
     if (!speedCurrent()) resetZoom();
     renderChannels();
     refreshMoments();
@@ -2097,6 +2124,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     syncSpeed();
     // Live playback stays at the same rate on a profile switch, but the previous opt-in must disappear.
     if (!disposed && !wasReady && !speedReady && openMenu === "settings" && !speed.current()) buildSettingsMenu();
+  };
+  const retireViewer = () => {
+    // A temporary viewer can still change speed. Repeat and borrowed captions belong
+    // to the original play, even if a second notification switches straight back.
+    replayRetired = true;
+    refreshSpeed();
   };
   const refreshViewer = (event: StorageEvent) => {
     if (skipViewer && event.key === skipViewer.key && ownsVideo()) {
@@ -2122,19 +2155,19 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (event.key?.startsWith("vortx.web.addons.v1") || event.key?.startsWith("vortx.web.addon-order.")) renderChannels();
     if (!viewerStorageChanged(event)) return;
     retireRepair();
-    refreshSpeed();
+    retireViewer();
     renderer.refresh();
   };
   window.addEventListener?.("storage", refreshViewer);
   onMedia("loadedmetadata", refreshSpeed);
   // A source can reset the initial rate before the first frame. Never fight later device changes on resume.
   onMedia("playing", () => syncSpeed(true), { once: true });
-  window.addEventListener?.("vortx:profile-changed", refreshSpeed);
+  window.addEventListener?.("vortx:profile-changed", retireViewer);
   window.addEventListener?.("vortx:addons-changed", refreshSpeed);
   const offSpeed = onSessionAuthority(() => {
+    retireViewer();
     refreshOutput();
     scaling?.retire();
-    refreshSpeed();
   });
   // The player validates the first picture and a required resume after mounting the controls.
   const afterAdmission = () => queueMicrotask(refreshMoments);
@@ -2292,6 +2325,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (openMenu === "settings") buildSettingsMenu();
     },
     refreshSubtitles() {
+      replay?.refresh();
       timing.sync();
       renderer.refresh();
       if (openMenu === "subs") buildSubsMenu();
@@ -2355,6 +2389,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       document.removeEventListener("keydown", noteStillHere);
       endHold();
       resetZoom();
+      replay?.dispose();
+      for (const event of replayTrackEvents) video.textTracks?.removeEventListener?.(event, refreshReplay);
       zoomOutput.dispose();
       for (const event of zoomTrackEvents) video.textTracks?.removeEventListener?.(event, checkZoomOutput);
       document.removeEventListener("keyup", releaseKey, true);
@@ -2365,7 +2401,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       offSpeed();
       offMoments?.();
       window.removeEventListener?.("storage", refreshViewer);
-      window.removeEventListener?.("vortx:profile-changed", refreshSpeed);
+      window.removeEventListener?.("vortx:profile-changed", retireViewer);
       window.removeEventListener?.("vortx:addons-changed", refreshSpeed);
       offSettings();
       offReceiver();

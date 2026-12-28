@@ -40,6 +40,7 @@ import {
   bindBadgeAccount,
   profiles as localProfiles,
   selectedStorageProfile,
+  forgetAccountMixes,
   temporaryGuestProfile,
   activeProfileId,
   isOwnerProfile,
@@ -89,7 +90,10 @@ function setSession(next: Session | null): void {
   if (previousAccount !== undefined && previousAccount !== (next?.account.id.toLowerCase() ?? null)) {
     purgeAllSubtitleTiming();
     purgeAllLiveMemory();
-    if (previousAccount) forgetAccountHistory(previousAccount);
+    if (previousAccount) {
+      forgetAccountHistory(previousAccount);
+      forgetAccountMixes(previousAccount);
+    }
   }
   cached = next;
   try { bindSettingsSyncState(next); } catch { /* retained intents remain; authority is not rolled back */ }

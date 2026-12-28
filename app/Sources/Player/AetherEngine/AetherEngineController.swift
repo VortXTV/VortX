@@ -918,6 +918,16 @@ final class AetherEngineController: NSObject, PlayerEngine {
     }
     var playbackPositionSeconds: Double { player?.currentTime ?? 0 }
 
+    var replayMediaEligible: Bool {
+        activeLoadToken != nil && hasFirstFrame && nativeMediaAdmission?() != false && player?.canSeek == true
+    }
+
+    var replayTransportReady: Bool {
+        replayMediaEligible && !awaitingSeekCompletion && player?.positionIsSettled == true && player?.isSeeking == false
+    }
+
+    var replayAudioMuted: Bool? { player == nil ? nil : isMuted }
+
     func setVolume(_ volume0to100: Double) {
         userVolume = min(max(volume0to100, 0), 100)
         player?.volume = isMuted ? 0 : userVolume / 100

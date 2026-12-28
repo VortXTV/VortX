@@ -1,11 +1,7 @@
 package com.vortx.android.ui.tv
 
-import android.Manifest
 import kotlin.math.roundToInt
-import android.os.Build
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -99,7 +95,7 @@ import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeRailSurface
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.viewmodel.HomeViewModel
-import com.vortx.android.notifications.NewEpisodeNotifications
+import com.vortx.android.ui.screens.NewEpisodeAlertsRow
 import com.vortx.android.update.UpdateAvailableBanner
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.model.VideoUpscaling
@@ -219,12 +215,6 @@ fun TvSettingsScreen(
     var ambientEnabled by remember { mutableStateOf(TvAmbientSettings.enabled(appContext)) }
     var ambientDelay by remember { mutableStateOf(TvAmbientSettings.delayMinutes(appContext)) }
     var ambientGeneric by remember { mutableStateOf(TvAmbientSettings.genericArt(appContext)) }
-    // New-episode alerts (F5), same key `stremiox.notifyNewEpisodes` as every other surface. Enabling arms
-    // the library sweep and (API 33+) requests POST_NOTIFICATIONS in context.
-    var notifyNewEpisodes by remember { mutableStateOf(NewEpisodeNotifications.isEnabled(appContext)) }
-    val notifyPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { /* the schedule already stands; the post is permission-gated at fire time */ }
     // Match Frame Rate (AFR): the cheap fix. The controller ([MatchFrameRateSetting], key
     // `vortx.player.matchFrameRate`, read per play at PlayerScreen) was wired but NO UI wrote the key, so it
     // could never be turned on. This is its first (and the natural 10-foot) writer: refresh-rate matching is a
@@ -719,7 +709,7 @@ fun TvSettingsScreen(
                 }
             }
 
-            if (show("library", "auto-add", "watched", "new episode", "alerts", "notifications", "upcoming", "coming soon", "imported", "collections", "xperience")) item {
+            if (show("library", "auto-add", "watched", "new episode", "alerts", "notifications", "reminders", "quiet hours", "daily limit", "upcoming", "coming soon", "imported", "collections", "xperience")) item {
                 TvSettingsSection("Library") {
                     onImportedCollections?.let { open ->
                         TvSettingsNavigationRow(label = stringResource(R.string.xperience_title),
@@ -741,17 +731,14 @@ fun TvSettingsScreen(
                             AutoAddLibrarySetting.setEnabled(appContext, next)
                         },
                     )
-                    TvToggleRow(
-                        label = "New episode alerts",
-                        detail = "Notify me when a series in my Library has a new episode.",
-                        checked = notifyNewEpisodes,
-                        onToggle = {
-                            val next = !notifyNewEpisodes
-                            notifyNewEpisodes = next
-                            NewEpisodeNotifications.setEnabled(appContext, next)
-                            if (next && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                notifyPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                            }
+                    NewEpisodeAlertsRow(
+                        tv = true,
+                        toggle = { label, detail, checked, change ->
+                            TvToggleRow(label, detail, checked) { change(!checked) }
+                        },
+                        entry = { open ->
+                            TvSettingsNavigationRow(stringResource(R.string.reminders_title),
+                                stringResource(R.string.reminders_detail), onClick = open)
                         },
                     )
                 }

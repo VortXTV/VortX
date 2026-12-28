@@ -34,7 +34,7 @@ const aliases: Record<string, string> = {
   "set-hold-speed": "playback speed",
   "toggle-bad-source-auto-retry": "automatic retry failed bad source fallback stall recovery",
   "toggle-still-watching": "idle binge",
-  "toggle-alerts": "notifications reminders",
+  "toggle-alerts": "notifications reminders daily limit cap quiet hours schedule series",
   "toggle-sub-timing": "sync delay",
   "set-quality": "resolution 4k",
   "set-source-sort": "sort sources seeders",
@@ -48,6 +48,7 @@ const aliases: Record<string, string> = {
 // settings lists, including the three account-only overrides and the mixed quality preset.
 const profile = new Set(["set-accent", "set-bg", "text-size", "badge-style", "audio-lang", "subtitle-lang", "subtitles-mode"]);
 const localProfile = new Set([
+  "toggle-alerts", "alert-cap", "alert-quiet", "alert-from", "alert-until",
   "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "badge-layout", "caption-style",
   "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio",
   "toggle-auto-intros", "toggle-auto-recaps", "toggle-focus-lookup",

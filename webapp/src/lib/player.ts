@@ -1,5 +1,6 @@
 import type { PreviewTarget } from "./hostedPreview";
 import type { PlayerBrowse } from "./playerBrowse";
+import { replayCaptions } from "./replayCaptions";
 import type Hls from "hls.js";
 import { browserPlaybackKeys, type BrowserPlaybackApproval } from "./browserPlaybackKeys";
 import { clearAnimationManifest, clearFrameRendition } from "./animationScale";
@@ -120,6 +121,8 @@ export interface PlayOptions {
   momentSource?: (url: string) => { identity: string; preview?: PreviewTarget; current: () => boolean } | null;
   /** Receiver authority belongs to this row of the current listing. */
   receiverEligible?: (url: string) => boolean;
+  /** Recheck the selected title and row before a local replay operation. */
+  replayEligible?: (url: string) => boolean;
   /** Non-display veto from the selected source, independent of badges. */
   animationEligible?: (url: string) => boolean;
   /** Optional display facts for the current source, requested only by the settings sheet. */
@@ -542,10 +545,58 @@ async function mountAndLoad(
   };
   const stillOffered = (file: SubtitleTrack) => streamFiles().some(row =>
     file.url === row.url && file.id === row.id && file.lang === row.lang && file.forcedLines === row.forcedLines);
+  // Regular selection and temporary replay must agree on installed scripts and roles.
+  // When subtitles are off, an explicit replay still asks for full dialogue.
+  const installedMatch = (settings: ReturnType<typeof getSettings>, strictVariants: Set<TextTrack>) => {
+    const tags = [settings.subtitleLang, settings.subtitleFallbackLang].map(subtitleLanguage).filter(Boolean);
+    return (track: TextTrack, offered: SubtitleTrack | undefined) => {
+      const tag = subtitleLanguage(track.language);
+      const sameLanguage = tags.filter(wanted => primaryLanguage(wanted) === primaryLanguage(tag));
+      const forced = forcedCaption(track);
+      if (!offered || tag !== subtitleLanguage(offered.lang) || forced !== !!offered.forcedLines ||
+          forced !== (settings.subtitlesMode === "forced") ||
+          (sameLanguage.length && !sameLanguage.some(wanted => wanted === tag || !wanted.includes("-")))) return false;
+      strictVariants.add(track);
+      return true;
+    };
+  };
+  const replayTrackCurrent = (track: TextTrack) => {
+    const file = streamTracks.get(track);
+    if (file) return stillOffered(file);
+    return !installedChoiceCurrent || !sourceAppSubtitles.some(sub => sub.track === track && sub.index !== undefined) ||
+      installedChoiceCurrent();
+  };
+  const temporary = replayCaptions(vid, () => {
+    const settings = getSettings();
+    const strictVariants = new Set<TextTrack>();
+    const matches = installedMatch(settings, strictVariants);
+    const candidates = selectableSubtitleTracks(vid).filter(track => {
+      if (needsMemberChoice.has(track) || (settings.subtitlesMode === "forced" && !forcedCaption(track))) return false;
+      const sub = sourceAppSubtitles.find(row => row.track === track);
+      if (sub) {
+        if (!replayTrackCurrent(track)) return false;
+        if (installedChoiceCurrent && !sub.archive && sub.index !== undefined &&
+            !matches(track, streamTracks.get(track) ?? listing[sub.index])) return false;
+        const element = mountedFiles.find(row => row.element.track === track)?.element ??
+          ownTrackElements.get(vid)?.find(element => element.track === track);
+        return !!element && element.readyState !== 3 && subtitleBlobs.includes(element.src) && !!sub.cues.length;
+      }
+      // Activating an alternate playlist or a remote <track> can fetch data. Use only in-band
+      // cues we can already read, or a file whose parsed local blob we still own above.
+      try {
+        return !isHls(url) && !Array.from(vid.querySelectorAll("track")).some(element => element.track === track) &&
+          !!track.cues?.length;
+      } catch { return false; }
+    });
+    const allowed = keepingPreferredSubtitleLanguages(candidates, settings.subtitleLang, settings.subOnlyPreferred,
+      track => track.language, settings.subtitleFallbackLang);
+    return languagePick(allowed, settings.subtitleLang, settings.subtitleFallbackLang, strictVariants)?.track ?? allowed[0];
+  }, replayTrackCurrent);
   const selectSubtitle = (selected: TextTrack | null) => {
     if (!ownsPlay() || (selected && !selectableSubtitleTracks(vid).includes(selected))) return;
     const file = selected && streamTracks.get(selected);
     if (file && !stillOffered(file)) return;
+    temporary.cancel();
     subtitleSelection++;
     keepSource();
     manualSubtitle = explainedTrack = selected;
@@ -560,6 +611,7 @@ async function mountAndLoad(
     if (!stillOffered(file) || (pendingStream?.url === file.url && pendingStream.selection === subtitleSelection)) return;
     const loaded = [...streamTracks].find(([, row]) => row.url === file.url);
     if (loaded) return selectSubtitle(loaded[0]);
+    temporary.cancel();
     const selection = ++subtitleSelection;
     pendingStream = { url: file.url, selection };
     const current = () => subtitleSelection === selection && stillOffered(file);
@@ -607,6 +659,7 @@ async function mountAndLoad(
     if (guard && requiredHeight !== null && playedHeight === null) return guard.choose();
     if (guard?.language && !matchesAudio(vid, guard.language)) guard.audioChanged();
     episodeAdvance = "requested";
+    temporary.cancel();
     start();
   };
   const nextEpisode = opts.onNextEpisode ? () => advanceTo(() => opts.onNextEpisode?.()) : undefined;
@@ -633,8 +686,16 @@ async function mountAndLoad(
   let refreshTiming: ((force: boolean) => SkipSegment[] | undefined) | undefined;
   const recovery = !protectedPlay && !opts.live && !isHls(url) && opts.item && guard && opts.usenetRecovery && subAbort
     ? wireUsenetRecovery(host, vid, ownsPlay, opts.item, guard, opts.usenetRecovery, subAbort.signal, () => positioned ? undefined : start) : undefined;
+  const replayId = item?.id, replayEpisode = item?.resumeId, replayType = item?.type;
   controller = mountControls(host, vid, {
     title,
+    replay: item && replayId && !channel && (replayType === "movie" || replayType === "series") ? {
+      captions: temporary,
+      current: () => ownsPlay() && positioned && credited() && episodeAdvance !== "requested" && !dismissLower &&
+        item === opts.item && item.id === replayId && item.resumeId === replayEpisode && item.type === replayType &&
+        !opts.live && !vid.srcObject && opts.replayEligible?.(url) !== false && (hls ? hls.media === vid && hls.url === url && hls.latestLevelDetails?.live === false :
+          vid.src === url && (!vid.currentSrc || vid.currentSrc === url)),
+    } : undefined,
     canPreviewFrame: capture && file ? clearPicture : undefined,
     canSaveFrame: capture ? () => {
       if (playlist) return !!clearStream && clearStream === hls && !!attachedPicture && vid.src === attachedPicture &&
@@ -720,7 +781,8 @@ async function mountAndLoad(
         track => track.mode === "showing" || forcedCaption(track) || needsMemberChoice.has(track) ||
           sourceAppSubtitles.some(sub => sub.track === track && sub.key.startsWith(SUBTITLE_KEY_PREFIXES.file)));
       const active = tracks.find(track => track.mode === "showing") ?? null;
-      let reason = active === explainedTrack ? subtitleReason : active ? "Browser choice" : "Subtitles off";
+      let reason = active && active === temporary.borrowedTrack() ? "Temporary subtitles" :
+        active === explainedTrack ? subtitleReason : active ? "Browser choice" : "Subtitles off";
       if (!active && manualSubtitle === undefined && restoreChoice?.kind !== "off" && tracks.some(t => needsMemberChoice.has(t)) &&
           !(restoreChoice?.kind === "app" && restoreChoice.archive && restoreChoice.manual)) {
         reason = "Choose a subtitle file below";
@@ -741,7 +803,7 @@ async function mountAndLoad(
           loading: pendingStream?.url === file.url && pendingStream.selection === subtitleSelection,
           choose: () => chooseStreamFile(file, file.slot),
         }]);
-      return { tracks, reason, matches, series: seriesActions(active), offered };
+      return { tracks, reason, matches, series: temporary.borrowedTrack() ? undefined : seriesActions(active), offered };
     },
     // A file picked or dropped on this source is read for the play session; it joins whichever source is
     // current when the read ends, and is dropped if the title ended meanwhile.
@@ -857,13 +919,19 @@ async function mountAndLoad(
   const refreshSubtitles = (unlisted = unlistedSubtitles) => {
     if (!ownsPlay()) return;
     unlistedSubtitles = unlisted;
-    syncSubtitleTiming(vid, "policy");
+    if (!temporary.borrowedTrack()) syncSubtitleTiming(vid, "policy");
     controller?.refreshSubtitles();
   };
   let restoredAttached = false;
   const onAttached = (sub: AppSubtitle, element: HTMLTrackElement) => {
     originalEnds.set(sub.track, sub.cues.reduce((last, cue) => Math.max(last, cue.endMs), 0) / 1000);
     sourceAppSubtitles = [...sourceAppSubtitles, sub];
+    element.addEventListener("error", () => {
+      if (!ownsPlay() || temporary.borrowedTrack() !== sub.track) return;
+      temporary.cancel();
+      controller?.refreshSubtitles();
+      controller?.toast("These subtitles are unavailable.");
+    });
     // Cues load after the track is attached (and only once it is not disabled): time them as they arrive.
     element.addEventListener("load", () => {
       if (!ownsPlay() || !sourceAppSubtitles.includes(sub)) return;
@@ -899,6 +967,7 @@ async function mountAndLoad(
   };
   const applyPolicy = (settled: boolean) => {
     if (!ownsPlay()) return;
+    temporary.beforePolicy();
     filesSettled = settled;
     const tracks = selectableSubtitleTracks(vid);
     if (manualSubtitle !== undefined || restoreChoice?.kind === "off") {
@@ -958,20 +1027,10 @@ async function mountAndLoad(
       }
       // Only reject installed files. Embedded tracks and archive members retain
       // their own selection rules. A rejected file remains available manually.
-      const tags = [settings.subtitleLang, settings.subtitleFallbackLang].map(subtitleLanguage).filter(Boolean);
+      const matches = installedMatch(settings, strictVariants);
       candidates = candidates.filter(track => {
         const sub = attached.get(track);
-        if (!sub || sub.archive || sub.index === undefined) return true;
-        const offered = listing[sub.index];
-        const tag = subtitleLanguage(track.language);
-        const sameLanguage = tags.filter(wanted => primaryLanguage(wanted) === primaryLanguage(tag));
-        const forced = forcedCaption(track);
-        if (offered && tag === subtitleLanguage(offered.lang) && forced === !!offered.forcedLines &&
-            forced === (settings.subtitlesMode === "forced") &&
-            (!sameLanguage.length || sameLanguage.some(wanted => wanted === tag || !wanted.includes("-")))) {
-          strictVariants.add(track);
-          return true;
-        }
+        if (!sub || sub.archive || sub.index === undefined || matches(track, listing[sub.index])) return true;
         track.mode = "disabled";
         return false;
       });

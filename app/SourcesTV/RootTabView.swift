@@ -80,6 +80,7 @@ struct PlaybackRequest: Identifiable {
     /// Identity for a queue-admitted launch. The queue token is not a source URL or a watch receipt;
     /// TVPlayerView uses it only to acknowledge accepted first-frame/completion ownership.
     var playbackQueueToken: PlaybackTitleQueue.Token? = nil
+    var seriesMixLaunch: SeriesMixStart.Launch? = nil
     var downloadedPlayback: AppleDownloadedPlayback? = nil
     var liveNavigation: LiveChannelNavigation? = nil
 
@@ -372,6 +373,10 @@ struct RootView: View {
                              playbackQueueToken: req.playbackQueueToken,
                              onPlaybackIdentityCommitted: {
                                  presenter.recordCommittedPlayback($0, requestID: req.id)
+                             },
+                             onSeriesMixStarted: { started in
+                                 guard presenter.request?.id == req.id else { return }
+                                 req.seriesMixLaunch?.accept(started)
                              },
                              // Tear down the engine Player on a genuine exit so a stale Player from this session
                              // cannot absorb the next title's TimeChanged ticks (matches iOS onClose). onClose is

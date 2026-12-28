@@ -165,6 +165,7 @@ struct VortXTVApp: App {
                     RootView()   // player OR shell, never both, the only reliable tvOS focus isolation
                 }
             }
+            .modifier(EpisodeReminderLifecycle())
             .environmentObject(account)
             .environmentObject(core)
             .environmentObject(presenter)

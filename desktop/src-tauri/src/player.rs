@@ -45,6 +45,8 @@ use std::os::unix::fs::PermissionsExt;
 
 use crate::child_supervisor::SupervisedChild;
 
+pub(crate) mod replay;
+
 /// The latest resume position accepted from the web client (one week), so a malformed value cannot
 /// reach mpv's command line.
 const MAX_START_SECONDS: f64 = 7.0 * 24.0 * 60.0 * 60.0;
@@ -100,6 +102,7 @@ struct Player {
     // A single IPC sample spans multiple property reads. A seek on this same file invalidates it.
     seek_revision: u64,
     seeks_pending: usize,
+    replay: Arc<replay::State>,
     ipc_path: PathBuf,
     /// Owns and removes the securely-created Unix IPC directory. Windows named pipes have no
     /// filesystem directory, so this remains None there.
@@ -575,6 +578,7 @@ fn play_native(
             generation,
             seek_revision: 0,
             seeks_pending: 0,
+            replay: Arc::default(),
             ipc_path: ipc_path.clone(),
             _ipc_directory: ipc_directory,
         },
@@ -707,21 +711,6 @@ fn wait_for_ipc(ipc_path: &Path) -> Result<(), String> {
     }
 }
 
-/// Send one app-owned command to the running player. Kept private so Tauri cannot expose arbitrary
-/// mpv option/config/script mutation to the webview.
-fn command(value: &Value) -> Result<Value, String> {
-    let ipc_path = {
-        let guard = PLAYER
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match guard.as_ref() {
-            Some(p) => p.ipc_path.clone(),
-            None => return Err("no player is running".to_owned()),
-        }
-    };
-    send_ipc(&ipc_path, value)
-}
-
 /// Pause or resume the active player through a fixed command shape.
 pub fn set_paused(paused: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
@@ -731,7 +720,7 @@ pub fn set_paused(paused: bool) -> Result<(), String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        command(&json!({ "command": ["set_property", "pause", paused] })).map(|_| ())
+        replay::set_paused(paused)
     }
 }
 
@@ -749,24 +738,7 @@ pub fn seek_relative(seconds: f64) -> Result<(), String> {
         if !seconds.is_finite() || seconds.abs() > MAX_RELATIVE_SEEK_SECONDS {
             return Err("relative seek must be finite and within 24 hours".to_owned());
         }
-        // Keep the command bound to this generation, without holding the player lock across IPC.
-        let (generation, path) = {
-            let mut guard = PLAYER
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let player = guard.as_mut().ok_or("no player is running")?;
-            player.seek_revision = player.seek_revision.wrapping_add(1);
-            player.seeks_pending += 1;
-            (player.generation, player.ipc_path.clone())
-        };
-        let result = send_ipc(&path, &json!({ "command": ["seek", seconds, "relative"] }));
-        let mut guard = PLAYER
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(player) = guard.as_mut().filter(|p| p.generation == generation) {
-            player.seeks_pending -= 1;
-        }
-        result.map(|_| ())
+        replay::seek_relative(seconds)
     }
 }
 
@@ -777,6 +749,10 @@ pub fn stop() {
 }
 
 fn stop_locked() {
+    // Revoke controls before the last progress read, which can block on a slow peer.
+    if let Some(player) = PLAYER.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        player.replay.revoke();
+    }
     // Capture the exact position before tearing mpv down, so quitting (or switching titles) records an
     // accurate resume point. Done while PLAYER still holds the running child, so the IPC read succeeds.
     #[cfg(not(target_os = "windows"))]
@@ -864,6 +840,7 @@ fn spawn_player_monitor(
             };
             if let Some((stream, events)) = playback.as_mut() {
                 events.poll(stream);
+                replay::observe(generation, events);
             }
             if let Some((clean, reason)) = exit {
                 let state = if clean && playback.is_some_and(|(_, events)| events.natural_end()) {
@@ -936,6 +913,7 @@ struct PlaybackEvents {
     phase: FilePhase,
     expected: Option<u64>,
     closed: bool,
+    restarted: bool,
 }
 
 impl PlaybackEvents {
@@ -943,6 +921,10 @@ impl PlaybackEvents {
         use FilePhase::*;
         let id = message.get("playlist_entry_id").and_then(Value::as_u64);
         self.phase = match (message.get("event").and_then(Value::as_str), &self.phase) {
+            (Some("playback-restart"), _) => {
+                self.restarted = true;
+                return;
+            }
             (Some("start-file"), Waiting) => id.filter(|&id| id > 0).map_or(Invalid, Loading),
             (Some("file-loaded"), Loading(id)) => Loaded(*id),
             (Some("end-file"), Loaded(active))
@@ -1029,7 +1011,14 @@ fn send_and_observe(
     ipc_path: &Path,
     value: &Value,
 ) -> Result<(Value, IpcStream, PlaybackEvents), String> {
-    let deadline = Instant::now() + IPC_IO_TIMEOUT;
+    send_and_observe_until(ipc_path, value, Instant::now() + IPC_IO_TIMEOUT)
+}
+
+fn send_and_observe_until(
+    ipc_path: &Path,
+    value: &Value,
+    deadline: Instant,
+) -> Result<(Value, IpcStream, PlaybackEvents), String> {
     let mut stream = try_connect(ipc_path)?;
     configure_ipc_deadline_mode(&stream)?;
     let mut line = serde_json::to_string(value).map_err(|e| format!("encode command: {e}"))?;
@@ -1198,7 +1187,7 @@ mod tests {
     use std::process::Command;
     use std::sync::mpsc;
 
-    static TEST_GUARD: Mutex<()> = Mutex::new(());
+    pub(super) static TEST_GUARD: Mutex<()> = Mutex::new(());
 
     #[cfg(unix)]
     #[test]
@@ -1215,6 +1204,7 @@ mod tests {
             generation: 123,
             seek_revision: 0,
             seeks_pending: 0,
+            replay: Arc::default(),
             ipc_path: path,
             _ipc_directory: Some(directory),
         };
@@ -1302,6 +1292,7 @@ mod tests {
                 generation,
                 seek_revision: 0,
                 seeks_pending: 0,
+                replay: Arc::default(),
                 ipc_path: ipc_directory.path().join("mpv.sock"),
                 _ipc_directory: Some(ipc_directory),
             },
@@ -1736,6 +1727,8 @@ mod tests {
                     Err(e) => panic!("waiting for {expected}: {e}"),
                 }
             };
+            // An accepted socket can inherit the listener's nonblocking mode on macOS.
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(IPC_IO_TIMEOUT)).unwrap();
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
@@ -1756,6 +1749,7 @@ mod tests {
             generation,
             seek_revision: 0,
             seeks_pending: 0,
+            replay: Arc::default(),
             ipc_path: path,
             _ipc_directory: Some(directory),
         };
@@ -1959,6 +1953,7 @@ mod tests {
                 generation,
                 seek_revision: 0,
                 seeks_pending: 0,
+                replay: Arc::default(),
                 ipc_path: ipc_directory.path().join("mpv.sock"),
                 _ipc_directory: Some(ipc_directory),
             },

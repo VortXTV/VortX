@@ -437,10 +437,16 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         startIPTVCleanupReplay()
         initDownloads()
         wireAccountSync()
-        // New-episode alerts (F5): (re)arm the WorkManager library sweep if the user has alerts on (default
-        // ON), so a followed show pings even with no UI opened. Fail-soft: never break app start.
-        runCatching { NewEpisodeNotifications.scheduleSweepIfEnabled(this) }
-            .onFailure { Log.w(TAG, "New-episode sweep scheduling failed; alerts stay dormant this launch", it) }
+        // Local episode queues follow the mounted viewer across both launchers and foreground changes.
+        applicationScope.launch {
+            try {
+                NewEpisodeNotifications.observe(this@VortXApplication, accountForeground)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Log.w(TAG, "New-episode scheduling unavailable this launch")
+            }
+        }
         // In-app update checker: poll vortx.tv/appcast.json for a newer sideload build, driving the Settings
         // banner and the once-per-launch popup. Idempotent + off the critical path.
         runCatching { UpdateChecker.start(this) }

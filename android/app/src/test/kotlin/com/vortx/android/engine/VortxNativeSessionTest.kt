@@ -720,6 +720,30 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun episodeRemindersUseCurrentSavesWithoutHistoryOrRestrictedProfiles() = runBlocking {
+        val transport = Transport()
+        val runtime = Runtime()
+        catalogFixture(transport, runtime = runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            repo.addToLibrary(MetaItem("tt1", MediaType.SERIES, "Synthetic")).getOrThrow()
+            repo.addToLibrary(MetaItem("tt2", MediaType.MOVIE, "Example")).getOrThrow()
+            val before = runtime.playbackReads
+            assertEquals(listOf("tt1"), repo.episodeReminderSeries(session, "owner")?.map { it.id })
+            assertTrue(runCatching { repo.episodeReminderSeries(Any(), "owner") }.isFailure)
+            assertTrue(runCatching { repo.episodeReminderSeries(session, "guest") }.isFailure)
+            assertEquals(before, runtime.playbackReads)
+        }
+        for (kids in listOf(true, false)) {
+            catalogFixture(transport, runtime = runtime) { state ->
+                val policy = state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner").getJSONObject("parental")
+                if (kids) policy.put("kids", true) else policy.put("maturityCeiling", 12)
+            }.use { session ->
+                assertNull(NativeCatalogRepository { session }.episodeReminderSeries(session, "owner"))
+            }
+        }
+        assertTrue(transport.catalogVisits.isEmpty())
+    }
+
     @Test fun libraryFilesRejectProfilesWithAMaturityCeilingEvenWithKidsModeOff() = runBlocking {
         val runtime = Runtime()
         val store = Store()

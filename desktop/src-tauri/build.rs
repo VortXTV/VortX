@@ -10,6 +10,9 @@ fn main() {
             "mpv_seek_relative",
             "mpv_stop",
             "mpv_status",
+            "mpv_set_replay_range",
+            "mpv_step_frame",
+            "mpv_replay_position",
         ]),
     ))
     .expect("failed to run the Tauri build script");

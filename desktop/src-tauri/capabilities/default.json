@@ -14,6 +14,9 @@
     "allow-mpv-set-paused",
     "allow-mpv-seek-relative",
     "allow-mpv-stop",
-    "allow-mpv-status"
+    "allow-mpv-status",
+    "allow-mpv-set-replay-range",
+    "allow-mpv-step-frame",
+    "allow-mpv-replay-position"
   ]
 }

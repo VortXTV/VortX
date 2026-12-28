@@ -117,7 +117,7 @@ enum SettingsSearchSection: CaseIterable, Hashable {
                                 "trailer language", "default volume",
                                 "auto-add watched", "play in", "external player", "still watching", "idle"]
         case .downloads: return ["downloads", "auto-delete", "delete watched", "offline", "storage", "reclaim space"]
-        case .notifications: return ["new episode alerts", "episode", "notification"]
+        case .notifications: return ["new episode alerts", "episode", "notification", "reminder", "quiet hours", "daily limit"]
         case .streams: return ["look up sources on focus", "quality preset", "smart source selection", "add-on ranking", "source type",
                                "safety filter", "regex", "max quality", "minimum quality", "max file size",
                                "compact source rows", "remember filters", "pinned sources", "resolution"]

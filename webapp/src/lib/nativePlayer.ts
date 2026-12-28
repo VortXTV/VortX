@@ -4,10 +4,12 @@ import { mountActionBar } from "./playerActions";
 import { viewerLocal } from "./viewerLocal";
 import { infoKey, openInfo } from "./playbackInfo";
 import { nativeInfo } from "./nativePlaybackInfo";
+import { nativeReplay } from "./nativeReplay";
 import { el, escapeHtml } from "./dom";
 import { captureProgressAdmission, cwPosition, recordProgress } from "./store";
 import {
   captureNativePlayback,
+  captureNativeReplay,
   nativePlaybackOwned,
   nativeStatus,
   onNativeProgress,
@@ -49,6 +51,7 @@ interface NativeItem {
 }
 
 export interface NativePlayOptions {
+  live?: boolean;
   browse?: PlayerBrowse;
   item?: NativeItem;
   startSeconds?: number;
@@ -83,6 +86,7 @@ let gamepadHandler: ((event: ControllerInputEvent) => boolean) | null = null;
 let browser: ReturnType<typeof mountPlayerBrowser> | undefined;
 let info: ReturnType<typeof openInfo> | undefined;
 let controlsMenu: ReturnType<typeof nativeControlsMenu> | undefined;
+let replay: ReturnType<typeof nativeReplay> | undefined;
 
 export function dismissNativeBrowser() {
   if (info) { info.dismiss(); return true; }
@@ -148,9 +152,11 @@ function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
     if (!current()) return;
     if (active()) return close();
     menu.hidden = false;
+    replay?.refresh();
     actions.more.setAttribute("aria-expanded", "true");
     revealChrome(host);
-    (menu.querySelector<HTMLButtonElement>("button:not([disabled])") ?? actions.more).focus();
+    (Array.from(menu.querySelectorAll<HTMLButtonElement>("button:not([disabled])"))
+      .find(button => !button.closest("[hidden]")) ?? actions.more).focus();
   });
   function dismiss() {
     if (!active()) return false;
@@ -276,6 +282,8 @@ function stopMonitoring(): void {
 }
 
 function teardown(): void {
+  replay?.dispose();
+  replay = undefined;
   controlsMenu?.close(false);
   controlsMenu = undefined;
   info?.dismiss(false);
@@ -332,6 +340,7 @@ async function togglePause(host: HTMLElement, current: () => boolean): Promise<v
   paused = !paused;
   await setNativePaused(paused);
   if (!current()) return;
+  replay?.refresh();
   const button = host.querySelector<HTMLButtonElement>('[data-native-action="pause"]');
   if (button) {
     button.textContent = paused ? "Play" : "Pause";
@@ -497,6 +506,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   host.setAttribute("aria-hidden", "false");
   setStatus(host, "Starting…");
   const admitted = captureProgressAdmission();
+  const replayViewer = viewerLocal("player-actions");
   const mounted = captureMount(host);
   let playbackCurrent: ReturnType<typeof captureNativePlayback> | undefined;
   let retired = false;
@@ -518,6 +528,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const advanceTo = (start: (current: () => boolean) => void) => {
     if (!canAdvance()) return;
     requestedNext = true;
+    replay?.dispose();
     controlsMenu?.close(false);
     info?.dismiss(false);
     start(current);
@@ -531,14 +542,18 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   // Legacy progress is suitable for the clock only. Until this file reports a
   // confirmed time, transfer the same trusted start used to open it.
   let transferTime: number | undefined;
-  const seekBy = (seconds: number) => {
-    if (!canControl()) return;
+  const move = async <T>(action: () => Promise<T>) => {
     nearEnd = null;
     seekRevision++;
     info?.update(nativeInfo());
     transferTime = undefined;
     seeksPending++;
-    void seekNative(seconds).finally(() => { seeksPending--; });
+    try { return await action(); } finally { seeksPending--; }
+  };
+  const seekBy = (seconds: number) => {
+    if (!canControl()) return;
+    const settled = replay?.seek();
+    void move(() => seekNative(seconds)).then(settled);
   };
   let refresh: (() => void) | undefined;
   const showInfo = () => {
@@ -563,6 +578,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   scheduleClock(host);
 
   const item = options.item;
+  const replayId = item?.id, replayType = item?.type, replayEpisode = item?.resumeId;
   const resume = item ? cwPosition(item.resumeId ?? item.id) : 0;
   const start = options.startSeconds;
   const initialTime = start !== undefined && Number.isFinite(start) && start >= 0 ? start : resume > 5 ? resume : 0;
@@ -585,6 +601,11 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const infoButton = host.querySelector<HTMLElement>('[data-native-action="info"]');
   if (infoButton) infoButton.hidden = false;
   controlsMenu = nativeControlsMenu(host, canControl);
+  const tools = item && replayId && !options.live && (replayType === "movie" || replayType === "series")
+    ? captureNativeReplay() : undefined;
+  if (tools && item) replay = nativeReplay(host.querySelector<HTMLElement>(".pa-native")!, tools,
+    () => canControl() && !!replayViewer?.current() && !options.live && item === options.item && item.id === replayId &&
+      item.type === replayType && item.resumeId === replayEpisode, !!options.onNextEpisode, move);
   const browse = options.browse;
   if (browse) browser = mountPlayerBrowser(host, {
     ...browse,
@@ -641,6 +662,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     if (retired || mine !== session) return false;
     if (current() && (requestedNext || options.canControl?.() !== false)) return true;
     retired = true;
+    replay?.dispose();
     controlsMenu?.close(false);
     info?.dismiss(false);
     stopMonitoring();
@@ -652,6 +674,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     position = { seconds: progress.positionMs / 1000, duration: progress.durationMs / 1000 };
     renderTime(host);
     if (!sessionBound || requestedNext) return;
+    replay?.progress(progress);
     transferTime = position.seconds;
     // The store removes a nearly finished item. Wait for confirmed EOF before making that change.
     if (progress.positionMs / progress.durationMs >= FINISHED_FRACTION) {

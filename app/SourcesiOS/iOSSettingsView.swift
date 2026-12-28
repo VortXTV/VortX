@@ -1,5 +1,4 @@
 import SwiftUI
-import UserNotifications
 import UniformTypeIdentifiers
 import CoreTransferable
 #if os(iOS)
@@ -214,7 +213,6 @@ struct iOSSettingsView: View {
     // Empty string == built-in libmpv player; otherwise an ExternalPlayer.Target id to auto-open in.
     @AppStorage(ExternalPlayer.defaultKey) private var defaultExternalPlayer = ""
     @AppStorage("stremiox.seekStep") private var seekStep = "10"   // skip-button step in seconds; String to match the player + the picker tags
-    @AppStorage(NewEpisodeNotifications.enabledKey) private var notifyNewEpisodes = true
     @AppStorage("stremiox.autoLandscapeInPlayer") private var autoLandscapeInPlayer = true
     // Stremio mirror (account-owns-everything): default OFF = VortX keeps its own copy of each category
     // and a Stremio removal never removes it from VortX; ON = VortX tracks Stremio for that category.
@@ -1266,8 +1264,6 @@ struct iOSSettingsView: View {
 
     /// Direct Links Only writes the flat key; turning it OFF cold-starts the embedded server so
     /// torrents work again without a relaunch (guarded out of the Lite build that ships no server).
-    /// Toggling new-episode alerts: enabling asks the system for permission, and `setEnabled` writes the
-    /// stored key (which this @AppStorage mirrors), so the switch settles to the real authorization state.
     /// Picker rows for default volume: the coarse 0/25/50/75/100 steps, plus the exact current level when the
     /// in-player fine slider left `stremiox.playerVolume` off-step (e.g. 60), so the picker can show the real
     /// value instead of snapping it to a wrong neighbour.
@@ -1288,21 +1284,11 @@ struct iOSSettingsView: View {
         )
     }
 
-    private var notifyNewEpisodesBinding: Binding<Bool> {
-        Binding(
-            get: { notifyNewEpisodes },
-            set: { value in Task { await NewEpisodeNotifications.setEnabled(value) } }
-        )
-    }
-
     @ViewBuilder private var notificationsSection: some View {
         Section {
-            Toggle("New episode alerts", isOn: notifyNewEpisodesBinding)
-                .tint(Theme.Palette.accent)
+            EpisodeReminderSettings()
         } header: {
             Text("Notifications")
-        } footer: {
-            Text("Get a notification when a new episode of a series you open is about to air. Scheduled on-device for upcoming episodes, so no background tracking is needed.")
         }
     }
 
@@ -2547,7 +2533,7 @@ private enum SettingsSearchSection: CaseIterable, Hashable {
             #else
             return terms
             #endif
-        case .notifications: return ["new episode alerts", "episode", "notification"]
+        case .notifications: return ["new episode alerts", "episode", "notification", "reminder", "quiet hours", "daily limit"]
         case .streams: return ["look up sources on focus", "quick view", "quality preset", "smart source selection", "add-on ranking", "source type",
                                "safety filter", "regex", "max quality", "minimum quality", "max file size",
                                "badge style", "plain", "tinted", "badge colours",
@@ -2820,106 +2806,6 @@ private struct ServerLogView: View {
     }
 }
 #endif
-
-/// New-episode alerts (F5). Schedules a one-shot local notification at the air time of each upcoming
-/// episode of a series the user opens, so a show they follow pings the moment its next episode drops,
-/// with no polling and no background task (the system delivers scheduled local notifications on its own).
-/// Keyed by episode id, so re-opening a show refreshes its alerts instead of duplicating them. Our own
-/// native take on Stremio's library-notification idea, built on Apple's local notification scheduling.
-enum NewEpisodeNotifications {
-    static let enabledKey = "stremiox.notifyNewEpisodes"
-
-    /// On by default: an unset key reads as enabled, so a followed show pings out of the box and the first
-    /// schedule asks for permission in context. Once the user flips the toggle, the stored value wins.
-    static var isEnabled: Bool {
-        UserDefaults.standard.object(forKey: enabledKey) == nil ? true : UserDefaults.standard.bool(forKey: enabledKey)
-    }
-
-    /// Turn alerts on or off. Enabling asks the system for permission; a denial flips the stored flag back
-    /// off so the toggle reflects the real authorization. Disabling clears every pending alert. Returns the
-    /// effective state so a caller's toggle can settle to the truth.
-    @discardableResult
-    @MainActor static func setEnabled(_ on: Bool) async -> Bool {
-        guard on else {
-            UserDefaults.standard.set(false, forKey: enabledKey)
-            UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
-            return false
-        }
-        let granted = (try? await UNUserNotificationCenter.current()
-            .requestAuthorization(options: [.alert, .sound, .badge])) ?? false
-        UserDefaults.standard.set(granted, forKey: enabledKey)
-        return granted
-    }
-
-    /// Ask for permission the first time there is something to schedule (alerts are on by default, so the
-    /// prompt lands in context). Returns whether we may post. A denial is respected, we schedule nothing.
-    @discardableResult
-    static func ensureAuthorized() async -> Bool {
-        guard isEnabled else { return false }
-        let center = UNUserNotificationCenter.current()
-        switch await center.notificationSettings().authorizationStatus {
-        case .authorized, .provisional, .ephemeral: return true
-        case .notDetermined: return (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
-        default: return false
-        }
-    }
-
-    /// Schedule a single alert at the air time of the SOONEST not-yet-aired episode of a series within the
-    /// next 45 days. Keyed by series id, so each series holds exactly one pending request (re-scheduling
-    /// replaces it), which keeps even a large library sweep comfortably under iOS's 64 pending-request cap.
-    /// No-op when alerts are off, or when the series has nothing upcoming.
-    static func scheduleUpcoming(seriesId: String, seriesName: String, videos: [CoreVideo]) {
-        guard isEnabled else { return }
-        let now = Date()
-        let horizon = now.addingTimeInterval(45 * 86_400)
-        let center = UNUserNotificationCenter.current()
-        let identifier = "stremiox.nextep.\(seriesId)"
-        let next = videos
-            .compactMap { v -> (CoreVideo, Date)? in v.releasedDate.map { (v, $0) } }
-            .filter { $0.1 > now && $0.1 < horizon }
-            .min { $0.1 < $1.1 }
-        guard let (v, air) = next else {
-            center.removePendingNotificationRequests(withIdentifiers: [identifier])   // nothing upcoming -> clear any stale one
-            return
-        }
-        let content = UNMutableNotificationContent()
-        content.title = seriesName
-        let epLabel = v.season.map { "S\($0)E\(v.episodeNumber)" } ?? "Episode \(v.episodeNumber)"
-        content.body = "New episode is out: \(epLabel)"
-        content.sound = .default
-        let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: air)
-        let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
-        center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger))
-    }
-
-    /// Convenience for the open-series hook: ensure permission, then schedule that one series.
-    static func scheduleUpcomingAuthorized(seriesId: String, seriesName: String, videos: [CoreVideo]) async {
-        guard await ensureAuthorized() else { return }
-        scheduleUpcoming(seriesId: seriesId, seriesName: seriesName, videos: videos)
-    }
-
-    /// Library-wide sweep: schedule the next-episode alert for EVERY series in the library, not just the
-    /// ones the user opens. Each series' meta is fetched straight from the installed meta add-ons (never the
-    /// engine, so the open detail page's meta slot is untouched), capped and off the main thread, so a show
-    /// the user follows pings even if they never reopen its page.
-    static func sweepLibrary(seriesIDs: [String], seriesNames: [String: String], metaBases: [String]) async {
-        guard await ensureAuthorized(), !metaBases.isEmpty else { return }
-        for id in seriesIDs.prefix(60) {
-            guard let meta = await fetchSeriesMeta(id: id, bases: metaBases) else { continue }
-            scheduleUpcoming(seriesId: id, seriesName: meta.name.isEmpty ? (seriesNames[id] ?? meta.name) : meta.name,
-                             videos: meta.videos ?? [])
-        }
-    }
-
-    /// One series' full meta, fetched directly over the add-on protocol from the first meta add-on that
-    /// answers. Never touches the engine. nil if none decode.
-    /// The implementation moved to the OS-agnostic `SeriesMetaFetcher` (SourcesShared) so the shared
-    /// `ReleaseCalendarModel` reuses the EXACT same fetch and the tvOS targets, which don't compile this
-    /// SourcesiOS file, can reach it. This thin shim keeps the existing callers unchanged; behavior is identical.
-    static func fetchSeriesMeta(id: String, bases: [String]) async -> CoreMetaItem? {
-        await SeriesMetaFetcher.fetch(id: id, bases: bases)
-    }
-}
 
 private struct iOSUpcomingScreen: View {
     @StateObject private var releaseCalendar = ReleaseCalendarModel()

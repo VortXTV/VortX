@@ -25,6 +25,7 @@ internal data class RandomTitlePlayRequest(
     val consumed: Boolean = false,
     val randomPlay: Boolean = false,
     val providerGesture: (() -> Boolean)? = null,
+    val mixLaunch: com.vortx.android.ui.library.SeriesMixLaunch? = null,
 ) {
     fun isCurrent(
         currentOwner: ContinueWatchingOwner,

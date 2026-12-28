@@ -11,7 +11,7 @@ import { clearProgress, removeFromLibrary, hideRail, clearHiddenRails, hiddenRai
 import { adoptWatchPath, navigate, onRouteChange, parseRoute, replaceRoute, type Route } from "./lib/router";
 import { editingKey } from "./lib/playerSeek";
 import { close as closePlayer, isPlayerOpen } from "./lib/player";
-import { isDesktop, primeTorrentServer, torrentsAvailable } from "./lib/desktop";
+import { isDesktop, nativePlaybackOwned, primeTorrentServer, torrentsAvailable } from "./lib/desktop";
 import { icon } from "./lib/icons";
 import { initCardMenu } from "./lib/cardmenu";
 import { bindFocusLookup } from "./lib/focusLookup";
@@ -27,6 +27,7 @@ import {
 import { bindSearchForm, disposeSearch, loadMoreSearch, loadSearch, renderSearchShell } from "./views/search";
 import { renderAddons, wireAddons } from "./views/addons";
 import { disposeLibrary, renderLibrary } from "./views/library";
+import type { MixVisit } from "./views/seriesMixes";
 import { liveChannelLookup, loadLive, observeLiveStorage, renderLive } from "./views/live";
 import { closeDetail, handleDetailClick, openDetail, refreshDesktopSources } from "./views/detail";
 import { disposeSettingsHistory, handleSettingsClick, renderSettings } from "./views/settings";
@@ -35,6 +36,7 @@ import { renderApprove, handleApproveClick, disposeApprove } from "./views/appro
 import { initLocalTheme } from "./lib/localTheme";
 import { ensureValidSession, startAccountSync, subscribe } from "./lib/account";
 import { onSessionAuthority, sessionOwner, startSessionAuthority, type Session } from "./lib/vault";
+import { startEpisodeAlerts } from "./lib/episodeAlerts";
 import { initTvPlatform } from "./lib/tvnav";
 import { initControllerInput } from "./lib/controllerInput";
 import { activeScope } from "./lib/profiles";
@@ -52,12 +54,24 @@ let addonReloadGeneration = 0;
 // The first current manifest load owns the initial route, even if it came from a sync reload.
 let startRouting: (() => void) | undefined;
 
+let pendingMix: MixVisit | undefined;
+let mixReturn: MixVisit["returning"] | undefined;
+function playbackBusy() { return isPlayerOpen() || nativePlaybackOwned() || !!document.pictureInPictureElement; }
+function showLibrary() {
+  renderLibrary(mainHost(), addons, {
+    busy: playbackBusy, returning: mixReturn,
+    open(visit) { pendingMix = visit; navigate(visit.route); },
+  });
+  mixReturn = undefined;
+}
+
 const APP_SHELL = `
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="brandbar">
     <a class="brand" href="#/" aria-label="VortX home">Vort<svg class="brand-mark" viewBox="-8 -8 116 116" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs><linearGradient id="bm-b" x1="0" y1="0" x2="0.25" y2="1"><stop offset="0" stop-color="#fbbf24"/><stop offset="0.5" stop-color="#f59e0b"/><stop offset="1" stop-color="#d97706"/></linearGradient><linearGradient id="bm-d" x1="0" y1="0" x2="0.25" y2="1"><stop offset="0" stop-color="#b45309"/><stop offset="1" stop-color="#7c2d12"/></linearGradient></defs><path d="M9.2,4 C43.3,29.2 56.7,70.8 90.8,96" stroke="url(#bm-d)" stroke-width="18" stroke-linecap="round" fill="none"/><path d="M90.8,4 C56.7,29.2 43.3,70.8 9.2,96" stroke="url(#bm-b)" stroke-width="18" stroke-linecap="round" fill="none"/><circle cx="50" cy="50" r="7.2" fill="#fdf6e3"/></svg></a>
   </header>
   <main class="content" id="main"></main>
+  <div id="episode-reminder" role="status" aria-live="polite"></div>
   <div class="overlay detail-overlay" id="detail-host"></div>
   <div class="overlay player-overlay hidden" id="player" aria-hidden="true"></div>
   <nav class="tabbar" aria-label="Primary">
@@ -129,6 +143,14 @@ function pageTitle(route: Route): string {
 
 /** Render a route. Async surfaces paint a shell synchronously, then stream content in. */
 async function renderRoute(route: Route): Promise<void> {
+  const incoming = pendingMix;
+  pendingMix = undefined;
+  const mix = incoming && route.name === "detail" && route.type === "series" && route.id === incoming.route.id &&
+    route.season === incoming.route.season && route.episode === incoming.route.episode &&
+    route.startSeconds === undefined && !route.play ? incoming : undefined;
+  // Playback can start between an explicit preview choice and the hashchange event.
+  if (mix && playbackBusy()) return replaceRoute({ name: "library" });
+  if (route.name !== "library") mixReturn = mix?.returning;
   const focused = focusLookup.take(route);
   disposeLogin(); disposeApprove(); disposeSettingsHistory();
   // A route change (e.g. browser back/forward) while the player overlay is open means the user navigated
@@ -176,7 +198,7 @@ async function renderRoute(route: Route): Promise<void> {
       return;
     }
     case "library": {
-      renderLibrary(mainHost());
+      showLibrary();
       return;
     }
     case "live": {
@@ -202,7 +224,7 @@ async function renderRoute(route: Route): Promise<void> {
       const host = el("detail-host");
       if (!host) return;
       setDetailVisible(true);
-      await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id), focused);
+      await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id), focused, mix);
       return;
     }
   }
@@ -333,7 +355,7 @@ function wireGlobalClicks(): void {
       return;
     }
     if (el("detail-host")?.classList.contains("active")) {
-      navigate({ name: "home" });
+      navigate({ name: el("detail-host")?.querySelector("[data-mix-return]") ? "library" : "home" });
     }
   });
 }
@@ -385,12 +407,13 @@ async function start(): Promise<void> {
   focusLookup = bindFocusLookup(() => addons);
   initCardMenu(focusLookup.hold); // right-click / long-press context menu on poster cards
   initTvPlatform(); // D-pad + OK + BACK remote input on webOS/Tizen; no-op in the browser
+  startEpisodeAlerts(el("episode-reminder")!);
   initControllerInput(); // game controllers; reads nothing until Settings > Game controller is turned on
 
   // Install receiving listeners before the first async load so a fast account GET cannot be missed.
   observeLiveStorage(() => void reloadAddonsAndRender(true));
   window.addEventListener("vortx:addons-changed", () => void reloadAddonsAndRender(true));
-  window.addEventListener("vortx:watchlist-changed", () => { if (parseRoute().name === "library") renderLibrary(mainHost()); });
+  window.addEventListener("vortx:watchlist-changed", () => { if (parseRoute().name === "library") showLibrary(); });
   window.addEventListener("vortx:profile-changed", (event) => {
     const fromSync = event instanceof CustomEvent && event.detail?.fromSync === true;
     if (fromSync && isPlayerOpen()) return;

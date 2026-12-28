@@ -1119,6 +1119,7 @@ fun TvApp(
                 key(current.type, current.id, detailGeneration) {
                     // The bounded owner also includes this visit's generation: a fresh Library Play
                     // cannot inherit an older selection, pending source or consumed auto-watch intent.
+                    val mixLaunch = libraryPlayRequest?.mixLaunch
                     val detailVm: DetailViewModel = viewModel(
                         viewModelStoreOwner = detailVmOwner,
                         key = detailViewModelKey(
@@ -1137,10 +1138,13 @@ fun TvApp(
                                 current.preferredEpisode,
                                 current.continueWatchingAdmission,
                                 liveStation = liveVisit?.selectionFor(detailGeneration, current),
+                                seriesMix = mixLaunch,
                             ),
                             appContext = appContext,
                         ),
                     )
+                    fun acceptsMixEpisode(loaded: MetaDetail? = null) = mixLaunch?.acceptsMixEpisode(
+                        detailVm.meta.value, detailVm.selectedEpisodeId.value, loaded) != false
                     // The page a VortX link opened takes the link's time, once. Watch stays the viewer's press.
                     val pageLink = linkRoute?.takeIf { it.isFor(current.type, current.id, routeGeneration) }
                     LaunchedEffect(detailVm, pageLink) {
@@ -1175,6 +1179,7 @@ fun TvApp(
                             val currentRoute = detailGeneration == routeGeneration &&
                                 detail?.type == current.type && detail?.id == current.id &&
                                 (request == null || isLibraryPlayCurrent(request)) &&
+                                (mixLaunch == null || (request?.mixLaunch === mixLaunch && !resolved.isTrailer && acceptsMixEpisode(loadedMeta))) &&
                                 (queuePlayRequest == null || (pendingQueuePlay === queuePlayRequest &&
                                     PlaybackQueueAcceptedTarget.matches(queuePlayRequest.entry, loadedMeta,
                                         detailVm.selectedEpisodeId.value, resolved.isTrailer) &&
@@ -1207,6 +1212,7 @@ fun TvApp(
                                 )
                                 playingMeta = loadedMeta
                                 detailVm.acceptPlayerMount(resolved)
+                                mixLaunch?.mounted(appScope)
                                 firstQueueMount?.bindMount(resolved)
                                 playing = resolved
                                 // Keep the consumed Random request and original token live for lease
@@ -1223,7 +1229,7 @@ fun TvApp(
                         },
                         autoWatchAdmission = {
                             libraryPlayRequest != null && libraryPlayRequest.sameIntent(pendingLibraryPlay) &&
-                                isLibraryPlayCurrent(libraryPlayRequest)
+                                isLibraryPlayCurrent(libraryPlayRequest) && acceptsMixEpisode()
                         },
                         onAutoWatchConsumed = consume@{
                             val request = libraryPlayRequest ?: return@consume false
@@ -1234,7 +1240,7 @@ fun TvApp(
                                 // An old composition must not consume or retire a replacement intent.
                                 false
                             } else {
-                                val admitted = isLibraryPlayCurrent(request)
+                                val admitted = isLibraryPlayCurrent(request) && acceptsMixEpisode()
                                 if (admitted) {
                                     // Consumption changes only the one-shot flag, not its resolve witness.
                                     pendingLibraryPlay = request.copy(consumed = true)
@@ -1373,6 +1379,14 @@ fun TvApp(
                         onItem = { openDetail(it) },
                         onLocalResume = { openDetail(it, tryLocalResume = true) },
                         onRandomPlay = { item, gesture -> openLibraryPlay(item, randomPlay = true, providerGesture = gesture) },
+                        onMixPlay = mix@{ launch ->
+                            if (playing != null || detail != null || fileRecoveryPausedNow() || !launch.current()) return@mix false
+                            openLibraryPlay(launch.item, randomPlay = true, providerGesture = launch.gesture)
+                            val request = pendingLibraryPlay?.takeIf { it.providerGesture === launch.gesture }
+                                ?: return@mix false
+                            pendingLibraryPlay = request.copy(mixLaunch = launch)
+                            true
+                        },
                         // A finished download plays straight into the shared player slot (no detail page), the same
                         // slot a streamed source resolves into. Clears any stale detail meta so the player reads the
                         // local file, not a previous title's badges.

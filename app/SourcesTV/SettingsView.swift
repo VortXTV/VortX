@@ -1,5 +1,4 @@
 import SwiftUI
-import UserNotifications
 #if os(tvOS)
 import UIKit
 #endif
@@ -158,11 +157,6 @@ struct SettingsView: View {
     // Remember filters: the source list's chips carry to the next title for this profile on this device.
     // Off by default and device-local (SettingsBackup.deviceLocalKeys). SAME key iOS/Mac and Android bind.
     @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = false
-    // New-episode alerts (F5): a local notification at each upcoming episode's air time. Default ON. SAME key
-    // the iOS view's NewEpisodeNotifications.enabledKey resolves to ("stremiox.notifyNewEpisodes"); that type
-    // lives in a SourcesiOS file the tvOS target does not compile, so tvOS reads the raw key and requests
-    // authorization through UNUserNotificationCenter directly (see setNotifyNewEpisodes below).
-    @AppStorage("stremiox.notifyNewEpisodes") private var notifyNewEpisodes = true
     // Auto-delete watched downloads: a completed download whose title becomes fully finished-watched has its
     // file + record removed to reclaim space. Default OFF, so the feature stays inert until opted into. SAME
     // key iOS/Mac binds (DownloadManager.autoDeleteWatchedDefaultsKey is the single source of truth for the
@@ -863,32 +857,9 @@ struct SettingsView: View {
 
     // MARK: Notifications
 
-    /// New-episode alerts (F5). Same key + behavior as the iOS view: enabling requests notification
-    /// authorization and settles the stored flag to the real grant; disabling clears pending alerts.
     private var notificationsSection: some View {
         section(String(localized: "Notifications")) {
-            choiceRow(String(localized: "New episode alerts"), [("0", "Off"), ("1", "On")],
-                      selection: Binding(get: { notifyNewEpisodes ? "1" : "0" },
-                                         set: { setNotifyNewEpisodes($0 == "1") }))
-            Text("Get a notification when a new episode of a series you open is about to air. Scheduled on-device for upcoming episodes, so no background tracking is needed.")
-                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-        }
-    }
-
-    /// Turn new-episode alerts on/off. Enabling asks the system for permission and stores the real grant (a
-    /// denial settles the flag back off); disabling clears the flag and every pending alert. This mirrors
-    /// `NewEpisodeNotifications.setEnabled`, inlined here because that type lives in a SourcesiOS file the
-    /// tvOS target does not compile. The SAME `stremiox.notifyNewEpisodes` key is written either way.
-    private func setNotifyNewEpisodes(_ on: Bool) {
-        guard on else {
-            notifyNewEpisodes = false
-            UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
-            return
-        }
-        Task { @MainActor in
-            let granted = (try? await UNUserNotificationCenter.current()
-                .requestAuthorization(options: [.alert, .sound, .badge])) ?? false
-            notifyNewEpisodes = granted
+            EpisodeReminderSettings()
         }
     }
 

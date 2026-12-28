@@ -118,7 +118,7 @@ test("two saved looks are local, complete and reusable, with manual edits taking
 });
 
 test("same-account profile ABA, a different account and a session refresh cannot retarget an old menu", () => {
-  authority.session = { account: { id: "account-A" } }; authority.mode = "persisted"; authority.revision++;
+  authority.session = { account: { id: "account-A" }, dataKey: new Uint8Array(32) }; authority.mode = "persisted"; authority.revision++;
   const first = profiles.activeProfileId();
   renderSettings(view);
   choose("bold:on"); choose("save:1");
@@ -218,7 +218,7 @@ test("a single failed profile read retires an open editor even if storage immedi
 });
 
 test("a changed owner revision during selection cannot even read the previously saved style", t => {
-  authority.session = { account: { id: "account-A" } }; authority.mode = "persisted"; authority.revision++;
+  authority.session = { account: { id: "account-A" }, dataKey: new Uint8Array(32) }; authority.mode = "persisted"; authority.revision++;
   const held = captionEditor();
   held.edit("bold:on");
   const before = new Map(local());
@@ -250,7 +250,7 @@ test("an editor that loses its owner while reading a style cannot send a base se
 });
 
 test("native captions require a single matching profile, account and binding while retaining old keys", () => {
-  authority.session = { account: { id: "ACCOUNT-A" } }; authority.mode = "persisted"; authority.revision++;
+  authority.session = { account: { id: "ACCOUNT-A" }, dataKey: new Uint8Array(32) }; authority.mode = "persisted"; authority.revision++;
   const scope = "account.account-a";
   const p = { id: "one", name: "Viewer", binding: "a/b c", look: {}, restricted: false };
   profiles.setNativeProfiles(scope, [p]);
@@ -272,7 +272,7 @@ test("native captions require a single matching profile, account and binding whi
 });
 
 test("native rebinding, restricted rows and unavailable authority never borrow another slot", () => {
-  authority.session = { account: { id: "account-A" } }; authority.mode = "persisted"; authority.revision++;
+  authority.session = { account: { id: "account-A" }, dataKey: new Uint8Array(32) }; authority.mode = "persisted"; authority.revision++;
   const load = (binding, flags = {}) => {
     const p = { id: "one", name: "Viewer", binding, look: {}, ...flags };
     profiles.setNativeProfiles("account.account-a", [{...p, restricted: !!(p.locked || p.pending || p.kids)}]);

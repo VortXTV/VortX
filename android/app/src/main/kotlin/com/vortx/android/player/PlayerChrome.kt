@@ -217,6 +217,7 @@ internal fun PlayerChrome(
     playerMuted: Boolean = false,
     onSetVolume: (Double) -> Unit = {},
     onToggleMute: () -> Unit = {},
+    replay: PlayerReplay? = null,
     emberAccent: Color,
     speed: Float,
     scaleMode: VideoScaleMode,
@@ -659,6 +660,7 @@ internal fun PlayerChrome(
         // Bottom transport: play/pause + scrubber, driven entirely by [state] (engine-agnostic).
         if (controlsVisible) TransportBar(
             scrubOwner = scrubOwner,
+            replayScrub = replay?.scrubbing,
             state = state,
             emberAccent = emberAccent,
             onTogglePause = onTogglePause,
@@ -1391,6 +1393,13 @@ internal fun PlayerChrome(
                                 show()
                             }))
                     }
+                    replay?.menu?.let { menu ->
+                        add(SheetOption(stringResource(R.string.player_replay_tools), false,
+                            detail = menu.range(context), showChevron = true, dismissOnPick = false,
+                            onPick = {
+                                if (openSheet == ControlSheet.MORE) openMoreSubsheet(ControlSheet.REPLAY)
+                            }))
+                    }
                     for (action in overflow) {
                         val detail = when (action) {
                             PlayerShortcut.QUALITY -> playerCount(R.plurals.player_quality_count, qualityChoices.size)
@@ -1421,12 +1430,31 @@ internal fun PlayerChrome(
                         dismissOnPick = false, onPick = { openMoreSubsheet(ControlSheet.EDIT_CONTROLS) }))
                 }
                 // Never turn a held Queue/Volume press into a progress read as the first frame arrives.
-                androidx.compose.runtime.key(progressOffer, textOffer, overflow) {
+                androidx.compose.runtime.key(progressOffer, textOffer, overflow, replay?.menu?.owner) {
                     ControlSelectionSheet(
                         title = stringResource(R.string.player_controls_more),
                         options = moreOptions,
                         emberAccent = emberAccent,
                         accessory = castButton,
+                        onDismiss = { openSheet = ControlSheet.NONE },
+                    )
+                }
+            }
+            ControlSheet.REPLAY -> {
+                val menu = replay?.menu
+                if (menu == null) {
+                    LaunchedEffect(Unit) { if (openSheet == ControlSheet.REPLAY) openSheet = ControlSheet.NONE }
+                } else androidx.compose.runtime.key(menu.owner, menu.backward, menu.forward, menu.startMs != null,
+                    menu.hasCaptions || menu.captionsOnMute) {
+                    ControlSelectionSheet(
+                        title = stringResource(R.string.player_replay_tools),
+                        options = replayOptions(context, menu) { action ->
+                            onInteraction()
+                            if (menu.pick(action) && action in listOf(ReplayAction.START, ReplayAction.END, ReplayAction.SUBTITLES)) {
+                                openSheet = ControlSheet.NONE
+                            }
+                        },
+                        emberAccent = emberAccent,
                         onDismiss = { openSheet = ControlSheet.NONE },
                     )
                 }
@@ -1934,6 +1962,7 @@ internal enum class ControlSheet {
     SPEED,
     CHAPTERS,
     MORE,
+    REPLAY,
     EDIT_CONTROLS,
     JELLYFIN_PROGRESS,
     JELLYFIN_TEXT,
@@ -2013,6 +2042,35 @@ private data class SheetOption(
     val spokenLabel: String? = null,
     val onPick: () -> Unit = {},
 )
+
+private fun ReplayMenu.range(context: android.content.Context): String = when {
+    startMs == null -> ""
+    endMs == null -> context.getString(R.string.player_replay_first, formatTime(startMs))
+    else -> context.getString(R.string.player_replay_range, formatTime(startMs), formatTime(endMs))
+}
+
+private fun replayOptions(context: android.content.Context, menu: ReplayMenu, pick: (ReplayAction) -> Unit) =
+    buildList {
+        fun row(action: ReplayAction, title: Int, detail: String = "", available: Boolean = true, selected: Boolean = false) {
+            add(SheetOption(context.getString(title), selected, detail = detail,
+                enabled = available && menu.enabled(action), dismissOnPick = false, onPick = { pick(action) }))
+        }
+        val missing = context.getString(R.string.player_replay_no_track)
+        row(ReplayAction.SUBTITLES, R.string.player_replay_subtitles,
+            if (menu.hasCaptions) context.getString(R.string.player_replay_about) else missing, menu.hasCaptions)
+        row(ReplayAction.START, R.string.player_replay_start, menu.startMs?.let(::formatTime).orEmpty())
+        row(ReplayAction.END, R.string.player_replay_end, when {
+            menu.endMs != null -> formatTime(menu.endMs)
+            menu.startMs == null -> context.getString(R.string.player_replay_start_first)
+            !menu.enabled(ReplayAction.END) -> context.getString(R.string.player_replay_wait)
+            else -> ""
+        })
+        if (menu.startMs != null) row(ReplayAction.CLEAR, R.string.player_replay_clear, menu.range(context))
+        if (menu.backward) row(ReplayAction.BACKWARD, R.string.player_replay_previous)
+        if (menu.forward) row(ReplayAction.FORWARD, R.string.player_replay_next)
+        if (menu.hasCaptions || menu.captionsOnMute) row(ReplayAction.MUTE, R.string.player_replay_mute,
+            context.getString(R.string.player_replay_viewing), selected = menu.captionsOnMute)
+    }
 
 private fun MutableList<SheetOption>.addDownloadCaptions(
     context: android.content.Context, actions: DownloadCaptionActions, timing: SubtitleTimingUi,
@@ -3247,6 +3305,7 @@ private fun PlayerErrorOverlay(
 @Composable
 internal fun TransportBar(
     scrubOwner: Any,
+    replayScrub: MutableState<Boolean>? = null,
     state: PlayerState,
     emberAccent: Color,
     onTogglePause: () -> Unit,
@@ -3275,6 +3334,10 @@ internal fun TransportBar(
 ) {
     var timeTrackFocused by remember { mutableStateOf(false) }
     var scrubbing by remember(scrubOwner) { mutableStateOf(false) }
+    DisposableEffect(replayScrub, scrubbing) {
+        replayScrub?.value = scrubbing
+        onDispose { replayScrub?.value = false }
+    }
     var scrubValue by remember(scrubOwner) { mutableStateOf(0f) }
     // On TV the scrubber's Left and Right seek, so the time label after it is reached with Down.
     val tvTimeLabelFocus = remember { FocusRequester() }

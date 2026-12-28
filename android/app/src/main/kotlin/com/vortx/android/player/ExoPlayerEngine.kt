@@ -174,6 +174,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     private val metadataInputs = ExoMetadataInputs()
     private val sidecarIdentities = SubtitleSidecarIdentity()
     private val subtitleSelections = SubtitleSelectionAuthority()
+    private val replayCaption = ReplayCaptionOwner()
     private class PendingSidecar(val formatId: String, val original: PlayerSubtitleSelection)
     private var pendingSidecar: PendingSidecar? = null
     private var subtitleReleased = false
@@ -868,6 +869,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
                      conversion: JellyfinVideoRoute? = null) {
         if (subtitleReleased || originalPlaybackOwner?.isActive != true) return
         if (conversion != null && (playable.playbackLease as? MediaServerPlayback)?.ownsConversion(conversion) != true) return
+        replayCaption.end()
         clearServerVideoOverride()
         compatibleVideo?.close()
         compatibleVideo = conversion
@@ -1143,6 +1145,60 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     private fun canControlPlayback() = originalPlaybackOwner?.isActive == true &&
         !serverInterrupted && lastPlayable?.serverAccessEnded() != true
 
+    override fun canReplay(load: Long): Boolean = !subtitleReleased && Looper.myLooper() === player.applicationLooper &&
+        canControlPlayback() && load == state.value.seekLoad && embeddedReferenceLoad != null &&
+        player.currentMediaItem?.localConfiguration?.tag === embeddedReferenceLoad &&
+        !player.isPlayingAd && !player.isCurrentMediaItemLive && !player.isCurrentMediaItemDynamic &&
+        player.isCurrentMediaItemSeekable && player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+
+    override val hasTemporarySubtitle: Boolean get() = replayCaption.active
+
+    override fun replaySubtitleTracks(): List<PlayerTrack> {
+        // A manifest rendition or a merged sidecar can start a separate download on selection.
+        if (!canReplay(state.value.seekLoad) || player.currentManifest != null || replayCaption.active ||
+            ownedSubtitle != null || pendingSidecar != null || !player.isCommandAvailable(Player.COMMAND_SET_TRACK_SELECTION_PARAMETERS) ||
+            C.TRACK_TYPE_TEXT !in player.trackSelectionParameters.disabledTrackTypes) return emptyList()
+        val tracks = player.currentTracks
+        if (tracks.groups.size > 4096 || tracks.groups.any { it.length > 1000 }) return emptyList()
+        val subtitles = mapTracks(tracks).second
+        if (subtitles != state.value.subtitleTracks || subtitles.any { it.selected }) return emptyList()
+        return subtitles.filter { track ->
+            val group = tracks.groups[track.id / 1000]
+            val index = track.id % 1000
+            val format = group.getTrackFormat(index)
+            group.getTrackSupport(index) == C.FORMAT_HANDLED && format.cryptoType == C.CRYPTO_TYPE_NONE &&
+                format.drmInitData == null && format.id != null && !format.id.orEmpty().startsWith("vortx-sidecar:")
+        }
+    }
+
+    override fun showReplaySubtitle(track: PlayerTrack, request: PlayerSubtitleSelection): ReplayCaption? {
+        if (!isSubtitleSelectionCurrent(request) || track !in replaySubtitleTracks()) return null
+        val load = embeddedReferenceLoad ?: return null
+        val group = player.currentTracks.groups[track.id / 1000].mediaTrackGroup
+        val choice = TrackSelectionOverride(group, track.id % 1000)
+        val before = player.trackSelectionParameters
+        val previous = before.overrides.values.filter { it.type == C.TRACK_TYPE_TEXT }
+        fun owns() = !subtitleReleased && originalPlaybackOwner?.isActive == true && embeddedReferenceLoad === load &&
+            player.trackSelectionParameters.overrides[group] == choice
+        // Change the text parameters atomically. Restore just those fields so audio/video edits survive.
+        val hold = replayCaption.hold(current = {
+            owns() && isSubtitleSelectionCurrent(request) && ownedSubtitle == null &&
+                player.currentTracks.groups.getOrNull(track.id / 1000)?.mediaTrackGroup === group
+        }, restore = {
+            if (owns()) {
+                val builder = player.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                for (override in previous) builder.addOverride(override)
+                player.trackSelectionParameters = builder.build()
+            }
+        })
+        player.trackSelectionParameters = before.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).setOverrideForType(choice).build()
+        if (hold.current()) return hold
+        hold.restore()
+        return null
+    }
+
     override fun play() { if (canControlPlayback()) player.play() }
     override fun pause() { if (originalPlaybackOwner?.isActive == true) player.pause() }
     override fun togglePause() { if (canControlPlayback()) { if (player.isPlaying) player.pause() else player.play() } }
@@ -1171,6 +1227,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     }
 
     private fun applySubtitleTrack(id: Int?) {
+        replayCaption.end()
         pendingSidecar = null
         if (id == null) {
             // Disable text rendering entirely (subtitles off).
@@ -1226,6 +1283,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
 
     override fun beginSubtitleSelection(): PlayerSubtitleSelection? {
         if (subtitleReleased || originalPlaybackOwner?.isActive != true || Looper.myLooper() !== player.applicationLooper) return null
+        replayCaption.end()
         retireOwnedSubtitle()
         pendingSidecar = null
         return subtitleSelections.beginChoice()
@@ -1394,6 +1452,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             ?: return PlayerExternalSubtitleSelectionResult.FAILED
         // The witness is used only for its own load; a failed or missing one leaves the overlay untimed.
         val capture = embeddedReference?.takeIf { embeddedReferenceLoad === sourceLoad }
+        replayCaption.end()
         retireOwnedSubtitle()
         pendingSidecar = null
         val owned = OwnedSubtitle(request, capture, sourceLoad, presentation, cues,
@@ -1562,6 +1621,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         // Player commands and listeners share the application looper. Do not publish a pending
         // selection from another thread or adopt anything after retirement.
         if (!isSubtitleSelectionCurrent(request)) return false
+        replayCaption.end()
         retireOwnedSubtitle()
         pendingSidecar = null
         val base = lastPlayable ?: return false

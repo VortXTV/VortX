@@ -3464,6 +3464,32 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         logTransport("setSpeed")
     }
 
+    private lazy var replayInterstitials = AVPlayerInterstitialEventMonitor(primaryPlayer: player)
+    var replayMediaEligible: Bool {
+        guard let item, player.currentItem === item, item.status == .readyToPlay,
+              isReady, !lastLoadLive, !fatalErrorEmitted, !terminalLatch.hasEmitted,
+              nativeMediaAdmission?() != false, !player.isExternalPlaybackActive else { return false }
+        let position = item.currentTime().seconds
+        return replayInterstitials.currentEvent == nil && replayAllowsSeek(from: position, through: position)
+    }
+
+    func replayAllowsSeek(from start: Double, through end: Double) -> Bool {
+        guard let item, player.currentItem === item else { return false }
+        return AVReplayPolicy.covers(item.seekableTimeRanges, from: start, through: end, remux: isRemuxMounted)
+    }
+
+    var replayTransportReady: Bool {
+        replayMediaEligible && pendingRequestedSourcePositionSeconds == nil && playbackStartEvidence.positionSettled
+    }
+
+    var replayStepItem: AVPlayerItem? {
+        guard replayTransportReady, !playbackRequested, player.timeControlStatus == .paused,
+              let item, item.presentationSize.width > 0 else { return nil }
+        return item
+    }
+
+    var replayAudioMuted: Bool { player.isMuted }
+
     /// Live playback position in SOURCE seconds. A resumed remux adds its achieved timeline origin; an
     /// unreadable pre-first-sample clock reports that origin instead of zero, protecting stored progress.
     var playbackPositionSeconds: Double {
@@ -3860,7 +3886,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         }
 
         let subtitle: PlaybackIntentPolicy.SubtitleSelection
-        if externalSubActive {
+        if let replaySubtitle, replaySubtitle.revision == subtitleSelectionRevision,
+           replaySelectedSubtitle < 0 || replaySelectedSubtitle == replaySubtitle.id {
+            // A temporary caption must never become a remount's explicit selection.
+            subtitle = .off
+        } else if externalSubActive {
             subtitle = .external
         } else if let currentItem, subGroup != nil {
             subtitle = selectedSourceSubtitleID(item: currentItem).map {
@@ -4032,6 +4062,37 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             sourceSeconds: intent.sourceSeconds)
         mountCurrentAudioReplacement(reason: "audio source selected")
     }
+
+    // A native media-selection notification also retires alignment. Only the selection revision
+    // identifies our own asynchronous switch, including a second pick of the very same track.
+    private var replaySubtitle: (revision: UInt64, id: Int)?
+    var replaySelectionRevision: UInt64 { subtitleSelectionRevision }
+    var replaySelectedSubtitle: Int {
+        if externalSubActive { return Self.externalSubtitleTrackID }
+        guard let item else { return -1 }
+        return selectedSourceSubtitleID(item: item) ?? -1
+    }
+
+    func replaySubtitleAvailable(_ id: Int) -> Bool {
+        guard pendingPlaybackIntent == nil, pendingMediaSelectionIntent == nil, automaticSubtitleRequest == nil else {
+            return false
+        }
+        if id == Self.externalSubtitleTrackID {
+            return externalSubLabel != nil && subtitleRenderer.hasCues && externalSubtitlePermit?() != false
+        }
+        guard !isRemuxMounted, let asset = item?.asset as? AVURLAsset,
+              AVReplayPolicy.localLegible(asset.url, restrictions: asset.referenceRestrictions),
+              let group = subGroup, group.allowsEmptySelection, group.options.indices.contains(id) else { return false }
+        return group.options[id].isPlayable
+    }
+
+    func applyReplaySubtitle(_ id: Int) {
+        let temporary = id < 0 ? replaySubtitle?.id : id
+        setSubtitleTrack(id)
+        // A remount can also race the asynchronous Off operation.
+        replaySubtitle = temporary.map { (subtitleSelectionRevision, $0) }
+    }
+
     /// Selecting an embedded/HLS legible track (or turning subtitles Off) also turns OFF any external overlay
     /// sub, so the two never fight or double up. `id < 0` = Off, which the caller uses for the "Off" row.
     /// `externalSubtitleTrackID` re-selects the already-loaded external overlay (its cues stay parsed across a

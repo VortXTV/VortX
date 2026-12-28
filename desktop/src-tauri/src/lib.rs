@@ -605,6 +605,50 @@ fn mpv_seek_relative(seconds: f64) -> Result<(), String> {
     player::seek_relative(seconds)
 }
 
+// Require both keys. A missing argument must never be mistaken for an explicit clear.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum ReplayPoint {
+    Milliseconds(f64),
+    Clear(()),
+}
+
+impl ReplayPoint {
+    fn milliseconds(self) -> Option<f64> {
+        match self {
+            Self::Milliseconds(ms) => Some(ms),
+            Self::Clear(()) => None,
+        }
+    }
+}
+
+#[tauri::command]
+async fn mpv_set_replay_range(
+    session_id: String,
+    start_ms: ReplayPoint,
+    end_ms: ReplayPoint,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        player::replay::set_range(&session_id, start_ms.milliseconds(), end_ms.milliseconds())
+    })
+    .await
+    .map_err(|_| "replay unavailable".to_owned())?
+}
+
+#[tauri::command]
+async fn mpv_step_frame(session_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || player::replay::step_frame(&session_id))
+        .await
+        .map_err(|_| "frame step unavailable".to_owned())?
+}
+
+#[tauri::command]
+async fn mpv_replay_position(session_id: String) -> Result<player::replay::Position, String> {
+    tauri::async_runtime::spawn_blocking(move || player::replay::position(&session_id))
+        .await
+        .map_err(|_| "replay position unavailable".to_owned())?
+}
+
 /// Stop playback and close the parked supervisor pipe; its direct mpv target is killed and reaped.
 #[tauri::command]
 fn mpv_stop() {
@@ -709,7 +753,10 @@ pub fn run() {
             mpv_set_paused,
             mpv_seek_relative,
             mpv_stop,
-            mpv_status
+            mpv_status,
+            mpv_set_replay_range,
+            mpv_step_frame,
+            mpv_replay_position
         ])
         .build(tauri::generate_context!())
         .expect("error while running the VortX desktop app")

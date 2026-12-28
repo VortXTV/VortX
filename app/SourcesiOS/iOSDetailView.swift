@@ -844,6 +844,7 @@ struct iOSDetailView: View {
         var wasExplicitPick: Bool = false
         /// Frozen at the ordinary source-admission handoff, never re-read from a later Detail intent.
         var playbackQueueToken: PlaybackTitleQueue.Token? = nil
+        var seriesMixLaunch: SeriesMixStart.Launch? = nil
         var downloadedPlayback: AppleDownloadedPlayback? = nil
         var liveNavigation: LiveChannelNavigation? = nil
 
@@ -1221,11 +1222,6 @@ struct iOSDetailView: View {
         .onValueChange(of: currentRatingsRequest) { _ in loadRatings() }
         .onValueChange(of: meta?.id) { _ in
             if effectiveType != "series" { loadMovieStreamsIfNeeded() }
-            else if let m = meta, let videos = m.videos {
-                // F5: opening a series schedules its next-episode alert (asks permission in context the
-                // first time; on by default). Keyed by series id, so revisiting refreshes rather than dupes.
-                Task { await NewEpisodeNotifications.scheduleUpcomingAuthorized(seriesId: m.id, seriesName: m.name, videos: videos) }
-            }
             resolvedTrailerID = nil   // new title: drop the previous fallback before re-resolving
             resolvedPreferredTrailerID = nil   // new title: drop the previous language-preferred pick too
             langChips = []; langChipsKey = nil   // new title: reset the language chips before recomputing
@@ -2517,6 +2513,7 @@ struct iOSDetailView: View {
                 trailerButton
                 iOSLibraryChip(expectedID: metaRequestID, expectedType: effectiveType)
                 iOSWatchlistChip()
+                if let meta { SeriesReminderButton(meta: meta).id(meta.id) }
                 ratingChip
                 // "I'm watching this" on Trakt, for a cinema or someone else's TV. A series checks into an
                 // EPISODE, so it passes the same episode the Play button above would start; the chip hides
@@ -2563,7 +2560,8 @@ struct iOSDetailView: View {
             orderedIDs: sorted.map(\.id), initialVideoID: validInitialVideoID,
             initialResumeSeconds: validInitialResumeSeconds, newerPlaybackID: newerPlaybackVideoID,
             localWatched: localWatchedSet, watched: watchedSet,
-            initialIsExact: initialVideoID == nil && linkEpisodeVideoID != nil,
+            initialIsExact: initialVideoID == nil && linkEpisodeVideoID != nil
+                || (initialVideoID != nil && playbackQueueToken != nil),
             mayAdvanceTo: { ReleaseAgenda.episodeHasAired(sorted[$0].released) }),
            let video = sorted.first(where: { $0.id == preferred.videoID }) {
             return (video, preferred.isResume)
@@ -6134,6 +6132,7 @@ struct CinemaEpisodeRailCard: View {
 /// presents the native player, exactly like the movie path. This replaces the old behaviour where
 /// tapping an episode silently auto-played the best source and showed no sources / no quality picker.
 struct iOSEpisodeStreams: View {
+    @Environment(\.seriesMixStart) private var seriesMixStart
     @Environment(\.cinemaCompactBottomInset) private var compactBottomInset
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -6346,7 +6345,9 @@ struct iOSEpisodeStreams: View {
             // entirely and the source list stayed empty ("no sources" / "no stream add-ons responded").
             // Also (re)load whenever the loaded streams aren't this episode's; the engine de-dups an
             // identical meta+stream load, so this is cheap when the right streams are already present.
-            let hasThisEpisodeStreams = core.metaDetails?.allStreamGroups.contains { $0.request.path.id == shownVideo.id } ?? false
+            let hasThisEpisodeStreams = seriesMixStart?.isPrepared(ticketID: randomPickPlayIntent?.ticketID,
+                                                                       showID: meta.id, video: shownVideo) == true
+                || core.metaDetails?.allStreamGroups.contains { $0.request.path.id == shownVideo.id } == true
             if manualEpisodeSourceID == shownVideo.id, !requestedManualSources {
                 requestedManualSources = true
                 if refindEnabled {
@@ -6500,6 +6501,10 @@ struct iOSEpisodeStreams: View {
                         beginPlaybackReturn(launch)
                         guard playbackReturnTarget?.isCurrent(core: core, account: account) == true else { return }
                         _ = playbackReturnReceipt.record(committed, requestID: launch.id)
+                    },
+                    onSeriesMixStarted: { started in
+                        guard presentation?.id == item.id else { return }
+                        launch.seriesMixLaunch?.accept(started)
                     },
                     downloadedPlayback: launch.downloadedPlayback,
                     ownsDownloadedPresentation: { presentation?.id == item.id },
@@ -7253,7 +7258,8 @@ struct iOSEpisodeStreams: View {
                                             enginePlayerVideoId: engineVideoID,
                                             enginePreference: enginePreference ?? launchEnginePreference,
                                             wasExplicitPick: explicit,
-                                            playbackQueueToken: playbackQueueToken))
+                                            playbackQueueToken: playbackQueueToken,
+                                            seriesMixLaunch: seriesMixStart?.handoff(ticketID: randomPickPlayIntent?.ticketID, meta: pm)))
     }
 
     /// Watch uses the ranked row. Only an untouched provider path may fall back to a single resolve.
@@ -7346,7 +7352,8 @@ struct iOSEpisodeStreams: View {
                                                 sourceStream: win.stream,
                                                 enginePlayerVideoId: engineVideoID,
                                                 enginePreference: launchEnginePreference,
-                                                playbackQueueToken: playbackQueueToken))
+                                                playbackQueueToken: playbackQueueToken,
+                                                seriesMixLaunch: seriesMixStart?.handoff(ticketID: randomPickPlayIntent?.ticketID, meta: pm)))
             return
         }
         preparation.finish(preparingAttempt)

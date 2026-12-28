@@ -880,6 +880,7 @@ class ProfileStore private constructor(context: Context) {
             account.isNotBlank() && profiles.none { it.id == profile.id }
         }?.let {
             com.vortx.android.home.HomeRailPreferences.shared(appContext).homeLayout.forget(it, profile.id)
+            com.vortx.android.ui.library.forgetSeriesMixes(appContext.noBackupFilesDir, it, profile.id)
             com.vortx.android.downloads.DownloadCaptions.removeViewer(appContext.noBackupFilesDir,
                 com.vortx.android.downloads.ServerDownloads.owner(it, profile.id))
         }
@@ -1427,6 +1428,11 @@ class ProfileStore private constructor(context: Context) {
             profiles = pruned
             if (activeID == null || profiles.none { it.id == activeID }) activeID = profiles.firstOrNull()?.id
             persist(touch = false)
+            if (beforeAccount != null && beforeAccount == acknowledgedNativeAccount && beforeAccount.id.isNotBlank()) {
+                (beforeProfiles - pruned.toSet()).forEach { deleted ->
+                    com.vortx.android.ui.library.forgetSeriesMixes(appContext.noBackupFilesDir, beforeAccount.id, deleted.id)
+                }
+            }
             val transition = playlistScopeTransition(
                 playlistScopeEvidence(beforeBinding, beforeAccount, beforeTraktEpoch),
                 playlistScopeEvidence(captureActiveProfileBinding(profiles, activeID), acknowledgedNativeAccount, acknowledgedNativeTraktEpoch),

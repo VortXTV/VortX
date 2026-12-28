@@ -10,7 +10,10 @@ pub(crate) fn reply(
         Some(1) if available => Ok(serde_json::json!({
             "contract": 1,
             "base": base,
-            "methods": ["mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative", "mpv_status"]
+            "methods": [
+                "mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative", "mpv_status",
+                "mpv_set_replay_range", "mpv_step_frame", "mpv_replay_position"
+            ]
         })),
         Some(1) => Err("native playback is unavailable".into()),
         Some(_) => Err("unsupported playback contract".into()),
@@ -69,9 +72,49 @@ mod tests {
                 "mpv_stop",
                 "mpv_set_paused",
                 "mpv_seek_relative",
-                "mpv_status"
+                "mpv_status",
+                "mpv_set_replay_range",
+                "mpv_step_frame",
+                "mpv_replay_position"
             ])
         );
         assert!(reply(Some(1), base, false).is_err());
+    }
+
+    #[test]
+    fn replay_permissions_are_only_for_the_existing_main_window_and_origin() {
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        assert_eq!(capability["windows"], serde_json::json!(["main"]));
+        assert_eq!(
+            capability["remote"],
+            serde_json::json!({"urls":["https://web.vortx.tv/*"]})
+        );
+        assert!(capability.get("webviews").is_none());
+        let expected = [
+            "server_status",
+            "server_base_url",
+            "mpv_play",
+            "mpv_set_paused",
+            "mpv_seek_relative",
+            "mpv_stop",
+            "mpv_status",
+            "mpv_set_replay_range",
+            "mpv_step_frame",
+            "mpv_replay_position",
+        ];
+        let mut permissions = vec!["core:default".to_owned()];
+        permissions.extend(expected.map(|name| format!("allow-{}", name.replace('_', "-"))));
+        assert_eq!(capability["permissions"], serde_json::json!(permissions));
+        let declared: Vec<_> = include_str!("../build.rs")
+            .lines()
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix('"')?
+                    .strip_suffix(',')?
+                    .strip_suffix('"')
+            })
+            .collect();
+        assert_eq!(declared, expected);
     }
 }

@@ -133,6 +133,16 @@ interface PlayerEngine {
     fun togglePause()
     fun seekTo(positionMs: Long)
 
+    /** Replay stays on a seekable, loaded video. Unsupported engines never advertise frame stepping. */
+    fun canReplay(load: Long): Boolean = false
+    fun canStepFrame(backward: Boolean): Boolean = false
+    fun stepFrame(backward: Boolean): Boolean = false
+
+    /** Only already loaded tracks. The temporary presentation must yield before a choice or replacement. */
+    val hasTemporarySubtitle: Boolean get() = false
+    fun replaySubtitleTracks(): List<PlayerTrack> = emptyList()
+    fun showReplaySubtitle(track: PlayerTrack, request: PlayerSubtitleSelection): ReplayCaption? = null
+
     /// Base a repeated press on the requested position until the engine confirms the landing.
     /// Concrete engines use the native clock for the first press, since the snapshot can be a poll behind.
     fun seekBy(deltaMs: Long) {

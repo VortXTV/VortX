@@ -655,6 +655,22 @@ input:focus-visible {
 
 /* ---- Overlays (Detail + Player) ---- */
 
+#episode-reminder:not(:empty) {
+  position: fixed;
+  pointer-events: none;
+  z-index: 18;
+  top: calc(var(--brandbar-h) + var(--space-md));
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(32rem, 90vw);
+  padding: var(--space-sm) var(--space-md);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-card);
+}
+
 .overlay {
   position: fixed;
   inset: 0;
@@ -2568,6 +2584,31 @@ video::cue {
 .film-order .poster[aria-current] .poster-art {
   outline: 3px solid var(--accent);
   outline-offset: -3px;
+}
+#series-mixes .mix-stack {
+  display: grid;
+  gap: var(--space-md);
+  list-style: none;
+  margin: var(--space-sm) 0;
+  padding: 0;
+  min-width: 0;
+}
+#series-mixes .mix-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#series-mixes strong { flex: 1 1 16rem; min-width: 0; }
+#series-mixes small { display: block; margin-top: 0.25rem; font-weight: 400; }
+#series-mixes small, #series-mixes p { color: var(--muted); }
+#series-mixes button, #mix-name { min-height: 2.75rem; max-width: 100%; white-space: normal; }
+#series-mixes button:disabled { opacity: 0.6; cursor: default; }
+#series-mixes button:focus-visible, #mix-name:focus-visible {
+  outline: 3px solid var(--accent-bright);
+  outline-offset: 3px;
 }
 .library-head .rail-title {
   margin-bottom: 0;

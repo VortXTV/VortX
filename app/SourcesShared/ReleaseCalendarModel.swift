@@ -7,10 +7,7 @@ import os
 
 /// One series' full meta, fetched directly over the add-on protocol from the first meta add-on that
 /// answers. Never touches the engine, so the open detail page's engine meta slot is untouched. nil if
-/// none decode. OS-agnostic (pure URLSession + Codable) so it lives in SourcesShared and is reachable by
-/// EVERY target, both the iOS new-episode notification sweep (`NewEpisodeNotifications.fetchSeriesMeta`,
-/// a thin shim over this) and the shared `ReleaseCalendarModel`, including the tvOS targets that don't
-/// compile the SourcesiOS notifications file. Single implementation, identical behavior on both surfaces.
+/// none decode. The calendar shares its verified results with local reminders on every platform.
 enum SeriesMetaFetcher {
     static func fetch(id: String, bases: [String]) async -> CoreMetaItem? {
         struct Wrap: Decodable { let meta: CoreMetaItem? }
@@ -59,8 +56,7 @@ enum MovieMetaFetcher {
 }
 
 /// "Upcoming Episodes": a Home rail of the next-airing episode of each SERIES in the user's library that
-/// drops within the next 45 days, soonest first. It reuses the SAME meta fetch the new-episode
-/// notification sweep runs (`SeriesMetaFetcher.fetch`), so a show you follow surfaces its next episode
+/// drops within the next 45 days, soonest first. A show you follow surfaces its next episode
 /// here whether or not you ever reopen its page; no engine call, the meta comes straight off the
 /// installed meta add-ons (never `CoreBridge`, so the open detail page's meta slot is untouched).
 ///
@@ -242,7 +238,7 @@ final class ReleaseCalendarModel: ObservableObject {
         }
     }
 
-    /// Same prefix cap as `NewEpisodeNotifications.sweepLibrary`, keeping the fan-out bounded on a large library.
+    /// The same bounded set supplies the calendar and episode alerts.
     private static let seriesPrefix = 60
 
     /// The signature of the last successful build (ordered series ids + horizon day), so a routine re-emit
@@ -275,9 +271,8 @@ final class ReleaseCalendarModel: ObservableObject {
         SIMKLAuthBoundary.removeObserver(key: simklBoundaryObserverKey)
     }
 
-    /// Build the rail from the series library + installed meta add-on bases, derived by the caller the SAME
-    /// way `NewEpisodeNotifications.sweepLibrary`'s caller does (series-typed library ids + names, and the
-    /// `providesMeta` add-on base URLs). `reference` is injectable for deterministic unit tests, mirroring
+    /// Build the rail from the series library and installed meta add-on bases.
+    /// `reference` is injectable for deterministic unit tests, mirroring
     /// the `EPGSchedule` injected-reference-Date pattern; production passes the default `Date()`.
     ///
     /// No-ops when the series set is unchanged. Empty inputs clear the rail.
@@ -296,6 +291,9 @@ final class ReleaseCalendarModel: ObservableObject {
             guard !Task.isCancelled, let self, self.lastSignature == signature, self.owner == nil || self.isCurrent else { return }
             // Ambient has its own model and intentionally includes earlier releases from today.
             if self.owner == nil { self.upcoming = built.rows.sorted { $0.airDate < $1.airDate }; return }
+            if let owner = self.owner {
+                EpisodeReminderCenter.shared.replaceCalendar(built.rows, checked: Set(ids).subtracting(built.unavailable), for: owner)
+            }
             if !built.unavailable.isEmpty { self.lastSignature = nil }
             self.upcoming = ReleaseAgenda.merged(built.rows, cached: self.upcoming,
                 unavailable: built.unavailable, by: \.airDate, now: Date())
@@ -318,8 +316,7 @@ final class ReleaseCalendarModel: ObservableObject {
         lastSIMKLSeedRefresh = nil; lastUpcomingInputs = nil
     }
 
-    /// Walk each series' meta off the main thread (reusing the shared `SeriesMetaFetcher` that also backs
-    /// the notification sweep), take the SOONEST not-yet-aired episode within the horizon, and return them
+    /// Walk each series' meta off the main thread, take the soonest future episode, and return them
     /// sorted by air date. Pure transform + network, no main-actor state, runs entirely off the caller's actor.
     private static func build(seriesIDs: [String], seriesNames: [String: String],
                               metaBases: [String], reference: Date) async -> (rows: [UpcomingEpisode], unavailable: Set<String>) {
@@ -686,6 +683,9 @@ struct UpcomingView: View {
                     Text("Upcoming is unavailable for this profile.")
                 } else {
                     controls
+                    #if os(tvOS)
+                    if let scope { UpcomingEpisodeReminder(scope: scope) }
+                    #endif
                     if showsMonth { grid(days: Set(dates)) }
                     #if !os(tvOS)
                     if !releases.isEmpty { exportControls }

@@ -11,7 +11,7 @@ import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { SUBTITLE_TIMING_STORE_KEY } from "./subtitleTimingContract";
 import { forgetLiveProfile } from "./liveGuide";
 import { forgetAccountHistory, forgetLocalHistory } from "./watchHistoryDevice";
-import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
+import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner, type Session } from "./vault";
 
 /** The subset of Settings a profile owns (its "look" + preferred languages). */
 type ProfileLook = BadgeSettings & Pick<Settings, "accentID" | "background" | "textScale" | "audioLang" | "subtitleLang" | "subtitlesMode">;
@@ -110,7 +110,10 @@ export function setNativeProfiles(scope: string, roster: (SyncedProfile & { look
     try { localStorage.setItem(activeKey(), nativeRoster.find((profile) => !profile.restricted)?.id ?? nativeRoster[0].id); } catch { /* optional */ }
   }
   const changed = previous !== JSON.stringify(nativeRoster);
-  if (changed && roster && scope.startsWith("account.")) forgetAccountHistory(scope.slice(8), roster);
+  if (changed && roster && scope.startsWith("account.")) {
+    forgetAccountHistory(scope.slice(8), roster);
+    forgetAccountMixes(scope.slice(8), roster);
+  }
   return changed;
 }
 
@@ -358,6 +361,30 @@ export function updateProfileMeta(id: string, patch: { name?: string; avatar?: s
   );
 }
 
+const mixPrefix = (account?: string) => "vortx.web.series-mixes.v1." +
+  canonicalJSONHashSync(account?.toLowerCase() ?? null, "series-mix-account-v1") + ".";
+
+export function seriesMixKey(session: Session | null, id: string, binding?: string): string {
+  // A reset may reuse the account and profile IDs. A token refresh keeps the same data generation.
+  const generation = session ? Array.from(session.dataKey) : null;
+  return mixPrefix(session?.account.id) + (binding ? "native." : "local.") +
+    canonicalJSONHashSync([id, binding ?? null, generation], "series-mix-profile-v1");
+}
+
+/** A new native binding must never inherit a former viewer's named mixes. */
+export function forgetAccountMixes(account: string, roster?: { id: string; binding: string }[]): void {
+  const prefix = mixPrefix(account) + (roster ? "native." : "");
+  const session = roster ? sessionOwner().session : null;
+  if (roster && session?.account.id.toLowerCase() !== account.toLowerCase()) return;
+  const keep = new Set(roster?.map(row => seriesMixKey(session, row.id, row.binding)));
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(prefix) && !keep.has(key)) localStorage.removeItem(key);
+    }
+  } catch { /* A stale binding cannot be selected even when storage refuses deletion. */ }
+}
+
 /** A deleted secondary may be reimported with the same id. Derive its playback keys
  *  even when another profile is selected. Keep other accounts and native bindings intact. */
 function forgetLocalPlayback(id: string): void {
@@ -365,6 +392,7 @@ function forgetLocalPlayback(id: string): void {
     const { session, revision, mode } = sessionOwner();
     const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(revision);
     if (!owns()) return;
+    try { localStorage.removeItem(seriesMixKey(session, id)); } catch { /* Continue with other settings. */ }
     const home = canonicalJSONHashSync([session?.account.id ?? null, id, null], "home-viewer-v1");
     if (!owns()) return;
     // A local secondary has an empty native scope, no binding and is never the owner.
@@ -386,6 +414,7 @@ function forgetLocalPlayback(id: string): void {
     try { localStorage.removeItem("vortx.source-checks." + checks); } catch { /* Keep clearing other profile data. */ }
     // Mirror viewerLocal with the non-owner slot from captionStyleProfile.
     const slot = [session?.account.id ?? null, id, null, `captions.${id}`];
+    const alerts = "vortx.web.episode-alerts." + canonicalJSONHashSync(slot, "episode-alerts-v1") + ".";
     const skipKey = "vortx.web.auto-skip-kinds." + canonicalJSONHashSync(slot, "auto-skip-kinds-v1");
     if (!owns()) return;
     try { localStorage.removeItem(skipKey); } catch { /* Continue with the saved moments. */ }
@@ -396,7 +425,9 @@ function forgetLocalPlayback(id: string): void {
     const prefix = `vortx.web.saved-moments.${digest}.`;
     for (let i = localStorage.length - 1; i >= 0; i--) {
       const key = localStorage.key(i);
-      if (!key?.startsWith(prefix) || !/^[a-f0-9]{64}$/.test(key.slice(prefix.length))) continue;
+      if (!key) continue;
+      const base = key.startsWith(alerts) ? alerts : prefix;
+      if (!key.startsWith(base) || !/^[a-f0-9]{64}$/.test(key.slice(base.length))) continue;
       if (!owns()) return;
       try { localStorage.removeItem(key); } catch { /* Other files may still be removable. */ }
     }

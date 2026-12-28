@@ -276,6 +276,7 @@ struct TVPlayerView: View {
     /// return to the episode actually watched while engine Continue Watching persistence catches up.
     var playbackQueueToken: PlaybackTitleQueue.Token? = nil
     var onPlaybackIdentityCommitted: (PlaybackMeta) -> Void = { _ in }
+    var onSeriesMixStarted: (@MainActor (PlaybackMeta) -> Void)? = nil
     var liveNavigation: LiveChannelNavigation? = nil
     var ownsLivePresentation: () -> Bool = { false }
     var downloadedPlayback: AppleDownloadedPlayback? = nil
@@ -578,6 +579,7 @@ struct TVPlayerView: View {
     @State private var trackerAttempt = TrackerResumeAttempt<PlayerLoadToken>()
     @State private var appliedResume = false
     @State private var pendingAetherSeekProgressOwner: PlayerLoadToken?
+    @State private var replayTools = PlayerReplayTools()
     @State private var pendingPlayerStep: PlayerSeekStep<PlayerLoadToken>?
     @State private var pendingMPVPreview = PlayerSeekPreview<PlayerLoadToken>()
     @State private var scrubOwner: PlayerScrubOwner<PlayerLoadToken>?
@@ -1283,7 +1285,7 @@ struct TVPlayerView: View {
 
     /// Which on-screen control is currently highlighted (driven by remote left/right, not SwiftUI focus).
     private enum Control: String, Hashable { case close, watchParty, partyChat, timeLabel, scrub, restart, back, play, fwd, audio, subs, aspect, playback, prev, next, episodes, chapters, sources, quality, settings, skipEdit, sleep }
-    private enum PanelKind: String { case audio, audioSettings, subtitles, subtitleSettings, subtitleImport, secondarySubtitles, subtitleLanguage, aspect, playback, episodes, chapters, sources, sourceAudio, quality, playerSettings, engine, sleep, skipEditor, queue, queueItem, customizeControls, editControl }
+    private enum PanelKind: String { case audio, audioSettings, subtitles, subtitleSettings, subtitleImport, secondarySubtitles, subtitleLanguage, aspect, playback, episodes, chapters, sources, sourceAudio, quality, playerSettings, engine, sleep, skipEditor, queue, queueItem, customizeControls, editControl, replay }
     @AppStorage(PlayerActionLayout.key) private var playerActionLayout = PlayerActionLayout()
     @State private var editingControl: PlayerBarAction = .subs
     @State private var queueSelectedEntryID: UUID?
@@ -1655,6 +1657,7 @@ struct TVPlayerView: View {
         }
         .onReceive(ProfileStore.shared.$activeID.dropFirst()) { next in
             if next != ProfileStore.shared.activeID {
+                replayTools.cancel()
                 retireSubtitleTransfer()
                 retirePictureInPictureForViewerChange()
             }
@@ -1666,11 +1669,13 @@ struct TVPlayerView: View {
             if !watchPartyEnabled { invalidateWatchParty() }
         }
         .onReceive(ProfileStore.shared.$profiles.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if replayTools.isActive, replayInput == nil { replayTools.cancel() }
             reconcilePictureInPictureViewer()
             reconcileSubtitleTransferViewer()
             if watchPartyModel?.profileIsCurrent == false { invalidateWatchParty() }
         }
         .onReceive(ProfileStore.shared.$pickedThisLaunch.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if replayTools.isActive, replayInput == nil { replayTools.cancel() }
             reconcilePictureInPictureViewer()
             reconcileSubtitleTransferViewer()
             if watchPartyModel?.profileIsCurrent == false { invalidateWatchParty() }
@@ -1678,6 +1683,7 @@ struct TVPlayerView: View {
         .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)
             .merge(with: NotificationCenter.default.publisher(for: CoreBridge.xperienceContextChangedNote))
             .receive(on: DispatchQueue.main)) { _ in
+            if replayTools.isActive, replayInput == nil { replayTools.cancel() }
             reconcilePictureInPictureViewer()
             reconcileSubtitleTransferViewer()
         }
@@ -1701,12 +1707,14 @@ struct TVPlayerView: View {
         }
         .onReceive(VortXSyncManager.shared.$isSignedIn.dropFirst()) { next in
             if next != VortXSyncManager.shared.isSignedIn {
+                replayTools.cancel()
                 retireSubtitleTransfer()
                 retirePictureInPictureForViewerChange()
             }
             invalidateWatchParty()
         }
         .onReceive(VortXSyncManager.shared.$account.map { $0?.id }.removeDuplicates().dropFirst()) { _ in
+            replayTools.cancel()
             retireSubtitleTransfer()
             retirePictureInPictureForViewerChange()
             invalidateWatchParty()
@@ -1725,7 +1733,7 @@ struct TVPlayerView: View {
         }
         .onAppear { restoreWatchPartyPlayer() }
         .onReceive(WatchPartyLobby.shared.$connected.removeDuplicates().dropFirst().receive(on: DispatchQueue.main)) { connected in
-            if connected { restoreWatchPartyPlayer() }
+            if connected { replayTools.cancel(); restoreWatchPartyPlayer() }
             else if !showWatchParty, watchPartyModel != nil { invalidateWatchParty() }
         }
         .onChange(of: playbackDeadlineClock.isPaused) { refreshPlaybackIdleTimer() }
@@ -1754,6 +1762,7 @@ struct TVPlayerView: View {
         }
         // The hand tools follow the viewer's pauses; leaving the Timing page closes the line picker unchanged.
         .onChange(of: isPaused) { _, paused in
+            if showOptions, panelKind == .replay { refreshPanelRowsPreservingAccessibilityFocus() }
             if paused { subtitleTiming.playbackPaused(atMs: subtitleTimingPositionMs, byTool: false) }
             else { subtitleTiming.playbackResumed() }
         }
@@ -2263,6 +2272,9 @@ struct TVPlayerView: View {
         if pendingAdvance == nil, assetSanityDeferredStartToken == loadToken,
            coordinator.player?.activeLoadToken == loadToken, let meta = curMeta {
             _ = PlaybackTitleQueue.shared.acceptStarted(playbackQueueToken, meta: meta)
+            if playbackQueueToken == nil, !isCurrentLiveStream, !isTrailer, downloadedPlayback == nil {
+                onSeriesMixStarted?(meta)
+            }
         }
         rememberAcceptedSeriesChoice()
         localTrickplayCaptureBreaker.reset()
@@ -2498,6 +2510,7 @@ struct TVPlayerView: View {
     /// Player teardown on disappear. Kept out of the view's modifier chain so the type checker
     /// checks it on its own instead of as part of one very large expression.
     private func handlePlayerDisappear() {
+        replayTools.cancel()
         retireSubtitleTransfer()
         sourceRanking.retire()
         stopGameController()
@@ -3125,6 +3138,9 @@ struct TVPlayerView: View {
                     }
                 }
                 updateCurrentSkip(at: d)
+                if replayTools.isActive, let target = replayTools.tick(replayInput, settled: event.transportSettled) {
+                    issueSeek(to: target, reason: "replay")
+                }
                 // #157: keep the system Now Playing card's clock honest. Self-throttling, so this is a couple
                 // of pushes a second at most, not one per 4 Hz tick (the system extrapolates the play head
                 // from the last elapsed+rate pair it was given). A duration that only lands mid-playback
@@ -3194,7 +3210,10 @@ struct TVPlayerView: View {
             }
         case MPVProperty.seekable:
             guard let loadToken, loadToken == coordinator.player?.activeLoadToken else { return }
-            if let value = data as? Bool { isSeekable = value }
+            if let value = data as? Bool {
+                isSeekable = value
+                if !value { replayTools.cancel() }
+            }
         case MPVProperty.videoParamsSigPeak:
             if let p = data as? Double { isHDR = p > 1.0 }
         case MPVProperty.videoParamsGamma:
@@ -3544,7 +3563,7 @@ struct TVPlayerView: View {
         }
         if action == .playPause {
             // Keep the TV's Play/Pause behavior for the idle prompt and playback failure.
-            guard !showOptions, !showStreamQR, !refinding else { return false }
+            guard !showOptions || panelKind == .replay, !showStreamQR, !refinding else { return false }
             if !isRepeat { handlePress(.playPause) }
             return true
         }
@@ -3763,6 +3782,7 @@ struct TVPlayerView: View {
                 case .subtitleLanguage: openPanel(.subtitles)
                 case .sourceAudio:      openPanel(.sources, preferredAccessibilityID: "sources.audio")
                 case .quality where loadFailed: openPanel(.sources, preferredAccessibilityID: "sources.quality")
+                case .replay: openPanel(.playerSettings, preferredAccessibilityID: "player.replay")
                 case .engine:           openPanel(.playerSettings)
                 case .sleep:            openPanel(.playerSettings)
                 case .editControl:      returnToActionEditor(editingControl)
@@ -3773,6 +3793,7 @@ struct TVPlayerView: View {
                 }
             case .upArrow: moveOption(-1)
             case .downArrow: moveOption(1)
+            case .playPause where panelKind == .replay && replayInput != nil: viewerToggle()
             case .select: activateOption()
             // Left/Right adjust a focused Start/End row in the skip editor (the only panel that uses
             // horizontal input); every other panel ignores it, so the default no-op is unchanged.
@@ -4756,6 +4777,7 @@ struct TVPlayerView: View {
             return rows
         case .customizeControls: return actionEditorRows()
         case .editControl: return editControlRows()
+        case .replay: return replayRows()
         case .playerSettings:
             return playerSettingsRows()
         case .engine:
@@ -5585,6 +5607,12 @@ struct TVPlayerView: View {
         rows.append(OptionRow(accessibilityID: "playback.info",
                               label: showStats ? String(localized: "Hide playback info") : String(localized: "Playback info"),
                               isSelected: showStats) { togglePlaybackInfo() })
+        if let shown = replayInput {
+            rows.append(OptionRow(accessibilityID: "player.replay", label: String(localized: "Replay tools"), detail: "›") {
+                guard showOptions, panelKind == .playerSettings, shown.matches(replayInput) else { return }
+                openPanel(.replay)
+            })
+        }
         let more = actionGroups.more
         rows.append(contentsOf: moreControlRows(more))
         if isEpisodePlaybackContext {
@@ -5727,6 +5755,43 @@ struct TVPlayerView: View {
             })
         }
         return rows
+    }
+
+    private var replayInput: PlayerReplayTools.Input? {
+        guard !leftPlayback, hasStartedPlaying, !loadFailed, !refinding, !switchingEpisode,
+              !stillWatching, !(showOptions && panelKind == .skipEditor),
+              pendingAdvance == nil, supersededAdvance == nil, !hasUncommittedIssuedMedia,
+              let player = coordinator.player, let token = player.activeLoadToken,
+              callbackBelongsToCommittedMedia(token), assetSanityAttempt.isAccepted(owner: token),
+              lastRawTimePosOwner == token, pictureInPictureViewerUnlocked,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+        return .init(player: player, viewer: playbackMutationTarget, session: playbackSessionID,
+                     source: sourceSwitchGeneration, episode: episodeSwitchGeneration,
+                     position: confirmedRawPosition(owner: token), duration: duration, paused: isPaused,
+                     live: isCurrentLiveStream || !isSeekable, trailer: isTrailer,
+                     shared: showWatchParty || partyLobby.connected || watchPartyModel?.connected == true || watchPartySleepHold,
+                     upNext: upNextRemaining != nil || isCreditsUpNext, mute: nil,
+                     captionsReady: appliedAutoTracks && subtitleLoadingURL == nil &&
+                         subtitleAlignmentPresentation == nil && pendingSubtitleReapply == nil,
+                     busy: buffering || scrubbing || reconnecting || inFlightSeekTarget != nil ||
+                         holdsSeekProgress(token) || postFrameResumeSeekWatchdogTarget != nil || !player.replayReady)
+    }
+
+    private func replayRows() -> [OptionRow] {
+        let shown = replayInput
+        return replayTools.items(shown).map { item in
+            guard let action = item.action, let shown else {
+                return OptionRow(label: item.label, isHeader: true, isStatus: true)
+            }
+            return OptionRow(accessibilityID: "replay.\(action.rawValue)", label: item.label,
+                             detail: item.detail, isSelected: item.selected) {
+                guard showOptions, panelKind == .replay, acceptsPlayerCommand(withPanel: true) else { return }
+                if let target = replayTools.perform(action, shown: shown, current: replayInput) {
+                    issueSeek(to: target, reason: "replay")
+                    closePanel()
+                }
+            }
+        }
     }
 
     private var sleepControlRow: OptionRow {
@@ -6905,6 +6970,7 @@ struct TVPlayerView: View {
         case .quality:          return "Quality"
         case .customizeControls: return String(localized: "Customize player controls")
         case .editControl:      return editingControl.title
+        case .replay:           return String(localized: "Replay tools")
         case .playerSettings:   return "Player Settings"
         case .engine:           return "Player Engine"
         case .sleep:            return "Sleep Timer"
@@ -7385,6 +7451,7 @@ struct TVPlayerView: View {
         #endif
     }
     private func captureSubtitleChoice() -> SubtitleChoice {
+        if replayTools.ownsTemporarySubtitle(on: coordinator.player) { return .off }
         if transferredSubtitle?.selected(on: coordinator.player) == true { return .off }
         if infusePreviewTracks.selected(in: coordinator.player) { return .off }
         let primary = primarySubtitleTrack
@@ -11808,6 +11875,7 @@ struct TVPlayerView: View {
 
     /// Retire only the pending presentation and original engine request. Same-URL successor work is never cleared.
     private func invalidateSubtitleAlignmentPresentation() {
+        replayTools.subtitleChoiceChanged()
         addonSubtitlePreparationTask?.cancel()
         addonSubtitlePreparationTask = nil
         guard let original = subtitleAlignmentPresentation else { return }
@@ -11822,6 +11890,7 @@ struct TVPlayerView: View {
     }
 
     private func invalidateSubtitlePresentationForReplacement() {
+        replayTools.cancel()
         retireSubtitleTransfer()
         embeddedContributionLoad?.retire(); embeddedContributionLoad = nil
         embeddedContributionTask?.cancel(); embeddedContributionTask = nil
@@ -15708,6 +15777,7 @@ struct TVPlayerView: View {
     }
 
     private func issueSeek(to target: Double, reason: String) {
+        if reason != "replay" { replayTools.seek(to: target) }
         if target.isFinite && reason != "automatic-skip" { nextSourceJoin?.withdraw() }
         pendingPlayerStep = nil
         #if VORTX_AETHER_ENGINE
@@ -15727,7 +15797,7 @@ struct TVPlayerView: View {
                 pendingPlayerStep = PlayerSeekStep(mpvOwner: owner, destination: handled ? currentTime : target,
                                                    now: ProcessInfo.processInfo.systemUptime)
                 pendingMPVPreview.begin(owner: owner)
-            } else if reason == "skip" || reason.hasPrefix("skip-") || reason == "automatic-skip" || reason == "restart" {
+            } else if reason == "skip" || reason.hasPrefix("skip-") || reason == "automatic-skip" || reason == "restart" || reason == "replay" {
                 pendingMPVPreview.begin(owner: owner)
             }
         }
@@ -15768,6 +15838,7 @@ struct TVPlayerView: View {
         }
         let step = playerStep(by: delta)
         let partyTarget = step?.target ?? max(0, currentTime + delta)
+        replayTools.seek(to: partyTarget)
         if let visible = currentSkip, !visible.contains(partyTarget) { currentSkip = nil }
         cancelPendingLibmpvResumeForUserSeek()
         suppressRapidBufferingRecovery(reason: "user relative seek")
@@ -15985,6 +16056,7 @@ struct TVPlayerView: View {
             }
             return
         }
+        replayTools.cancel()
         watchPartySleepHold = false
         room.setChatForeground(watchPartyScenePhase == .active)
         cancelScrub()

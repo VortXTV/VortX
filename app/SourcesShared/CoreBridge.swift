@@ -8447,7 +8447,7 @@ extension CoreBridge {
     /// The small wire action is constructed without decoding resident metadata.
     /// Invalid/incomplete stream arguments preserve the current null-stream-path policy.
     private static func nativeDirectMetadataLoadAction(type: String, id: String,
-        streamType: String?, streamID: String?, liveProvider: String? = nil) -> VortxJSON {
+        streamType: String?, streamID: String?, liveProvider: String? = nil, guessStream: Bool = true) -> VortxJSON {
         let stream: VortxJSON
         if let streamType, let streamID {
             stream = .object(["resource": .string("stream"), "type": .string(streamType),
@@ -8456,7 +8456,7 @@ extension CoreBridge {
         var args: [String: VortxJSON] = [
             "metaPath": .object(["resource": .string("meta"), "type": .string(type),
                 "id": .string(id), "extra": .array([])]),
-            "guessStream": .bool(true), "streamPath": stream]
+            "guessStream": .bool(guessStream), "streamPath": stream]
         if let liveProvider { args["liveProvider"] = .string(liveProvider) }
         return .object(["action": .string("Load"), "args": .object([
             "model": .string("MetaDetails"), "args": .object(args)])])
@@ -8523,16 +8523,52 @@ extension CoreBridge {
     @MainActor
     func loadMeta(type: String, id: String, streamType: String? = nil, streamId: String? = nil,
                   liveProvider: String? = nil) {
-        let action = Self.nativeDirectMetadataLoadAction(type: type, id: id,
-            streamType: streamType, streamID: streamId, liveProvider: liveProvider)
-        guard let entry = prepareNativeMetadataDirectEntry(action: action) else { return }
+        _ = loadDirectMetadata(type: type, id: id, streamType: streamType, streamId: streamId,
+                               liveProvider: liveProvider, guessStream: true)
+    }
+
+    /// A preview requests only the series inventory. A later navigation, even to the same
+    /// series, retires this request before a redraw, skip or cancellation can touch its slot.
+    @MainActor
+    func beginSeriesMixPreview(id: String) -> (@MainActor () -> Bool)? {
+        guard let host = loadDirectMetadata(type: "series", id: id, streamType: nil, streamId: nil,
+                                            liveProvider: nil, guessStream: false) else { return nil }
+        return seriesMixOwner(host)
+    }
+
+    /// Only the explicit Play action can replace its preview with an episode stream request.
+    @MainActor
+    func beginSeriesMixPlay(id: String, videoID: String) -> (@MainActor () -> Bool)? {
+        guard let host = loadDirectMetadata(type: "series", id: id, streamType: "series", streamId: videoID,
+                                            liveProvider: nil, guessStream: true) else { return nil }
+        return seriesMixOwner(host)
+    }
+
+    @MainActor
+    private func seriesMixOwner(_ host: NativeMetadataHostRequest) -> (@MainActor () -> Bool)? {
+        // A provider or account change can replay the same host request under a new owner.
+        guard let intent = ownedMetadataIntent, intent.host.identity == host.identity,
+              intent.host.request == host.request, let selection = ownedMetadataSelection else { return nil }
+        return { [weak self] in
+            guard let self, self.ownedMetadataSelection == selection,
+                  self.nativeMetadataIntentIsCurrent(intent) else { return false }
+            return intent.owner.facade.metadataSelectionIsCurrent(selection)
+        }
+    }
+
+    @MainActor
+    private func loadDirectMetadata(type: String, id: String, streamType: String?, streamId: String?,
+                                    liveProvider: String?, guessStream: Bool) -> NativeMetadataHostRequest? {
+        let action = Self.nativeDirectMetadataLoadAction(type: type, id: id, streamType: streamType,
+            streamID: streamId, liveProvider: liveProvider, guessStream: guessStream)
+        guard let entry = prepareNativeMetadataDirectEntry(action: action) else { return nil }
         // Plain replacement state is established BEFORE cancelling either old task.
         appleCWMetaRefreshRequest = nil
         appleCWMetaRefreshReceipt = nil
         appleCWMetaRefreshDetails = nil
         refindRequest = nil
         guard startNativeMetadataDirectEntry(entry, refind: refindGeneration,
-            invalidateIndexer: true) else { return }
+            invalidateIndexer: true) else { return nil }
         let selected = metaDetails?.selected
         let sameMeta = selected?.liveProvider == liveProvider && selected?.metaPath.resource == "meta"
             && selected?.metaPath.type == type && selected?.metaPath.id == id
@@ -8543,9 +8579,10 @@ extension CoreBridge {
         } else { sameStream = selected?.streamPath == nil }
         // Preserve a ready same-route presentation without a second live Facade read.
         // The source-owned host seed handles same-load no-op and subsequent resources.
-        if !(sameMeta && sameStream && metaDetails?.meta != nil) {
+        if !guessStream || !(sameMeta && sameStream && metaDetails?.meta != nil) {
             _ = clearNativeMetadataForDirectEntry(entry)
         }
+        return entry.host
     }
 
     /// Replace actual unloadMeta. Failed native admission cannot clear a successor.

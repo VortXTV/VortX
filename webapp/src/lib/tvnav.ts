@@ -233,9 +233,11 @@ function back(canExit = true): boolean {
   if (detail && detail.classList.contains("active")) {
     const clear = detail.querySelector<HTMLButtonElement>(".episode-clear:not([hidden])");
     if (clear) { clear.click(); return true; }
-    navigate({ name: "home" });
+    navigate({ name: detail.querySelector("[data-mix-return]") ? "library" : "home" });
     return true;
   }
+  const mixCancel = el("series-mixes")?.querySelector<HTMLElement>('[data-mix="cancel"]');
+  if (mixCancel) { mixCancel.click(); return true; }
   const controls = el("main")?.querySelector<HTMLElement>('[data-player-editor]:not([hidden]) [data-organize="done"]');
   if (controls) { controls.click(); return true; }
   const badges = el("main")?.querySelector<HTMLElement>('[data-badge-editor]:not([hidden])');

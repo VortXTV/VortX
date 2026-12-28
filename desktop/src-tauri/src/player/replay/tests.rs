@@ -1,0 +1,588 @@
+use super::*;
+use std::io::{BufRead, BufReader};
+use std::os::unix::net::{UnixListener, UnixStream};
+
+const SESSION: &str = "91";
+
+#[derive(Default)]
+struct Peer {
+    properties: Value,
+    commands: Vec<Value>,
+    fail: Option<Value>,
+    change_owner_on: Option<Value>,
+    switch_row_after: Option<Value>,
+    skip_seek: bool,
+    revoke_on: Option<Value>,
+}
+
+impl Peer {
+    fn writes(&self) -> Vec<Value> {
+        self.commands
+            .iter()
+            .filter(|cmd| cmd[0] != "get_property")
+            .cloned()
+            .collect()
+    }
+}
+
+struct Fixture {
+    peer: Arc<Mutex<Peer>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let guard = super::super::tests::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay");
+        let listener = UnixListener::bind(&path).unwrap();
+        let player = Player {
+            supervisor: Arc::new(Mutex::new(None)),
+            generation: 91,
+            seek_revision: 0,
+            seeks_pending: 0,
+            ipc_path: path,
+            replay: Arc::default(),
+            _ipc_directory: Some(dir),
+        };
+        assert!(PLAYER.lock().unwrap().replace(player).is_none());
+        observe(
+            91,
+            &mut PlaybackEvents {
+                phase: FilePhase::Loaded(3),
+                expected: Some(3),
+                ..Default::default()
+            },
+        );
+        let peer = Arc::new(Mutex::new(Peer {
+            properties: json!({
+                "playlist/0/id":3, "playlist-count":1, "playlist-playing-pos":0,
+                "seekable":true, "partially-seekable":false, "seeking":false,
+                "eof-reached":false, "playback-abort":false,
+                "time-pos":6.125, "duration":100.5, "pause":true,
+                "video-params/w":1920, "current-tracks/video/image":false,
+            }),
+            ..Default::default()
+        }));
+        let fake = Arc::clone(&peer);
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                // The client's deadline can expire after connect, before the request.
+                if stream.set_read_timeout(Some(IPC_IO_TIMEOUT)).is_err() {
+                    continue;
+                }
+                let mut line = String::new();
+                let count = BufReader::new(&stream).read_line(&mut line).unwrap();
+                if count == 0 {
+                    continue;
+                }
+                if line == "\n" {
+                    return;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let cmd = &req["command"];
+                // Even a synchronous late reply must not deadlock stop or source replacement.
+                let mut slot = PLAYER.lock().unwrap();
+                let mut p = fake.lock().unwrap();
+                p.commands.push(cmd.clone());
+                if p.change_owner_on.as_ref() == Some(cmd) {
+                    slot.as_mut().unwrap().generation += 1;
+                }
+                if p.revoke_on.as_ref() == Some(cmd) {
+                    slot.as_ref().unwrap().replay.revoke();
+                }
+                let mut data = Value::Null;
+                let fail = p.fail.as_ref() == Some(cmd);
+                if !fail {
+                    match cmd[0].as_str().unwrap() {
+                        "get_property" => {
+                            let key = cmd[1].as_str().unwrap();
+                            data = p.properties.get(key).expect("unexpected property").clone();
+                        }
+                        "set_property" => p.properties[cmd[1].as_str().unwrap()] = cmd[2].clone(),
+                        "seek" if cmd[2] == "absolute+exact" && !p.skip_seek => {
+                            p.properties["time-pos"] = cmd[1].clone()
+                        }
+                        "seek" | "frame-step" => (),
+                        _ => panic!("unexpected command"),
+                    }
+                }
+                if p.switch_row_after.as_ref() == Some(cmd) {
+                    p.properties["playlist-count"] = json!(2);
+                    p.properties["playlist-playing-pos"] = json!(1);
+                }
+                let error = if fail { "private failure" } else { "success" };
+                writeln!(
+                    stream,
+                    "{}",
+                    json!({"error":error,"data":data,"request_id":req["request_id"]})
+                )
+                .unwrap();
+            }
+        });
+        Self {
+            peer,
+            thread: Some(thread),
+            _guard: guard,
+        }
+    }
+
+    fn peer(&self) -> std::sync::MutexGuard<'_, Peer> {
+        self.peer.lock().unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let player = PLAYER.lock().unwrap().take().unwrap();
+        let mut close = UnixStream::connect(&player.ipc_path).ok();
+        if let Some(socket) = &mut close {
+            let _ = writeln!(socket);
+        }
+        let result = self.thread.take().unwrap().join();
+        if !std::thread::panicking() {
+            result.unwrap();
+        }
+    }
+}
+
+fn set() -> Result<(), String> {
+    set_range(SESSION, Some(4_125.0), Some(6_125.0))
+}
+
+#[test]
+fn replay_position_is_precise_private_and_bound_to_the_loaded_entry() {
+    let f = Fixture::new();
+    for stale in ["", "90", "091", "91 ", "+91", "0"] {
+        assert!(position(stale).is_err());
+        assert!(step_frame(stale).is_err());
+        assert!(set_range(stale, None, None).is_err());
+    }
+    assert!(f.peer().commands.is_empty());
+    assert_eq!(
+        serde_json::to_value(position(SESSION).unwrap()).unwrap(),
+        json!({"positionMs":6125,"durationMs":100500,"paused":true})
+    );
+    for (key, bad) in [
+        ("playlist/0/id", json!(4)),
+        ("playlist-count", json!(2)),
+        ("playlist-playing-pos", json!(-1)),
+        ("seekable", json!(false)),
+        ("partially-seekable", json!(true)),
+        ("seeking", json!(true)),
+        ("eof-reached", json!(true)),
+        ("playback-abort", json!(true)),
+        ("time-pos", json!(-0.1)),
+        ("duration", json!(0)),
+        ("time-pos", json!(100.5)),
+        ("time-pos", Value::Null),
+        ("pause", json!("yes")),
+    ] {
+        let old = f.peer().properties[key].take();
+        f.peer().properties[key] = bad;
+        assert!(position(SESSION).is_err(), "{key}");
+        assert!(set().is_err(), "{key}");
+        assert!(step_frame(SESSION).is_err(), "{key}");
+        f.peer().properties[key] = old;
+    }
+    assert!(f.peer().writes().is_empty());
+    observe(
+        91,
+        &mut PlaybackEvents {
+            phase: FilePhase::Ended(3),
+            ..Default::default()
+        },
+    );
+    assert!(position(SESSION).is_err());
+    assert!(set().is_err());
+    assert!(step_frame(SESSION).is_err());
+}
+
+#[test]
+fn frame_step_needs_actual_paused_video_and_never_guesses_a_rate() {
+    let f = Fixture::new();
+    f.peer().properties["pause"] = json!(false);
+    assert!(step_frame(SESSION).is_err());
+    f.peer().properties["pause"] = json!(true);
+    f.peer().properties["video-params/w"] = Value::Null;
+    assert!(step_frame(SESSION).is_err());
+    f.peer().properties["video-params/w"] = json!(1920);
+    f.peer().properties["current-tracks/video/image"] = json!(true);
+    assert!(step_frame(SESSION).is_err());
+    f.peer().properties["current-tracks/video/image"] = json!(false);
+    step_frame(SESSION).unwrap();
+    assert_eq!(f.peer().writes(), [json!(["frame-step"])]);
+    assert_eq!(f.peer().properties["pause"], true);
+    let slot = PLAYER.lock().unwrap();
+    assert!(slot.as_ref().unwrap().seek_revision > 0);
+    assert_eq!(slot.as_ref().unwrap().seeks_pending, 0);
+}
+
+#[test]
+fn invalid_ranges_are_never_sent_and_near_end_is_reserved_for_completion() {
+    let f = Fixture::new();
+    for (a, b) in [
+        (None, Some(3500.0)),
+        (Some(0.0), None),
+        (Some(-1.0), Some(3500.0)),
+        (Some(2.0), Some(2001.0)),
+        (Some(2000.0), Some(1000.0)),
+        (Some(0.0), Some(95_475.0)),
+        (Some(0.0), Some(100_501.0)),
+        (Some(f64::NAN), Some(4000.0)),
+        (Some(0.0), Some(f64::INFINITY)),
+    ] {
+        assert!(set_range(SESSION, a, b).is_err());
+    }
+    assert!(f.peer().writes().is_empty());
+    set_range(SESSION, Some(0.0), Some(2000.0)).unwrap();
+    assert!(f
+        .peer()
+        .writes()
+        .contains(&json!(["seek", 0.0, "absolute+exact"])));
+}
+
+#[test]
+fn file_local_range_seeks_once_and_explicit_clear_removes_both_points() {
+    let f = Fixture::new();
+    set().unwrap();
+    let writes = f.peer().writes();
+    assert!(writes.contains(&json!(["set_property", A, 4.125])));
+    assert!(writes.contains(&json!(["set_property", B, 6.125])));
+    assert_eq!(
+        writes
+            .iter()
+            .filter(|cmd| cmd[0] == "seek")
+            .collect::<Vec<_>>(),
+        [&json!(["seek", 4.125, "absolute+exact"])]
+    );
+    assert_eq!(f.peer().properties["time-pos"], 4.125);
+    assert_eq!(f.peer().properties["pause"], true);
+    let sample = serde_json::to_value(position(SESSION).unwrap()).unwrap();
+    assert_eq!(sample["startMs"], 4125);
+    assert_eq!(sample["endMs"], 6125);
+    set_range(SESSION, None, None).unwrap();
+    assert!(serde_json::to_value(position(SESSION).unwrap())
+        .unwrap()
+        .get("startMs")
+        .is_none());
+    assert_eq!(f.peer().properties[A], "no");
+    assert_eq!(f.peer().properties[B], "no");
+}
+
+#[test]
+fn partial_failure_clears_both_points_and_never_leaks_ipc_errors() {
+    let f = Fixture::new();
+    for failed in [
+        json!(["set_property", A, 4.125]),
+        json!(["set_property", B, 6.125]),
+        json!(["seek", 4.125, "absolute+exact"]),
+    ] {
+        f.peer().fail = Some(failed);
+        let error = set().unwrap_err();
+        assert!(!error.contains("private"));
+        assert_eq!(f.peer().properties[A], "no");
+        assert_eq!(f.peer().properties[B], "no");
+    }
+    assert_eq!(PLAYER.lock().unwrap().as_ref().unwrap().seeks_pending, 0);
+}
+
+#[test]
+fn a_relative_seek_outside_the_range_disarms_it_before_moving() {
+    let f = Fixture::new();
+    set().unwrap();
+    seek_relative(0.25).unwrap();
+    assert_eq!(f.peer().properties[A], 4.125);
+    assert_eq!(f.peer().properties[B], 6.125);
+    for offset in [-1.0, 10.0] {
+        seek_relative(offset).unwrap();
+        assert_eq!(f.peer().properties[A], "no");
+        assert_eq!(f.peer().properties[B], "no");
+        assert_eq!(f.peer().writes().last().unwrap()[0], "seek");
+        set().unwrap();
+    }
+    f.peer().properties["time-pos"] = json!(36.0);
+    let mut events = PlaybackEvents {
+        phase: FilePhase::Loaded(3),
+        ..Default::default()
+    };
+    events.event(&json!({"event":"playback-restart"}));
+    observe(91, &mut events);
+    assert_eq!(f.peer().properties[A], "no");
+    assert_eq!(f.peer().properties[B], "no");
+}
+
+#[test]
+fn source_replaced_mid_read_never_receives_an_old_mutation() {
+    let f = Fixture::new();
+    f.peer().change_owner_on = Some(json!(["get_property", "pause"]));
+    assert!(step_frame(SESSION).is_err());
+    assert!(f.peer().writes().is_empty());
+    assert!(position(SESSION).is_err());
+    assert!(set().is_err());
+}
+
+#[test]
+fn a_queued_seek_that_never_lands_cannot_arm_b_or_block_pause() {
+    let f = Fixture::new();
+    f.peer().skip_seek = true;
+    let pending = std::thread::spawn(set);
+    let until = Instant::now() + IPC_IO_TIMEOUT;
+    while !f.peer().writes().iter().any(|cmd| cmd[0] == "seek") {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(step_frame(SESSION).is_err());
+    assert!(position(SESSION).is_err());
+    set_paused(true).unwrap();
+    let pause_accepted_while_pending = !pending.is_finished();
+    assert!(pending.join().unwrap().is_err());
+    assert!(pause_accepted_while_pending);
+    assert_eq!(f.peer().properties[A], "no");
+    assert_eq!(f.peer().properties[B], "no");
+    let writes = f.peer().writes();
+    assert_eq!(writes.iter().filter(|cmd| cmd[0] == "seek").count(), 1);
+    assert!(!writes.contains(&json!(["set_property", B, 6.125])));
+}
+
+#[test]
+fn a_revoked_session_and_an_ambiguous_source_cannot_issue_commands() {
+    let f = Fixture::new();
+    observe(
+        91,
+        &mut PlaybackEvents {
+            phase: FilePhase::Loading(3),
+            ..Default::default()
+        },
+    );
+    assert!(position(SESSION).is_err());
+    observe(
+        91,
+        &mut PlaybackEvents {
+            phase: FilePhase::Loaded(4),
+            expected: Some(3),
+            ..Default::default()
+        },
+    );
+    assert!(set().is_err());
+    observe(
+        91,
+        &mut PlaybackEvents {
+            phase: FilePhase::Loaded(3),
+            expected: Some(3),
+            ..Default::default()
+        },
+    );
+    f.peer().revoke_on = Some(json!(["get_property", "pause"]));
+    assert!(set().is_err());
+    assert!(step_frame(SESSION).is_err());
+    assert!(position(SESSION).is_err());
+    assert!(f.peer().writes().is_empty());
+}
+
+#[test]
+fn an_invalidated_loop_cannot_block_ordinary_transport_or_leak_into_a_new_file() {
+    let f = Fixture::new();
+    set().unwrap();
+    observe(
+        91,
+        &mut PlaybackEvents {
+            phase: FilePhase::Invalid,
+            ..Default::default()
+        },
+    );
+    assert!(position(SESSION).is_err());
+    assert_eq!(f.peer().properties[B], "no");
+    assert_eq!(f.peer().properties[A], "no");
+    seek_relative(8.0).unwrap();
+    assert_eq!(
+        f.peer().writes().last().unwrap(),
+        &json!(["seek", 8.0, "relative"])
+    );
+}
+
+#[test]
+fn replay_point_accepts_only_numbers_or_explicit_null() {
+    let parse = |value| serde_json::from_value::<crate::ReplayPoint>(value);
+    assert_eq!(parse(Value::Null).unwrap().milliseconds(), None);
+    assert_eq!(parse(json!(4_125)).unwrap().milliseconds(), Some(4125.0));
+    for bad in [
+        json!(true),
+        json!("3"),
+        json!([]),
+        json!({"command":"seek"}),
+    ] {
+        assert!(parse(bad).is_err());
+    }
+}
+
+#[test]
+fn queued_clear_survives_a_pending_install() {
+    let f = Fixture::new();
+    let player = Transport::capture(Some(SESSION)).unwrap();
+    let gate = player.state.range.write().unwrap();
+    PLAYER.lock().unwrap().as_mut().unwrap().seeks_pending = 1;
+    let clear = std::thread::spawn(|| set_range(SESSION, None, None));
+    let until = Instant::now() + IPC_IO_TIMEOUT;
+    while Arc::strong_count(&player.state) < 3 && !clear.is_finished() {
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+    PLAYER.lock().unwrap().as_mut().unwrap().seeks_pending = 0;
+    drop(gate);
+    assert!(clear.join().unwrap().is_ok());
+    assert_eq!(f.peer().properties[A], "no");
+    assert_eq!(f.peer().properties[B], "no");
+}
+
+#[test]
+fn a_changed_entry_rejects_even_an_explicit_clear() {
+    let f = Fixture::new();
+    set().unwrap();
+    f.peer().properties["playlist/0/id"] = json!(7);
+    let writes = f.peer().writes();
+    assert!(set_range(SESSION, None, None).is_err());
+    assert_eq!(f.peer().writes(), writes);
+}
+
+#[test]
+fn native_controls_can_turn_off_a_loop_without_the_app_rearming_it() {
+    let f = Fixture::new();
+    set().unwrap();
+    f.peer().properties[A] = json!("no");
+    f.peer().properties[B] = json!("no");
+    let sample = serde_json::to_value(position(SESSION).unwrap()).unwrap();
+    assert!(sample.get("startMs").is_none());
+    assert!(sample.get("endMs").is_none());
+    let writes = f.peer().writes().len();
+    seek_relative(10.0).unwrap();
+    assert_eq!(f.peer().writes().len(), writes + 1);
+    assert_eq!(
+        f.peer().writes().last().unwrap(),
+        &json!(["seek", 10.0, "relative"])
+    );
+}
+
+fn invalidate() {
+    observe(
+        91,
+        &mut PlaybackEvents {
+            phase: FilePhase::Invalid,
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn a_retained_first_playlist_row_does_not_own_the_playing_file() {
+    let f = Fixture::new();
+    set().unwrap();
+    let writes = f.peer().writes();
+    f.peer().properties["playlist-count"] = json!(2);
+    f.peer().properties["playlist-playing-pos"] = json!(1);
+    assert_eq!(f.peer().properties["playlist/0/id"], 3);
+    assert!(set_range(SESSION, None, None).is_err());
+    assert!(set().is_err());
+    invalidate();
+    assert_eq!(f.peer().writes(), writes);
+}
+
+#[test]
+fn invalidation_rechecks_the_playing_row_before_cleanup() {
+    let f = Fixture::new();
+    set().unwrap();
+    let writes = f.peer().writes();
+    f.peer().properties["playlist-count"] = json!(2);
+    f.peer().properties["playlist-playing-pos"] = json!(1);
+    invalidate();
+    assert_eq!(f.peer().writes(), writes);
+}
+
+#[test]
+fn failed_cleanup_on_invalidation_retries_only_for_the_same_playing_owner() {
+    let f = Fixture::new();
+    set().unwrap();
+    f.peer().fail = Some(json!(["get_property", "playlist/0/id"]));
+    invalidate();
+    assert_eq!(f.peer().properties[A], 4.125);
+    assert_eq!(f.peer().properties[B], 6.125);
+    f.peer().fail = None;
+    invalidate();
+    assert_eq!(f.peer().properties[A], "no");
+    assert_eq!(f.peer().properties[B], "no");
+    let after = f.peer().commands.len();
+    invalidate();
+    assert_eq!(f.peer().commands.len(), after);
+}
+
+#[test]
+fn pending_cleanup_has_a_bounded_retry_budget_and_an_explicit_seek_can_retry() {
+    let f = Fixture::new();
+    set().unwrap();
+    f.peer().fail = Some(json!(["get_property", "playlist/0/id"]));
+    for _ in 0..8 {
+        invalidate();
+    }
+    let after = f.peer().commands.len();
+    invalidate();
+    assert_eq!(f.peer().commands.len(), after);
+    f.peer().fail = None;
+    seek_relative(1.0).unwrap();
+    assert_eq!(f.peer().properties[A], "no");
+    assert_eq!(f.peer().properties[B], "no");
+    assert_eq!(
+        f.peer().writes().last().unwrap(),
+        &json!(["seek", 1.0, "relative"])
+    );
+}
+
+#[test]
+fn pending_cleanup_is_retired_when_playback_moves_to_a_different_entry() {
+    let f = Fixture::new();
+    set().unwrap();
+    let writes = f.peer().writes();
+    f.peer().fail = Some(json!(["get_property", "playlist/0/id"]));
+    invalidate();
+    f.peer().fail = None;
+    f.peer().properties["playlist-count"] = json!(2);
+    f.peer().properties["playlist-playing-pos"] = json!(1);
+    invalidate();
+    f.peer().properties["playlist-count"] = json!(1);
+    f.peer().properties["playlist-playing-pos"] = json!(0);
+    invalidate();
+    assert_eq!(f.peer().writes(), writes);
+}
+
+#[test]
+fn each_endpoint_write_needs_the_original_playing_row() {
+    let f = Fixture::new();
+    set().unwrap();
+    let count = f.peer().writes().len();
+    f.peer().switch_row_after = Some(json!(["set_property", B, "no"]));
+    invalidate();
+    invalidate();
+    assert_eq!(
+        &f.peer().writes()[count..],
+        &[json!(["set_property", B, "no"])]
+    );
+}
+
+#[test]
+fn a_replacement_during_setup_cannot_receive_points_or_a_seek() {
+    let f = Fixture::new();
+    f.peer().switch_row_after = Some(json!(["set_property", B, "no"]));
+    assert!(set().is_err());
+    assert_eq!(f.peer().writes(), [json!(["set_property", B, "no"])]);
+}
+
+#[test]
+fn a_replacement_after_sampling_cannot_receive_a_frame_step() {
+    let f = Fixture::new();
+    f.peer().switch_row_after = Some(json!(["get_property", "pause"]));
+    assert!(step_frame(SESSION).is_err());
+    assert!(f.peer().writes().is_empty());
+}

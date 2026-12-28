@@ -2206,6 +2206,10 @@ fun VortXApp(
                 // A fresh bounded ViewModel owner follows this route generation, including repeated
                 // picks of the same title, so old manual episode and resolver state cannot leak in.
                 // Replacing the owner clears the previous store rather than retaining past visits.
+                val randomRequestForDetail = pendingRandomTitlePlayRequest?.takeIf {
+                    it.type == current.type && it.id == current.id && it.detailGeneration == detailGeneration
+                }
+                val mixLaunch = randomRequestForDetail?.mixLaunch
                 val detailVm: DetailViewModel = viewModel(
                     viewModelStoreOwner = detailVmOwner,
                     key = detailViewModelKey(
@@ -2224,6 +2228,7 @@ fun VortXApp(
                             current.preferredEpisode,
                             current.continueWatchingAdmission,
                             liveStation = liveVisit?.selectionFor(detailGeneration, current),
+                            seriesMix = mixLaunch,
                         ),
                         appContext = appContext,
                     ),
@@ -2249,9 +2254,8 @@ fun VortXApp(
                         pendingDirectResumeTarget = null
                     }
                 }
-                val randomRequestForDetail = pendingRandomTitlePlayRequest?.takeIf {
-                    it.type == current.type && it.id == current.id && it.detailGeneration == detailGeneration
-                }
+                fun acceptsMixEpisode(loaded: MetaDetail? = null) = mixLaunch?.acceptsMixEpisode(
+                    detailVm.meta.value, detailVm.selectedEpisodeId.value, loaded) != false
                 val queueTokenForDetail = pendingQueueToken?.takeIf {
                     it.entry.item.type == current.type && it.entry.item.id == current.id && randomRequestForDetail != null
                 }
@@ -2307,6 +2311,10 @@ fun VortXApp(
                     // DetailScreen supplies the successfully loaded MetaDetail, not the provisional
                     // deep-link MetaItem. This keeps auto-add title/poster truth tied to engine metadata.
                     onPlay = { playable, loadedMeta, requestedEngine ->
+                        if (mixLaunch != null && (!randomTitlePlayIsCurrent() || !acceptsMixEpisode(loadedMeta) || playable.isTrailer)) {
+                            playable.playbackLease?.close()
+                            return@DetailScreen
+                        }
                         val queued = queueTokenForDetail
                         if (queued != null && !com.vortx.android.player.queue.PlaybackQueueAcceptedTarget.matches(
                                 queued.entry, loadedMeta, detailVm.selectedEpisodeId.value, playable.isTrailer)) {
@@ -2331,6 +2339,7 @@ fun VortXApp(
                             )
                             playingMeta = loadedMeta
                             detailVm.acceptPlayerMount(playable)
+                            mixLaunch?.mounted(appScope)
                             firstQueueMount?.bindMount(playable)
                             playing = playable
                             autoAdvanceStreak[0] = if (firstQueueAcceptance && pendingQueueAutomatic) autoAdvanceStreak[0] + 1 else 0
@@ -2395,7 +2404,7 @@ fun VortXApp(
                             false
                         } else if (randomRequestForDetail != null) {
                             if (randomRequestForDetail.canConsume(pendingRandomTitlePlayRequest)) {
-                                val admitted = randomTitlePlayIsCurrent()
+                                val admitted = randomTitlePlayIsCurrent() && acceptsMixEpisode()
                                 pendingRandomTitlePlayRequest = if (admitted) randomRequestForDetail.copy(consumed = true) else null
                                 admitted
                             } else false
@@ -2410,7 +2419,7 @@ fun VortXApp(
                         randomRequestForDetail == null -> quickWatchForDetail?.providerGesture
                         else -> null
                     },
-                    autoWatchAdmission = randomTitlePlayIsCurrent,
+                    autoWatchAdmission = { randomTitlePlayIsCurrent() && acceptsMixEpisode() },
                     onAutoWatchCancelled = {
                         if (!randomDetailRouteIsCurrent()) {
                             false
@@ -2577,6 +2586,14 @@ fun VortXApp(
                     modifier = content,
                     onDirectResume = openDirectResume,
                     onRandomPlay = onRandomLibraryPlay,
+                    onMixPlay = mix@{ launch ->
+                        if (playing != null || savedDetailId != null || fileRecoveryPausedNow() || !launch.current()) return@mix false
+                        onRandomLibraryPlay(launch.item, launch.gesture)
+                        val request = pendingRandomTitlePlayRequest?.takeIf { it.providerGesture === launch.gesture }
+                            ?: return@mix false
+                        pendingRandomTitlePlayRequest = request.copy(mixLaunch = launch)
+                        true
+                    },
                     onDownloads = { showDownloads = true },
                     onWatchlist = { showWatchlist = true },
                     onPreviouslyWatched = { showPreviouslyWatched = true },

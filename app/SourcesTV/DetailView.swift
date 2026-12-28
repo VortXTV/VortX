@@ -1429,6 +1429,8 @@ struct DetailView: View {
                                  handleDetailMove(direction, from: region, using: proxy)
                              })
                         if videos.isEmpty {
+                            SeriesReminderButton(meta: meta).id(meta.id)
+                                .padding(.horizontal, Theme.Space.screenEdge)
                             SupplementalEpisodeChoices(meta: meta, core: core) { choice in
                                 didRouteRandomSeriesPlay = true
                                 randomPlayIntent?.revoke()
@@ -1442,6 +1444,7 @@ struct DetailView: View {
                                     Label("Random episode", systemImage: "shuffle")
                                 }
                                 .buttonStyle(ChipButtonStyle())
+                                SeriesReminderButton(meta: meta).id(meta.id)
                                 if let candidate = PlaybackTitleQueuePolicy.Candidate(
                                     contentID: meta.id, type: effectiveType, title: meta.name
                                 ) { PlaybackTitleQueueButton(candidate: candidate, onInteraction: { randomPlayIntent?.revoke() }) }
@@ -3084,6 +3087,7 @@ private struct EpisodeThumbImage: View {
 
 /// Loads + shows the streams for one episode (engine `meta_details` with the episode as stream path).
 struct CoreEpisodeStreams: View {
+    @Environment(\.seriesMixStart) private var seriesMixStart
     @Environment(\.manualEpisodeSourceID) private var manualEpisodeSourceID
     let meta: CoreMetaItem
     let video: CoreVideo
@@ -3290,7 +3294,9 @@ struct CoreEpisodeStreams: View {
         .onAppear {
             guard offeredVideoIsCurrent else { return }
             // A manual recovery starts from CoreStreamList after it binds the auxiliary contributors.
-            guard manualEpisodeSourceID != currentVideo.id else { return }
+            guard manualEpisodeSourceID != currentVideo.id,
+                  seriesMixStart?.isPrepared(ticketID: randomPlayIntent?.ticketID, showID: meta.id,
+                                             video: currentVideo) != true else { return }
             core.loadMeta(type: "series", id: meta.id, streamType: "series", streamId: currentVideo.id)
         }
         .onDisappear {
@@ -3483,6 +3489,7 @@ struct FullBleedBackdrop: View {
 private typealias SourceRow = SourceQuickFilterPolicy.Row
 
 struct CoreStreamList: View {
+    @Environment(\.seriesMixStart) private var seriesMixStart
     @State private var requestedManualSources = false
     @Environment(\.manualEpisodeSourceID) private var manualEpisodeSourceID
     @Environment(\.watchPartyPage) private var watchPartyPage
@@ -5226,7 +5233,8 @@ struct CoreStreamList: View {
                                                     enginePlayerVideoId: engineVideoID,
                                                     wasExplicitPick: true, wasResume: true, startFromZero: fromStart,
                                                     startAtSeconds: admittedStart.seconds, trackerResume: trackerResume,
-                                                    playbackQueueToken: playbackQueueToken)
+                                                    playbackQueueToken: playbackQueueToken,
+                                                    seriesMixLaunch: seriesMixStart?.handoff(ticketID: randomPlayIntent?.ticketID, meta: meta))
                 return
             }
             sourcePlaybackMessage = "The saved link could not be refreshed. Choose a source to play."
@@ -5274,7 +5282,8 @@ struct CoreStreamList: View {
                                                 debridProviders: providers,
                                                 enginePlayerVideoId: engineVideoID, startFromZero: fromStart,
                                                 startAtSeconds: admittedStart.seconds, trackerResume: trackerResume,
-                                                playbackQueueToken: playbackQueueToken)
+                                                playbackQueueToken: playbackQueueToken,
+                                                seriesMixLaunch: seriesMixStart?.handoff(ticketID: randomPlayIntent?.ticketID, meta: meta))
             return
         }
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
@@ -5429,7 +5438,8 @@ struct CoreStreamList: View {
                                             enginePlayerVideoId: engineVideoID, wasExplicitPick: explicit,
                                             startFromZero: fromStart,
                                             startAtSeconds: admittedStart.seconds, trackerResume: trackerResume,
-                                            playbackQueueToken: playbackQueueToken)
+                                            playbackQueueToken: playbackQueueToken,
+                                            seriesMixLaunch: seriesMixStart?.handoff(ticketID: randomPlayIntent?.ticketID, meta: meta))
             return
         }
         // A raw NZB URL is a descriptor for the resolver, never media bytes for the player.
@@ -5522,6 +5532,7 @@ struct CoreStreamList: View {
                                             startFromZero: fromStart,
                                             startAtSeconds: serverStart ?? admittedStart.seconds, trackerResume: trackerResume,
                                             playbackQueueToken: playbackQueueToken,
+                                            seriesMixLaunch: seriesMixStart?.handoff(ticketID: randomPlayIntent?.ticketID, meta: meta),
                                             liveNavigation: stream.isTorrent ? nil : meta.flatMap {
                                                 liveChannelPage?.navigation(
                                                     type: $0.type, id: $0.libraryId,

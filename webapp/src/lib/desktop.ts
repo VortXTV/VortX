@@ -44,7 +44,10 @@ export function isDesktop(): boolean {
 
 const LOOPBACK_BASE = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/;
 const REQUIRED = ["mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative", "mpv_status"] as const;
-type Server = { base: string; invoke: Invoke; versioned: boolean };
+type Server = {
+  base: string; invoke: Invoke; versioned: boolean;
+  replay?: { range: boolean; frame: boolean };
+};
 let server: Server | undefined;
 let discovery = 0;
 let preparing: AbortController | undefined;
@@ -111,7 +114,11 @@ export async function primeTorrentServer(startup?: AbortSignal): Promise<boolean
       if (reply === retry) continue;
       const base = negotiatedBase(reply);
       if (!base) return false;
-      server = { base, invoke, versioned: typeof reply !== "string" };
+      // Replay is optional on contract 1. A legacy or partially upgraded shell keeps its ordinary controls.
+      const methods = (reply as { methods?: unknown }).methods;
+      const replay = Array.isArray(methods) && methods.includes("mpv_replay_position") ?
+        { range: methods.includes("mpv_set_replay_range"), frame: methods.includes("mpv_step_frame") } : undefined;
+      server = { base, invoke, versioned: typeof reply !== "string", replay };
       return true;
     }
     return false;
@@ -555,6 +562,47 @@ export function captureNativePlayback(): (phase?: "afterStop") => boolean {
       pendingGeneration === null && !!owner && owner === currentServer();
     return generation === activeGeneration && owner === activeServer && id === activeSession && nativePlaybackActive();
   };
+}
+
+/** Resolve each action against one negotiated file. Never accept a session ID from the controls
+ *  or adapt the coarse Continue Watching clock into a frame or repeat operation. */
+export function captureNativeReplay() {
+  const owner = activeServer, sessionId = activeSession;
+  if (!owner?.versioned || !sessionId || !owner.replay || !(owner.replay.range || owner.replay.frame) ||
+      !nativePlaybackActive()) return;
+  const current = captureNativePlayback();
+  const position = async () => {
+    if (!current()) return null;
+    try {
+      const sample = await owner.invoke<NativeProgress & { paused: boolean; startMs?: number; endMs?: number }>(
+        "mpv_replay_position", { sessionId });
+      if (!current() || !Number.isSafeInteger(sample?.positionMs) || sample.positionMs < 0 ||
+          !Number.isSafeInteger(sample.durationMs) || sample.positionMs >= sample.durationMs ||
+          typeof sample.paused !== "boolean") return null;
+      const { positionMs, durationMs, paused, startMs, endMs } = sample;
+      if (startMs === undefined && endMs === undefined) return { positionMs, durationMs, paused };
+      if (startMs === undefined || endMs === undefined || !Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) ||
+          startMs < 0 || endMs - startMs < 2000 || endMs >= Math.floor(durationMs * 0.95)) return null;
+      return { positionMs, durationMs, paused, startMs, endMs };
+    } catch { return null; }
+  };
+  const range = owner.replay.range ? async (startMs: number | null, endMs: number | null) => {
+    if (!current() || ((startMs !== null || endMs !== null) &&
+        (startMs === null || endMs === null || !Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) ||
+          startMs < 0 || endMs - startMs < 2000))) return false;
+    try {
+      await owner.invoke("mpv_set_replay_range", { sessionId, startMs, endMs });
+      return current();
+    } catch { return false; }
+  } : undefined;
+  const step = owner.replay.frame ? async () => {
+    if (!current()) return false;
+    try {
+      await owner.invoke("mpv_step_frame", { sessionId });
+      return current();
+    } catch { return false; }
+  } : undefined;
+  return { position, range, step };
 }
 
 /** Legacy shells can drive the time label but cannot prove which file reported the position. */

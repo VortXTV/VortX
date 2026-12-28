@@ -26,6 +26,7 @@ import com.vortx.android.downloads.DownloadedPlaybackPolicy
 import com.vortx.android.downloads.DownloadedPolicyWitness
 import com.vortx.android.downloads.DownloadReplacement
 import com.vortx.android.model.PlaybackContext
+import com.vortx.android.notifications.episodeReminderSeries
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.player.warm.SourceWarmer
@@ -1215,6 +1216,28 @@ internal class NativeCatalogRepository(
     private fun savedItems(read: VortxNativeRead): List<MetaItem> = library(read).getJSONArray("items").objects().filter {
         it.getString("kind") == "standard"
     }.map(::nativeSavedLibraryItem)
+    /** An alert may use current, unrestricted saves only. Never infer follows from playback history. */
+    internal fun episodeReminderSeries(mount: Any, profileId: String): List<MetaItem>? {
+        val current = session()
+        check(current === mount)
+        return current.withCurrentRead { read ->
+            check(read.owner.profileID == profileId)
+            if (parental(read)) null else savedItems(read).episodeReminderSeries()
+        }
+    }
+
+    /** Library also lists unsaved history. A mix can use only live, visible series bookmarks. */
+    internal suspend fun savedSeriesForMix(expected: ContinueWatchingOwner): Result<List<MetaItem>> = attempt {
+        val original = session()
+        val read = original.read()
+        check(owner(read.owner) == expected)
+        val visible = visibleLocal(savedItems(read).filter { it.type == MediaType.SERIES }, read, original)
+        original.owned(read.owner) {
+            check(sessionProvider() === original)
+            visible
+        }
+    }
+
     /** The materialized library contains live saves. The Library screen also appends viewing
      * history, which must never imply a bookmark. Only the admitted mount may supply these keys. */
     internal fun savedPosterUpdates(mount: Any, profileId: String): Flow<Set<Pair<String, String>>> {
@@ -1771,13 +1794,20 @@ internal class NativeCatalogRepository(
     }
 
     internal suspend fun liveMeta(type: MediaType, id: String, station: LiveStationSelection?,
-                                  opening: SeriesOpening? = null): Result<MetaDetail> {
+                                  opening: SeriesOpening? = null, mixOwner: ContinueWatchingOwner? = null): Result<MetaDetail> {
         focusedMovie.getAndSet(null)?.retire()
         opening?.proof?.set(null)
         val started = TimeSource.Monotonic.markNow()
         val mount = PlaybackOwnerEpoch.capture()
         return attempt {
-            val session = session(); val read = session.read(); val enabled = registry(session, read)
+            val session = session(); val read = session.read()
+            if (mixOwner != null) {
+                // The IO handoff may have raced a profile switch or the removal of this bookmark.
+                check(type == MediaType.SERIES && owner(read.owner) == mixOwner)
+                val saved = savedItems(read).filter { it.type == type && it.id == id }
+                check(visibleLocal(saved, read, session).size == 1)
+            }
+            val enabled = registry(session, read)
             val addons = station?.providers(enabled, owner(read.owner), type, id) { it.transportUrl }
                 ?.also { check(it.isNotEmpty()) { "Station unavailable" } } ?: enabled
             fun stationCurrent() = station?.current(owner(read.owner), type, id) != false
@@ -1820,6 +1850,10 @@ internal class NativeCatalogRepository(
                     if (first != null) {
                         check(stillAllowed()) { "Metadata approval retired" }
                         if (remainingPeerMs() == 0L || page.groups.none { it.items(request.resource).isNotEmpty() }) return@publish
+                    }
+                    if (mixOwner != null) {
+                        val raw = page.groups.singleOrNull()?.items(request.resource)?.singleOrNull() ?: return@publish
+                        if (!raw.seriesMixMetadata(id)) return@publish
                     }
                     val allowed = policyPage(session, page, read, "meta", update.pages, ticket)
                     if (first == null) {

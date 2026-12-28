@@ -677,6 +677,7 @@ final class ProfileStore: ObservableObject {
             UserDefaults.standard.removeObject(forKey: SourceFocus.keyPrefix + badgeKey)
             UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + badgeKey)
             LocalThemeFile.remove(viewerKey: badgeKey)
+            SeriesMixBook.purge(viewer: badgeKey)
             nativeProfileError = nil; return true
         }
         catch { CoreBridge.shared.reportNativeProfileFailure("remove", error: error); nativeProfileError = "Couldn't remove this profile. Tap again to retry."; return false }
@@ -2017,6 +2018,7 @@ final class ProfileStore: ObservableObject {
             UserDefaults.standard.removeObject(forKey: SourceFocus.keyPrefix + prefix + id)
             UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + prefix + id)
             LocalThemeFile.remove(viewerKey: prefix + id)
+            SeriesMixBook.purge(viewer: prefix + id)
         }
     }
 

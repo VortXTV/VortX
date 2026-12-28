@@ -306,6 +306,7 @@ fun LibraryScreen(
     onSmartCollections: (() -> Unit)? = null,
     onNetworkShares: (() -> Unit)? = null,
     onRandomPlay: (MetaItem, () -> Boolean) -> Unit = { item, _ -> onDirectResume(item) },
+    onMixPlay: ((com.vortx.android.ui.library.SeriesMixLaunch) -> Boolean)? = null,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val landingState by landingViewModel.state.collectAsStateWithLifecycle()
@@ -371,6 +372,7 @@ fun LibraryScreen(
                     }
                 }
             }
+            com.vortx.android.ui.library.SeriesMixButton(result?.owner, onMixPlay)
             RandomLibraryPickHeader(
                 state = randomPick,
                 finishActive = finish != FinishWithin.OFF,

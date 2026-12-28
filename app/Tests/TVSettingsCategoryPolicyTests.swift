@@ -41,6 +41,10 @@ private enum TVSettingsCategoryPolicyTests {
                 "search normalizes case and whitespace across categories")
         require(SettingsSearchSection.matchingSections(for: "add profile") == [.profiles],
                 "profile actions stay searchable")
+        for term in ["quiet hours", "daily limit", "reminder"] {
+            require(SettingsSearchSection.matchingSections(for: term) == [.notifications],
+                    "episode alerts are discoverable with \(term)")
+        }
         require(SettingsSearchSection.matchingSections(for: "export log") == [.advanced],
                 "diagnostic export stays searchable")
         require(SettingsSearchSection.matchingSections(for: "subtitle") == [.audioSubtitle, .subtitle],

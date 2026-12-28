@@ -5162,6 +5162,26 @@ final class MPVMetalViewController: PlatformViewController {
         #endif
         setString(MPVProperty.aid, id < 0 ? "no" : String(id))
     }
+
+    var replayMediaEligible: Bool {
+        !startMuted && nativeMediaAdmission?() != false && callbackLoadToken(requiresLoadedFile: true) != nil &&
+            diagnosticFlag(MPVProperty.seekable) == true && diagnosticFlag("eof-reached") == false
+    }
+
+    var replayTransportReady: Bool { replayMediaEligible && diagnosticFlag("seeking") == false }
+
+    var replayStepReady: Bool {
+        replayTransportReady && requestedPauseIntent && diagnosticFlag(MPVProperty.pause) == true &&
+            (diagnosticInt("vid") ?? 0) > 0 && (diagnosticInt("video-params/w") ?? 0) > 0
+    }
+
+    var replayAudioMuted: Bool? { diagnosticFlag("mute") }
+
+    func replaySubtitleAvailable(_ id: Int) -> Bool {
+        guard id > 0, let handle = mpv, let load = callbackLoadToken(requiresLoadedFile: true) else { return false }
+        return permitsSubtitleTrack(id, load: load, handle: handle)
+    }
+
     /// Viewer picks: a negative id is Off, any other id is shown.
     func setSubtitleTrack(_ id: Int) {
         setSubtitleTrack(id, visible: id >= 0)

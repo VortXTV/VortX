@@ -16,6 +16,7 @@ const mocks = {
     export const torrentFile = stream => stream;
     export const nativePlaybackOwned = () => true;
     export const captureNativePlayback = () => () => true;
+    export const captureNativeReplay = () => undefined;
     export const playTorrent = async () => true;
     export const stopTorrent = async () => {};
     export const seekNative = async value => { s.seeks.push(value); return s.pendingSeek; };
