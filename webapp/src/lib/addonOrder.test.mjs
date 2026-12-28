@@ -5777,3 +5777,123 @@ for (const stale of [true, false]) {
     assert.equal(store.inLibrary(id), !stale);
   });
 }
+
+for (const phase of ["before lookup", "before Detail", "during metadata", "queued stream", "invalid data", "unlinked"])
+test("Live alternatives fence cross-tab provider sharing · " + phase, async t => {
+  const providers = [make("Local", "tv"), ...["a", "b", "c", "d"].map(name => make(name)), make("Relay", "tv")];
+  const detail = document.body.appendChild(document.createElement("section"));
+  const calls = [];
+  let update;
+  const page = await livePaging(t, providers, (host, path) => {
+    if (path.includes("/catalog/")) return Response.json({ metas: [
+      { id: host === "local.invalid" ? "main" : "backup", type: "tv", name: "News", hasScheduledVideos: false },
+    ] });
+    calls.push([host, path]);
+    if (path.includes("/meta/")) {
+      if (phase === "during metadata") update();
+      return Response.json({ meta: { id: "main", type: "tv", name: "News" } });
+    }
+    // The first four streams take the reader slots. Retire the grant while Relay is queued.
+    if (phase === "queued stream" && host === "local.invalid") queueMicrotask(update);
+    return Response.json({ streams: [] });
+  });
+  click('[data-action="live-alternatives"]');
+  click('[data-action="live-alt-edit"][data-index="0"]');
+  click('[data-action="live-alt-toggle"][data-index="1"]');
+  click('[data-action="live-alt-save"]');
+  const key = [...saved.keys()].find(key => key.includes(".alternatives."));
+  const pair = saved.get(key);
+  assert.ok(pair);
+  t.after(() => { detail.remove(); saved.delete(key); });
+  update = () => saved.set(key, pair);
+  if (phase === "invalid data") saved.set(key, "{");
+  else saved.delete(key);
+  await page.open();
+  location.hash = page.cards()[0].getAttribute("href");
+  if (phase === "before lookup") update();
+  const lookup = page.lookup("tv", "main");
+  if (phase === "before Detail") update();
+  await openDetail(detail, providers, "tv", "main", null, lookup);
+  await tick(); await tick();
+  assert.equal(calls.some(([host]) => host === "relay.invalid"), phase === "unlinked");
+  if (phase === "queued stream") assert.ok(calls.some(([, path]) => path.includes("/stream/")));
+  if (phase === "during metadata") assert.deepEqual(calls.map(([host]) => host), ["local.invalid"]);
+  if (phase === "invalid data") assert.ok(calls.every(([host]) => host === "local.invalid"));
+});
+
+test("Live alternatives keep Detail, failed playback and metadata recovery on the chosen installation", async t => {
+  const { renderLive, loadLive, liveChannelLookup } = await import("../views/live.ts");
+  const { parseRoute } = await import("./router.ts");
+  const original = globalThis.fetch, oldHash = location.hash;
+  const list = [make("Local", "tv"), make("Relay", "tv")];
+  const detail = document.body.appendChild(document.createElement("section"));
+  t.after(() => {
+    detail.remove(); globalThis.fetch = original; location.hash = oldHash;
+    for (const key of saved.keys()) if (key.includes(".alternatives.")) saved.delete(key);
+  });
+  allow(list);
+  globalThis.episodePlays = [];
+  const calls = [];
+  let failed = false;
+  globalThis.fetch = async url => {
+    const { hostname, pathname } = new URL(url);
+    calls.push([hostname, pathname]);
+    if (pathname.includes("/catalog/")) return Response.json({ metas: [
+      { id: hostname.startsWith("relay") ? "backup" : "main", type: "tv", name: "News" },
+    ] });
+    if (pathname.includes("/meta/")) return failed ? new Response("", {status:503}) :
+      Response.json({ meta: { id: pathname.includes("backup") ? "backup" : "main", type: "tv", name: "News" } });
+    return Response.json({streams:[{ name:"Station", url:"https://media.invalid/news.m3u8" }]});
+  };
+  location.hash = "#/live";
+  renderLive(host, list);
+  await loadLive(list);
+  click('[data-action="live-view"][data-view="channels"]');
+  click('[data-action="live-alternatives"]');
+  click('[data-action="live-alt-edit"][data-index="0"]');
+  click('[data-action="live-alt-toggle"][data-index="1"]');
+  click('[data-action="live-alt-save"]');
+  const routes = host.querySelectorAll('[aria-labelledby="live-all"] a').map(link => link.getAttribute("href"));
+  const open = async () => {
+    const route = parseRoute();
+    const lookup = liveChannelLookup(route.type,route.id);
+    await openDetail(detail, list, route.type, route.id, null, lookup);
+    await tick(); await tick();
+  };
+  const alternative = () => detail.querySelector('[data-action="live-alternative"]');
+  location.hash = routes[0];
+  await open();
+  assert.match(alternative().textContent, /Backup.*Source 2/s);
+  assert.ok(calls.filter(([, path]) => !path.includes("/catalog/")).every(([host]) => host === "local.invalid"),
+    "loading the primary cannot ask the linked backup for sources");
+  await handleDetailClick(detail.querySelector('[data-action="play-best"]'));
+  const player = episodePlays[0], count = calls.length;
+  const offered = player.liveAlternatives()[0];
+  assert.equal(offered.primary, false);
+  player.continuity.choose();
+  assert.equal(document.activeElement === alternative(), true, "recovery focuses a deliberate backup, without opening it");
+  assert.equal(calls.length, count);
+  const old = alternative();
+  const repeat = keydown("Enter", {repeat: true});
+  old.dispatchEvent(repeat);
+  assert.equal(repeat.defaultPrevented, true, "holding Play cannot follow the replacement recovery control");
+  episodePlays.push({});
+  assert.equal(offered.open(), false, "a replaced player cannot dispatch its earlier choice");
+  episodePlays.pop();
+  await handleDetailClick(old);
+  assert.equal(location.hash, routes[1]);
+  assert.equal(episodePlays.length, 1, "a station switch opens sources without automatic Play");
+  failed = true;
+  await open();
+  assert.ok(calls.slice(count).length > 0 && calls.slice(count).every(([host]) => host === "relay.invalid"));
+  assert.match(alternative().textContent, /Return to primary.*Source 1/s);
+  assert.equal(document.activeElement === alternative(), true);
+  const held = keydown("Enter", {repeat: true});
+  alternative().dispatchEvent(held);
+  assert.equal(held.defaultPrevented, true, "metadata failure cannot follow the same held key back to primary");
+  await handleDetailClick(old);
+  assert.equal(location.hash, routes[1]);
+  await handleDetailClick(alternative());
+  assert.equal(location.hash, routes[0]);
+  assert.equal(episodePlays.length, 1);
+});

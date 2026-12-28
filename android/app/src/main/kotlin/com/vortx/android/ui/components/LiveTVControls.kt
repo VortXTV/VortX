@@ -47,6 +47,7 @@ import com.vortx.android.model.Catalog
 import com.vortx.android.iptv.key
 import com.vortx.android.iptv.legacyKey
 import com.vortx.android.iptv.LiveChannelVisit
+import com.vortx.android.iptv.LiveBackupMenu
 import com.vortx.android.iptv.LivePlayerChannel
 import com.vortx.android.iptv.LivePlayerChannels
 import com.vortx.android.iptv.LiveViewModel
@@ -122,6 +123,7 @@ internal fun playerChannelSteps(
     profiles: ProfileStore?,
     onRoute: (Long) -> Boolean,
     ownsMount: () -> Boolean,
+    liveBackups: LiveBackupMenu? = null,
     open: (LiveViewModel, MetaItem) -> Unit,
 ): LivePlayerChannels? {
     if (visit == null || detail == null || profiles == null || !playable.isGuideChannel(detail, visit.owner) ||
@@ -153,7 +155,7 @@ internal fun playerChannelSteps(
             }
         }
     }
-    return LivePlayerChannels(visit, steps, live, original) { eligible() && ownsMount() }
+    return LivePlayerChannels(visit, steps, live, original, liveBackups) { eligible() && ownsMount() }
 }
 
 /** Retire outstanding schedule reads with the station list or viewer that issued them. */

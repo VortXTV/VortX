@@ -1,5 +1,7 @@
 package com.vortx.android.ui.screens
 
+import com.vortx.android.ui.components.LiveBackupEditor
+import com.vortx.android.ui.components.rememberLiveBackupAccess
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
@@ -101,13 +103,18 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                 var showGuide by rememberSaveable { mutableStateOf(false) }
                 val board = rememberLiveBoard(s.data, live, openedFor, publisher, current) ?: return LiveLoadingColumn(modifier)
                 var editing by remember(board) { mutableStateOf(false) }
+                val backupAccess = rememberLiveBackupAccess(publisher)
+                var editingBackups by remember(board, backupAccess, openedFor.backupRevision) { mutableStateOf(false) }
                 // The tile, guide, Previous and reminders all lead to source selection.
                 val open: (LiveStationBoard.Listing) -> Unit = { listing ->
                     if (current() && live.isCurrent(openedFor) && current()) onItem(listing.item, listing.channel.key)
                 }
                 androidx.compose.runtime.key(publisher, openedFor.binding) {
                     CompositionLocalProvider(LocalLiveBoardCurrent provides current, LocalLiveStationBoard provides board) {
-                        if (editing) {
+                        if (editingBackups && backupAccess != null) {
+                            LiveBackupEditor(viewModel, s, board, live, openedFor, publisher, backupAccess,
+                                tv = false, modifier = modifier) { editingBackups = false }
+                        } else if (editing) {
                             LiveChannelEditor(board, live, openedFor, publisher, tv = false, modifier = modifier) { editing = false }
                         } else if (showGuide && board.channels.isNotEmpty()) {
                             val channels = board.channels
@@ -118,7 +125,10 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                             )
                         } else {
                             LiveContent(board, live, open, modifier, onGuide = { showGuide = true },
-                                onManage = { if (current()) editing = true })
+                                onManage = { if (current()) editing = true },
+                                onBackups = backupAccess?.let { allowed -> {
+                                    if (allowed() && current()) editingBackups = true
+                                } })
                         }
                     }
                 }
@@ -134,6 +144,7 @@ private fun LiveContent(
     modifier: Modifier,
     onGuide: () -> Unit,
     onManage: () -> Unit,
+    onBackups: (() -> Unit)?,
 ) {
     val current = LocalLiveBoardCurrent.current
     val rows = board.rows
@@ -171,6 +182,9 @@ private fun LiveContent(
             ) {
                 if (board.channels.isNotEmpty()) Chip(stringResource(R.string.live_guide_title), false, onGuide)
                 if (board.playlists.isNotEmpty()) Chip(stringResource(R.string.live_manage_channels), false, onManage)
+                if (onBackups != null && board.channels.isNotEmpty()) {
+                    Chip(stringResource(R.string.live_backups), false, onBackups)
+                }
                 if (previous != null) {
                     val description = stringResource(R.string.live_previous_description, previous.item.name)
                     Chip(stringResource(R.string.live_previous, previous.item.name), selected = false, leadingIcon = VortXIcons.back,

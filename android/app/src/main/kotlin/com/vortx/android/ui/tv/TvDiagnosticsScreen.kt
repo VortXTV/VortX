@@ -36,6 +36,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import com.vortx.android.R
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Border
@@ -120,6 +122,10 @@ internal fun TvDiagnosticsScreen(onBack: () -> Unit, modifier: Modifier = Modifi
             })
         }
         export?.let { state -> item { TvLogExportPanel(state) } }
+        if (ProfileStore.sharedOrNull()?.active?.isKids == false) item {
+            TvDiagnosticRow(label = stringResource(R.string.playback_problem_start),
+                value = stringResource(R.string.playback_problem_hint))
+        }
         rows.forEach { (label, value) ->
             item { TvDiagnosticRow(label = label, value = value) }
         }

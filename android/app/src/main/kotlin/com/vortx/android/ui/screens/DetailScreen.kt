@@ -1,5 +1,7 @@
 package com.vortx.android.ui.screens
 
+import com.vortx.android.ui.components.LiveBackupButton
+import com.vortx.android.iptv.LiveBackupMenu
 import com.vortx.android.ui.badges.SourceBadgeChooser
 import com.vortx.android.ui.badges.SourceBadgeList
 import androidx.activity.compose.BackHandler
@@ -291,6 +293,7 @@ fun DetailScreen(
     onShowQueue: (() -> Unit)? = null,
     onQueueInteraction: () -> Boolean = onAutoWatchCancelled,
     partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
+    liveBackups: LiveBackupMenu? = null,
     onPartyTitle: ((MetaItem) -> Unit)? = null,
     privateRoom: com.vortx.android.party.WatchPartyRoom? = partyRoom,
     beginPrivate: () -> Boolean = onQueueInteraction,
@@ -908,6 +911,12 @@ fun DetailScreen(
                         choose = { if (onQueueInteraction()) sourcesOpen = true },
                         modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.sm),
                     )
+                    if (liveBackups != null && !resolving && playback !is Playback.Ready) {
+                        LiveBackupButton(liveBackups, tv = false, canSwitch = { viewModel.isRouteAdmissionCurrent() &&
+                            viewModel.playback.value !is Playback.Resolving && viewModel.playback.value !is Playback.Ready },
+                            exit = { viewModel.abandonPlaybackRoute() },
+                            modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
+                    }
                     if (m.data.type == MediaType.SERIES) {
                         RandomEpisodePickControls(
                             state = randomEpisodePick,
@@ -1307,6 +1316,11 @@ fun DetailScreen(
                 onShare = { launchDetailShare(context, detail.id, detail.name) },
                 modifier = Modifier.align(Alignment.TopEnd),
             )
+        }
+        if (liveBackups != null && (metaState is UiState.Error || metaUnavailable)) {
+            LiveBackupButton(liveBackups, tv = false, canSwitch = { viewModel.isRouteAdmissionCurrent() },
+                exit = { viewModel.abandonPlaybackRoute() },
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = VortXTheme.spacing.edge))
         }
         mutationError?.let {
             // A resolve/mutation failure is transient and non-blocking (the page underneath stays

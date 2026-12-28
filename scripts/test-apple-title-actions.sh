@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 mkdir -p app/build
 dir=$(mktemp -d app/build/title-actions.XXXXXX)
 trap 'rm -rf "$dir"' EXIT
+export TMPDIR="$PWD/$dir"
 # Feed the real JSON decoders into the title actions with the offline resource test host.
 python3 - "$dir/Models.swift" <<'PY'
 import sys
@@ -14,7 +15,7 @@ with Path(sys.argv[1]).open('w') as out:
     for marker in ['struct CoreMetaItem:', 'struct CoreMetaBehaviorHints:', 'struct CoreLink:',
                    'struct PlayerLoadToken:', 'struct PlayerLoadProvenanceState:', 'struct CoreVideo:', 'extension Array where Element == CoreVideo {',
                    'extension ISO8601DateFormatter {', 'enum EpisodePlaybackIdentity {', 'struct CoreStream:',
-                   'struct CoreStreamBehaviorHints:', 'struct CoreProxyHeaders:']:
+                   'struct CoreStreamBehaviorHints:', 'struct CoreProxyHeaders:', 'extension CoreStream {']:
         assert source.count(marker) == 1, marker
         start = source.index(marker)
         print(source[start:source.index('\n}', start)+2], file=out)
@@ -30,6 +31,7 @@ swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors "$dir/Models.
     app/Tests/{ProviderResourceHostStubs,AppleTitleActionTests}.swift -o "$dir/fixture"
 "$dir/fixture"
 python3 - <<'PY'
+import re
 from pathlib import Path
 phone = Path('app/SourcesiOS/iOSDetailView.swift').read_text()
 tv = Path('app/SourcesTV/DetailView.swift').read_text()
@@ -52,7 +54,9 @@ assert 'var meta: PlaybackMeta? = nil' in host and 'isTrailer: req.isTrailer' in
 assert 'TrailerRequest.from(meta: m, explicit: true)' in block(phone, 'private func playTrailer(')
 assert 'startTrailerAction(m, external: false)' in block(tv, 'private func trailerChip(')
 assert 'startTrailerAction(m, external: true)' in block(tv, 'private func trailerChip(')
-assert '.onDisappear {\n            retireTrailerAction()' in tv
+assert re.search(r'\.onDisappear\s*\{[^{}]*\n\s*retireTrailerAction\(\)', block(tv, 'var body: some View {'))
+retire = block(tv, 'private func retireTrailerAction()')
+assert 'trailerActionID = UUID()' in retire and 'trailerActionTask?.cancel()' in retire and 'trailerActionTask = nil' in retire
 assert 'guard !opened, ownsTrailerAction(action)' in block(tv, 'private func openTrailerInYouTubeApp(')
 for text in [block(tv, 'private func playFullTrailerInApp('), block(phone, 'private func playTrailer(')]:
     assert 'await AddonURLGuard.validate(direct, access: .publicNetwork)' in text

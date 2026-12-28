@@ -1024,3 +1024,187 @@ test("a hidden sports membership supplies neither the remaining station's tag no
   assert.equal(find(".live-logo"), null);
   assert.equal(reads.length, 1, "a hidden membership's schedule veto remains effective");
 });
+
+const alternativeKey = () => [...saved.keys()].find(k => k.includes(".alternatives."));
+const stationAction = (op, index) => action("alt-" + op) + '[data-index="' + index + '"]';
+const backupProviders = ["east", "west"].map(name => ({
+  transportUrl: "https://" + name + ".invalid/private-token-" + name + "/manifest.json",
+  manifest: { id: "shared", name: "Station list", resources: ["catalog", "meta", "stream"], catalogs: [{ type: "tv", id: name }] },
+}));
+async function backupGuide(providers = backupProviders, items = () => [station("same", "Café <img>")]) {
+  location.hash = "#/live";
+  saved.set("vortx.web.addons.v1", JSON.stringify(providers.map(p => p.transportUrl)));
+  globalThis.fetch = async url => {
+    const target = new URL(url);
+    reads.push(target.pathname);
+    return Response.json({ metas: items(target.hostname) });
+  };
+  renderLive(host, providers);
+  await loadLive(providers);
+  click(action("view") + '[data-view="channels"]');
+  return host.querySelectorAll('[aria-labelledby="live-all"] a').map(a => a.getAttribute("href"));
+}
+function linkBackup() {
+  click(action("alternatives"));
+  click(stationAction("edit", 0));
+  click(stationAction("toggle", 1));
+  click(action("alt-save"));
+  assert.match(find("#live-lineup-note").textContent, /Channel backups saved/);
+}
+
+test("Live alternatives link only explicit stations, cancel with both remotes and return to the exact primary", async () => {
+  const [east, west] = await backupGuide();
+  const initialReads = reads.length;
+  assert.notEqual(east, west);
+  location.hash = east;
+  assert.deepEqual(liveChannelLookup("tv", "same").alternatives(), [], "names never link by themselves");
+  location.hash = "#/live";
+  click(action("alternatives"));
+  assert.match(find("#live-editor").textContent, /Source 1.*Source 2/s);
+  assert.equal(find("#live-editor img"), null);
+  click(stationAction("edit", 0));
+  const toggle = stationAction("toggle", 1);
+  click(toggle);
+  assert.equal(find(toggle).getAttribute("aria-pressed"), "true");
+  assert.equal(document.activeElement === find(toggle), true);
+  key("Unidentified", { keyCode: 461 });
+  assert.equal(document.activeElement === find(stationAction("edit", 0)), true);
+  key("Unidentified", { keyCode: 10009 });
+  assert.equal(document.activeElement === find(action("alternatives")), true);
+  assert.equal(alternativeKey(), undefined);
+  linkBackup();
+  const k = alternativeKey();
+  assert.ok(k);
+  assert.doesNotMatch(k + saved.get(k), /private|token|east|west|one|same|shared|Café|Station list|https/i);
+  assert.equal(reads.length, initialReads, "editing and viewing alternatives cannot warm a provider");
+  location.hash = east;
+  const primary = liveChannelLookup("tv", "same");
+  const [linked] = primary.alternatives();
+  assert.equal(linked.primary, false);
+  assert.match(linked.detail, /Source 2.*Programme unavailable/);
+  assert.equal(linked.open(), true);
+  assert.equal(location.hash, west);
+  const backup = liveChannelLookup("tv", "same");
+  assert.equal(backup.allowsSharedSources, false);
+  assert.equal(backup.alternatives()[0].primary, true);
+  assert.equal(backup.alternatives()[0].open(), true);
+  assert.equal(location.hash, east);
+  assert.equal(linked.open(), false, "the original activation cannot be reused after a round trip");
+  assert.equal(reads.length, initialReads);
+  location.hash = "#/live";
+  linkBackup();
+  assert.equal(alternativeKey(), undefined, "unlink removes the final pair");
+});
+
+test("Live alternatives respect visible groups and exact playlist reconnect, including unavailable or ambiguous sources", async () => {
+  await backupGuide();
+  linkBackup();
+  const [east, west] = backupProviders;
+  const changed = { ...west, manifest: { ...west.manifest, id: "replaced" } };
+  const options = async (...args) => {
+    const [primary] = await backupGuide(...args);
+    location.hash = primary;
+    return liveChannelLookup("tv", "same").alternatives();
+  };
+  for (const list of [[east], [east, changed], [east, { ...west, transportUrl: west.transportUrl + "?new" }],
+    [east, west, { ...west }], [east, { ...west, manifest: { ...west.manifest, resources: ["catalog", "meta"] } }]]) {
+    assert.deepEqual(await options(list), [], "an absent, replaced, duplicated or disabled provider has no authority");
+  }
+  assert.deepEqual(await options(backupProviders, host => [station("same", "News"),
+    ...(host.startsWith("west") ? [station("same", "Conflicting title")] : [])]), []);
+  assert.equal((await options()).length, 1, "the exact installation reconnects");
+  location.hash = "#/live";
+  manage();
+  click(edit("source", 1));
+  click(edit("toggle", 0));
+  saveList();
+  assert.deepEqual(await options(), [], "a hidden group cannot supply a station");
+  location.hash = "#/live";
+  manage();
+  click(edit("source", 1));
+  click(action("list-reset"));
+  saveList();
+  const [target] = await options();
+  assert.ok(target);
+  const before = location.hash;
+  saved.set("vortx.web.addons.v1", JSON.stringify([east.transportUrl]));
+  assert.equal(target.open(), false, "recheck before dispatch, even before the storage event");
+  assert.equal(location.hash, before);
+  saved.set(selected, "two");
+  assert.deepEqual(await options(), []);
+  saved.set(selected, "one");
+  const [old] = await options();
+  const retired = location.hash;
+  saved.set(selected, "two");
+  assert.equal(old.open(), false);
+  assert.equal(location.hash, retired);
+});
+
+test("Live alternatives keep local search and edits bounded, preserve settings on cancel, quota and another tab", async t => {
+  const entries = Array.from({ length: 10000 }, (_, i) => station("s" + i, "Café " + i));
+  entries.push(station("event", "Festival", { type: "event" }), station("  ", "Blank"),
+    station("https://invalid.example/?token=secret", "An address is not a station ID"), station("hidden", ""));
+  await backupGuide([backupProviders[0]], () => entries);
+  const start = performance.now();
+  click(action("alternatives"));
+  assert.equal(host.querySelectorAll(action("alt-edit")).length, 24);
+  assert.match(find("#live-editor").textContent, /of 10000/);
+  click(action("alt-next"));
+  assert.equal(document.activeElement === find(stationAction("edit", 24)), true);
+  click(stationAction("edit", 24));
+  const field = find("#live-list-filter");
+  field.focus();
+  field.value = "cafe 9999";
+  field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  assert.equal(document.activeElement === field, true);
+  assert.equal(host.querySelectorAll(action("alt-toggle")).length, 1);
+  const old = find(stationAction("toggle", 9999));
+  click(old);
+  old.click();
+  assert.equal(find(stationAction("toggle", 9999)).getAttribute("aria-pressed"), "true");
+  t.diagnostic("10k stations, local alternatives index + navigation + search + draft in " +
+    (performance.now() - start).toFixed(1) + " ms");
+  quota = true;
+  click(action("alt-save"));
+  assert.match(find("#live-list-note").textContent, /could not save/i);
+  assert.equal(alternativeKey(), undefined);
+  quota = false;
+  click(action("alt-save"));
+  const key = alternativeKey(), content = saved.get(key);
+  assert.ok(key && content.length < 400);
+  click(action("alternatives"));
+  click(stationAction("edit", 0));
+  click(stationAction("toggle", 1));
+  saved.delete(key);
+  click(action("alt-save"));
+  assert.equal(saved.has(key), false, "do not resurrect another tab's removal");
+  assert.equal(reads.length, 1, "local paging and search only");
+});
+
+test("Live alternatives recheck restrictions, dormant links and stale dispatch before any request", async () => {
+  const items = host => [station(host.startsWith("east") ? "main" : "backup", "News")];
+  const [address] = await backupGuide(backupProviders, items);
+  linkBackup();
+  const key = alternativeKey(), value = saved.get(key);
+  const [primary] = await backupGuide([backupProviders[0]], items);
+  location.hash = primary;
+  assert.equal(liveChannelLookup("tv", "main").allowsSharedSources, false, "a dormant link cannot turn into a shared-source request");
+  await backupGuide(backupProviders, items);
+  location.hash = address;
+  const options = liveChannelLookup("tv", "main").alternatives();
+  assert.equal(options.length, 1);
+  assert.equal(options[0].open(), true);
+  saved.delete(key);
+  assert.equal(liveChannelLookup("tv", "backup"), undefined, "unlinking during route transfer withdraws the grant");
+  saved.set(key, value);
+  await backupGuide(backupProviders, items);
+  location.hash = address;
+  const selected = liveChannelLookup("tv", "main").alternatives()[0];
+  saved.set(roster, JSON.stringify([{ ...viewers[0], kids: true }, viewers[1]]));
+  assert.equal(selected.open(), false);
+  assert.equal(location.hash, address);
+  assert.equal(saved.get(key), value);
+  location.hash = "#/live";
+  renderLive(host, backupProviders);
+  assert.equal(find(action("alternatives")), null);
+});

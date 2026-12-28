@@ -12,6 +12,8 @@ import com.vortx.android.ui.UiState
 import com.vortx.android.ui.viewmodel.HomeUpdateReducer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -64,12 +66,44 @@ class LiveViewModel internal constructor(
             it.id == item.id && it.type == item.type.id && (key == null || it.key == key)
         } ?: return null
         val onBoard = { boardOwner.value == owner && state.value === board && PlaybackOwnerEpoch.isCurrent(epoch) }
-        val station = LiveStationSelection(owner, channel, onBoard)
+        val station = LiveStationSelection(owner, channel, onBoard = onBoard)
         if (board.data.none { row -> station.belongsTo(row) && row.items.any { it === item } } ||
             repo.continueWatchingOwner() != owner || !onBoard()) return null
         return LiveChannelVisit(this, owner, generation, item, board, station) {
             onBoard() && repo.continueWatchingOwner() == owner
         }
+    }
+
+    /** Only local installation metadata. A stale board cannot restore a disabled provider or group. */
+    internal suspend fun backupIndex(
+        board: LiveStationBoard, expected: UiState.Success<List<Catalog>>, publisher: ContinueWatchingOwner,
+        current: () -> Boolean,
+    ): LiveBackupIndex? {
+        fun valid() = current() && isCurrentBoard(expected, publisher, publisher.profileId)
+        if (!valid()) return null
+        val snapshot = repo.addonManagementSnapshot().getOrNull() ?: return null
+        currentCoroutineContext().ensureActive()
+        if (!valid() || repo.admitClientHomeRows(expected.data, publisher).getOrNull() != expected.data) return null
+        val index = LiveBackupIndex(expected.data, board, snapshot.addons)
+        currentCoroutineContext().ensureActive()
+        return index.takeIf { snapshot.publishIfCurrent {} && valid() }
+    }
+
+    /** A manual station change opens the selected list's own detail page, never a programme or an
+     * automatic retry. Revalidate after suspension and pin even a globally unique station to that list. */
+    internal suspend fun selectBackup(
+        from: LiveChannelVisit, board: LiveStationBoard, links: LiveBackupLinks, target: String, current: () -> Boolean,
+    ): LiveChannelVisit? {
+        val access = from.backupAccess ?: return null
+        fun valid() = current() && from.vm === this && from.current() && from.backupPrimary == links.primary
+        if (!valid()) return null
+        val index = backupIndex(board, from.board, from.owner, ::valid) ?: return null
+        val choice = index.options(links, from.station.channel.stationKey).singleOrNull { it.key == target } ?: return null
+        val item = choice.listing.item
+        val next = channelVisit(item, from.generation, choice.listing.channel.key)
+            ?.linkedRoute(from.generation, links.primary, access) ?: return null
+        currentCoroutineContext().ensureActive()
+        return next.takeIf { it.board === from.board && it.owner == from.owner && admitsChannel(it, item) && valid() }
     }
 
     internal fun admitsChannel(visit: LiveChannelVisit, item: MetaItem): Boolean {

@@ -177,6 +177,19 @@ check.require(
     "the low-level remote press routing remains present"
 )
 
+let problemHost = (try? String(contentsOf: root.appendingPathComponent(
+    "app/SourcesShared/PlaybackProblemControls.swift"), encoding: .utf8)) ?? ""
+check.require(
+    player.contains("private var downOpensBackups: Bool { showingFailure && canChooseLiveAlternative }")
+        && player.contains("if type == .downArrow && downOpensBackups { return false }")
+        && player.contains("case .downArrow where canChooseLiveAlternative: openLiveAlternatives()")
+        && player.contains("case \"failure.alternatives\": openLiveAlternatives()")
+        && player.contains("downOpensBackups: downOpensBackups")
+        && problemHost.contains("if downOpensBackups {")
+        && problemHost.contains("Label(recorder.problemTitle, systemImage: \"arrow.up\")"),
+    "live failure keeps Down and the spoken backup action for channels, with Up for the recorder"
+)
+
 if check.failures > 0 {
     print("TV player accessibility contract failed: \(check.failures)")
     exit(1)

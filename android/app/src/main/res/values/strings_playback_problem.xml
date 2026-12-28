@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="playback_problem_start">Record a problem</string>
+    <string name="playback_problem_hint">In the player, open More or Playback info and choose Record a problem. Mark the moment it happens, then stop to review. These reports stay separate from the diagnostic log.</string>
+    <string name="playback_problem_consent">Record playback timing, position, buffer levels, player state and any known decoding mode for up to 30 minutes? No audio, video, titles, links or account details are collected. Nothing is sent. The report stays in memory until you discard it, leave playback, switch players or put the app in the background.</string>
+    <string name="playback_problem_confirm">Start recording</string>
+    <string name="playback_problem_active">Recording a problem</string>
+    <string name="playback_problem_progress">Recording · %1$s · Marks %2$d</string>
+    <string name="playback_problem_mark">● %1$s · Mark</string>
+    <string name="playback_problem_full">● %1$s · Mark limit reached</string>
+    <string name="playback_problem_add">Mark now</string>
+    <string name="playback_problem_marked">Mark %1$d at %2$s</string>
+    <string name="playback_problem_stop">Stop and review</string>
+    <string name="playback_problem_discard">Discard</string>
+    <string name="playback_problem_keyboard">Tap Mark or press R on a keyboard when the problem happens.</string>
+    <string name="playback_problem_remote">Choose Mark, press the red remote button or use R on a keyboard when the problem happens.</string>
+    <string name="playback_problem_report">Playback report</string>
+    <string name="playback_problem_summary">Stopped at %1$s · Marks %2$d. Times are relative to the start of recording. The report is cleared when you leave the player or background the app.</string>
+    <string name="playback_problem_copy">Copy timeline</string>
+    <string name="playback_problem_copied">Timeline copied to the clipboard.</string>
+    <string name="playback_problem_copy_failed">Couldn’t copy. You can still review the timeline here.</string>
+    <string name="playback_problem_marks">Your marks</string>
+    <string name="playback_problem_timeline">Timeline</string>
+    <string name="playback_problem_loading">Starting</string>
+    <string name="playback_problem_playing">Playing</string>
+    <string name="playback_problem_paused">Paused</string>
+    <string name="playback_problem_buffering">Buffering</string>
+    <string name="playback_problem_stalled">Position stalled</string>
+    <string name="playback_problem_seeking">Seeking</string>
+    <string name="playback_problem_ended">Finished</string>
+    <string name="playback_problem_error">Playback error</string>
+    <string name="playback_problem_bookmark">Marked</string>
+    <string name="playback_problem_recovered">Progress resumed</string>
+    <string name="playback_problem_position">Position %1$s</string>
+    <string name="playback_problem_ahead">Buffered ahead %1$d ms</string>
+</resources>

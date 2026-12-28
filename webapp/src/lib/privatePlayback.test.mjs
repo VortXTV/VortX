@@ -194,6 +194,51 @@ test("private playback leaves resume, completion, release memory and sync untouc
   assert.doesNotMatch(host.textContent, /Private playback/);
 });
 
+for (const resolution of ["close", "discard", "replace", "subtitles", "info", "unarmed"]) {
+  test("terminal failure offers the active local report before choosing a source · " + resolution, async () => {
+    await open(movie, [stream("one", { name: "1080p English" })]);
+    await activate(button("play-best"));
+    const current = resolution === "discard" ? video() : start();
+    const action = name => host.querySelector("[data-problem-" + name + "]");
+    if (resolution !== "unarmed") {
+      host.querySelector("#pl-settings-btn").click();
+      action("open").click();
+      action("start").click();
+      action("mark").click();
+      if (resolution === "subtitles") {
+        host.querySelector("#pl-subs-btn").click();
+        assert.ok(!host.querySelector("#pl-menu-subs").hidden);
+      } else if (resolution === "info") {
+        host.querySelector("#pl-settings-btn").click();
+        host.querySelector('[data-action="player-info"]').click();
+        assert.ok(host.querySelector(".pl-info"));
+      }
+    }
+    current.error = { code: 4 };
+    event(current, "error");
+    event(current, "error");
+    await settle();
+    if (resolution !== "unarmed") {
+      const report = action("report"), close = action("close");
+      assert.match(report.textContent, /Mark 1/);
+      assert.match(report.textContent, /Failed/);
+      if (resolution === "replace") {
+        await player.play(stream("new").url, movie.name, { item: movie });
+        const next = video();
+        close.click();
+        assert.ok(next && next === video() && next !== current);
+        assert.equal(report.textContent, "");
+        return;
+      }
+      action(resolution === "discard" ? "discard" : "close").click();
+      await settle();
+      assert.equal(report.textContent, "");
+    }
+    assert.equal(player.isPlayerOpen(), false);
+    assert.ok(button("play-stream"));
+  });
+}
+
 test("private mode stays with a failed selection and explicit source choices, including the TV quality picker", async t => {
   document.documentElement.classList.add("tv");
   await open(movie, [stream("one", { name: "1080p English" })]);

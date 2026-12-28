@@ -9,6 +9,7 @@ import com.vortx.android.mediaserver.ServerSegmentReader
 import android.app.Activity
 import com.vortx.android.engine.ArchiveReplayPolicy
 import com.vortx.android.iptv.LivePlayerChannels
+import com.vortx.android.ui.components.rememberLiveBackupAction
 import com.vortx.android.iptv.isGuideChannel
 import android.content.ActivityNotFoundException
 import android.content.ComponentCallbacks2
@@ -1022,36 +1023,12 @@ fun PlayerScreen(
         if (engine == null) PlayerState(startupEvidence = PlaybackStartupEvidence.AWAITING)
         else engine.state.collectAsStateWithLifecycle().value
     }
+    val problem = rememberPlaybackProblem(engineHolder, originalPlaybackOwner, engine, isTvPlayer,
+        enabled = !playerExitRequested && !controlsLocked,
+        privatePlayback = playable.privateSession != null || currentPlayable.privateSession != null)
     if (engine == null) {
-        val connectingFocus = remember { FocusRequester() }
-        LaunchedEffect(gamepad) {
-            if (controllerEnabled) runCatching { connectingFocus.requestFocus() }
-        }
-        val showStartup = rememberStartupCoverWindow(startupWindow, subtitleProfileRevision,
-            PlaybackStartupEvidence.AWAITING, allowed = !playerExitRequested && hostActivity?.isInPictureInPictureMode != true)
-        val startupArtwork = playerStartupPlaceholder(currentPlayable)
-        Box(
-            modifier = modifier
-                .fillMaxSize()
-                .then(if (controllerEnabled) Modifier.focusRequester(connectingFocus)
-                    .onPreviewKeyEvent { gamepad.key(it.nativeKeyEvent) }.focusable() else Modifier)
-                .background(Color.Black),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (showStartup) PlayerStartupCover(startupArtwork)
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                CircularProgressIndicator(color = emberAccent, modifier = Modifier.size(44.dp))
-                Text(
-                    text = "Connecting...",
-                    color = Color.White.copy(alpha = 0.85f),
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 13.sp,
-                )
-            }
-        }
+        ConnectingPlayer(modifier, gamepad, controllerEnabled, startupWindow, subtitleProfileRevision,
+            playerExitRequested, hostActivity, currentPlayable, emberAccent, problem)
         return
     }
 
@@ -4062,6 +4039,7 @@ fun PlayerScreen(
             .focusRequester(rootFocus)
             .onPreviewKeyEvent { event ->
                 val native = event.nativeKeyEvent
+                if (!keyboardOverlayOpen() && !pip.isInPip && problem?.key(native) == true) return@onPreviewKeyEvent true
                 if (gamepad.key(native)) return@onPreviewKeyEvent true
                 val key = native.deviceId to native.keyCode
                 // Pair a handled down with its up, even if that down opened a sheet or changed focus.
@@ -4317,8 +4295,12 @@ fun PlayerScreen(
             sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && sourceSwitchState.playable === currentPlayable &&
             canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
             browseHost?.current() == true
+        val localPlayback = !castOwned && !pip.isInPip
+        SideEffect { problem?.localPlayback(localPlayback) }
         PlayerChrome(
             playable = currentPlayable,
+            problem = problem.takeIf { localPlayback && !partyPanelOpen && !showSkipEditor &&
+                !stillWatchingPrompt && !castChooserOpen && subtitleTimingUi.ear == null },
             browseHost = browseHost?.takeIf { browseAllowed },
             onBrowseEpisode = { episode ->
                 if (ownsBrowser()) {
@@ -4362,6 +4344,17 @@ fun PlayerScreen(
                 else -> null
             },
             onLiveRestart = restartLive,
+            // Failure offers the same explicit alternatives. Never treat a failed decoder as
+            // playback evidence, or let its action outlive an in-flight source replacement.
+            onLiveBackup = rememberLiveBackupAction(liveChannels?.backups, isTvPlayer, canSwitch = {
+                liveChannels != null && liveChannels.canChooseBackup() && !playerExitRequested && !castOwned &&
+                    !pip.isInPip && !controlsLocked &&
+                    !stillWatchingPrompt && !sourceSwitchState.isSwitching && !partyFollower() &&
+                    sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                    sourceSwitchState.sessionKey == playbackSessionKey && sourceSwitchState.playable === currentPlayable &&
+                    currentPlayable.isGuideChannel(liveChannels.visit.item, liveChannels.visit.owner) &&
+                    builtEngine === engine && engineHolder.get() === engine && withCurrentSubtitleOwnerState { true }
+            }, exit = ::exitPlayer, mount = playbackSessionKey),
             liveChannels = if (liveChannels == null || liveChannels.steps.isEmpty() || !evidenceActive() || pip.isInPip || controlsLocked)
                 emptyList() else liveChannels.steps.filter { currentPlayable.isGuideChannel(it.from, liveChannels.visit.owner) },
             onLiveChannel = { channel ->
@@ -4940,6 +4933,48 @@ fun PlayerScreen(
                     onDismiss = { showSkipEditor = false },
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun ConnectingPlayer(
+    modifier: Modifier, gamepad: PlayerGamepadInput, controllerEnabled: Boolean,
+    startupWindow: StartupCoverWindow, subtitleProfileRevision: Long, playerExitRequested: Boolean,
+    hostActivity: Activity?, currentPlayable: Playable, emberAccent: Color, problem: PlaybackProblemUi?,
+) {
+    val connectingFocus = remember { FocusRequester() }
+    val problemFocus = remember { FocusRequester() }
+    LaunchedEffect(gamepad, problem) {
+        val focus = if (problem?.tv == true) problemFocus else connectingFocus
+        if (controllerEnabled || problem != null) {
+            try { focus.requestFocus() } catch (_: IllegalStateException) { /* Engine already published. */ }
+        }
+    }
+    val showStartup = rememberStartupCoverWindow(startupWindow, subtitleProfileRevision,
+        PlaybackStartupEvidence.AWAITING, allowed = !playerExitRequested && hostActivity?.isInPictureInPictureMode != true)
+    val startupArtwork = playerStartupPlaceholder(currentPlayable)
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .onPreviewKeyEvent { problem?.key(it.nativeKeyEvent) == true || gamepad.key(it.nativeKeyEvent) }
+            .then(if (controllerEnabled || problem != null) Modifier.focusRequester(connectingFocus).focusable() else Modifier)
+            .background(Color.Black),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (showStartup) PlayerStartupCover(startupArtwork)
+        PlaybackProblemControls(problem, Modifier.align(Alignment.TopEnd).padding(16.dp), problemFocus)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            CircularProgressIndicator(color = emberAccent, modifier = Modifier.size(44.dp))
+            Text(
+                text = "Connecting...",
+                color = Color.White.copy(alpha = 0.85f),
+                fontWeight = FontWeight.Medium,
+                fontSize = 13.sp,
+            )
         }
     }
 }

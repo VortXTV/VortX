@@ -41,7 +41,9 @@ const index = (image = jpeg) => [
 ].join("\n");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 async function until(predicate) {
-  for (let i = 0; i < 100 && !predicate(); i++) await tick();
+  // A burst of immediate callbacks can finish before the image or worker has replied.
+  const deadline = performance.now() + 2000;
+  while (!predicate() && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 2));
   assert.ok(predicate());
 }
 const original = { fetch: globalThis.fetch, bitmap: globalThis.createImageBitmap };

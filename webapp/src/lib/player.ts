@@ -83,6 +83,7 @@ export interface PlayOptions {
   /** Live or scheduled metadata can describe a finite window on a series or movie. */
   live?: boolean;
   liveChannel?: LiveChannelLookup;
+  liveAlternatives?: LiveChannelLookup["alternatives"];
   liveProgramme?: (url: string, now: number) => LiveGuideProgramme | null | undefined;
   subtitles?: Promise<SubtitleTrack[]>;
   /** Metadata already supplied with the current direct source. No reads until a viewer selects a row. */
@@ -203,6 +204,7 @@ function isHls(url: string): boolean {
  *  <video> itself. Shared by play() (so re-opening or switching source never leaks the previous session)
  *  and close(). Does NOT change the overlay's visibility; the caller owns that. */
 function teardownMedia(host: HTMLElement | null): void {
+  nativePlayer.retireNativeProblem?.();
   episodeVideo?.cancel();
   episodeVideo = undefined;
   receiveTiming = null;
@@ -283,6 +285,17 @@ function keepSource(): void {
 // that replaced it (which would drop a source the user is now watching). playToken alone can't guard this:
 // advanceSource stays within one session and deliberately does NOT bump it.
 let sourceGen = 0;
+
+/** Only a recording the viewer started can defer a terminal handoff. A stale
+ *  report must never open an earlier source list over a replacement player. */
+function chooseAfterFailure(guard: NonNullable<PlayOptions["continuity"]>) {
+  const generation = sourceGen;
+  const leave = () => {
+    if (generation === sourceGen && sessionOptions.continuity === guard && sessionProgressAdmission() &&
+        guard.current()) guard.choose();
+  };
+  if (!controller?.reviewFailure?.(leave)) leave();
+}
 // A fallback keeps the play token but cannot inherit delayed cues for a different release.
 let initialSkipSource = 0;
 let receiveTiming: ((timing: SkipTimeline) => void) | null = null;
@@ -737,6 +750,8 @@ async function mountAndLoad(
   const recovery = !protectedPlay && !opts.live && !isHls(url) && opts.item && guard && opts.usenetRecovery && subAbort
     ? wireUsenetRecovery(host, vid, ownsPlay, opts.item, guard, opts.usenetRecovery, subAbort.signal, () => positioned ? undefined : start) : undefined;
   const replayId = item?.id, replayEpisode = item?.resumeId, replayType = item?.type;
+  const liveStation = opts.liveChannel && opts.live && item && isLiveType(item.type) && item.id === item.resumeId &&
+    !opts.subtitleEpisode && !opts.onNextEpisode && opts.startSeconds === undefined;
   controller = mountControls(host, vid, {
     title,
     replay: item && replayId && !channel && (replayType === "movie" || replayType === "series") ? {
@@ -799,9 +814,11 @@ async function mountAndLoad(
           (hls ? hls.media === vid && hls.url === url : vid.src === url && (!vid.currentSrc || vid.currentSrc === url))
           ? opts.liveProgramme?.(url, now) : undefined
       : undefined,
-    liveChannel: opts.liveChannel && opts.live && item && isLiveType(item.type) && item.id === item.resumeId &&
-      !opts.subtitleEpisode && !opts.onNextEpisode && opts.startSeconds === undefined
+    liveChannel: liveStation
       ? step => !dismissLower && episodeAdvance !== "requested" && ownsPlay() ? opts.liveChannel?.(step) : undefined
+      : undefined,
+    liveAlternatives: !protectedPlay && liveStation && opts.liveAlternatives
+      ? () => !dismissLower && episodeAdvance !== "requested" && ownsPlay() ? opts.liveAlternatives?.() ?? [] : []
       : undefined,
     onSelectSubtitle: selectSubtitle,
     onRemoveSubtitle: track => {
@@ -1209,13 +1226,14 @@ async function mountAndLoad(
       });
       instance.on(HlsCtor.Events.ERROR, (_evt: unknown, data: ErrorData) => {
         if (!data.fatal || hls !== instance || !ownsPlay()) return;
+        controller?.problemFailed?.();
         if (opts.badSourceAutoRetry?.() === false) {
-          if (guard) guard.choose();
+          if (guard) chooseAfterFailure(guard);
           else showError(host, "This stream could not be played. Try another source.");
           return;
         }
         if (guard && (!guard.language || !playedHeight || !guard.automatic())) {
-          guard.choose();
+          chooseAfterFailure(guard);
           return;
         }
         switch (data.type) {
@@ -1360,7 +1378,8 @@ function wireUsenetRecovery(host: HTMLElement, video: HTMLVideoElement, owns: ()
   const choose = () => {
     if (!current()) return;
     finished = true;
-    guard.choose(failed ? undefined : "stall");
+    if (failed) chooseAfterFailure(guard);
+    else guard.choose("stall");
   };
   const retry = async () => {
     if (paused || pending || !current() || video.ended) return;
@@ -1424,7 +1443,10 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
   const guard = sessionOptions.continuity;
   const choose = () => {
     if (!guard) return false;
-    if (sessionProgressAdmission() && guard.current()) guard.choose(reason === "stall" ? "stall" : undefined);
+    if (sessionProgressAdmission() && guard.current()) {
+      if (reason === "decode") chooseAfterFailure(guard);
+      else guard.choose(reason === "stall" ? "stall" : undefined);
+    }
     return true;
   };
   if (guard && (!sessionProgressAdmission() || !guard.current())) return false;

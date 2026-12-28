@@ -37,8 +37,12 @@ export interface LiveGuideChannel {
   /** A station can occur in several groups of the same installed playlist. */
   groups?: Map<string, { name: string; logo?: string; eventChannel: boolean }>;
   eventChannel?: boolean;
+  /** Conflicting names in one group cannot establish a unique backup. */
+  ambiguousStation?: boolean;
   noSchedule?: boolean;
 }
+
+export type LiveAlternative = { key: string; label: string; detail: string; primary: boolean; open(): boolean };
 
 /** A lookup presents only a label and a guarded route action. It never prepares a stream. */
 export interface LiveChannelLookup {
@@ -46,6 +50,7 @@ export interface LiveChannelLookup {
   /** The route alone is never authority to query a provider. */
   accepts?: (stationKey: string, transport: string) => boolean;
   allowsSharedSources?: boolean;
+  alternatives?: () => LiveAlternative[];
   confirmPlayback?: () => void;
   programme?: (source: string, now: number) => LiveGuideProgramme | null | undefined;
 }
@@ -237,6 +242,7 @@ export function channelsFrom(groups: GuideGroup[], existing: readonly LiveGuideC
       if (earlier) {
         for (const label of labels) {
           const prior = earlier.groups?.get(label);
+          if (prior && prior.name !== presentation.name) earlier.ambiguousStation = true;
           if (!prior) earlier.groups?.set(label, presentation);
           else if (eventChannel && !prior.eventChannel) earlier.groups?.set(label, { ...prior, eventChannel });
         }

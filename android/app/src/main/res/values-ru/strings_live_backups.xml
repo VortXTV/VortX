@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_backups">Резервные каналы</string>
+    <string name="live_backup_choose">Выберите основной канал</string>
+    <string name="live_backup_explain">Привяжите к нему другие каналы для этого профиля на этом устройстве. Вы сами решаете, когда переключаться.</string>
+    <string name="live_backup_edit">Резервные каналы для «%1$s»</string>
+    <string name="live_backup_hint">Привяжите каналы и сохраните изменения. Список появится в меню «Ещё» в плеере и при ошибке воспроизведения.</string>
+    <string name="live_backup_location">Плейлист %1$d · %2$s · Позиция %3$d</string>
+    <string name="live_backup_search">Найти канал или группу</string>
+    <string name="live_backup_link">Привязать</string>
+    <string name="live_backup_unlink">Отвязать</string>
+    <string name="live_backup_linked">Привязан</string>
+    <string name="live_backup_clear">Отвязать все</string>
+    <string name="live_backup_primary">Вернуться к основному</string>
+    <string name="live_backup_sources">Источники</string>
+    <string name="live_backup_live_only">Только прямой эфир. Передача не подтверждена и может отличаться. Выберите канал, чтобы увидеть его источники.</string>
+    <string name="live_backup_loading">Проверяем каналы…</string>
+    <string name="live_backup_missing">Нет других доступных каналов. Проверьте видимость каналов и включённые плейлисты.</string>
+    <string name="live_backup_error">Каналы недоступны. Откройте раздел «Резервные каналы» ещё раз.</string>
+    <string name="live_backup_close">Закрыть</string>
+</resources>

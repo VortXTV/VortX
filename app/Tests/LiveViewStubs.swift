@@ -8,13 +8,29 @@ extension Theme.Palette { static let hairline = Color.gray }
 
 struct CoreDescriptor {
     struct Manifest {
-        struct Catalog { let type: String; let id: String }
+        struct Catalog { let type: String; let id: String; var permitsHome = true }
         let name: String
         let catalogs: [Catalog]
+        var types: [String]?
+        var idPrefixes: [String]?
+        var resources: [CoreManifestResource]? = try? JSONDecoder().decode(
+            [CoreManifestResource].self, from: Data(#"["meta","stream"]"#.utf8))
     }
-    let manifest: Manifest
+    var manifest: Manifest
     let transportUrl: String
-    var providesMeta: Bool { true }
+    var providesMeta: Bool { (manifest.resources ?? []).contains { $0.name == "meta" } }
+    var providesStreams: Bool { (manifest.resources ?? []).contains { $0.name == "stream" } }
+}
+
+enum CatalogPrefsStore {
+    static func hidden() -> Set<String> { [] }
+}
+
+extension ProfileStore {
+    struct PickerPresentation { var pinChallenge: UUID? }
+    func pickerPresentation() -> PickerPresentation { .init() }
+    static func activeDisabledAddons() -> Set<String> { [] }
+    static func activeIsKids() -> Bool { false }
 }
 
 enum VortxNativeCoreFacade {

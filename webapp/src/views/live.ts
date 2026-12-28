@@ -8,6 +8,8 @@ import { acceptNewLocalViewer, activeProfileId, onProfilesChange } from "../lib/
 import { sessionOwner } from "../lib/vault";
 import { sourcePreferenceProfile } from "../lib/store";
 import { LiveLineup } from "../lib/liveLineup";
+import { LiveAlternatives, linearStation } from "../lib/liveAlternatives";
+import { AlternativeEditor } from "./liveAlternatives";
 import { LiveEditor } from "./liveEditor";
 import type { LivePlaylist } from "./liveEditor";
 import { readProviderText } from "../lib/responseBytes";
@@ -92,13 +94,16 @@ interface LivePage {
   bound: boolean;
   current(): boolean;
   sources: { addonBase: string; manifestId: string; category?: string; groupName?: string; label: string;
+    supports: (channel: LiveGuideChannel) => boolean;
     hasSchedule: (item: MetaItem) => boolean; cursor: ReturnType<typeof catalogPages> }[];
   reading: boolean;
   all: LiveGuideChannel[];
-  playlists: LivePlaylist[];
+  playlists: (LivePlaylist & { supports: (channel: LiveGuideChannel) => boolean })[];
+  alternatives?: LiveAlternatives;
+  switched?: { from: LiveGuideChannel; target: LiveGuideChannel };
   visibleKeys: Set<string>;
   filtering: boolean;
-  editor?: LiveEditor;
+  editor?: LiveEditor | AlternativeEditor;
 }
 let guideCurrent: LivePage | undefined;
 let visit = 0;
@@ -127,6 +132,8 @@ function memory(): LivePrefs {
 function projectLineup(page: LivePage): void {
   if (!page.current()) return;
   page.playlists = [];
+  page.alternatives = undefined;
+  page.switched = undefined;
   page.filtering = false;
   const account = sessionOwner().session?.account.id;
   const profile = page.bound && sourcePreferenceProfile(account);
@@ -148,7 +155,7 @@ function projectLineup(page: LivePage): void {
           /[\uD800-\uDFFF]/u.test(source.manifestId + source.addonBase)) continue;
       const lineup = new LiveLineup(localStorage, { ...profile, account }, source.addonBase, page.current, source.manifestId);
       if (!page.current()) return;
-      page.playlists.push({ label: source.label, channels: rows, lineup });
+      page.playlists.push({ label: source.label, channels: rows, lineup, supports: source.supports });
       if (!lineup.customised && !rows.some(row => (row.groups?.size ?? 0) > 1)) continue;
       const draft = lineup.draft(rows);
       draft.applyLabels();
@@ -178,6 +185,11 @@ function projectLineup(page: LivePage): void {
   if (browse.selected && !page.visibleKeys.has(browse.selected.channel.stationKey)) browse.selected = undefined;
   clearNumber();
   refreshNumbers();
+  if (profile && profile.id === memory().profileId && page.playlists.length && page.current()) {
+    const sources = new Map(page.playlists.map(p => [p.channels[0]?.addonBase, p]));
+    page.alternatives = new LiveAlternatives(localStorage, { ...profile, account },
+      () => page === guideCurrent && sameLineup(page), channels, sources, numbers.byKey);
+  }
 }
 
 function sameLineup(page: LivePage): boolean {
@@ -185,19 +197,21 @@ function sameLineup(page: LivePage): boolean {
 }
 
 function returnToLive(page: LivePage, changedElsewhere = false): void {
+  const backups = page.editor instanceof AlternativeEditor;
   page.editor = undefined;
   if (!page.current()) return retireListing();
   projectLineup(page);
   if (!page.current()) return retireListing();
   paint();
   paintMore(page);
-  document.querySelector<HTMLElement>('[data-action="live-organise"]')?.focus();
+  const opener = backups ? '[data-action="live-alternatives"]' : '[data-action="live-organise"]';
+  (document.querySelector<HTMLElement>(opener) ?? document.querySelector<HTMLElement>('#live-bar button'))?.focus();
   const note = document.getElementById("live-lineup-note");
   if (note && changedElsewhere) note.textContent = "Channel settings changed in another tab. The latest settings are shown.";
 }
 
 function checkLineup(page: LivePage): boolean {
-  if (sameLineup(page)) return true;
+  if (sameLineup(page) && (!(page.editor instanceof AlternativeEditor) || page.alternatives?.current())) return true;
   if (page === guideCurrent) returnToLive(page, true);
   return false;
 }
@@ -282,6 +296,8 @@ export async function loadLive(addons: Addon[]): Promise<void> {
   const root = document.getElementById("live-root");
   if (!refs.length || !root) return;
   const issued = ++visit;
+  const counts = new Map<string, number>();
+  for (const addon of addons) counts.set(addon.transportUrl, (counts.get(addon.transportUrl) ?? 0) + 1);
   const sources = refs.map(({ addon, def }, index) => {
     const { transportUrl, manifest } = addon;
     const manifestId = manifest.id;
@@ -293,6 +309,10 @@ export async function loadLive(addons: Addon[]): Promise<void> {
       groupName: name, label: "Source " + (index + 1) + (label ? " · " + label : ""),
       current: () => addon.transportUrl === transportUrl && addon.manifest === manifest && manifest.id === manifestId &&
         manifest.catalogs?.[position] === def && def.id === id && def.type === type && def.name === name,
+      // A backup switches to this exact installation. A metadata-only catalogue
+      // cannot authorise another installation to answer for the same channel ID.
+      supports: (channel: LiveGuideChannel) => counts.get(transportUrl) === 1 &&
+        supportsResource(addon, "meta", channel.type, channel.id) && supportsResource(addon, "stream", channel.type, channel.id),
       hasSchedule: (item: MetaItem) => supportsResource(addon, "meta", item.type, item.id),
       // Duplicate cards can contribute another group or withdraw the schedule.
       cursor: catalogPages({ addon: { ...addon }, def: { ...def } }, undefined, { retainDuplicate: () => true }),
@@ -317,19 +337,28 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
   const admitted = guideCurrent;
   if (!isLiveType(type) || !admitted || !admitted.bound || admitted.editor || !sameLineup(admitted)) return;
   const lineup = channels;
-  const visible = channels.filter(c => typeof c.type === "string" && isLiveType(c.type) && typeof c.id === "string" && c.id.trim() &&
-    (view !== "guide" || !favouritesOnly || memory().isFavourite(favouriteKey(c))));
   const route = parseRoute();
   if (route.name !== "detail") return;
+  if (admitted.switched?.target.stationKey !== route.station) admitted.switched = undefined;
+  const switched = admitted.switched, links = admitted.alternatives;
+  const visible = channels.filter(c => typeof c.type === "string" && isLiveType(c.type) && typeof c.id === "string" && c.id.trim() &&
+    (view !== "guide" || !favouritesOnly || switched?.target === c || memory().isFavourite(favouriteKey(c))));
   const index = visible.findIndex(c => c.type === type && c.id === id &&
     (route.station ? c.stationKey === route.station : c.legacyKey !== undefined));
   if (index < 0) return;
   const selectedKey = route.station;
+  const linear = linearStation(type);
+  const linkedRoute = !!selectedKey && linear;
+  // A storage notification may arrive after a second tab has linked this station.
+  // The same grant covers initial provider selection and every queued read.
+  const grant = linkedRoute && links?.editable ? links : undefined;
+  const currentListing = () => switched ? grant?.connected(switched.from, switched.target)
+    : grant ? grant.current() : sameLineup(admitted);
   let retired = false;
   const current = () => {
     const route = parseRoute();
     if (route.name !== "detail" || route.type !== type || route.id !== id || route.station !== selectedKey ||
-        guideCurrent !== admitted || admitted.editor || channels !== lineup || !sameLineup(admitted)) retired = true;
+        guideCurrent !== admitted || admitted.editor || channels !== lineup || !currentListing()) retired = true;
     return !retired;
   };
   if (!current()) return;
@@ -350,11 +379,29 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
     } };
   };
   const station = visible[index];
-  lookup.allowsSharedSources = station.legacyKey !== undefined;
+  // Loading a primary must never ask its backup for sources (or vice versa).
+  lookup.allowsSharedSources = !switched && station.legacyKey !== undefined && (!linkedRoute || !!grant && !grant.hasLink(station));
   lookup.accepts = (key, transport) => key === station.stationKey && transport === station.addonBase && current();
-  const linear = ["tv", "channel", "channels", "linear", "iptv", "live"].includes(type.toLowerCase());
   if (linear) {
     const live = memory(), viewer = live.profileId;
+    if (links && selectedKey === station.stationKey) lookup.alternatives = () => {
+      if (!current() || viewer !== live.profileId || viewer !== activeProfileId()) return [];
+      return links.targets(station).map(({ row, primary }) => {
+        const target = row.channel, schedule = schedules.get(target), now = Date.now();
+        const playing = !target.noSchedule && schedule?.state === "loaded" && schedule.attributed &&
+          schedule.failedAt === undefined && now >= schedule.at && now - schedule.at < SCHEDULE_FRESH_MS
+          ? restartProgramme(schedule.list, target.id, now) : undefined;
+        return { key: target.stationKey, label: target.name, primary,
+          detail: row.source + (playing ? " · Now " + playing.title : " · Programme unavailable"),
+          open() {
+            if (document.hidden || !current() || !links.connected(station, target)) return false;
+            retired = true;
+            admitted.switched = { from: station, target };
+            openChannel(target);
+            return true;
+          } };
+      });
+    };
     lookup.confirmPlayback = () => {
       if (current() && viewer === live.profileId && viewer === activeProfileId() && channels.includes(station))
         live.recordOpened(station.stationKey, station.legacyKey);
@@ -398,8 +445,10 @@ function wire(root: HTMLElement): void {
   const onKey = (event: KeyboardEvent) => { if (alive()) handleKey(event); else stop(); };
   const onInput = (event: Event) => {
     const input = event.target as HTMLInputElement;
-    if (owner?.editor && owner === guideCurrent && guideVisible() && input.id === "live-list-filter")
-      return owner.editor.search(input.value);
+    if (owner?.editor && owner === guideCurrent && guideVisible() && input.id === "live-list-filter") {
+      if (checkLineup(owner)) owner.editor.search(input.value);
+      return;
+    }
     if (input.id !== "live-filter" || !guideVisible() || owner !== guideCurrent) return;
     clearNumber();
     browse.query = input.value.slice(0, 100);
@@ -419,7 +468,13 @@ function wire(root: HTMLElement): void {
     if (owner?.editor || (event as CustomEvent).detail?.fromSync || memory().profileId !== activeProfileId()) checkViewer();
   };
   const onLineup = ({ key }: StorageEvent) => {
-    if (!alive() || !owner || owner !== guideCurrent || !owner.playlists.some(p => p.lineup.key === key)) return;
+    if (!alive() || !owner || owner !== guideCurrent) return;
+    if (key === owner.alternatives?.key) {
+      if (parseRoute().name !== "live") return retireListing();
+      if (!(owner.editor instanceof LiveEditor)) returnToLive(owner, true);
+      return;
+    }
+    if (!owner.playlists.some(p => p.lineup.key === key)) return;
     if (parseRoute().name === "live") checkLineup(owner);
     else retireListing();
   };
@@ -513,7 +568,9 @@ function paintBar(): void {
   bar.innerHTML = `
     ${tab("channels", "Channels")}${tab("guide", "TV guide")}
     ${playlists.some(p => p.lineup.editable) ? '<button class="chip" type="button" data-action="live-organise">Manage channels</button>' : ""}
-    <span class="muted small" role="status" id="live-lineup-note">${playlists.some(p => !p.lineup.editable)
+    ${guideCurrent?.alternatives?.editable && channels.length > 1
+      ? '<button class="chip" type="button" data-action="live-alternatives">Channel backups</button>' : ""}
+    <span class="muted small" role="status" id="live-lineup-note">${playlists.some(p => !p.lineup.editable) || guideCurrent?.alternatives?.editable === false
       ? "Some channel settings could not be read on this device." : ""}</span>
     ${previous ? `<a class="chip" href="${escapeHtml(detailHref(previous))}" data-action="live-open" data-key="${escapeHtml(keyOf(previous))}"
         aria-label="Previous channel, ${escapeHtml(previous.name)}">${icon("back")}Previous: ${escapeHtml(previous.name)}</a>` : ""}`;
@@ -541,7 +598,9 @@ async function moreChannels(action: HTMLElement): Promise<void> {
   const current = () => guideCurrent === page && wrap.isConnected && guideVisible();
   page.reading = true;
   const manage = document.querySelector<HTMLButtonElement>('[data-action="live-organise"]');
+  const backups = document.querySelector<HTMLButtonElement>('[data-action="live-alternatives"]');
   if (manage) manage.disabled = true;
+  if (backups) backups.disabled = true;
   wrap.setAttribute("aria-busy", "true");
   const original = action.textContent;
   action.textContent = "Loading channels…";
@@ -562,7 +621,7 @@ async function moreChannels(action: HTMLElement): Promise<void> {
       const next = channelsFrom([{ ...source, items }], page.all);
       if (next.length > count || next.some((station, i) => station.providerNumbers !== page.all[i]?.providerNumbers ||
           station.groups?.size !== page.all[i]?.groups?.size || station.eventChannel !== page.all[i].eventChannel ||
-          station.noSchedule !== page.all[i].noSchedule)) {
+          station.noSchedule !== page.all[i].noSchedule || station.ambiguousStation !== page.all[i].ambiguousStation)) {
         page.all = next.map((station, index) => {
           const existing = page.all[index];
           if (!existing || existing.stationKey !== station.stationKey) return station;
@@ -571,6 +630,7 @@ async function moreChannels(action: HTMLElement): Promise<void> {
           existing.groups = station.groups;
           existing.eventChannel = station.eventChannel;
           existing.noSchedule = station.noSchedule;
+          existing.ambiguousStation = station.ambiguousStation;
           if (station.noSchedule) {
             schedules.delete(existing);
             nextChange.delete(existing);
@@ -605,6 +665,7 @@ async function moreChannels(action: HTMLElement): Promise<void> {
   } finally {
     page.reading = false;
     if (manage) manage.disabled = false;
+    if (backups) backups.disabled = false;
     wrap.removeAttribute("aria-busy");
     if (action.isConnected) action.textContent = original;
     controls.forEach(control => control.removeAttribute("aria-disabled"));
@@ -1278,15 +1339,23 @@ function handleClick(event: MouseEvent): void {
   if (!node) return;
   const page = guideCurrent;
   if (page?.editor) {
-    if (page.editor.handle(node)) returnToLive(page);
+    const result = page.editor.handle(node);
+    if (result) returnToLive(page);
+    if (result === "saved" && page === guideCurrent && page.current()) {
+      const note = document.getElementById("live-lineup-note");
+      if (note) note.textContent = "Channel backups saved on this device.";
+    }
     return;
   }
   const live = memory();
   switch (node.dataset.action) {
+    case "live-alternatives":
     case "live-organise": {
       const body = document.getElementById("live-body");
       const options = page?.playlists.filter(playlist => playlist.lineup.editable);
       if (!page || page.reading || !options?.length || !body) return;
+      const backups = node.dataset.action === "live-alternatives" ? page.alternatives : undefined;
+      if (backups && !backups.current()) return returnToLive(page, true);
       clearNumber();
       forgetRows();
       bannerShown = "";
@@ -1294,7 +1363,7 @@ function handleClick(event: MouseEvent): void {
         const node = document.getElementById(id);
         if (node) node.innerHTML = "";
       }
-      page.editor = new LiveEditor(body, options);
+      page.editor = backups ? new AlternativeEditor(body, backups) : new LiveEditor(body, options);
       return;
     }
     case "live-size": {

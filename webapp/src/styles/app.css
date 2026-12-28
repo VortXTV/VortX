@@ -3637,6 +3637,75 @@ video::cue {
   #player .pl-info { bottom: 0.5rem; max-height: calc(100% - 1rem); }
 }
 
+/* A recording remains visible when the transport fades. Use a solid background on bright pictures. */
+.pl-problem-bar {
+  position: absolute;
+  top: max(4rem, 6vh);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  display: flex;
+  width: max-content;
+  max-width: calc(100% - 1rem);
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: .35rem;
+  padding: .35rem .55rem;
+  border: 1px solid #536276;
+  border-radius: 1rem;
+  background: #10141b;
+  color: #fff;
+  font-size: .86rem;
+  font-variant-numeric: tabular-nums;
+  cursor: auto;
+}
+.pl-problem-bar button {
+  background: #303844;
+  border-radius: var(--radius-chip);
+  color: #fff;
+  min-height: 44px;
+  padding: .4rem .65rem;
+}
+.pl-problem-bar button:disabled { color: #c4cedd; }
+.pl-problem-bar [role="status"]:empty { display: none; }
+.pl-problem-bar button:focus-visible, .pl-problem pre:focus-visible { outline: 3px solid #fff; outline-offset: 1px; }
+#player .pl-problem {
+  right: 50%;
+  bottom: 50%;
+  transform: translate(50%, 50%);
+  width: min(34rem, calc(100% - 1.5rem));
+  max-height: calc(100% - 1.5rem);
+  gap: .65rem;
+  padding: 1rem;
+  line-height: 1.45;
+  cursor: auto;
+}
+.pl-problem p { margin: 0; color: #d7e0ed; }
+.pl-problem > div { display: flex; gap: .5rem; flex-wrap: wrap; justify-content: flex-end; }
+.pl-problem pre {
+  margin: 0;
+  min-height: 4rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: .65rem;
+  background: #080b11;
+  border-radius: .5rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  font-size: .92rem;
+  font-variant-numeric: tabular-nums;
+  -webkit-user-select: text;
+  user-select: text;
+}
+#player [data-problem-start], #player [data-problem-mark]:enabled { background: #c4f6e9; color: #10232a; }
+.tv #player .pl-problem { max-height: 86vh; }
+@media (max-height: 430px) {
+  #player .pl-problem { padding: .6rem; gap: .4rem; }
+  .pl-problem-bar { top: .4rem; max-width: calc(100% - 10rem); }
+}
+
 /* ---- Desktop native player transport (mpv draws the video; this row carries the controls) ---- */
 
 .native-transport {

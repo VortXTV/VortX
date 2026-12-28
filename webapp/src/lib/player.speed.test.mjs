@@ -1070,3 +1070,86 @@ test("mirrored bracket keys and non-Latin H keep their physical positions", asyn
   document.body.dispatchEvent(new FakeEvent("keyup", { key: "р", code: "", bubbles: true }));
   assert.equal(video.playbackRate, 1);
 });
+
+test("Live alternatives use the active player menu, reject stale actions and stay out of catch-up and VOD", async t => {
+  const ui = await fixture(t);
+  const item = { type: "tv", id: "news", resumeId: "news", name: "News" };
+  let opened = 0, allowed = true;
+  const liveAlternatives = () => allowed ? [{ key: "station.abc", label: "News <img>", detail: "Source 2 · Programme unavailable",
+    primary: false, open: () => { opened++; return true; } }] : [];
+  const options = { live: true, liveChannel: () => undefined, liveAlternatives, item };
+  const video = await ui.play("news", 60, options);
+  video.dispatchEvent(new FakeEvent("playing"));
+  const target = '[data-action="player-live-alternative"]';
+  const opener = ui.find("#pl-live-alternatives");
+  assert.ok(opener && !opener.hidden);
+  opener.click();
+  const backup = ui.find(target);
+  assert.ok(backup && document.activeElement === backup);
+  assert.match(backup.textContent, /Backup.*News <img>.*Source 2/s);
+  assert.equal(backup.querySelector("img"), null);
+  assert.equal(opened, 0);
+  assert.equal(ui.player.dismissPlayerSurface(), true);
+  assert.equal(document.activeElement === opener, true);
+  backup.click();
+  assert.equal(opened, 0, "closed menu cannot navigate");
+  document.documentElement.classList.add("tv");
+  const remote = ui.open().querySelector(target);
+  remote.focus();
+  remote.dispatchEvent(keydown("Enter", { repeat: true }));
+  assert.equal(opened, 0);
+  remote.dispatchEvent(keydown("Enter"));
+  assert.equal(opened, 1);
+  allowed = false;
+  remote.click();
+  assert.equal(opened, 1);
+  assert.equal(ui.find(target), null);
+  ui.closeMenu();
+  allowed = true;
+  await ui.play("catchup", 60, { ...options, item: { ...item, resumeId: "past" } });
+  assert.equal(ui.open().querySelector(target), null);
+  remote.click();
+  assert.equal(opened, 1);
+  await ui.play("vod", 60, { liveAlternatives });
+  assert.equal(ui.open().querySelector(target), null);
+});
+
+for (const native of [true, false]) test("Live alternatives keep " + (native ? "native HLS" : "HLS.js") +
+  " failure and the TV remote on explicit choices", async t => {
+  const ui = await fixture(t, undefined, native);
+  const old = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { userAgent: native ? "iPhone Safari" : "Chrome" } });
+  t.after(() => {
+    if (old) Object.defineProperty(globalThis, "navigator", old);
+    else delete globalThis.navigator;
+    delete globalThis.TestAnimationHls;
+  });
+  let fatal, opens = 0, failed = 0;
+  if (!native) globalThis.TestAnimationHls = class {
+    static isSupported() { return true; }
+    static Events = { MEDIA_ATTACHED: "attached", AUDIO_TRACKS_UPDATED: "audio", ERROR: "error" };
+    on(event, fn) { if (event === "error") fatal = fn; }
+    loadSource(url) { this.url = url; }
+    attachMedia(video) { this.media = video; video.src = "blob:https://media.invalid/test"; }
+    destroy() {}
+  };
+  document.documentElement.classList.add("tv");
+  const options = { item: { type: "tv", id: "relay", name: "Relay", resumeId: "relay" },
+    live: true, liveChannel: () => undefined, badSourceAutoRetry: () => false,
+    continuity: { current: () => true, choose: () => failed++, minimumHeight: null, automatic: () => false },
+    liveAlternatives: () => [{ key: "station.main", primary: true, label: "Main", detail: "Source 1", open: () => { opens++; return true; } }] };
+  await ui.player.play("https://media.invalid/relay.m3u8", "Relay", options);
+  const opener = ui.find("#pl-live-alternatives");
+  assert.ok(opener && !opener.hidden);
+  opener.focus();
+  opener.dispatchEvent(keydown("Select", { repeat: true }));
+  assert.equal(ui.find("#pl-menu-settings").hidden, true);
+  opener.dispatchEvent(keydown("Select"));
+  assert.match(document.activeElement.textContent, /Return to primary/);
+  assert.equal(ui.player.dismissPlayerSurface(), true);
+  assert.equal(document.activeElement === opener, true);
+  if (native) ui.video().dispatchEvent(new FakeEvent("error"));
+  else fatal("error", { fatal: true });
+  assert.equal(failed, 1);
+  assert.equal(opens, 0, "recovery never switches to the primary automatically");
+});

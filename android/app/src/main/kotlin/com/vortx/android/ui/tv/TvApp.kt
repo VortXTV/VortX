@@ -1,7 +1,10 @@
 package com.vortx.android.ui.tv
 
+import com.vortx.android.ui.components.liveBackupAccess
+import com.vortx.android.ui.components.rememberLiveBackupMenu
 import com.vortx.android.iptv.LiveViewModel
 import com.vortx.android.iptv.LiveChannelVisit
+import com.vortx.android.iptv.LiveTVPreferences
 import com.vortx.android.ui.components.playerChannelSteps
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
@@ -361,7 +364,8 @@ fun TvApp(
             if (!vm.admitsChannel(selected, item)) return
             val previous = detailGeneration
             openDetail(item)
-            if (detailGeneration != previous) liveVisit = selected.forRoute(detailGeneration)
+            if (detailGeneration != previous) liveVisit = selected.forLiveRoute(detailGeneration,
+                LiveTVPreferences.shared(queueApplicationContext), liveBackupAccess(selected.owner, profileStore))
         }
         fun openLibraryPlay(item: MetaItem, randomPlay: Boolean = false, providerGesture: (() -> Boolean)? = null) {
             if (fileRecoveryPausedNow()) return
@@ -680,6 +684,16 @@ fun TvApp(
             }
         }
 
+        val backups = rememberLiveBackupMenu(liveVisit, detail, playable, profileStore,
+            onRoute = { detailGeneration == it && shellDestination == TvDestination.LIVE && showingPlaybackQueueFor == null &&
+                !fileRecoveryPausedNow() },
+        ) { selected ->
+            if (playing != null || detailGeneration != selected.generation || fileRecoveryPausedNow() ||
+                !selected.vm.admitsChannel(selected, selected.item)) return@rememberLiveBackupMenu
+            val previous = detailGeneration
+            openDetail(selected.item)
+            if (detailGeneration != previous) liveVisit = selected.forRoute(detailGeneration)
+        }
         if (playable != null) {
             playerVm?.let { com.vortx.android.ui.components.MovieFileDialog(it.movieFiles) }
             // The player is a separate early-return branch, so it must enter the TV Material scope here
@@ -851,6 +865,8 @@ fun TvApp(
                     onRoute = { detailGeneration == it && shellDestination == TvDestination.LIVE && !fileRecoveryPausedNow() },
                     ownsMount = { ownsReplacement() && !retryingSource && !manualSourcePick && !advancingEpisode &&
                         episodeHandoffRequest == null && showingPlaybackQueueFor == null },
+                    liveBackups = backups?.takeIf { !retryingSource && !manualSourcePick && !advancingEpisode &&
+                        episodeHandoffRequest == null && ownsReplacement() },
                     open = { vm, item -> openLiveItem(vm, item, null) },
                 ),
                 queueCount = visibleQueueState?.entries?.size ?: 0,
@@ -1063,6 +1079,10 @@ fun TvApp(
                 ) {
                     ManualSourcePickOverlay(
                         sources = playerVm.manualSourceOptions(),
+                        liveBackups = backups?.takeIf { ownsReplacement() && retryPlayback !is Playback.Resolving },
+                        tv = true,
+                        backupCurrent = { manualSourcePick && ownsReplacement() &&
+                            playerVm.playback.value !is Playback.Resolving && playerVm.playback.value !is Playback.Ready },
                         resolving = retryPlayback is Playback.Resolving,
                         onPick = {
                             if (ownsReplacement()) {
@@ -1173,6 +1193,7 @@ fun TvApp(
                         if (pendingUpNextStart === start) pendingUpNextStart = null
                     }
                     TvDetailScreen(
+                        liveBackups = backups,
                         viewModel = detailVm,
                         partyRoom = partyRoom,
                         title = current.name,

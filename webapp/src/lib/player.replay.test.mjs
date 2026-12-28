@@ -23,12 +23,20 @@ async function fixture(t, kids = false) {
   const dom = createFakeDom({ Base: HTMLElement, createElement: tag => {
     if (tag === "track") return Object.assign(new dom.FakeElement("track"), { track: { ...track(""), cues: null } });
     if (tag === "video") return Object.assign(new dom.FakeElement("video"), {
+      attachTrack(element, before) {
+        if (!element.track) return;
+        Object.assign(element.track, { language: element.srclang ?? "", kind: element.kind, label: element.label });
+        const at = this.textTracks.indexOf(before?.track);
+        this.textTracks.splice(at < 0 ? this.textTracks.length : at, 0, element.track);
+      },
       appendChild(element) {
-        if (element.track) {
-          Object.assign(element.track, { language: element.srclang ?? "", kind: element.kind, label: element.label });
-          this.textTracks.push(element.track);
-        }
+        this.attachTrack(element);
         return dom.FakeElement.prototype.appendChild.call(this, element);
+      },
+      insertBefore(element, reference) {
+        if (!reference) return this.appendChild(element);
+        this.attachTrack(element, reference);
+        return dom.FakeElement.prototype.insertBefore.call(this, element, reference);
       },
       currentTime: 0, duration: 1800, videoWidth: 1280, videoHeight: 720, readyState: 4, seeking: false,
       seekable: { length: 1, start: () => 0, end: () => 1800 }, buffered: { length: 0 },

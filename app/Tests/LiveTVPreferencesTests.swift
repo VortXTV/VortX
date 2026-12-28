@@ -14,9 +14,14 @@ enum VortXEdgeAuth { static func sign(_ request: inout URLRequest) {} }
 @MainActor
 private final class MemoryStorage: LiveTVStorage {
     var values: [String: Data] = [:]
+    var wrongType: String?
     var reads = 0
     func data(forKey key: String) -> Data? { reads += 1; return values[key] }
-    func setData(_ data: Data?, forKey key: String) { values[key] = data }
+    func containsValue(forKey key: String) -> Bool { values[key] != nil || wrongType == key }
+    func setData(_ data: Data?, forKey key: String) {
+        if wrongType == key { wrongType = nil }
+        values[key] = data
+    }
 }
 
 @main
@@ -27,6 +32,7 @@ enum LiveTVPreferencesTests {
         numbers()
         stationNumbers()
         channelLayout()
+        alternativeChannels()
         reminders()
         eventReminders()
         await fetchedReminders()
@@ -92,6 +98,95 @@ enum LiveTVPreferencesTests {
         let channels = [channel("1", "One"), channel("2", "Two"), channel("3", "Three")]
         check("saved keys resolve to channels in the saved order, skipping ones no longer listed",
               LiveTVLibraryPolicy.channels(for: ["tv|3", "tv|gone", "tv|1"], in: channels).map(\.name) == ["Three", "One"])
+    }
+
+    static func alternativeChannels() {
+        let storage = MemoryStorage()
+        let viewer = UUID()
+        let live = LiveTVPreferences(storage: storage, profileID: viewer.uuidString)
+        let provider = "https://source.invalid/secret-credential/manifest.json"
+        let primary = LiveGuideChannel(id: "private-id", type: "tv", name: "Private name", logo: nil, addonBase: provider)
+        let backup = channel("private-id", "Private name")
+        let other = channel("other", "Private name")
+        func scope(_ owner: String, _ base: String = "") -> LiveChannelLayout.Scope {
+            .init(binding: live.binding, viewer: viewer, owner: owner, playlist: LiveGuideChannel.digest(base.isEmpty ? provider : base))
+        }
+        let slot = scope("owner-A")
+        let ids = [backup.key, other.key]
+        let existingRevision = live.layoutRevision
+        let reads = storage.reads
+        check("retired sessions cannot inspect alternative stations",
+              live.alternatives(for: primary, scope: slot, current: { false }) == nil && storage.reads == reads)
+        check("opening and cancelling an editor writes nothing",
+              live.alternatives(for: primary, scope: slot, current: { true }) == .absent && storage.values.isEmpty)
+        check("reject self, duplicates, malformed IDs and a misbound playlist",
+              [[primary.key], [backup.key, backup.key], ["station." + String(repeating: "z", count: 64)], [provider]]
+                .allSatisfy { !live.saveAlternatives($0, replacing: .absent, for: primary, scope: slot, current: { true }) } &&
+              !live.saveAlternatives(ids, replacing: .absent, for: primary, scope: scope("owner-A", "different"), current: { true }) &&
+              storage.values.isEmpty)
+        check("losing ownership during the read prevents an alternative edit",
+              !live.saveAlternatives(ids, replacing: .absent, for: primary, scope: slot,
+                                      current: { storage.reads == reads + 1 }) && storage.values.isEmpty)
+        check("only explicit station keys survive reopening, with no layout writes",
+              live.saveAlternatives(ids, replacing: .absent, for: primary, scope: slot, current: { true }) &&
+              live.layoutRevision == existingRevision && storage.values.count == 1 &&
+              live.layout(for: slot, current: { true }) == LiveChannelLayout())
+        let reopened = LiveTVPreferences(storage: storage, profileID: viewer.uuidString)
+        let fresh = LiveChannelLayout.Scope(binding: reopened.binding, viewer: viewer, owner: "owner-A",
+                                            playlist: LiveGuideChannel.digest(provider))
+        check("alternative order persists locally with no alias, raw name, account or credential",
+              reopened.alternatives(for: primary, scope: fresh, current: { true }) == .linked(ids) &&
+              storage.values.allSatisfy { key, bytes in
+                  let text = key + String(decoding: bytes, as: UTF8.self)
+                  return LiveTVPreferences.profileKeyPrefixes.contains(where: key.hasPrefix) &&
+                      !["private-id", "Private name", "https", "secret-credential", "owner-A"].contains(where: text.contains)
+              })
+        check("same-profile accounts, station and playlist boundaries never alias",
+              live.alternatives(for: primary, scope: scope("owner-B"), current: { true }) == .absent &&
+              live.alternatives(for: primary, scope: scope("owner-A", "other"), current: { true }) == nil &&
+              live.alternatives(for: backup, scope: scope("owner-A", backup.addonBase), current: { true }) == .absent)
+        check("a stale editor cannot overwrite a new choice",
+              !live.saveAlternatives([], replacing: .absent, for: primary, scope: slot, current: { true }) &&
+              live.alternatives(for: primary, scope: slot, current: { true }) == .linked(ids))
+        guard let key = storage.values.keys.first else {
+            check("a linked primary has a storage slot", false)
+            return
+        }
+        for (label, bytes) in [
+            ("invalid data", Data("unreadable".utf8)),
+            ("oversized", Data(repeating: 0, count: 900_001)),
+            ("empty list", Data("[]".utf8)),
+            ("invalid station", Data(#"["invalid"]"#.utf8)),
+            ("self", try! JSONEncoder().encode([primary.key])),
+            ("duplicate", try! JSONEncoder().encode([backup.key, backup.key]))
+        ] {
+            storage.values[key] = bytes
+            check("damaged links keep the provider restriction and require explicit repair (\(label))",
+                  live.alternatives(for: primary, scope: slot, current: { true }) == .damaged &&
+                  !live.saveAlternatives([], replacing: .absent, for: primary, scope: slot, current: { true }) &&
+                  storage.values[key] == bytes &&
+                  live.saveAlternatives(ids, replacing: .damaged, for: primary, scope: slot, current: { true }) &&
+                  live.alternatives(for: primary, scope: slot, current: { true }) == .linked(ids))
+        }
+        storage.values[key] = nil
+        storage.wrongType = key
+        let beforeClear = live.alternativeRevision
+        check("non-Data links remain distinct from an absent key until the editor explicitly clears them",
+              live.alternatives(for: primary, scope: slot, current: { true }) == .damaged &&
+              live.saveAlternatives([], replacing: .damaged, for: primary, scope: slot, current: { true }) &&
+              live.alternativeRevision != beforeClear && storage.wrongType == nil &&
+              live.alternatives(for: primary, scope: slot, current: { true }) == .absent)
+        check("a stale repair cannot overwrite a relinked station",
+              live.saveAlternatives(ids, replacing: .absent, for: primary, scope: slot, current: { true }) &&
+              !live.saveAlternatives([], replacing: .damaged, for: primary, scope: slot, current: { true }))
+        live.bind(profileID: UUID().uuidString)
+        live.bind(profileID: viewer.uuidString)
+        check("a profile round trip revokes open alternative actions",
+              live.alternatives(for: primary, scope: slot, current: { true }) == nil &&
+              !live.saveAlternatives([], replacing: .linked(ids), for: primary, scope: slot, current: { true }))
+        check("unlinking the last channel removes only the alternative record",
+              reopened.saveAlternatives([], replacing: .linked(ids), for: primary, scope: fresh, current: { true }) &&
+              storage.values.isEmpty)
     }
 
     static func channelLayout() {

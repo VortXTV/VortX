@@ -1,6 +1,11 @@
 package com.vortx.android.ui
 
+import com.vortx.android.ui.components.liveBackupAccess
+import com.vortx.android.ui.components.rememberLiveBackupMenu
+import com.vortx.android.iptv.LiveBackupMenu
+import com.vortx.android.ui.components.LiveBackupButton
 import com.vortx.android.iptv.LiveChannelVisit
+import com.vortx.android.iptv.LiveTVPreferences
 import com.vortx.android.ui.components.playerChannelSteps
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -401,6 +406,8 @@ fun VortXApp(
             val visibleTabs = Tab.entries.filter { it.slot in visibleSlots }
         // WHY audit R02: save only the stable route strings, then rehydrate through the deep-link target hook.
         var savedDetailId by rememberSaveable { mutableStateOf<String?>(null) }
+        // A playlist-specific visit must not restore its station ID as an unrestricted title.
+        var backupDetail by remember(activeProfile) { mutableStateOf<MetaItem?>(null) }
         var savedDetailType by rememberSaveable { mutableStateOf<String?>(null) }
         var savedDetailEpisodeSeason by rememberSaveable { mutableStateOf<Int?>(null) }
         var savedDetailEpisodeNumber by rememberSaveable { mutableStateOf<Int?>(null) }
@@ -423,7 +430,9 @@ fun VortXApp(
                 null
             }
         }
-        val detail = remember(savedDetailId, savedDetailType, savedDetailPreferredEpisode, liveDetailEpisode, liveDetailAdmission) {
+        val detail = remember(savedDetailId, savedDetailType, savedDetailPreferredEpisode, liveDetailEpisode,
+            liveDetailAdmission, backupDetail) {
+            backupDetail?.let { return@remember it }
             val peer = liveDetailAdmission?.peerTarget
             val restoredType = peer?.type ?: MediaType.entries.firstOrNull { it.id == savedDetailType }
             val routeId = peer?.id ?: savedDetailId
@@ -465,6 +474,7 @@ fun VortXApp(
             pendingQueueAutomatic = false
             showPlaybackQueue = false
             savedPlaylistOwner = null
+            backupDetail = null
             liveDetailAdmission = item?.continueWatchingAdmission
             // A stopped peer row must be selected again after recreation. A plain restored title
             // would lose both its viewer check and the exact episode requirement.
@@ -606,8 +616,16 @@ fun VortXApp(
             val selected = vm.channelVisit(item, detailGeneration, stationKey) ?: return
             if (!vm.admitsChannel(selected, item)) return
             val previous = detailGeneration
-            onItem(item)
-            if (detailGeneration != previous) liveVisit = selected.forRoute(detailGeneration)
+            val target = selected.forLiveRoute(previous + 1, LiveTVPreferences.shared(appContext),
+                liveBackupAccess(selected.owner, profileStore))
+            if (target.station.exclusive && target.selectionFor(target.generation, item) != null) {
+                // Clear the saveable title before entering a playlist-specific visit. An activity
+                // recreation cannot safely resolve the bare station ID against the whole registry.
+                if (!openDetail(null)) return
+                backupDetail = target.item
+                detailGeneration++
+            } else onItem(item)
+            if (detailGeneration != previous) liveVisit = target
         }
         val onRandomLibraryPlay: (MetaItem, () -> Boolean) -> Unit = randomPlay@{ item, gesture ->
             if (fileRecoveryPausedNow()) return@randomPlay
@@ -1101,6 +1119,18 @@ fun VortXApp(
             }
         }
 
+        val backups = rememberLiveBackupMenu(liveVisit, detail, playable, profileStore,
+            onRoute = { detailGeneration == it && tab == Tab.LIVE && !hiddenTabs.hideLive && !showPlaybackQueue &&
+                !fileRecoveryPausedNow() },
+        ) { selected ->
+            if (playing != null || detailGeneration != selected.generation || fileRecoveryPausedNow() ||
+                !selected.vm.admitsChannel(selected, selected.item)) return@rememberLiveBackupMenu
+            if (openDetail(null)) {
+                backupDetail = selected.item
+                detailGeneration++
+                liveVisit = selected.forRoute(detailGeneration)
+            }
+        }
         if (playable != null) {
             if (playable.privateSession != null) {
                 PrivatePlayer(playable, playingEngineOverride, isTvPlayer = false) {
@@ -1345,6 +1375,8 @@ fun VortXApp(
                         onRoute = { detailGeneration == it && tab == Tab.LIVE && !hiddenTabs.hideLive && !fileRecoveryPausedNow() },
                         ownsMount = { ownsReplacement() && !retryingSource && !manualSourcePick && upNext == null &&
                             episodeHandoffRequest == null && !showPlaybackQueue },
+                        liveBackups = backups?.takeIf { !retryingSource && !manualSourcePick && upNext == null &&
+                            episodeHandoffRequest == null && ownsReplacement() },
                         open = { vm, item -> openLiveItem(vm, item, null) },
                     ),
                     onShowQueue = queueOwner?.let { owner -> { if (queueOwnerIsSelected(owner)) showPlaybackQueue = true } },
@@ -1709,6 +1741,10 @@ fun VortXApp(
                     if (manualSourcePick) {
                         ManualSourcePickOverlay(
                             sources = advanceVm.manualSourceOptions(),
+                            liveBackups = backups?.takeIf { ownsReplacement() && retryPlayback !is Playback.Resolving },
+                            tv = false,
+                            backupCurrent = { manualSourcePick && ownsReplacement() &&
+                                advanceVm.playback.value !is Playback.Resolving && advanceVm.playback.value !is Playback.Ready },
                             resolving = retryPlayback is Playback.Resolving,
                             onPick = {
                                 if (ownsReplacement()) {
@@ -2277,7 +2313,7 @@ fun VortXApp(
                 val quickWatchForDetail = quickWatchIdentity?.takeIf { it.matches(current.type, current.id, detailGeneration) }
                 val randomDetailGeneration = detailGeneration
                 val randomDetailRouteIsCurrent: () -> Boolean = {
-                    savedDetailType == current.type.id && savedDetailId == current.id &&
+                    (backupDetail === current || (savedDetailType == current.type.id && savedDetailId == current.id)) &&
                         detailGeneration == randomDetailGeneration
                 }
                 // This closure deliberately captures the immutable request, not a recomposition's
@@ -2310,6 +2346,7 @@ fun VortXApp(
                     openDetail(null)
                 }
                 DetailScreen(
+                    liveBackups = backups,
                     viewModel = detailVm,
                     partyRoom = partyRoom,
                     onPartyTitle = { target ->
@@ -3014,6 +3051,9 @@ private fun RetryingSourceOverlay() {
 @Composable
 internal fun ManualSourcePickOverlay(
     sources: List<StreamSource>,
+    liveBackups: LiveBackupMenu? = null,
+    tv: Boolean = false,
+    backupCurrent: () -> Boolean = { false },
     resolving: Boolean,
     onPick: (StreamSource) -> Unit,
     onRefind: () -> Unit,
@@ -3054,6 +3094,7 @@ internal fun ManualSourcePickOverlay(
                 color = Color.White.copy(alpha = 0.75f),
                 fontSize = 13.sp,
             )
+            LiveBackupButton(liveBackups, tv, canSwitch = { !resolving && backupCurrent() }, exit = onClose)
             if (sources.isEmpty()) {
                 Text(
                     text = "No sources are loaded for this title. Go back to browse the full list.",
@@ -3063,7 +3104,7 @@ internal fun ManualSourcePickOverlay(
                 )
             } else {
                 LazyColumn(
-                    modifier = Modifier.heightIn(max = 320.dp),
+                    modifier = Modifier.weight(1f, fill = false).heightIn(max = 320.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     items(sources, key = { it.id }) { source ->

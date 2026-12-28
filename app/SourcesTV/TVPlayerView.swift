@@ -1029,6 +1029,7 @@ struct TVPlayerView: View {
     // Current episode (changes when switching via Next/Prev/Episodes or auto-advance). Seeded from
     // the passed url/title/meta in onAppear so the first load is unchanged.
     @State private var delayedLiveMount: LiveProgrammePlayback.Mount?
+    @State private var liveAlternativePicker: LiveAlternativePicker?
     @State private var liveSeekPending = false
     @State private var curURL: URL?
     @State private var curHeaders: [String: String]?   // the playing stream's required HTTP headers
@@ -1247,6 +1248,8 @@ struct TVPlayerView: View {
     /// Drops the remote press tvOS also makes of a pad's Menu or Options press, so that press acts once.
     @State private var controllerEcho = PlayerControllerRemoteEchoGate()
     @State private var playbackInfoSample: PlaybackInfoSample?
+    @State private var problemRecorder = PlaybackProblemSession()
+    @State private var showPlaybackProblem = false
     @Environment(\.accessibilityReduceTransparency) private var infoReduceTransparency
     @State private var showStreamQR = false             // QR overlay sharing the playing link to a phone
     @State private var showWatchParty = false
@@ -1289,7 +1292,7 @@ struct TVPlayerView: View {
 
     /// Which on-screen control is currently highlighted (driven by remote left/right, not SwiftUI focus).
     private enum Control: String, Hashable { case close, watchParty, partyChat, timeLabel, scrub, restart, back, play, fwd, audio, subs, aspect, playback, prev, next, episodes, chapters, sources, quality, settings, skipEdit, sleep }
-    private enum PanelKind: String { case audio, audioSettings, subtitles, subtitleSettings, subtitleImport, secondarySubtitles, subtitleLanguage, aspect, playback, episodes, chapters, sources, sourceAudio, quality, playerSettings, engine, sleep, skipEditor, queue, queueItem, customizeControls, editControl, replay }
+    private enum PanelKind: String { case audio, audioSettings, subtitles, subtitleSettings, subtitleImport, secondarySubtitles, subtitleLanguage, aspect, playback, episodes, chapters, sources, sourceAudio, quality, playerSettings, engine, sleep, skipEditor, queue, queueItem, customizeControls, editControl, replay, liveAlternatives }
     @AppStorage(PlayerActionLayout.key) private var playerActionLayout = PlayerActionLayout()
     @State private var editingControl: PlayerBarAction = .subs
     @State private var queueSelectedEntryID: UUID?
@@ -1378,11 +1381,11 @@ struct TVPlayerView: View {
             // competitor and every press falls through to here. Swipes come via the pan recognizer.
             // The room panel uses real SwiftUI focus. Removing the catcher retires its held-remote
             // repeats and callbacks instead of leaving its exclusive UIKit focus lock above the panel.
-            if !showWatchParty {
+            if !showWatchParty && !showPlaybackProblem {
             RemoteCatcher(
                 onPress: { handleRemotePress($0) },
                 onKeyboardAction: handlePlayerKeyboardAction,
-                onSwipe: { if !showWatchParty { noteInteraction(); if !stillWatching && !showStreamQR && !loadFailed { showControls() } } },
+                onSwipe: { if !showWatchParty && !showPlaybackProblem { noteInteraction(); if !stillWatching && !showStreamQR && !loadFailed { showControls() } } },
                 accessibilityItems: remoteAccessibilityItems,
                 accessibilityFocusedID: remoteAccessibilityFocusedID,
                 accessibilityAnnouncement: remoteAccessibilityAnnouncement,
@@ -1750,6 +1753,9 @@ struct TVPlayerView: View {
 
     var body: some View {
         playerSceneWithSessionObservers
+        .allowsHitTesting(!showPlaybackProblem)
+        .accessibilityHidden(showPlaybackProblem)
+        .overlay { playbackProblemHost }
         .movieFileDialog(movieFiles)
         .sheet(item: $infuseCaptionRequest) { InfuseCaptionPicker(request: $0).vortxDialogSurface() }
         // The timing notice and the ear bar: over the top of the picture, outside every panel. The notice is
@@ -1798,6 +1804,9 @@ struct TVPlayerView: View {
         }
         // The options panel and the failure screen list sources, so they follow every engine change.
         .onChange(of: showOptions || loadFailed) { _, listsSources in engineChanges.followAll(listsSources) }
+        .onChange(of: liveAlternativeExpired) { _, expired in
+            if expired { closePanel() }
+        }
         .onChange(of: browserExpired) { _, invalid in
             guard invalid else { return }
             if !showOptions || panelKind != .episodes || loadFailed { playerBrowser = nil }
@@ -3569,7 +3578,7 @@ struct TVPlayerView: View {
     // MARK: - Remote handling (all input arrives here from the UIKit catcher)
 
     private func handlePlayerKeyboardAction(_ action: PlayerKeyboardAction, isRepeat: Bool) -> Bool {
-        guard !leftPlayback, !showWatchParty else { return false }
+        guard !leftPlayback, !showWatchParty, !showPlaybackProblem else { return false }
         if action == .back {
             if !isRepeat { handlePress(.menu) }
             return true
@@ -3666,7 +3675,7 @@ struct TVPlayerView: View {
     /// Apple TV: the focus engine sends them as remote presses. Everything else runs a command the player already
     /// has, with the same checks as the keyboard and the remote.
     private func handleControllerAction(_ event: ControllerInputEvent) {
-        guard !leftPlayback, !showWatchParty else { return }
+        guard !leftPlayback, !showWatchParty, !showPlaybackProblem else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard controllerEcho.admitsPadAction(event.button, now: now) else { return }
         noteInteraction()   // any controller press is presence, like a remote press
@@ -3732,7 +3741,7 @@ struct TVPlayerView: View {
     }
 
     private func handlePress(_ type: UIPress.PressType) {
-        guard !showWatchParty else { return } // reject a queued catcher callback before dismantle
+        guard !showWatchParty, !showPlaybackProblem else { return } // reject a queued catcher callback before dismantle
         noteInteraction()   // any remote press is presence: re-arm the "Still watching?" idle guard
         if stillWatching {
             switch type {
@@ -3749,6 +3758,7 @@ struct TVPlayerView: View {
             if type == .menu || type == .select || type == .playPause { showStreamQR = false }
             return
         }
+        if handlePlaybackProblemPress(type) { return }
         if refinding {
             // A re-find is settling fresh sources: only Back cancels it (returns to the details page).
             if type == .menu { refindTask?.cancel(); refinding = false; saveProgress(at: currentTime); leavePlayback() }
@@ -3788,6 +3798,7 @@ struct TVPlayerView: View {
             switch type {
             case .menu:
                 switch panelKind {                       // Back from a settings sub-panel returns to its list
+                case .liveAlternatives: closeLiveAlternatives()
                 case .audioSettings:    openPanel(.audio)
                 case .subtitleSettings: openPanel(.subtitles)
                 case .subtitleImport: cancelSubtitleTransfer()
@@ -4150,6 +4161,85 @@ struct TVPlayerView: View {
     private var playbackInfoVisible: Bool {
         showStats && !showOptions && !showStreamQR && !showWatchParty && !stillWatching &&
             !loadFailed && !refinding && !leftPlayback && watchPartyScenePhase == .active
+    }
+
+    private func canRecordPlaybackProblem() -> Bool {
+        guard privatePlayback == nil, !isTrailer, !leftPlayback, watchPartyScenePhase == .active,
+              PlaybackProblemViewer.inPlayer(coordinator.player),
+              liveNavigation == nil || ownsLivePresentation(),
+              downloadedPlayback == nil || (downloadMountAdmitted && downloadedPlayback?.ownsCurrentContext(core: core) == true)
+        else { return false }
+        return PlaybackProblemViewer.allows(playbackMutationTarget)
+    }
+
+    private var playbackProblemState: PlaybackProblemState {
+        if refinding || reconnecting { return .recovering }
+        if loadFailed { return .failed }
+        if playbackDeadlineClock.isPaused { return .paused }
+        if !hasStartedPlaying { return .starting }
+        if scrubbing || liveSeekPending || inFlightSeekTarget != nil { return .seeking }
+        if buffering { return .buffering }
+        return isPaused ? .paused : .playing
+    }
+
+    private func playbackProblemReading() -> PlaybackProblemInput<PlaybackInfoOwner>? {
+        guard canRecordPlaybackProblem() else { return nil }
+        let player = coordinator.player
+        return .init(mount: PlaybackInfoOwner(player), state: playbackProblemState,
+                     route: PlaybackProblemRoute(player),
+                     position: confirmedRawPosition(owner: player?.activeLoadToken))
+    }
+
+    private func retirePlaybackProblem() {
+        problemRecorder.discard()
+        showPlaybackProblem = false
+    }
+
+    private func openPlaybackProblem() {
+        guard canRecordPlaybackProblem() else { retirePlaybackProblem(); return }
+        if showOptions { closePanel() }
+        showInfo = false
+        showPlaybackProblem = true
+    }
+
+    private var playbackProblemHost: some View {
+        PlaybackProblemHost(recorder: problemRecorder, presented: $showPlaybackProblem,
+            state: playbackProblemState, allowed: canRecordPlaybackProblem, read: playbackProblemReading,
+            showControls: problemControlsAvailable, showEntry: problemShortcutAvailable,
+            topInset: showInfo && !loadFailed ? 140 : 50, downOpensBackups: downOpensBackups)
+        .onValueChange(of: firstFrameCoverMedia) { _ in retirePlaybackProblem() }
+        .onValueChange(of: playbackSessionID) { _ in retirePlaybackProblem() }
+        .onValueChange(of: leftPlayback) { if $0 { retirePlaybackProblem() } }
+    }
+
+    private var problemControlsAvailable: Bool {
+        guard !showPlaybackProblem, !showWatchParty, !showOptions, !showStreamQR,
+              !stillWatching, subtitleTiming.earTool == nil else { return false }
+        return !controlsHidden || (skipPillSegment == nil && upNextRemaining == nil && !isCreditsUpNext)
+    }
+
+    private var downOpensBackups: Bool { showingFailure && canChooseLiveAlternative }
+
+    /// Down is free during startup on Play, failures without backups and over the bare video.
+    /// Existing prompt, panel, browsing and scrubber commands always have priority.
+    private var problemShortcutAvailable: Bool {
+        guard problemControlsAvailable else { return false }
+        if showingFailure || refinding { return true }
+        if !hasStartedPlaying && (controlsHidden || selected == .play) { return true }
+        return controlsHidden && (reconnecting || buffering || playbackInfoVisible || problemRecorder.phase != .idle)
+    }
+
+    private func handlePlaybackProblemPress(_ type: UIPress.PressType) -> Bool {
+        if type == .downArrow && downOpensBackups { return false }
+        guard type == .downArrow || (type == .upArrow && (showingFailure || refinding)),
+              problemShortcutAvailable, canRecordPlaybackProblem() else { return false }
+        if type == .downArrow && problemRecorder.phase == .recording
+            && problemRecorder.markCount < PlaybackProblemSession.markLimit {
+            problemRecorder.accept(.mark, read: playbackProblemReading)
+        } else {
+            openPlaybackProblem()
+        }
+        return true
     }
 
     private var playbackInfoPlayer: (any PlayerEngine)? {
@@ -4570,6 +4660,7 @@ struct TVPlayerView: View {
     /// row drills into a dedicated sub-panel (sync / size / colour for subtitles, sync for audio).
     private var optionRows: [OptionRow] {
         switch panelKind {
+        case .liveAlternatives: return liveAlternativeRows
         case .queue:
             return playbackQueueRows
         case .queueItem:
@@ -5498,6 +5589,67 @@ struct TVPlayerView: View {
         }
     }
 
+    private var canChooseLiveAlternative: Bool {
+        guard let navigation = liveNavigation, navigation.canChooseAlternative, ownsLivePresentation(),
+              !leftPlayback, isCurrentLiveStream, !isTrailer, downloadedPlayback == nil, watchPartyModel == nil,
+              !showWatchParty, !refinding, !switchingEpisode, pendingAdvance == nil, supersededAdvance == nil,
+              failedEpisodeResolutionTarget == nil, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              let meta = curMeta, meta.type == navigation.steps.current.type,
+              meta.libraryId == navigation.steps.current.id, meta.videoId == meta.libraryId else { return false }
+        return true
+    }
+
+    private var liveAlternativeExpired: Bool {
+        guard showOptions, panelKind == .liveAlternatives, let picker = liveAlternativePicker else { return false }
+        return !canChooseLiveAlternative || !picker.request.isCurrent ||
+            !picker.matches(source: sourceSwitchGeneration, episode: episodeSwitchGeneration,
+                            load: coordinator.player?.activeLoadToken, failed: loadFailed)
+    }
+
+    private func openLiveAlternatives() {
+        guard canChooseLiveAlternative, let navigation = liveNavigation,
+              showingFailure || (showOptions && panelKind == .playerSettings && acceptsPlayerCommand(withPanel: true)) else { return }
+        liveAlternativePicker = navigation.alternativePicker(source: sourceSwitchGeneration, episode: episodeSwitchGeneration,
+                                                            load: coordinator.player?.activeLoadToken, failed: loadFailed)
+        openPanel(.liveAlternatives)
+    }
+
+    private func closeLiveAlternatives() {
+        liveAlternativePicker = nil
+        if loadFailed { closePanel() } else { openPanel(.playerSettings, preferredAccessibilityID: "live.alternatives") }
+    }
+
+    private var liveAlternativeRows: [OptionRow] {
+        let back = OptionRow(accessibilityID: "live.alternatives.back", label: String(localized: "Back")) { closeLiveAlternatives() }
+        guard canChooseLiveAlternative, let picker = liveAlternativePicker, picker.request.isCurrent,
+              picker.matches(source: sourceSwitchGeneration, episode: episodeSwitchGeneration,
+                             load: coordinator.player?.activeLoadToken, failed: loadFailed) else {
+            return [OptionRow(label: String(localized: "The channel list has changed. Open Live TV to choose a channel."), isStatus: true, isEnabled: false), back]
+        }
+        let list = picker.request.list
+        guard !list.choices.isEmpty else {
+            return [OptionRow(label: String(localized: "No linked channels are available right now."), isStatus: true, isEnabled: false), back]
+        }
+        let hint = OptionRow(label: String(localized: "Choose a channel to see its live sources."), isStatus: true, isEnabled: false)
+        return [hint] + list.choices.map { entry in
+            let name = entry == list.primary ? String(localized: "Return to primary · \(entry.channel.name)") : entry.channel.name
+            return OptionRow(accessibilityID: "live.alternative.\(entry.id)", label: name, detail: entry.detail) {
+                chooseLiveAlternative(entry.id, picker: picker)
+            }
+        } + [back]
+    }
+
+    private func chooseLiveAlternative(_ key: String, picker: LiveAlternativePicker) {
+        guard showOptions, panelKind == .liveAlternatives, liveAlternativePicker?.id == picker.id, ownsLivePresentation(),
+              canChooseLiveAlternative, let navigation = liveNavigation, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              picker.matches(source: sourceSwitchGeneration, episode: episodeSwitchGeneration,
+                             load: coordinator.player?.activeLoadToken, failed: loadFailed),
+              loadFailed || acceptsPlayerCommand(withPanel: true) else { return }
+        if !navigation.openAlternative(key, picker: picker, leave: { showOptions = false; leavePlayback() }) {
+            liveAlternativePicker = nil
+        }
+    }
+
     private func openLiveChannel(_ station: LiveGuideChannel) {
         guard let navigation = liveNavigation, ownsLivePresentation(), !leftPlayback,
               showOptions, panelKind == .playerSettings, acceptsPlayerCommand(withPanel: true),
@@ -5628,12 +5780,21 @@ struct TVPlayerView: View {
                 openPanel(.replay)
             })
         }
+        if canRecordPlaybackProblem() {
+            rows.append(OptionRow(accessibilityID: "problem.open", label: problemRecorder.problemTitle) {
+                openPlaybackProblem()
+            })
+        }
         let more = actionGroups.more
         rows.append(contentsOf: moreControlRows(more))
         if isEpisodePlaybackContext {
             rows.append(OptionRow(label: "Episode list & refresh  ›") { openPanel(.episodes) })
         }
         if let row = pictureInPictureRow() { rows.append(row) }
+        if canChooseLiveAlternative {
+            rows.append(OptionRow(accessibilityID: "live.alternatives", label: String(localized: "Alternative channels"),
+                                  detail: "›") { openLiveAlternatives() })
+        }
         if isCurrentLiveStream, !isTrailer, watchPartyModel == nil {
             if let offer = liveProgrammeOffer {
                 rows.append(OptionRow(label: offer.label, detail: offer.programme?.title ?? "") { seekLiveProgramme(offer) })
@@ -6992,6 +7153,7 @@ struct TVPlayerView: View {
         case .editControl:      return editingControl.title
         case .replay:           return String(localized: "Replay tools")
         case .playerSettings:   return "Player Settings"
+        case .liveAlternatives: return String(localized: "Alternative channels")
         case .engine:           return "Player Engine"
         case .sleep:            return "Sleep Timer"
         case .skipEditor:       return "Edit Skip Segment"
@@ -7045,7 +7207,13 @@ struct TVPlayerView: View {
                                         .id(i)
                                 } else {
                                     HStack {
-                                        if let badges = row.sourceBadges, badges.showsDetails {
+                                        if panelKind == .liveAlternatives, !row.detail.isEmpty {
+                                            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                                                Text(row.label).lineLimit(2)
+                                                Text(row.detail).font(Theme.Typography.label).lineLimit(2)
+                                            }
+                                            .foregroundStyle(i == optionRow ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
+                                        } else if let badges = row.sourceBadges, badges.showsDetails {
                                             badges.line
                                                 .foregroundStyle(i == optionRow ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
                                                 .environment(\.sourceBadgeHighlighted, i == optionRow)
@@ -7057,7 +7225,7 @@ struct TVPlayerView: View {
                                         if row.isSelected {
                                             Image(systemName: "checkmark")
                                                 .foregroundStyle(i == optionRow ? Theme.Palette.onAccent : Color.white)
-                                        } else if !row.detail.isEmpty, row.sourceBadges?.showsDetails != true {
+                                        } else if panelKind != .liveAlternatives, !row.detail.isEmpty, row.sourceBadges?.showsDetails != true {
                                             Text(row.detail)
                                                 .foregroundStyle(i == optionRow ? Theme.Palette.onAccent : Color.white.opacity(0.94))
                                         }
@@ -7286,7 +7454,7 @@ struct TVPlayerView: View {
         // Cancelling a claimed Next can roll back to another episode. Discard the old submenu tap.
         if showOptions && panelKind != kind && cancelPanelSelection() { return }
         playerBrowser = nil
-        let sourcePanel = kind == .sources || kind == .quality || kind == .sourceAudio
+        let sourcePanel = kind == .sources || kind == .quality || kind == .sourceAudio || kind == .liveAlternatives
         guard !refinding, !loadFailed || (failedEpisodeResolutionTarget == nil && sourcePanel) else { return }
         panelKind = kind
         refreshTracks()
@@ -7313,6 +7481,7 @@ struct TVPlayerView: View {
         withAnimation(accessibilityReduceMotion ? nil : .easeOut(duration: 0.2)) { showOptions = true }
     }
     private func closePanel() {
+        if panelKind == .liveAlternatives { liveAlternativePicker = nil; panelRows = [] }
         subtitleTransfer.cancel()
         if playerBrowser != nil { closePlayerBrowser(); return }
         withAnimation(accessibilityReduceMotion ? nil : .easeOut(duration: 0.2)) { showOptions = false }
@@ -7640,6 +7809,7 @@ struct TVPlayerView: View {
 
     private func handleFailurePress(_ type: UIPress.PressType) {
         switch type {
+        case .downArrow where canChooseLiveAlternative: openLiveAlternatives()
         case .menu: saveProgress(at: currentTime); leavePlayback()
         case .playPause: retryPlaybackByUser()
         case .select:
@@ -7680,6 +7850,9 @@ struct TVPlayerView: View {
                     }
                 }
                     .font(Theme.Typography.label).foregroundStyle(.white).padding(.top, Theme.Space.xs)
+                if canChooseLiveAlternative {
+                    Text("Down = alternative channels").font(Theme.Typography.body).foregroundStyle(.white)
+                }
             }
             .padding(40)
             .vortxPlaybackFailurePanel(radius: 32)
@@ -15824,6 +15997,7 @@ struct TVPlayerView: View {
         // cancellation/completion memory remains keyed to this media identity in the policy state.
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         guard target.isFinite else { return }
+        problemRecorder.accept(.seek, read: playbackProblemReading)
         noteTorrentReadSeek()
         subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
         let sharesUserSeek = ["restart", "scrub", "skip", "automatic-skip", "chapter", "system-seek"].contains(reason)
@@ -15867,6 +16041,7 @@ struct TVPlayerView: View {
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         subtitleTiming.playbackSeeked()
         guard delta.isFinite, currentTime.isFinite else { return }
+        problemRecorder.accept(.seek, read: playbackProblemReading)
         noteTorrentReadSeek()
         if handleDeferredResumeUserSeek(.relative(delta)) {
             pendingPlayerStep = nil
@@ -16774,9 +16949,20 @@ struct TVPlayerView: View {
         return items
     }
 
+    private var problemAccessibilityItems: [RemoteCatcher.AccessibilityItem] {
+        guard problemControlsAvailable, problemShortcutAvailable || problemRecorder.phase != .idle,
+              canRecordPlaybackProblem() else { return [] }
+        var items = [RemoteCatcher.AccessibilityItem(id: "problem.open", label: problemRecorder.problemTitle,
+            value: problemRecorder.statusValue)]
+        if problemRecorder.phase == .recording, problemRecorder.markCount < PlaybackProblemSession.markLimit {
+            items.append(.init(id: "problem.mark", label: String(localized: "Mark problem")))
+        }
+        return items
+    }
+
     private var failureAccessibilityItems: [RemoteCatcher.AccessibilityItem] {
         let primary = failureAction
-        return primary.options.map { action in
+        var items: [RemoteCatcher.AccessibilityItem] = primary.options.map { action in
             let label: String
             switch action {
             case .sources: label = String(localized: "Choose another source")
@@ -16788,13 +16974,17 @@ struct TVPlayerView: View {
             }
             return .init(id: action.id, label: label, traits: action == primary ? [.button, .selected] : .button)
         }
+        if showingFailure, canChooseLiveAlternative {
+            items.append(.init(id: "failure.alternatives", label: String(localized: "Alternative channels")))
+        }
+        return items + problemAccessibilityItems
     }
 
     /// The transparent UIKit catcher remains the only physical tvOS focus target, but VoiceOver and Switch
     /// Control need individual semantic targets. These virtual rows mirror the same `selected` / `optionRow`
     /// state and call the same activation functions as the Siri Remote, so accessibility never forks behavior.
     private var remoteAccessibilityItems: [RemoteCatcher.AccessibilityItem] {
-        guard !showWatchParty else { return [] }
+        guard !showWatchParty, !showPlaybackProblem else { return [] }
         if showOptions, panelKind == .episodes, !stillWatching, !showingFailure, !showStreamQR, !refinding,
            let menu = playerBrowser {
             let back = RemoteCatcher.AccessibilityItem(id: "browse.close", label: "Return to playback controls")
@@ -16905,10 +17095,10 @@ struct TVPlayerView: View {
                     isAdjustable: control == .scrub
                 )
             }
-            return playbackInfoAccessibilityItems + clock + buttons + browse
+            return playbackInfoAccessibilityItems + clock + buttons + browse + problemAccessibilityItems
         }
 
-        return playbackInfoAccessibilityItems + [
+        return playbackInfoAccessibilityItems + problemAccessibilityItems + [
             .init(id: "hidden.show-controls", label: "Show playback controls", traits: .button),
             .init(id: "hidden.play-pause", label: isPaused ? "Resume playback" : "Pause playback", traits: .button)
         ]
@@ -17079,8 +17269,11 @@ struct TVPlayerView: View {
         guard !showWatchParty else { return }
         guard remoteAccessibilityItems.contains(where: { $0.id == identity && $0.isEnabled }) else { return }
         noteInteraction()
+        if identity == "problem.open" { openPlaybackProblem(); return }
+        if identity == "problem.mark" { problemRecorder.accept(.mark, read: playbackProblemReading); return }
         if showingFailure || refinding {
             switch identity {
+            case "failure.alternatives": openLiveAlternatives()
             case "failure.retry": handlePress(.playPause)
             case "failure.back": handlePress(.menu)
             default: handlePress(.select)

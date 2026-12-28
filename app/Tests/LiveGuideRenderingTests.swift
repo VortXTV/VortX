@@ -3,6 +3,119 @@ import SwiftUI
 
 @main @MainActor
 enum LiveGuideRenderingTests {
+    static func alternativeChannels() {
+        let first = "https://a.invalid/secret/manifest.json"
+        let second = "https://b.invalid/secret/manifest.json"
+        func meta(_ id: String, _ name: String = "News", type: String = "tv") -> CoreMeta {
+            let data = """
+            {"id":"\(id)","type":"\(type)","name":"\(name)"}
+            """
+            return try! JSONDecoder().decode(CoreMeta.self, from: Data(data.utf8))
+        }
+        func row(_ base: String, _ items: [CoreMeta], group: String = "all") -> CoreBoardRow {
+            .init(id: "\(base)|tv|\(group)", title: "General", type: "tv", items: items, engineIndex: 0)
+        }
+        func installed(_ base: String, name: String = "List", groups: [String] = ["all"]) -> CoreDescriptor {
+            .init(manifest: .init(name: name, catalogs: groups.map { .init(type: "tv", id: $0) }), transportUrl: base)
+        }
+        let rows = [row(first, [meta("1"), meta("2"), meta("3", type: "sports"), meta("", "Missing")]),
+                    row(second, [meta("1"), meta("4", "World")])]
+        let board = LiveStationBoard(rows)
+        let a = board.channels[0], b = board.channels[1], c = board.channels[4], d = board.channels[5]
+        let addons = [installed(first), installed(second)]
+        func directory(_ source: LiveStationBoard, _ roster: [CoreDescriptor]) -> LiveAlternativeDirectory {
+            LiveAlternativeDirectory(board: source, installed: roster, hidden: [], disabled: [])
+        }
+        let all = directory(board, addons)
+        precondition(all.entries.map(\.id) == [a.key, b.key, c.key, d.key])
+        precondition(Set(all.entries.map(\.detail)).count == 4)
+        precondition(all.search("  wOrLd ", excluding: a.key).map(\.id) == [d.key])
+        precondition(all.search("NEWS", excluding: a.key).map(\.id) == [b.key, c.key])
+        precondition(all.entries.allSatisfy { !$0.detail.contains("secret") && !$0.detail.contains("invalid") })
+        let same = LiveAlternativeList(directory: all, primary: a, current: a, saved: [])!
+        precondition(same.choices.isEmpty)
+        let chosen = LiveAlternativeList(directory: all, primary: a, current: a, saved: [c.key, b.key])!
+        precondition(chosen.choices.map(\.id) == [c.key, b.key])
+        let backup = LiveAlternativeList(directory: all, primary: a, current: c, saved: [c.key, b.key])!
+        precondition(backup.choices.map(\.id) == [a.key, b.key])
+        precondition(LiveAlternativeList(directory: all, primary: a, current: c, saved: [b.key]) == nil)
+        precondition(LiveAlternativeList(directory: all, primary: a, current: a, saved: [b.key, b.key]) == nil)
+        precondition(LiveAlternativeList(directory: all, primary: a, current: a, saved: [a.key]) == nil)
+        print("PASS  no name inference, overlapping IDs stay provider-bound and the original station comes first")
+        let duplicate = LiveStationBoard([row(first, [meta("1"), meta("1", "Conflicting"), meta("2")])])
+        precondition(directory(duplicate, addons).entries.map(\.id) == [b.key])
+        func source(_ base: String, _ resources: String) -> CoreDescriptor {
+            var value = installed(base)
+            value.manifest.resources = try! JSONDecoder().decode([CoreManifestResource].self, from: Data(resources.utf8))
+            return value
+        }
+        let catalogueOnly = source(first, #"["meta"]"#)
+        let streamOnly = source(second, #"["stream"]"#)
+        guard directory(board, [catalogueOnly, streamOnly]).entries.isEmpty else {
+            print("FAIL  a catalogue without a provider-bound metadata and stream path was offered as an alternative")
+            exit(1)
+        }
+        var wrongType = installed(first)
+        wrongType.manifest.types = ["movie"]
+        var differentIDs = installed(first)
+        differentIDs.manifest.idPrefixes = ["other:"]
+        for invalid in [
+            wrongType, differentIDs,
+            source(first, #"["meta",{"name":"stream","types":["movie"]}]"#),
+            source(first, #"["stream",{"name":"meta","types":["movie"]}]"#),
+            source(first, #"["meta",{"name":"stream","types":"tv"}]"#),
+            source(first, #"["meta",{"name":"stream","idPrefixes":["other:"]}]"#)
+        ] {
+            guard directory(board, [invalid]).entries.isEmpty else {
+                print("FAIL  ineligible metadata or stream types and ID prefixes must reject a station")
+                exit(1)
+            }
+        }
+        let scoped = source(first, #"["meta",{"name":"stream","types":["tv"],"idPrefixes":["2"]}]"#)
+        precondition(directory(board, [scoped]).entries.map(\.id) == [b.key])
+        print("PASS  both resources admit the exact station type and ID before a manual switch")
+        let canonical = LiveStationBoard([row(first, [meta("caf\u{e9}"), meta("cafe\u{301}")])])
+        guard directory(canonical, addons).entries.isEmpty else {
+            print("FAIL  a single provider cannot distinguish canonically equivalent station IDs in the source picker")
+            exit(1)
+        }
+        let aliases = LiveStationBoard([row(first, [meta("2")]), row(first, [meta("2")], group: "other")])
+        precondition(directory(aliases, [installed(first, groups: ["all", "other"])]).entries.count == 1)
+        precondition(directory(board, addons + [installed(first)]).entries.map(\.id) == [c.key, d.key])
+        precondition(directory(board, [installed(first, groups: ["all", "all"])]).entries.isEmpty)
+        precondition(directory(board, [installed(first, groups: ["removed"])]).entries.isEmpty)
+        let disabled = LiveAlternativeDirectory(board: board, installed: addons, hidden: [],
+                                                 disabled: [ProfileAddonPreferencesPolicy.identity(second)])
+        let hidden = LiveAlternativeDirectory(board: board, installed: addons, hidden: [rows[1].id], disabled: [])
+        precondition(hidden.entries.map(\.id) == [a.key, b.key] && disabled.entries.map(\.id) == [a.key, b.key])
+        var layout = LiveChannelLayout()
+        layout.toggleGroup(board.rows[1].id)
+        let restricted = directory(board.applying([LiveGuideChannel.digest(second): layout]), addons)
+        let partial = LiveAlternativeList(directory: restricted, primary: a, current: a, saved: [c.key, b.key])!
+        precondition(partial.choices.map(\.id) == [b.key])
+        precondition(!partial.permitsEdit([c.key, d.key]) && partial.permitsEdit([c.key]) && partial.permitsEdit([]))
+        let replacement = second + "?reconnected"
+        let reconfigured = directory(LiveStationBoard([rows[0], row(replacement, [meta("1")])]),
+                                     [installed(first), installed(replacement)])
+        precondition(LiveAlternativeList(directory: reconfigured, primary: a, current: a, saved: [c.key])!.choices.isEmpty)
+        print("PASS  duplicate records, retired groups, disabled lists and replaced credentials cannot supply a backup")
+        var leaves = 0
+        var result: LiveStationRoute?
+        func choose(_ list: LiveAlternativeList, key: String, fresh: () -> LiveAlternativeList?) -> Bool {
+            list.open(key, current: fresh, leave: { leaves += 1 }, select: { result = $0 })
+        }
+        precondition(!choose(chosen, key: c.key) { nil } && !choose(chosen, key: c.key) { partial })
+        precondition(!choose(chosen, key: d.key) { chosen } && !choose(chosen, key: b.key) { same })
+        precondition(leaves == 0 && result == nil)
+        precondition(!choose(chosen, key: c.key) { leaves == 0 ? chosen : nil })
+        precondition(leaves == 1 && result == nil)
+        precondition(choose(chosen, key: c.key) { chosen })
+        precondition(leaves == 2 && result?.channel == c && result?.primary == a)
+        precondition(choose(backup, key: a.key) { backup })
+        precondition(leaves == 3 && result?.channel == a && result?.primary == nil)
+        print("PASS  stale clicks and revocation during teardown cannot select a station, explicit switches return to primary")
+    }
+
     static func channelManagement() {
         func meta(_ id: String, _ name: String, _ number: Int) -> CoreMeta {
             let data = """
@@ -198,11 +311,18 @@ enum LiveGuideRenderingTests {
         largeRules.channelOrder = .descending
         let visible = large.applying([playlist: largeRules])
         precondition(visible.channels.count == 9_000 && visible.byKey.count == 18_000)
+        let largeSource = CoreDescriptor(manifest: .init(name: "Test", catalogs: [.init(type: "tv", id: "10")]),
+                                         transportUrl: first)
+        let picker = LiveAlternativeDirectory(board: visible, installed: [largeSource], hidden: [], disabled: [])
+        precondition(picker.entries.count == 9_000 &&
+            picker.search("Station 9999", excluding: visible.channels.last!.key).map(\.channel.name) == ["Station 9999"])
+        print("PASS  alternative search uses one visible entry per station across a 10,000 station list")
         print("PASS  10,000 stations, 1,000 hidden. Inventory \(Int(built.timeIntervalSince(start) * 1000)) ms, filter and order \(Int(Date().timeIntervalSince(built) * 1000)) ms")
     }
 
     static func main() {
         channelManagement()
+        alternativeChannels()
         let viewer = UUID()
         func visible(_ kids: Bool?, picker: Bool = false, id: UUID? = nil) -> Bool {
             LiveStationAccess.allowsGuide(active: viewer, kids: kids, needsPicker: picker, registered: (id ?? viewer).uuidString)

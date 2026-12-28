@@ -29,7 +29,7 @@ const aliases: Record<string, string> = {
   "preview-permission": "scrub thumbnails storyboard trickplay seek webvtt",
   "toggle-spoiler-safe": "hide unwatched episode thumbnails titles spoilers",
   "player-controls": "player buttons toolbar order reorder layout customize customise hide show more audio subtitles speed sleep timer",
-  "playback-sample": "diagnostic sample local clip troubleshoot H.264",
+  "playback-sample": "diagnostic sample local clip troubleshoot H.264 record a problem report mark fault",
   "set-time-label": "remaining duration ends at",
   "set-hold-speed": "playback speed",
   "toggle-bad-source-auto-retry": "automatic retry failed bad source fallback stall recovery",

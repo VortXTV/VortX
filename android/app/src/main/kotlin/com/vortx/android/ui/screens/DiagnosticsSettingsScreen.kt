@@ -24,6 +24,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import com.vortx.android.R
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import com.vortx.android.diagnostics.DiagnosticsLog
@@ -89,6 +91,10 @@ fun DiagnosticsSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier)
                         }
                     },
                 )
+            }
+            if (com.vortx.android.profile.ProfileStore.sharedOrNull()?.active?.isKids == false) {
+                Text(stringResource(R.string.playback_problem_hint),
+                    style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary))
             }
             status?.let { message ->
                 Text(message, style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))

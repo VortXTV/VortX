@@ -3663,18 +3663,10 @@ final class CoreBridge: ObservableObject {
         return discover.selectable.nextPage != nil
     }
     private var discoverPageInFlight = false
-    /// Fingerprint of the last `discover` payload actually published to `self.discover`. The engine
-    /// re-announces `discover` as changed on every LibraryChanged FOR FREE (`catalog_with_filters.rs`
-    /// returns `Effects::none()` for `LibraryChanged`, so `has_changed` is set with nothing actually
-    /// different), so the discover branch fires on every ~20-90s library tick. Comparing this fingerprint
-    /// against the RAW field bytes before decoding lets that branch skip the large-payload JSONDecoder
-    /// pass and the main-queue republish whenever the bytes are byte-identical to the last publish. It is
-    /// a change-detection fingerprint, NOT a parallel copy of engine-owned state: it covers every byte, so
-    /// any real change to `selected` or any catalog item always differs and always republishes. Reset to
-    /// nil wherever `self.discover` is cleared so a fresh load after a clear is never suppressed. Touched
-    /// only on main alongside the published Discover snapshot, so an old engine event cannot poison the
-    /// no-op gate for a newly settled profile.
-    private var discoverPublishedFingerprint: Int?
+    /// Share the last published receipt's immutable copy-on-write value. Encoding a dictionary
+    /// can reorder keys between calls, so comparing encoded bytes misses genuine repeats.
+    /// Clear this alongside Discover whenever the account or profile changes.
+    private var discoverPublishedFingerprint: DiscoverFingerprint?
 
     /// A card can disappear and reappear after the user has selected a different feed.
     @MainActor
@@ -6683,19 +6675,6 @@ final class CoreBridge: ObservableObject {
         return decoder
     }()
 
-    /// A cheap content fingerprint over EVERY byte of a raw engine-state field (length folded in first as
-    /// a fast discriminator). Used to suppress a redundant decode + republish when the engine re-announces
-    /// a field whose serialized bytes are byte-identical to the last publish. Because it hashes the whole
-    /// payload, any real change to the field changes the fingerprint, so a comparison against it can only
-    /// drop a genuine no-op, never a real change. `Hasher` is seeded per process, which is all this needs:
-    /// a fingerprint is only ever compared against another taken in the same run.
-    private static func fieldFingerprint(_ data: Data) -> Int {
-        var hasher = Hasher()
-        hasher.combine(data.count)
-        data.withUnsafeBytes { hasher.combine(bytes: $0) }
-        return hasher.finalize()
-    }
-
     // MARK: Event callback (invoked from a Rust worker thread)
 
     /// The native callback lane never enters handleEvent(Data). Its original producer and
@@ -6703,7 +6682,7 @@ final class CoreBridge: ObservableObject {
     private struct NativeLegacyWork: Sendable {
         let receipt: VortxNativeCoreFacade.ChangeReceipt
         let fields: Set<String>
-        let discoverFingerprint: Int?
+        let discoverFingerprint: DiscoverFingerprint?
         let discoverPageInFlight: Bool
         let includesContinueWatching: Bool
     }
@@ -6711,9 +6690,21 @@ final class CoreBridge: ObservableObject {
         let isLoading: Bool
         let items: [CoreMeta]
     }
+    private final class DiscoverFingerprint: Sendable {
+        let source: VortxJSON
+        init(_ source: VortxJSON) { self.source = source }
+    }
     private struct NativeLegacyDiscoverSample: Sendable {
-        let fingerprint: Int
+        let fingerprint: DiscoverFingerprint
         let value: CoreDiscover?
+
+        func shouldPublish(over current: DiscoverFingerprint?, work: NativeLegacyWork, pageInFlight: Bool) -> Bool {
+            if pageInFlight { return true }
+            // Reuse the worker's comparison unless another publication intervened or paging
+            // bypassed it. In particular, two concurrent decodes of the same change publish once.
+            if !work.discoverPageInFlight, current === work.discoverFingerprint { return true }
+            return fingerprint.source != current?.source
+        }
     }
     private struct NativeLegacySample: Sendable {
         let context: CoreCtx?
@@ -6907,13 +6898,10 @@ final class CoreBridge: ObservableObject {
         }
         var discover: NativeLegacyDiscoverSample?
         if work.fields.contains("discover"), let value = values["discover"],
+           work.discoverPageInFlight || value != work.discoverFingerprint?.source,
            let data = try? JSONEncoder().encode(value) {
-            let fingerprint = fieldFingerprint(data)
-            // A byte-identical final page must still settle an existing page request.
-            if fingerprint != work.discoverFingerprint || work.discoverPageInFlight {
-                let decoded = try? JSONDecoder().decode(CoreDiscover.self, from: data)
-                discover = .init(fingerprint: fingerprint, value: decoded)
-            }
+            let decoded = try? JSONDecoder().decode(CoreDiscover.self, from: data)
+            discover = .init(fingerprint: DiscoverFingerprint(value), value: decoded)
         }
         let library = work.fields.contains("library")
             ? nativeLegacyDecode(CoreLibrary.self, value: values["library"]) : nil
@@ -6958,7 +6946,7 @@ final class CoreBridge: ObservableObject {
         }
         if let next = sample.discover,
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "discover"),
-           next.fingerprint != discoverPublishedFingerprint || discoverPageInFlight {
+           next.shouldPublish(over: discoverPublishedFingerprint, work: work, pageInFlight: discoverPageInFlight) {
             discoverPublishedFingerprint = next.fingerprint
             discover = next.value
             if nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "discover"),

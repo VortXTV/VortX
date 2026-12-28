@@ -11,7 +11,7 @@ trap 'rm -rf "$dir"' EXIT
 {
   printf '%s\n' 'import Foundation'
   # Exercise the production catalogue and selected-provider decoders, including restart admission.
-  sed -n '/^enum LiveTypes /,/^}/p; /^struct CoreMeta: /,/^}/p; /^struct CoreMetaItem: /,/^}/p; /^struct CoreMetaBehaviorHints: /,/^}/p;
+  sed -n '/^enum LiveTypes /,/^}/p; /^struct CoreManifestResource: /,/^}/p; /^struct CoreMeta: /,/^}/p; /^struct CoreMetaItem: /,/^}/p; /^struct CoreMetaBehaviorHints: /,/^}/p;
           /^struct CoreLink: /,/^}/p; /^struct CoreVideo: /,/^}/p; /^struct EPGSchedule /,/^}/p;
           /^extension Array where Element == CoreVideo /,/^}/p; /^extension ISO8601DateFormatter /,/^}/p' \
     app/SourcesShared/CoreModels.swift
@@ -29,6 +29,7 @@ trap 'rm -rf "$dir"' EXIT
 shared=(
   "$dir/support.swift" app/Tests/ForYouViewStubs.swift app/Tests/NetworkShareViewStubs.swift app/Tests/LiveGuideViewStubs.swift
   app/Tests/LiveViewStubs.swift app/SourcesShared/ValueChangeObservation.swift
+  app/SourcesShared/LiveStationAlternatives.swift app/SourcesShared/ProfileAddonPreferences.swift app/SourcesShared/TabBarPrefs.swift
   app/SourcesShared/LiveGuide.swift app/SourcesShared/LiveGuideGrid.swift app/SourcesShared/LiveProgrammePlayback.swift
   app/SourcesShared/LiveTVPreferences.swift app/SourcesShared/LiveTVControls.swift app/SourcesShared/LiveChannelManagement.swift
 )
@@ -129,6 +130,37 @@ for (const file of ['app/SourcesiOS/iOSLiveView.swift', 'app/SourcesTV/LiveView.
 
 const grid = read('app/SourcesShared/LiveGuideGrid.swift');
 const controls = read('app/SourcesShared/LiveTVControls.swift');
+for (const [name, player] of [['Apple TV', tvPlayer], ['iPhone, iPad and Mac', phonePlayer]]) {
+  const command = slice(player, 'private func chooseLiveAlternative(', '\n    }');
+  check(command.includes('liveAlternativePicker?.id ==') && command.includes('ownsLivePresentation()') &&
+        command.includes('sourceSwitchGeneration') && command.includes('navigation.openAlternative(') &&
+        command.includes('leavePlayback()') && command.includes('stillOwnsCurrentContext(core: core)'),
+        name + ' switches only the live presentation and source that opened the alternative picker');
+  check(player.includes('case .liveAlternatives:') && player.includes('openLiveAlternatives(') &&
+        player.includes('liveAlternativeRows') && player.includes('String(localized: "Alternative channels")'),
+        name + ' exposes an explicit alternative picker from the live player');
+}
+check(slice(phonePlayer, 'private var loadErrorActions:', '\n    }').includes('openLiveAlternatives(') &&
+      slice(tvPlayer, 'private func handleFailurePress(', '\n    }').includes('openLiveAlternatives(') &&
+      tvPlayer.includes('case "failure.alternatives": openLiveAlternatives()') &&
+      slice(tvPlayer, 'private func handlePlaybackProblemPress(', '\n    }').includes(
+        'if type == .downArrow && downOpensBackups { return false }') &&
+      tvPlayer.includes('Down = alternative channels'),
+      'a failed live load can choose an alternative by touch, remote or VoiceOver');
+check(controls.includes('editAlternatives(') && controls.includes('LiveAlternativeEditor(') &&
+      grid.includes('LiveAlternativeButton(') && grid.includes('LiveStationRoute(channel: station, primary: nil)'),
+      'both the list menu and channel page expose explicit linking and ordinary steps reset the primary');
+const alternatives = read('app/SourcesShared/LiveStationAlternatives.swift');
+check(!/URLSession|AsyncImage|loadMeta\(|loadStreams\(|fetch\(|loadEnginePlayer|beginPlayback/.test(alternatives) &&
+      alternatives.includes('access.allowsAlternatives') && controls.includes('!ProfileStore.activeIsKids()') &&
+      controls.includes('pickerPresentation().pinChallenge == nil') && controls.includes('TabBarPrefs.hideLive') &&
+      controls.includes('profiles.active?.isKids == kidsAtSelection') && grid.includes('!channel.isLinearStation || access.allowsLinearDetail') &&
+      grid.includes('authorization.allows(access, backup:') && grid.includes('original?.primary.map(access.accepts)'),
+      'alternative discovery is local and delayed source selection still checks the linked viewer');
+check(phonePlayer.includes('onValueChange(of: liveAlternativeExpired)') && tvPlayer.includes('onChange(of: liveAlternativeExpired)') &&
+      tvPlayer.includes('case .liveAlternatives: closeLiveAlternatives()') &&
+      alternatives.includes('onExitCommand') && alternatives.includes('.onSubmit') && alternatives.includes('.focused('),
+      'retired actions close the picker and keyboard and remote focus can leave search');
 const bridge = read('app/SourcesShared/CoreBridge.swift');
 const ios = read('app/SourcesiOS/iOSDetailView.swift');
 const livePlay = slice(ios, 'private func playLiveStream(', '\n    }');
@@ -140,8 +172,13 @@ check(ios.includes('playLiveStream(stream, url: url, sourceOrigin: origin, engin
       ios.includes('core.loadEnginePlayer(for: stream, sourceGroupID: current.id)'),
       'an explicit Live row keeps its exact add-on through the player request, including embedded streams');
 check(grid.includes('access.accepts(channel)') && grid.includes('selection.wrappedValue == original') &&
-      grid.includes('channel.legacyKey == nil') && grid.includes('origin == channel.addonBase'),
-      'only an overlapping station narrows source lookup, with fresh owner and board checks');
+      grid.includes('channel.legacyKey == nil || boundAlternative') &&
+      grid.includes('damagedAlternatives = linked == .damaged') &&
+      grid.includes('damagedAlternatives || hasAlternatives || original?.authorization != nil') &&
+      grid.includes('access.permitsAlternative(channel)') && grid.includes('revision == LiveTVPreferences.shared.alternativeRevision') &&
+      grid.includes('origin?.utf8.elementsEqual(channel.addonBase.utf8)') &&
+      alternatives.includes('source.providesMeta, source.providesStreams'),
+      'overlapping and explicitly linked stations pin the exact live provider, including delayed source actions');
 for (const file of ['app/SourcesiOS/iOSDetailView.swift', 'app/SourcesTV/DetailView.swift']) {
   const source = read(file);
   check(source.includes('liveChannelPage?.isCurrent != false') &&
@@ -157,7 +194,7 @@ const navigation = slice(grid, 'struct LiveChannelNavigation {', '\n}\n');
 check(grid.includes('let registry = core.nativeRegistryBinding') && grid.includes('let owner = PlaybackMutationTarget.capture(core: core)') &&
       navigation.includes('core.nativeRegistryBinding == registry') && navigation.includes('owner.stillOwnsCurrentContext(core: core)'),
       'the native lineup, account and selected viewer must match the launch');
-check(/steps\.permits\([\s\S]*?isCurrent else \{ return false \}\s+leave\(\)\s+guard isCurrent else \{ return false \}\s+selection\.wrappedValue = station/.test(navigation),
+check(/steps\.permits\([\s\S]*?isCurrent else \{ return false \}\s+leave\(\)\s+guard isCurrent else \{ return false \}\s+selection\.wrappedValue = LiveStationRoute\(channel: station, primary: nil\)/.test(navigation),
       'station selection checks the same live authority before and after player teardown');
 check(!grid.includes('.recordOpened(') && grid.includes('includingSingle: true') &&
       navigation.includes('liveBoardRows, matching:') && navigation.includes('shared.confirmPlayback('),

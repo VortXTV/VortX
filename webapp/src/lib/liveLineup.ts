@@ -2,7 +2,7 @@ import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { liveLineupPrefix } from "./liveGuide";
 import type { LiveGuideChannel, LiveStorage } from "./liveGuide";
 
-type Viewer = { account?: string; id: string; nativeScope: string; binding?: string; owner: boolean };
+export type LiveViewer = { account?: string; id: string; nativeScope: string; binding?: string; owner: boolean };
 export type LiveGroup = { key: string; name: string; label: string; channels: LiveGuideChannel[] };
 const groupKey = /^[a-f0-9]{64}$/;
 const stationKey = /^station\.[a-f0-9]{64}$/;
@@ -174,17 +174,19 @@ export class LiveDraft {
 /** Never fall back to an unscoped key or overwrite a newer tab's selection. */
 export class LiveLineup {
   readonly key: string;
+  readonly sourceDigest: string;
   readonly editable: boolean;
   private storage: LiveStorage;
   private admitted: () => boolean;
   private raw: string | null | undefined;
   private revision = Symbol();
 
-  constructor(storage: LiveStorage, viewer: Viewer, transport: string, admitted: () => boolean, manifestId: string) {
+  constructor(storage: LiveStorage, viewer: LiveViewer, transport: string, admitted: () => boolean, manifestId: string) {
     this.storage = storage;
     this.admitted = admitted;
-    this.key = liveLineupPrefix(viewer.id) + canonicalJSONHashSync([viewer.account ?? null, viewer.owner,
+    this.sourceDigest = canonicalJSONHashSync([viewer.account ?? null, viewer.owner,
       viewer.nativeScope, viewer.binding ?? null, transport, manifestId], "live-lineup-source-v1");
+    this.key = liveLineupPrefix(viewer.id) + this.sourceDigest;
     try {
       if (admitted()) {
         const raw = storage.getItem(this.key);

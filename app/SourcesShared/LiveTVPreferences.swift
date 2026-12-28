@@ -383,10 +383,12 @@ struct LiveChannelLayout: Codable, Equatable {
         let binding: UUID
         let viewer: UUID
         fileprivate let partition: String?
+        fileprivate let playlist: String
 
         init(binding: UUID, viewer: UUID, owner: String, playlist: String) {
             self.binding = binding
             self.viewer = viewer
+            self.playlist = playlist
             partition = owner.isEmpty || !LiveChannelLayout.digest(playlist) ? nil
                 : LiveGuideChannel.digest(owner + "." + playlist)
         }
@@ -454,7 +456,7 @@ struct LiveChannelLayout: Codable, Equatable {
         if !hiddenChannels.insert(key).inserted { hiddenChannels.remove(key) }
     }
 
-    private static func digest(_ value: String) -> Bool {
+    fileprivate static func digest(_ value: String) -> Bool {
         value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
@@ -474,7 +476,12 @@ struct LiveChannelLayout: Codable, Equatable {
 @MainActor
 protocol LiveTVStorage: AnyObject {
     func data(forKey key: String) -> Data?
+    func containsValue(forKey key: String) -> Bool
     func setData(_ data: Data?, forKey key: String)
+}
+
+extension LiveTVStorage {
+    func containsValue(forKey key: String) -> Bool { data(forKey: key) != nil }
 }
 
 @MainActor
@@ -484,6 +491,7 @@ final class LiveTVDeviceStorage: LiveTVStorage {
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
 
     func data(forKey key: String) -> Data? { defaults.data(forKey: key) }
+    func containsValue(forKey key: String) -> Bool { defaults.object(forKey: key) != nil }
 
     func setData(_ data: Data?, forKey key: String) {
         if let data { defaults.set(data, forKey: key) } else { defaults.removeObject(forKey: key) }
@@ -504,6 +512,7 @@ final class LiveTVPreferences: ObservableObject {
     static let profileKeyPrefixes = [favouritesKey, recentsKey, remindersKey, numbersKey, layoutKey].map { $0 + "." }
 
     @Published private(set) var layoutRevision = UUID()
+    @Published private(set) var alternativeRevision = UUID()
 
     private func layoutKey(_ scope: LiveChannelLayout.Scope) -> String? {
         guard scope.binding == binding, scope.viewer.uuidString == profileID, let partition = scope.partition else { return nil }
@@ -539,6 +548,61 @@ final class LiveTVPreferences: ObservableObject {
         layoutRevision = UUID()
         guard current(), scope.binding == binding else { return false }
         return storage.data(forKey: slot) == bytes && current() && scope.binding == binding
+    }
+
+    /// A separate suffix keeps layout resets independent while retaining the same account
+    /// and profile purge, and the same device-only exclusion from settings backup.
+    private func alternativeSlot(_ channel: LiveGuideChannel, _ scope: LiveChannelLayout.Scope) -> String? {
+        guard channel.isLinearStation, !channel.addonBase.isEmpty,
+              scope.playlist == LiveGuideChannel.digest(channel.addonBase),
+              let slot = layoutKey(scope) else { return nil }
+        return slot + ".alternatives." + channel.key
+    }
+
+    private func validAlternatives(_ keys: [String], primary: LiveGuideChannel) -> Bool {
+        !keys.contains(primary.key) && Set(keys).count == keys.count &&
+            keys.allSatisfy { $0.hasPrefix("station.") && LiveChannelLayout.digest(String($0.dropFirst(8))) }
+    }
+
+    /// Only an absent record permits ordinary unbound discovery. A damaged record
+    /// keeps its provider restriction until the viewer explicitly replaces or clears it.
+    enum AlternativeRecord: Equatable {
+        case absent, damaged, linked([String])
+
+        var keys: [String] {
+            if case .linked(let keys) = self { return keys }
+            return []
+        }
+    }
+
+    func alternatives(for channel: LiveGuideChannel, scope: LiveChannelLayout.Scope,
+                      current: () -> Bool) -> AlternativeRecord? {
+        guard let slot = alternativeSlot(channel, scope), current() else { return nil }
+        let data = storage.data(forKey: slot)
+        guard current(), scope.binding == binding else { return nil }
+        guard let data else {
+            let exists = storage.containsValue(forKey: slot)
+            guard current(), scope.binding == binding else { return nil }
+            return exists ? .damaged : .absent
+        }
+        guard data.count <= 900_000,
+              let keys = try? JSONDecoder().decode([String].self, from: data), !keys.isEmpty,
+              validAlternatives(keys, primary: channel) else { return .damaged }
+        return .linked(keys)
+    }
+
+    func saveAlternatives(_ keys: [String], replacing prior: AlternativeRecord, for channel: LiveGuideChannel,
+                          scope: LiveChannelLayout.Scope, current: () -> Bool) -> Bool {
+        guard let slot = alternativeSlot(channel, scope), validAlternatives(keys, primary: channel),
+              alternatives(for: channel, scope: scope, current: current) == prior else { return false }
+        let replacement: AlternativeRecord = keys.isEmpty ? .absent : .linked(keys)
+        if replacement == prior { return true }
+        guard let data = try? LiveTVJSON.encoder().encode(keys), data.count <= 900_000,
+              current(), scope.binding == binding else { return false }
+        storage.setData(keys.isEmpty ? nil : data, forKey: slot)
+        guard alternatives(for: channel, scope: scope, current: current) == replacement else { return false }
+        alternativeRevision = UUID()
+        return true
     }
 
     struct Visit {

@@ -113,12 +113,18 @@ private enum TVSettingsCategoryPolicyTests {
                 "global search renders results from the complete policy")
         require(settings.contains("ForEach(category.sections, id: \\.self)"),
                 "category content reuses the typed section route")
-        let shelf = settings.components(separatedBy: "private var topShelfSettings: some View").last ?? ""
+        let shelf = settings.components(separatedBy: "private var topShelfSettings: some View {").dropFirst().first?
+            .components(separatedBy: "\n    }").first ?? ""
+        let missingShelf = settings.components(separatedBy: "private var missingShelfExtension: some View {").dropFirst().first?
+            .components(separatedBy: "\n    }").first ?? ""
         require(shelf.components(separatedBy: "choiceRow(").first?.contains("TopShelfStatusHeader()") == true
                     && settings.contains("Top Shelf · Apple TV Home") && settings.contains("Refresh TV Home screen"),
                 "Top Shelf has a status and Refresh above the visibility controls")
-        require(shelf.contains("if Self.isLite") && shelf.contains("missingShelfExtension")
-                    && shelf.contains("same App Group"),
+        require(shelf.contains("if Self.shipsTopShelf {") && shelf.contains("if Self.isLite {")
+                    && shelf.contains("VortX Lite does not include it.")
+                    && shelf.contains("} else {\n                missingShelfExtension")
+                    && missingShelf.contains("missing the Top Shelf extension")
+                    && missingShelf.contains("installer that preserves the extension and shared storage"),
                 "Lite and a missing extension have distinct, actionable explanations")
         let categoryRows = settings.components(separatedBy: "private var settingsCategories: some View").last?
             .components(separatedBy: "private func settingsCategoryPage").first ?? ""

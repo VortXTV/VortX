@@ -229,3 +229,15 @@ test("a retired account immediately loses its test and the old control", () => {
   button().click();
   assert.equal(get("video"), null);
 });
+
+test("search finds local problem recording help without starting a sample or capture", () => {
+  const search = get("#settings-search");
+  search.value = "record a problem";
+  emit(search, "input");
+  const row = button().closest(".settings-row");
+  assert.equal(row.closest("section").hidden, false);
+  assert.match(row.textContent, /Record a problem/);
+  assert.ok(!get("[data-problem-dialog]"));
+  assert.equal(videos.length, 0);
+  assert.deepEqual(writes, []);
+});

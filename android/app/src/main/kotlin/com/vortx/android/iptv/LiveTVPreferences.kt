@@ -471,6 +471,7 @@ class LiveTVPreferences(
         /** Stays with state copies, changes even when switching away from and back to the same profile. */
         internal val binding: Any = Any(),
         internal val layoutRevision: Long = 0,
+        internal val backupRevision: Long = 0,
     ) {
         val previousKey: String? get() = LiveTVLibraryPolicy.previous(recents)
         fun favouriteKey(channel: LiveGuideChannel): String =
@@ -527,6 +528,67 @@ class LiveTVPreferences(
     private fun admitsLayout(expected: State, publisher: ContinueWatchingOwner, current: () -> Boolean) =
         current() && layoutCurrent(expected, publisher) && storage.read(OWNER_KEY) == expected.ownerTag &&
             current() && layoutCurrent(expected, publisher)
+
+    // Each slot belongs to one viewer and one exact primary station. A station digest already
+    // includes the full installation, media type and station ID. Profile removal clears this prefix.
+    private fun backupSlot(expected: State, publisher: ContinueWatchingOwner, primary: String) =
+        viewerLayoutPrefix(expected, publisher) + "backups." + guideDigest(primary)
+
+    internal fun backupsCurrent(expected: State, publisher: ContinueWatchingOwner) =
+        layoutCurrent(expected, publisher) && state.value.backupRevision == expected.backupRevision
+
+    /** Provider callbacks can already hold the session lock. A preferences write can consult
+     * that same session, so use the published revisions and confirmed owner without taking this lock. */
+    internal fun backupRouteCurrent(expected: State): Boolean {
+        val confirmed = owner()?.takeIf { it.isNotBlank() } ?: return false
+        val current = state.value
+        return current.binding === expected.binding && current.layoutRevision == expected.layoutRevision &&
+            current.backupRevision == expected.backupRevision && expected.ownerTag == ownerTag(confirmed) && owner() == confirmed
+    }
+
+    /** Check presence without parsing the list on Main. Null means this tap cannot establish
+     * whether a link exists. Only a confirmed empty slot permits ordinary provider selection. */
+    @Synchronized
+    internal fun hasBackups(
+        expected: State, publisher: ContinueWatchingOwner, primary: String, current: () -> Boolean,
+    ): Boolean? {
+        fun admitted() = admitsLayout(expected, publisher, current) && backupsCurrent(expected, publisher)
+        return try {
+            if (!admitted()) return null
+            val present = storage.read(backupSlot(expected, publisher, primary)) != null
+            present.takeIf { admitted() }
+        } catch (_: ClassCastException) {
+            null
+        } catch (_: IllegalStateException) {
+            null
+        }
+    }
+
+    @Synchronized
+    internal fun backups(
+        expected: State, publisher: ContinueWatchingOwner, primary: String, current: () -> Boolean,
+    ): LiveBackupLinks? {
+        if (!admitsLayout(expected, publisher, current) || !backupsCurrent(expected, publisher)) return null
+        val slot = backupSlot(expected, publisher, primary)
+        val raw = try { storage.read(slot) } catch (_: ClassCastException) { return null }
+        return LiveBackupLinks.decode(primary, raw)?.takeIf {
+            admitsLayout(expected, publisher, current) && backupsCurrent(expected, publisher)
+        }
+    }
+
+    internal fun saveBackups(
+        expected: State, publisher: ContinueWatchingOwner, links: LiveBackupLinks, current: () -> Boolean,
+    ): Boolean {
+        val encoded = links.encode()
+        val slot = backupSlot(expected, publisher, links.primary)
+        return synchronized(this) {
+            if (!admitsLayout(expected, publisher, current) || !backupsCurrent(expected, publisher)) return false
+            storage.write(slot, encoded)
+            if (!backupsCurrent(expected, publisher)) return false
+            mutableState.value = state.value.copy(backupRevision = expected.backupRevision + 1)
+            true
+        }
+    }
 
     internal fun stationBoard(
         catalogs: List<Catalog>, expected: State, publisher: ContinueWatchingOwner, current: () -> Boolean,

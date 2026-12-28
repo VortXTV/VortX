@@ -12,6 +12,7 @@ import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.focusGroup
@@ -327,6 +328,7 @@ internal fun PlayerChrome(
     liveChannels: List<LivePlayerChannel> = emptyList(),
     liveRestartLabel: String? = null,
     onLiveRestart: (() -> Unit)? = null,
+    onLiveBackup: (() -> Unit)? = null,
     onLiveChannel: (LivePlayerChannel) -> Unit = {},
     jellyfinProgress: JellyfinProgressChoice? = null,
     jellyfinText: JellyfinTextChoice? = null,
@@ -360,6 +362,7 @@ internal fun PlayerChrome(
     onSelectEnginePreference: (PlayerEngineRouter.Override) -> Unit = {},
     /// The guarded snapshot is available only while this mount owns the open Info sheet.
     playbackInfo: () -> List<Pair<String, String>> = { emptyList() },
+    problem: PlaybackProblemUi? = null,
     serverVideoChoices: List<ServerVideoChoice> = emptyList(),
     serverStereoTrack: () -> PlayerTrack? = { null },
     /// Hardware / software decode toggle (mpv-only; hidden on the Dolby Vision player). Software is the
@@ -450,6 +453,13 @@ internal fun PlayerChrome(
     }
     val tvPartyFocus = remember { FocusRequester() }.takeIf { partyButton != null }
     val tvTransportFocus = remember { FocusRequester() }
+    if (problem != null) PlaybackProblemSignals(problem, state)
+    val problemFocus = remember { FocusRequester() }.takeIf {
+        problem != null && !state.hasError && openSheet == ControlSheet.NONE &&
+            (problem.mode == PlaybackProblemUi.Mode.ACTIVE || controlsVisible &&
+                (problem.mode == PlaybackProblemUi.Mode.REPORT || state.isBuffering ||
+                    state.startupEvidence == PlaybackStartupEvidence.AWAITING))
+    }
     // A sheet returns to the control that opened it. This must be per-open rather than a sticky boolean:
     // after a More drill-in closes, a later Sources sheet must return to Sources, not stale More.
     var focusReturnTarget by remember { mutableStateOf<FocusRequester?>(null) }
@@ -632,7 +642,7 @@ internal fun PlayerChrome(
                         requester = tvMoreFocus,
                         left = header.lastOrNull()?.let(shortcutFocus::getValue) ?: tvChromeFocus,
                         right = tvPartyFocus,
-                        down = tvPartyFocus ?: tvTransportFocus,
+                        down = tvPartyFocus ?: problemFocus ?: tvTransportFocus,
                     ),
                 ) {
                     onInteraction()
@@ -652,7 +662,7 @@ internal fun PlayerChrome(
                         Modifier.focusRequester(tvPartyFocus).focusProperties {
                             up = tvMoreFocus
                             left = tvMoreFocus
-                            down = tvTransportFocus
+                            down = problemFocus ?: tvTransportFocus
                         }
                     } else Modifier)
                 }
@@ -776,6 +786,8 @@ internal fun PlayerChrome(
                             ),
                         )
                     }
+                    if (problem != null && (state.hasError || sourceSwitchError != null ||
+                        problem.mode == PlaybackProblemUi.Mode.ACTIVE)) add(problemOption(problem, quickMark = true))
                     sourceChoices.forEach { choice ->
                         val expanded = !compact
                         val sourceLabel = if (expanded) choice.label else choice.addon ?: "Source"
@@ -858,6 +870,8 @@ internal fun PlayerChrome(
                             ),
                         )
                     }
+                    if (problem != null && (state.hasError || sourceSwitchError != null ||
+                        problem.mode == PlaybackProblemUi.Mode.ACTIVE)) add(problemOption(problem, quickMark = true))
                     qualityChoices.forEach { choice ->
                         add(
                             SheetOption(
@@ -1343,6 +1357,7 @@ internal fun PlayerChrome(
                 val textOffer = jellyfinText?.takeIf { it.available() }
                 val conversion = jellyfinVideo?.current()
                 val moreOptions = buildList {
+                    if (problem != null) add(problemOption(problem))
                     if (jellyfinVideo != null && conversion != null) {
                         add(SheetOption(context.getString(R.string.jf_video_restore), false,
                             detail = context.getString(R.string.jf_video_stop),
@@ -1376,6 +1391,15 @@ internal fun PlayerChrome(
                         add(SheetOption(liveRestartLabel ?: "Programme restart unavailable for this source", false,
                             enabled = onLiveRestart != null, dismissOnPick = false, onPick = {
                                 if (openSheet == ControlSheet.MORE) onLiveRestart?.invoke()
+                            }))
+                    }
+                    if (playable.isLive && onLiveBackup != null) {
+                        add(SheetOption(stringResource(R.string.live_backups), false, showChevron = true,
+                            dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.MORE) {
+                                    openSheet = ControlSheet.NONE
+                                    onLiveBackup()
+                                }
                             }))
                     }
                     liveChannels.forEach { channel ->
@@ -1743,6 +1767,10 @@ internal fun PlayerChrome(
             )
             ControlSheet.INFO -> CompositionLocalProvider(LocalGlassOpaque provides true) {
                 val rows = playbackInfo()
+                if (problem?.mode == PlaybackProblemUi.Mode.ACTIVE) {
+                    val decoder = remember(rows) { problemDecoder(rows) }
+                    LaunchedEffect(problem, decoder) { if (decoder != null) problem.tick(decoder) }
+                }
                 val server = playable.playbackLease as? com.vortx.android.mediaserver.MediaServerPlayback
                 // Navigation only. The regular pickers still require the viewer to choose a row.
                 fun review(label: String, sheet: ControlSheet) = SheetOption(label, false, showChevron = true,
@@ -1754,6 +1782,7 @@ internal fun PlayerChrome(
                     title = stringResource(R.string.playback_info_title),
                     options = buildList {
                         add(SheetOption(stringResource(R.string.playback_info_close), false))
+                        if (problem != null) add(problemOption(problem))
                         if (server != null && rows.isNotEmpty() && !sourceSwitching) {
                             if (serverVideoChoices.isNotEmpty()) add(review("Video tracks", ControlSheet.QUALITY))
                             if (state.audioTracks.isNotEmpty()) add(review("Audio", ControlSheet.AUDIO))
@@ -1907,6 +1936,12 @@ internal fun PlayerChrome(
             }
         }
 
+        if (problemFocus != null) {
+            PlaybackProblemControls(problem, Modifier.align(Alignment.TopEnd)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(top = if (controlsVisible) 104.dp else 12.dp, end = 12.dp), problemFocus)
+        }
+
         // Error-to-sources fallback: a failed source lands here instead of a dead black frame.
         if (state.hasError && openSheet != ControlSheet.SOURCES && openSheet != ControlSheet.QUALITY) {
             PlayerErrorOverlay(
@@ -1919,7 +1954,9 @@ internal fun PlayerChrome(
                     onErrorRetry
                 },
                 onBack = onBack,
+                onLiveBackup = onLiveBackup,
                 detail = errorDetail,
+                problem = problem,
             )
         }
     }
@@ -2074,6 +2111,18 @@ private fun replayOptions(context: android.content.Context, menu: ReplayMenu, pi
         if (menu.hasCaptions || menu.captionsOnMute) row(ReplayAction.MUTE, R.string.player_replay_mute,
             context.getString(R.string.player_replay_viewing), selected = menu.captionsOnMute)
     }
+
+@Composable
+private fun problemOption(problem: PlaybackProblemUi, quickMark: Boolean = false): SheetOption {
+    if (quickMark && problem.mode == PlaybackProblemUi.Mode.ACTIVE && problem.marks < PlaybackProblem.MAX_MARKS) {
+        val detail = problem.lastMark?.let {
+            stringResource(R.string.playback_problem_marked, problem.marks, formatTime(it.toLong()))
+        }.orEmpty()
+        return SheetOption(stringResource(R.string.playback_problem_add), false, detail = detail,
+            dismissOnPick = false, onPick = problem::mark)
+    }
+    return SheetOption(stringResource(problem.action), false, showChevron = true, onPick = problem::show)
+}
 
 private fun MutableList<SheetOption>.addDownloadCaptions(
     context: android.content.Context, actions: DownloadCaptionActions, timing: SubtitleTimingUi,
@@ -3241,7 +3290,9 @@ private fun PlayerErrorOverlay(
     isTvPlayer: Boolean,
     onRetry: () -> Unit,
     onBack: () -> Unit,
+    onLiveBackup: (() -> Unit)?,
     detail: String? = null,
+    problem: PlaybackProblemUi? = null,
 ) {
     val recoveryFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
@@ -3257,7 +3308,8 @@ private fun PlayerErrorOverlay(
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier.padding(24.dp),
+            modifier = Modifier.padding(24.dp).verticalScroll(rememberScrollState())
+                .then(tvOverlayFocusTrapModifier(isTvPlayer)),
         ) {
             Text("This source didn't play", style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                 color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
@@ -3270,7 +3322,6 @@ private fun PlayerErrorOverlay(
             )
             Row(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.then(tvOverlayFocusTrapModifier(isTvPlayer)),
             ) {
                 Text(
                     text = if (privateSession) stringResource(R.string.private_play_end) else "Choose another source",
@@ -3300,6 +3351,21 @@ private fun PlayerErrorOverlay(
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                 )
             }
+            if (onLiveBackup != null) {
+                var backupFocused by remember { mutableStateOf(false) }
+                Text(
+                    stringResource(R.string.live_backups), color = Color.White, fontWeight = FontWeight.SemiBold,
+                    style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
+                    modifier = Modifier.vortxGlass(shape = RoundedCornerShape(8.dp),
+                        fillAlpha = VortXGlass.navigationFillAlpha, shadow = VortXGlass.Shadow.disc)
+                        .then(tvOverlayFocusExitModifier(isTvPlayer))
+                        .then(if (backupFocused) Modifier.border(2.dp, Color.White, RoundedCornerShape(8.dp)) else Modifier)
+                        .onFocusChanged { backupFocused = it.isFocused }
+                        .clickable(onClick = onLiveBackup).heightIn(min = 48.dp)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                )
+            }
+            PlaybackProblemControls(problem)
         }
     }
 }

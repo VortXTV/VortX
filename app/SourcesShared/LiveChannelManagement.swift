@@ -4,6 +4,8 @@ import Combine
 /// The editor uses the complete inventory. Everything that can select a channel uses the
 /// projection instead, including the capability checked again by delayed playback actions.
 struct LiveStationCatalogue {
+    let id = UUID()
+    let alternatives = LiveAlternativeIndex()
     let complete: LiveStationBoard
     let visible: LiveStationBoard
     let layouts: [String: LiveChannelLayout]

@@ -1,5 +1,7 @@
 package com.vortx.android.ui.tv
 
+import com.vortx.android.ui.components.LiveBackupButton
+import com.vortx.android.iptv.LiveBackupMenu
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -200,6 +202,7 @@ fun TvDetailScreen(
     /** A VortX link opened this page: Watch takes focus once it is ready, unless the viewer has moved. */
     focusWatchWhenReady: Boolean = false,
     partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
+    liveBackups: LiveBackupMenu? = null,
 ) {
     DisposableEffect(viewModel, autoWatch, partyRoom) {
         viewModel.browsingMovie = !autoWatch
@@ -210,6 +213,7 @@ fun TvDetailScreen(
         }
     }
     val metaState by viewModel.meta.collectAsStateWithLifecycle()
+    val liveUnavailable = liveBackups != null && viewModel.metaUnavailable.collectAsStateWithLifecycle().value
     val streamsState by viewModel.streams.collectAsStateWithLifecycle()
     val playback by viewModel.playback.collectAsStateWithLifecycle()
     val watchlisted by viewModel.watchlisted.collectAsStateWithLifecycle()
@@ -332,11 +336,15 @@ fun TvDetailScreen(
             )
             LaunchedEffect(localFocus) { runCatching { localFocus.requestFocus() } }
         } else when (val meta = metaState) {
-            is UiState.Loading -> TvDetailLoading(title)
+            is UiState.Loading -> if (liveUnavailable) {
+                TvError(androidx.compose.ui.res.stringResource(com.vortx.android.R.string.live_channel_unavailable),
+                    onRetry = viewModel::retryMeta)
+            } else TvDetailLoading(title)
             // Retry must retain this detail route. Sending the remote Back here used to discard the title
             // instead of retrying its failed metadata request.
             is UiState.Error -> TvError(meta.message, onRetry = viewModel::retryMeta)
             is UiState.Success -> TvDetailContent(
+                liveBackups = liveBackups,
                 partyRoom = partyRoom,
                 viewModel = viewModel,
                 detail = meta.data,
@@ -365,11 +373,17 @@ fun TvDetailScreen(
                 focusWatchWhenReady = focusWatchWhenReady,
             )
         }
+        if (liveBackups != null && (metaState is UiState.Error || liveUnavailable)) {
+            LiveBackupButton(liveBackups, tv = true, canSwitch = { viewModel.isRouteAdmissionCurrent() },
+                exit = { viewModel.abandonPlaybackRoute() },
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = TvDimens.edge))
+        }
     }
 }
 
 @Composable
 private fun TvDetailContent(
+    liveBackups: LiveBackupMenu?,
     partyRoom: com.vortx.android.party.WatchPartyRoom?,
     viewModel: DetailViewModel,
     detail: MetaDetail,
@@ -859,6 +873,11 @@ private fun TvDetailContent(
                         onClick = { if (onManualAction()) viewModel.refreshSources() },
                         modifier = Modifier.focusRequester(sourcesFocus),
                     )
+                }
+                if (liveBackups != null && !playbackPending && playback !is Playback.Resolving) {
+                    LiveBackupButton(liveBackups, tv = true, canSwitch = { viewModel.isRouteAdmissionCurrent() &&
+                        viewModel.playback.value !is Playback.Resolving && viewModel.playback.value !is Playback.Ready },
+                        exit = { viewModel.abandonPlaybackRoute() })
                 }
                 ServerLookupNotices(viewModel, tv = true, onManualAction = onManualAction)
                 TvSourceList(

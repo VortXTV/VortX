@@ -1616,6 +1616,8 @@ struct SettingsView: View {
                 .lineLimit(3...10)
                 .autocorrectionDisabled(true)
                 .focusSection()
+            Text("To mark a playback issue, choose Record a problem in Player settings. The local report works with logging off.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             // Gated diagnostic logging: turning it on starts the once-a-second heartbeat immediately
             // (no relaunch); the same key can also be set with VORTX_PROBE=1 at launch.
             choiceRow(String(localized: "Diagnostic logging"),

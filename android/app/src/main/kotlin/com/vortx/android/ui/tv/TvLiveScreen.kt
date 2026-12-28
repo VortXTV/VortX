@@ -1,5 +1,7 @@
 package com.vortx.android.ui.tv
 
+import com.vortx.android.ui.components.LiveBackupEditor
+import com.vortx.android.ui.components.rememberLiveBackupAccess
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -114,6 +116,8 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                 var showGuide by remember { mutableStateOf(false) }
                 val board = rememberLiveBoard(s.data, live, openedFor, publisher, current) ?: return TvLoading(modifier)
                 var editing by remember(board) { mutableStateOf(false) }
+                val backupAccess = rememberLiveBackupAccess(publisher)
+                var editingBackups by remember(board, backupAccess, openedFor.backupRevision) { mutableStateOf(false) }
                 // The tile, guide, Previous and reminders all lead to source selection.
                 val open: (LiveStationBoard.Listing) -> Unit = { listing ->
                     if (current() && live.isCurrent(openedFor) && current()) onItem(listing.item, listing.channel.key)
@@ -122,7 +126,10 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                 val channels = board.channels
                 androidx.compose.runtime.key(publisher, openedFor.binding) {
                     CompositionLocalProvider(LocalLiveBoardCurrent provides current, LocalLiveStationBoard provides board) {
-                        if (editing) {
+                        if (editingBackups && backupAccess != null) {
+                            LiveBackupEditor(viewModel, s, board, live, openedFor, publisher, backupAccess,
+                                tv = true, modifier = modifier) { editingBackups = false }
+                        } else if (editing) {
                             LiveChannelEditor(board, live, openedFor, publisher, tv = true, modifier = modifier) { editing = false }
                         } else if (showGuide && board.channels.isNotEmpty()) {
                             TvLiveGuideScreen(
@@ -143,7 +150,10 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                                     onManage = {
                                         numberInput.cancel()
                                         if (current()) editing = true
-                                    })
+                                    }, onBackups = backupAccess?.let { allowed -> {
+                                        numberInput.cancel()
+                                        if (allowed() && current()) editingBackups = true
+                                    } })
                                 LiveNumberOverlay(numberInput, Modifier.align(Alignment.TopEnd).padding(TvDimens.edge))
                             }
                         }
@@ -164,6 +174,7 @@ private fun TvLiveContent(
     modifier: Modifier,
     onGuide: () -> Unit,
     onManage: () -> Unit,
+    onBackups: (() -> Unit)?,
 ) {
     val colors = VortXTheme.colors
     val current = LocalLiveBoardCurrent.current
@@ -220,6 +231,9 @@ private fun TvLiveContent(
                     if (board.playlists.isNotEmpty()) {
                         TvFilterChip(stringResource(R.string.live_manage_channels), false, onManage,
                             modifier = if (rails.isEmpty()) Modifier.focusRequester(firstCardFocus) else Modifier)
+                    }
+                    if (onBackups != null && board.channels.isNotEmpty()) {
+                        TvFilterChip(stringResource(R.string.live_backups), false, onBackups)
                     }
                     if (previous != null) {
                         val description = stringResource(R.string.live_previous_description, previous.item.name)

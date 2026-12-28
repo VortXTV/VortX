@@ -5,16 +5,22 @@ enum SourceControlsLayoutContractTests {
     static func main() throws {
         let source = try String(contentsOfFile: "app/SourcesiOS/iOSDetailView.swift", encoding: .utf8)
         let controls = source.components(separatedBy: "@ViewBuilder private var controlBar: some View {")[1]
-            .components(separatedBy: "/// The visible quality dropdown")[0]
-        precondition(!controls.contains("HStack(spacing: Theme.Space.sm) {\n                    // Watch-Now"))
-        precondition(controls.contains("VStack(alignment: .leading, spacing: Theme.Space.sm) {\n                    // Watch-Now"))
-        let selectors = controls.components(separatedBy: "FlowLayout(spacing: Theme.Space.sm) {")[1]
-            .components(separatedBy: "}")[0]
-        for menu in ["qualityMenu", "launchPlayerMenu", "audioLanguageMenu"] {
-            precondition(selectors.contains(menu))
-        }
-        precondition(controls.contains(".disabled(loading)"))
-        precondition(controls.contains("playBest(groups.flatMap(\\.streams), best)"))
+            .components(separatedBy: "\n    }")[0]
+            .components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("//") }.joined(separator: "\n")
+        let stack = "VStack(alignment: .leading, spacing: Theme.Space.sm) {"
+        precondition(controls.hasPrefix(stack + "\nif let best = bestStream,")
+                     && controls.contains("\n\(stack)\nif showsPrimaryPlayButton {"),
+                     "Play and selectors stack vertically above the All sources row")
+        let play = controls.components(separatedBy: "if showsPrimaryPlayButton {")[1]
+            .components(separatedBy: "FlowLayout(")[0]
+        precondition(play.contains("let waitingForWatch = loading && earlyWatchGeneration == nil")
+                     && play.contains(".disabled(waitingForWatch || watchPreparation != nil)"),
+                     "Watch waits for sources without an early offer and blocks duplicate preparation")
+        precondition(play.contains("playBest(groups.flatMap(\\.streams), best)"))
+        precondition(controls.contains("}\nFlowLayout(spacing: Theme.Space.sm) {\nqualityMenu\nlaunchPlayerMenu\naudioLanguageMenu\n}"),
+                     "all selectors wrap below the optional Play button")
+        precondition(controls.contains("showAllSources.toggle()"))
         let glass = try String(contentsOfFile: "app/SourcesShared/GlassStyle.swift", encoding: .utf8)
         let chip = glass.components(separatedBy: "func vortxGlassChip(selected: Bool, tint: Color = Theme.Palette.accent) -> some View {")[1]
             .components(separatedBy: "/// A list-row / stream-row")[0]

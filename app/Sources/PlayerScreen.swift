@@ -2542,7 +2542,7 @@ struct PlayerScreen: View {
 
     private enum Panel: Identifiable, Equatable {
         case speed, subtitles, subtitleSettings, secondarySubtitles, subtitleLanguage(code: String, label: String), audio, audioSettings, video, sources, sourceAudio, episodes, info, playerSettings, sleep, quality, chapters, engine
-        case queue, queueItem(UUID), customizeControls, replay
+        case queue, queueItem(UUID), customizeControls, replay, liveAlternatives
         var id: Int {
             switch self {
             case .speed: 0; case .subtitles: 1; case .subtitleSettings: 2; case .audio: 3
@@ -2550,7 +2550,7 @@ struct PlayerScreen: View {
             case .playerSettings: 8; case .sleep: 9; case .episodes: 10; case .quality: 11
             case .chapters: 12; case .engine: 13; case .secondarySubtitles: 14
             case .subtitleLanguage: 15; case .sourceAudio: 16
-            case .queue: 17; case .queueItem: 18; case .customizeControls: 19; case .replay: 20
+            case .queue: 17; case .queueItem: 18; case .customizeControls: 19; case .replay: 20; case .liveAlternatives: 21
             }
         }
         var title: String {
@@ -2566,6 +2566,7 @@ struct PlayerScreen: View {
             case .queue, .queueItem: "Playback Queue"
             case .customizeControls: String(localized: "Customize player controls")
             case .replay: String(localized: "Replay tools")
+            case .liveAlternatives: String(localized: "Alternative channels")
             }
         }
         /// These panels can lead to a file picker before a replacement stream is ready.
@@ -3288,6 +3289,8 @@ struct PlayerScreen: View {
     // The active stream (changes on a manual source switch or an automatic failover hop), seeded from
     // the launch url/headers in onAppear so the first load is unchanged.
     @State private var delayedLiveMount: LiveProgrammePlayback.Mount?
+    @State private var liveAlternativePicker: LiveAlternativePicker?
+    @Environment(\.accessibilityReduceMotion) private var reducePlayerMotion
     @State private var liveSeekPending = false
     @State private var curURL: URL?
     @State private var curHeaders: [String: String]?
@@ -3426,6 +3429,8 @@ struct PlayerScreen: View {
 
     // Playback-info overlay rows, refreshed while the Info panel is open.
     @State private var playbackInfoSample: PlaybackInfoSample?
+    @State private var problemRecorder = PlaybackProblemSession()
+    @State private var showPlaybackProblem = false
     @Environment(\.accessibilityReduceTransparency) private var infoReduceTransparency
 
     // The body is split into three chained views because Xcode 26 cannot type-check the whole modifier
@@ -3584,6 +3589,7 @@ struct PlayerScreen: View {
 
     private var playerContent: some View {
         playerSceneWithWatchPartyOwnership
+        .overlay { playbackProblemHost }
         .movieFileDialog(movieFiles)
         // The timing notice and the ear bar: over the top of the picture, outside every alert, panel and
         // sheet. The notice is never focusable (design 5.10); the bar takes its own presses (design S3).
@@ -3621,6 +3627,9 @@ struct PlayerScreen: View {
         .onValueChange(of: subtitleTiming.fits) { _ in refreshAddonSubtitleRows() }
         // Panels and the failure screen list sources, so they follow every engine change.
         .onValueChange(of: panel != nil || loadFailed) { listsSources in engineChanges.followAll(listsSources) }
+        .onValueChange(of: liveAlternativeExpired) { expired in
+            if expired { close() }
+        }
         .onValueChange(of: browserExpired) { invalid in
             guard invalid else { return }
             if panel != .episodes || loadFailed { playerBrowser = nil }
@@ -4093,7 +4102,7 @@ struct PlayerScreen: View {
 
             // Keep the failed player parked while browsing. Closing the picker
             // returns to the error, and a failed Next never offers the old file.
-            if loadFailed && (failedEpisodeResolutionID != nil || panel?.isSourcePicker != true) {
+            if loadFailed && (failedEpisodeResolutionID != nil || panel?.isSourcePicker != true && panel != .liveAlternatives) {
                 loadErrorOverlay
             } else if panel == .episodes, playerBrowser != nil {
                 PlayerBrowserView(menu: $playerBrowser, activate: activatePlayerCard, close: closePlayerBrowser)
@@ -4108,7 +4117,7 @@ struct PlayerScreen: View {
             // Always-present escape hatch until the first frame arrives: a top-most close button so the
             // player remains closable even with the spinner covering the tap-to-restore layer.
             // Disappears once playback starts and the normal controls take over.
-            if !hasStartedPlaying {
+            if !hasStartedPlaying, panel != .liveAlternatives {
                 VStack {
                     HStack {
                         Button { leavePlayback() } label: {
@@ -12031,6 +12040,9 @@ struct PlayerScreen: View {
     }
 
     @ViewBuilder private var loadErrorActions: some View {
+        if canChooseLiveAlternative {
+            Button { openLiveAlternatives() } label: { Label("Alternative channels", systemImage: "arrow.triangle.swap").padding(6) }
+        }
         if let request = failedEpisodeSources, request.canPresent {
             Button { showFailedEpisodeSources(request) } label: {
                 Label("Choose episode source", systemImage: "rectangle.stack").padding(6)
@@ -12039,6 +12051,11 @@ struct PlayerScreen: View {
             Button { openPanel(.sources) } label: { Label("Other sources", systemImage: "rectangle.stack").padding(6) }
         }
         Button { retryPlaybackByUser() } label: { Label("Retry", systemImage: "arrow.clockwise").padding(6) }
+        if canRecordPlaybackProblem() {
+            Button { openPlaybackProblem() } label: {
+                Label(problemRecorder.problemTitle, systemImage: "waveform.path.ecg").padding(6)
+            }
+        }
         Button { leavePlayback() } label: { Label("Back", systemImage: "chevron.left").padding(6) }
     }
 
@@ -12292,6 +12309,60 @@ struct PlayerScreen: View {
             } else {
                 showEngineNotice(String(localized: "The live window changed or seeking is unavailable."))
             }
+        }
+    }
+
+    private var canChooseLiveAlternative: Bool {
+        guard let navigation = liveNavigation, navigation.canChooseAlternative, ownsLivePresentation(),
+              !playbackExited, isLive, !isTrailer, downloadedPlayback == nil, !castOwnsPlayback,
+              watchPartyPanelModel == nil, !showWatchParty, !switchingEpisode, pendingAdvance == nil,
+              supersededAdvance == nil, failedEpisodeResolutionID == nil,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              let meta = curMeta, meta.type == navigation.steps.current.type,
+              meta.libraryId == navigation.steps.current.id, meta.videoId == meta.libraryId else { return false }
+        return true
+    }
+
+    private var liveAlternativeExpired: Bool {
+        guard panel == .liveAlternatives, let picker = liveAlternativePicker else { return false }
+        return !canChooseLiveAlternative || !picker.request.isCurrent ||
+            !picker.matches(source: sourceSwitchGeneration, episode: episodeSwitchGeneration,
+                            load: coordinator.player?.activeLoadToken, failed: loadFailed)
+    }
+
+    private func openLiveAlternatives() {
+        guard canChooseLiveAlternative, let navigation = liveNavigation,
+              loadFailed || (panel == .playerSettings && acceptsPlayerCommand(withPanel: true)) else { return }
+        liveAlternativePicker = navigation.alternativePicker(source: sourceSwitchGeneration, episode: episodeSwitchGeneration,
+                                                            load: coordinator.player?.activeLoadToken, failed: loadFailed)
+        openPanel(.liveAlternatives)
+    }
+
+    private var liveAlternativeRows: [Row] {
+        guard canChooseLiveAlternative, let picker = liveAlternativePicker, picker.request.isCurrent,
+              picker.matches(source: sourceSwitchGeneration, episode: episodeSwitchGeneration,
+                             load: coordinator.player?.activeLoadToken, failed: loadFailed) else {
+            return [Row(label: String(localized: "The channel list has changed. Open Live TV to choose a channel."), isStatus: true)]
+        }
+        let list = picker.request.list
+        guard !list.choices.isEmpty else {
+            return [Row(label: String(localized: "No linked channels are available right now."), isStatus: true)]
+        }
+        let hint = Row(label: String(localized: "Choose a channel to see its live sources."), isStatus: true)
+        return [hint] + list.choices.map { entry in
+            let name = entry == list.primary ? String(localized: "Return to primary · \(entry.channel.name)") : entry.channel.name
+            return Row(label: name, detail: entry.detail, wraps: true) { chooseLiveAlternative(entry.id, picker: picker) }
+        }
+    }
+
+    private func chooseLiveAlternative(_ key: String, picker: LiveAlternativePicker) {
+        guard panel == .liveAlternatives, liveAlternativePicker?.id == picker.id, ownsLivePresentation(),
+              canChooseLiveAlternative, let navigation = liveNavigation, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              picker.matches(source: sourceSwitchGeneration, episode: episodeSwitchGeneration,
+                             load: coordinator.player?.activeLoadToken, failed: loadFailed),
+              loadFailed || acceptsPlayerCommand(withPanel: true) else { return }
+        if !navigation.openAlternative(key, picker: picker, leave: { leavePlayback() }) {
+            liveAlternativePicker = nil
         }
     }
 
@@ -12925,6 +12996,7 @@ struct PlayerScreen: View {
         // policy, so this fencing does not make Back/X or a manual Skip forget the user's choice.
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         guard target.isFinite else { return }
+        problemRecorder.accept(.seek, read: playbackProblemReading)
         noteTorrentReadSeek()
         subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
         let mpvOwner = (coordinator.player as? MPVMetalViewController)?.activeLoadToken
@@ -12972,6 +13044,7 @@ struct PlayerScreen: View {
         #endif
         guard delta.isFinite, currentTime.isFinite else { return }
         if handleDeferredResumeUserSeek(.relative(delta)) {
+            problemRecorder.accept(.seek, read: playbackProblemReading)
             noteTorrentReadSeek()
             AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
             pendingPlayerStep = nil
@@ -14011,7 +14084,7 @@ struct PlayerScreen: View {
     }
 
     private var keyboardPresentationAvailable: Bool {
-        !playbackExited && !showExternalChooser && !showShare && !showWatchParty &&
+        !playbackExited && !showPlaybackProblem && !showExternalChooser && !showShare && !showWatchParty &&
         grabbedFrame == nil && !externalLinkDead && !subtitleLoadFailed
     }
 
@@ -15561,6 +15634,57 @@ struct PlayerScreen: View {
         return lease.selectedMissingParts(for: media)
     }
 
+    private func canRecordPlaybackProblem() -> Bool {
+        guard privatePlayback == nil, !isTrailer, !playbackExited, !castOwnsPlayback, watchPartyScenePhase == .active,
+              PlaybackProblemViewer.inPlayer(coordinator.player),
+              liveNavigation == nil || ownsLivePresentation(),
+              downloadedPlayback == nil || (downloadMountAdmitted && downloadedPlayback?.ownsCurrentContext(core: core) == true)
+        else { return false }
+        return PlaybackProblemViewer.allows(playbackMutationTarget)
+    }
+
+    private var playbackProblemState: PlaybackProblemState {
+        if reconnecting { return .recovering }
+        if loadFailed { return .failed }
+        if playbackDeadlineClock.isPaused { return .paused }
+        if !hasStartedPlaying { return .starting }
+        if scrubbing || liveSeekPending { return .seeking }
+        if buffering { return .buffering }
+        return isPaused ? .paused : .playing
+    }
+
+    private func playbackProblemReading() -> PlaybackProblemInput<PlaybackInfoOwner>? {
+        guard canRecordPlaybackProblem() else { return nil }
+        let player = coordinator.player
+        return .init(mount: PlaybackInfoOwner(player), state: playbackProblemState,
+                     route: PlaybackProblemRoute(player),
+                     position: confirmedRawPosition(owner: player?.activeLoadToken))
+    }
+
+    private func retirePlaybackProblem() {
+        problemRecorder.discard()
+        showPlaybackProblem = false
+    }
+
+    private func openPlaybackProblem() {
+        guard canRecordPlaybackProblem() else { retirePlaybackProblem(); return }
+        if panel != nil { close() }
+        touchOptionsVisible = false
+        showPlaybackProblem = true
+    }
+
+    private var playbackProblemHost: some View {
+        PlaybackProblemHost(recorder: problemRecorder, presented: $showPlaybackProblem,
+            state: playbackProblemState, allowed: canRecordPlaybackProblem, read: playbackProblemReading,
+            showControls: !isLocked && !stillWatchingPrompt && !touchOptionsVisible && panel == nil
+                && !showWatchParty && subtitleTiming.earTool == nil,
+            showEntry: !loadFailed && (!hasStartedPlaying || reconnecting || buffering),
+            topInset: !hasStartedPlaying || (controlsVisible && !loadFailed) ? 74 : 14)
+        .onValueChange(of: firstFrameCoverMedia) { _ in retirePlaybackProblem() }
+        .onValueChange(of: playbackSessionID) { _ in retirePlaybackProblem() }
+        .onValueChange(of: playbackExited || castOwnsPlayback) { if $0 { retirePlaybackProblem() } }
+    }
+
     private var playbackInfoPlayer: (any PlayerEngine)? {
         guard panel == .info, watchPartyScenePhase == .active, keyboardPresentationAvailable,
               !loadFailed, !castOwnsPlayback, !stillWatchingPrompt, !isLocked, pendingAdvance?.issued != true,
@@ -15602,6 +15726,10 @@ struct PlayerScreen: View {
                             if p == .customizeControls {
                                 PlayerActionEditor(layout: $playerActionLayout).padding()
                             } else if p == .info {
+                                if canRecordPlaybackProblem() {
+                                    Button(problemRecorder.problemTitle) { openPlaybackProblem() }
+                                        .buttonStyle(.bordered).padding(.top)
+                                }
                                 PlaybackInfoReadout(sample: $playbackInfoSample, sourceRows: {
                                     PlaybackInfo.sourceRows(title: curTitle, stream: curSourceStream,
                                         groups: mountedSourceEvidence, url: curURL, installation: mountedInstallation,
@@ -15856,6 +15984,7 @@ struct PlayerScreen: View {
 
     private func rows(for p: Panel) -> [Row] {
         switch p {
+        case .liveAlternatives: return liveAlternativeRows
         case .queue:
             return playbackQueueRows
         case .queueItem(let id):
@@ -16184,6 +16313,9 @@ struct PlayerScreen: View {
                     openPanel(.replay)
                 })
             }
+            if canRecordPlaybackProblem() {
+                rows.append(Row(label: problemRecorder.problemTitle, detail: "›") { openPlaybackProblem() })
+            }
             if PlayerActionSettings.canEdit {
                 rows.append(Row(label: String(localized: "Customize player controls"), detail: "›") {
                     guard PlayerActionSettings.canEdit else { return }
@@ -16192,6 +16324,9 @@ struct PlayerScreen: View {
             }
             if isEpisodePlaybackContext {
                 rows.append(Row(label: "Episode list & refresh  ›") { openPanel(.episodes) })
+            }
+            if canChooseLiveAlternative {
+                rows.append(Row(label: String(localized: "Alternative channels"), detail: "›") { openLiveAlternatives() })
             }
             if isLive, !isTrailer, watchPartyPanelModel == nil {
                 if let offer = liveProgrammeOffer {
@@ -16809,13 +16944,14 @@ struct PlayerScreen: View {
         // in-flight source/key receipts remain latched. Newly installed sources join independently.
         if p == .subtitles { fetchAddonSubtitles(retryFailures: true) }
         panelRows = rows(for: p)
-        withAnimation(.easeInOut(duration: 0.15)) { panel = p }
+        withAnimation(reducePlayerMotion ? nil : .easeInOut(duration: 0.15)) { panel = p }
     }
     private func close() {
+        if panel == .liveAlternatives { liveAlternativePicker = nil; panelRows = [] }
         movieFiles.cancel()
         playerBrowser = nil
         refreshTask?.cancel()   // a debounced refresh keyed to the now-closing panel must not fire (#20)
-        withAnimation(.easeInOut(duration: 0.15)) { panel = nil }
+        withAnimation(reducePlayerMotion ? nil : .easeInOut(duration: 0.15)) { panel = nil }
         scheduleHide()
     }
 

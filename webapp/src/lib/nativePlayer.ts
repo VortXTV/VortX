@@ -3,8 +3,9 @@ import { mountPlayerBrowser } from "./playerBrowseView";
 import { mountActionBar } from "./playerActions";
 import { viewerLocal } from "./viewerLocal";
 import { infoKey, openInfo } from "./playbackInfo";
-import { nativeInfo } from "./nativePlaybackInfo";
 import { nativeReplay } from "./nativeReplay";
+import { decoderCategory, nativeInfo } from "./nativePlaybackInfo";
+import { mountPlaybackProblem } from "./playbackProblem";
 import { el, escapeHtml } from "./dom";
 import { captureProgressAdmission, cwPosition, recordProgress } from "./store";
 import {
@@ -89,8 +90,16 @@ let browser: ReturnType<typeof mountPlayerBrowser> | undefined;
 let info: ReturnType<typeof openInfo> | undefined;
 let controlsMenu: ReturnType<typeof nativeControlsMenu> | undefined;
 let replay: ReturnType<typeof nativeReplay> | undefined;
+let problem: ReturnType<typeof mountPlaybackProblem>;
+
+// A rejected start can leave a Back-only overlay after the bridge releases ownership.
+export function retireNativeProblem() {
+  problem?.dispose();
+  problem = undefined;
+}
 
 export function dismissNativeBrowser() {
+  if (problem?.dismiss()) return true;
   if (info) { info.dismiss(); return true; }
   return controlsMenu?.dismiss() || (browser?.dismiss() ?? false);
 }
@@ -122,6 +131,7 @@ function render(host: HTMLElement, title: string, hasNextEpisode: boolean, canBr
       <span style="${TIME_TEXT_STYLE}"><span data-native-position>0:00</span> /</span>
       <button type="button" data-native-action="time-label" title="${escapeHtml(TIME_LABEL_COPY.LABEL_HINT)}">0:00</button>
       <button type="button" data-native-action="info" hidden aria-keyshortcuts="I" title="Playback info (I)">Playback info</button>
+      <button type="button" data-native-action="problem" data-problem-open aria-haspopup="dialog" hidden>Record a problem</button>
       <button type="button" data-native-action="more" data-player-more aria-expanded="false" aria-haspopup="menu" hidden>More</button>
       <span data-native-clock role="timer" aria-live="off" style="${TIME_TEXT_STYLE}" hidden></span>
     </div>
@@ -283,7 +293,8 @@ function stopMonitoring(): void {
   statusTimer = null;
 }
 
-function teardown(): void {
+function teardown(keepProblem = false): void {
+  if (!keepProblem) retireNativeProblem();
   replay?.dispose();
   replay = undefined;
   controlsMenu?.close(false);
@@ -340,6 +351,7 @@ export async function closeNative(): Promise<void> {
 
 async function togglePause(host: HTMLElement, current: () => boolean): Promise<void> {
   paused = !paused;
+  problem?.sample();
   await setNativePaused(paused);
   if (!current()) return;
   replay?.refresh();
@@ -440,12 +452,12 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
       event.stopImmediatePropagation();
       return;
     }
-    if (controlsMenu?.key(event) || info?.key(event) || (!info && browser?.key(event))) {
+    if (problem?.key(event) || controlsMenu?.key(event) || info?.key(event) || (!info && browser?.key(event))) {
       event.preventDefault();
       event.stopImmediatePropagation();
       return;
     }
-    if (info || browser?.panel() || controlsMenu?.active()) return;
+    if (problem?.panel() || info || browser?.panel() || controlsMenu?.active()) return;
     const isEscape = event.key === "Escape" || event.code === "Escape";
     revealChrome(host);
     if (modified(event)) return;
@@ -545,12 +557,15 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   // Legacy progress is suitable for the clock only. Until this file reports a
   // confirmed time, transfer the same trusted start used to open it.
   let transferTime: number | undefined;
+  let misses = 0;
+  let failedMount: (() => boolean) | undefined;
   const move = async <T>(action: () => Promise<T>) => {
     nearEnd = null;
     seekRevision++;
     info?.update(nativeInfo());
     transferTime = undefined;
     seeksPending++;
+    problem?.sample();
     try { return await action(); } finally { seeksPending--; }
   };
   const seekBy = (seconds: number) => {
@@ -575,6 +590,27 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     refresh?.();
   };
   wireControls(host, ownsControls, canControl, seekBy, showInfo, options.onNextEpisode ? advance : undefined);
+  if (!("privatePlayback" in options && options.privatePlayback)) {
+    problem = mountPlaybackProblem(host, {
+      desktop: () => ({
+        state: failedMount ? "Failed" : !started ? "Starting" : seeksPending ? "Seeking" :
+          paused ? "Paused" : misses >= 2 ? "Unavailable" : "Transport ready",
+        seconds: transferTime,
+      }),
+    }, {
+      current: () => !requestedNext && options.canControl?.() !== false &&
+        (failedMount ? admitted() && failedMount() && (!nativePlaybackOwned() || playbackCurrent?.() === true) : current()),
+      beforeOpen: () => {
+        if (info || browser?.panel() || controlsMenu?.active()) return false;
+        revealChrome(host);
+        return true;
+      },
+      restore: () => {
+        revealChrome(host);
+        host.querySelector<HTMLButtonElement>("[data-problem-open]")?.focus();
+      },
+    });
+  }
   clockStyle = clockStyleFor();
   renderTime(host);
   renderClock(host);
@@ -598,9 +634,12 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     // document-level shortcut handler claiming keys after the typed mpv command was rejected.
     removeKeyHandler();
     wireBackOnly(host);
+    failedMount = captureMount(host);
+    problem?.failed();
     return;
   }
   playbackCurrent = captureNativePlayback();
+  problem?.sample();
   const infoButton = host.querySelector<HTMLElement>('[data-native-action="info"]');
   if (infoButton) infoButton.hidden = false;
   controlsMenu = nativeControlsMenu(host, canControl);
@@ -623,6 +662,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   if (options.canControl) gamepadHandler = ({ action, repeat, multiplier }) => {
     if (!canControl() || document.hidden || (isTypingTarget(document.activeElement) &&
         !browser?.panel()?.contains(document.activeElement))) return false;
+    if (problem?.gamepad(action, repeat)) return true;
     if (info) return info.gamepad(action, repeat);
     if (browser?.panel()) return browser.gamepad({ action, repeat });
     const move = action === "moveLeft" || action === "moveUp" ? -1 : action === "moveRight" || action === "moveDown" ? 1 : 0;
@@ -666,6 +706,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     if (current() && (requestedNext || options.canControl?.() !== false)) return true;
     retired = true;
     replay?.dispose();
+    retireNativeProblem();
     controlsMenu?.close(false);
     info?.dismiss(false);
     stopMonitoring();
@@ -679,6 +720,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     if (!sessionBound || requestedNext) return;
     replay?.progress(progress);
     transferTime = position.seconds;
+    problem?.sample(true);
     // The store removes a nearly finished item. Wait for confirmed EOF before making that change.
     if (progress.positionMs / progress.durationMs >= FINISHED_FRACTION) {
       nearEnd = { at: performance.now(), duration: position.duration };
@@ -692,10 +734,10 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   });
 
   let pending: { expired: boolean } | null = null;
-  let misses = 0;
   const missed = () => {
     nearEnd = null;
     if (++misses === 2) {
+      problem?.sample();
       setStatus(host, "Playback status unavailable. You can still use the controls or go back.");
       revealChrome(host);
     }
@@ -713,7 +755,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     pending = poll;
     const requestedAt = performance.now();
     const panel = !document.hidden && canControl() ? info : undefined;
-    const status = await nativeStatus(!!panel).catch(() => null);
+    const recordDetails = problem?.desktopDetails();
+    const status = await nativeStatus(!!panel || !!recordDetails).catch(() => null);
     pending = null;
     if (!ownsMonitor() || poll.expired || poll.revision !== seekRevision) return;
     if (panel && panel === info && !document.hidden && canControl()) {
@@ -730,13 +773,16 @@ export async function playNative(stream: Stream, title: string, options: NativeP
         revealChrome(host);
       }
       misses = 0;
+      recordDetails?.(decoderCategory(status.details));
       return;
     }
     if (status.state === "failed") {
       ++session;
       setStatus(host, "Playback stopped unexpectedly.");
-      teardown();
+      teardown(true);
       wireBackOnly(host, playbackCurrent);
+      failedMount = captureMount(host);
+      problem?.failed();
       return;
     }
     // A stop, initial idle or legacy state without an explicit end only dismisses the overlay.

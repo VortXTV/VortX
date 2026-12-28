@@ -123,7 +123,7 @@ type BrowserVideo = HTMLVideoElement & {
   webkitAudioDecodedByteCount?: number;
 };
 
-function route(video: BrowserVideo) {
+export function outputRoute(video: BrowserVideo): "Remote playback" | "Selected device" | "System default" | undefined {
   try {
     if (video.remote?.state === "connected" || video.webkitCurrentPlaybackTargetIsWireless) return "Remote playback";
     if (typeof video.sinkId === "string") return video.sinkId ? "Selected device" : "System default";
@@ -177,7 +177,7 @@ export function webInfoReader(video: BrowserVideo, hls: Hls | null, info: Return
       ]],
       ["Audio", [["Estimated audio bitrate", rate("audio")]]],
       ["Output", [
-        ["Audio route", route(video)],
+        ["Audio route", outputRoute(video)],
         ["Player volume", video.muted ? "Muted" : measured(video.volume, 1) ? Math.round(video.volume * 100) + "%" : undefined],
         ["Picture in picture", document.pictureInPictureElement === video ? "Active" : undefined],
       ]],

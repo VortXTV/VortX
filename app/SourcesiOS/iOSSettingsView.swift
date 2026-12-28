@@ -1112,6 +1112,8 @@ struct iOSSettingsView: View {
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 #endif
+            Text("To mark a playback issue, choose Record a problem in Player settings. The local report works with logging off.")
+                .font(.caption).foregroundStyle(.secondary)
             // Gated diagnostic logging: turning it on starts the once-a-second heartbeat immediately
             // (no relaunch); the same key can also be set with VORTX_PROBE=1 at launch.
             Toggle("Diagnostic logging", isOn: $probeLogging)

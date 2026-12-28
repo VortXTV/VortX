@@ -131,3 +131,74 @@ test("ten thousand synthetic stations stay unique through ordering, hidden group
   assert.equal(new Set(visible).size, 5000);
   assert.equal(visible[0].id, "50");
 });
+
+test("Live alternatives persist only validated links scoped to current account, binding and each playlist", async () => {
+  const { LiveAlternatives } = await import("./liveAlternatives.ts");
+  const store = storage();
+  globalThis.localStorage = store;
+  let active = true;
+  const open = (profile = viewer, enabled = () => active) => {
+    const lineup = new LiveLineup(store, profile, source, current, "fixture");
+    return new LiveAlternatives(store, profile, enabled, rows, new Map([
+      [source, { label: "Talk", lineup, supports: () => true }],
+    ]), new Map());
+  };
+  const original = open();
+  const [one, two] = original.stations;
+  assert.equal(original.save(one, new Set([one])), false, "no self-link");
+  assert.equal(original.save(one, new Set([two])), true);
+  const encoded = store.getItem(original.key);
+  assert.doesNotMatch(original.key + encoded, /private|scope|slot|Talk|Culture|fixture|Channel|manifest|https/);
+  assert.equal(open().targets(rows[0]).length, 1);
+  for (const detail of [{ id: "two" }, { account: "other" }, { owner: false }, { binding: "other" }, { nativeScope: "other" }]) {
+    const other = open({ ...viewer, ...detail });
+    assert.notEqual(other.key, original.key);
+    assert.deepEqual(other.targets(rows[0]), []);
+    assert.equal(other.save(one, new Set([two])), false, "another viewer cannot apply this draft");
+  }
+  const next = open();
+  active = false;
+  const before = store.calls.length;
+  assert.deepEqual(next.targets(rows[0]), []);
+  assert.equal(next.save(next.stations[0], new Set()), false);
+  assert.equal(store.calls.length, before);
+  active = true;
+  assert.deepEqual(next.targets(rows[0]), [], "a retired draft cannot regain authority");
+  for (const invalid of ["{", JSON.stringify([["token", "provider"]]), JSON.stringify([...JSON.parse(encoded), ...JSON.parse(encoded)])]) {
+    store.data.set(original.key, invalid);
+    const bad = open();
+    assert.equal(bad.editable, false);
+    assert.deepEqual(bad.targets(rows[0]), []);
+    assert.equal(store.getItem(original.key), invalid);
+  }
+  store.data.set(original.key, encoded);
+  const other = open({ ...viewer, id: "two" });
+  assert.equal(other.save(other.stations[0], new Set([other.stations[1]])), true);
+  forgetLiveProfile(viewer.id);
+  assert.deepEqual([...store.data.keys()], [other.key]);
+  purgeAllLiveMemory();
+  assert.equal(store.data.size, 0);
+});
+
+test("Live alternatives keep multiple directed links independent across partial and filtered catalogues", async () => {
+  const { LiveAlternatives } = await import("./liveAlternatives.ts");
+  const store = storage();
+  const open = (visible = rows) => {
+    const lineup = new LiveLineup(store, viewer, source, current, "fixture");
+    return new LiveAlternatives(store, viewer, current, visible, new Map([
+      [source, { label: "One", lineup, supports: () => true }],
+    ]), new Map());
+  };
+  const initial = open();
+  const [a, b, c] = initial.stations;
+  assert.ok(initial.save(a, new Set([b, c])));
+  const full = open();
+  assert.deepEqual(full.targets(rows[0]).map(({row, primary}) => [row.channel.id, primary]), [["b", false], ["c", false]]);
+  assert.deepEqual(full.targets(rows[1]).map(({row, primary}) => [row.channel.id, primary]), [["a", true]],
+    "a shared primary does not link siblings");
+  const partial = open(rows.slice(0, 2));
+  assert.ok(partial.save(partial.stations[1], new Set()));
+  const back = open();
+  assert.equal(back.targets(rows[1]).length, 0, "unlinking from a backup removes only the chosen pair");
+  assert.equal(back.targets(rows[0])[0].row.channel.id, "c", "editing a partial list preserves dormant links");
+});

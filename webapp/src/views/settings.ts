@@ -510,7 +510,8 @@ function playbackSection(
     row("Video playback test",
       '<button type="button" class="chip" data-action="playback-sample" aria-describedby="playback-sample-status">Test video</button>' +
       '<button type="button" class="chip" data-action="restart-sample" hidden>Restart</button>',
-      "Play a silent four-second H.264 clip on this device. Nothing goes into watch history.") +
+      "Play a silent four-second H.264 clip on this device. Nothing goes into watch history.",
+      protect ? undefined : "During playback, choose Record a problem in the player controls or More. Mark a fault, then stop to review the timing on this device.") +
     '<div id="playback-sample-screen"></div><p class="settings-footer" id="playback-sample-status" role="status"></p>';
   return group("Playback", body);
 }

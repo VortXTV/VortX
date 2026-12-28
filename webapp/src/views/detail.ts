@@ -341,6 +341,14 @@ export async function openDetail(
   if (!meta || !metadataCurrent()) {
     cancelLookups(openedState);
     if (mix) return mixUnavailable();
+    const alternatives = !kids && metadataCurrent() ? linkedChannels(openedState) : "";
+    if (alternatives) {
+      openedState.sourcesCurrent = current;
+      host.innerHTML = detailShell("", "", '<h2 role="alert">Could not load this channel.</h2>' + alternatives);
+      host.querySelector<HTMLElement>("[data-live-alternatives]")?.addEventListener("keydown", blockHeldActivation);
+      host.querySelector<HTMLElement>('[data-action="live-alternative"]')?.focus();
+      return;
+    }
     host.innerHTML = `<div class="detail"><div class="detail-loading">Could not load this title.</div></div>`;
     return;
   }
@@ -1020,6 +1028,7 @@ function sourcesCurrent(owner: DetailState): boolean {
   }
   owner.renderedSources = undefined;
   hostEl?.querySelector("[data-provider-issues]")?.remove();
+  hostEl?.querySelector("[data-live-alternatives]")?.remove();
   owner.sourceSearch = EMPTY_SOURCE_SEARCH;
   hostEl?.querySelector(".stream-panel")?.remove();
   return false;
@@ -1047,7 +1056,10 @@ if (typeof window !== "undefined") {
   window.addEventListener?.("vortx:addons-changed", checkSources);
   window.addEventListener?.("vortx:profile-changed", checkSources);
   window.addEventListener?.("storage", ({ key }) => {
-    if (!key || key === "vortx.session.v1" || key.startsWith("vortx.web.")) checkSources();
+    if (!key || key === "vortx.session.v1" || key.startsWith("vortx.web.") || key.startsWith("vortx.live.lineup.")) {
+      checkSources();
+      if (state?.liveChannel && !state.liveChannel.alternatives?.().length) hostEl?.querySelector("[data-live-alternatives]")?.remove();
+    }
     if (!key || key.startsWith("vortx.web.cw.removed.")) refreshChart();
   });
 }
@@ -1121,8 +1133,16 @@ function toggleSourceRoutes(node: HTMLElement, paging: boolean): boolean {
 
 /** Handle a click inside the Detail surface. Returns true if it consumed the event. */
 export async function handleDetailClick(target: EventTarget | null): Promise<boolean> {
-  if (!state || !state.meta || !sourcesCurrent(state)) return false;
   const hit = actionOf(target);
+  if (hit?.action === "live-alternative") {
+    // Linked channels remain usable even when this channel's metadata failed.
+    if (!state || !hostEl?.contains(hit.node) || !hit.node.closest("[data-live-alternatives]") ||
+        document.hidden || isPlayerOpen() || !sourcesCurrent(state)) return true;
+    const choice = state.liveChannel?.alternatives?.().find(row => row.key === hit.node.dataset.key);
+    if (!choice?.open()) hostEl.querySelector("[data-live-alternatives]")?.remove();
+    return true;
+  }
+  if (!state || !state.meta || !sourcesCurrent(state)) return false;
   // Menu actions bubble through the same body listener, even if the menu
   // has already redrawn and detached the button.
   if (!hit || hit.action.startsWith("player-")) return false;
@@ -1452,6 +1472,17 @@ function titleSources() {
   return { groups, preview: note ? `<p class="muted small source-help">${note.trim()}</p>` : "" };
 }
 
+function linkedChannels(owner: DetailState): string {
+  const rows = owner.liveChannel?.alternatives?.();
+  if (!rows?.length) return "";
+  return `<div class="live-linked" data-live-alternatives role="group" aria-label="Linked channels">
+    <p class="muted small">Linked channels · Open sources to switch</p>
+    <div class="live-guide-bar">${rows.map(row => `<button type="button" class="chip" data-action="live-alternative"
+      data-key="${escapeHtml(row.key)}"><strong>${row.primary ? "Return to primary" : "Backup"} · <bdi>${escapeHtml(row.label)}</bdi></strong>
+      <span class="small">${escapeHtml(row.detail)}</span></button>`).join("")}</div>
+  </div>`;
+}
+
 function renderMovie(host: HTMLElement, meta: MetaItem): void {
   if (!state) return;
   const guide = canShowOrder(meta) ? filmOrder(meta, state.releaseOrder, completedMovieIds) : null;
@@ -1465,12 +1496,14 @@ function renderMovie(host: HTMLElement, meta: MetaItem): void {
     `${titleBlock(meta, logo)}
      ${heroActions(groups, extra)}
      ${streamStatusNote(groups)}${providerIssues()}${preview}
+     ${linkedChannels(state)}
      ${meta.description ? `<p class="desc t-body">${escapeHtml(meta.description)}</p>` : ""}
      ${streamPanel(groups)}
      ${creditsRow(meta)}
      ${filmOrderRow(guide)}
      ${moreLikeThis(guide?.parts)}`,
   );
+  host.querySelector<HTMLElement>("[data-live-alternatives]")?.addEventListener("keydown", blockHeldActivation);
 }
 
 function renderSeries(host: HTMLElement, meta: MetaItem): void {
@@ -1849,6 +1882,7 @@ const PROTECTED_SOURCE_NOTE = "This protected source is unavailable here. Choose
 const TORRENT_FILE_NOTE = "This torrent does not identify a playable file. Try again or choose another source.";
 
 function heldNote(owner: DetailState): string {
+  if (owner.liveChannel?.alternatives?.().length) return "Choose a linked channel or try another source below.";
   if (owner.bingeHeld === "empty") return "No playable source for the next episode. Refresh sources to try again.";
   return owner.bingeHeld === "stall"
     ? "This source stopped loading. Pick another below or refresh sources."
@@ -3007,6 +3041,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
     setPrivatePlayback(owner, false);
     owner.privatePlayToken = currentPlayToken() + 1;
   }
+  const currentLivePlayer = () => subtitleTarget?.token === currentPlayToken() && !!currentStation();
   const playing = play(stream.url, title, {
     privatePlayback,
     browse: !privatePlayback && !liveProgramme ? browser(() => token, () => automatic() ? watched : null, url => byUrl.get(url)) : undefined,
@@ -3022,6 +3057,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
         !isSchedule(meta) && !liveProgramme && !!row && row.url === url && !isSchedule(row as Parameters<typeof isSchedule>[0]);
     },
     liveChannel: station ? step => currentStation() ? station(step) : undefined : undefined,
+    liveAlternatives: station?.alternatives ? () => currentLivePlayer()
+      ? station.alternatives?.().map(row => ({ ...row, open: () => currentLivePlayer() && row.open() })) ?? [] : [] : undefined,
     item: meta
       ? {
           id: meta.id,
@@ -3429,7 +3466,7 @@ function holdSources(owner: DetailState, unresolved: boolean | "protected" = fal
   const player = unresolved && isPlayerOpen() ? document.getElementById("player") : null;
   const keepPlaying = player && !player.querySelector<HTMLVideoElement>("video")?.ended;
   if (!keepPlaying) closePlayer();
-  if (streamCount(listedGroups(releases())) === 0) return;
+  if (streamCount(listedGroups(releases())) === 0 && !owner.liveChannel?.alternatives?.().length) return;
   owner.sourceFilter = null;
   owner.sourceSearch = EMPTY_SOURCE_SEARCH;
   owner.quickFilters = NO_QUICK_FILTERS;
@@ -3450,9 +3487,9 @@ function holdSources(owner: DetailState, unresolved: boolean | "protected" = fal
     render();
     return;
   }
-  renderFocusing({ action: "play-stream" });
-  // The player's controls went with it, so off the TV too focus lands on the first source rather than nowhere.
-  if (hostEl && !tvFocusOn()) restoreControlFocus(hostEl, null, [{ action: "play-stream" }]);
+  const choices = [{ action: "live-alternative" }, { action: "play-stream" }];
+  renderFocusing(...choices);
+  if (hostEl && !tvFocusOn()) restoreControlFocus(hostEl, null, choices);
   if (!owner.protectionHeld) announceOnPage(owner.torrentRejected ? TORRENT_FILE_NOTE :
     qualityHeld(rankedFiltered(shownReleases())) ? QUALITY_HELD_NOTE : heldNote(owner));
 }

@@ -29,6 +29,7 @@ private struct LiveTVProfileBinding: ViewModifier {
 /// A menu can outlive the viewer or the line-up that supplied its legacy alias.
 @MainActor struct LiveStationAccess {
     private let binding = LiveTVPreferences.shared.binding
+    private let kidsAtSelection = ProfileStore.shared.active?.isKids
     private let registry = CoreBridge.shared.nativeRegistryBinding
     private let owner = PlaybackMutationTarget.capture(core: CoreBridge.shared)
 
@@ -36,6 +37,17 @@ private struct LiveTVProfileBinding: ViewModifier {
         let live = LiveTVPreferences.shared
         return live.binding == binding && live.profileID == (ProfileStore.shared.activeID?.uuidString ?? "default") &&
             registry != nil && CoreBridge.shared.nativeRegistryBinding == registry && owner.stillOwnsCurrentContext(core: CoreBridge.shared)
+    }
+
+    /// A retained adult page must not become a generic, unbound lookup when Kids
+    /// mode or a PIN prompt revokes its ability to read the original link policy.
+    /// A normal channel selected within an existing Kids session stays independent.
+    var allowsLinearDetail: Bool {
+        let profiles = ProfileStore.shared
+        guard let kidsAtSelection, profiles.active?.isKids == kidsAtSelection, !profiles.needsPicker,
+              profiles.pickerPresentation().pinChallenge == nil,
+              !UserDefaults.standard.bool(forKey: TabBarPrefs.hideLive) else { return false }
+        return kidsAtSelection || (canBrowseGuide && !ProfileStore.activeIsKids())
     }
 
     var canBrowseGuide: Bool {
@@ -86,6 +98,17 @@ private struct LiveChannelMenu: ViewModifier {
     let onWatch: (() -> Void)?
     @ObservedObject private var live = LiveTVPreferences.shared
 
+    @State private var alternativeEditor: LiveAlternativeRequest?
+    @State private var alternativeUnavailable = false
+
+    private func editAlternatives(_ access: LiveStationAccess) {
+        guard let editor = LiveAlternativeRequest(channel: channel, access: access) else {
+            alternativeUnavailable = true
+            return
+        }
+        alternativeEditor = editor
+    }
+
     private var remindable: LiveGuideProgramme? {
         guard let programme, LiveReminderPolicy.canRemind(programme, now: now) else { return nil }
         return programme
@@ -116,6 +139,15 @@ private struct LiveChannelMenu: ViewModifier {
                     favourite ? Label("Remove from favourites", systemImage: "star.slash")
                         : Label("Add to favourites", systemImage: "star")
                 }
+                if channel.isLinearStation, access.allowsAlternatives {
+                    Button { editAlternatives(access) } label: {
+                        Label("Alternative channels", systemImage: "arrow.triangle.swap")
+                    }
+                }
+            }
+            .sheet(item: $alternativeEditor) { request in LiveAlternativeEditor(request: request) }
+            .alert("The channel list has changed. Open Live TV to choose a channel.", isPresented: $alternativeUnavailable) {
+                Button("Done", role: .cancel) {}
             }
             .accessibilityActions {
                 if let onPreview {
@@ -128,6 +160,9 @@ private struct LiveChannelMenu: ViewModifier {
                     if access.accepts(channel) { live.toggleFavourite(channel.key, legacy: channel.legacyKey) }
                 } label: {
                     favourite ? Text("Remove from favourites") : Text("Add to favourites")
+                }
+                if channel.isLinearStation, access.allowsAlternatives {
+                    Button("Alternative channels") { editAlternatives(access) }
                 }
             }
     }

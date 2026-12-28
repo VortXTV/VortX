@@ -101,20 +101,35 @@ struct LiveStationBoard {
     private(set) var byKey: [String: Listing] = [:]
     private(set) var hiddenKeys = Set<String>()
     private var ambiguousIDs = Set<String>()
+    private(set) var disputedStations = Set<String>()
     var groupKeys: Set<String> { Set(rows.map(\.id)) }
 
     init(_ source: [CoreBoardRow]) {
         channels = LiveGuideChannel.channels(from: source)
         var ids = Set<String>()
         for channel in channels where !ids.insert(channel.id).inserted { ambiguousIDs.insert(channel.id) }
+        // An exact provider fence can separate overlapping IDs across installations, but
+        // not two distinct byte sequences that compare equal within a single provider.
+        var routes: [[String]: String] = [:]
+        for channel in channels where channel.legacyKey == nil {
+            let route = [channel.addonBase, channel.type, channel.id]
+            if let previous = routes[route] {
+                disputedStations.insert(previous)
+                disputedStations.insert(channel.key)
+            } else { routes[route] = channel.key }
+        }
         let exact = Dictionary(channels.map { (LiveStationIdentity($0.addonBase, $0.type, $0.id), $0) },
                                uniquingKeysWith: { first, _ in first })
         for row in source {
             let base = LiveGuideChannel.base(of: row)
-            var seen = Set<String>()
+            var seen: [String: String] = [:]
             let items = row.items.compactMap { meta -> Listing? in
-                guard let channel = exact[LiveStationIdentity(base, meta.type, meta.id)],
-                      seen.insert(channel.key).inserted else { return nil }
+                guard let channel = exact[LiveStationIdentity(base, meta.type, meta.id)] else { return nil }
+                if let name = seen[channel.key] {
+                    if name != meta.name { disputedStations.insert(channel.key) }
+                    return nil
+                }
+                seen[channel.key] = meta.name
                 let listing = Listing(channel: channel, meta: meta)
                 if byKey[channel.key] == nil {
                     byKey[channel.key] = listing
@@ -222,22 +237,31 @@ struct LiveChannelPage: View {
     var title: String = ""
     var backdrop: String? = nil
     var logo: String? = nil
-    @State private var replacement: LiveGuideChannel?
+    @State private var replacement: LiveStationRoute?
+    @ObservedObject private var live = LiveTVPreferences.shared
+    @ObservedObject private var profiles = ProfileStore.shared
 
     var body: some View {
-        let channel = replacement ?? choice.channel
+        let channel = replacement?.channel ?? choice.channel
         let destination = LiveChannelDestination(channel: channel, access: choice.access,
             original: replacement, selection: $replacement)
         Group {
-            #if os(tvOS)
-            DetailView(type: channel.type, id: channel.id)
-            #else
-            iOSDetailView(id: channel.id, type: channel.type, title: replacement?.name ?? title,
-                          seedBackdrop: replacement == nil ? backdrop : nil,
-                          seedLogo: replacement == nil ? logo : replacement?.logo)
-            #endif
+            if channel.isLinearStation && !choice.access.allowsLinearDetail {
+                Text("The channel list has changed. Open Live TV to choose a channel.")
+            } else {
+                #if os(tvOS)
+                DetailView(type: channel.type, id: channel.id)
+                #else
+                iOSDetailView(id: channel.id, type: channel.type, title: replacement?.channel.name ?? title,
+                              seedBackdrop: replacement == nil ? backdrop : nil,
+                              seedLogo: replacement == nil ? logo : replacement?.channel.logo)
+                #endif
+            }
         }
-        .id(channel.stationKey)
+        .safeAreaInset(edge: .bottom) {
+            LiveAlternativeButton(page: destination)
+        }
+        .id(channel.stationKey + (destination.provider == nil ? ".open" : ".bound"))
         .environment(\.liveChannelPage, channel.isLinearStation || channel.isEventListing ? destination : nil)
     }
 }
@@ -256,18 +280,52 @@ extension EnvironmentValues {
 struct LiveChannelDestination {
     let channel: LiveGuideChannel
     let access: LiveStationAccess
-    let original: LiveGuideChannel?
-    let selection: Binding<LiveGuideChannel?>
+    let original: LiveStationRoute?
+    let selection: Binding<LiveStationRoute?>
 
-    /// Catalogue-only stations still use independent source add-ons when the listing is unambiguous.
-    var provider: String? { channel.legacyKey == nil ? LiveGuideChannel.digest(channel.addonBase) : nil }
+    private let revision: UUID
+    private let hasAlternatives: Bool
+    private let damagedAlternatives: Bool
+
+    @MainActor init(channel: LiveGuideChannel, access: LiveStationAccess, original: LiveStationRoute?,
+                    selection: Binding<LiveStationRoute?>) {
+        self.channel = channel
+        self.access = access
+        self.original = original
+        self.selection = selection
+        let live = LiveTVPreferences.shared
+        revision = live.alternativeRevision
+        let root = original?.primary ?? channel
+        let linked = access.layoutScope(for: LiveGuideChannel.digest(root.addonBase)).flatMap { scope in
+            live.alternatives(for: root, scope: scope, current: { access.allowsAlternatives })
+        }
+        hasAlternatives = linked?.keys.isEmpty == false
+        damagedAlternatives = linked == .damaged
+    }
+
+    /// An explicitly linked channel never authorises a lookup on a peer. Unlinked,
+    /// unambiguous catalogue-only stations keep their normal independent sources.
+    private var boundAlternative: Bool { damagedAlternatives || hasAlternatives || original?.authorization != nil }
+    var provider: String? {
+        channel.legacyKey == nil || boundAlternative ? LiveGuideChannel.digest(channel.addonBase) : nil
+    }
+
     @MainActor var isCurrent: Bool {
-        selection.wrappedValue == original && access.accepts(channel)
+        guard selection.wrappedValue == original, access.accepts(channel),
+              !channel.isLinearStation || access.allowsLinearDetail,
+              revision == LiveTVPreferences.shared.alternativeRevision else { return false }
+        if boundAlternative {
+            guard access.allowsAlternatives, access.permitsAlternative(channel) else { return false }
+        }
+        guard let authorization = original?.authorization else { return original?.primary == nil }
+        guard authorization.allows(access, backup: original?.primary != nil) else { return false }
+        return original?.primary.map(access.accepts) ?? true
     }
 
     @MainActor func admitsPlayback(type: String?, id: String?, origin: String?, selected: String?) -> Bool {
-        guard isCurrent, channel.type == type, channel.id == id, provider == selected else { return false }
-        return provider == nil || origin == channel.addonBase
+        guard isCurrent, let type, let id, channel.type.utf8.elementsEqual(type.utf8),
+              channel.id.utf8.elementsEqual(id.utf8), provider == selected else { return false }
+        return provider == nil || origin?.utf8.elementsEqual(channel.addonBase.utf8) == true
     }
 
     @MainActor func navigation(type: String, id: String, schedule: LiveProgrammeSchedule? = nil) -> LiveChannelNavigation? {
@@ -280,6 +338,7 @@ struct LiveChannelDestination {
               owner.stillOwnsCurrentContext(core: core),
               let steps = access.catalogue?.visible.channelSteps(for: channel) else { return nil }
         let navigation = LiveChannelNavigation(steps: steps, registry: registry, owner: owner,
+                                               hasAlternatives: hasAlternatives,
                                                layoutRevision: LiveTVPreferences.shared.layoutRevision,
                                                original: selection.wrappedValue, selection: selection,
                                                visit: LiveTVPreferences.shared.beginPlayback(steps.current),
@@ -292,9 +351,10 @@ struct LiveChannelNavigation {
     let steps: LiveGuidePolicy.ChannelSteps
     let registry: VortxNativeCoreFacade.RegistryBinding
     let owner: PlaybackMutationTarget
+    let hasAlternatives: Bool
     let layoutRevision: UUID
-    let original: LiveGuideChannel?
-    let selection: Binding<LiveGuideChannel?>
+    let original: LiveStationRoute?
+    let selection: Binding<LiveStationRoute?>
 
     let visit: LiveTVPreferences.Visit
     var schedule: LiveProgrammeSchedule? = nil
@@ -325,7 +385,7 @@ struct LiveChannelNavigation {
               steps.permits(station, in: board.channels), isCurrent else { return false }
         leave()
         guard isCurrent else { return false }
-        selection.wrappedValue = station
+        selection.wrappedValue = LiveStationRoute(channel: station, primary: nil)
         return true
     }
 }

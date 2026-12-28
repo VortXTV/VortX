@@ -40,6 +40,18 @@ function count(n: unknown) {
   if (measured(n, Number.MAX_SAFE_INTEGER) && Number.isInteger(n)) return String(n);
 }
 
+function decoderName(sample: Record<string, unknown>) {
+  return allowed(sample["hwdec-current"],
+    "no videotoolbox videotoolbox-copy vaapi vaapi-copy vdpau vdpau-copy nvdec nvdec-copy cuda cuda-copy d3d11va d3d11va-copy dxva2 dxva2-copy vulkan vulkan-copy drm drm-copy");
+}
+
+export function decoderCategory(details: unknown) {
+  const sample = fields(details);
+  const video = fields(sample["video-params"]);
+  const decoder = dimensions(video.w, video.h) && decoderName(sample);
+  return decoder === "no" ? "Software" : decoder ? "Hardware" : undefined;
+}
+
 export function nativeInfo(details?: unknown): InfoRows {
   const sample = fields(details);
   const video = fields(sample["video-params"]);
@@ -47,8 +59,7 @@ export function nativeInfo(details?: unknown): InfoRows {
   const size = dimensions(video.w, video.h);
   const container = allowed(sample["file-format"], "matroska matroska,webm mkv webm mov,mp4,m4a,3gp,3g2,mj2 mov mp4 mpegts mpeg avi ogg flac mp3");
   const codec = allowed(sample["video-format"], "av1 h264 hevc h265 vp8 vp9 mpeg1video mpeg2video mpeg4 vc1 prores theora");
-  const decoder = size && allowed(sample["hwdec-current"],
-    "no videotoolbox videotoolbox-copy vaapi vaapi-copy vdpau vdpau-copy nvdec nvdec-copy cuda cuda-copy d3d11va d3d11va-copy dxva2 dxva2-copy vulkan vulkan-copy drm drm-copy");
+  const decoder = size && decoderName(sample);
   const audio = allowed(sample["audio-codec-name"], "aac aac_latm ac3 eac3 truehd dts flac opus mp3 mp2 vorbis alac pcm_s16le pcm_s24le pcm_s32le pcm_f32le");
   const ao = allowed(sample["current-ao"], "coreaudio coreaudio_exclusive avfoundation audiounit alsa pipewire pulse jack wasapi sdl openal oss null");
   const input = fields(sample["audio-params"]);
