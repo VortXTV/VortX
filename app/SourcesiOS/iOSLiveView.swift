@@ -16,6 +16,8 @@ import SwiftUI
 struct iOSLiveView: View {
     @EnvironmentObject private var core: CoreBridge
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
+    @ObservedObject private var historyViewer = RecommendationFeedback.shared
+    @ObservedObject private var historyParty = WatchPartyLobby.shared
     @ObservedObject private var live = LiveTVPreferences.shared
     private struct Destination: Hashable {
         let item: FeaturedHeroItem
@@ -46,9 +48,10 @@ struct iOSLiveView: View {
                         if !favourites.isEmpty {
                             ChannelRail(title: String(localized: "Favourites"), items: favourites, onTap: handleTap)
                         }
-                        let recents = board.saved(live.recents)
+                        let history = LiveStationHistory()
+                        let recents = board.saved(history.keys)
                         if !recents.isEmpty {
-                            ChannelRail(title: String(localized: "Recent channels"), items: recents, onTap: handleTap)
+                            ChannelRail(title: String(localized: "Recent channels"), items: recents, onTap: history.action(handleTap))
                         }
                         ForEach(board.rows) { row in
                             if !row.items.isEmpty {
@@ -111,8 +114,9 @@ struct iOSLiveView: View {
                 #if !CINEMA_UI_SMOKE_RENDERER
                 LiveRecordingsButton()
                 #endif
-                if let key = live.previousKey, let previous = board.byKey[key] {
-                    let handleTap = self.handleTap
+                let history = LiveStationHistory()
+                if let key = live.previousKey, history.keys.contains(key), let previous = board.byKey[key] {
+                    let handleTap = history.action(self.handleTap, previous: true)
                     Button { handleTap(previous) } label: {
                         Label { Text("Previous: \(previous.channel.guideName)") } icon: { Image(systemName: "arrow.uturn.backward") }
                     }

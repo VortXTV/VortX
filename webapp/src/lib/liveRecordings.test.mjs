@@ -2,8 +2,16 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { registerHooks } from "node:module";
 import { fresh } from "./auth-adoption.fixtures.mjs";
-import { createFakeDom, keydown } from "./fixtures/fakeDom.mjs";
+import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 registerHooks({ resolve(name, context, next) {
+  if (name === "hls.js" && context.parentURL?.includes("/views/liveRecordings.ts"))
+    return { url: "data:text/javascript," + encodeURIComponent(`
+      export default class {
+        static isSupported() { return true; }
+        static Events = { ERROR: "error" };
+        on() {} loadSource() {} attachMedia() {} destroy() {}
+      }
+    `), shortCircuit: true };
   if (name === "../styles/live.css") return { url:"data:text/javascript,",shortCircuit:true };
   return next(name,context);
 }});
@@ -16,7 +24,10 @@ test("guide grants only its selected installation and shows recording rules and 
   local.setItem("vortx.web.activeProfile.v1","first");
   const transportUrl="https://guide.example/demo/manifest.json";
   local.setItem("vortx.web.addons.v1",JSON.stringify([transportUrl]));
-  globalThis.HTMLElement=class extends EventTarget {};
+  globalThis.HTMLElement=class extends EventTarget {
+    volume = 1;
+    async play() { this.startVolume = this.volume; }
+  };
   const dom=createFakeDom({Base:HTMLElement});
   globalThis.document=dom.document;
   document.querySelector=s=>document.documentElement.querySelector(s);
@@ -62,6 +73,7 @@ test("guide grants only its selected installation and shows recording rules and 
     async list(){return shelf;},async add(rule){shelf.rules.push(rule);return shelf;},
     async cancel(){shelf.rules=[];return shelf;},async remove(id){assert.equal(id,digest);shelf.files.shift();return shelf;}, close(){closed++;}
   }));
+  document.documentElement.classList.add("tv");
   click('[data-action="live-open"][data-start]');
   click('[data-action="live-schedule-recording"]');
   await flush();
@@ -77,6 +89,41 @@ test("guide grants only its selected installation and shows recording rules and 
   const savedRule=shelf.rules[0];
   assert.doesNotMatch(JSON.stringify(shelf.rules),/private|Local News|Programme/);
   assert.equal(document.querySelectorAll('[data-record="play"]').length,1,"unlisted station is hidden");
+  const {viewerLocal}=await import("./viewerLocal.ts"+query);
+  const soundKey=viewerLocal("night-sound").key;
+  const soundPrefs=JSON.stringify({enabled:false,start:1320,end:420,ceiling:75,codecs:0});
+  local.setItem(soundKey,soundPrefs);
+  click('[data-record="play"]'); await flush(); await flush();
+  const video=find("#live-recordings video");
+  assert.equal(video.startVolume,.75,"saved playback observes the ceiling before play");
+  click('[data-record="night"]');
+  assert.equal(video.volume,.5);
+  video.volume=.9; video.dispatchEvent(new FakeEvent("volumechange"));
+  assert.equal(video.volume,.5);
+  video.volume=.3; video.dispatchEvent(new FakeEvent("volumechange"));
+  click('[data-record="night"]');
+  assert.equal(video.volume,.3,"a lower manual level wins");
+  assert.equal(local.getItem(soundKey),soundPrefs);
+  click('[data-record="close"]');
+  video.volume=1; video.dispatchEvent(new FakeEvent("volumechange"));
+  assert.equal(video.volume,1,"retired recording drops its observers");
+  const create = document.createElement;
+  document.createElement = function (tag) {
+    const node = create.call(this,tag);
+    if (tag==="audio") Object.defineProperty(node,"volume",{ get:()=>1,set(){} });
+    return node;
+  };
+  click('[data-record="play"]'); await flush(); await flush();
+  document.createElement = create;
+  assert.equal(find('[data-record="night"]').hidden,true);
+  find('[data-record="advance"]').focus();
+  const move = key => window.dispatchEvent(Object.assign(new Event("keydown",{cancelable:true}),{key}));
+  move("ArrowRight");
+  assert.equal(document.activeElement.dataset.record,"close","TV skips an unavailable Night control");
+  move("ArrowLeft");
+  assert.equal(document.activeElement.dataset.record,"advance");
+  click('[data-record="close"]');
+  document.documentElement.classList.remove("tv");
   click('[data-record="delete"]');assert.equal(shelf.files.length,2);
   click('[data-record="confirm-delete"]');await flush();assert.equal(shelf.files.length,1);
   click('[data-record="cancel-rule"]');await flush();assert.equal(shelf.rules.length,0);

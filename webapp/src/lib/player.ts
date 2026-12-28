@@ -1,4 +1,4 @@
-import { changeVolume } from "./playerVolume";
+import { changeVolume, setPlayerVolume } from "./playerVolume";
 import { playedMovie } from "./movieCoverage";
 import type { StartAdvisory } from "./contentAdvisories";
 import type { PreviewTarget } from "./hostedPreview";
@@ -23,6 +23,8 @@ import { mountControls, type PlayerController, type SkipSegment } from "./player
 import type { ControllerInputEvent } from "./gamepad";
 import { isLiveType, recordingHeaders, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
 import type { SpeedMemory } from "./playbackSpeed";
+import type { NightMemory } from "./nightSound";
+import type { LiveStationPanel } from "./liveStation";
 import type { TimingAction } from "./playerTiming";
 import { nativePlaybackOwned } from "./desktop";
 import * as nativePlayer from "./nativePlayer";
@@ -99,6 +101,7 @@ export interface PlayOptions {
   /** Live or scheduled metadata can describe a finite window on a series or movie. */
   live?: boolean;
   liveChannel?: LiveChannelLookup;
+  livePanel?: (url: string) => LiveStationPanel | undefined;
   liveRecording?: import("./liveRecorder").RecordingStation;
   liveAlternatives?: LiveChannelLookup["alternatives"];
   liveProgramme?: (url: string, now: number) => LiveGuideProgramme | null | undefined;
@@ -559,7 +562,8 @@ async function mountAndLoad(
     vid.addEventListener("loadedmetadata", () => acceptPicture(false));
     vid.addEventListener("resize", () => acceptPicture(playedHeight !== null));
   }
-  const audio = audioSelection(vid, ownsPlay, requiredHeight === null && start === undefined ? undefined : guard?.language);
+  const audio = audioSelection(vid, ownsPlay, requiredHeight === null && start === undefined ? undefined : guard?.language,
+    () => livePanel?.());
   vid.addEventListener("loadedmetadata", audio.select);
   nativeAudio(vid)?.addEventListener?.("addtrack", audio.select);
   nativeAudio(vid)?.addEventListener?.("removetrack", audio.select);
@@ -794,6 +798,14 @@ async function mountAndLoad(
   const replayId = item?.id, replayEpisode = item?.resumeId, replayType = item?.type;
   const liveStation = opts.liveChannel && opts.live && item && isLiveType(item.type) && item.id === item.resumeId &&
     !opts.subtitleEpisode && !opts.onNextEpisode && opts.startSeconds === undefined;
+  const livePanel = liveStation && initialSource && !protectedPlay && !opts.privatePlayback && opts.livePanel
+    ? () => !dismissLower && episodeAdvance !== "requested" && ownsPlay() && !vid.srcObject && !vid.mediaKeys &&
+        !vid.error && !vid.ended && item === opts.item && item.id === replayId && item.resumeId === replayEpisode &&
+        (hls ? hls.media === vid && hls.url === url && hls.latestLevelDetails?.live !== false &&
+          !!attachedPicture && vid.src === attachedPicture && (!vid.currentSrc || vid.currentSrc === attachedPicture)
+          : vid.src === url && (!vid.currentSrc || vid.currentSrc === url))
+      ? opts.livePanel?.(url) : undefined
+    : undefined;
   controller = mountControls(host, vid, {
     title,
     dismissAdvisory: () => !!dismissAdvisory?.(),
@@ -867,7 +879,11 @@ async function mountAndLoad(
     onTryNextSource: !protectedPlay && (hasNext || guard) ? () => { if (ownsPlay()) advanceSource(host, "manual"); } : undefined,
     autoSkipMemory: sessionAutoSkipMemory,
     speedMemory: sessionSpeed,
+    nightMemory: sessionNight,
     live: opts.live || isLiveType(opts.item?.type),
+    livePanel,
+    canDelayAudio: livePanel ? () => !!clearStream && clearStream === hls && clearStream.latestLevelDetails?.live === true &&
+      vid.currentSrc === attachedPicture && clearFrameRendition(clearStream, vid) : undefined,
     liveRecording: liveStation && recording && opts.liveRecording ? { ...opts.liveRecording, url, signal: recording.signal,
         current: () => ownsPlay() && !dismissLower && episodeAdvance !== "requested" &&
           !!opts.receiverEligible?.(url) && !!opts.liveRecording?.current(),
@@ -1392,7 +1408,7 @@ async function mountAndLoad(
       const instance = new HlsCtor({ enableWorker: true, lowLatencyMode: false });
       hls = instance;
       instance.on(HlsCtor.Events.AUDIO_TRACKS_UPDATED, audio.select);
-      if (animationRoute || capture) {
+      if (animationRoute || capture || livePanel) {
         let retired = false;
         const deny = () => {
           retired = true;
@@ -1426,7 +1442,7 @@ async function mountAndLoad(
       }
       instance.loadSource(url);
       instance.attachMedia(vid);
-      if (capture) attachedPicture = vid.src;
+      if (capture || livePanel) attachedPicture = vid.src;
       controller.setHls(instance); // wire the Quality + Audio-track menus from this source's levels
       // Share a fixed budget across fatal network and media errors on this source.
       // Reattachment can emit playing again without advancing a single frame.
@@ -1495,7 +1511,7 @@ function wireMobileAudio(vid: HTMLVideoElement, ownsPlay: () => boolean): void {
     // that in the controller, which owns the volume UI + persistence).
     if (controller?.consumeAutoMuted()) {
       vid.muted = false;
-      if (vid.volume === 0) vid.volume = 1;
+      if (vid.volume === 0) setPlayerVolume(vid, 1);
     }
   };
   // Capture-phase, one-shot: the FIRST interaction anywhere restores sound. Bound both to the PERSISTENT
@@ -2049,6 +2065,7 @@ let bingeAdvancePending = false;
 // Per play, including all its fallback sources. An explicit Next remains available after Stay here.
 let episodeAdvance: "ready" | "stay" | "requested" = "ready";
 let sessionSpeed: SpeedMemory = {};
+let sessionNight: NightMemory = {};
 let sessionAutoSkip: AutoSkipState = autoSkipState();
 const sessionAutoSkipMemory = {
   get: (): AutoSkipState => sessionAutoSkip,
@@ -2060,6 +2077,7 @@ const sessionAutoSkipMemory = {
 /** A play session starts: no automatic skip memory yet, and a new run unless the last episode rolled on to this. */
 function beginSessionMemory(item: CWItem | undefined): void {
   sessionSpeed = {};
+  sessionNight = {};
   sessionAutoSkip = autoSkipState();
   episodeAdvance = "ready";
   // An automatic request can fail before it opens the next episode. A different title
@@ -2074,6 +2092,7 @@ function beginSessionMemory(item: CWItem | undefined): void {
  *  a new run, and this one's automatic skip memory goes. */
 function endSessionMemory(): void {
   sessionSpeed = {};
+  sessionNight = {};
   sessionAutoSkip = autoSkipState();
   episodeAdvance = "ready";
   bingeAdvancePending = false;
@@ -2264,7 +2283,8 @@ function nativeAudio(video: HTMLVideoElement) {
 
 // A manual correction belongs to this play, not to a numeric index that can change on the next source.
 let manualAudio: string | null = null;
-function audioSelection(video: HTMLVideoElement, ownsPlay: () => boolean, requiredLanguage?: string) {
+function audioSelection(video: HTMLVideoElement, ownsPlay: () => boolean, requiredLanguage?: string,
+    station?: () => LiveStationPanel | undefined) {
   let applied: { track: object; reason: string } | undefined;
   let rejected: object | undefined;
   const inventory = () => {
@@ -2303,6 +2323,9 @@ function audioSelection(video: HTMLVideoElement, ownsPlay: () => boolean, requir
     if (manual) {
       keepSource();
       manualAudio = current.language || current.label ? current.key : "";
+      const panel = !current.extra && station?.();
+      if (panel && !document.hidden && current.language &&
+          !panel.save({ language: subtitleLanguage(current.language) })) controller?.toast("Audio language changed for this playback only.");
     }
     applied = { track: current.track, reason };
   };
@@ -2314,7 +2337,11 @@ function audioSelection(video: HTMLVideoElement, ownsPlay: () => boolean, requir
       if (matches.length === 1) apply(matches[0], "Your choice");
     } else {
       const settings = trackSettings();
-      const pick = audioPick(rows, settings);
+      const main = rows.filter(row => !row.extra);
+      const language = station?.()?.read()?.language;
+      const preferred = language && languagePick(main, language);
+      const pick = preferred ? { track: preferred.track, reason: "Channel language" } :
+        audioPick(rows, settings);
       if (pick && (!requiredLanguage || baseLanguage(pick.track.language) === requiredLanguage)) {
         apply(pick.track, pick.reason);
       }

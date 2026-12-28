@@ -75,8 +75,11 @@ struct TrailerAutoplayView: View {
               PosterTrailerSession.permitted(profiles) else { return nil }
         let selection = TrailerAutoplay(order: .init(rawValue: order) ?? .any, teasersOnly: teasersOnly, sound: sound)
         guard selection.requiresSelection || defaultURL != nil || fetchDefault != nil else { return nil }
+        let level = selection.audioVolume(playerVolume, visible: onScreen, muted: playerMuted).flatMap {
+            PlayerSoundProfile(viewer: owner, core: .shared)?.previewVolume($0)
+        }
         return Request(metaID: metaID, type: type, owner: owner, timing: TrailerTiming(delay), selection: selection,
-                       volume: selection.audioVolume(playerVolume, visible: onScreen, muted: playerMuted),
+                       volume: level,
                        defaultURL: selection.requiresSelection ? nil : defaultURL,
                        defaultYouTubeID: selection.requiresSelection ? nil : defaultYouTubeID)
     }
@@ -99,6 +102,8 @@ struct TrailerAutoplayView: View {
             Color.clear
             if let request {
                 Preview(request: request, height: height, fetchDefault: fetchDefault, stillFocused: stillFocused)
+                    .environment(\.playerPreviewSound, request.volume == nil ? nil :
+                        PlayerSoundProfile(viewer: request.owner, core: .shared))
                     .id(request)
                     .transition(.identity)
             }

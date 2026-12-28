@@ -142,6 +142,7 @@ struct AVPlayerEngineView: PlatformViewRepresentable {
         required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
         override func layout() {
             super.layout()
+            engine?.updateSubtitleViewport(bounds.size)
             playerLayer.frame = bounds
             syncSubtitleInset()
         }
@@ -190,6 +191,7 @@ struct AVPlayerEngineView: PlatformViewRepresentable {
         required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
         override func layoutSubviews() {
             super.layoutSubviews()
+            engine?.updateSubtitleViewport(bounds.size)
             #if os(iOS)
             // A transformed CALayer has no stable frame. Keep its unscaled bounds and centre.
             CATransaction.begin()

@@ -3,7 +3,7 @@ import { wireSettingsOrder, type SectionViewer } from "./settingsOrder";
 // Actions are stable across wording changes. Only public labels and these terms enter the index.
 const aliases: Record<string, string> = {
   "Audio & Subtitles": "subtitle captions closed captions cc subs subtítulos sous-titres Untertitel उपशीर्षक",
-  "Subtitle Style": "saved styles preview subtitles captions cc subs subtítulos sous-titres Untertitel उपशीर्षक",
+  "Subtitle Style": "saved styles presets portrait landscape position palette local font preview subtitles captions cc subs subtítulos sous-titres Untertitel उपशीर्षक",
   "Backup & Restore": "backups export import local account encrypted download recovery copia de seguridad sauvegarde बैकअप",
   "Not interested": "hidden titles restore dismiss recommendations top picks more like this undo",
   "Watch history": "import export download csv json titles episodes completions watched stats statistics calendar dates seasons progress",
@@ -29,6 +29,9 @@ const aliases: Record<string, string> = {
   "set-trailer-delay": "preview autoplay seconds wait",
   "set-trailer-framing": "preview fit fill zoom crop",
   "set-trailer-focus": "preview position alignment centre center top bottom left right",
+  "toggle-night-sound": "automatic quiet hours schedule audio",
+  "sound-ceiling": "maximum gain volume ceiling audio",
+  "sound-codec": "codec bitstream passthrough decoded pcm output audio",
   "player-posters": "landscape portrait style wide artwork series seasons collections",
   "set-accent": "color colour",
   "import-theme": "palette color colour file preview apply reset",
@@ -75,6 +78,7 @@ const profile = new Set(["set-accent", "set-bg", "text-size", "badge-style", "au
 const localProfile = new Set([
   "toggle-cinema-intro", "cinema-ratings", "cinema-facts", "cinema-trailer",
   "audio-fallback", "subtitle-fallback", "anime-audio", "anime-subtitle", "anime-mode", "caption-sdh",
+  "toggle-night-sound", "sound-ceiling", "sound-start", "sound-end", "sound-codec",
   "player-posters", "toggle-advisories", "advisory-seconds", "advisory-category",
   "toggle-alerts", "alert-cap", "alert-quiet", "alert-from", "alert-until",
   "playback-shortcuts", "playback-check", "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "badge-layout", "caption-style",

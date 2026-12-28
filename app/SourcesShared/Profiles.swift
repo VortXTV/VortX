@@ -2019,6 +2019,7 @@ final class ProfileStore: ObservableObject {
         for id in deleted {
             if let profile = UUID(uuidString: id) {
                 UserDefaults.standard.removeObject(forKey: "vortx.streams.shortlist.v1." + profile.uuidString + "." + prefix)
+                CaptionLookStorage.removeFonts(profileID: profile)
             }
             UserDefaults.standard.removeObject(forKey: SourceFocus.keyPrefix + prefix + id)
             UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + prefix + id)

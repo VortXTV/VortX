@@ -24,6 +24,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,6 +48,7 @@ import com.vortx.android.model.Catalog
 import com.vortx.android.iptv.key
 import com.vortx.android.iptv.legacyKey
 import com.vortx.android.iptv.LiveChannelVisit
+import com.vortx.android.iptv.LiveHudRoute
 import com.vortx.android.iptv.LiveBackupMenu
 import com.vortx.android.iptv.LivePlayerChannel
 import com.vortx.android.iptv.LivePlayerChannels
@@ -127,6 +129,7 @@ internal fun playerChannelSteps(
     onRoute: (Long) -> Boolean,
     ownsMount: () -> Boolean,
     liveBackups: LiveBackupMenu? = null,
+    openRecent: (LiveChannelVisit) -> Unit,
     open: (LiveViewModel, MetaItem) -> Unit,
 ): LivePlayerChannels? {
     if (visit == null || detail == null || profiles == null || !playable.isGuideChannel(detail, visit.owner) ||
@@ -159,7 +162,14 @@ internal fun playerChannelSteps(
             }
         }
     }
-    return LivePlayerChannels(visit, steps, live, original, liveBackups) { eligible() && ownsMount() }
+    val latestOpen by rememberUpdatedState(openRecent)
+    val onPlayer by rememberUpdatedState { eligible() && ownsMount() }
+    val hudAccess = rememberLiveHudAccess(visit.owner, profiles)
+    val hud = remember(visit, stations, hudAccess, memory.historyRevision) {
+        if (hudAccess == null) null else LiveHudRoute(visit, stations, live, memory, hudAccess,
+            { onPlayer() }, original.historyRevision) { next -> if (eligible() && next.current()) latestOpen(next) }
+    }
+    return LivePlayerChannels(visit, steps, live, original, liveBackups, hud) { eligible() && ownsMount() }
 }
 
 /** Retire outstanding schedule reads with the station list or viewer that issued them. */

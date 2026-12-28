@@ -6,6 +6,9 @@ import { KINDS, PADDING, overlaps, ruleFor, type RecordingRule } from "../lib/li
 import { recordingOwner, RecordingStore, retained, storedBytes, type Recording, type Shelf } from "../lib/liveRecordingStore";
 import { onSessionAuthority } from "../lib/vault";
 import { onProfilesChange } from "../lib/profiles";
+import { soundLimit, soundSession } from "../lib/nightSound";
+import { limitPlayerVolume, readPlayerVolume } from "../lib/playerVolume";
+import { viewerLocal } from "../lib/viewerLocal";
 
 type Selection = { show: LiveGuideProgramme; current(): boolean };
 const dayLabel = (day: number) => new Date(2023, 0, day + 1).toLocaleDateString([], { weekday: "short" });
@@ -14,6 +17,36 @@ const stamp = (at: number) => new Date(at).toLocaleString([], { weekday: "short"
 const button = (id: string, label: string, value = 0, selected?: boolean) =>
   `<button type="button" class="chip${selected ? " selected" : ""}" data-record="${id}" data-value="${value}"
     ${selected === undefined ? "" : 'aria-pressed="' + selected + '"'}>${escapeHtml(label)}</button>`;
+
+// Saved HLS files have their own video element outside the main player.
+function recordingSound(video: HTMLVideoElement, control: HTMLElement, live: () => boolean) {
+  const sound = soundSession(viewerLocal("night-sound"), update);
+  const saved = readPlayerVolume();
+  const volume = limitPlayerVolume(video, soundLimit(sound.state()), saved?.volume);
+  if (saved?.muted === true) video.muted = true;
+  function update() {
+    if (!live()) return;
+    volume.refresh(soundLimit(sound.state()));
+    control.hidden = !sound.current() || !volume.available();
+    const mode = sound.choice() === "auto" ? "Schedule" : sound.choice() === "on" ? "On" : "Off";
+    control.textContent = "Night sound · " + mode + " · " + Math.round(volume.limit() * 100) + "% limit";
+  }
+  const choose = () => {
+    if (live() && !control.hidden && volume.available())
+      sound.choose(sound.choice() === "auto" ? "on" : sound.choice() === "on" ? "off" : "auto");
+  };
+  update();
+  control.addEventListener("click", choose);
+  video.addEventListener("volumechange", volume.observed);
+  video.addEventListener("play", sound.refresh);
+  return () => {
+    control.removeEventListener("click", choose);
+    video.removeEventListener("volumechange", volume.observed);
+    video.removeEventListener("play", sound.refresh);
+    sound.dispose();
+    volume.dispose();
+  };
+}
 
 function draft(show: LiveGuideProgramme) {
   return { kind: "once" as keyof typeof KINDS, days: [new Date(show.start).getDay()], keyword: "",
@@ -62,6 +95,7 @@ export function showRecordings(trigger: HTMLElement, allowed: () => boolean, vis
   const tv = document.documentElement.classList.contains("tv");
   const canExport = !tv && "download" in document.createElement("a") && typeof URL.createObjectURL === "function";
   let viewing: Recording | undefined, watch = 0;
+  let releaseSound: (() => void) | undefined;
   const label = (file: Recording) => retained(file) ?
     visible(file.station, file.start, file.start + file.durations.reduce((sum, seconds) => sum + seconds * 1000, 0)) : undefined;
   const current = () => dialog.isConnected && !document.hidden && allowed() && owner.current() && (!viewing || !!label(viewing));
@@ -70,6 +104,8 @@ export function showRecordings(trigger: HTMLElement, allowed: () => boolean, vis
   function check() { if (!current()) close(); }
   function reset() {
     generation++;
+    releaseSound?.();
+    releaseSound = undefined;
     media?.destroy();
     media = undefined;
     viewing = undefined;
@@ -110,7 +146,8 @@ export function showRecordings(trigger: HTMLElement, allowed: () => boolean, vis
     event.stopPropagation();
     if (!current()) return close();
     if (exit) { if (!event.repeat) leave(); return; }
-    const controls = [...dialog.querySelectorAll<HTMLElement>("button, input, a")].filter(node => !node.hasAttribute("disabled"));
+    const controls = [...dialog.querySelectorAll<HTMLElement>("button, input, a")]
+      .filter(node => !node.hasAttribute("disabled") && !node.closest("[hidden]"));
     const at = controls.findIndex(node => document.activeElement === node);
     if (activate) {
       if (!event.repeat) controls[at]?.click();
@@ -197,8 +234,9 @@ export function showRecordings(trigger: HTMLElement, allowed: () => boolean, vis
     body.innerHTML = `<video controls playsinline controlslist="nodownload noremoteplayback" disablepictureinpicture
       disableremoteplayback aria-label="Saved recording"></video>
       <div class="live-guide-bar">${button("toggle", "Play or pause")}${button("rewind", "Back 15 seconds")}
-      ${button("advance", "Forward 15 seconds")}</div>`;
+      ${button("advance", "Forward 15 seconds")}${button("night", "Night sound")}</div>`;
     const video = body.querySelector("video")!;
+    releaseSound = recordingSound(video, body.querySelector<HTMLElement>('[data-record="night"]')!, live);
     const address = "https://recording.invalid/index.m3u8";
     const parts = file.durations.map((duration, seq) => ({ duration, seq }));
     const loader = recordingLoader(address, () => replayPlaylist(parts, file.target, false), seq => storage.read(file, seq), live);
@@ -266,7 +304,12 @@ export function showRecordings(trigger: HTMLElement, allowed: () => boolean, vis
     } finally {
       if (token === generation) {
         busy = false;
-        if (!media && !exported) { viewing = undefined; render(message); }
+        if (!media && !exported) {
+          releaseSound?.();
+          releaseSound = undefined;
+          viewing = undefined;
+          render(message);
+        }
       }
     }
   }

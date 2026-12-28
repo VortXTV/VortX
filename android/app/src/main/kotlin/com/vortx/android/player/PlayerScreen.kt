@@ -510,6 +510,7 @@ fun PlayerScreen(
     // current playback speed reflected in the speed control. The aspect mode is seeded from the persisted
     // choice (Apple `stremiox.videoSize`) rather than always Fit, so the viewer's last pick is restored on
     // every title instead of snapping back. Read per session so a change made mid-session sticks next time.
+    val liveEdits = rememberLiveHudEdits(playbackSessionKey, liveChannels?.hud)
     var scaleMode by remember(playbackSessionKey) {
         mutableStateOf(com.vortx.android.player.extras.AspectRatioSetting.current(context))
     }
@@ -616,8 +617,20 @@ fun PlayerScreen(
     // DEFAULT VOLUME + MUTE (Apple `stremiox.playerVolume` / `stremiox.playerMuted`), host-tracked so the
     // in-player slider stays reactive. Applied to the live engine at load (below); the slider / mute button
     // and the swipe gesture write through here and persist, so the level rides the same key Apple uses.
-    var playerVolume by remember(playbackSessionKey) { mutableStateOf(PlayerVolumeSettings.volume(context)) }
+    val privateSound = playable.privateSession != null || currentPlayable.privateSession != null
+    val soundRules = remember(originalPlaybackOwner) { currentSoundRules(context) }
+    val nightSession = remember(outerPlaybackSessionId, currentPlayable.mediaRef ?: playbackSessionKey.revision) {
+        NightSoundSession()
+    }
+    var playerVolume by remember(playbackSessionKey) {
+        mutableStateOf(soundRules.limit(PlayerVolumeSettings.volume(context)))
+    }
     var playerMuted by remember(playbackSessionKey) { mutableStateOf(PlayerVolumeSettings.muted(context)) }
+    fun applyInitialSound(target: PlayerEngine) {
+        // Before the first possible play, including a carried episode or a fallback engine.
+        target.setVolume(playerVolume)
+        target.setMuted(playerMuted)
+    }
 
     // STILL WATCHING (Apple `vortx.stillWatchingPrompt` / `vortx.stillWatchingAfterEpisodes`). The prompt is
     // up (playback paused, awaiting Continue / Stop); the idle deadline is pushed forward on every
@@ -825,6 +838,7 @@ fun PlayerScreen(
                 // The carried engine still holds the previous episode's speed, audio delay and decoder; this mount
                 // shows 1.0x, 0 s and Hardware and applies only what differs, so it starts from those.
                 BingePrefetchCarry.resetPlaybackState(carried)
+                applyInitialSound(carried)
                 prepareAndLoadEngine(
                     carried,
                     playableForEngine,
@@ -860,6 +874,7 @@ fun PlayerScreen(
                         return@withContext null
                     }
                     engineHolder.set(it)
+                    applyInitialSound(it)
                     val loaded = prepareAndLoadEngine(
                         it,
                         playableForEngine,
@@ -895,6 +910,7 @@ fun PlayerScreen(
                     return@LaunchedEffect
                 }
                 engineHolder.set(it)
+                applyInitialSound(it)
                 val loaded = prepareAndLoadEngine(
                     it,
                     playableForEngine,
@@ -924,6 +940,7 @@ fun PlayerScreen(
                     return@LaunchedEffect
                 }
                 engineHolder.set(it)
+                applyInitialSound(it)
                 val loaded = prepareAndLoadEngine(
                     it,
                     playableForEngine,
@@ -1265,7 +1282,8 @@ fun PlayerScreen(
         pictureZoom.reset()
         showControls()
         scaleMode = mode
-        com.vortx.android.player.extras.AspectRatioSetting.setCurrent(context, mode)
+        if (currentPlayable.isLive) liveEdits?.fit(mode)
+        else com.vortx.android.player.extras.AspectRatioSetting.setCurrent(context, mode)
     }
 
     // A source/session or engine replacement invalidates queued work but deliberately keeps the stable
@@ -1281,39 +1299,31 @@ fun PlayerScreen(
     val liveSceneGuard by rememberUpdatedState(sceneGuard)
     DisposableEffect(sceneGuard) { onDispose { sceneGuard.close() } }
 
-    // DEFAULT VOLUME + MUTE applied to the live engine at load (Apple `applyPersistedVolume`): the mount
-    // begins at the engine default (100%), so restore the viewer's chosen level. Keyed on the engine so a
-    // source switch / fail-soft demotion (which re-mount the engine) re-applies it. Idempotent per engine.
-    LaunchedEffect(engine) {
-        engine.setVolume(playerVolume)
-        engine.setMuted(playerMuted)
-    }
     // Set the live volume from the slider / swipe (0..100), persist it, and un-mute on any raise above 0
     // (moving the control is an intent to hear audio). Mirrors Apple `setPlayerVolume`.
     fun setPlayerVolume(v: Double) {
         liveSceneGuard.manualSound()
-        val clamped = v.coerceIn(0.0, 100.0)
+        val clamped = soundRules.limit(v)
         playerVolume = clamped
         engine.setVolume(clamped)
-        PlayerVolumeSettings.setVolume(context, clamped)
+        if (!privateSound) PlayerVolumeSettings.setVolume(context, clamped)
         if (clamped > 0.0 && playerMuted) {
             playerMuted = false
             engine.setMuted(false)
-            PlayerVolumeSettings.setMuted(context, false)
+            if (!privateSound) PlayerVolumeSettings.setMuted(context, false)
         }
     }
-    // Toggle mute on the live engine + persist; unmuting to a 0 level bumps to full so audio is actually
-    // heard (Apple `togglePlayerMute`).
+    // Unmuting a silent level restores only as far as the viewer's player limit.
     fun togglePlayerMute() {
         val next = !playerMuted && !liveSceneGuard.muting
         liveSceneGuard.manualSound()
         playerMuted = next
         engine.setMuted(next)
-        PlayerVolumeSettings.setMuted(context, next)
+        if (!privateSound) PlayerVolumeSettings.setMuted(context, next)
         if (!next && playerVolume <= 0.0) {
-            playerVolume = 100.0
-            engine.setVolume(100.0)
-            PlayerVolumeSettings.setVolume(context, 100.0)
+            playerVolume = soundRules.ceiling.toDouble()
+            engine.setVolume(playerVolume)
+            if (!privateSound) PlayerVolumeSettings.setVolume(context, playerVolume)
         }
     }
 
@@ -2167,6 +2177,7 @@ fun PlayerScreen(
         val intent = PlaybackAudioIntent.fromTrack(track)
         admission.holdAudio(intent)
         engine.selectAudioTrack(id)
+        liveEdits?.audio(track)
         if (currentPlayable.privateSession == null) currentOnAudioIntentChanged(intent)
     }
 
@@ -3702,15 +3713,6 @@ fun PlayerScreen(
         }
     }
 
-    if (liveChannels != null && playerState.hasPlaybackReceipt() && evidenceActive()) {
-        LaunchedEffect(liveChannels.visit, playbackSessionKey, engine) {
-            if (sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && evidenceActive() &&
-                currentPlayable.providerIsCurrent() && sourceSwitchState.playable === currentPlayable) {
-                liveChannels.confirmPlayback(currentPlayable, engine.state.value)
-            }
-        }
-    }
-
     val restartScope = rememberCoroutineScope()
     var delayedMount by remember(playbackSessionKey, engine) {
         mutableStateOf<ArchiveReplayPolicy.Mount?>(null)
@@ -3972,8 +3974,14 @@ fun PlayerScreen(
 
     fun soundPanelActive() = controlSheet.value == ControlSheet.AUDIO_SETTINGS && evidenceActive()
     val soundRoute = routeChangedAtMs
+    val scheduledSound = nightSession.takeIf { engine is ExoPlayerEngine && soundRules.scheduled }
+    if (scheduledSound != null) {
+        NightSoundEffect(engine, scheduledSound, soundRules, playerState, soundRoute) {
+            evidenceActive() && routeChangedAtMs == soundRoute && currentPlayable.privateSession?.alive != false
+        }
+    }
     val savedSoundPreset = rememberSavedSoundPreset(
-        captionSettings.viewer, engine, playbackSessionKey, soundRoute, playerState, soundPanelActive(),
+        captionSettings.viewer.takeUnless { privateSound }, engine, playbackSessionKey, soundRoute, playerState, soundPanelActive(),
     ) { action ->
         engine.refreshAudioPresets()
         withCurrentSubtitleOwnerState {
@@ -4425,7 +4433,10 @@ fun PlayerScreen(
                             showControls()
                             userSeekLocalTo(target)
                         },
-                        onHud = { gestureHud = it },
+                        onHud = {
+                            gestureHud = if (it is PlayerGestureHud.Volume)
+                                PlayerGestureHud.Volume((playerVolume / 100.0).toFloat()) else it
+                        },
                     )
                 },
         )
@@ -4442,6 +4453,35 @@ fun PlayerScreen(
             browseHost?.current() == true
         val localPlayback = !castOwned && !pip.isInPip
         SideEffect { problem?.localPlayback(localPlayback) }
+        val stationSource = sourceSwitchState.currentSource
+        val stationMatches = remember(liveChannels?.visit, playbackSessionKey, stationSource, sourceOptions) {
+            liveChannels != null && sourceOptions.matchesLiveSource(stationSource, currentPlayable, liveChannels.visit.station.channel)
+        }
+        fun liveActive() = stationMatches && evidenceActive() && !pip.isInPip && !controlsLocked &&
+            !castChooserOpen && !castManager.state.value.isConnected && !stillWatchingPrompt &&
+            canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && sourceSwitchState.playable === currentPlayable &&
+            sourceSwitchState.currentSource === stationSource && currentPlayable.providerIsCurrent() &&
+            withCurrentSubtitleOwnerState { true }
+        val liveHud = rememberLiveHud(liveChannels?.hud, liveEdits, currentPlayable, engine, playerState,
+            trackSelectionPhases.audio, stationMatches && localPlayback && !controlsLocked &&
+                canObserveLocalBuffering(partyUi?.phase, partyPanelOpen) && evidenceActive(),
+            current = ::liveActive, exit = ::exitPlayer,
+            confirmed = { view ->
+                if (liveChannels != null && playerState.hasPlaybackReceipt() && liveActive())
+                    liveChannels.confirmPlayback(currentPlayable, engine.state.value, view)
+            },
+            audio = { id ->
+                if (trackSelectionPhases.audio == DefaultTrackPhase.DEFAULT_APPLIED) {
+                    trackSelectionPhases = trackSelectionPhases.holdAudio().copy(
+                        audioChoice = TrackChoice(id, R.string.track_reason_saved_audio))
+                    engine.selectAudioTrack(id)
+                }
+            },
+            delay = { seconds -> audioDelaySeconds = seconds; engine.setAudioDelay(seconds) },
+            fit = { mode -> pictureZoom.reset(); scaleMode = mode },
+        )
         PlayerChrome(
             playable = currentPlayable,
             problem = problem.takeIf { localPlayback && !partyPanelOpen && !showSkipEditor &&
@@ -4489,6 +4529,7 @@ fun PlayerScreen(
                 liveShow != null -> "Restart programme · " + liveShow.title
                 else -> null
             },
+            liveHud = liveHud,
             onLiveRestart = restartLive,
             onLiveRecording = rememberLiveRecording(liveChannels, currentPlayable, liveEngine, isTvPlayer,
                 ::userSetPlaying, ::seekLocalTo) {
@@ -4619,13 +4660,20 @@ fun PlayerScreen(
             audioOutputMode = audioOutputMode,
             sessionAudioPreset = playerState.sessionAudioPreset,
             savedSoundPreset = savedSoundPreset,
+            soundRules = soundRules,
+            nightSession = scheduledSound,
+            onResumeNightSchedule = {
+                showControls()
+                if (soundPanelActive() && !pip.isInPip && routeChangedAtMs == soundRoute &&
+                    engine.state.value.audioTracks == playerState.audioTracks) scheduledSound?.followSchedule()
+            },
             onSelectSessionAudioPreset = { preset ->
                 showControls()
                 if (soundPanelActive() && !pip.isInPip && routeChangedAtMs == soundRoute &&
                     engine.state.value.audioTracks == playerState.audioTracks &&
                     engine.state.value.sessionAudioPreset == playerState.sessionAudioPreset &&
                     playerState.sessionAudioPreset.canSelect(preset)) {
-                    engine.setSessionAudioPreset(preset)
+                    if (engine.setSessionAudioPreset(preset) && scheduledSound != null) nightSession.choose(preset)
                 }
             },
             onAdjustAudioDelay = adjust@{ delta ->
@@ -4633,13 +4681,14 @@ fun PlayerScreen(
                 showControls()
                 audioDelaySeconds = adjustedPlayerDelay(audioDelaySeconds, delta)
                 engine.setAudioDelay(audioDelaySeconds)
+                liveEdits?.delay(audioDelaySeconds)
             },
             onSelectAudioOutputMode = { mode ->
                 showControls()
                 if (soundPanelActive() && engine.audioOutputModeAvailable && engine.trySetAudioOutputMode(mode)) {
                     playbackIntent.reapplyIfBound(engine, pauseOnly = true)
                     audioOutputMode = mode
-                    AudioOutputMode.setCurrent(context, mode)
+                    if (!privateSound) AudioOutputMode.setCurrent(context, mode)
                 }
             },
             // Also withheld in PiP: the tiny window gets video only (the system draws the PiP

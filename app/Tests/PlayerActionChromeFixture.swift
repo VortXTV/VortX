@@ -116,6 +116,9 @@ struct PlayerSourceBadges {}
     @StateSlot private var editingControl = PlayerBarAction.subs
     @StateSlot private var showOptions = true
     @StateSlot private var canOpenSources = true
+    @StateSlot private var isSeekable = false
+    @StateSlot private var canOpenStationHUD = false
+    private func openStationHUD() { openPanel(.stationHUD) }
     @StateSlot private var canOpenWatchParty = false
     @StateSlot private var playerChatTicket: Int?
     @StateSlot private var audioTracks = [1]
@@ -158,6 +161,17 @@ struct PlayerSourceBadges {}
         precondition(tv.buttonRow == [.settings, .aspect, .playback, .sources, .quality, .restart, .back, .prev,
             .play, .next, .fwd, .audio, .subs, .skipEdit, .episodes, .chapters])
         precondition(tv.actionGroups.more == [.sleep])
+        tv.canOpenStationHUD = true
+        precondition(tv.actionGroups.transport == [.stations, .play])
+        tv.isSeekable = true
+        guard tv.actionGroups.transport.contains(.stations), tv.actionGroups.transport.contains(.back),
+              tv.actionGroups.transport.contains(.fwd), tv.actionGroups.transport.contains(.restart) else {
+            print("FAIL seekable live playback lost an existing control")
+            exit(1)
+        }
+        tv.activate(.stations)
+        precondition(tv.panelKind == .stationHUD)
+        tv.canOpenStationHUD = false
         tv.canOpenWatchParty = true
         tv.playerChatTicket = 3
         tv.playerActionLayout.edit(.sleep, .toggle)

@@ -1949,3 +1949,132 @@ test("device choices affect the real bar and local capture without changing the 
     } finally { ui.dispose(); }
   } finally { store.delete(key); }
 });
+
+test("night sound clamps before playback, honours local boundaries and restores a manual choice on a new title", async t => {
+  const viewer = (await import("./viewerLocal.ts")).viewerLocal("night-sound");
+  assert.ok(viewer);
+  const prefs = JSON.stringify({ enabled: true, start: 1320, end: 420, ceiling: 75, codecs: 0 });
+  store.set(viewer.key, prefs);
+  t.after(() => store.delete(viewer.key));
+  const ui = mount({ media: { volume: .9 } });
+  t.after(() => ui.dispose());
+  const find = selector => ui.host.querySelector(selector);
+  const choice = value => find('[data-action="player-night"][data-value="' + value + '"]');
+  assert.equal(ui.video.volume, .75, "normal cap applies before play");
+  assert.equal(find("#pl-vol").max, "0.75");
+  ui.host.querySelector("#pl-settings-btn").click();
+  assert.equal(choice("auto")?.getAttribute("aria-checked"), "true");
+  now += 60 * 60_000;
+  fire(60_000);
+  assert.equal(ui.video.volume, .5, "inclusive start");
+  ui.video.dispatchEvent(new Event("volumechange"));
+  assert.equal(JSON.parse(store.get("vortx.web.player.volume.v2")).volume, .9, "the automatic cap is never a saved preference");
+  choice("off").focus();
+  choice("off").click();
+  assert.equal(document.activeElement, choice("off"));
+  assert.equal(ui.video.volume, .75);
+  now += 2 * 60 * 60_000;
+  window.dispatchEvent(new Event("pageshow"));
+  assert.equal(ui.video.volume, .75, "manual choice survives sleep and midnight");
+  choice("auto").click();
+  assert.equal(ui.video.volume, .5);
+  now += 7 * 60 * 60_000;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  assert.equal(ui.video.volume, .75, "exclusive end checked on wake");
+  choice("on").click();
+  assert.equal(ui.video.volume, .5);
+  assert.equal(store.get(viewer.key), prefs);
+  ui.dispose();
+  const next = mount({ media: { volume: .9 } });
+  assert.equal(next.video.volume, .75, "manual choice belongs only to the old player");
+  next.dispose();
+});
+
+test("the ceiling covers private slider, wheel, keys, touch, mute and resumed local output without persisting", async t => {
+  updateSettings({ verticalSwipes: true });
+  const viewer = (await import("./viewerLocal.ts")).viewerLocal("night-sound");
+  const { changeVolume } = await import("./playerVolume.ts");
+  const prefs = JSON.stringify({ enabled: false, start: 0, end: 0, ceiling: 35, codecs: 0 });
+  store.set(viewer.key, prefs);
+  const remote = Object.assign(new EventTarget(), { state: "disconnected" });
+  const ui = mount({ media: { remote, volume: .2 }, context: { privatePlayback: true } });
+  t.after(() => { ui.dispose(); store.delete(viewer.key); updateSettings({ verticalSwipes: false }); });
+  const slider = ui.host.querySelector("#pl-vol");
+  assert.equal(ui.video.volume, .2, "never raise a quieter selection");
+  slider.value = "1";
+  slider.dispatchEvent(new FakeEvent("input"));
+  assert.equal(ui.video.volume, .35);
+  changeVolume(ui.video, .1);
+  ui.wheel({ deltaY: -100, shiftKey: true });
+  assert.equal(ui.video.volume, .35);
+  const target = ui.host.querySelector("#pl-touch-volume");
+  ui.stage.getBoundingClientRect = () => ({ height: 100, width: 200 });
+  target.setPointerCapture = () => {};
+  ui.pointer("pointerdown", { target, pointerType: "touch", clientY: 90 });
+  ui.pointer("pointermove", { target, pointerType: "touch", clientY: 5 });
+  ui.pointer("pointerup", { target, pointerType: "touch", clientY: 5 });
+  assert.equal(ui.video.volume, .35);
+  ui.video.volume = 0;
+  ui.video.muted = true;
+  ui.controller.setAutoMuted(true);
+  ui.host.querySelector("#pl-unmute").click();
+  assert.equal(ui.video.volume, .35);
+  remote.state = "connected";
+  remote.dispatchEvent(new Event("connect"));
+  ui.video.volume = .9;
+  ui.video.dispatchEvent(new Event("volumechange"));
+  changeVolume(ui.video, -.1);
+  assert.equal(ui.video.volume, .9, "leave receiver volume alone");
+  remote.state = "disconnected";
+  remote.dispatchEvent(new Event("disconnect"));
+  assert.equal(ui.video.volume, .35, "reapply on return before another gesture");
+  ui.video.volume = .95;
+  ui.video.dispatchEvent(new Event("volumechange"));
+  assert.equal(ui.video.volume, .35, "native browser adjustment is reconciled");
+  assert.equal(store.get(viewer.key), prefs);
+  assert.equal(store.has("vortx.web.player.volume.v2"), false);
+});
+
+test("night sound on a fixed-volume browser explains the limitation and keeps mute intact", async t => {
+  const viewer = (await import("./viewerLocal.ts")).viewerLocal("night-sound");
+  const ui = mount({ media: { muted: true, volume: .8 } });
+  t.after(() => { ui.dispose(); store.delete(viewer.key); });
+  Object.defineProperty(ui.video, "volume", { get: () => .8, set() { throw Error("fixed"); } });
+  ui.host.querySelector("#pl-settings-btn").click();
+  ui.host.querySelector('[data-action="player-night"][data-value="on"]').click();
+  assert.match(ui.host.querySelector("#pl-menu-settings").textContent, /device volume/i);
+  assert.equal(ui.video.muted, true);
+  assert.equal(ui.video.volume, .8);
+  assert.equal(ui.host.querySelector('[data-action="player-night"]'), null);
+});
+
+test("a fixed browser never offers night controls even when the normal limit equals its read-only volume", t => {
+  const create = document.createElement;
+  t.after(() => { document.createElement = create; });
+  document.createElement = function (tag) {
+    const node = create.call(this, tag);
+    if (tag === "audio") Object.defineProperty(node, "volume", { get: () => 1, set() {} });
+    return node;
+  };
+  const ui = mount({ media: { muted: true, volume: 1 } });
+  t.after(() => ui.dispose());
+  ui.host.querySelector("#pl-settings-btn").click();
+  window.dispatchEvent(new Event("pageshow"));
+  assert.equal(ui.host.querySelector('[data-action="player-night"]'), null);
+  assert.equal(ui.host.querySelector("#pl-vol").disabled, true);
+  assert.equal(ui.video.muted, true);
+});
+
+test("a deferred browser volume event cannot discard a quieter choice on a schedule change", async t => {
+  const viewer = (await import("./viewerLocal.ts")).viewerLocal("night-sound");
+  const prefs = JSON.stringify({ enabled: true, start: 1320, end: 420, ceiling: 80, codecs: 0 });
+  store.set(viewer.key, prefs);
+  const ui = mount({ media: { volume: .9 } });
+  t.after(() => { ui.dispose(); store.delete(viewer.key); });
+  ui.video.volume = .15;
+  now += 60 * 60_000;
+  fire(60_000);
+  assert.equal(ui.video.volume, .15);
+  ui.video.dispatchEvent(new Event("volumechange"));
+  assert.equal(JSON.parse(store.get("vortx.web.player.volume.v2")).volume, .15);
+});

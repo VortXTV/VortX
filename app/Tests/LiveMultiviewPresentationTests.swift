@@ -32,12 +32,12 @@ struct LiveMultiviewPresentationTests {
             LiveMultiviewChoices(.init(board: subject, installed: addons, hidden: hidden, disabled: disabled))
         }
         let all = choices(board)
-        func refused(_ fields: [String: Any], recording: Bool = false) -> Bool {
+        func refused(_ fields: [String: Any], recording: Bool = false, single: Bool = false) -> Bool {
             var meta: [String: Any] = ["id": "abc", "type": "tv", "name": "North"]
             for (key, value) in fields { meta[key] = value }
             let listing = try! JSONDecoder().decode(CoreMeta.self, from: JSONSerialization.data(withJSONObject: meta))
             let keys = LiveViewerLease.refusedChannels(in: rows + [row(first, [listing])],
-                                                        recording: recording, region: "GB")
+                                                        recording: recording, region: "GB", single: single)
             check(!keys.contains(board.channels[4].key))
             return keys.contains(board.channels[0].key)
         }
@@ -48,6 +48,7 @@ struct LiveMultiviewPresentationTests {
             check(refused(fields))
             check(refused(["behaviorHints": fields]))
             check(refused(fields, recording: true))
+            check(refused(fields, single: true))
         }
         for field in ["recordable", "allowRecording"] {
             check(!refused([field: false]))
@@ -79,6 +80,11 @@ struct LiveMultiviewPresentationTests {
         check(refused(["permissions": ["allowMultiview": false]]))
         check(!refused(["permissions": ["allowMultiview": false]], recording: true))
         check(refused(["allowMultiview": false]))
+        check(!refused(["allowMultiview": false], single: true))
+        check(!refused(["permissions": ["allowMultiview": false, "allowRecording": false]], single: true))
+        check(refused(["permissions": ["allowPlayback": false]], single: true))
+        check(refused(["blockedRegions": ["GB"]], single: true))
+        check(refused(["links": [["category": "CanPlay", "name": "false"]]], single: true))
         check(!refused(["allowMultiview": false], recording: true))
         check(refused(["behaviorHints": ["allowMultiview": false]]))
         check(refused(["blocked": "unknown"]))

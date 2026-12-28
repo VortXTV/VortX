@@ -966,3 +966,26 @@ test("a resume that settles after Back cannot pause the live inline trailer", as
   assert.equal(clip.paused, false);
   assert.equal(clip.muted, true);
 });
+
+test("an audible preview observes this viewer’s ceiling and never raises its own level", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
+  const query = "?auth-fixture=preview" + realm;
+  localStorage.setItem("vortx.web.profiles.v1", JSON.stringify([{ id: "a", name: "A", look: {} }]));
+  localStorage.setItem("vortx.web.activeProfile.v1", "a");
+  (await import("./vault.ts" + query)).startSessionAuthority();
+  const { viewerLocal } = await import("./viewerLocal.ts" + query);
+  const { key } = viewerLocal("night-sound");
+  const set = ceiling => localStorage.setItem(key, JSON.stringify({ enabled: false, start: 1320, end: 420, ceiling, codecs: 0 }));
+  set(30);
+  await f.open();
+  const clip = f.video();
+  clip.currentTime = 5;
+  f.tickFor(5000);
+  assert.equal(clip.muted, false);
+  assert.equal(clip.volume, .3);
+  for (const ceiling of [15, 95]) {
+    set(ceiling);
+    window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+    assert.equal(clip.volume, .15);
+  }
+});

@@ -243,3 +243,26 @@ test("only negotiated replay capabilities can address the exact active session",
   assert.equal(await captured.position(), null);
   assert.equal(calls.length, count);
 });
+
+test("sound preferences require a negotiated native contract and cannot follow a replacement file", async () => {
+  const preferences = { ceiling: 60, night: true, codecs: 5 };
+  const requested = () => preferences;
+  assert.equal(await desktop.primeTorrentServer(), true);
+  assert.equal(desktop.nativeSoundAvailable(), false);
+  globalThis.__TAURI__ = shell({ ...reply, sound: 1 });
+  assert.equal(await desktop.primeTorrentServer(), true);
+  assert.equal(desktop.nativeSoundAvailable(), true);
+  globalThis.fetch = async () => ({ ok: true });
+  assert.ok(await desktop.playTorrent(stream, 0, undefined, undefined, undefined, requested));
+  assert.deepEqual(calls.at(-1)[1].sound, preferences);
+  const current = desktop.captureNativeSound();
+  const initial = calls.length;
+  assert.equal(await current({ ...preferences, codecs: 16 }), false);
+  assert.equal(calls.length, initial, "unknown receiver flags never reach the shell");
+  assert.equal(await current({ ...preferences, night: false }), true);
+  assert.deepEqual(calls.at(-1), ["mpv_play", { contract: 1, sessionId: "53", sound: { ...preferences, night: false } }]);
+  await desktop.stopTorrent();
+  assert.equal(await current(preferences), false);
+  assert.equal(calls.at(-1)[0], "mpv_stop");
+  assert.equal(desktop.captureNativeSound(), undefined);
+});

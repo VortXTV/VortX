@@ -994,3 +994,31 @@ fn native_track_projection_refines_only_consistent_constrained_labels() {
         assert_eq!(safe[3]["language"], expected, "{title}");
     }
 }
+
+#[test]
+fn sound_edits_are_bound_to_the_file_and_leave_native_controls_and_device_volume_alone() {
+    let f = Fixture::new();
+    f.peer().properties["volume"] = json!(22.0);
+    f.peer().properties["replaygain-fallback"] = json!(0.0);
+    let night = sound::Policy::new(85, true, 0).unwrap();
+    assert!(set_sound("92", night).is_err());
+    assert!(set_sound(SESSION, sound::Policy::new(85, true, 4).unwrap()).is_err());
+    assert!(f.peer().commands.is_empty());
+    set_sound(SESSION, night).unwrap();
+    assert_eq!(f.peer().properties["replaygain-fallback"], -6.021);
+    assert_eq!(f.peer().properties["volume"], 22.0);
+    f.peer().properties["volume"] = json!(100.0);
+    assert_eq!(f.peer().properties["replaygain-fallback"], -6.021);
+    set_sound(SESSION, sound::Policy::default()).unwrap();
+    assert_eq!(f.peer().properties["replaygain-fallback"], 0.0);
+    assert_eq!(
+        f.peer().writes(),
+        vec![
+            json!(["set_property", "replaygain-fallback", -6.021]),
+            json!(["set_property", "replaygain-fallback", 0.0])
+        ]
+    );
+    f.peer().change_owner_on = Some(json!(["get_property", "playlist-count"]));
+    assert!(set_sound(SESSION, night).is_err());
+    assert_eq!(f.peer().properties["replaygain-fallback"], 0.0);
+}

@@ -1117,18 +1117,20 @@ fun VortXApp(
             }
         }
 
-        val backups = rememberLiveBackupMenu(liveVisit, detail, playable, profileStore,
-            onRoute = { detailGeneration == it && tab == Tab.LIVE && !hiddenTabs.hideLive && !showPlaybackQueue &&
-                !fileRecoveryPausedNow() },
-        ) { selected ->
+        fun openStation(selected: LiveChannelVisit) {
             if (playing != null || detailGeneration != selected.generation || fileRecoveryPausedNow() ||
-                !selected.vm.admitsChannel(selected, selected.item)) return@rememberLiveBackupMenu
+                !selected.vm.admitsChannel(selected, selected.item)) return
             if (openDetail(null)) {
                 backupDetail = selected.item
                 detailGeneration++
                 liveVisit = selected.forRoute(detailGeneration)
             }
         }
+        val backups = rememberLiveBackupMenu(liveVisit, detail, playable, profileStore,
+            onRoute = { detailGeneration == it && tab == Tab.LIVE && !hiddenTabs.hideLive && !showPlaybackQueue &&
+                !fileRecoveryPausedNow() },
+            open = ::openStation,
+        )
         if (playable != null) {
             if (playable.privateSession != null) {
                 PrivatePlayer(playable, playingEngineOverride, isTvPlayer = false) {
@@ -1401,6 +1403,7 @@ fun VortXApp(
                             episodeHandoffRequest == null && !showPlaybackQueue },
                         liveBackups = backups?.takeIf { !retryingSource && !manualSourcePick && upNext == null &&
                             episodeHandoffRequest == null && ownsReplacement() },
+                        openRecent = ::openStation,
                         open = { vm, item -> openLiveItem(vm, item, null) },
                     ),
                     onShowQueue = queueOwner?.let { owner -> { if (queueOwnerIsSelected(owner)) showPlaybackQueue = true } },

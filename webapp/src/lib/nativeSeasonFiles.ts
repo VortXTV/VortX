@@ -1,4 +1,4 @@
-import { captionEditor, paint } from "./captionStyle";
+import { captionEditor, paint, portraitBox } from "./captionStyle";
 import type { captureNativeReplay } from "./desktop";
 import { openSeasonFiles } from "./seasonFilesView";
 import { seasonTrackAllowed, type SeasonSubtitles } from "./seasonSubtitles";
@@ -23,7 +23,11 @@ export function nativeSeasonFiles(host: HTMLElement, scope: SeasonSubtitles, epi
   text.setAttribute("dir", "auto");
   const style = captionEditor().look();
   for (const [name, value] of Object.entries(paint(style))) cue.style.setProperty?.(name, value);
-  cue.setAttribute("data-position", style.position);
+  const place = () => cue.setAttribute("data-position", portraitBox(host) ? style.portrait : style.position);
+  place();
+  const size = typeof ResizeObserver === "function" ? new ResizeObserver(place) : null;
+  size?.observe(host);
+  window.addEventListener("resize", place);
   let file = scope.read(episode);
   let manual: boolean | undefined;
   let dialog: ReturnType<typeof openSeasonFiles>;
@@ -82,6 +86,8 @@ export function nativeSeasonFiles(host: HTMLElement, scope: SeasonSubtitles, epi
     clearInterval(timer);
     off();
     offSettings();
+    size?.disconnect();
+    window.removeEventListener("resize", place);
     document.removeEventListener("visibilitychange", refresh);
     dialog?.dispose();
     launch.remove();

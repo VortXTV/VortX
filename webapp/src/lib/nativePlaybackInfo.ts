@@ -101,6 +101,9 @@ export function nativeInfo(details?: unknown): InfoRows {
       ["Opened audio", active ? pcmDetails(opened) : undefined],
       ["Sample format", active && format ? "PCM · " + format : undefined],
       ["Output carrier", active ? carrier(opened.format) : undefined],
+      ["Playback path", active && carrier(opened.format) ? "Encoded stream for a receiver" +
+        (ao === "coreaudio_exclusive" ? " · exclusive output" : "") + " · hardware decoding unconfirmed" :
+        active && format ? (ao === "coreaudio_exclusive" ? "Decoded PCM · exclusive output" : "Decoded PCM at player output") : undefined],
     ]],
   ];
 }

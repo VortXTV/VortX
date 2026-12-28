@@ -12,6 +12,24 @@ import Foundation
     }
 }
 
+/// Caption looks predate the profile-first key layout. Font files are private, replaceable
+/// cache entries. Command-line fixtures have no application container and use a supplied test root.
+enum CaptionLookStorage {
+    static let prefix = "stremiox.profile.subtitleLooks.v1."
+    static var root: URL? {
+        guard Bundle.main.bundleURL.pathExtension == "app", let id = Bundle.main.bundleIdentifier else { return nil }
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent(id, isDirectory: true)
+            .appendingPathComponent("CaptionFonts", isDirectory: true)
+    }
+
+    static func removeFonts(profileID: UUID? = nil, root: URL? = root) {
+        guard let root else { return }
+        let directory = profileID.map { root.appendingPathComponent($0.uuidString, isDirectory: true) } ?? root
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
 /// Playback material that only this device remembers: the stream each title last played, the prepared
 /// next-episode pick, the subtitle timings a viewer set by hand, the subtitle on and off choice per series, the
 /// source list chips Remember filters keeps, the Live TV favourites, recent channels and reminders, the pending
@@ -74,9 +92,10 @@ enum DevicePlaybackMemory {
         if defaults === UserDefaults.standard {
             recentPlayback.retire()
             LiveRecordingStorage.retire()
+            CaptionLookStorage.removeFonts()
         }
         remove(from: defaults) { key in
-            deviceKeys.contains(key) || profileKeyPrefixes.contains { key.hasPrefix($0) }
+            key.hasPrefix(CaptionLookStorage.prefix) || deviceKeys.contains(key) || profileKeyPrefixes.contains { key.hasPrefix($0) }
         }
     }
 
@@ -93,9 +112,13 @@ enum DevicePlaybackMemory {
         if defaults === UserDefaults.standard {
             RecentPlayback.shared.retire()
             LiveRecordingStorage.retire(profileID: profileID)
+            CaptionLookStorage.removeFonts(profileID: profileID)
         }
         let owned = profileKeyPrefixes.map { $0 + profileID.uuidString }
-        remove(from: defaults) { key in owned.contains { key.hasPrefix($0) } }
+        remove(from: defaults) { key in
+            (key.hasPrefix(CaptionLookStorage.prefix) && key.hasSuffix("." + profileID.uuidString)) ||
+                owned.contains { key.hasPrefix($0) }
+        }
     }
 
     /// An account about to be saved as this device's session. Only the account the memory already belongs

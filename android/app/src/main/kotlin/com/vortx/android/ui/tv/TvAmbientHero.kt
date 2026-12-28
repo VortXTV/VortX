@@ -49,6 +49,8 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlayerVolumeSettings
+import com.vortx.android.player.CaptionViewer
+import com.vortx.android.player.rememberSoundSettings
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.trailer.TrailerAutoplay
 import com.vortx.android.trailer.mayAutoplayTrailer
@@ -147,6 +149,7 @@ internal fun HeroTrailerLayer(
     val trackStore = remember(app, viewer, roster, profile) { TrackPreferencesStore(app) }
     if (!trackStore.canEditPriorities) return
     val settings = rememberAutoplayTrailers(app, trackStore)
+    val viewerSound = rememberSoundSettings(remember(trackStore, profile) { CaptionViewer.current(app) })
     val autoplay = settings.options
     if (!(if (phone) autoplay.phoneEnabled else settings.tvEnabled)) return
     // A new owner, focus or filter gets fresh state immediately, including if a cancelled lookup returns late.
@@ -168,7 +171,7 @@ internal fun HeroTrailerLayer(
                 focal = autoplay.focal,
                 admitted = admitted,
                 muted = settings.muted,
-                volume = settings.volume,
+                volume = viewerSound?.rules?.limit(settings.volume) ?: 0.0,
                 chrome = chrome,
                 reducedMotion = reducedMotion,
                 modifier = modifier,

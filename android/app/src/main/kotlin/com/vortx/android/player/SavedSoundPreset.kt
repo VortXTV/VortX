@@ -15,9 +15,35 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 // A separate slot in the same device-only file as caption looks. Only the preset name is saved.
 private fun soundKey(viewerKey: String) = "sound.v1.$viewerKey"
 
+private const val SOUND_SCOPE = "sound.scope.v1."
+
+// Register membership when a complete roster is accepted. A viewer may save a
+// ceiling without ever opening captions, then disappear while the app is closed.
+internal fun retainSoundPreferences(file: SharedPreferences, owner: String, slots: Map<String, String>) {
+    if (owner.isBlank()) return
+    val scope = captionScopeDigest(owner) + "."
+    val live = slots.mapNotNull { (id, binding) ->
+        CaptionViewer.key(owner, id)?.let { it to scope + captionScopeDigest(binding) }
+    }.toMap()
+    val saved = file.all
+    val edit = file.edit()
+    saved.forEach { (name, marker) ->
+        if (name.startsWith(SOUND_SCOPE) && marker is String && marker.startsWith(scope)) {
+            val key = name.removePrefix(SOUND_SCOPE)
+            if (live[key] != marker && CaptionFont.validKey(key)) {
+                edit.remove(soundKey(key)).remove(SoundRulesFile(file, key).key).remove(name)
+            }
+        }
+    }
+    live.forEach { (key, marker) ->
+        if (saved[SOUND_SCOPE + key] != marker) edit.putString(SOUND_SCOPE + key, marker)
+    }
+    edit.apply()
+}
+
 internal fun forgetSavedSoundPreset(file: SharedPreferences, profile: String, owner: String?) {
     val key = CaptionViewer.key(owner, profile) ?: return
-    file.edit().remove(soundKey(key)).apply()
+    file.edit().remove(soundKey(key)).remove(SoundRulesFile(file, key).key).remove(SOUND_SCOPE + key).apply()
 }
 
 internal fun SessionAudioPresetState.saveablePreset() = selected?.takeIf {

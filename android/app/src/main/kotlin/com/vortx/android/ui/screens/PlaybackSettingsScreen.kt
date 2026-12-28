@@ -49,6 +49,8 @@ import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.model.VideoUpscaling
 import com.vortx.android.moat.MoatConsent
 import com.vortx.android.player.AudioOutputMode
+import com.vortx.android.player.SoundSettingsRows
+import com.vortx.android.player.rememberSoundSettings
 import com.vortx.android.player.AutoAddLibrarySetting
 import com.vortx.android.player.BadSourceAutoRetrySetting
 import com.vortx.android.player.DiskCacheSetting
@@ -68,6 +70,10 @@ import com.vortx.android.player.PlayerInputSettings
 import com.vortx.android.player.PlayerSeekSteps
 import com.vortx.android.player.StillWatchingSettings
 import com.vortx.android.player.CaptionEditor
+import com.vortx.android.player.CaptionEditPreview
+import com.vortx.android.player.CaptionFontControls
+import com.vortx.android.player.CaptionInk
+import com.vortx.android.player.captionPortrait
 import com.vortx.android.player.SubtitlePreview
 import com.vortx.android.player.captionGroups
 import com.vortx.android.player.rememberCaptionSettings
@@ -144,6 +150,7 @@ fun PlaybackSettingsScreen(
     var cacheBytes by remember { mutableStateOf(DiskCacheSetting.storedBytes(appContext)) }
     var perfOverride by remember { mutableStateOf(PerformanceMode.currentOverride(appContext)) }
     val captions = rememberCaptionSettings()
+    val soundSettings = rememberSoundSettings(captions.viewer)
     val subtitleStyle = captions.style
     var editingCaptions by remember(captions.viewer) { mutableStateOf(false) }
     var trackPrefs by remember(trackStore) { mutableStateOf(trackStore.current) }
@@ -176,7 +183,10 @@ fun PlaybackSettingsScreen(
         steps = next
         PlayerInputSettings.setSteps(appContext, next)
     }
-    var defaultVolume by remember { mutableStateOf(PlayerVolumeSettings.volume(appContext)) }
+    val volumeRules = soundSettings?.rules ?: com.vortx.android.player.SoundRules()
+    var defaultVolume by remember(captions.viewer, volumeRules.ceiling) {
+        mutableStateOf(volumeRules.limit(PlayerVolumeSettings.volume(appContext)))
+    }
     var stillWatchingPrompt by remember { mutableStateOf(StillWatchingSettings.promptEnabled(appContext)) }
     var timeLabelMode by remember { mutableStateOf(PlayerTimeLabelSettings.mode(appContext)) }
     var showClock by remember { mutableStateOf(PlayerTimeLabelSettings.showClock(appContext)) }
@@ -219,13 +229,25 @@ fun PlaybackSettingsScreen(
     if (editingKeys) PlaybackKeyEditor(tv, controlStore, controllerEnabled) { editingKeys = false }
 
     if (editingCaptions && captions.available) {
+        val vertical = captionPortrait(tv)
+        var portrait by remember(captions.viewer, vertical) { mutableStateOf(vertical) }
         CaptionEditor(
             onClose = { editingCaptions = false },
             preview = {
-                SubtitlePreview(style = subtitleStyle)
+                CaptionEditPreview(captions, portrait, if (tv) null else { value -> portrait = value }, ::updateSubtitles)
                 TextButton(onClick = { editingCaptions = false }) { Text(stringResource(R.string.caption_done)) }
             },
             controls = {
+                if (!tv) {
+                    Text(stringResource(R.string.caption_gestures), style = VortXTheme.type.label)
+                    ToggleRow(stringResource(R.string.caption_lock_position), null, captions.looks.lockPosition) {
+                        captions.locks(it, captions.looks.lockSize)
+                    }
+                    ToggleRow(stringResource(R.string.caption_lock_size), null, captions.looks.lockSize) {
+                        captions.locks(captions.looks.lockPosition, it)
+                    }
+                }
+                CaptionFontControls(captions, tv)
                 PickerRow(
                     label = "Font",
                     options = SubtitleStyle.fonts,
@@ -255,8 +277,8 @@ fun PlaybackSettingsScreen(
                 PickerRow(
                     label = "Color",
                     options = SubtitleStyle.colors,
-                    selectedId = subtitleStyle.colorId,
-                    onSelect = { updateSubtitles(subtitleStyle.copy(colorId = it)) },
+                    selectedId = subtitleStyle.colorId.takeIf { subtitleStyle.adjustments.ink == CaptionInk.ORIGINAL }.orEmpty(),
+                    onSelect = { updateSubtitles(subtitleStyle.withBaseColor(it)) },
                 )
                 PickerRow(
                     label = "Brightness",
@@ -270,7 +292,7 @@ fun PlaybackSettingsScreen(
                     selectedId = subtitleStyle.backgroundId,
                     onSelect = { updateSubtitles(subtitleStyle.copy(backgroundId = it)) },
                 )
-                captionGroups(subtitleStyle).forEach { group ->
+                captionGroups(subtitleStyle, portrait, captions).forEach { group ->
                     PickerRow(
                         label = group.title,
                         options = group.choices.mapIndexed { index, choice -> index.toString() to choice.title },
@@ -281,7 +303,9 @@ fun PlaybackSettingsScreen(
                 Text(stringResource(R.string.caption_saved), style = VortXTheme.type.sectionTitle)
                 Text(stringResource(R.string.caption_local), style = VortXTheme.type.label)
                 savedCaptionActions(captions, ::updateSubtitles).forEach { action ->
-                    TextButton(onClick = action.run) { Text(action.title) }
+                    TextButton(onClick = action.run) {
+                        Text(if (action.selected) stringResource(R.string.caption_applied_named, action.title) else action.title)
+                    }
                 }
                 Text(stringResource(R.string.caption_limits), style = VortXTheme.type.label)
             },
@@ -316,7 +340,7 @@ fun PlaybackSettingsScreen(
 
             com.vortx.android.player.ProtectedReferenceControl()
 
-            SettingsSection(
+            if (MpvEngineFactory.isBundled) SettingsSection(
                 title = "Audio output",
                 footer = audioOutputFooter(),
             ) {
@@ -330,6 +354,14 @@ fun PlaybackSettingsScreen(
                             AudioOutputMode.setCurrent(appContext, mode)
                         },
                     )
+                }
+            }
+            if (soundSettings != null) SettingsSection(
+                title = stringResource(R.string.sound_settings_title),
+                footer = null,
+            ) {
+                SoundSettingsRows(soundSettings, audioMode) { label, detail, checked, change ->
+                    ToggleRow(label, detail, checked) { change() }
                 }
             }
 
@@ -393,12 +425,12 @@ fun PlaybackSettingsScreen(
                 }
                 PickerRow(
                     label = "Default volume",
-                    options = PlayerVolumeSettings.pickerSteps(appContext).map { pct ->
+                    options = volumeRules.volumeSteps(PlayerVolumeSettings.pickerSteps(appContext)).map { pct ->
                         pct.toString() to if (pct == 100) "Max" else "$pct%"
                     },
                     selectedId = defaultVolume.roundToInt().toString(),
                     onSelect = {
-                        val pct = it.toIntOrNull() ?: return@PickerRow
+                        val pct = it.toIntOrNull()?.takeIf { pct -> pct in 0..volumeRules.ceiling } ?: return@PickerRow
                         defaultVolume = pct.toDouble()
                         PlayerVolumeSettings.setVolume(appContext, pct.toDouble())
                     },

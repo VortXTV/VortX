@@ -62,6 +62,65 @@ beforeEach(() => {
   renderSettings(host);
 });
 
+test("night sound and volume limits stay with the selected viewer on browser, webOS and Tizen", async t => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const original = profiles.activeProfileId();
+  const key = viewerLocal("night-sound").key;
+  const second = profiles.addProfile("Guest", profiles.PROFILE_AVATARS[1]);
+  t.after(() => { profiles.setActiveProfile(original); profiles.deleteProfile(second.id); values.delete(key); });
+  profiles.setActiveProfile(original);
+  for (const platform of ["browser", "webOS", "Tizen"]) {
+    document.documentElement.classList.toggle("tv", platform !== "browser");
+    values.delete(key);
+    renderSettings(host);
+    const night = action("toggle-night-sound");
+    assert.equal(night?.getAttribute("aria-checked"), "false");
+    assert.equal(scope('[data-action="toggle-night-sound"]'), "This profile on this browser");
+    assert.equal(get('[data-action="sound-codec"]'), null);
+    night.click();
+    const pick = (name, value) => {
+      if (platform !== "browser") {
+        const minus = get('[data-action="' + name + '"][data-dir="-1"]');
+        const plus = get('[data-action="' + name + '"][data-dir="1"]');
+        assert.ok(minus && plus, "TV uses real remote buttons for each field");
+        const field = get('[data-sound-value="' + name + '"]');
+        const before = parseInt(field.textContent, 10);
+        const button = value < before ? minus : plus;
+        button.focus();
+        const times = Math.abs(value - before) / (name === "sound-ceiling" ? 5 : 1);
+        for (let i = 0; i < times; i++) button.click();
+        assert.equal(document.activeElement, button);
+        assert.equal(parseInt(field.textContent, 10), value);
+        return;
+      }
+      const select = get('[data-select="' + name + '"]');
+      select.value = String(value);
+      select.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+    };
+    pick("sound-start", 23);
+    pick("sound-start-minute", 47);
+    pick("sound-end", 23);
+    pick("sound-end-minute", 47);
+    assert.match(get("[data-sound-status]").textContent, /different|same/i);
+    pick("sound-end", 6);
+    pick("sound-ceiling", 40);
+    const expected = { enabled: true, start: 1427, end: 407, ceiling: 40, codecs: 0 };
+    assert.deepEqual(JSON.parse(values.get(key)), expected);
+    apply("night sound");
+    assert.ok(visible().includes("Audio & Subtitles"));
+    const stale = action("toggle-night-sound");
+    profiles.setActiveProfile(second.id);
+    stale.click();
+    assert.deepEqual(JSON.parse(values.get(key)), expected);
+    renderSettings(host);
+    assert.equal(action("toggle-night-sound")?.getAttribute("aria-checked"), "false");
+    profiles.setActiveProfile(original);
+    renderSettings(host);
+    assert.equal(action("toggle-night-sound")?.getAttribute("aria-checked"), "true");
+    assert.ok(!JSON.stringify(getSettings()).includes("night-sound"));
+  }
+});
+
 test("online skip suggestions are a local opt-in independent of the chapter countdown", () => {
   const key = "toggle-online-skip";
   const before = getSettings().autoSkipDelaySeconds;
@@ -1663,4 +1722,40 @@ test("desktop shortcut editors preserve a dirty browser draft and show only nati
   find('[data-shortcut-op="save"]').click();
   assert.deepEqual(JSON.parse(values.get(viewer.key + ".native")), { KeyK: { short: "seekBack", long: "none" } });
   assert.equal(values.has(viewer.key + ".web"), false);
+});
+
+test("only a sound-capable desktop offers per-codec receiver requests and locked media volume has no ineffective switch", async t => {
+  const original = globalThis.location, create = document.createElement;
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const { primeTorrentServer } = await import("./desktop.ts");
+  const { key } = viewerLocal("night-sound");
+  t.after(() => { globalThis.location = original; delete globalThis.__TAURI__; document.createElement = create; values.delete(key); });
+  document.createElement = function (tag) {
+    const node = create.call(this, tag);
+    if (tag === "audio") Object.defineProperty(node, "volume", { get: () => 1, set() {} });
+    return node;
+  };
+  renderSettings(host);
+  assert.equal(action("toggle-night-sound"), null);
+  assert.equal(get('[data-select="sound-ceiling"]'), null);
+  const methods = ["mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative", "mpv_status"];
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  globalThis.__TAURI__ = { core: { async invoke(name) {
+    assert.equal(name, "server_base_url");
+    return { contract: 1, methods, base: "http://127.0.0.1:1234", sound: 1 };
+  } } };
+  assert.ok(await primeTorrentServer());
+  renderSettings(host);
+  const codec = index => get('[data-action="sound-codec"][data-category="' + index + '"]');
+  assert.equal(host.querySelectorAll('[data-action="sound-codec"]').length, 4);
+  for (let i = 0; i < 4; i++) assert.equal(codec(i).getAttribute("aria-checked"), "false");
+  assert.match(codec(2).getAttribute("aria-label"), /DTS.*DTS-HD/);
+  codec(0).click();
+  codec(2).click();
+  codec(0).click();
+  assert.equal(JSON.parse(values.get(key)).codecs, 4);
+  assert.equal(codec(2).getAttribute("aria-checked"), "true");
+  delete globalThis.__TAURI__;
+  codec(1).click();
+  assert.equal(JSON.parse(values.get(key)).codecs, 4, "retired bridge cannot arm a new receiver");
 });

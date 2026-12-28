@@ -430,6 +430,23 @@ class PlayerSourceMenu internal constructor(
 
     internal fun isNotEmpty(): Boolean = ranked.isNotEmpty()
 
+    /** A Live route can offer other providers. Verify the active installation, opaque row and
+     * exact direct input before attributing a channel preference or a programme to this player. */
+    internal fun matchesLiveSource(
+        source: StreamSource?, playable: Playable, station: com.vortx.android.iptv.LiveGuideChannel,
+    ): Boolean {
+        if (source == null || !playable.isLive || playable.privateSession != null || source.sourceInstallation == null ||
+            source.nativePlaybackToken.isNullOrBlank() || source.url != playable.url || source.requestHeaders != playable.headers ||
+            source.isMediaServer || source.isTorrent || source.communityJsTransport || source.isUsenet ||
+            station.addonBase.isBlank()) return false
+        return groups.singleOrNull { group ->
+            group.streams.any { row ->
+                row.sourceInstallation === source.sourceInstallation && row.nativePlaybackToken == source.nativePlaybackToken &&
+                    row.url == source.url && row.requestHeaders == source.requestHeaders
+            }
+        }?.base == station.addonBase
+    }
+
     /** Keep installation counts distinct even when two configurations share a label. */
     internal fun shownGroups(rows: List<StreamSource>): List<StreamGroup> {
         val shown = java.util.IdentityHashMap<StreamSource, Boolean>(rows.size)

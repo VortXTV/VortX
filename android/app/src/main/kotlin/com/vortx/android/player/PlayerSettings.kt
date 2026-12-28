@@ -65,9 +65,14 @@ data class SubtitleStyle(
     /** Opaque subtitle text colour as an `#RRGGBB` hex string. */
     val colorHex: String
         get() = dimmedHex(
-            colorHexFor(colorId),
+            adjustments.ink.hex ?: colorHexFor(colorId),
             brightnessLevels.firstOrNull { it.id == brightnessId }?.factor ?: 1.0,
         )
+
+    internal fun forOrientation(portrait: Boolean): SubtitleStyle =
+        if (!portrait || adjustments.portrait == null) this else copy(adjustments = adjustments.copy(position = adjustments.portrait))
+
+    internal fun withBaseColor(id: String) = copy(colorId = id, adjustments = adjustments.copy(ink = CaptionInk.ORIGINAL))
 
     /** Modern (streaming-service look: thin outline + soft shadow) vs Classic (heavier border). */
     val isModern: Boolean get() = fontId == MODERN
@@ -88,12 +93,12 @@ data class SubtitleStyle(
         // SubtitleStyle.mpvOptions.
         val scale = (baseFontSize(sizeId) / 55.0) * safeScale(sizeScale)
         val border = when (edge) {
-            CaptionEdge.OFF -> "0"
+            CaptionEdge.OFF, CaptionEdge.SHADOW -> "0"
             CaptionEdge.STRONG -> "5"
             CaptionEdge.DEFAULT -> if (isModern) "2" else "3"
         }
         val box = backgroundColorArgb != 0
-        val shadow = isModern && edge != CaptionEdge.OFF
+        val shadow = edge == CaptionEdge.SHADOW || isModern && edge != CaptionEdge.OFF
         val opts = mutableListOf(
             "sub-font-size" to "55",
             "sub-scale" to "%.3f".format(Locale.ROOT, scale),
@@ -126,7 +131,7 @@ data class SubtitleStyle(
     val foregroundColorArgb: Int get() = (parseOpaqueHex(colorHex) and 0xFFFFFF) or alpha(adjustments.opacity)
     val backgroundColorArgb: Int
         get() = when (backgroundId) {
-            SHADED, BOX -> alpha(adjustments.fill.takeIf { it > 0 } ?: if (backgroundId == BOX) 100 else 50)
+            SHADED, BOX -> adjustments.box.rgb or alpha(adjustments.fill.takeIf { it > 0 } ?: if (backgroundId == BOX) 100 else 50)
             else -> 0
         }
 
@@ -336,10 +341,11 @@ enum class AudioOutputMode(val storageValue: String, val label: String, val deta
      * `MPVMetalViewController` combines `AudioRoutePolicy.channelPolicy` with the live `AVAudioSession` route
      * before setting `audio-channels` / `audio-spdif`.
      */
-    fun mpvOptions(context: Context): List<Pair<String, String>> =
+    fun mpvOptions(context: Context, decode: Set<ReceiverCodec> = emptySet()): List<Pair<String, String>> =
         com.vortx.android.player.audio.AudioRoutePolicy.mpvOptions(
             this,
             com.vortx.android.player.audio.AudioRoute.current(context),
+            decode,
         )
 
     /**
@@ -347,10 +353,11 @@ enum class AudioOutputMode(val storageValue: String, val label: String, val deta
      * [mpvLiveProperties] above, so a Passthrough pick on a stereo-only route clears spdif and downmixes
      * instead of wedging the AO. Clears `audio-spdif` explicitly (mpv retains an omitted property).
      */
-    internal fun mpvLiveProperties(context: Context): List<Pair<String, String>> =
+    internal fun mpvLiveProperties(context: Context, decode: Set<ReceiverCodec> = emptySet()): List<Pair<String, String>> =
         com.vortx.android.player.audio.AudioRoutePolicy.mpvLiveProperties(
             this,
             com.vortx.android.player.audio.AudioRoute.current(context),
+            decode,
         )
 
     companion object {

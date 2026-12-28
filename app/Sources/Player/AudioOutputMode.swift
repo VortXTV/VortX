@@ -29,10 +29,31 @@ enum AudioOutputMode: String, CaseIterable {
         AudioOutputMode(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .auto
     }
 
-    /// The mpv `audio-spdif` codec list when bitstreaming, else nil (decode to PCM). Only Passthrough
-    /// bitstreams; the decode modes leave this nil so DTS/Atmos are decoded to multichannel PCM.
-    var spdifCodecs: String? {
-        self == .passthrough ? "ac3,dts,eac3,truehd,dts-hd" : nil
+    /// On Mac, an explicit bitstream request belongs to this mounted Core Audio player only.
+    /// Apple TV can arm it only when the dedicated output was pinned at launch.
+    static func available(passthrough: Bool) -> [Self] {
+        #if os(macOS)
+        let modes: [Self] = [.auto, .stereo]
+        #else
+        let modes: [Self] = [.auto, .stereo, .surround]
+        #endif
+        return passthrough ? modes + [.passthrough] : modes
+    }
+
+    static var settingsChoices: [Self] {
+        #if os(tvOS)
+        available(passthrough: tvosSpdifExperimentEnabled)
+        #elseif os(macOS)
+        available(passthrough: false)
+        #else
+        available(passthrough: true)
+        #endif
+    }
+
+    /// Show an unsupported legacy preference as Auto without writing over its stored value.
+    func settingsTag(selected: String) -> String {
+        if self == .auto, !Self.settingsChoices.contains(where: { $0.rawValue == selected }) { return selected }
+        return rawValue
     }
 
     /// tvOS bitstream EXPERIMENT gate (Atmos survival on the libmpv fallback lane). App-side spdif on tvOS
@@ -63,11 +84,12 @@ enum AudioOutputMode: String, CaseIterable {
     }
 
     var detail: String {
+        if !Self.settingsChoices.contains(self) { return Self.auto.detail }
         switch self {
         case .auto: return "Matches your TV or receiver. Best for most setups."
         case .stereo: return "Forces a stereo downmix. Choose this if a soundbar or receiver plays no sound."
         case .surround: return "Decodes Dolby/DTS to multichannel PCM and forces it on. Pick this if a soundbar that doesn't support DTS drops to stereo."
-        case .passthrough: return "Hands Dolby/DTS to the system audio path for your receiver. On Apple TV it decodes and lets the OS route it (app-side bitstream froze playback, so it's off there); use Auto for most setups."
+        case .passthrough: return String(localized: "Requests Dolby or DTS over HDMI in VortX Player. Set codec exceptions in Audio Settings during playback. The system may still decode the audio.")
         }
     }
 }

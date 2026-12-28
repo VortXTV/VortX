@@ -997,6 +997,7 @@ private struct PlayerTransportToolbar: View {
 
 private struct PlayerLiveIndicator: View {
     let clock: TimePosClock
+    let channels: (() -> Void)?
 
     var body: some View {
     HStack(spacing: 10) {
@@ -1008,7 +1009,18 @@ private struct PlayerLiveIndicator: View {
         // Live position indicator (in place of the scrubber) on the shared VortX glass pill, upgrading to
         // Liquid Glass on OS 26. Background only; the red dot stays a plain fill and playback state is unchanged.
         .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .pill)
-        Spacer()
+        if let channels {
+            Button(action: channels) {
+                Label("Channels", systemImage: "tv")
+                    .font(.callout.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                    .padding(.horizontal, 12).frame(minHeight: 44)
+                    .playerControlSurface(in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(String(localized: "Channel controls"))
+            .accessibilityIdentifier("player.live.channels")
+        }
+        Spacer(minLength: 0)
         PlayerTimeLabel(clock: clock, showWhenPositive: true)
     }
     }
@@ -2739,7 +2751,7 @@ struct PlayerScreen: View {
 
     private enum Panel: Identifiable, Equatable {
         case speed, subtitles, subtitleSettings, secondarySubtitles, subtitleLanguage(code: String, label: String), audio, audioSettings, video, sources, sourceAudio, episodes, info, playerSettings, sleep, quality, chapters, engine
-        case queue, queueItem(UUID), customizeControls, replay, liveAlternatives, touchOptions
+        case queue, queueItem(UUID), customizeControls, replay, liveAlternatives, touchOptions, stationHUD
         var id: Int {
             switch self {
             case .speed: 0; case .subtitles: 1; case .subtitleSettings: 2; case .audio: 3
@@ -2747,7 +2759,7 @@ struct PlayerScreen: View {
             case .playerSettings: 8; case .sleep: 9; case .episodes: 10; case .quality: 11
             case .chapters: 12; case .engine: 13; case .secondarySubtitles: 14
             case .subtitleLanguage: 15; case .sourceAudio: 16
-            case .queue: 17; case .queueItem: 18; case .customizeControls: 19; case .replay: 20; case .liveAlternatives: 21; case .touchOptions: 22
+            case .queue: 17; case .queueItem: 18; case .customizeControls: 19; case .replay: 20; case .liveAlternatives: 21; case .touchOptions: 22; case .stationHUD: 23
             }
         }
         var title: String {
@@ -2763,6 +2775,7 @@ struct PlayerScreen: View {
             case .queue, .queueItem: "Playback Queue"
             case .customizeControls: String(localized: "Customize player controls")
             case .replay: String(localized: "Replay tools")
+            case .stationHUD: String(localized: "Channel controls")
             case .liveAlternatives: String(localized: "Alternative channels")
             case .touchOptions: String(localized: "Player options")
             }
@@ -2857,8 +2870,29 @@ struct PlayerScreen: View {
     #if os(iOS)
     @AppStorage("vortx.player.verticalSwipes") private var verticalSwipes = false
     #endif
-    @AppStorage("stremiox.playerVolume") private var playerVolume = 100.0
-    @AppStorage("stremiox.playerMuted") private var playerMuted = false
+    @AppStorage("stremiox.playerVolume") private var savedPlayerVolume = 100.0
+    @AppStorage("stremiox.playerMuted") private var savedPlayerMuted = false
+    @State private var privateVolume: Double?
+    @State private var privateMuted: Bool?
+    @State private var playerVolumeLimit = 100
+    @State private var soundSession = PlayerSoundSession()
+    private var playerVolume: Double {
+        get { limitedVolume(privateVolume ?? savedPlayerVolume) }
+        nonmutating set {
+            if privatePlayback == nil { savedPlayerVolume = newValue } else { privateVolume = newValue }
+        }
+    }
+    private var playerMuted: Bool {
+        get { privateMuted ?? savedPlayerMuted }
+        nonmutating set {
+            if privatePlayback == nil { savedPlayerMuted = newValue } else { privateMuted = newValue }
+        }
+    }
+
+    private func limitedVolume(_ value: Double) -> Double {
+        let limit = min(playerVolumeLimit, coordinator.mountedSoundCeiling)
+        return value.isFinite ? max(0, min(Double(limit), 100, value)) : 0
+    }
     @State private var appliedVolume = false               // the launch volume/mute apply runs once per load
     @State private var appliedSize = false
     @State private var trackerAttempt = TrackerResumeAttempt<PlayerLoadToken>()
@@ -3509,6 +3543,7 @@ struct PlayerScreen: View {
     // the launch url/headers in onAppear so the first load is unchanged.
     @State private var delayedLiveMount: LiveProgrammePlayback.Mount?
     @State private var liveAlternativePicker: LiveAlternativePicker?
+    @State private var stationSession: LiveStationSession?
     @Environment(\.accessibilityReduceMotion) private var reducePlayerMotion
     @State private var liveSeekPending = false
     @State private var curURL: URL?
@@ -3699,6 +3734,7 @@ struct PlayerScreen: View {
     private var playerSceneWithPartyIdentityObservers: some View {
         playerSceneBase
         .task(id: jellyfinWatchLoad) { await syncJellyfinWatchIfNeeded() }
+        .playerSoundClock(phase: watchPartyScenePhase) { refreshPlayerSound() }
         .onValueChange(of: watchPartyScenePhase) { phase in
             if phase != .active {
                 if let target = nextSourceJoin?.withdraw() { presentStillWatching(pendingNext: target) }
@@ -3850,11 +3886,15 @@ struct PlayerScreen: View {
         // The hand tools follow the viewer's pauses; leaving the Timing page closes the line picker unchanged.
         .onValueChange(of: isPaused) { paused in
             if panel == .replay { panelRows = replayRows() }
+            if !paused { refreshPlayerSound() }
             if paused { subtitleTiming.playbackPaused(atMs: subtitleTimingPositionMs, byTool: false) }
             else { subtitleTiming.playbackResumed() }
         }
         .onValueChange(of: panel == .subtitleSettings) { onTimingPage in
             if !onTimingPage { subtitleTiming.closeTool(.line) }
+        }
+        .onReceive(RecommendationFeedback.shared.$revision.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if panel == .subtitleSettings { panelRows = rows(for: .subtitleSettings) }
         }
         // A verdict or a step lands while the Timing page is open: its status and rows follow the machine.
         .onValueChange(of: subtitleTiming.state) { _ in
@@ -4127,6 +4167,11 @@ struct PlayerScreen: View {
 
     private func bindNativeSurface() {
         coordinator.nativePlaybackLease = activeNativeLease
+        let viewer = playbackMutationTarget, bridge = core, level = playerVolume, muted = playerMuted
+        let isPrivate = privatePlayback != nil || isTrailer
+        coordinator.openingSound = {
+            PlayerSoundOpening(viewer: viewer, core: bridge, level: level, muted: muted, privateSession: isPrivate)
+        }
     }
 
     /// The video surface: the AVFoundation engine when routed there, otherwise libmpv. Both bind to the same
@@ -4379,6 +4424,8 @@ struct PlayerScreen: View {
                                   onBack: browserBack)
                     .transition(PlayerBrowserView.transition(reduceMotion: skipReduceMotion))
                     .zIndex(45)
+            } else if panel == .stationHUD, let station = stationSession {
+                stationHUD(station).zIndex(45)
             } else if let panel {
                 selectionSheet(panel)
             }
@@ -5607,8 +5654,10 @@ struct PlayerScreen: View {
                     firstFrameRenderedAt = ProcessInfo.processInfo.systemUptime
                     if privatePlayback == nil { RecentPlayback.shared.record(.started, screen: playbackGateToken) }
                     if isLive, !playbackExited, !castOwnsPlayback, !isTrailer, downloadedPlayback == nil,
+                       privatePlayback == nil, watchPartyPanelModel == nil, !showWatchParty, !partyLobby.connected,
                        ownsLivePresentation(), coordinator.player?.activeLoadToken == event.loadToken {
                         liveNavigation?.confirmPlayback(curMeta)
+                        restoreStation(event.loadToken, firstFrame: true)
                     }
                     midPlayFailureResume = nil   // a mount that is playing owns its own position again
                     // Deferred libmpv resume seek: the pipeline is now warm (first frame rendered), so this lands
@@ -6042,6 +6091,9 @@ struct PlayerScreen: View {
             if firstAutomaticTrackPass || pendingAudioReapply != nil || pendingSubtitleReapply != nil {
                 if firstAutomaticTrackPass { appliedAutoTracks = true }
                 autoSelectTracks(applyAutomaticSelections: firstAutomaticTrackPass)
+            }
+            if isLive, let loadToken, callbackBelongsToCommittedMedia(loadToken) {
+                restoreStation(loadToken, firstFrame: false)
             }
             if let loadToken,
                assetSanityDeferredStartToken == loadToken,
@@ -6695,21 +6747,25 @@ struct PlayerScreen: View {
 
     // MARK: - Volume (D5)
 
-    /// Apply the persisted volume level + mute state to the live engine. Called once per load at playback
-    /// start; the launch mount begins at the engine's default (100%), so this restores the user's chosen level
-    /// (and re-applies after a source switch / engine demotion, which re-mount the engine). Idempotent per load.
+    /// The mount installs the initial limit before autoplay. Reapply to accepted
+    /// replacements and evaluate the clock after the new title has committed.
     private func applyPersistedVolume() {
+        defer { refreshPlayerSound() }
         guard !appliedVolume else { return }
         appliedVolume = true
-        coordinator.player?.setVolume(playerVolume)
+        let opening = PlayerSoundOpening(viewer: playbackMutationTarget, core: core, level: playerVolume,
+                                         muted: playerMuted, privateSession: privatePlayback != nil || isTrailer)
+        playerVolumeLimit = opening.preferences.ceiling
+        coordinator.player?.setVolume(opening.level)
         coordinator.player?.setMuted(playerMuted)
     }
 
     /// Set the live volume from the slider (0...100), persist it, and un-mute if the user drags above 0 (moving
     /// the slider is an intent to hear audio). Dragging to 0 leaves `playerMuted` as-is (0 volume already silent).
     private func setPlayerVolume(_ v: Double) {
+        guard coordinator.player != nil else { return }
         sceneCare.userChangedAudio()
-        let clamped = max(0, min(100, v))
+        let clamped = limitedVolume(v)
         playerVolume = clamped
         coordinator.player?.setVolume(clamped)
         if clamped > 0, playerMuted {
@@ -6728,7 +6784,7 @@ struct PlayerScreen: View {
         playerMuted = next
         coordinator.player?.setMuted(next)
         if replayTools.isActive { replayTools.muteChanged(replayInput) }
-        if !next, playerVolume <= 0 { playerVolume = 100; coordinator.player?.setVolume(100) }
+        if !next, playerVolume <= 0 { setPlayerVolume(limitedVolume(100)) }
         scheduleHide()
     }
 
@@ -12902,6 +12958,76 @@ struct PlayerScreen: View {
         }
     }
 
+    private var stationPlaybackActive: Bool {
+        guard isLive, !playbackExited, !isTrailer, privatePlayback == nil, downloadedPlayback == nil,
+              !castOwnsPlayback, watchPartyPanelModel == nil, !showWatchParty, !partyLobby.connected, !loadFailed,
+              !switchingEpisode, pendingAdvance == nil, supersededAdvance == nil, ownsLivePresentation(),
+              mountedInstallation == initialSourceInstallation, watchPartyScenePhase == .active,
+              PlaybackProblemViewer.inPlayer(coordinator.player),
+              (coordinator.player as? AVPlayerEngineController)?.player.isExternalPlaybackActive != true,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return false }
+        return true
+    }
+
+    private var canOpenStationHUD: Bool {
+        guard let station = stationSession, stationPlaybackActive,
+              station.matches(player: coordinator.player, load: coordinator.player?.activeLoadToken,
+                              source: sourceSwitchGeneration, episode: episodeSwitchGeneration) else { return false }
+        return station.isCurrent
+    }
+
+    private var stationProtectsAudio: Bool {
+        stationSession != nil && canOpenStationHUD && stationSession?.protectsAudio(audioTracks) == true
+    }
+
+    private func restoreStation(_ load: PlayerLoadToken, firstFrame: Bool) {
+        guard liveNavigation != nil, stationPlaybackActive, let player = coordinator.player,
+              player.activeLoadToken == load else { return }
+        if firstFrame {
+            if panel == .stationHUD { close() }
+            stationSession = LiveStationSession(navigation: liveNavigation, player: player, load: load,
+                source: sourceSwitchGeneration, episode: episodeSwitchGeneration, meta: curMeta,
+                stream: curSourceStream, initial: initialSourceStream, url: curURL)
+        }
+        guard let station = stationSession, canOpenStationHUD else { return }
+        if firstFrame, station.settings.size != nil { appliedSize = true }
+        station.applySettings(to: player, viewer: playbackMutationTarget, firstFrame: firstFrame,
+                              audioReady: appliedAutoTracks, manual: pendingAudioReapply != nil ||
+                              issuedAudio?.currentID(owner: load, tracks: audioTracks) != nil,
+                              pending: pendingAutomaticAudioLanguage, revision: audioDelayRevision,
+                              selected: { pendingAutomaticAudioLanguage = $0 })
+    }
+
+    private func rememberStation(_ change: LiveStationSettings.Change) {
+        guard canOpenStationHUD, stationSession?.isCurrent == true,
+              LiveTVPreferences.shared.remembersStations, let station = stationSession else { return }
+        station.remember(change)
+    }
+
+    private func openStationHUD() {
+        guard canOpenStationHUD, acceptsPlayerCommand() else { return }
+        openPanel(.stationHUD)
+    }
+
+    private func stationHUD(_ station: LiveStationSession) -> some View {
+        let valid = { panel == .stationHUD && stationSession === station &&
+            canOpenStationHUD && acceptsPlayerCommand(withPanel: true) }
+        let delay = PlayerAudioDelayControl(player: coordinator.player, viewer: playbackMutationTarget,
+                                            revision: audioDelayRevision)
+        let audioAction: () -> Void = { if valid() { openPanel(.audio) } }
+        let syncAction: () -> Void = { if valid() { openPanel(.audioSettings) } }
+        return LiveStationHUD(station: station, current: valid, choose: { target, airing in
+            guard valid() else { return }
+            if !station.open(target, shown: airing, leave: { leavePlayback() }), !playbackExited {
+                showEngineNotice(String(localized: "The channel list has changed. Open Live TV to choose a channel."))
+            }
+        }, audio: audioTracks.isEmpty ? nil : audioAction,
+           sync: delay == nil ? nil : syncAction,
+           aspect: { openPanel(.video) }, close: {
+               if panel == .stationHUD, stationSession === station { close() }
+           }, playPause: { viewerToggleFromWatchPartyInput() })
+    }
+
     private var liveProgrammeOffer: LiveProgrammePlayback? {
         guard ownsLivePresentation(), isLive, !castOwnsPlayback, watchPartyPanelModel == nil,
               !isTrailer, downloadedPlayback == nil, !ProfileStore.shared.needsPicker,
@@ -13353,7 +13479,10 @@ struct PlayerScreen: View {
 
     private func applyVideoSize(_ mode: String) {
         guard ["original", "fill", "stretch"].contains(mode) else { return }
-        videoSize = mode
+        if isLive {
+            appliedSize = true
+            rememberStation(.size(mode))
+        } else { videoSize = mode }
         coordinator.player?.setVideoSize(mode)
         #if os(iOS)
         zoomRevision &+= 1
@@ -13718,7 +13847,7 @@ struct PlayerScreen: View {
     private var bottomBar: PlayerBottomBarLayout {
         PlayerBottomBarLayout(
             isLive: isLive,
-            live: PlayerLiveIndicator(clock: timePosClock),
+            live: liveIndicator,
             timeline: bottomTimeline,
             editor: bottomSkipEditor,
             toolbar: bottomTransportToolbar
@@ -14266,7 +14395,10 @@ struct PlayerScreen: View {
     /// The Live position indicator shown in place of the scrubber: a pulsing red dot + "LIVE", and a
     /// running elapsed timer so the user can still see playback is advancing.
     private var liveIndicator: PlayerLiveIndicator {
-        PlayerLiveIndicator(clock: timePosClock)
+        if canOpenStationHUD {
+            return PlayerLiveIndicator(clock: timePosClock) { openStationHUD() }
+        }
+        return PlayerLiveIndicator(clock: timePosClock, channels: nil)
     }
 
     private func controlButton(_ icon: String, _ title: String, active: Bool = false, action: @escaping () -> Void) -> PlayerControlButton {
@@ -14954,7 +15086,7 @@ struct PlayerScreen: View {
             guard !effectivelyLive, duration.isFinite, duration > 0 else { return false }
             seekBy(action == .seekBackward ? -seekStepSeconds : seekStepSeconds)
         case .volumeUp, .volumeDown:
-            let current = playerMuted ? 0 : playerVolume
+            let current = playerMuted ? 0 : limitedVolume(playerVolume)
             setPlayerVolume(current + (action == .volumeUp ? 5 : -5))
             scheduleHide()
         case .mute:
@@ -15094,7 +15226,7 @@ struct PlayerScreen: View {
               !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
         let change = automaticInventory.publish(owner: token, first: !appliedAutoTracks,
             audio: audioTracks, subtitles: subtitleTracks,
-            protectAudio: pendingAudioReapply != nil || issuedAudio?.belongs(to: token) == true ||
+            protectAudio: stationProtectsAudio || pendingAudioReapply != nil || issuedAudio?.belongs(to: token) == true ||
                 (player as? AVPlayerEngineController)?.isRemuxMounted == true,
             // A declined add-on search is not a selected caption. Later dialogue or audio can change the policy.
             protectSubtitles: userPickedSubtitle || pendingSubtitleReapply != nil ||
@@ -16847,7 +16979,50 @@ struct PlayerScreen: View {
     }
     #endif
 
-    /// Both Apple player surfaces use the same session policy/recipes; no track/volume/sync writes.
+    private var soundProfile: PlayerSoundProfile? {
+        #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
+        guard !googleCast.state.connecting, !googleCast.state.owned, !googleCast.state.suspended else { return nil }
+        #endif
+        guard privatePlayback == nil, !isTrailer, !playbackExited, !loadFailed, hasStartedPlaying,
+              !switchingEpisode, pendingAdvance == nil, supersededAdvance == nil, !hasUncommittedIssuedMedia,
+              let load = coordinator.player?.activeLoadToken, assetSanityAttempt.isAccepted(owner: load) else { return nil }
+        return PlayerSoundProfile(viewer: playbackMutationTarget, core: core)
+    }
+
+    private func refreshPlayerSound() {
+        if let engine = coordinator.player as? MPVMetalViewController, let profile = soundProfile {
+            soundSession.refresh(engine: engine, profile: profile, session: playbackSessionID)
+        }
+        if panel == .audioSettings { panelRows = rows(for: .audioSettings) }
+    }
+
+    private var audioSoundRows: [Row] {
+        let engine = coordinator.player as? MPVMetalViewController
+        let session = playbackSessionID, viewer = playbackMutationTarget
+        return soundSession.rows(engine: engine, profile: soundProfile, session: session, current: { [weak engine] in
+            playbackSessionID == session && playbackMutationTarget == viewer && soundProfile != nil &&
+                watchPartyScenePhase == .active && coordinator.player === engine
+        }, refresh: { refreshPlayerSound() }).map { item in
+            Row(id: "sound." + item.id, label: item.label, detail: item.detail,
+                isStatus: item.status, wraps: true, isEnabled: !item.status) { item.perform() }
+        }
+    }
+
+    private var soundOutputRows: [Row] {
+        guard let engine = coordinator.player as? MPVMetalViewController, let load = engine.activeLoadToken,
+              let profile = soundProfile, profile.canEdit, !engine.customSoundOutput else { return [] }
+        let session = playbackSessionID
+        return AudioOutputMode.available(passthrough: engine.offersBitstream).map { mode in
+            Row(id: "sound.output." + mode.rawValue, label: Self.l10n(mode.label),
+                selected: mode == engine.soundMode) { [weak engine] in
+                guard let engine, coordinator.player === engine, engine.activeLoadToken == load, profile.current,
+                      playbackSessionID == session, watchPartyScenePhase == .active, soundProfile?.canEdit == true else { return }
+                engine.setAudioOutputMode(mode)
+                refreshPlayerSound()
+            }
+        }
+    }
+
     private var audioPresetRows: [Row] {
         let engine = coordinator.player as? MPVMetalViewController
         let load = engine?.activeLoadToken, session = playbackSessionID, viewer = playbackMutationTarget
@@ -16856,7 +17031,7 @@ struct PlayerScreen: View {
             let unavailable = engine?.sessionAudioPresetUnavailableReason(for: preset)
                 ?? (engine == nil ? PlayerSessionAudioPresetState.unavailableNote(on: isAetherEngineActive ? .aetherEngine : (isAVPlayerActive ? .avPlayer : .vortxPlayer)) : nil)
             rows.append(Row(
-                label: Self.l10n(preset.label),
+                id: "audio.preset.\(preset.rawValue)", label: Self.l10n(preset.label),
                 detail: Self.l10n(unavailable ?? engine?.sessionAudioPresetDetail(for: preset) ?? preset.detail),
                 selected: engine?.sessionAudioPreset.selected == preset,
                 isEnabled: unavailable == nil,
@@ -16869,19 +17044,22 @@ struct PlayerScreen: View {
                       viewer.stillOwnsCurrentContext(core: core),
                       let current = coordinator.player as? MPVMetalViewController, current === engine,
                       current.activeLoadToken == load else { return }
-                current.setSessionAudioPreset(preset)
+                if current.setSessionAudioPreset(preset) { soundSession.override(session: session) }
             })
         }
         if let message = engine?.sessionAudioPreset.message {
             rows.append(Row(label: Self.l10n(message), wraps: true, isEnabled: false))
         }
         rows.append(contentsOf: savedAudioPresetRows)
-        return rows
+        return rows + audioSoundRows
     }
 
     private var savedAudioPresetRows: [Row] {
+        guard privatePlayback == nil else { return [] }
         let viewer = playbackMutationTarget, session = playbackSessionID
-        let choices = SavedPlayerAudioPreset.choices(viewer: viewer, core: core) {
+        let choices = SavedPlayerAudioPreset.choices(viewer: viewer, core: core, onRecall: {
+            soundSession.override(session: session)
+        }) {
             #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
             guard !googleCast.state.connecting, !googleCast.state.owned, !googleCast.state.suspended else { return nil }
             #endif
@@ -16892,7 +17070,8 @@ struct PlayerScreen: View {
                   let load = current.activeLoadToken, assetSanityAttempt.isAccepted(owner: load) else { return nil }
             return current
         }.map { choice in
-            Row(label: choice.label, detail: choice.detail, wraps: true, isEnabled: choice.enabled) { choice.perform() }
+            Row(id: "audio.preset.local." + choice.intent.rawValue, label: choice.label, detail: choice.detail,
+                wraps: true, isEnabled: choice.enabled) { choice.perform() }
         }
         guard !choices.isEmpty else { return [] }
         return [Row(label: String(localized: "Saved preset · this device"), isHeader: true)] + choices
@@ -16998,6 +17177,7 @@ struct PlayerScreen: View {
     private func rows(for p: Panel) -> [Row] {
         switch p {
         case .touchOptions: return [] // Presented by the touch header's popover.
+        case .stationHUD: return []
         case .liveAlternatives: return liveAlternativeRows
         case .queue:
             return playbackQueueRows
@@ -17162,7 +17342,7 @@ struct PlayerScreen: View {
             rs.append(Row(label: String(localized: "Background"), isHeader: true))
             for b in SubtitleStyle.backgrounds { rs.append(Row(label: Self.l10n(b.label), selected: subBackground == b.id) { setSubtitleBackground(b.id) }) }
             let _ = subtitleLookRevision
-            if let menu = SubtitleAppearanceActions() {
+            if privatePlayback == nil, let menu = SubtitleAppearanceActions() {
                 for group in menu.groups {
                     rs.append(Row(label: group.title, isHeader: true))
                     for item in group.choices {
@@ -17173,7 +17353,7 @@ struct PlayerScreen: View {
                 }
                 rs.append(Row(label: String(localized: "Saved styles"), isHeader: true))
                 for item in menu.saved {
-                    rs.append(Row(label: item.title, selected: item.selected) {
+                    rs.append(Row(id: item.appearanceID, label: item.title, selected: item.selected) {
                         applySubtitleAppearance(menu, item.action)
                     })
                 }
@@ -17195,6 +17375,7 @@ struct PlayerScreen: View {
                 pendingAudioReapply = nil
                 pendingAutomaticAudioLanguage = nil
                 coordinator.player?.setAudioTrack(id)
+                rememberStation(.language(track.lang))
                 rememberSeriesAudio(track.lang, explicit: true)
             }
             rs.append(Row(id: "audio.settings", label: String(localized: "Audio Settings"), detail: "›") { openPanel(.audioSettings) })
@@ -17218,15 +17399,11 @@ struct PlayerScreen: View {
             }
             // Output mode, mirrored from Settings so it's reachable mid-playback (the "no passthrough
             // in the player" report). Applies live; mpv re-opens the audio output on the change.
-            if coordinator.player is MPVMetalViewController {
-                let mode = AudioOutputMode.current
+            let outputs = soundOutputRows
+            if !outputs.isEmpty {
                 rs.append(Row(label: String(localized: "Output"), isHeader: true))
-                for m in AudioOutputMode.allCases {
-                    rs.append(Row(label: m.label, selected: m == mode) {
-                        coordinator.player?.setAudioOutputMode(m)
-                    })
-                }
-            } else {
+                rs.append(contentsOf: outputs)
+            } else if !(coordinator.player is MPVMetalViewController) {
                 rs.append(Row(label: String(localized: "Audio output is managed by the system"), isHeader: true))
             }
             #if os(macOS)
@@ -17849,6 +18026,7 @@ struct PlayerScreen: View {
               edit.issue(step, player: coordinator.player, viewer: playbackMutationTarget,
                          core: core, revision: audioDelayRevision) else { return }
         audioDelayRevision &+= 1
+        rememberStation(.delay(edit.requestedSeconds(step)))
     }
     // In-player style tweaks also stick to the active profile (Settings does the same). The profile
     // capture is DEBOUNCED: pressing Bigger five times fast must not encode + persist the whole roster
@@ -18320,7 +18498,7 @@ struct PlayerScreen: View {
                 self.pendingAudioReapply = nil
                 coordinator.player?.setAudioTrack(id)
             }
-        } else if applyAutomaticSelections, let automaticAudio,
+        } else if applyAutomaticSelections, !stationProtectsAudio, let automaticAudio,
                   issuedAudio?.currentID(owner: coordinator.player?.activeLoadToken, tracks: audioTracks) == nil {
             pendingAutomaticAudioLanguage = audioTracks.first(where: { $0.id == automaticAudio })?.lang
             coordinator.player?.setAudioTrack(automaticAudio)

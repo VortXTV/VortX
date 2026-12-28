@@ -96,6 +96,7 @@ class LivePlayerChannels internal constructor(
     private val live: LiveTVPreferences,
     private val original: LiveTVPreferences.State,
     internal val backups: LiveBackupMenu? = null,
+    internal val hud: LiveHudRoute? = null,
     private val mounted: () -> Boolean,
 ) {
     internal fun canChooseBackup() = backups?.visit === visit && live.backupsCurrent(original, visit.owner) &&
@@ -110,12 +111,16 @@ class LivePlayerChannels internal constructor(
         recordingViewerCurrent() && playable.privateSession == null &&
         playable.playbackContext != null && playable.isGuideChannel(visit.item, visit.owner) && playable.providerIsCurrent()
 
-    internal fun confirmPlayback(playable: Playable, state: PlayerState) {
-        if (visit.recorded || !state.hasPlaybackReceipt() || !playable.isGuideChannel(visit.item, visit.owner) ||
+    internal fun confirmPlayback(playable: Playable, state: PlayerState, view: LiveHudView? = null) {
+        if (visit.recorded || playable.privateSession != null || !playable.providerIsCurrent() ||
+            !state.hasPlaybackReceipt() || !playable.isGuideChannel(visit.item, visit.owner) ||
             !live.isCurrent(original, visit.owner) || !mounted() ||
             !visit.vm.admitsChannel(visit, visit.item) || !mounted() || !visit.current()) return
+        if (hud != null && (view == null || view.route !== hud || view.playable !== playable ||
+                !hud.canRemember || !view.current())) return
         val channel = visit.station.channel
         visit.recorded = live.recordOpened(original, channel.key, channel.legacyKey)
+        if (visit.recorded && view != null) hud?.rememberRecent(view)
     }
 }
 

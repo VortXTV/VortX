@@ -949,7 +949,7 @@ struct iOSSettingsView: View {
                     .tint(Theme.Palette.accent)
             }
             Picker("Audio output", selection: $audioOutput) {
-                ForEach(AudioOutputMode.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
+                ForEach(AudioOutputMode.settingsChoices, id: \.rawValue) { Text($0.label).tag($0.settingsTag(selected: audioOutput)) }
             }
             .accessibilityHint(String(localized: "Auto plays HLS and Dolby Vision through AVPlayer (AirPlay and Picture in Picture) and uses the built-in libmpv player for torrents, MKV, and anything AVPlayer cannot open. If a stream will not start, choose Always libmpv."))
             Picker("Video upscaling", selection: $videoUpscaling.manualPlaybackEdit(.scaling)) {
@@ -1073,6 +1073,7 @@ struct iOSSettingsView: View {
                     Text(lang.name).tag(lang.code)
                 }
             }
+            PlayerSoundSettingsLink(core: core)
             // Default player volume (D5): the level a new playback starts at. The in-player volume slider
             // writes the same key, so this also reflects the last level used. Coarse 0/25/50/75/100 steps,
             // plus the exact current level as its own row when the in-player slider left it off-step (e.g.

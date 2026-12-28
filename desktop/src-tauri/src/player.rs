@@ -46,6 +46,7 @@ use std::os::unix::fs::PermissionsExt;
 use crate::child_supervisor::SupervisedChild;
 
 pub(crate) mod replay;
+pub(crate) mod sound;
 
 /// The latest resume position accepted from the web client (one week), so a malformed value cannot
 /// reach mpv's command line.
@@ -481,9 +482,10 @@ pub fn play(
     wid: Option<isize>,
     server_authority: Option<&str>,
     start: Option<f64>,
+    policy: sound::Policy,
 ) -> Result<u64, String> {
     run_lifecycle(&PLAYER_LIFECYCLE, || {
-        play_locked(resource_dir, url, wid, server_authority, start)
+        play_locked(resource_dir, url, wid, server_authority, start, policy)
     })
 }
 
@@ -493,6 +495,7 @@ fn play_locked(
     wid: Option<isize>,
     server_authority: Option<&str>,
     start: Option<f64>,
+    policy: sound::Policy,
 ) -> Result<u64, String> {
     // A new play request always owns the single-player slot, even when policy rejects the new URL.
     // This prevents a prior native child continuing behind a webview fallback.
@@ -509,7 +512,7 @@ fn play_locked(
         }
     }
 
-    play_native(resource_dir, url, wid, server_authority, start)
+    play_native(resource_dir, url, wid, server_authority, start, policy)
 }
 
 #[cfg(target_os = "windows")]
@@ -519,6 +522,7 @@ fn play_native(
     _wid: Option<isize>,
     _server_authority: Option<&str>,
     _start: Option<f64>,
+    _policy: sound::Policy,
 ) -> Result<u64, String> {
     Err("secure native playback on Windows requires bounded named-pipe IPC support".to_owned())
 }
@@ -530,6 +534,7 @@ fn play_native(
     wid: Option<isize>,
     server_authority: Option<&str>,
     start: Option<f64>,
+    policy: sound::Policy,
 ) -> Result<u64, String> {
     let loopback =
         server_authority.is_some_and(|authority| is_loopback_torrent_url(url, authority));
@@ -561,7 +566,7 @@ fn play_native(
             reason: reason.clone(),
         });
     })?;
-    let supervisor = spawn_mpv(&mpv_bin, &ipc_path, wid, start).map_err(|e| {
+    let supervisor = spawn_mpv(&mpv_bin, &ipc_path, wid, start, policy).map_err(|e| {
         let reason = format!("failed to launch mpv: {e}");
         set_state(PlayerState::Failed {
             reason: reason.clone(),
@@ -578,7 +583,7 @@ fn play_native(
             generation,
             seek_revision: 0,
             seeks_pending: 0,
-            replay: Arc::default(),
+            replay: Arc::new(replay::State::with_sound(policy)),
             ipc_path: ipc_path.clone(),
             _ipc_directory: ipc_directory,
         },
@@ -660,8 +665,11 @@ fn spawn_mpv(
     ipc_path: &Path,
     wid: Option<isize>,
     start: Option<f64>,
+    policy: sound::Policy,
 ) -> std::io::Result<SupervisedChild> {
-    let mut cmd = SupervisedChild::command(mpv_bin, &mpv_args(ipc_path, wid, start))?;
+    let mut args = mpv_args(ipc_path, wid, start);
+    args.extend(policy.args());
+    let mut cmd = SupervisedChild::command(mpv_bin, &args)?;
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
 
     SupervisedChild::spawn(cmd)
@@ -1200,6 +1208,7 @@ mod tests {
                 None,
                 Some(TEST_AUTHORITY),
                 Some(bad),
+                sound::Policy::default(),
             )
             .unwrap_err();
             assert!(error.contains("invalid start"), "got: {error}");
@@ -1413,7 +1422,15 @@ mod tests {
             "ftp://example.com/x",
             "javascript:alert(1)",
         ] {
-            let err = play(&dir, bad, None, Some(TEST_AUTHORITY), None).unwrap_err();
+            let err = play(
+                &dir,
+                bad,
+                None,
+                Some(TEST_AUTHORITY),
+                None,
+                sound::Policy::default(),
+            )
+            .unwrap_err();
             assert!(
                 err.contains("non-http(s)"),
                 "expected non-http rejection for {bad}, got: {err}"
@@ -1433,6 +1450,7 @@ mod tests {
             None,
             Some(TEST_AUTHORITY),
             None,
+            sound::Policy::default(),
         )
         .unwrap_err();
         assert!(err.contains("attested bundled mpv runtime"), "got: {err}");
@@ -1452,6 +1470,7 @@ mod tests {
             None,
             None,
             None,
+            sound::Policy::default(),
         )
         .unwrap_err();
         assert!(
@@ -1706,8 +1725,15 @@ mod tests {
             "http://127.0.0.1:11470/0123456789abcdef0123456789abcdef01234567/0",
             "https://cdn.example.com/movie.mkv",
         ] {
-            let error =
-                play(&std::env::temp_dir(), url, None, Some(TEST_AUTHORITY), None).unwrap_err();
+            let error = play(
+                &std::env::temp_dir(),
+                url,
+                None,
+                Some(TEST_AUTHORITY),
+                None,
+                sound::Policy::default(),
+            )
+            .unwrap_err();
             assert!(error.contains("bounded named-pipe IPC"), "got: {error}");
         }
         assert!(set_paused(true)

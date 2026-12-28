@@ -1,4 +1,6 @@
 import { escapeHtml } from "../lib/dom";
+import { soundSession, soundLimit } from "../lib/nightSound";
+import { viewerLocal } from "../lib/viewerLocal";
 import { liveIdentity, resolveWallStation, wallDevice, type WallStation } from "../lib/liveMultiview";
 import { mountWallMedia } from "../lib/liveMultiviewMedia";
 import { onSessionAuthority } from "../lib/vault";
@@ -73,6 +75,17 @@ export function openMultiview(trigger: HTMLElement, stations: WallStation[], adm
   const unsubscribe = onSessionAuthority(close);
   const timer = window.setInterval(check, 2000);
   const notify = (message: string) => { note.textContent = message; };
+  const sound = soundSession(viewerLocal("night-sound"), () => {
+    if (audible?.video && !limitAudio(audible.video)) mute();
+  });
+  function limitAudio(video: HTMLVideoElement) {
+    const limit = soundLimit(sound.state());
+    if (limit === 1 || video.volume <= limit) return true;
+    try { video.volume = limit; } catch { /* Check the actual output. */ }
+    if (video.volume <= limit) return true;
+    notify("This device cannot apply the player volume limit. Audio stays muted.");
+    return false;
+  }
   function mute() {
     audible = undefined;
     for (const pane of panes) if (pane.video) pane.video.muted = true;
@@ -98,6 +111,7 @@ export function openMultiview(trigger: HTMLElement, stations: WallStation[], adm
     closed = true;
     observer.disconnect();
     window.clearInterval(timer);
+    sound.dispose();
     unsubscribe();
     mute();
     panes.forEach(stop);
@@ -249,6 +263,8 @@ export function openMultiview(trigger: HTMLElement, stations: WallStation[], adm
     const turnOn = audible !== pane;
     mute();
     if (turnOn && pane.ready && pane.video && !pane.video.paused && !pane.video.mediaKeys && current()) {
+      sound.refresh();
+      if (!limitAudio(pane.video)) return;
       audible = pane;
       pane.video.muted = false;
     }
@@ -338,7 +354,7 @@ export function openMultiview(trigger: HTMLElement, stations: WallStation[], adm
       video.addEventListener("ended", () => fail("network"));
       video.addEventListener("encrypted", () => fail("unsupported"));
       video.addEventListener("volumechange", () => {
-        if (!video.muted && (!owns() || pane !== audible)) video.muted = true;
+        if (!video.muted && (!owns() || pane !== audible || !limitAudio(video))) video.muted = true;
       });
       mountWallMedia(decoder, video, source.url, attempt.signal, mayRead, fail, restrict);
     } catch { fail("network"); }

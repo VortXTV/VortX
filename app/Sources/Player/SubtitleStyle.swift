@@ -65,6 +65,7 @@ enum SubtitleStyle {
     enum Position: String, Codable, CaseIterable {
         case bottom, raised, top
         var mpv: String { self == .top ? "0" : self == .raised ? "65" : "100" }
+        var secondaryMPV: String { self == .top ? "100" : "0" }
 
         /// Use the picture rather than the host height when moving a cue above the lower third.
         func inset(height: CGFloat, letterbox: CGFloat, normal: CGFloat) -> CGFloat {
@@ -79,12 +80,45 @@ enum SubtitleStyle {
     enum Opacity: Int, Codable, CaseIterable { case full = 100, medium = 80, low = 60 }
     enum Fill: Int, Codable, CaseIterable { case automatic = 0, light = 25, half = 50, dark = 75, solid = 100 }
 
+    enum Backdrop: String, Codable, CaseIterable {
+        case black, navy, charcoal, plum
+        var hex: String {
+            switch self {
+            case .black: "#000000"
+            case .navy: "#10213D"
+            case .charcoal: "#30343B"
+            case .plum: "#412844"
+            }
+        }
+    }
+    enum Shadow: String, Codable { case soft, deep, off }
+
+    static func isPortrait(_ size: CGSize) -> Bool {
+        size.width.isFinite && size.height.isFinite && size.width > 0 && size.height > size.width
+    }
+
     struct Adjustments: Codable, Equatable {
         var position = Position.bottom
         var bold = false
         var edge = Edge.automatic
         var opacity = Opacity.full
         var fill = Fill.automatic
+        // An older saved position applies to both orientations until the first independent edit.
+        var portrait: Position?
+        var backdrop: Backdrop?
+        var shadow: Shadow?
+        var fontID: UUID?
+
+        func position(in size: CGSize) -> Position {
+            SubtitleStyle.isPortrait(size) ? portrait ?? position : position
+        }
+
+        func placing(_ value: Position, portrait vertical: Bool) -> Self {
+            var next = self
+            next.portrait = vertical ? value : portrait ?? position
+            if !vertical { next.position = value }
+            return next
+        }
     }
 
     /// The original six preferences retain their existing keys and profile capture path.
@@ -116,6 +150,12 @@ enum SubtitleStyle {
             defaults.set(background, forKey: Key.background)
         }
 
+        var supported: Bool {
+            fonts.contains { $0.id == font } && sizes.contains { $0.id == size } &&
+                colors.contains { $0.id == color } && backgrounds.contains { $0.id == background } &&
+                brightnessLevels.contains { $0.id == brightness } && sizeScaleRange.contains(scale)
+        }
+
         var baseSize: Int { sizes.first { $0.id == size }?.fontSize ?? sizes[1].fontSize }
         var points: Int { Int((Double(baseSize) * safeScale(scale)).rounded()) }
         var rgb: String {
@@ -129,6 +169,13 @@ enum SubtitleStyle {
             if adjustments.fill == .automatic { return background == "box" ? 1 : 0.5 }
             return Double(adjustments.fill.rawValue) / 100
         }
+        var boxRGB: String { (adjustments.backdrop ?? .black).hex }
+        var drawsShadow: Bool {
+            boxAlpha == 0 && (adjustments.shadow.map { $0 != .off } ?? (edgeWidth > 0))
+        }
+        var deepShadow: Bool {
+            adjustments.shadow.map { $0 == .deep } ?? (font == "classic" || adjustments.edge == .strong)
+        }
         var edgeWidth: Int {
             switch background == "outline" ? adjustments.edge : .automatic {
             case .automatic: return font == "classic" ? 3 : 2
@@ -138,22 +185,84 @@ enum SubtitleStyle {
         }
     }
 
-    /// The extra controls and two saved looks live on this device under the account-qualified
-    /// profile key. Older rosters have no record and keep their existing appearance.
+    struct Preset: Codable, Equatable, Identifiable {
+        let id: UUID
+        var name: String
+        var look: Look
+
+        static let limit = 12
+        static func normalized(_ raw: String) -> String? {
+            guard raw.utf8.count <= 256,
+                  !raw.unicodeScalars.contains(where: {
+                      $0.properties.isBidiControl || $0.properties.generalCategory == .control ||
+                      CharacterSet.newlines.contains($0)
+                  }) else { return nil }
+            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard name.count <= 40, name.unicodeScalars.contains(where: {
+                !$0.properties.isWhitespace && !$0.properties.isDefaultIgnorableCodePoint
+            }) else { return nil }
+            return name
+        }
+    }
+
+    /// Device-local and account-qualified. Optional additions keep old quick slots readable.
     struct Local: Codable, Equatable {
         var adjustments = Adjustments()
         var first: Look?
         var second: Look?
+        var named: [Preset]?
+        var positionLocked: Bool?
+        var sizeLocked: Bool?
+        var importedFont: UUID?
+        var privateStamp: String?
+
+        mutating func clearFont() {
+            importedFont = nil
+            adjustments.fontID = nil
+            first?.adjustments.fontID = nil
+            second?.adjustments.fontID = nil
+            named = named?.map { preset in
+                var next = preset
+                next.look.adjustments.fontID = nil
+                return next
+            }
+        }
+
+        mutating func clearPrivateLibrary() {
+            named = nil
+            privateStamp = nil
+            clearFont()
+        }
+
+        var presets: [Preset] { named ?? [] }
+        func availableName(_ raw: String, excluding id: UUID? = nil) -> String? {
+            guard let name = Preset.normalized(raw), !presets.contains(where: {
+                $0.id != id && $0.name.caseInsensitiveCompare(name) == .orderedSame
+            }) else { return nil }
+            return name
+        }
 
         static let prefix = "stremiox.profile.subtitleLooks.v1."
         static func read(_ viewer: String?, defaults: UserDefaults = .standard) -> Self {
             guard let viewer, let data = defaults.data(forKey: prefix + viewer),
-                  let record = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+                  data.count <= 64 * 1024,
+                  var record = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+            let entries = record.presets
+            if entries.count > Preset.limit || Set(entries.map(\.id)).count != entries.count ||
+                !entries.allSatisfy({
+                    $0.look.supported && ($0.look.adjustments.fontID == nil || $0.look.adjustments.fontID == record.importedFont) &&
+                        record.availableName($0.name, excluding: $0.id) == $0.name
+                }) {
+                record.named = nil
+            }
             return record
         }
-        func store(_ viewer: String, defaults: UserDefaults = .standard) {
-            guard let data = try? JSONEncoder().encode(self) else { return }
-            defaults.set(data, forKey: Self.prefix + viewer)
+        @discardableResult
+        func store(_ viewer: String, defaults: UserDefaults = .standard) -> Bool {
+            guard let data = try? JSONEncoder().encode(self), data.count <= 64 * 1024 else { return false }
+            let key = Self.prefix + viewer
+            defaults.set(data, forKey: key)
+            return defaults.data(forKey: key) == data
         }
     }
 
@@ -255,9 +364,9 @@ enum SubtitleStyle {
     /// keeps the player's opposite-edge layout for reading two languages together.
     static var mpvOptions: [(String, String)] { mpvOptions(for: .read(Adjustments())) }
 
-    static func mpvOptions(for look: Look) -> [(String, String)] {
+    static func mpvOptions(for look: Look, viewport: CGSize = CGSize(width: 0, height: 0)) -> [(String, String)] {
         let scale = String(format: "%.3f", (Double(look.baseSize) / 55.0) * safeScale(look.scale))
-        let position = look.adjustments.position
+        let position = look.adjustments.position(in: viewport)
         func hex(_ rgb: String, alpha: Double) -> String {
             String(format: "#%02X", Int((255 * alpha).rounded())) + rgb.dropFirst()
         }
@@ -272,19 +381,38 @@ enum SubtitleStyle {
             ("sub-color", color),
             ("sub-bold", look.adjustments.bold ? "yes" : "no"),
             ("sub-pos", position.mpv),
-            ("secondary-sub-pos", position == .top ? "100" : "0"),
+            ("secondary-sub-pos", position.secondaryMPV),
             ("sub-border-color", "#000000"),
             ("sub-border-size", String(look.edgeWidth)),
         ]
         for (key, value) in mpvBackgroundOptions(background: look.background, font: look.font) {
             if key == "sub-back-color", look.boxAlpha > 0 {
-                opts.append((key, hex("#000000", alpha: look.boxAlpha)))
-            } else if key == "sub-shadow-offset", look.boxAlpha == 0, look.edgeWidth == 0 {
-                opts.append((key, "0"))
+                opts.append((key, hex(look.boxRGB, alpha: look.boxAlpha)))
+            } else if key == "sub-back-color", let shadow = look.adjustments.shadow {
+                opts.append((key, shadow == .off ? "#00000000" : shadow == .deep ? "#CC000000" : "#80000000"))
+            } else if key == "sub-shadow-offset", look.boxAlpha == 0 {
+                opts.append((key, !look.drawsShadow ? "0" : look.adjustments.shadow == .deep ? "4"
+                             : look.adjustments.shadow == .soft ? "2" : value))
             } else {
                 opts.append((key, value))
             }
         }
         return opts
+    }
+}
+
+extension SubtitleStyle.Local {
+    /// A damaged or newer library must not invalidate the original adjustments or either quick slot.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init()
+        adjustments = try values.decode(SubtitleStyle.Adjustments.self, forKey: .adjustments)
+        first = try? values.decode(SubtitleStyle.Look.self, forKey: .first)
+        second = try? values.decode(SubtitleStyle.Look.self, forKey: .second)
+        named = try? values.decode([SubtitleStyle.Preset].self, forKey: .named)
+        positionLocked = try? values.decode(Bool.self, forKey: .positionLocked)
+        sizeLocked = try? values.decode(Bool.self, forKey: .sizeLocked)
+        importedFont = try? values.decode(UUID.self, forKey: .importedFont)
+        privateStamp = try? values.decode(String.self, forKey: .privateStamp)
     }
 }

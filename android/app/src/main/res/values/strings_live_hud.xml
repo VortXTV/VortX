@@ -1,0 +1,26 @@
+<resources>
+    <string name="live_hud_button">Channels</string>
+    <string name="live_hud_now">On air · %1$s</string>
+    <string name="live_hud_next">Next · %1$s · %2$s</string>
+    <string name="live_hud_no_guide">No confirmed programme times</string>
+    <string name="live_hud_recent_empty">Other channels you watch will appear here.</string>
+    <string name="live_hud_location">%1$s · List %2$d · %3$d</string>
+    <string name="live_hud_audio">Audio track</string>
+    <string name="live_hud_sync">Audio sync</string>
+    <string name="live_hud_saved">Track language and picture size are saved for this channel on this device.</string>
+    <string name="live_hud_saved_sync">Track language, audio sync and picture size are saved for this channel on this device.</string>
+    <string name="live_hud_clear">Forget channel settings</string>
+    <string name="live_hud_cleared">Defaults will apply next time you watch this channel.</string>
+    <string name="live_hud_error">Channel details changed. Close and reopen Channels to try again.</string>
+    <string name="live_hud_checking">Checking channel availability…</string>
+    <string name="live_history_on">Channel history on</string>
+    <string name="live_history_off">Channel history off</string>
+    <string name="live_history_explain">Clearing or turning off channel history removes this profile’s recent channels and saved channel settings on this device. Favourites and reminders stay.</string>
+    <string name="live_history_paused">Recent channels and channel settings are not saved. Turn history on to start with the next channel you watch.</string>
+    <string name="live_history_enable">Turn on channel history</string>
+    <string name="live_history_disable">Clear and turn off</string>
+    <string name="live_history_clear">Clear and keep history on</string>
+    <string name="live_history_disabled">Channel history cleared and turned off.</string>
+    <string name="live_history_enabled">Channel history will start with the next channel.</string>
+    <string name="live_history_cleared">Recent channels and channel settings cleared.</string>
+</resources>

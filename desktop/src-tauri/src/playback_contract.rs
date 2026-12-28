@@ -10,6 +10,7 @@ pub(crate) fn reply(
         Some(1) if available => Ok(serde_json::json!({
             "contract": 1,
             "base": base,
+            "sound": 1,
             "methods": [
                 "mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative", "mpv_status",
                 "mpv_set_replay_range", "mpv_step_frame", "mpv_replay_position", "mpv_set_scene_ranges",
@@ -66,6 +67,7 @@ mod tests {
         let capable = reply(Some(1), base, true).unwrap();
         assert_eq!(capable["contract"], 1);
         assert_eq!(capable["base"], base);
+        assert_eq!(capable["sound"], 1);
         assert_eq!(
             capable["methods"],
             serde_json::json!([

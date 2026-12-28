@@ -2,7 +2,27 @@ import SwiftUI
 
 extension SubtitleStyle {
     @MainActor static var activeLook: Look {
-        .read(Local.read(ProfileStore.shared.sourceBadgeViewer?.key).adjustments)
+        SubtitleAppearanceActions()?.look ?? .read(Adjustments())
+    }
+}
+
+/// Retire private data on an acknowledged roster removal or binding replacement, including
+/// an inactive profile. Keep both legacy quick styles and their original device-local keys.
+extension CaptionLookStorage {
+    @MainActor static func reconcile(retaining profiles: Set<UUID>? = nil,
+                                     binding: (id: UUID, stamp: String)? = nil,
+                                     defaults: UserDefaults = .standard, root: URL? = root) {
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
+            guard let suffix = key.split(separator: ".").last, let id = UUID(uuidString: String(suffix)),
+                  profiles?.contains(id) == false || binding?.id == id else { continue }
+            let viewerKey = String(key.dropFirst(prefix.count))
+            var record = SubtitleStyle.Local.read(viewerKey, defaults: defaults)
+            guard let stamp = record.privateStamp, stamp != binding?.stamp else { continue }
+            record.clearPrivateLibrary()
+            let clean = record
+            VortXSyncManager.suppressHousekeeping { clean.store(viewerKey, defaults: defaults) }
+            removeFonts(profileID: id, root: root)
+        }
     }
 }
 
@@ -13,19 +33,36 @@ struct SubtitleAppearanceActions {
     typealias Extras = SubtitleStyle.Adjustments
     enum Action {
         case change(Extras), save(Int), recall(Int), clear(Int), reset
+        case base(Look), saveNamed(String), rename(UUID, String), apply(UUID), move(UUID, Int), delete(UUID)
+        case gesture(portrait: Bool, position: SubtitleStyle.Position?, magnification: Double)
+        case lockPosition(Bool), lockSize(Bool)
     }
     struct Choice {
         let title: String
         let selected: Bool
         let action: Action
+
+        var appearanceID: String {
+            switch action {
+            case .apply(let id): "subtitle.preset." + id.uuidString
+            case .save(let i): "subtitle.save.\(i)"
+            case .recall(let i): "subtitle.recall.\(i)"
+            case .clear(let i): "subtitle.clear.\(i)"
+            case .reset: "subtitle.reset"
+            default: "subtitle.adjust"
+            }
+        }
     }
     struct Group {
         let title: String
         let choices: [Choice]
+        var portrait: Bool?
     }
 
     let viewer: SourceBadgeViewer
-    private let profileVisit: UUID
+    let profileVisit: UUID
+    let grant: RecommendationFeedback.Viewer?
+    private let stored: SubtitleStyle.Local
     let local: SubtitleStyle.Local
     let look: Look
 
@@ -34,10 +71,23 @@ struct SubtitleAppearanceActions {
               let viewer = ProfileStore.shared.sourceBadgeViewer else { return nil }
         profileVisit = visit
         self.viewer = viewer
-        local = SubtitleStyle.Local.read(viewer.key)
+        grant = Self.authorizedViewer
+        stored = SubtitleStyle.Local.read(viewer.key)
+        var visible = stored
+        if grant == nil || stored.privateStamp != grant?.stamp { visible.clearPrivateLibrary() }
+        local = visible
         var current = base ?? .read(local.adjustments)
         current.adjustments = local.adjustments
         look = current
+    }
+
+    private static var authorizedViewer: RecommendationFeedback.Viewer? {
+        PlayerActionSettings.canEdit ? RecommendationFeedback.shared.viewer : nil
+    }
+
+    var mayManage: Bool {
+        grant != nil && grant == Self.authorizedViewer && viewer == ProfileStore.shared.sourceBadgeViewer &&
+            LegacyWatchOwnership.applicationEpochIsCurrent(profileVisit)
     }
 
     static var limits: String {
@@ -51,25 +101,54 @@ struct SubtitleAppearanceActions {
             next[keyPath: key] = value
             return Choice(title: name, selected: a[keyPath: key] == value, action: .change(next))
         }
+        func placement(_ title: String, portrait: Bool) -> Group {
+            let selected = portrait ? a.portrait ?? a.position : a.position
+            return Group(title: title, choices: SubtitleStyle.Position.allCases.map { value in
+                let name: String = switch value {
+                case .bottom: String(localized: "Bottom")
+                case .raised: String(localized: "Raised")
+                case .top: String(localized: "Top")
+                }
+                return Choice(title: name, selected: selected == value, action: .change(a.placing(value, portrait: portrait)))
+            }, portrait: portrait)
+        }
         var result = [
-            Group(title: String(localized: "Position"), choices: [
-                option(\.position, .bottom, String(localized: "Bottom")),
-                option(\.position, .raised, String(localized: "Raised")),
-                option(\.position, .top, String(localized: "Top"))
-            ]),
             Group(title: String(localized: "Bold"), choices: [
                 option(\.bold, false, String(localized: "Off")), option(\.bold, true, String(localized: "On"))
             ]),
             Group(title: String(localized: "Text opacity"), choices:
                 SubtitleStyle.Opacity.allCases.map { option(\.opacity, $0, "\($0.rawValue)%") })
         ]
+        #if os(tvOS)
+        result.insert(placement(String(localized: "Position"), portrait: false), at: 0)
+        #else
+        result.insert(placement(String(localized: "Portrait position"), portrait: true), at: 0)
+        result.insert(placement(String(localized: "Landscape position"), portrait: false), at: 0)
+        #endif
         if look.background == "outline" {
+            result.append(Group(title: String(localized: "Text shadow"), choices: [
+                option(\.shadow, nil, String(localized: "Default")),
+                option(\.shadow, .soft, String(localized: "Soft")),
+                option(\.shadow, .deep, String(localized: "Deep")),
+                option(\.shadow, .off, String(localized: "Off"))
+            ]))
             result.append(Group(title: String(localized: "Outline"), choices: [
                 option(\.edge, .automatic, String(localized: "Default")),
                 option(\.edge, .strong, String(localized: "Strong")),
                 option(\.edge, .off, String(localized: "Off"))
             ]))
         } else {
+            result.append(Group(title: String(localized: "Background colour"), choices: SubtitleStyle.Backdrop.allCases.map { value in
+                let name: String = switch value {
+                case .black: String(localized: "Black")
+                case .navy: String(localized: "Navy")
+                case .charcoal: String(localized: "Charcoal")
+                case .plum: String(localized: "Plum")
+                }
+                var next = a
+                next.backdrop = value
+                return Choice(title: name, selected: (a.backdrop ?? .black) == value, action: .change(next))
+            }))
             result.append(Group(title: String(localized: "Background opacity"), choices:
                 SubtitleStyle.Fill.allCases.map {
                     option(\.fill, $0, $0 == .automatic ? String(localized: "Default") : "\($0.rawValue)%")
@@ -79,6 +158,14 @@ struct SubtitleAppearanceActions {
     }
 
     var saved: [Choice] {
+        guard mayManage else { return quickSlots }
+        let entries = local.presets.map { preset in
+            Choice(title: String(localized: "Apply “\(preset.name)”"), selected: preset.look == look, action: .apply(preset.id))
+        }
+        return entries + quickSlots
+    }
+
+    var quickSlots: [Choice] {
         var choices: [Choice] = []
         for (index, slot) in [local.first, local.second].enumerated() {
             let number = index + 1
@@ -96,17 +183,80 @@ struct SubtitleAppearanceActions {
         return choices
     }
 
+    var current: Bool {
+        LegacyWatchOwnership.applicationEpochIsCurrent(profileVisit) &&
+            viewer == ProfileStore.shared.sourceBadgeViewer && grant == Self.authorizedViewer &&
+            stored == SubtitleStyle.Local.read(viewer.key)
+    }
+
+    func preview(portrait: Bool, position: SubtitleStyle.Position?, magnification: Double) -> Look {
+        var result = look
+        if local.positionLocked != true, let position {
+            result.adjustments = result.adjustments.placing(position, portrait: portrait)
+        }
+        if local.sizeLocked != true, magnification.isFinite, magnification > 0 {
+            result.scale = SubtitleStyle.safeScale((look.scale * magnification * 100).rounded() / 100)
+        }
+        return result
+    }
+
+    func persist(_ value: SubtitleStyle.Local, applyingBase: Bool = false) -> Bool {
+        guard current else { return false }
+        if applyingBase { return value.store(viewer.key) }
+        var saved = false
+        VortXSyncManager.suppressHousekeeping { saved = value.store(viewer.key) }
+        return saved
+    }
+
     @discardableResult
     func perform(_ action: Action) -> Bool {
-        guard LegacyWatchOwnership.applicationEpochIsCurrent(profileVisit),
-              viewer == ProfileStore.shared.sourceBadgeViewer,
-              local == SubtitleStyle.Local.read(viewer.key) else { return false }
+        guard current else { return false }
         var record = local
         var restore: Look?
+        var presets = record.presets
         switch action {
+        case .base(let next):
+            guard look == .read(local.adjustments), next.supported else { return false }
+            restore = next
+        case .saveNamed(let raw):
+            guard mayManage, look.supported, presets.count < SubtitleStyle.Preset.limit,
+                  look == .read(local.adjustments), let name = record.availableName(raw) else { return false }
+            record.privateStamp = grant?.stamp
+            presets.append(.init(id: UUID(), name: name, look: look))
+            record.named = presets
+        case .rename(let id, let raw):
+            guard mayManage, let index = presets.firstIndex(where: { $0.id == id }),
+                  let name = record.availableName(raw, excluding: id) else { return false }
+            presets[index].name = name
+            record.named = presets
+        case .move(let id, let delta):
+            guard mayManage, delta == -1 || delta == 1,
+                  let index = presets.firstIndex(where: { $0.id == id }), presets.indices.contains(index + delta) else { return false }
+            presets.swapAt(index, index + delta)
+            record.named = presets
+        case .delete(let id):
+            guard mayManage, let index = presets.firstIndex(where: { $0.id == id }) else { return false }
+            presets.remove(at: index)
+            record.named = presets
+        case .apply(let id):
+            guard mayManage, let chosen = presets.first(where: { $0.id == id }) else { return false }
+            restore = chosen.look
+        case .lockPosition(let value):
+            record.positionLocked = value
+        case .lockSize(let value):
+            record.sizeLocked = value
+        case .gesture(let portrait, let position, let magnification):
+            guard look == .read(local.adjustments), magnification.isFinite, magnification > 0 else { return false }
+            let next = preview(portrait: portrait, position: position, magnification: magnification)
+            record.adjustments = next.adjustments
+            if next.scale != look.scale { restore = next }
         case .change(let extra):
+            if extra.fontID != local.adjustments.fontID {
+                guard mayManage, extra.fontID == nil || extra.fontID == local.importedFont else { return false }
+            }
             record.adjustments = extra
         case .save(let index):
+            guard look == .read(local.adjustments) else { return false }
             if index == 0 { record.first = look } else { record.second = look }
         case .clear(let index):
             if index == 0 { record.first = nil } else { record.second = nil }
@@ -117,10 +267,18 @@ struct SubtitleAppearanceActions {
         }
         if let restore {
             record.adjustments = restore.adjustments
-            restore.apply(to: .standard)
         }
-        record.store(viewer.key)
-        if restore != nil { ProfileStore.shared.capturePlayback() }
+        if grant == nil {
+            // A temporary lock hides the private library without treating it as a deletion.
+            record.named = stored.named
+            record.importedFont = stored.importedFont
+            record.privateStamp = stored.privateStamp
+        }
+        guard persist(record, applyingBase: restore != nil) else { return false }
+        if let restore {
+            restore.apply(to: .standard)
+            ProfileStore.shared.capturePlayback()
+        }
         return true
     }
 }
@@ -129,8 +287,9 @@ struct SubtitleAppearanceSettings: View {
     let base: SubtitleStyle.Look
     @ObservedObject private var profiles = ProfileStore.shared
     @ObservedObject private var account = VortXSyncManager.shared
+    @ObservedObject private var feedback = RecommendationFeedback.shared
     @State private var revision = 0
-    @State private var expanded = false
+    @State private var editing = false
 
     var body: some View {
         let _ = revision
@@ -138,64 +297,25 @@ struct SubtitleAppearanceSettings: View {
         SubtitleAppearanceSample(look: menu?.look ?? base)
         if let menu {
             Button {
-                expanded.toggle()
+                editing = true
             } label: {
-                Label("Position, opacity and saved styles", systemImage: expanded ? "chevron.up" : "chevron.down")
+                Label("Position, opacity and saved styles", systemImage: "slider.horizontal.3")
             }
             #if os(tvOS)
-            .buttonStyle(ChipButtonStyle(selected: expanded))
+            .buttonStyle(ChipButtonStyle(selected: editing))
+            .fullScreenCover(isPresented: $editing) {
+                SubtitleLookEditor(owner: menu) { revision &+= 1 }
+            }
+            #else
+            .sheet(isPresented: $editing) {
+                SubtitleLookEditor(owner: menu) { revision &+= 1 }
+            }
             #endif
-            .accessibilityValue(expanded ? Text("Expanded") : Text("Collapsed"))
-            if expanded { controls(menu) }
+            .id(menu.profileVisit)
         } else {
             Text("Choose a profile to adjust position, opacity and saved styles.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
-    }
-
-    @ViewBuilder
-    private func controls(_ menu: SubtitleAppearanceActions) -> some View {
-        ForEach(menu.groups, id: \.title) { group in
-            #if os(tvOS)
-            VStack(alignment: .leading, spacing: 8) {
-                Text(group.title).font(.headline)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack {
-                        ForEach(group.choices, id: \.title) { choice in
-                            Button(choice.title) { apply(choice, menu) }
-                                .buttonStyle(ChipButtonStyle(selected: choice.selected))
-                        }
-                    }
-                }
-            }
-            .focusSection()
-            #else
-            Picker(group.title, selection: Binding(
-                get: { group.choices.first(where: \.selected)?.title ?? "" },
-                set: { value in
-                    if let choice = group.choices.first(where: { $0.title == value }) { apply(choice, menu) }
-                })) {
-                ForEach(group.choices, id: \.title) { choice in Text(choice.title).tag(choice.title) }
-            }
-            #endif
-        }
-        ForEach(menu.saved, id: \.title) { choice in
-            Button { apply(choice, menu) } label: {
-                HStack {
-                    Text(choice.title)
-                    if choice.selected { Image(systemName: "checkmark") }
-                }
-            }
-            #if os(tvOS)
-            .buttonStyle(ChipButtonStyle(selected: choice.selected))
-            #endif
-        }
-        Text("Extra controls and saved styles are for this profile on this device.")
-            .font(.footnote).foregroundStyle(.secondary)
-    }
-
-    private func apply(_ choice: SubtitleAppearanceActions.Choice, _ menu: SubtitleAppearanceActions) {
-        if menu.perform(choice.action) { revision &+= 1 }
     }
 }
 
@@ -203,15 +323,20 @@ struct SubtitleAppearanceSettings: View {
 struct SubtitleAppearanceSample: View {
     let look: SubtitleStyle.Look
 
-    private var ink: Color {
-        let rgb = Int(look.rgb.dropFirst(), radix: 16) ?? 0xFFFFFF
+    var portrait = false
+    @State private var imported: CTFont?
+    @State private var missingFont = false
+
+    private func colour(_ hex: String, opacity: Double) -> Color {
+        let rgb = Int(hex.dropFirst(), radix: 16) ?? 0xFFFFFF
         return Color(.sRGB, red: Double((rgb >> 16) & 255) / 255, green: Double((rgb >> 8) & 255) / 255,
-                     blue: Double(rgb & 255) / 255, opacity: look.textAlpha)
+                     blue: Double(rgb & 255) / 255, opacity: opacity)
     }
 
     var body: some View {
-        let top = look.adjustments.position == .top
-        let raised = look.adjustments.position == .raised
+        let placement = portrait ? look.adjustments.portrait ?? look.adjustments.position : look.adjustments.position
+        let top = placement == .top
+        let raised = placement == .raised
         let classic = look.font == "classic"
         let weight: Font.Weight = look.adjustments.bold ? (classic ? .heavy : .bold) : (classic ? .bold : .semibold)
         #if os(tvOS)
@@ -221,20 +346,24 @@ struct SubtitleAppearanceSample: View {
         #endif
         let edge = look.boxAlpha > 0 ? 0 : CGFloat(look.edgeWidth) * 0.5
         let outline = Color.black.opacity(edge > 0 ? 0.95 : 0)
+        let shadow = Color.black.opacity(look.drawsShadow ? 0.9 : 0)
+        let font = imported.map { Font(CTFontCreateCopyWithAttributes($0, points, nil, nil)) }
+            ?? Font.system(size: points, weight: weight)
         VStack(spacing: 0) {
             Text("Almost there.")
             Text("Look up!")
         }
-        .font(.system(size: points, weight: weight))
+        .font(font)
         .lineLimit(1)
         .minimumScaleFactor(0.25)
-        .foregroundStyle(ink)
+        .foregroundStyle(colour(look.rgb, opacity: look.textAlpha))
         .shadow(color: outline, radius: edge / 2, x: -edge, y: 0)
         .shadow(color: outline, radius: edge / 2, x: edge, y: 0)
         .shadow(color: outline, radius: edge / 2, x: 0, y: edge)
         .shadow(color: outline, radius: edge / 2, x: 0, y: -edge)
+        .shadow(color: shadow, radius: look.deepShadow ? 4 : 2, x: 0, y: look.deepShadow ? 3 : 1)
         .padding(.horizontal, 6).padding(.vertical, 2)
-        .background(Color.black.opacity(look.boxAlpha))
+        .background(colour(look.boxRGB, opacity: look.boxAlpha))
         .padding(12)
         .frame(maxWidth: .infinity, minHeight: max(144, points * 3.6),
                alignment: top ? .top : raised ? .center : .bottom)
@@ -245,6 +374,20 @@ struct SubtitleAppearanceSample: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Subtitle preview")
+        .accessibilityValue(top ? Text("Top") : raised ? Text("Raised") : Text("Bottom"))
         .allowsHitTesting(false)
+        #if !os(tvOS)
+        .task(id: look.adjustments.fontID) {
+            imported = nil
+            missingFont = false
+            guard let id = look.adjustments.fontID, let menu = SubtitleAppearanceActions(),
+                  menu.look.adjustments.fontID == id else { return }
+            imported = await menu.previewFont()
+            missingFont = !Task.isCancelled && imported == nil && menu.current
+        }
+        #endif
+        if missingFont {
+            Text("The local copy is unavailable. Remove it and choose the file again.").font(.footnote)
+        }
     }
 }

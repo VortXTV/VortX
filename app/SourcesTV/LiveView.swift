@@ -21,6 +21,8 @@ struct LiveView: View {
     @EnvironmentObject private var account: StremioAccount
     @EnvironmentObject private var vortxSync: VortXSyncManager   // VortX-primary front door: a VortX sign-in unlocks the tabs even with no Stremio account connected
     @StateObject private var focusOwner = FocusedItemOwner()   // owned, not observed: focus re-renders only the hero
+    @ObservedObject private var historyViewer = RecommendationFeedback.shared
+    @ObservedObject private var historyParty = WatchPartyLobby.shared
     @ObservedObject private var live = LiveTVPreferences.shared
     @State private var opened: LiveStationChoice?   // the Previous chip and a reminder's Watch open their channel
     private var focusModel: FocusedItemModel { focusOwner.model }
@@ -46,8 +48,10 @@ struct LiveView: View {
                                     .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                                     .padding(.horizontal, Theme.Space.screenEdge)
                             }
-                            ForEach(memoryRows(board)) { row in
-                                CoreChannelRowView(row: row, focusModel: focusModel, onOpen: open)
+                            let history = LiveStationHistory()
+                            ForEach(memoryRows(board, history: history)) { row in
+                                CoreChannelRowView(row: row, focusModel: focusModel,
+                                    onOpen: row.id == LiveTVPreferences.recentsKey ? history.action(open) : open)
                             }
                             ForEach(board.rows) { row in
                                 CoreChannelRowView(row: row, focusModel: focusModel, onOpen: open)
@@ -102,8 +106,9 @@ struct LiveView: View {
             LiveRecordingsButton()
             #endif
             // Keep the selected value stable when playback reorders the rail.
-            if let key = live.previousKey, let previous = board.byKey[key] {
-                let open = self.open
+            let history = LiveStationHistory()
+            if let key = live.previousKey, history.keys.contains(key), let previous = board.byKey[key] {
+                let open = history.action(self.open, previous: true)
                 Button { open(previous) } label: {
                     Label { Text("Previous: \(previous.channel.guideName)") } icon: { Image(systemName: "arrow.uturn.backward") }
                 }
@@ -118,9 +123,9 @@ struct LiveView: View {
         LiveStationAccess().catalogue?.visible.byKey ?? [:]
     }
 
-    private func memoryRows(_ board: LiveStationBoard) -> [LiveStationBoard.Rail] {
+    private func memoryRows(_ board: LiveStationBoard, history: LiveStationHistory) -> [LiveStationBoard.Rail] {
         let favourites = board.favourites(live.favourites)
-        let recents = board.saved(live.recents)
+        let recents = board.saved(history.keys)
         var rows: [LiveStationBoard.Rail] = []
         if !favourites.isEmpty {
             rows.append(.init(id: LiveTVPreferences.favouritesKey, title: String(localized: "Favourites"), items: favourites))

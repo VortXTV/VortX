@@ -1,7 +1,9 @@
 import { expandTrailer } from "./expandedTrailer";
 import { autoplayTrailerUrl } from "../lib/autoplayTrailer";
 import { nativePlaybackOwned } from "../lib/desktop";
-import { readPlayerVolume, VOL_KEY } from "../lib/playerVolume";
+import { readPlayerVolume, remoteSound, VOL_KEY } from "../lib/playerVolume";
+import { soundSession, soundLimit } from "../lib/nightSound";
+import { viewerLocal } from "../lib/viewerLocal";
 import { getSettings, onBrowserPermissionsChange, onSettingsChange, updateSettings } from "../lib/settings";
 import type { MetaItem } from "../lib/types";
 import { onSessionAuthority } from "../lib/vault";
@@ -52,6 +54,7 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
     player?.getAttribute("aria-hidden") !== "false" && !document.getElementById("discover-preview") && current();
   let timer: number | undefined;
   let video: HTMLVideoElement | undefined;
+  const sound = soundSession(viewerLocal("night-sound"), () => { if (video) lowerVolume(video); });
   let mute: HTMLButtonElement | undefined;
   let expand: HTMLButtonElement | undefined;
   let layer: HTMLElement | undefined;
@@ -164,6 +167,7 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
     const interrupt = () => { interruptedAt = clip.currentTime; playing = false; sync(); };
     const resume = () => { playing = true; sync(); };
     const volume = () => {
+      if (audible) lowerVolume(clip);
       if (audible && (clip.muted || clip.volume <= 0)) silence();
       else if (!audible && !clip.muted) clip.muted = true;
     };
@@ -201,8 +205,8 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
   }
 
   function lowerVolume(clip: HTMLVideoElement, level?: number) {
-    if (typeof level !== "number" || !Number.isFinite(level)) return;
-    const limit = Math.max(0, Math.min(1, level));
+    if (remoteSound(clip)) return silence();
+    const limit = Math.min(soundLimit(sound.state()), Number.isFinite(level) ? Math.max(0, level!) : 1);
     if (clip.volume <= limit) return;
     try { clip.volume = limit; } catch { silence(); }
     if (clip.volume > limit) silence(); // Some devices silently ignore media volume changes.
@@ -234,6 +238,7 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
     window.clearTimeout(timer);
     observer.disconnect();
     overlay?.disconnect();
+    sound.dispose();
     offOwner();
     offSettings();
     offPermissions();

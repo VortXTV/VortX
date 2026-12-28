@@ -20,6 +20,7 @@ pub(super) struct State {
     tracks: Mutex<()>,
     range: RwLock<LoopState>,
     scenes: Mutex<scene::State>,
+    sound: Mutex<sound::Policy>,
 }
 
 #[derive(Default)]
@@ -39,6 +40,13 @@ enum LoopState {
 }
 
 impl State {
+    pub(super) fn with_sound(policy: sound::Policy) -> Self {
+        Self {
+            sound: Mutex::new(policy),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
     }
@@ -358,6 +366,32 @@ pub(super) fn seek_relative(seconds: f64) -> Result<(), String> {
         }
         seek("relative")
     })
+}
+
+// Apply attenuation independently of the keyboard/OSC slider, including when
+// a receiver falls back to PCM. Never renegotiate codecs or write device volume.
+pub(crate) fn set_sound(session: &str, policy: sound::Policy) -> Result<(), String> {
+    let unavailable = "sound unavailable";
+    let mut player = Transport::capture(Some(session)).map_err(|_| unavailable)?;
+    player.deadline = Instant::now() + Duration::from_millis(350);
+    let mut current = player.state.sound.try_lock().map_err(|_| unavailable)?;
+    if !current.same_receiver(policy) || !player.playing(player.entry, player.deadline)? {
+        return Err(unavailable.into());
+    }
+    let gain = policy.gain_db();
+    player.exchange(
+        json!(["set_property", "replaygain-fallback", gain]),
+        player.deadline,
+    )?;
+    let measured = player
+        .get("replaygain-fallback")?
+        .as_f64()
+        .ok_or(unavailable)?;
+    if (gain - measured).abs() >= 0.001 {
+        return Err(unavailable.into());
+    }
+    *current = policy;
+    Ok(())
 }
 
 // The loadfile connection is the source of truth for file identity. Also

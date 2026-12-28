@@ -13,6 +13,7 @@ internal enum class ControlSheet {
     EPISODES,
     VIDEO,
     BROWSE,
+    LIVE,
     AUDIO,
     VOLUME,
     SUBTITLE,

@@ -537,12 +537,21 @@ class ProfileStore private constructor(context: Context) {
         account: SessionOwnerSnapshot.Account, next: List<UserProfile>, retired: Set<String>,
     ) {
         val file = com.vortx.android.player.captionFile(appContext)
+        val liveSlots = next.filterNot { it.id in deletedProfileIDs }.associate { it.id to keychainAccount(it) }
+        com.vortx.android.player.retainSoundPreferences(file, account.id, liveSlots)
+        com.vortx.android.iptv.LiveTVPreferences.retainStationHistory(appContext, account.id, liveSlots.keys)
         val adults = com.vortx.android.player.sceneAdultIds(next, deletedProfileIDs + retired)
         com.vortx.android.player.retainReadingGlossaries(file, account.id, account.generation,
             next.filter { it.id in adults }, ::keychainAccount)
         com.vortx.android.player.retainSceneCare(file, account.id, adults)
         com.vortx.android.downloads.retainOfflineOwners(file, account.id, account.generation, adults)
+        com.vortx.android.player.retainCaptionLooks(file, appContext.noBackupFilesDir, account.id,
+            next.mapTo(hashSetOf()) { it.id } - deletedProfileIDs,
+            next.filter { it.id in adults }.associate { it.id to keychainAccount(it) })
         retired.forEach { id ->
+            if (id !in liveSlots) com.vortx.android.player.forgetSavedSoundPreset(file, id, account.id)
+            com.vortx.android.player.forgetCaptionLooks(file, id, account.id, appContext.noBackupFilesDir,
+                personalOnly = next.any { it.id == id } && id !in deletedProfileIDs)
             com.vortx.android.player.subtitles.SeasonCaptionStore.removeViewer(appContext.noBackupFilesDir, account.id, id)
         }
     }
@@ -995,7 +1004,8 @@ class ProfileStore private constructor(context: Context) {
         val priorityOwner = LastStreamStore.confirmedOwner()
         applyNativeProjection(checkNotNull(nativeGateway).remove(profile.id))
         com.vortx.android.model.TrackPreferencesStore.forgetPriorities(appContext, priorityOwner, profile.id)
-        com.vortx.android.player.forgetCaptionLooks(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
+        com.vortx.android.player.forgetCaptionLooks(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner,
+            appContext.noBackupFilesDir)
         acknowledgedNativeAccount?.id?.takeIf { account ->
             account.isNotBlank() && profiles.none { it.id == profile.id }
         }?.let {

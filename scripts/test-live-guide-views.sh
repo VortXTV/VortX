@@ -56,6 +56,8 @@ shared=(
   app/SourcesShared/LiveRecordingMedia.swift app/SourcesShared/LiveRecordingRules.swift app/SourcesShared/LiveRecordingVault.swift
   app/SourcesShared/LiveRecordingPlayback.swift app/SourcesShared/LiveRecordingSession.swift app/SourcesShared/LiveRecordingView.swift
   app/SourcesShared/LiveGuide.swift app/SourcesShared/LiveGuideGrid.swift app/SourcesShared/LiveProgrammePlayback.swift
+  app/SourcesShared/LiveStationHUD.swift app/SourcesShared/LiveStationHUDPolicy.swift
+  app/Sources/Player/MPVTrack.swift app/Sources/Player/AudioLanguagePolicy.swift
   app/SourcesShared/LiveSportsAgenda.swift app/SourcesShared/LiveSportsAgendaView.swift
   app/Tests/LiveMultiviewStubs.swift app/SourcesShared/LiveViewer{Lease,Eligibility}.swift app/SourcesShared/FullscreenPlaybackGate.swift
   app/SourcesShared/JSProviders/{JSProviderURLPolicy,PinnedHTTPClient,CommunityStreamGateway}.swift

@@ -82,12 +82,13 @@ import { wirePlayerEditors } from "../lib/playerActions";
 import { wireShortcutEditor } from "./playbackShortcuts";
 import { hiddenRecommendations } from "../lib/hiddenRecommendations";
 import { wireSettingsSearch } from "./settingsSearch";
+import { soundControls } from "./soundSettings";
 import { copyButton, copyPanel, wireProfileCopy } from "./profileCopy";
 import type { Addon } from "../lib/types";
 import { wirePlaybackCheck } from "../lib/playbackCheck";
 import { sectionEditor } from "./settingsOrder";
 import { playbackSample } from "../lib/playbackSample";
-import { captionEditor, captionRows, sample } from "../lib/captionStyle";
+import { captionEditor, captionRows, focusCaptionControl, sample, watchCaptionNames, wireCaptionPreview } from "../lib/captionStyle";
 import {
   HOLD_SPEED_CHOICES,
   TIME_LABEL_COPY,
@@ -187,6 +188,7 @@ let diagnostic: ReturnType<typeof playbackSample>;
 let closeHiddenPicks: (() => void) | undefined;
 let playbackCheck: ReturnType<typeof wirePlaybackCheck>;
 let closeHistory: (() => void) | undefined;
+let closeCaptionNames: (() => void) | undefined;
 let closeProfileCopy: (() => void) | undefined;
 let closeServiceHealth: (() => void) | undefined;
 let installed: Addon[] = [];
@@ -254,6 +256,8 @@ export function disposeSettingsHistory(): void {
   closeFilmSettings = advisoryEditor = cinemaEditor = undefined;
   closeServiceHealth?.();
   closeServiceHealth = undefined;
+  closeCaptionNames?.();
+  closeCaptionNames = undefined;
   closeProfileCopy?.();
   closeProfileCopy = undefined;
   installed = [];
@@ -290,6 +294,9 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   alertEditor = unavailable || active.kids ? null : episodeAlertSettings();
   if (alertEditor?.viewer.id !== active.id || alertEditor.viewer.binding !== active.nativeBinding) alertEditor = null;
   posters = unavailable || active.kids ? null : playerPosterSetting();
+  const soundViewer = unavailable || active.kids ? null : viewerLocal("night-sound");
+  const sound = soundViewer && soundViewer.id === active.id && soundViewer.binding === active.nativeBinding ?
+    soundControls(soundViewer, row, toggle) : undefined;
   const skipViewer = unavailable || active.kids ? null : viewerLocal("auto-skip-kinds");
   skipEditor = skipViewer && skipViewer.id === active.id && skipViewer.binding === active.nativeBinding
     ? autoSkipKindSetting(skipViewer) : null;
@@ -303,7 +310,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   const languages = trackPlan(s, tracks?.values);
   if (!previous || !captions?.current()) captions = captionEditor();
   else captions.refresh();
-  const style = captions.look();
+  const style = captions.preview();
   const look = packSettings(s, badgeEditor?.pack());
   target.innerHTML = `
     <div class="settings-page">
@@ -337,7 +344,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
       ${usenetReleasesSection()}
       ${appearanceSection(s.accentID, s.background, s.textScale, s.performance, badgeEditor ? look : null)}
       ${audioSubtitlesSection(languages.audioLang, languages.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming,
-        s.subOnlyPreferred, languages.audioFallbackLang, languages.subtitleFallbackLang, tracks)}
+        s.subOnlyPreferred, languages.audioFallbackLang, languages.subtitleFallbackLang, tracks, sound?.html)}
       ${subtitleStyleSection(style.subtitleScale, style.subtitleFont, style.subtitleColor, style.subtitleEdge, style.subBrightness,
         sample(style), captionRows(captions, row))}
       ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
@@ -356,6 +363,9 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
       .forEach(button => { button.disabled = true; });
   }
   wireSettings(target, tracks);
+  sound?.wire(target);
+  wireCaptionPreview(target, captions, rerender);
+  closeCaptionNames = watchCaptionNames(target, captions, () => refreshSettingsSearch?.());
   if ((advisoryEditor || cinemaEditor) && typeof window !== "undefined") {
     closeFilmSettings = observeAdvisoryViewer(checkFilmSettings);
   }
@@ -1014,6 +1024,7 @@ function audioSubtitlesSection(
   audioFallback = "",
   subtitleFallback = "",
   tracks?: ReturnType<typeof trackEditor>,
+  sound = "",
 ): string {
   // Order and ids follow TrackPreferences.ForcedPolicy (off / forced / always). "Always" is what the webapp
   // used to call "on".
@@ -1030,6 +1041,7 @@ function audioSubtitlesSection(
     row("Audio language", langSelect("audio-lang", audioLang, "Original", "Audio language", !!extra),
       "Original follows a marked original track or title language. Otherwise the source chooses.") +
     row("Backup audio language", langSelect("audio-fallback", audioFallback, "None", "Backup audio language", !!extra)) +
+    sound +
     row("Subtitle language", langSelect("subtitle-lang", subtitleLang, "None", "Subtitle language", !!extra)) +
     row("Backup subtitle language", langSelect("subtitle-fallback", subtitleFallback, "None", "Backup subtitle language", !!extra)) +
     row("Subtitles", subMode) +
@@ -1104,7 +1116,7 @@ function subtitleStyleSection(
     row("Color", `<div class="swatches">${colorSwatches}</div>`) +
     row("Brightness", brightnessSeg, "Dims the subtitle colour, which is easier on the eyes over a bright HDR picture.") +
     row("Background", edgeSeg, "Choosing a preset resets outline and background opacity to Auto.") + controls;
-  return group("subtitle-style", "Subtitle Style", body, "Saved styles and extra controls apply to this profile on this device. Reset restores your usual settings and keeps both saved styles. Position works with horizontal web text tracks. Native players, casting and embedded images may look different.");
+  return group("subtitle-style", "Subtitle Style", body, "Saved styles and extra controls apply to this profile on this device. Reset keeps quick saves and named presets. Choose a position for each orientation. Original respects authored placement. Styling works with local text tracks. Native players, casting and image subtitles may look different.");
 }
 
 /** Game controller: one device-local switch, off until turned on. The description names the buttons printed on
@@ -1506,11 +1518,17 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
     }
     case "source-move":
       return moveSource(d.type as SourceType, Number(d.dir) || 0);
-    case "caption-style":
-      if (!host?.contains(hit.node)) return true;
-      captions.edit(d.value ?? "");
+    case "caption-style": {
+      if (!host?.contains(hit.node) || hit.node.closest("[hidden], [disabled]") || !captions.current()) return true;
+      if (d.value === "font:choose") {
+        host.querySelector<HTMLInputElement>("[data-caption-font]")?.click();
+        return true;
+      }
+      const focus = captions.edit(d.value ?? "", host.querySelector<HTMLInputElement>("[data-caption-name]")?.value);
       rerender();
+      if (focus) focusCaptionControl(host, focus);
       return true;
+    }
     case "set-sub-font":
       return captionSetting(hit.node, { subtitleFont: canonSubFont(d.font) ?? "modern" });
     case "set-sub-color":

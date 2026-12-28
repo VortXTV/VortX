@@ -88,6 +88,15 @@ import Foundation
     /// slots. Do not match alternate stations or unrelated suffixes under this prefix.
     private static func auxiliaryProfile(_ key: String) -> UUID? {
         let live = "vortx.live.layout."
+        let audio = "vortx.audio.savedPreset."
+        if key.hasPrefix(audio) {
+            let suffix = key.dropFirst(audio.count)
+            let tail = suffix.dropFirst(36)
+            guard tail.isEmpty || tail == ".sound.v1" else { return nil }
+            return UUID(uuidString: String(suffix.prefix(36)))
+        }
+        let recents = "vortx.live.recents."
+        if key.hasPrefix(recents) { return UUID(uuidString: String(key.dropFirst(recents.count))) }
         let prefix: String
         if key.hasPrefix(postPlayPrefix) { return UUID(uuidString: String(key.dropFirst(postPlayPrefix.count))) }
         if key.hasPrefix(drawPrefix) { prefix = drawPrefix }
@@ -100,6 +109,9 @@ import Foundation
         if prefix == live {
             let slot = fields[1].split(separator: ".", omittingEmptySubsequences: false)
             guard slot.count == 1 || slot.count == 2 else { return nil }
+            if fields[1] == "stationHistoryOff" || (slot.count == 2 && slot[0] == "stationPlayback" && !slot[1].isEmpty) {
+                return UUID(uuidString: String(fields[0]))
+            }
             if slot.count == 2, slot[1] == "agenda" || slot[1] == "guide" {
                 return UUID(uuidString: String(fields[0]))
             }
@@ -130,7 +142,10 @@ import Foundation
     func reconcile(retaining profiles: Set<UUID>) {
         guard profiles.isEmpty || profiles != roster else { return }
         MovieWatchCounts.shared.reconcile(retaining: profiles)
-        if defaults === UserDefaults.standard { LiveRecordingStorage.reconcile(retaining: profiles) }
+        if defaults === UserDefaults.standard {
+            LiveRecordingStorage.reconcile(retaining: profiles)
+            CaptionLookStorage.reconcile(retaining: profiles)
+        }
         roster = profiles
         if case .native(let active?)? = installation?.target, !profiles.contains(active.profileID) { retire() }
         let live = Set(profiles.flatMap { [Self.prefix + $0.uuidString, Self.postPlayPrefix + $0.uuidString] })
@@ -165,8 +180,12 @@ import Foundation
         let stamp = Self.digest(active.credential.namespace + "/" + active.profileID.uuidString + "/" + binding)
         guard installation?.target != target || installation?.stamp != stamp else { return }
         MovieWatchCounts.shared.install(profileID: active.profileID, stamp: stamp)
+        if defaults === UserDefaults.standard {
+            CaptionLookStorage.reconcile(binding: (active.profileID, stamp))
+        }
         installation = (target, stamp, key)
         let slots = [Self.drawPrefix, Self.introPrefix, Self.readingPrefix].map { $0 + active.profileID.uuidString + "." }
+            + ["vortx.live.layout." + active.profileID.uuidString + ".stationPlayback."]
         let guide = "vortx.live.layout." + active.profileID.uuidString + "."
         let replaced = defaults.dictionaryRepresentation().keys.filter { key in
             slots.contains { key.hasPrefix($0) && key != $0 + stamp } ||

@@ -567,6 +567,14 @@ fn server_base_url(
 
 // ---- mpv player commands -----------------------------------------------------------------------
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlaybackSound {
+    ceiling: u8,
+    night: bool,
+    codecs: u8,
+}
+
 /// Play an exact `http://127.0.0.1:<bound-port>/<40-hex-hash>/<u32-index>` torrent URL in the embedded
 /// mpv player, optionally resuming at `start` seconds. Remote HTTP(S), other loopback forms/routes,
 /// queries and Windows native playback fail closed here; the web client then uses its in-page player.
@@ -576,20 +584,42 @@ fn server_base_url(
 #[tauri::command]
 fn mpv_play(
     app: tauri::AppHandle,
-    url: String,
+    url: Option<String>,
     start: Option<f64>,
     contract: Option<u8>,
+    session_id: Option<String>,
+    sound: Option<PlaybackSound>,
 ) -> Result<Option<String>, String> {
-    if contract.is_some_and(|version| version != 1) {
+    if contract.is_some_and(|version| version != 1) || (sound.is_some() && contract != Some(1)) {
         return Err("unsupported playback contract".into());
     }
+    let policy = sound
+        .map(|s| player::sound::Policy::new(s.ceiling, s.night, s.codecs))
+        .transpose()?;
+    // A negotiated update names only an existing file. Reject ambiguous requests
+    // before resolving a window, touching the server or claiming the player.
+    if let Some(id) = session_id {
+        if url.is_some() || start.is_some() {
+            return Err("invalid player update".into());
+        }
+        player::replay::set_sound(&id, policy.ok_or("missing player limit")?)?;
+        return Ok(Some(id));
+    }
+    let url = url.ok_or("missing media address")?;
     let resource_dir = app
         .path()
         .resource_dir()
         .map_err(|e| format!("resource dir unavailable: {e}"))?;
     let authority = server::authority();
     let wid = main_window_handle(&app);
-    let generation = player::play(&resource_dir, &url, wid, authority.as_deref(), start)?;
+    let generation = player::play(
+        &resource_dir,
+        &url,
+        wid,
+        authority.as_deref(),
+        start,
+        policy.unwrap_or_default(),
+    )?;
     Ok(contract.map(|_| generation.to_string()))
 }
 

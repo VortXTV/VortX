@@ -9,7 +9,7 @@ registerHooks({ resolve(specifier, context, next) {
   if (context.parentURL?.endsWith("/nativePlayer.ts") && specifier === "./desktop") {
     const module = `const b = globalThis.__problemBridge;
       export const torrentFile = f => f, nativePlaybackOwned = () => b.owns,
-        captureNativePlayback = () => () => b.owns, captureNativeTracks = () => undefined, captureNativeReplay = () => undefined, playTorrent = async () => b.start,
+        captureNativePlayback = () => () => b.owns, captureNativeSound = () => undefined, captureNativeTracks = () => undefined, captureNativeReplay = () => undefined, playTorrent = async () => b.start,
         stopTorrent = async () => {}, setNativePaused = async () => {}, seekNative = async () => {},
         onNativeProgress = async cb => { b.progress = cb; return () => {}; },
         nativeStatus = async details => { b.requests.push(details); return b.status; };`;

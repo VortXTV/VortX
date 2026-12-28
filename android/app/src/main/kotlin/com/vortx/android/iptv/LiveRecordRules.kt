@@ -35,18 +35,20 @@ internal object LiveRecordRights {
 
     private fun String.normalized() = lowercase(Locale.ROOT).replace("_", "").replace("-", "")
 
-    private fun permits(row: JSONObject, depth: Int, allowed: Set<String>?): Boolean {
+    private fun permits(row: JSONObject, depth: Int, allowed: Set<String>?, viewing: Boolean = false): Boolean {
+        val required = if (viewing) LiveAccessFlags.grants else grants
+        val forbidden = if (viewing) LiveAccessFlags.restrictions else restrictions
         for (key in row.keys()) {
             val name = key.normalized()
             when (name) {
-                in grants -> if (row.opt(key) != true) return false
-                in restrictions -> if (row.opt(key) != false) return false
+                in required -> if (row.opt(key) != true) return false
+                in forbidden -> if (row.opt(key) != false) return false
                 in licenses -> return false
                 in limits -> if ((row.opt(key).toString().toIntOrNull() ?: 0) <= 0) return false
                 in containers -> {
                     val nested = row.optJSONObject(key) ?: return false
                     val fields = if (allowed == null) null else if (name == "behaviorhints") hints else emptySet()
-                    if (depth >= 3 || !permits(nested, depth + 1, fields)) return false
+                    if (depth >= 3 || !permits(nested, depth + 1, fields, viewing)) return false
                 }
                 else -> if (allowed != null && name !in allowed) return false
             }
@@ -66,18 +68,24 @@ internal object LiveRecordRights {
     }
 
     /** An explicit prohibition at any relevant installation level supersedes the stream reply. */
-    fun installation(addon: InstalledAddon): Boolean {
+    fun installation(addon: InstalledAddon) = installation(addon, viewing = false)
+
+    /** Single-channel playback observes viewing denials independently of recording rights. */
+    fun viewingInstallation(addon: InstalledAddon) = installation(addon, viewing = true)
+
+    private fun installation(addon: InstalledAddon, viewing: Boolean): Boolean {
+        fun allowed(row: JSONObject) = permits(row, 0, null, viewing)
         if (addon.isDisabled || !addon.providesStreams || !addon.providesMeta || !addon.hasCatalogs) return false
         val raw = try { JSONObject(addon.rawDescriptorJson) } catch (_: org.json.JSONException) { return false }
         val manifest = raw.optJSONObject("manifest") ?: return false
-        if (raw.opt("transportUrl") != addon.transportUrl || !permits(raw) || !permits(manifest)) return false
+        if (raw.opt("transportUrl") != addon.transportUrl || !allowed(raw) || !allowed(manifest)) return false
         for (field in listOf("catalogs", "resources")) {
             val entries = manifest.optJSONArray(field) ?: return false
             for (i in 0 until entries.length()) {
                 val row = entries.optJSONObject(i) ?: continue
                 if (field == "catalogs" && row.optString("type") !in liveTypes) continue
                 if (field == "resources" && row.optString("name") !in setOf("stream", "meta")) continue
-                if (!permits(row)) return false
+                if (!allowed(row)) return false
             }
         }
         return true

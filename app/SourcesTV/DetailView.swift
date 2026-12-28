@@ -5821,11 +5821,11 @@ struct CoreStreamList: View {
                                             playbackQueueToken: playbackQueueToken,
                                             seriesMixLaunch: seriesMixStart?.handoff(ticketID: randomPlayIntent?.ticketID, meta: meta),
                                             liveNavigation: stream.isTorrent ? nil : meta.flatMap {
-                                                liveChannelPage?.navigation(
-                                                    type: $0.type, id: $0.libraryId,
+                                                let selected = admittedSourceOrigin(for: stream, clicked: sourceOrigin)
+                                                return liveChannelPage?.navigation(
+                                                    type: $0.type, id: $0.libraryId, stationOrigin: selected,
                                                     schedule: LiveProgrammeSchedule.capture(
-                                                        type: $0.type, id: $0.libraryId,
-                                                        origin: admittedSourceOrigin(for: stream, clicked: sourceOrigin)))
+                                                        type: $0.type, id: $0.libraryId, origin: selected))
                                             })
     }
 

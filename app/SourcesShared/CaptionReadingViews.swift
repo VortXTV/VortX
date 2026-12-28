@@ -21,24 +21,26 @@ import UniformTypeIdentifiers
                 #else
                 let points = max(16, CGFloat(look.points) * 0.36)
                 #endif
-                VStack(spacing: 4) {
-                    if let text = playback.pinyin {
-                        Text(verbatim: text).font(.system(size: points * textScale, weight: .medium))
-                            .accessibilityLabel(Text("Pinyin") + Text(verbatim: ", " + text))
+                GeometryReader { viewport in
+                    VStack(spacing: 4) {
+                        if let text = playback.pinyin {
+                            Text(verbatim: text).font(.system(size: points * textScale, weight: .medium))
+                                .accessibilityLabel(Text("Pinyin") + Text(verbatim: ", " + text))
+                        }
+                        if let text = playback.companion {
+                            Text(verbatim: text).font(.system(size: points * textScale, weight: .semibold))
+                                .accessibilityLabel(Text("Local second subtitle") + Text(verbatim: ", " + text))
+                        }
                     }
-                    if let text = playback.companion {
-                        Text(verbatim: text).font(.system(size: points * textScale, weight: .semibold))
-                            .accessibilityLabel(Text("Local second subtitle") + Text(verbatim: ", " + text))
-                    }
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
+                    .padding()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity,
+                           alignment: look.adjustments.position(in: viewport.size) == .top ? .bottom : .top)
                 }
-                .multilineTextAlignment(.center)
-                .lineLimit(3)
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
-                .padding()
-                .frame(maxWidth: .infinity, maxHeight: .infinity,
-                       alignment: look.adjustments.position == .top ? .bottom : .top)
             }
         }
         .privacySensitive()

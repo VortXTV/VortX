@@ -3,6 +3,7 @@ package com.vortx.android.ui.tv
 import com.vortx.android.ui.components.LiveMultiview
 import com.vortx.android.ui.components.LiveBackupEditor
 import com.vortx.android.ui.components.LiveRecordLibraryButton
+import com.vortx.android.ui.components.LiveHistoryButton
 import com.vortx.android.ui.components.LocalLiveRecordViewModel
 import com.vortx.android.ui.components.LiveLockEditor
 import com.vortx.android.ui.components.LiveSettingsGate
@@ -82,6 +83,7 @@ import com.vortx.android.ui.components.guideListingText
 import com.vortx.android.ui.components.guideStationText
 import com.vortx.android.ui.components.LocalFixtureViewer
 import com.vortx.android.ui.components.LocalLiveBoardCurrent
+import com.vortx.android.ui.components.rememberLiveHistoryAccess
 import com.vortx.android.ui.components.LiveNumberOverlay
 import com.vortx.android.ui.components.LiveReminderBanner
 import com.vortx.android.ui.components.liveChannelActions
@@ -225,13 +227,15 @@ private fun TvLiveContent(
     val byKey = board.byKey
     val state by live.state.collectAsStateWithLifecycle()
     val due = rememberDueReminder(live)
-    val previous = state.previousKey?.let { byKey[it] }
+    val history = rememberLiveHistoryAccess(live, state)
+    val previous = state.previousKey?.takeIf { history?.invoke() == true }?.let { byKey[it] }
     val favouritesTitle = stringResource(R.string.live_favourites)
     val recentsTitle = stringResource(R.string.live_recent_channels)
-    val rails = remember(rows, byKey, state.favourites, state.recents, favouritesTitle, recentsTitle) {
+    val canShowHistory = history?.invoke() == true
+    val rails = remember(rows, byKey, state.favourites, state.recents, canShowHistory, favouritesTitle, recentsTitle) {
         buildList {
             board.favourites(state.favourites).takeIf { it.isNotEmpty() }?.let { add(TvLiveRail("live-favourites", favouritesTitle, it)) }
-            board.saved(state.recents).takeIf { it.isNotEmpty() }?.let { add(TvLiveRail("live-recents", recentsTitle, it)) }
+            if (canShowHistory) board.saved(state.recents).takeIf { it.isNotEmpty() }?.let { add(TvLiveRail("live-recents", recentsTitle, it)) }
             rows.forEach { if (it.items.isNotEmpty()) add(TvLiveRail(it.id, it.title, it.items)) }
         }
     }
@@ -287,10 +291,11 @@ private fun TvLiveContent(
                         TvFilterChip(stringResource(R.string.live_backups), false, onBackups)
                     }
                     LiveRecordLibraryButton(tv = true, beforeOpen = onOpenRecordings)
+                    LiveHistoryButton(live, state, history, tv = true, beforeOpen = onOpenRecordings)
                     if (previous != null) {
                         val description = stringResource(R.string.live_previous_description, guideStationText(previous.channel))
                         TvFilterChip(stringResource(R.string.live_previous, guideStationText(previous.channel)), selected = false, leadingIcon = VortXIcons.back,
-                            onClick = { onItem(previous) }, modifier = Modifier.semantics { contentDescription = description })
+                            onClick = { if (history?.invoke() == true) onItem(previous) }, modifier = Modifier.semantics { contentDescription = description })
                     }
                 }
             }
@@ -305,7 +310,7 @@ private fun TvLiveContent(
                     rail = rail,
                     state = state,
                     live = live,
-                    onItem = onItem,
+                    onItem = { if (rail.id != "live-recents" || history?.invoke() == true) onItem(it) },
                     onFocused = { item ->
                         hasReceivedFocus = true
                         heroItem = item

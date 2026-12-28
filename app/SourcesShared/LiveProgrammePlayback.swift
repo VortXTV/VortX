@@ -5,12 +5,22 @@ extension LiveProgrammeSchedule {
     /// Use only the selected provider's ready meta. A retained guide or a neighbouring channel
     /// can supply display text, but cannot authorise a rewind.
     @MainActor static func capture(type: String, id: String, origin: SourceOrigin?) -> Self? {
-        guard let base = origin?.engineBase,
-              let entries = CoreBridge.shared.metaDetails?.metaItems.filter({
-                  $0.request.base == base && $0.request.path.resource == "meta" &&
-                  $0.request.path.type == type && $0.request.path.id == id
+        guard let base = origin?.engineBase else { return nil }
+        return capture(type: type, id: id, base: base)
+    }
+
+    /// An open station menu can outlive a changed or withdrawn programme.
+    @MainActor func stillListed(on station: LiveGuideChannel) -> Bool {
+        base.utf8.elementsEqual(station.addonBase.utf8) &&
+            Self.capture(type: station.type, id: station.id, base: base)?.rows == rows
+    }
+
+    @MainActor private static func capture(type: String, id: String, base: String) -> Self? {
+        guard let entries = CoreBridge.shared.metaDetails?.metaItems.filter({
+                  $0.request.base.utf8.elementsEqual(base.utf8) && $0.request.path.resource == "meta" &&
+                  $0.request.path.type.utf8.elementsEqual(type.utf8) && $0.request.path.id.utf8.elementsEqual(id.utf8)
               }), entries.count == 1, let meta = entries.first?.content?.ready,
-              meta.type == type, meta.id == id, !meta.scheduleDisabled,
+              meta.type.utf8.elementsEqual(type.utf8), meta.id.utf8.elementsEqual(id.utf8), !meta.scheduleDisabled,
               let videos = meta.videos, videos.count > 1,
               videos.allSatisfy({ LiveGuidePolicy.exactProgrammeTime($0.released) }) else { return nil }
         let rows = LiveGuidePolicy.programmes(from: videos.map {

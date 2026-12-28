@@ -3,6 +3,8 @@ import { bindPosterOwner } from "../lib/posterOwner";
 import { hasArchive, archiveNotice } from "../lib/archiveSource";
 import { liveLocks, LIVE_LOCKS_KEY, LIVE_MEMBERSHIP_CHANGED } from "../lib/liveLocks";
 import { recordingDenied, recordingVeto, type LiveChannelLookup } from "../lib/liveGuide";
+import { stationAllowed } from "../lib/liveMultiviewPolicy";
+import type { LiveStationPanel } from "../lib/liveStation";
 import type { ResumeVisit } from "./homeWatch";
 import { continueInventoryAvailable, rememberContinueEpisodes } from "../lib/continueView";
 import type { MixVisit } from "./seriesMixes";
@@ -437,6 +439,7 @@ export async function openDetail(
       openedState.metaSource = addon;
       if (incomplete) openedState.incompleteEpisodes = true;
     },
+    stationMeta: station && !kids ? liveChannel?.stationMeta : undefined,
   });
   // Only a deliberate poster activation can transfer this read. IMDb movies cannot be
   // retargeted by movieVideoID. Keep conditional backups on the ordinary metadata-first path.
@@ -3957,6 +3960,16 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     ? station.recording?.(provider) : undefined;
   const deniedProgramme = recording && recordingVeto(meta?.videos);
   const watchedAddress = stream.url;
+  let stationPanel: LiveStationPanel | undefined;
+  const panelCurrent = () => currentLivePlayer() && !activeProfile().restricted && !activeProfile().kids &&
+    stream.url === watchedAddress && !!providers && providers[0].transportUrl === provider && providers[0].streams.includes(stream) &&
+    stationAllowed(stream) && stationAllowed(meta) && !declaresProtection(stream);
+  const livePanel = provider && station?.panel && !privatePlayback && !isUsenetDirect(stream) && !hasArchive(stream) &&
+    groupsAtPlay?.filter(group => group.transportUrl === provider).length === 1 &&
+    groupsAtPlay.flatMap(group => group.streams).filter(row => row.url === watchedAddress).length === 1
+    ? (url: string) => url === watchedAddress && panelCurrent()
+      ? stationPanel ??= station.panel?.(provider, panelCurrent) : undefined
+    : undefined;
   const playing = play(stream.url, title, {
     titleTracks: liveProgramme ? undefined : titleTracks(meta),
     privatePlayback,
@@ -3979,6 +3992,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       stream.url === watchedAddress && !deniedProgramme?.(Date.now()) && !declaresProtection(stream) && !recordingDenied(meta) && !recordingDenied(stream) &&
       !providers?.[0].recordingBlocked && providers?.[0].transportUrl === provider &&
       !!providers?.[0].streams.includes(stream) },
+    livePanel,
     liveProgramme: provider && station?.programme
       ? (url, now) => url === stream.url && currentStation() ? station.programme?.(provider, now) : undefined
       : undefined,
@@ -4189,7 +4203,9 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       const played = byUrl.get(url);
       if (station && !stationConfirmed && outcome.kind === "played" && played && currentStation()) {
         stationConfirmed = true;
-        station.confirmPlayback?.();
+        const panel = livePanel?.(url);
+        if (!station.panel || panel) station.confirmPlayback?.();
+        panel?.confirm();
       }
       if (!privatePlayback && owner?.mix && how === "viewer" && episode?.id === owner.mix.videoId && played && outcome.kind === "played") {
         owner.mix.played();

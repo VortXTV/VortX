@@ -7,12 +7,12 @@ extension LiveViewerLease {
 
     /// Check the provider's entire listing, before the visible board merges duplicate
     /// stations. A denial applies only to that installation, channel type and ID.
-    static func refusedChannels(in rows: [CoreBoardRow], recording: Bool = false, region: String? = nil) -> Set<String> {
+    static func refusedChannels(in rows: [CoreBoardRow], recording: Bool = false, region: String? = nil, single: Bool = false) -> Set<String> {
         let country = (region ?? self.region).uppercased()
         var denied = Set<String>()
         for row in rows {
             let base = LiveGuideChannel.base(of: row)
-            for meta in row.items where !permits(meta, recording: recording, country: country) {
+            for meta in row.items where !permits(meta, recording: recording, country: country, single: single && !recording) {
                 denied.insert(LiveGuideChannel(id: meta.id, type: meta.type, name: meta.name, logo: meta.logo,
                                                addonBase: base).stationKey)
             }
@@ -50,9 +50,10 @@ extension LiveViewerLease {
         return result
     }
 
-    private static func permits(_ item: CoreMeta, recording: Bool, country: String) -> Bool {
+    private static func permits(_ item: CoreMeta, recording: Bool, country: String, single: Bool) -> Bool {
         let hints = item.behaviorHints
-        guard hints?.deniesLiveType != true, item.liveAllowance.permits(recording: recording) else { return false }
+        guard hints?.deniesLiveType != true,
+              single ? item.liveAllowance.permitsSinglePlayback : item.liveAllowance.permits(recording: recording) else { return false }
         let refusals = [item.previewRestricted, item.previewIsRestricted, item.previewBlocked,
                         item.previewGeoBlocked, item.previewRegionBlocked, item.previewPrivate,
                         item.previewIsPrivate, item.previewHidden, item.previewIsHidden, item.previewUpcoming,
@@ -62,7 +63,7 @@ extension LiveViewerLease {
                       item.previewAvailable, item.previewRegionAvailable, item.previewAvailableInRegion,
                       item.previewIsReleased, item.canPlay, item.allowPlayback]
             + (recording ? [item.recordable, item.allowRecording, item.canRecord, item.recordingAllowed,
-                            item.allowTimeShift, item.allowTimeshift] : [item.allowMultiview])
+                            item.allowTimeShift, item.allowTimeshift] : single ? [] : [item.allowMultiview])
         guard refusals.allSatisfy({ $0 == nil || $0?.value == false }),
               grants.allSatisfy({ $0 == nil || $0?.value == true }) else { return false }
         func valid(_ code: String) -> Bool {
@@ -90,7 +91,7 @@ extension LiveViewerLease {
             case "recordable", "allowrecording", "canrecord", "recordingallowed", "allowtimeshift":
                 if recording && !["yes", "true", "1"].contains(value) { return false }
             case "allowmultiview":
-                if !recording && !["yes", "true", "1"].contains(value) { return false }
+                if !recording && !single && !["yes", "true", "1"].contains(value) { return false }
             case "available", "availableinregion", "regionavailable", "visible", "islive", "live", "isreleased",
                  "canplay", "allowplayback":
                 if !["yes", "true", "1"].contains(value) { return false }

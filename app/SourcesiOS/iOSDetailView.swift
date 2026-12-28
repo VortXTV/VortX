@@ -4890,7 +4890,8 @@ struct iOSDetailView: View {
                                             enginePreference: enginePreference ?? launchEnginePreference,
                                             wasExplicitPick: clicked != nil,
                                             liveNavigation: stream.isTorrent ? nil : liveChannelPage?.navigation(
-                                                type: type, id: m.id, schedule: LiveProgrammeSchedule.capture(
+                                                type: type, id: m.id, stationOrigin: boundOrigin,
+                                                schedule: LiveProgrammeSchedule.capture(
                                                     type: type, id: m.id, origin: origin))))
     }
 

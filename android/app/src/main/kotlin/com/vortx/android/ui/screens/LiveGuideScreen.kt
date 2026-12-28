@@ -88,6 +88,7 @@ import com.vortx.android.iptv.legacyKey
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.LiveChannelMenu
 import com.vortx.android.ui.components.LocalLiveBoardCurrent
+import com.vortx.android.ui.components.rememberLiveHistoryAccess
 import com.vortx.android.ui.components.LiveReminderBanner
 import com.vortx.android.ui.components.liveChannelActions
 import com.vortx.android.ui.components.rememberDueReminder
@@ -151,7 +152,8 @@ internal fun LiveGuideContent(
     }
     val shown = remember(filtered, panel) { panel.shown(filtered) }
     GuideOverlays(tools, false, shown, favouritesOnly, now, schedules, loader, live, state, numbers.byKey, onOpen, raw)
-    val previous = state.previousKey?.let { key -> channels.singleOrNull { it.key == key || it.legacyKey == key } }
+    val history = rememberLiveHistoryAccess(live, state)
+    val previous = state.previousKey?.takeIf { history?.invoke() == true }?.let { key -> channels.singleOrNull { it.key == key || it.legacyKey == key } }
 
     Box(Modifier.fillMaxSize().onPreviewKeyEvent {
         !tools.isOpen && it.type == KeyEventType.KeyDown && numberInput.onKey(it.nativeKeyEvent.keyCode)
@@ -194,7 +196,7 @@ internal fun LiveGuideContent(
                 val name = guideStationText(previous)
                 val description = stringResource(R.string.live_previous_description, name)
                 Chip(stringResource(R.string.live_previous, name), selected = false, leadingIcon = VortXIcons.back,
-                    onClick = { onOpen(previous) }, modifier = Modifier.semantics { contentDescription = description })
+                    onClick = { if (history?.invoke() == true) onOpen(previous) }, modifier = Modifier.semantics { contentDescription = description })
             }
         }
         due?.let { (reminder, at) ->

@@ -8,7 +8,7 @@ const group = /^(?:behaviorhints|behaviourhints|limits|rights|permissions|userin
 
 /** Combine all supplied ceilings, including malformed/zero values and duplicate catalogue rows,
  *  conservatively. Four is the wall's hard ceiling, never the viewer's starting allowance. */
-export function limit(row: unknown, mode: "listing" | "direct" | "capacity" = "listing"): number {
+export function limit(row: unknown, mode: "listing" | "direct" | "capacity" | "single" = "listing"): number {
   let maximum = Infinity, occupied = 0;
   function accepts(fields: unknown, depth: number): boolean {
     if (depth > 3 || !object(fields)) return false;
@@ -22,6 +22,7 @@ export function limit(row: unknown, mode: "listing" | "direct" | "capacity" = "l
       } else if (group.test(key)) {
         if (!accepts(value, depth + 1)) return false;
       } else if (mode === "capacity") continue;
+      else if (mode === "single" && /^(?:no|disable|disallow|is|allow|can)?multiview(?:allowed|enabled)?$/.test(key)) continue;
       else if (/^(?:is|has)?(?:drm(?:protected)?|(?:copy)?protected|encrypted|private|blocked|notwebready|restricted|hidden|geoblocked|regionblocked|georestricted|regionrestricted)$/.test(key) ||
           /^(?:no|disable|disallow)(?:play|playback|multiview)$/.test(key)) {
         if (value !== false) return false;
@@ -50,17 +51,30 @@ export function limit(row: unknown, mode: "listing" | "direct" | "capacity" = "l
   }
   // No assumption that an in-use slot is ours. A positive count without its ceiling
   // cannot establish spare capacity for another stream.
-  if (!accepts(row, 0) || (occupied && !Number.isFinite(maximum))) return 0;
+  if (!accepts(row, 0)) return 0;
+  // The station menu inspects the selected player and never reserves another connection.
+  if (mode === "single") return maximum > 0 ? 1 : 0;
+  if (occupied && !Number.isFinite(maximum)) return 0;
   return Math.max(0, Math.min(4, maximum - occupied));
 }
 
 /** A channel veto stops only that selection. An explicit connection limit applies to the provider. */
-export function wallHeaders(headers: Headers) {
+export function wallHeaders(headers: Headers, single = false) {
   const claims: Record<string, unknown> = Object.create(null);
   for (const [name, raw] of headers) {
     if (!name.startsWith("x-")) continue;
     const value = raw.trim().toLowerCase();
     claims[name.slice(2)] = value === "true" ? true : value === "false" ? false : value;
   }
-  return { capacity: limit(claims, "capacity"), allowed: limit(claims) > 0 };
+  return { capacity: limit(claims, "capacity"), allowed: limit(claims, single ? "single" : "listing") > 0 };
+}
+
+// Header and envelope refusals follow only the corresponding in-memory rows.
+const hidden = new WeakSet<object>();
+export function hideStation(value: object) { hidden.add(value); }
+export function stationAllowed(value: unknown) {
+  return object(value) && !hidden.has(value) && limit(value, "single") > 0;
+}
+export function stationHeaders(headers: Headers) {
+  try { return wallHeaders(headers, true).allowed; } catch { return false; }
 }

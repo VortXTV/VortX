@@ -1,5 +1,6 @@
 import { DIMENSION, HEIGHT, isHeight } from "./releaseHeights";
 import type { SceneRange } from "./sceneMenu";
+import type { PlaybackSound } from "./nightSound";
 import type { Stream, Video } from "./types";
 
 // The VortX desktop shell bridge. The desktop app (Tauri) loads this same web client and adds the two
@@ -46,7 +47,7 @@ export function isDesktop(): boolean {
 const LOOPBACK_BASE = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/;
 const REQUIRED = ["mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative", "mpv_status"] as const;
 type Server = {
-  base: string; invoke: Invoke; versioned: boolean;
+  base: string; invoke: Invoke; versioned: boolean; sound: boolean;
   replay?: { range: boolean; frame: boolean; scenes: boolean };
   tracks: boolean;
 };
@@ -122,7 +123,8 @@ export async function primeTorrentServer(startup?: AbortSignal): Promise<boolean
         { range: methods.includes("mpv_set_replay_range"), frame: methods.includes("mpv_step_frame"),
           scenes: methods.includes("mpv_set_scene_ranges") } : undefined;
       const tracks = Array.isArray(methods) && methods.includes("mpv_tracks") && methods.includes("mpv_choose_track");
-      server = { base, invoke, versioned: typeof reply !== "string", replay, tracks };
+      const sound = typeof reply !== "string" && (reply as { sound?: unknown }).sound === 1;
+      server = { base, invoke, versioned: typeof reply !== "string", replay, tracks, sound };
       return true;
     }
     return false;
@@ -476,7 +478,7 @@ export function captureIdlePlayback(): () => boolean {
 /** Play a torrent stream in native mpv, optionally resuming at `startSeconds`. Resolves true once mpv owns
  *  playback, false when this request was superseded or the source cannot be played natively. */
 export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem, checked?: CheckedTorrentFile,
-  admitted: () => boolean = () => true): Promise<boolean> {
+  admitted: () => boolean = () => true, initialSound?: () => PlaybackSound | undefined): Promise<boolean> {
   const owner = currentServer();
   const file = torrentFile(stream);
   if (!owner || !file) return Promise.resolve(false);
@@ -498,7 +500,10 @@ export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem
     if (!checked) await prepareTorrent(owner.base, file);
     if (!current()) return;
     const start = Number.isFinite(startSeconds) && startSeconds > 0 ? startSeconds : null;
-    const session = await owner.invoke<unknown>("mpv_play", owner.versioned ? { url, start, contract: 1 } : { url, start });
+    const sound = owner.sound && initialSound ? nativeSoundRequest(initialSound()) : undefined;
+    if (!current()) return;
+    const session = await owner.invoke<unknown>("mpv_play", owner.versioned ?
+      { url, start, contract: 1, ...(sound && { sound }) } : { url, start });
     if (!current() || (owner.versioned && (typeof session !== "string" || !/^[1-9][0-9]{0,19}$/.test(session)))) {
       await stopNative(owner);
       return;
@@ -510,6 +515,29 @@ export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem
   }).finally(() => {
     if (pendingGeneration === generation) pendingGeneration = null;
   }).then(() => started);
+}
+
+export function nativeSoundAvailable() { return currentServer()?.sound === true; }
+
+function nativeSoundRequest(sound?: PlaybackSound) {
+  if (!sound) return;
+  const { ceiling, night, codecs } = sound;
+  if (typeof night === "boolean" && Number.isInteger(ceiling) && ceiling >= 5 && ceiling <= 100 && ceiling % 5 === 0 &&
+      Number.isInteger(codecs) && codecs >= 0 && codecs <= 0b1111) return { ceiling, night, codecs };
+}
+
+/** A live edit never carries a file. A legacy shell only receives the original play request. */
+export function captureNativeSound() {
+  const owner = activeServer, sessionId = activeSession, current = captureNativePlayback();
+  if (!owner?.sound || !sessionId || !current()) return;
+  return async (requested: PlaybackSound) => {
+    const sound = nativeSoundRequest(requested);
+    if (!sound || !current()) return false;
+    try {
+      const response = await owner.invoke("mpv_play", { contract: 1, sessionId, sound });
+      return response === sessionId && current();
+    } catch { return false; }
+  };
 }
 
 /** Stop native playback in the same ordered lane as play requests. */

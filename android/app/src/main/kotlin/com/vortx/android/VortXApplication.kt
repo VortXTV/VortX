@@ -590,6 +590,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
                         if (syncManager === manager && manager.sessionOwnerSnapshot() == current) {
                             val file = com.vortx.android.player.captionFile(this@VortXApplication)
                             com.vortx.android.player.clearReadingGlossaries(file)
+                            com.vortx.android.player.clearAccountCaptionLooks(file, noBackupFilesDir)
                             com.vortx.android.player.subtitles.SeasonCaptionStore.clearAll(noBackupFilesDir)
                             com.vortx.android.player.clearSceneCare(file)
                         } else false

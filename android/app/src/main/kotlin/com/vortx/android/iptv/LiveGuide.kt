@@ -87,6 +87,23 @@ class LiveProgrammeAccess internal constructor(
         return schedule.takeIf { show.mayRecord(station.stationKey) }
     }
 
+    private val scheduleStation = schedule.firstOrNull()?.stationKey?.takeIf { key -> schedule.all { it.stationKey == key } }
+
+    internal fun hudBound(station: LiveGuideChannel, playable: com.vortx.android.model.Playable) =
+        current(station.id, playable.url, playable.headers) && (schedule.isEmpty() || scheduleStation == station.stationKey)
+
+    /** Inspect only the already attributed schedule of this mounted input. An estimated final
+     * hour establishes a following title, never that it is still airing. */
+    internal fun hudPreview(station: LiveGuideChannel, playable: com.vortx.android.model.Playable, now: Long):
+        Pair<LiveGuideProgramme?, LiveGuideProgramme?>? {
+        if (station.scheduleDisabled || schedule.isEmpty() || !hudBound(station, playable)) return null
+        val (on, next) = LiveGuidePolicy.preview(station, schedule, now)
+        fun known(show: LiveGuideProgramme?) = show?.takeUnless {
+            it.ambiguousSlot || it.displayOnly || it.title.isBlank() || it.title == "Programme" || it.startMs <= 0L
+        }
+        return known(on)?.takeIf { it.knownEnd } to known(next)
+    }
+
     private fun showing(now: Long) = LiveGuidePolicy.restartProgramme(schedule, now)
 
     internal inner class Window(

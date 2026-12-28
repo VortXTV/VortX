@@ -351,10 +351,20 @@ struct DevicePlaybackMemoryTests {
         let classPrefixes = [
             LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
             Fixture.subtitleMemoryPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
-            "vortx.streams.shortlist.v1.", "vortx.streams.sourceLimits.patternSync.", Fixture.captionPrefix,
-            "vortx.local.movieWatchCounts.v1.", "vortx.local.sceneCare.v1.", "vortx.local.readingGlossary.v1.",
-        ] + Fixture.skipPrefixes + ["vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.", "vortx.local.postPlay.v1."] + Fixture.livePrefixes
+            "vortx.streams.shortlist.v1.", "vortx.streams.sourceLimits.patternSync.", Fixture.captionPrefix, "vortx.local.trackOptions.v1.",
+            "vortx.local.movieWatchCounts.v1.", "vortx.local.cinemaIntro.v1.", "vortx.local.sceneCare.v1.", "vortx.local.readingGlossary.v1.",
+        ] + Fixture.skipPrefixes + ["vortx.local.episodeEnd.v1.", "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.", "vortx.local.postPlay.v1."] + Fixture.livePrefixes
         Fixture.removeEverything()
+
+        let looks = "stremiox.profile.subtitleLooks.v1.synthetic." + owner.uuidString
+        let secondLooks = "stremiox.profile.subtitleLooks.v1.synthetic." + second.uuidString
+        defaults.set(Data([1]), forKey: looks)
+        defaults.set(Data([2]), forKey: secondLooks)
+        DevicePlaybackMemory.purge(profileID: second, defaults: defaults)
+        expect(defaults.data(forKey: looks) == Data([1]) && defaults.data(forKey: secondLooks) == nil,
+               "deletion removes only the selected profile's caption looks")
+        DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        expect(defaults.data(forKey: looks) == nil, "account purge forgets viewer-named caption presets")
 
         let counts = "vortx.local.movieWatchCounts.v1." + owner.uuidString
         let secondCounts = "vortx.local.movieWatchCounts.v1." + second.uuidString
@@ -427,7 +437,7 @@ struct DevicePlaybackMemoryTests {
 
         // The class this purge covers is exactly the stores' own keys.
         expect(DevicePlaybackMemory.profileKeyPrefixes == classPrefixes,
-               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset, shortlist, source pattern choices, add-on caption preference, skip choices, hidden recommendations, content advisories and the Live TV favourites, recent channels and reminders")
+               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset, shortlist, source pattern choices, add-on caption preference, regional tracks, skip and episode end choices, hidden recommendations, content advisories and the Live TV favourites, recent channels and reminders")
         expect(DevicePlaybackMemory.deviceKeys
                 == [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey, VerifiedTrackFactsStore.storeKey, playbackUndo],
                "the device-wide family is the pending external player handoffs, the remembered usenet releases, the verified track facts and playback check undo")

@@ -677,16 +677,18 @@ fun TvApp(
             }
         }
 
-        val backups = rememberLiveBackupMenu(liveVisit, detail, playable, profileStore,
-            onRoute = { detailGeneration == it && shellDestination == TvDestination.LIVE && showingPlaybackQueueFor == null &&
-                !fileRecoveryPausedNow() },
-        ) { selected ->
+        fun openStation(selected: LiveChannelVisit) {
             if (playing != null || detailGeneration != selected.generation || fileRecoveryPausedNow() ||
-                !selected.vm.admitsChannel(selected, selected.item)) return@rememberLiveBackupMenu
+                !selected.vm.admitsChannel(selected, selected.item)) return
             val previous = detailGeneration
             openDetail(selected.item)
             if (detailGeneration != previous) liveVisit = selected.forRoute(detailGeneration)
         }
+        val backups = rememberLiveBackupMenu(liveVisit, detail, playable, profileStore,
+            onRoute = { detailGeneration == it && shellDestination == TvDestination.LIVE && showingPlaybackQueueFor == null &&
+                !fileRecoveryPausedNow() },
+            open = ::openStation,
+        )
         if (playable != null) {
             playerVm?.let { com.vortx.android.ui.components.MovieFileDialog(it.movieFiles) }
             // The player is a separate early-return branch, so it must enter the TV Material scope here
@@ -900,6 +902,7 @@ fun TvApp(
                         episodeHandoffRequest == null && showingPlaybackQueueFor == null },
                     liveBackups = backups?.takeIf { !retryingSource && !manualSourcePick && !advancingEpisode &&
                         episodeHandoffRequest == null && ownsReplacement() },
+                    openRecent = ::openStation,
                     open = { vm, item -> openLiveItem(vm, item, null) },
                 ),
                 queueCount = visibleQueueState?.entries?.size ?: 0,

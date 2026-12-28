@@ -1204,3 +1204,208 @@ test("a refreshed HLS playlist or fragment can withdraw recording without stoppi
     assert.equal(video.paused, false, "ordinary playback continues");
   }
 });
+
+test("Station panel supports TV navigation, current source checks and manual device-only track and fit choices", async t => {
+  const ui = await fixture(t);
+  document.documentElement.classList.add("tv");
+  let opened = 0, saved = { language:"es", fit:"cover" }, valid = true;
+  let enabled = true, programmeCurrent = true;
+  const panel = {
+    history(value) { enabled = value; saved = {}; return true; },
+    guide: () => ({ current:() => programmeCurrent, enabled, label:"Station", now:"News <img>", next:"Weather", recent:["One","Two"].map(label => ({
+      key:label, label, open() { opened++; return true; },
+    })) }),
+    read: () => saved,
+    save: patch => { saved = patch ? {...saved,...patch} : {}; return true; },
+  };
+  const item = { type:"tv", id:"news", resumeId:"news", name:"News" };
+  const options = { live:true, item, liveChannel:() => undefined, livePanel:() => valid ? panel : undefined };
+  const video = await ui.play("news", 60, options);
+  video.audioTracks = [{language:"en",enabled:true},{language:"spa",enabled:false}];
+  video.dispatchEvent(new FakeEvent("loadedmetadata"));
+  assert.equal(video.audioTracks[1].enabled, true, "station language wins before a manual override");
+  assert.equal(video.style.objectFit,"cover");
+  const launcher = ui.find("#pl-stations");
+  assert.ok(launcher?.hidden);
+  video.dispatchEvent(new FakeEvent("playing"));
+  const stage = ui.find("#pl-stage");
+  stage.focus();
+  stage.dispatchEvent(keydown("ArrowUp"));
+  assert.ok(document.activeElement === launcher, "TV Up reaches the live control");
+  launcher.dispatchEvent(keydown("Select"));
+  const overlay = ui.find("#pl-station-menu");
+  assert.equal(overlay.hidden,false);
+  assert.match(overlay.textContent,/News <img>.*Weather/s);
+  assert.equal(overlay.querySelector("img"),null);
+  assert.equal(overlay.querySelector('[data-station-action="later"]'),null, "direct video cannot enter Web Audio");
+  const first = overlay.querySelector("[data-station-pick]");
+  const refresh = [...ui.timers.values()].find(job => job.ms === 15000);
+  refresh.fn();
+  assert.ok(document.activeElement === first, "the periodic check must not rebuild or steal remote focus");
+  programmeCurrent = false;
+  overlay.querySelector('[data-station-action="history"]').click();
+  assert.equal(enabled,true, "a stale control cannot erase history");
+  programmeCurrent = true;
+  const [one,two] = overlay.querySelectorAll("[data-station-pick]");
+  assert.ok(document.activeElement === one);
+  one.dispatchEvent(keydown("ArrowRight"));
+  assert.ok(document.activeElement === two);
+  two.dispatchEvent(keydown("Select",{ repeat:true }));
+  assert.equal(opened,0);
+  two.dispatchEvent(keydown("Escape"));
+  assert.ok(overlay.hidden && document.activeElement === launcher);
+  two.click();
+  assert.equal(opened,0);
+  ui.open().querySelector('[data-action="player-audio"][data-value="0"]').click();
+  assert.equal(saved.language,"en");
+  ui.open().querySelector('[data-action="player-aspect"][data-value="fill"]').click();
+  assert.equal(saved.fit,"fill");
+  assert.equal(localStorage.getItem("vortx.web.player.aspect.v1"),null);
+  ui.closeMenu();
+  launcher.click();
+  const choice = overlay.querySelector("[data-station-pick]");
+  valid = false;
+  choice.click();
+  assert.equal(opened,0);
+  assert.equal(overlay.hidden,true);
+  valid = true;
+  video.dispatchEvent(new FakeEvent("playing"));
+  launcher.click();
+  overlay.querySelector('[data-station-action="history"]').click();
+  assert.equal(enabled,false);
+  assert.equal(overlay.querySelector('[data-station-action="aspect"]'),null);
+  assert.equal(overlay.querySelector("[data-station-pick]"),null);
+  assert.match(overlay.textContent,/Weather/);
+  overlay.querySelector('[data-station-action="history"]').click();
+  assert.equal(enabled,true);
+  overlay.querySelector('[data-station-action="clear"]').click();
+  assert.equal(enabled,true);
+  const selected = overlay.querySelector("[data-station-pick]");
+  selected.focus();
+  selected.dispatchEvent(keydown("Enter"));
+  assert.equal(opened,1);
+  await ui.play("past",60,{...options,item:{...item,resumeId:"past"}});
+  assert.equal(ui.find("#pl-stations"),null);
+  selected.click();
+  assert.equal(opened,1);
+  await ui.play("movie",100,{livePanel:options.livePanel});
+  assert.equal(ui.find("#pl-stations"),null);
+});
+
+test("Station audio delay reaches only one verified MSE source and retires on a key request", async t => {
+  const ui = await fixture(t), oldLocation = globalThis.location;
+  let stream, sources = 0, closes = 0, connections = 0, delay = 200, enabled = true, resume;
+  globalThis.location = {origin:"https://app.invalid"};
+  t.after(() => { delete globalThis.TestAnimationHls; globalThis.location = oldLocation; });
+  const time = {value:0};
+  window.AudioContext = class {
+    state = delay ? "running" : "suspended";
+    resume() { return new Promise(done => { resume = () => { this.state = "running"; done(); }; }); }
+    createDelay() { return {delayTime:time,connect() {},disconnect() {}}; }
+    createMediaElementSource(video) {
+      assert.ok(video === ui.video());
+      sources++;
+      return {connect() {},disconnect() {}};
+    }
+    async close() { closes++; }
+  };
+  globalThis.TestAnimationHls = class {
+    static isSupported() { return true; }
+    static Events = { MANIFEST_LOADED:"master", KEY_LOADING:"key", AUDIO_TRACKS_UPDATED:"tracks",
+      MEDIA_ATTACHED:"attached", ERROR:"error" };
+    handlers = new Map();
+    config = {emeEnabled:false};
+    latestLevelDetails = {live:true, fragments:[{encrypted:false}], encryptedFragments:[], m3u8:"#EXTM3U\n#EXTINF:6,\n1.ts"};
+    levels = [{attrs:{}, details:this.latestLevelDetails}];
+    currentLevel = 0;
+    audioTracks = [];
+    on(type, handler) { this.handlers.set(type,handler); }
+    loadSource(url) {
+      this.url = url;
+      connections++;
+      this.handlers.get("master")("master", {sessionKeys:null, url, levels:this.levels, iframeVariants:[],
+        networkDetails:{responseText:"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlevel.m3u8"}});
+    }
+    attachMedia(video) {
+      stream = this;
+      this.media = video;
+      Object.assign(video, {duration:Infinity, paused:false, src:"blob:https://app.invalid/asset",
+        currentSrc:"blob:https://app.invalid/asset", mediaKeys:null, srcObject:null});
+    }
+    destroy() {}
+  };
+  const panel = {
+    guide:() => ({current:() => true, enabled, label:"News", recent:[]}),
+    read:() => ({delay}),
+    save:patch => { delay = patch?.delay ?? 0; return true; },
+    history:value => { enabled = value; delay = 0; return true; },
+  };
+  const options = {live:true, item:{type:"tv", id:"n", resumeId:"n", name:"News"},
+    liveChannel:() => undefined, livePanel:() => panel};
+  await ui.player.play("https://media.invalid/channel.m3u8","News",options);
+  const video = ui.video();
+  video.dispatchEvent(new FakeEvent("loadedmetadata"));
+  video.dispatchEvent(new FakeEvent("playing"));
+  assert.equal(time.value,0.2);
+  ui.find("#pl-stations").click();
+  const step = '[data-station-action="later"]';
+  ui.find(step).click();
+  await Promise.resolve();
+  assert.equal(delay,250);
+  assert.equal(time.value,0.25);
+  document.hidden = true;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  assert.ok(ui.find("#pl-station-menu").hidden);
+  assert.ok(ui.find("#pl-stations").hidden);
+  document.hidden = false;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  assert.equal(ui.find("#pl-stations").hidden,false);
+  assert.equal(time.value,0.25);
+  ui.find("#pl-stations").click();
+  stream.handlers.get("key")();
+  assert.equal(time.value,0);
+  assert.equal(ui.find(step),null);
+  assert.equal(connections,1);
+  assert.equal(sources,1);
+  ui.player.close();
+  assert.equal(closes,1);
+
+  delay = 0;
+  await ui.player.play("https://media.invalid/second.m3u8","News",options);
+  ui.video().dispatchEvent(new FakeEvent("loadedmetadata"));
+  ui.video().dispatchEvent(new FakeEvent("playing"));
+  ui.find("#pl-stations").click();
+  for (const action of ["forget", "clear", "history", "close"]) {
+    resume = undefined;
+    ui.find(step).click();
+    assert.equal(typeof resume,"function");
+    ui.find('[data-station-action="' + action + '"]').click();
+    if (action === "history") ui.find('[data-station-action="history"]').click();
+    if (action === "close") ui.find("#pl-stations").click();
+    resume();
+    await new Promise(done => setImmediate(done));
+    assert.equal(sources,1, action + " must cancel pending capture");
+    assert.equal(delay,0, action + " must retire a deferred save");
+  }
+  const { purgeAllLiveMemory } = await import("./liveGuide.ts?auth-fixture=speed-" + realm);
+  purgeAllLiveMemory();
+  assert.ok(ui.find("#pl-station-menu").hidden, "purge clears the open panel without waiting for a timer");
+  assert.ok(ui.find("#pl-stations").hidden);
+});
+
+test("source fallback during one video preserves a manual night choice", async t => {
+  const ui=await fixture(t);
+  const first=await ui.play("E1",1500,{fallbacks:["https://media.invalid/a","https://media.invalid/b"]});
+  const choice=mode=>ui.open().querySelector('[data-action="player-night"][data-value="'+mode+'"]');
+  assert.equal(first.volume,1);
+  choice('on').click();
+  assert.equal(first.volume,.5);
+  assert.equal(choice('on').getAttribute("aria-checked"),"true");
+  first.dispatchEvent(new FakeEvent("error"));
+  const next=ui.video();
+  assert.notEqual(next,first);
+  next.duration=1500;next.dispatchEvent(new FakeEvent("loadedmetadata"));
+  assert.deepEqual({level:next.volume,choice:choice("on").getAttribute("aria-checked")},{level:.5,choice:"true"});
+  assert.equal((await ui.play("E2")).volume,1);
+  assert.equal(choice('auto').getAttribute("aria-checked"),"true");
+});

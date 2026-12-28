@@ -12,6 +12,7 @@
 
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { readStrictJson } from "./themeJson";
+import { hideStation, stationAllowed } from "./liveMultiviewPolicy";
 import type Hls from "hls.js";
 import type { MetaItem, Video } from "./types";
 
@@ -54,6 +55,8 @@ export interface LiveChannelLookup {
   allowsSharedSources?: boolean;
   alternatives?: () => LiveAlternative[];
   confirmPlayback?: () => void;
+  stationMeta?: (source: string, meta: import("./types").MetaItem) => void;
+  panel?: (source: string, playing: () => boolean) => import("./liveStation").LiveStationPanel | undefined;
   recording?: (source: string) => import("./liveRecorder").RecordingStation | undefined;
   programme?: (source: string, now: number) => LiveGuideProgramme | null | undefined;
 }
@@ -423,7 +426,7 @@ export function programmes(videos: Video[] | undefined, station?: LiveGuideChann
       ? canonicalJSONHashSync([occurrence.stationKey, series], "recorded-series-v1") : undefined;
     const repeat = [fields.rerun, fields.isRepeat, fields.isRerun, fields.repeat]
       .some(value => value !== undefined && value !== false);
-    return {
+    const programme: LiveGuideProgramme = {
       ...(recordingDenied(video) ? { recordingDenied: true } : {}),
       ...(seriesKey ? { seriesKey } : {}),
       ...(repeat ? { repeat } : {}),
@@ -440,6 +443,8 @@ export function programmes(videos: Video[] | undefined, station?: LiveGuideChann
       end: dated[next]?.start ?? start + DEFAULT_PROGRAMME_MS,
       ...(overview ? { overview } : {}),
     };
+    if (station && !stationAllowed(video)) hideStation(programme);
+    return programme;
   });
 }
 
@@ -988,6 +993,25 @@ export class LivePrefs {
       this.write(LIVE_NUMBERS_KEY, JSON.stringify({ owner, rows: [...result.reserved] }));
     }
     return result;
+  }
+
+  clearRecents(): boolean {
+    if (this.readAt !== forgottenCount) return false;
+    try {
+      const key = this.key(LIVE_RECENTS_KEY);
+      this.storage.removeItem(key);
+      if (this.storage.getItem(key) !== null) return false;
+      this.recents = [];
+      return true;
+    } catch { return false; }
+  }
+
+  /** A recent button cannot survive a purge or a change in a different tab. */
+  confirmedRecents(): string[] {
+    if (this.readAt !== forgottenCount) return [];
+    const current = this.readList(LIVE_RECENTS_KEY);
+    return current.length <= LiveLibraryPolicy.RECENT_LIMIT && current.length === this.recents.length &&
+      current.every((id, i) => this.recents[i] === id) ? current : [];
   }
 
   get previousKey(): string | null {

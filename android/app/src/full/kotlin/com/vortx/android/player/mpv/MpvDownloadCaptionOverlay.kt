@@ -21,9 +21,12 @@ import com.vortx.android.player.maskSceneCues
 import com.vortx.android.player.asMedia3Style
 import com.vortx.android.player.placement
 import com.vortx.android.player.readingText
+import com.vortx.android.player.rememberCaptionFace
 import com.vortx.android.player.subtitles.SubtitleCuePresentation
 import com.vortx.android.player.subtitles.SubtitleReferencePresentation
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 
@@ -52,11 +55,19 @@ internal class MpvDownloadCaptionOverlay {
     }
 
     @Composable
-    fun Surface(modifier: Modifier) {
+    fun Surface(modifier: Modifier, fit: Boolean, videoSize: () -> Pair<Int, Int>?) {
         val current = layer.collectAsState().value ?: return
         val context = LocalContext.current
         val look = style.collectAsState().value ?: remember(current) { SubtitleStyle.current(context) }
-        val appearance = remember(look) { look.asMedia3Style() }
+        val face = rememberCaptionFace(look)
+        val appearance = remember(look, face) { look.asMedia3Style(face) }
+        var aspect by remember(current) { mutableStateOf(0f) }
+        LaunchedEffect(current, fit) {
+            if (fit) {
+                val picture = withContext(Dispatchers.IO) { videoSize() }
+                if (picture != null && current.retained()) aspect = picture.first.toFloat() / picture.second
+            }
+        }
         val transport by controls.collectAsState()
         var size by remember { mutableStateOf(IntSize.Zero) }
         var cues by remember(current) { mutableStateOf(emptyList<Cue>()) }
@@ -89,7 +100,7 @@ internal class MpvDownloadCaptionOverlay {
             factory = { SubtitleView(it).apply { isFocusable = false } },
             modifier = modifier.onSizeChanged { size = it },
             update = { view ->
-                val position = look.placement(size.width, size.height, size.height, 0f, false,
+                val position = look.placement(size.width, size.height, size.height, aspect, fit,
                     if (cues.size == 1) transport else 0)
                 view.setStyle(appearance)
                 view.setFractionalTextSize(position.textFraction)

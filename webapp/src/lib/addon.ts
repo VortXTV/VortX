@@ -1,7 +1,7 @@
 import { hasArchive, displayStream } from "./archiveSource";
 import { AddonHttpError, healthGeneration, measureService } from "./serviceHealth";
 import { isLiveType, recordingDenied, recordingHeaders, recordingMetadataDenied, refuseRecording } from "./liveGuide";
-import { wallHeaders } from "./liveMultiviewPolicy";
+import { hideStation, stationAllowed, stationHeaders, wallHeaders } from "./liveMultiviewPolicy";
 import { readStrictJson } from "./themeJson";
 import { castEvidence } from "./castMatches";
 import { familySource, recommendationFacts, recommendationIndex } from "./familyPicker";
@@ -311,6 +311,7 @@ function readManifest(text: string, headers: Headers, redirected: boolean): Addo
   if (Array.isArray(manifest?.catalogs) && manifest.catalogs.some(def => typeof def?.type === "string" && isLiveType(def.type))) {
     const strict = !redirected && readStrictJson(text, 12) !== undefined;
     const policy = wallHeaders(headers);
+    if (!strict || !stationHeaders(headers)) hideStation(manifest);
     manifestPolicies.set(manifest, {
       wall: strict && policy.allowed ? policy.capacity : 0,
       noRecording: !strict || !recordingHeaders(key => headers.get(key)),
@@ -772,24 +773,36 @@ interface DetailRequest extends MetadataRead {
   current(): boolean;
   remaining?(addons: Addon[]): void;
   received?(addon: Addon, incomplete: boolean): void;
+  stationMeta?(transport: string, meta: MetaItem): void;
 }
 
 // Duplicate resource declarations cannot hide a refusal behind an earlier permissive entry.
 export function recordingInstallationDenied(addon: Addon, type: string, id: string, catalog?: AddonCatalogDef): boolean {
   const { manifest } = addon;
-  if (recordingDenied(addon) || manifestRecordingDenied(manifest) || recordingDenied(manifest)) return true;
+  return recordingDenied(addon) || manifestRecordingDenied(manifest) || recordingDenied(manifest) ||
+    resourceDenied(manifest, type, id, recordingDenied, catalog);
+}
+
+export function stationPermitted(addon: Addon, type: string, id: string, catalog: AddonCatalogDef) {
+  return stationAllowed(addon) && stationAllowed(addon.manifest) && stationAllowed(catalog) &&
+    !resourceDenied(addon.manifest, type, id, row => !stationAllowed(row), catalog);
+}
+
+function resourceDenied(manifest: AddonManifest, type: string, id: string, denied: (row: unknown) => boolean,
+    catalog?: AddonCatalogDef) {
   return !!manifest.resources?.some(resource => {
     if (typeof resource === "string") return false;
     const listing = resource.name === "catalog" && catalog;
     if (!listing && resource.name !== "meta" && resource.name !== "stream") return false;
     if (resource.types?.length && !resource.types.includes(listing ? listing.type : type)) return false;
     if (resource.idPrefixes?.length && !resource.idPrefixes.some(prefix => (listing ? listing.id : id).startsWith(prefix))) return false;
-    return recordingDenied(resource);
+    return denied(resource);
   });
 }
 
 interface MetadataFlight {
   recordingBlocked?: boolean;
+  stationHidden?: boolean;
   owner?: (transport: string) => boolean;
   controller: AbortController;
   waiting: Map<(text: string | null) => void, () => boolean>;
@@ -809,6 +822,8 @@ function startMetadata(key: string, url: string, owner: MetadataRead["owner"], g
   controller.signal.addEventListener("abort", () => finish(null), { once: true });
   void fetchJson<string>(url, generation, controller, (text, headers, redirected) => {
     flight.recordingBlocked = live && recordingMetadataDenied(text, headers, redirected);
+    flight.stationHidden = live && (redirected || !stationHeaders(headers) ||
+      (flight.recordingBlocked && readStrictJson(text, 12) === undefined));
     return text;
   }, {
     redirect: "error", credentials: "omit", referrerPolicy: "no-referrer",
@@ -820,9 +835,10 @@ function startMetadata(key: string, url: string, owner: MetadataRead["owner"], g
  *  title and walks its own remaining providers. No response, failure or address is persisted. */
 async function readMetadata(addon: Addon, url: string, type: string, id: string, generation: symbol, request?: DetailRequest) {
   const live = isLiveType(type);
-  function parse(text: string, blocked: boolean) {
+  function parse(text: string, blocked: boolean, hidden = false) {
     const data = JSON.parse(text) as MetaResponse;
     if (blocked && data && typeof data === "object") refuseRecording(data);
+    if (hidden && data && typeof data === "object") hideStation(data);
     return data;
   }
   if (!request) return fetchJson<MetaResponse>(url, generation, undefined, (text, headers, redirected) =>
@@ -857,7 +873,7 @@ async function readMetadata(addon: Addon, url: string, type: string, id: string,
     else signal?.addEventListener("abort", cancel, { once: true });
   });
   if (request.focused && text && (text.length > FOCUS_BYTES || new TextEncoder().encode(text).length > FOCUS_BYTES)) return null;
-  return text === null ? null : parse(text, !!flight.recordingBlocked);
+  return text === null ? null : parse(text, !!flight.recordingBlocked, flight.stationHidden);
 }
 
 const creditFields = ["cast", "actors", "actor", "director", "directors", "writer", "writers"];
@@ -965,6 +981,10 @@ export async function fetchMeta(addons: Addon[], type: string, id: string, detai
       if (isLiveType(type) && typeof meta === "object" &&
           (recordingDenied(data) || recordingDenied(data.meta) || recordingInstallationDenied(addon, type, id))) refuseRecording(meta);
       detail?.received?.(addon, incomplete);
+      if (detail?.stationMeta && isLiveType(type)) {
+        if (!stationAllowed(data) || !stationAllowed(data.meta)) hideStation(meta);
+        else detail.stationMeta(transport, meta);
+      }
       if (type === "series") detail?.remaining?.(candidates.slice(index + 1));
       return meta;
     } catch {
@@ -1055,11 +1075,12 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
     try {
       const url = (video: string) => `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(video)}.json`;
       const deadline = requestID === id ? undefined : performance.now() + REQUEST_TIMEOUT_MS;
-      let blocked = false;
+      let blocked = false, hidden = false;
       const observe = isLiveType(type) ? (headers: Headers, redirected: boolean) => {
         blocked ||= redirected || !recordingHeaders(key => headers.get(key));
+        hidden ||= redirected || !stationHeaders(headers);
       } : undefined;
-      const inspect = observe ? (strict: boolean) => { blocked ||= !strict; } : undefined;
+      const inspect = observe ? (strict: boolean) => { blocked ||= !strict; hidden ||= !strict; } : undefined;
       let data = await resourceJson<StreamResponse>(url(requestID), active, listing, deadline, generation, observe, inspect);
       // Some installations advertise both IDs but only populate the catalog one.
       if (requestID !== id && Array.isArray(data?.streams) && !data.streams.length && active() &&
@@ -1090,6 +1111,7 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
         else recordingRows.set(key, [row]);
       }
       group = { addonName, transportUrl, streams };
+      if (observe && (hidden || !stationAllowed(data))) streams.forEach(hideStation);
       if (blocked) group.recordingBlocked = true;
     } catch (error) {
       return listing && active() ? { addonName, transportUrl, streams: [], issue: providerIssue(error) } : null;

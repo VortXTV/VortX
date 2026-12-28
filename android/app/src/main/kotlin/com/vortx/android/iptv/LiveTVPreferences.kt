@@ -595,6 +595,8 @@ class LiveTVPreferences(
         internal val binding: Any = Any(),
         internal val layoutRevision: Long = 0,
         internal val backupRevision: Long = 0,
+        internal val historyEnabled: Boolean = true,
+        internal val historyRevision: Long = 0,
     ) {
         val previousKey: String? get() = LiveTVLibraryPolicy.previous(recents)
         fun favouriteKey(channel: LiveGuideChannel): String =
@@ -687,6 +689,53 @@ class LiveTVPreferences(
                 admitsLayout(expected, publisher, current)
         }
     } catch (_: Exception) { false }
+
+    internal fun historyCurrent(expected: State) = state.value.let {
+        it.binding === expected.binding && it.historyRevision == expected.historyRevision
+    }
+
+    /** The existing recent list belongs to the profile. Clear tuning in every account slot
+     * of that same profile and invalidate delayed writes, even on an off-on round trip. */
+    @Synchronized
+    internal fun setChannelHistory(
+        expected: State, publisher: ContinueWatchingOwner, enabled: Boolean, current: () -> Boolean,
+    ): Boolean {
+        fun permitted() = historyCurrent(expected) && admitsLayout(expected, publisher, current)
+        if (!permitted()) return false
+        val prefix = layoutPrefix(expected.profileId)
+        val slots = storage.keys(prefix).filter { it.startsWith(prefix) && it.endsWith(".hud") }
+        if (!permitted()) return false
+        storage.write(prefix + "history-off", if (enabled) null else "1")
+        storage.write(key(RECENTS_KEY, expected.profileId), null)
+        slots.forEach { storage.write(it, null) }
+        mutableState.value = state.value.copy(recents = emptyList(), historyEnabled = enabled,
+            historyRevision = expected.historyRevision + 1)
+        return true
+    }
+
+    // Only the player and this viewer's Live memory can read these station digests.
+    @Synchronized
+    internal fun hud(expected: State, publisher: ContinueWatchingOwner, current: () -> Boolean): LiveHudMemory? {
+        if (!historyCurrent(expected) || !admitsLayout(expected, publisher, current)) return null
+        if (!expected.historyEnabled) return LiveHudMemory()
+        val raw = try { storage.read(viewerLayoutPrefix(expected, publisher) + "hud") }
+            catch (_: ClassCastException) { return null }
+        return LiveHudMemory.decode(raw)?.takeIf { admitsLayout(expected, publisher, current) }
+    }
+
+    @Synchronized
+    internal fun changeHud(
+        expected: State, publisher: ContinueWatchingOwner, current: () -> Boolean, edit: (LiveHudMemory) -> LiveHudMemory,
+    ): Boolean {
+        if (!expected.historyEnabled) return false
+        val previous = hud(expected, publisher, current) ?: return false
+        val next = edit(previous)
+        if (next == previous) return true
+        val encoded = next.encode()
+        if (!historyCurrent(expected) || !admitsLayout(expected, publisher, current)) return false
+        storage.write(viewerLayoutPrefix(expected, publisher) + "hud", encoded)
+        return admitsLayout(expected, publisher, current)
+    }
 
     // The profile cleanup prefix includes fixture choices. A stale dialog cannot edit a newer selection.
     @Synchronized
@@ -957,6 +1006,7 @@ class LiveTVPreferences(
     }
 
     private fun recordOpenedFor(state: State, key: String, legacy: String?) {
+        if (!state.historyEnabled) return
         val recents = LiveTVLibraryPolicy.opened(key, state.recents.filterNot { it == legacy })
         if (recents == state.recents) return
         writeList(RECENTS_KEY, state.profileId, recents)
@@ -965,7 +1015,7 @@ class LiveTVPreferences(
 
     @Synchronized
     internal fun recordOpened(expected: State, key: String, legacy: String? = null): Boolean {
-        if (!isCurrent(expected)) return false
+        if (!isCurrent(expected) || !historyCurrent(expected) || !expected.historyEnabled) return false
         recordOpenedFor(mutableState.value, key, legacy)
         return isCurrent(expected)
     }
@@ -1041,7 +1091,7 @@ class LiveTVPreferences(
         if (!retireFixtures(storage, account, profileId)) return
         val previous = mutableState.value
         if (previous.profileId == profileId && previous.ownerTag == ownerTag(account)) {
-            mutableState.value = previous.copy(binding = Any())
+            mutableState.value = previous.copy(binding = Any(), recents = emptyList())
         }
     }
 
@@ -1093,7 +1143,10 @@ class LiveTVPreferences(
         if (reminders.size != stored.size) {
             storage.write(key(REMINDERS_KEY, profileId), reminders.takeIf { it.isNotEmpty() }?.let(LiveReminderPolicy::encode))
         }
-        return State(profileId, readList(FAVOURITES_KEY, profileId), readList(RECENTS_KEY, profileId), reminders, tag)
+        val history = try { storage.read(layoutPrefix(profileId) + "history-off") == null }
+            catch (_: ClassCastException) { false }
+        return State(profileId, readList(FAVOURITES_KEY, profileId),
+            if (history) readList(RECENTS_KEY, profileId) else emptyList(), reminders, tag, historyEnabled = history)
     }
 
     private fun readList(base: String, profileId: String): List<String> {
@@ -1128,9 +1181,37 @@ class LiveTVPreferences(
             MessageDigest.getInstance("SHA-256").digest("live-tv-owner|$owner".toByteArray())
                 .joinToString("") { "%02x".format(it) }.take(OWNER_TAG_CHARS)
 
+        internal fun retainStationHistory(storage: LiveTVStorage, account: String, roster: Set<String>) {
+            if (account.isBlank() || storage.read(OWNER_KEY) != ownerTag(account)) return
+            val layouts = roster.mapTo(hashSetOf(), ::guideDigest)
+            val prefix = "vortx.live.layout."
+            storage.keys(prefix).filter { it.endsWith(".hud") && it.removePrefix(prefix).substringBefore('.') !in layouts }
+                .forEach { storage.write(it, null) }
+            val recents = "$RECENTS_KEY."
+            storage.keys(recents).filter { it.removePrefix(recents) !in roster }.forEach { storage.write(it, null) }
+        }
+
+        @Synchronized
+        internal fun retainStationHistory(context: Context, account: String, roster: Set<String>) {
+            val live = instance
+            if (live == null) {
+                retainStationHistory(SharedPreferencesLiveTVStorage(context), account, roster)
+                return
+            }
+            synchronized(live) {
+                retainStationHistory(live.storage, account, roster)
+                val current = live.mutableState.value
+                if (current.profileId !in roster && current.ownerTag == ownerTag(account)) {
+                    live.mutableState.value = current.copy(binding = Any(), recents = emptyList())
+                }
+            }
+        }
+
         private fun retireFixtures(storage: LiveTVStorage, account: String, profileId: String): Boolean {
             if (account.isBlank() || profileId.isBlank() || storage.read(OWNER_KEY) != ownerTag(account)) return false
-            storage.keys(layoutPrefix(profileId)).filter { it.endsWith(".fixtures") || it.endsWith(".guide") }.forEach { storage.write(it, null) }
+            storage.write(key(RECENTS_KEY, profileId), null)
+            storage.keys(layoutPrefix(profileId)).filter { it.endsWith(".fixtures") || it.endsWith(".guide") || it.endsWith(".hud") }
+                .forEach { storage.write(it, null) }
             return true
         }
 

@@ -760,6 +760,11 @@ enum LiveGuideRenderingTests {
             let strip = EPGSchedule(meta: meta)
             verify((strip != nil) == (nested == allow && !declined), "now and next honours opt-out for \(flags)")
         }
+        CoreBridge.guideFixture = .init(metaItems: [.init(request: request, content: .init(ready: selected("true", allow)))])
+        let launch = LiveProgrammeSchedule.capture(type: channel.type, id: channel.id, origin: .init(engineBase: channel.addonBase))!
+        verify(launch.stillListed(on: channel), "the active provider still supplies the launch schedule")
+        CoreBridge.guideFixture = .init(metaItems: [.init(request: request, content: .init(ready: selected("false", allow)))])
+        verify(!launch.stillListed(on: channel), "an in-player switch cannot trust a withdrawn schedule")
         CoreBridge.guideFixture = nil
         verify(!selected("true", allow)!.hasSamePresentation(as: selected("false", allow)!),
                "a changed opt-out must publish updated source metadata")
@@ -778,6 +783,22 @@ enum LiveGuideRenderingTests {
             renderer.scale = 1
             return renderer.cgImage!
         }
+        func renderStation(_ title: String, next: String) -> CGImage {
+            let following = now.addingTimeInterval(600)
+            let rows = [LiveGuideProgramme(id: "event1", title: title, start: now, end: following, overview: nil, kind: .event),
+                        LiveGuideProgramme(id: "event2", title: next, start: following, end: following.addingTimeInterval(600), overview: nil)]
+            let airing = LiveStationAiring(channel, schedule: .init(base: channel.addonBase, rows: rows), now: now)
+            let view = LiveStationProgrammeSummary(station: channel, airing: airing)
+                .frame(width: 320, height: 120).background(.black).environment(\.colorScheme, .dark)
+            return ImageRenderer(content: view).cgImage!
+        }
+        let original = renderStation("Sports", next: "News")
+        let changedNext = renderStation("Sports", next: "Weather")
+        let resultStation = renderStation("North 4–0 South", next: "News")
+        let redacted = renderStation(String(localized: "Event details hidden"), next: "News")
+        precondition(!CFEqual(original.dataProvider!.data!, changedNext.dataProvider!.data!))
+        precondition(CFEqual(resultStation.dataProvider!.data!, redacted.dataProvider!.data!))
+        print("PASS  station controls repaint known following programmes and use the protected guide caption")
         let standard = render(.standard)
         let compact = render(.compact)
         let large = render(.large)

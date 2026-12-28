@@ -184,7 +184,10 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
 
     // The optional limiter belongs to this engine and its original owner, never to the device volume.
     @Volatile private var originalPlaybackOwner: PlaybackOwnerToken? = null
-    private val gain = PlaybackGain { originalPlaybackOwner?.isActive == true }
+    private val soundRules = currentSoundRules(appContext)
+    private val gain = PlaybackGain { originalPlaybackOwner?.isActive == true }.also { gain ->
+        gain.setCeiling(soundRules.ceiling)
+    }
     private val routedAudio = Media3RoutedAudio()
     private val player: ExoPlayer = buildPlayer(appContext, initial)
 
@@ -327,7 +330,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     override fun toggleVolumeBoost(shown: PlaybackOverride): Boolean = gain.toggle(shown)
     override fun invalidateVolumeBoost() = gain.invalidate()
 
-    // Refresh on the application looper while the menu is visible, never on ordinary transport ticks.
+    // Refresh on the application looper for the open menu or an opted-in Night schedule.
     override fun refreshAudioPresets() {
         if (subtitleReleased || Looper.myLooper() !== player.applicationLooper) return
         val current = _state.value
@@ -1862,19 +1865,20 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
 
     override fun setVolume(volume0to100: Double) {
         sceneSound.release()
-        val transition = muteState.withRequestedVolume((volume0to100 / 100.0).toFloat())
+        val transition = muteState.withRequestedVolume((soundRules.limit(volume0to100) / 100.0).toFloat())
         muteState = transition.state
         player.volume = transition.outputVolume
     }
 
     override fun setMuted(muted: Boolean) {
         sceneSound.release()
-        val transition = muteState.transitionTo(muted, player.volume)
+        val transition = muteState.transitionTo(muted, player.volume.coerceAtMost(soundRules.ceiling / 100f))
         muteState = transition.state
         player.volume = transition.outputVolume
     }
 
     private var captionStyle = SubtitleStyle.defaults()
+    private var captionFaceJob: Job? = null
     private var captionTransportHeight = 0
     private var liftNativeCaption = false
     private var liftOwnedCaption = false
@@ -1904,7 +1908,8 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         for (view in listOfNotNull(native.subtitleView, ownedSubtitleView)) {
             val lift = if (view === ownedSubtitleView) liftOwnedCaption else liftNativeCaption
             val placement = captionStyle.placement(view.width, view.height, native.height, aspect,
-                native.resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT, if (lift) captionTransportHeight else 0)
+                native.resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT, if (lift) captionTransportHeight else 0,
+                hostWidth = native.width)
             view.setFractionalTextSize(placement.textFraction)
             view.setBottomPaddingFraction(placement.bottomPadding)
         }
@@ -1924,6 +1929,17 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             view.setStyle(caption)
         }
         placeCaptions()
+        captionFaceJob?.cancel()
+        if (!style.adjustments.localFont || views.isEmpty()) return
+        val viewer = CaptionViewer.current(appContext) ?: return
+        captionFaceJob = alignmentScope.launch {
+            val face = captionFace(appContext, viewer) ?: return@launch
+            if (subtitleReleased || captionStyle !== style || viewer != CaptionViewer.current(appContext)) return@launch
+            val personalised = style.asMedia3Style(face)
+            for (view in views) {
+                if (view === playerView?.subtitleView || view === ownedSubtitleView) view.setStyle(personalised)
+            }
+        }
     }
 
     // Ordinary format getters can still describe a previous load or a prebuffered successor.

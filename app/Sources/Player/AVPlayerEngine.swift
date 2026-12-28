@@ -926,6 +926,14 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     // legible track is deselected to avoid double subtitles.
     private let subtitleRenderer = SubtitleCueRenderer()
     private(set) weak var subtitleOverlay: SubtitleOverlayView?
+    private var subtitleViewport = CGSize.zero
+
+    func updateSubtitleViewport(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        let changed = SubtitleStyle.isPortrait(subtitleViewport) != SubtitleStyle.isPortrait(size)
+        subtitleViewport = size
+        if changed { applyEmbeddedSubtitleTextStyle() }
+    }
     private var nativeSubtitleOverlayBridge: AVNativeSubtitleOverlayBridge?
     private var externalSubActive = false
     /// Supersedes delayed native-legible settlement reads after a newer subtitle intent or item lifecycle.
@@ -5108,16 +5116,18 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         if look.adjustments.bold { attrs[kCMTextMarkupAttribute_BoldStyle as String] = true }
         // The native position is the centre of the first line. Leave automatic placement untouched
         // on reset, and allow room for a second line when moving captions above the controls.
-        if look.adjustments.position != .bottom {
+        let position = look.adjustments.position(in: subtitleViewport)
+        if position != .bottom {
             let key = kCMTextMarkupAttribute_OrthogonalLinePositionPercentageRelativeToWritingDirection as String
-            attrs[key] = look.adjustments.position == .top ? 12.0 : 62.0
+            attrs[key] = position == .top ? 12.0 : 62.0
         }
         if look.background == "outline", look.adjustments.edge != .automatic {
             let edge = look.adjustments.edge == .strong ? kCMTextMarkupCharacterEdgeStyle_Uniform : kCMTextMarkupCharacterEdgeStyle_None
             attrs[kCMTextMarkupAttribute_CharacterEdgeStyle as String] = edge
         }
-        if look.adjustments.fill != .automatic && look.boxAlpha > 0 {
-            attrs[kCMTextMarkupAttribute_CharacterBackgroundColorARGB as String] = [look.boxAlpha, 0, 0, 0]
+        if look.boxAlpha > 0, var box = Self.argbComponents(fromHex: look.boxRGB) {
+            box[0] = look.boxAlpha
+            attrs[kCMTextMarkupAttribute_CharacterBackgroundColorARGB as String] = box
         }
         // Named base sizes (40 / 55 / 72 / 92 libass px on a ~720 canvas) mapped to a percentage of video
         // height: Medium ~= 5%, scaling linearly, so the Smaller/Larger steps visibly change AVPlayer subs too.

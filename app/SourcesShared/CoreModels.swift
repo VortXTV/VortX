@@ -480,6 +480,9 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
         var remaining: Int? { maximum.map { max(0, Int($0) - Int(used)) } ?? (used > 0 ? 0 : nil) }
 
         init() {}
+        /// A one-at-a-time player does not claim recording or multiview rights.
+        var permitsSinglePlayback: Bool { !playbackDenied && maximum != 0 }
+
         func permits(recording: Bool) -> Bool {
             !playbackDenied && !(recording ? recordingDenied : multiviewDenied)
         }

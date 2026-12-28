@@ -3,6 +3,7 @@ package com.vortx.android.ui.screens
 import com.vortx.android.ui.components.LiveMultiview
 import com.vortx.android.ui.components.LiveBackupEditor
 import com.vortx.android.ui.components.LiveRecordLibraryButton
+import com.vortx.android.ui.components.LiveHistoryButton
 import com.vortx.android.ui.components.LocalLiveRecordViewModel
 import com.vortx.android.ui.components.LiveLockEditor
 import com.vortx.android.ui.components.LiveSettingsGate
@@ -77,6 +78,7 @@ import com.vortx.android.ui.components.guideListingText
 import com.vortx.android.ui.components.guideStationText
 import com.vortx.android.ui.components.LocalFixtureViewer
 import com.vortx.android.ui.components.LocalLiveBoardCurrent
+import com.vortx.android.ui.components.rememberLiveHistoryAccess
 import com.vortx.android.ui.components.LiveReminderBanner
 import com.vortx.android.ui.components.LoadingRail
 import com.vortx.android.ui.components.RailHeader
@@ -211,8 +213,9 @@ private fun LiveContent(
     val state by live.state.collectAsStateWithLifecycle()
     val due = rememberDueReminder(live)
     val favourites = remember(state.favourites, byKey) { board.favourites(state.favourites) }
-    val recents = remember(state.recents, byKey) { board.saved(state.recents) }
-    val previous = state.previousKey?.let { byKey[it] }
+    val history = rememberLiveHistoryAccess(live, state)
+    val recents = if (history?.invoke() == true) remember(state.recents, byKey) { board.saved(state.recents) } else emptyList()
+    val previous = state.previousKey?.takeIf { history?.invoke() == true }?.let { byKey[it] }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(top = VortXTheme.spacing.md, bottom = VortXTheme.spacing.xl),
@@ -249,10 +252,11 @@ private fun LiveContent(
                     Chip(stringResource(R.string.live_backups), false, onBackups)
                 }
                 LiveRecordLibraryButton(tv = false, beforeOpen = onOpenRecordings)
+                LiveHistoryButton(live, state, history, tv = false)
                 if (previous != null) {
                     val description = stringResource(R.string.live_previous_description, guideStationText(previous.channel))
                     Chip(stringResource(R.string.live_previous, guideStationText(previous.channel)), selected = false, leadingIcon = VortXIcons.back,
-                        onClick = { open(previous) }, modifier = Modifier.semantics { contentDescription = description })
+                        onClick = { if (history?.invoke() == true) open(previous) }, modifier = Modifier.semantics { contentDescription = description })
                 }
             }
         }
@@ -266,7 +270,11 @@ private fun LiveContent(
             item(key = "live-favourites") { ChannelRail(stringResource(R.string.live_favourites), favourites, state, live, open) }
         }
         if (recents.isNotEmpty()) {
-            item(key = "live-recents") { ChannelRail(stringResource(R.string.live_recent_channels), recents, state, live, open) }
+            item(key = "live-recents") {
+                ChannelRail(stringResource(R.string.live_recent_channels), recents, state, live) {
+                    if (history?.invoke() == true) open(it)
+                }
+            }
         }
         items(rows, key = { it.id }) { row ->
             ChannelRail(row.title, row.items, state, live, open)

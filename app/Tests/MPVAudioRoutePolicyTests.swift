@@ -174,6 +174,10 @@ private enum MPVAudioRoutePolicyTests {
     }
 
     static func main() throws {
+        check("stale hardware mode stays editable without showing an unavailable option",
+              AudioOutputMode.auto.settingsTag(selected: "unavailable") == "unavailable"
+                && AudioOutputMode.stereo.settingsTag(selected: "unavailable") == "stereo"
+                && AudioOutputMode.auto.settingsTag(selected: "stereo") == "auto")
         // The policy's request uses maximum capability, while the playback choice uses the
         // realized route. A capable HDMI route can legitimately advertise 8 but currently open 2.
         let autoSupportsMultichannel = AudioRoutePolicy.supportsMultichannelContent(

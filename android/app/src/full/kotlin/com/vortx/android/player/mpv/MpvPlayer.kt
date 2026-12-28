@@ -22,6 +22,7 @@ import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.player.AudioOutputMode
 import com.vortx.android.player.AudioOutputReading
+import com.vortx.android.player.currentSoundRules
 import com.vortx.android.player.mpvAudioReading
 import com.vortx.android.player.matchesPlaybackInfo
 import com.vortx.android.player.BingeHandoffMark
@@ -164,6 +165,8 @@ class MpvPlayer private constructor(
     caBundlePath: String,
 ) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer, CaptionReadingSource, SceneOutput {
 
+    private val soundRules = currentSoundRules(appContext)
+    @Volatile private var volumeRejected = false
     private val sessionAudioPreset = SessionAudioPresetSession()
     private val seekReceipt = PlaybackSeekReceipt()
     private val _state = MutableStateFlow(PlayerState(sessionAudioPreset = sessionAudioPreset.state))
@@ -851,7 +854,7 @@ class MpvPlayer private constructor(
         }
         // Route-aware: the live output route decides the channel layout / bitstream so a multichannel
         // (5.1/Atmos) stream is never forced onto a stereo-only sink as silence (the Apple silence guard).
-        for ((name, value) in AudioOutputMode.current(appContext).mpvOptions(appContext)) {
+        for ((name, value) in AudioOutputMode.current(appContext).mpvOptions(appContext, soundRules.decode)) {
             mpv.setOptionString(name, value)
         }
         // HDR -> SDR tone-map policy (Apple `stremiox.hdrToneMapMode`): pin the output transfer/primaries to
@@ -877,6 +880,9 @@ class MpvPlayer private constructor(
             }
             shaderChain?.let { mpv.setOptionString("glsl-shaders", it) }
         }
+        // A capped player starts at silence. If the option or readback fails, create() destroys this
+        // handle and the caller builds the platform player before any media can be opened.
+        if (soundRules.ceiling < 100) check(mpv.setOptionString(PROP_VOLUME, "0") >= 0)
         // Apply the trust policy last and fail closed if this packaged libmpv rejects any part of it.
         // create() catches the exception, destroys this libmpv instance, and returns null so the router
         // can use the platform player rather than continue with unknown certificate behavior.
@@ -884,6 +890,7 @@ class MpvPlayer private constructor(
             requireMpvSecurityOption(name, mpv.setOptionString(name, value))
         }
         mpv.init()
+        if (soundRules.ceiling < 100) check(soundRules.confirmsVolume(0.0, mpv.getPropertyDouble(PROP_VOLUME)))
 
         mpv.observeProperty(PROP_TIME_POS, MPVLib.Format.DOUBLE)
         mpv.observeProperty(PROP_DURATION, MPVLib.Format.DOUBLE)
@@ -901,7 +908,7 @@ class MpvPlayer private constructor(
     }
 
     override fun load(playable: Playable) {
-        if (released.get() || originalPlaybackOwner?.isActive != true) return
+        if (volumeRejected || released.get() || originalPlaybackOwner?.isActive != true) return
         var retireAlignment: (() -> Unit)? = null
         val (loadGeneration, initialSubtitleSelection) = synchronized(subtitleGenerationGate) {
             if (released.get() || originalPlaybackOwner?.isActive != true) return
@@ -1215,7 +1222,7 @@ class MpvPlayer private constructor(
         if (replay.active) null else mountedSubtitleKey(trackId)
     }
 
-    override fun play() { mpv.setPropertyString(PROP_PAUSE, "no") }
+    override fun play() { if (!volumeRejected) mpv.setPropertyString(PROP_PAUSE, "no") }
     override fun pause() {
         videoStartupProbe.retire()
         mpv.setPropertyString(PROP_PAUSE, "yes")
@@ -1942,12 +1949,23 @@ class MpvPlayer private constructor(
         return@synchronized { downloadedCaptions.sceneMask.compareAndSet(requested, null) }
     }
 
-    override fun setVolume(volume0to100: Double) {
+    override fun setVolume(volume0to100: Double) = synchronized(subtitleGenerationGate) {
+        if (volumeRejected || released.get() || originalPlaybackOwner?.isActive != true) return@synchronized
         sceneSound.release()
-        mpv.setPropertyString(PROP_VOLUME, volume0to100.coerceIn(0.0, 100.0).toString())
+        val requested = soundRules.limit(volume0to100)
+        mpv.setPropertyString(PROP_VOLUME, requested.toString())
+        // A property setter has no status. Retire the whole handle on an unconfirmed capped write,
+        // including the one before load. Neither the next unmute nor a carried episode can reopen it.
+        if (soundRules.ceiling < 100 && !soundRules.confirmsVolume(requested, mpv.getPropertyDouble(PROP_VOLUME))) {
+            volumeRejected = true
+            mpv.setPropertyString(PROP_MUTE, "yes")
+            mpv.setPropertyString(PROP_PAUSE, "yes")
+            _state.update { it.requestEngineFallback(EngineFallbackReason.AUDIO_OUTPUT_FAILED) }
+        }
     }
 
     override fun setMuted(muted: Boolean) {
+        if (volumeRejected) return
         sceneSound.release()
         mpv.setPropertyString(PROP_MUTE, if (muted) "yes" else "no")
     }
@@ -1967,14 +1985,25 @@ class MpvPlayer private constructor(
     override fun toggleCaptionOverride(shown: PlaybackOverride): Boolean =
         synchronized(subtitleGenerationGate) { authoredCaptions.toggle(shown) }
 
+    private var captionPortrait = false
+
+    // Surface changes do not reload the track or change the authored-style override.
+    private fun placeCaptionPair(style: SubtitleStyle) {
+        val position = style.forOrientation(captionPortrait).adjustments.position
+        mpv.setPropertyString("sub-pos", position.mpv)
+        mpv.setPropertyString("secondary-sub-pos", if (position == com.vortx.android.player.CaptionPosition.TOP) "100" else "0")
+    }
+
     /// Re-apply the persisted subtitle appearance live (mpv `sub-*` properties). The same values are set as
     /// options pre-init; this overwrites them for a live Settings change. Mirrors Apple `applySubtitleStyle`.
     override fun applySubtitleStyle() {
         val style = SubtitleStyle.current(appContext)
         downloadedCaptions.restyle(style)
         for ((name, value) in style.mpvOptions()) {
+            if (captionPortrait && (name == "sub-pos" || name == "secondary-sub-pos")) continue
             mpv.setPropertyString(name, value)
         }
+        if (captionPortrait) placeCaptionPair(style)
     }
 
     /// Apply the device audio-output mode live. `audio-channels` / `audio-spdif` are best-effort mid-file
@@ -2004,7 +2033,7 @@ class MpvPlayer private constructor(
 
     /** Live route properties are sampled here, never captured in a deferred request. */
     private fun applyAudioOutputModeLocked(mode: AudioOutputMode): Boolean {
-        val properties = mode.mpvLiveProperties(appContext)
+        val properties = mode.mpvLiveProperties(appContext, soundRules.decode)
         val bitstream = properties.any { it.first == "audio-spdif" && it.second.isNotEmpty() }
         // Cleanup is mandatory even for an unknown selection; never persist or arm bitstream first.
         if (bitstream && !applySessionAudioPresetLocked(SessionAudioPreset.NORMAL)) return false
@@ -2671,6 +2700,10 @@ class MpvPlayer private constructor(
                             // write mpv keeps a stale/zero viewport and the frame renders at the wrong
                             // aspect; this IS the aspect-ratio fix, not an optimization.
                             mpv.setPropertyString(PROP_ANDROID_SURFACE_SIZE, "${width}x$height")
+                            if (width > 0 && height > 0 && captionPortrait != (height > width)) {
+                                captionPortrait = height > width
+                                placeCaptionPair(SubtitleStyle.current(appContext))
+                            }
                         }
 
                         override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -2700,7 +2733,7 @@ class MpvPlayer private constructor(
                 }
             },
         )
-        downloadedCaptions.Surface(modifier)
+        downloadedCaptions.Surface(modifier, scaleMode == VideoScaleMode.FIT, ::decodedVideoSize)
     }
 
     companion object {

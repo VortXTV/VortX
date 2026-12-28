@@ -101,6 +101,8 @@ import com.vortx.android.update.UpdateAvailableBanner
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.model.VideoUpscaling
 import com.vortx.android.player.AudioOutputMode
+import com.vortx.android.player.SoundSettingsRows
+import com.vortx.android.player.rememberSoundSettings
 import com.vortx.android.player.AutoAddLibrarySetting
 import com.vortx.android.player.BadSourceAutoRetrySetting
 import com.vortx.android.player.MatchFrameRateSetting
@@ -115,6 +117,9 @@ import com.vortx.android.player.PlayerTimeChrome
 import com.vortx.android.player.PlayerTimeLabel
 import com.vortx.android.player.PlayerTimeLabelSettings
 import com.vortx.android.player.CaptionEditor
+import com.vortx.android.player.CaptionEditPreview
+import com.vortx.android.player.CaptionFontControls
+import com.vortx.android.player.CaptionInk
 import com.vortx.android.player.SubtitlePreview
 import com.vortx.android.player.captionGroups
 import com.vortx.android.player.rememberCaptionSettings
@@ -200,6 +205,7 @@ fun TvSettingsScreen(
     // in these modules and none is needed -- the values are read at player load, so a write-through keeps the
     // UI and the engine in step, exactly as the phone Playback screen does.
     val captions = rememberCaptionSettings()
+    val soundSettings = rememberSoundSettings(captions.viewer)
     var audioMode by remember(route, captions.viewer) { mutableStateOf(AudioOutputMode.current(appContext)) }
     var performance by remember { mutableStateOf(PerformanceMode.currentOverride(appContext)) }
     // All playback settings also edits this preference. Refresh the TV row on return.
@@ -506,7 +512,7 @@ fun TvSettingsScreen(
         CaptionEditor(
             onClose = { editingCaptions = false },
             preview = {
-                SubtitlePreview(style = subtitleStyle)
+                CaptionEditPreview(captions, false, null, ::update)
                 Text(stringResource(R.string.caption_limits), style = VortXTheme.type.label)
                 Text(stringResource(R.string.caption_local), style = VortXTheme.type.label)
             },
@@ -516,6 +522,7 @@ fun TvSettingsScreen(
                         values.forEach { (id, label) -> TvOptionRow(label, null, selected == id) { pick(id) } }
                     }
                 }
+                CaptionFontControls(captions, tv = true)
                 options("Subtitle font", SubtitleStyle.fonts, subtitleStyle.fontId) { update(subtitleStyle.copy(fontId = it)) }
                 options("Subtitle size", SubtitleStyle.sizes, subtitleStyle.sizeId) { update(subtitleStyle.copy(sizeId = it)) }
                 TvSettingsSection(stringResource(R.string.caption_size)) {
@@ -531,14 +538,17 @@ fun TvSettingsScreen(
                         })
                     }
                 }
-                options("Subtitle color", SubtitleStyle.colors, subtitleStyle.colorId) { update(subtitleStyle.copy(colorId = it)) }
+                options("Subtitle color", SubtitleStyle.colors,
+                    subtitleStyle.colorId.takeIf { subtitleStyle.adjustments.ink == CaptionInk.ORIGINAL }.orEmpty()) {
+                    update(subtitleStyle.withBaseColor(it))
+                }
                 options("Subtitle brightness", SubtitleStyle.brightnessLevels.map { it.id to it.label }, subtitleStyle.brightnessId) {
                     update(subtitleStyle.copy(brightnessId = it))
                 }
                 options("Subtitle background", SubtitleStyle.backgrounds, subtitleStyle.backgroundId) {
                     update(subtitleStyle.copy(backgroundId = it))
                 }
-                captionGroups(subtitleStyle).forEach { group ->
+                captionGroups(subtitleStyle, false, captions).forEach { group ->
                     TvSettingsSection(group.title) {
                         group.choices.forEach { choice ->
                             TvOptionRow(choice.title, null, choice.selected) { update(choice.next) }
@@ -547,7 +557,8 @@ fun TvSettingsScreen(
                 }
                 TvSettingsSection(stringResource(R.string.caption_saved)) {
                     savedCaptionActions(captions, ::update).forEach { action ->
-                        TvSettingsNavigationRow(action.title, "", onClick = action.run)
+                        TvSettingsNavigationRow(action.title, if (action.selected) stringResource(R.string.caption_applied) else "",
+                            onClick = action.run)
                     }
                     TvSettingsNavigationRow(stringResource(R.string.caption_done), "", onClick = { editingCaptions = false })
                 }
@@ -859,9 +870,11 @@ fun TvSettingsScreen(
                 }
             }
 
-            section(SettingsSlot.AUDIO, stringResource(R.string.settings_order_audio), show("audio output", "audio", "sound", "passthrough")) { title ->
+            section(SettingsSlot.AUDIO, stringResource(if (MpvEngineFactory.isBundled) R.string.settings_order_audio
+                else R.string.sound_settings_title), (MpvEngineFactory.isBundled || soundSettings != null) &&
+                show("audio output", "audio", "sound", "passthrough", "night", "volume limit", stringResource(R.string.sound_settings_search))) { title ->
                 TvSettingsSection(title) {
-                    AudioOutputMode.entries.forEach { mode ->
+                    if (MpvEngineFactory.isBundled) AudioOutputMode.entries.forEach { mode ->
                         TvOptionRow(
                             label = mode.label,
                             detail = mode.detail,
@@ -871,6 +884,9 @@ fun TvSettingsScreen(
                                 AudioOutputMode.setCurrent(appContext, mode)
                             },
                         )
+                    }
+                    SoundSettingsRows(soundSettings, audioMode) { label, detail, checked, change ->
+                        TvToggleRow(label, detail, checked, change)
                     }
                 }
             }

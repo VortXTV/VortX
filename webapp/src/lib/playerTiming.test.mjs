@@ -117,7 +117,8 @@ test("the Timing group shows the status line and the machine's rows; a step chan
   ui.openMenu();
   const headers = ui.menu.querySelectorAll(".pl-menu-h").map((header) => header.textContent);
   assert.deepEqual(headers, ["Subtitles", TIMING_COPY.H_TIMING, "Size", "Background", "Subtitle style",
-    "Caption position", "Bold text", "Outline", "Text opacity", "Background opacity", "Style 1", "Style 2",
+    "Preview and position", "Text colour", "Caption position", "Background colour", "Bold text", "Outline",
+    "Text opacity", "Background opacity", "Style 1", "Style 2",
     "Reset style"], "Timing sits after the subtitle list and before the appearance controls");
   assert.equal(ui.menu.querySelector("#pl-timing-status").textContent, TIMING_COPY.ST_ORIGINAL_PLAYER);
   assert.deepEqual(ui.rows(), ["R_STEP_EARLIER_COARSE", "R_STEP_LATER_COARSE", "R_STEP_EARLIER_FINE", "R_STEP_LATER_FINE", "R_LINE", "R_TAP", "R_RATIO"]);

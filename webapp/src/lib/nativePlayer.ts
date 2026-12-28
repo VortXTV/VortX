@@ -13,6 +13,8 @@ import { viewerLocal } from "./viewerLocal";
 import { infoKey, openInfo } from "./playbackInfo";
 import { nativeSeasonFiles } from "./nativeSeasonFiles";
 import { nativeScenes } from "./nativeScenes";
+import { nativeNightSound } from "./nativeNightSound";
+import { soundAt, soundSettings, type PlaybackSound } from "./nightSound";
 import { nativeReplay } from "./nativeReplay";
 import { decoderCategory, nativeInfo } from "./nativePlaybackInfo";
 import { mountPlaybackProblem } from "./playbackProblem";
@@ -22,6 +24,7 @@ import {
   captureNativePlayback,
   captureNativeReplay,
   captureNativeTracks,
+  captureNativeSound,
   nativePlaybackOwned,
   nativeStatus,
   onNativeProgress,
@@ -116,6 +119,7 @@ let replay: ReturnType<typeof nativeReplay> | undefined;
 let seasonFiles: ReturnType<typeof nativeSeasonFiles> | undefined;
 let tracks: ReturnType<typeof nativeTracks> | undefined;
 let scenes: ReturnType<typeof nativeScenes>;
+let sound: ReturnType<typeof nativeNightSound> | undefined;
 let problem: ReturnType<typeof mountPlaybackProblem>;
 let dismissAdvisory: (() => boolean) | undefined;
 
@@ -172,6 +176,7 @@ function render(host: HTMLElement, title: string, hasNextEpisode: boolean, canBr
     <div class="pl-menu pa-native" role="menu" aria-label="More player controls" hidden>
       <button type="button" class="pl-menu-item" role="menuitem" aria-haspopup="dialog" data-player-edit hidden>Customize player controls</button>
       <button type="button" class="pl-menu-item" role="menuitem" aria-haspopup="dialog" data-problem-open hidden>Record a problem</button>
+      <div data-native-sound hidden></div>
       <div data-player-secondary hidden></div>
     </div>
     <p class="player-error" data-native-status></p>`;
@@ -208,6 +213,7 @@ function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
     replay?.refresh();
     void tracks?.refresh();
     scenes?.refresh();
+    sound?.refresh();
     actions.more.setAttribute("aria-expanded", "true");
     revealChrome(host);
     const buttons = Array.from(menu.querySelectorAll<HTMLElement>("button:not([disabled])")).filter(button => !button.closest("[hidden]"));
@@ -363,6 +369,8 @@ function teardown(keepProblem = false): void {
   seasonFiles = undefined;
   scenes?.dispose();
   scenes = undefined;
+  sound?.dispose();
+  sound = undefined;
   controlsMenu?.close(false);
   controlsMenu = undefined;
   info?.dismiss(false);
@@ -423,6 +431,7 @@ export async function closeNative(): Promise<void> {
 async function togglePause(host: HTMLElement, current: () => boolean): Promise<void> {
   paused = !paused;
   upcoming?.refresh();
+  if (!paused) sound?.refresh();
   problem?.sample();
   await setNativePaused(paused);
   if (!current()) return;
@@ -672,6 +681,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     tracks?.dispose();
     replay?.dispose();
     scenes?.dispose();
+    sound?.dispose();
     controlsMenu?.close(false);
     info?.dismiss(false);
     start(current);
@@ -780,9 +790,14 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const resume = item ? cwPosition(item.resumeId ?? item.id) : 0;
   const start = options.startSeconds;
   const initialTime = start !== undefined && Number.isFinite(start) && start >= 0 ? start : resume > 5 ? resume : 0;
+  const soundViewer = viewerLocal("night-sound");
+  let initialSound: PlaybackSound | undefined;
   try {
     started = await playTorrent(file, initialTime, item, options.checkedFile,
-      () => current() && options.canControl?.() !== false);
+      () => current() && options.canControl?.() !== false, () => {
+        const settings = soundSettings(soundViewer);
+        return initialSound = settings && soundAt(settings.value, "auto");
+      });
   } catch {
     started = false;
   }
@@ -805,6 +820,10 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const infoButton = host.querySelector<HTMLElement>('[data-native-action="info"]');
   if (infoButton) infoButton.hidden = false;
   controlsMenu.ready();
+  const applySound = captureNativeSound();
+  if (initialSound && soundViewer && applySound) {
+    sound = nativeNightSound(host, soundViewer, initialSound, applySound, canControl);
+  }
   tracks = nativeTracks(host.querySelector<HTMLElement>(".pa-native")!, captureNativeTracks(),
     () => canControl() && item === options.item && item?.id === replayId && item?.resumeId === replayEpisode &&
       item?.type === replayType && (!trackViewer || trackViewer.current()), preferences);
@@ -935,6 +954,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     tracks?.dispose(false);
     replay?.dispose();
     scenes?.dispose();
+    sound?.dispose();
     retireNativeProblem();
     controlsMenu?.close(false);
     info?.dismiss(false);

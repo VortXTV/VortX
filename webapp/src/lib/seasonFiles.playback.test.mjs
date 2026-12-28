@@ -13,7 +13,7 @@ registerHooks({ resolve(name, context, next) {
   };
   if (name === "./desktop" && /\/nativePlayer\.ts/.test(context.parentURL ?? "")) {
     const source = "export const playTorrent=async()=>true,stopTorrent=async()=>{},setNativePaused=async()=>{}," +
-      "captureNativePlayback=()=>()=>true,captureNativeTracks = () => undefined, captureNativeReplay=()=>globalThis.clock,torrentFile=s=>s," +
+      "captureNativePlayback=()=>()=>true,captureNativeSound = () => undefined, captureNativeTracks = () => undefined, captureNativeReplay=()=>globalThis.clock,torrentFile=s=>s," +
       "onNativeProgress=async()=>()=>{},nativePlaybackOwned=()=>true,nativeStatus=async()=>({state:'playing'}),seekNative=async()=>globalThis.clock?.seek?.();";
     return { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true };
   }
@@ -457,3 +457,20 @@ for (const subview of ["review", "glossary", "timing"]) {
     assert.equal(ui.model.read(2), undefined);
   });
 }
+
+test("desktop caption overlay follows portrait and landscape positions without touching the native playback clock", async t => {
+  const ui = await fixture(t);
+  globalThis.clock = { position:async () => ({ positionMs:1500, durationMs:90000, paused:false }), range: async () => true };
+  assert.ok((await ui.model.review(files("S01E01.en.srt"))).save([1]));
+  const editor = (await import("./captionStyle.ts" + ui.query)).captionEditor();
+  editor.edit("position:top"); editor.edit("orientation:portrait"); editor.edit("position:raised");
+  Object.assign(ui.host, {clientWidth:1180, clientHeight:740});
+  await ui.native.playNative({}, "Native", { ...ui.options(1), checkedFile: { permits: () => true }, canControl: () => true });
+  await tick();
+  const cue = ui.find(".season-native-cue");
+  assert.equal(cue.dataset.position, "top");
+  Object.assign(ui.host, {clientWidth:390, clientHeight:850});
+  window.dispatchEvent(new Event("resize"));
+  assert.equal(cue.dataset.position, "raised");
+  assert.equal(cue.textContent, "Test 0");
+});

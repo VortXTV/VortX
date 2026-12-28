@@ -264,6 +264,9 @@ internal fun PlayerChrome(
     onSelectAudioOutputMode: (AudioOutputMode) -> Unit,
     sessionAudioPreset: SessionAudioPresetState = SessionAudioPresetState(),
     savedSoundPreset: SavedSoundPreset? = null,
+    soundRules: SoundRules = SoundRules(),
+    nightSession: NightSoundSession? = null,
+    onResumeNightSchedule: () -> Unit = {},
     onSelectSessionAudioPreset: (SessionAudioPreset) -> Unit = {},
     /// Whether the top scrim + control cluster and the bottom transport bar are drawn. The selection
     /// sheets and the error overlay are NOT gated on it: a sheet the viewer opened must survive an
@@ -346,6 +349,7 @@ internal fun PlayerChrome(
     queueCount: Int = 0,
     onShowQueue: (() -> Unit)? = null,
     liveChannels: List<LivePlayerChannel> = emptyList(),
+    liveHud: LiveHudControls? = null,
     liveRestartLabel: String? = null,
     onLiveRestart: (() -> Unit)? = null,
     onLiveRecording: (() -> Unit)? = null,
@@ -493,7 +497,7 @@ internal fun PlayerChrome(
             tvMoreFocus.requestFocus()
         }
     }
-    val tvPartyFocus = remember { FocusRequester() }.takeIf { partyButton != null }
+    val tvPartyFocus = remember { FocusRequester() }.takeIf { partyButton != null || liveHud != null }
     val tvTransportFocus = remember { FocusRequester() }
     if (problem != null) PlaybackProblemSignals(problem, state)
     // An outgoing source can still report its error while the replacement resolves.
@@ -600,7 +604,7 @@ internal fun PlayerChrome(
     fun selectManualAudioTrack(track: PlayerTrack) {
         // Carry a known variant in the viewer's local priority, never a private or unknown label.
         val code = track.regionalLanguage()?.tag?.takeIf { playbackAudioLanguage(track.lang) != null }
-        if (code != null && playable.privateSession == null && trackStore.canEditPriorities) {
+        if (code != null && !playable.isLive && playable.privateSession == null && trackStore.canEditPriorities) {
             val next = trackPrefs.withPreferredLanguage(playable, captions = false, code, local = true)
             trackStore.savePriorities(next)
             trackPrefs = next
@@ -619,7 +623,7 @@ internal fun PlayerChrome(
     Box(modifier = modifier.playerSheetBackKeys(page.takeIf { openSheet != ControlSheet.NONE })) {
         if (captionReading != null && openSheet == ControlSheet.NONE && secondarySubtitleId < 0 &&
             !state.seekPending && subtitleTiming.ear == null) {
-            CaptionReadingOverlay(captionReading, subtitleStyle, isTvPlayer, controlsVisible)
+            CaptionReadingOverlay(captionReading, subtitleStyle.forOrientation(captionPortrait(isTvPlayer)), isTvPlayer, controlsVisible)
         }
         // Title and time use local shadows. Reserve the extra gradient for increased contrast.
         // Gated (with the transport bar below) on [controlsVisible]: this pair is what auto-hides.
@@ -720,14 +724,22 @@ internal fun PlayerChrome(
                         .forEach { pill -> PlaybackMetadataPillView(pill, emberAccent) }
                     if (speed != 1.0f) ChromeBadge("${trimSpeed(speed)}x", emberAccent)
                 }
-                if (partyButton != null && tvPartyFocus != null) {
-                    partyButton(if (isTvPlayer) {
-                        Modifier.focusRequester(tvPartyFocus).focusProperties {
+                if (tvPartyFocus != null) {
+                    val entry = Modifier.focusRequester(tvPartyFocus).focusProperties {
+                        if (isTvPlayer) {
                             up = tvMoreFocus
                             left = tvMoreFocus
                             down = problemFocus ?: tvTransportFocus
                         }
-                    } else Modifier)
+                    }
+                    if (liveHud != null) {
+                        LiveHudButton(entry, liveHud) {
+                            if (liveHud.current()) {
+                                onInteraction()
+                                openSheetFromControl(ControlSheet.LIVE, tvPartyFocus)
+                            }
+                        }
+                    } else partyButton?.invoke(if (isTvPlayer) entry else Modifier)
                 }
             }
             creditScenes?.let { scenes ->
@@ -827,6 +839,12 @@ internal fun PlayerChrome(
             LocalSheetBack provides stepBack,
         ) {
         when (openSheet) {
+            ControlSheet.LIVE -> if (liveHud != null) {
+                LiveHudPanel(liveHud, isTvPlayer, audioDelayAvailable, state.audioTracks.isNotEmpty(),
+                    current = { controlSheet.page === page },
+                    close = { onInteraction(); stepBack() },
+                    open = { sheet -> onInteraction(); controlSheet.openChild(page, sheet) })
+            } else LaunchedEffect(page) { controlSheet.back(page) }
             ControlSheet.SOURCES -> SourceBadgeList(tv = isTvPlayer) { badges ->
                 val compact = remember(context) { SourcePreferencesStore(context.applicationContext).compactStreamLabels }
                 val candidates = sourceChoices
@@ -1138,6 +1156,7 @@ internal fun PlayerChrome(
             )
             ControlSheet.VOLUME -> VolumeSheet(
                 volume = playerVolume,
+                ceiling = soundRules.ceiling,
                 muted = playerMuted,
                 emberAccent = emberAccent,
                 onSetVolume = onSetVolume,
@@ -1353,8 +1372,10 @@ internal fun PlayerChrome(
                     style = subtitleStyle,
                     onChangeStyle = onChangeSubtitleStyle,
                     copy = subtitleSettingsCopy,
-                    groups = if (captionSettings.available) captionGroups(subtitleStyle) else emptyList(),
-                    saved = savedCaptionActions(captionSettings, onChangeSubtitleStyle),
+                    groups = if (captionSettings.available && playable.privateSession == null)
+                        captionGroups(subtitleStyle, captionPortrait(isTvPlayer), captionSettings) else emptyList(),
+                    saved = if (playable.privateSession == null)
+                        savedCaptionActions(captionSettings, onChangeSubtitleStyle) else emptyList(),
                     limit = stringResource(if (captionSettings.available) R.string.caption_limits else R.string.caption_unavailable),
                     savedTitle = stringResource(R.string.caption_saved),
                     local = stringResource(R.string.caption_local),
@@ -1393,6 +1414,7 @@ internal fun PlayerChrome(
                     onSelectOutput = onSelectAudioOutputMode,
                 ) + listOfNotNull(adjustment?.takeIf { it.sheet == ControlSheet.AUDIO_SETTINGS }?.option()) +
                     sessionAudioPresetOptions(sessionAudioPreset, onSelectSessionAudioPreset) +
+                    nightSoundOptions(nightSession, soundRules, LocalPlayerChromeIsTv.current, onResumeNightSchedule) +
                     savedSoundPresetOptions(savedSoundPreset, onSelectSessionAudioPreset),
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
@@ -2572,10 +2594,10 @@ private fun subtitleSettingsOptions(
         add(
             SheetOption(
                 label = label,
-                selected = style.colorId == id,
+                selected = style.colorId == id && style.adjustments.ink == CaptionInk.ORIGINAL,
                 isChoice = true,
                 dismissOnPick = false,
-                onPick = { onChangeStyle(style.copy(colorId = id)) },
+                onPick = { onChangeStyle(style.withBaseColor(id)) },
             ),
         )
     }
@@ -2641,13 +2663,14 @@ private fun sessionAudioPresetOptions(
         SessionAudioPresetNotice.NONE -> reason
     }
     if (state.availability == SessionAudioPresetAvailability.FILTER_UNAVAILABLE) {
-        add(SheetOption("Dialogue and Night filters are unavailable on VortX Player.", false, enabled = false, isHeader = true))
+        add(SheetOption(stringResource(R.string.sound_filters_missing), false, enabled = false, isHeader = true))
     } else if (state.availability == SessionAudioPresetAvailability.PCM_UNAVAILABLE) {
-        add(SheetOption("Presets need mono or stereo PCM on the built-in speaker or HDMI.", false, enabled = false, isHeader = true))
+        add(SheetOption(stringResource(R.string.sound_needs_pcm), false, enabled = false, isHeader = true))
     } else if (state.outputScope != null) {
-        add(SheetOption("Presets reset when playback pauses or the output changes.", false, enabled = false, isHeader = true))
+        add(SheetOption(stringResource(R.string.sound_player_reset), false, enabled = false, isHeader = true))
     } else if (notice != null) add(SheetOption(stringResource(notice), false, enabled = false, isHeader = true))
     SessionAudioPreset.entries.forEach { preset ->
+        if (!state.canSelect(preset)) return@forEach
         val label = preset.labelResource()
         val detail = when (preset) {
             SessionAudioPreset.NORMAL -> R.string.player_audio_preset_normal_detail
@@ -2722,7 +2745,15 @@ private fun audioSyncOptions(
     val outputModes = visibleAudioOutputModes(outputAvailable)
     add(SheetOption(facts.requestLabel(outputAvailable, outputMode), false, enabled = false, isHeader = true,
         detail = if (outputAvailable) "" else "Saved preference · ${outputMode.label}"))
-    add(SheetOption("Player output · ${facts.outputLabel}", false, enabled = false, isStatus = true))
+    val path = soundPath(facts.output)
+    val explanation = when (path) {
+        SoundPath.ENCODED -> R.string.sound_player_encoded
+        SoundPath.DECODED -> R.string.sound_player_pcm
+        SoundPath.UNKNOWN -> R.string.sound_player_unknown
+    }
+    val format = facts.output?.formatLabel?.takeIf { path == SoundPath.ENCODED }?.let { " · $it" }.orEmpty()
+    add(SheetOption("Player output · ${facts.outputLabel}$format", false, enabled = false, isStatus = true,
+        detail = stringResource(explanation)))
     add(SheetOption("Expected Android route · ${facts.routeLabel}", false, enabled = false, isStatus = true))
     val routeTitle = stringResource(R.string.player_active_android_route)
     add(SheetOption("$routeTitle · ${facts.activeRouteLabel}", false, enabled = false, isStatus = true,
@@ -3269,6 +3300,7 @@ private fun ControlSelectionSheet(
 @Composable
 private fun VolumeSheet(
     volume: Double,
+    ceiling: Int,
     muted: Boolean,
     emberAccent: Color,
     onSetVolume: (Double) -> Unit,
@@ -3302,7 +3334,7 @@ private fun VolumeSheet(
                 .then(tvOverlayFocusTrapModifier(isTvPlayer)),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            PlayerLevelControls(volume, muted, emberAccent, isTvPlayer, onSetVolume, onToggleMute, muteFocus)
+            PlayerLevelControls(volume, muted, emberAccent, isTvPlayer, onSetVolume, onToggleMute, muteFocus, ceiling)
         }
     }
 }
@@ -3316,13 +3348,15 @@ internal fun PlayerLevelControls(
     onSetVolume: (Double) -> Unit,
     onToggleMute: () -> Unit,
     muteFocus: FocusRequester,
+    ceiling: Int = 100,
 ) {
-    Text("Volume", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+    Text(if (ceiling < 100) stringResource(R.string.sound_ceiling, ceiling) else "Volume", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
     PlayerLevelSlider(
         label = "Player volume",
         level = PlayerLevel.VOLUME,
         icon = if (muted || volume <= 0.0) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-        fraction = (volume / 100.0).toFloat().coerceIn(0f, 1f),
+        fraction = (volume / 100.0).toFloat().coerceIn(0f, ceiling / 100f),
+        maximum = ceiling / 100f,
         muted = muted,
         emberAccent = emberAccent,
         isTvPlayer = isTvPlayer,
@@ -3402,6 +3436,7 @@ private fun PlayerLevelSlider(
     level: PlayerLevel,
     icon: ImageVector,
     fraction: Float,
+    maximum: Float = 1f,
     muted: Boolean,
     emberAccent: Color,
     isTvPlayer: Boolean,
@@ -3411,7 +3446,7 @@ private fun PlayerLevelSlider(
     val percentage = "${(fraction * 100).roundToInt()}%"
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val lower = level.step(fraction, increase = false)
-    val raise = level.step(fraction, increase = true)
+    val raise = level.step(fraction, increase = true)?.coerceAtMost(maximum)?.takeIf { it > fraction }
     val decrease = stringResource(if (level == PlayerLevel.VOLUME) R.string.player_volume_decrease
         else R.string.player_brightness_decrease)
     val increase = stringResource(if (level == PlayerLevel.VOLUME) R.string.player_volume_increase
@@ -3425,7 +3460,8 @@ private fun PlayerLevelSlider(
         }
         Slider(
             value = fraction,
-            onValueChange = { if (it.isFinite()) onChange(it.coerceIn(0f, 1f)) },
+            valueRange = 0f..maximum,
+            onValueChange = { if (it.isFinite()) onChange(it.coerceIn(0f, maximum)) },
             colors = SliderDefaults.colors(thumbColor = emberAccent, activeTrackColor = emberAccent),
             modifier = Modifier
                 .weight(1f)
@@ -3450,7 +3486,8 @@ private fun PlayerLevelSlider(
                         return@onPreviewKeyEvent false
                     }
                     if (event.type == KeyEventType.KeyDown) {
-                        level.remoteStep(fraction, right = event.key == Key.DirectionRight, rtl = rtl)?.let(onChange)
+                        level.remoteStep(fraction, right = event.key == Key.DirectionRight, rtl = rtl)
+                            ?.coerceAtMost(maximum)?.takeIf { it != fraction }?.let(onChange)
                     }
                     true
                 }

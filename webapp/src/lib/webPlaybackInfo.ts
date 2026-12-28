@@ -178,6 +178,8 @@ export function webInfoReader(video: BrowserVideo, hls: Hls | null, info: Return
       ["Audio", [["Estimated audio bitrate", rate("audio")]]],
       ["Output", [
         ["Audio route", outputRoute(video)],
+        ["Playback path", outputRoute(video) === "Remote playback" ? "Remote output · receiver decoding unknown" :
+          "Browser controls audio · output format unknown"],
         ["Player volume", video.muted ? "Muted" : measured(video.volume, 1) ? Math.round(video.volume * 100) + "%" : undefined],
         ["Picture in picture", document.pictureInPictureElement === video ? "Active" : undefined],
       ]],

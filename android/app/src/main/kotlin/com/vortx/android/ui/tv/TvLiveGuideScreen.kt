@@ -88,6 +88,7 @@ import com.vortx.android.iptv.key
 import com.vortx.android.iptv.legacyKey
 import com.vortx.android.ui.components.LiveChannelMenu
 import com.vortx.android.ui.components.LocalLiveBoardCurrent
+import com.vortx.android.ui.components.rememberLiveHistoryAccess
 import com.vortx.android.ui.components.LiveNumberOverlay
 import com.vortx.android.ui.components.LiveReminderBanner
 import com.vortx.android.ui.components.liveChannelActions
@@ -155,7 +156,8 @@ internal fun TvLiveGuideContent(
     }
     val shown = remember(filtered, panel) { panel.shown(filtered) }
     GuideOverlays(tools, true, shown, favouritesOnly, now, schedules, loader, live, state, numbers.byKey, onOpen, raw)
-    val previous = state.previousKey?.let { key -> channels.singleOrNull { it.key == key || it.legacyKey == key } }
+    val history = rememberLiveHistoryAccess(live, state)
+    val previous = state.previousKey?.takeIf { history?.invoke() == true }?.let { key -> channels.singleOrNull { it.key == key || it.legacyKey == key } }
 
     Box(modifier = Modifier.fillMaxSize()) {
     Column(
@@ -203,7 +205,7 @@ internal fun TvLiveGuideContent(
                 val name = guideStationText(previous)
                 val description = stringResource(R.string.live_previous_description, name)
                 TvFilterChip(stringResource(R.string.live_previous, name), selected = false, leadingIcon = VortXIcons.back,
-                    onClick = { onOpen(previous) }, modifier = Modifier.semantics { contentDescription = description })
+                    onClick = { if (history?.invoke() == true) onOpen(previous) }, modifier = Modifier.semantics { contentDescription = description })
             }
             Text(stringResource(R.string.live_number_hint), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
                 maxLines = 1)

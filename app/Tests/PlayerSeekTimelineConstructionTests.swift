@@ -112,6 +112,12 @@ struct PlayerScreen {
     var coordinator: ProbeCoordinator { ProbeCoordinator(player: effects) }
     @ProbeValue var hideTask: Task<Void, Never>? = nil
     @ProbeValue var isLive = false
+    var privatePlayback: Bool?
+    var invokingPanelRow: String?
+    enum Suspension { case skip }
+    func suspendPanel(_ reason: Suspension, row: String) { effects.events.append(row) }
+    var canOpenStationHUD: Bool { isLive && privatePlayback == nil }
+    func openStationHUD() { effects.events.append("channels") }
     var isPaused = false
     var controlsVisible = true
     var isLocked = false
@@ -278,6 +284,14 @@ enum PlayerBottomBarConstructionProbe {
 
     static func run() {
         precondition(Thread.isMainThread)
+        var channelScreen = PlayerScreen()
+        precondition(channelScreen.bottomBar.live.channels == nil)
+        channelScreen.isLive = true
+        channelScreen.bottomBar.live.channels?()
+        precondition(channelScreen.effects.events == ["channels"])
+        channelScreen.privatePlayback = true
+        precondition(channelScreen.bottomBar.live.channels == nil)
+        print("PASS live channel control invokes its supplied action and disappears when unavailable")
         var cases = 0
         for duration in [0.0, 2_700.0] {
             for scrubbing in [false, true] {

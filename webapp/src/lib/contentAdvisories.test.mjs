@@ -22,7 +22,7 @@ registerHooks({ resolve(specifier, context, next) {
   if (context.parentURL?.endsWith("/lib/nativePlayer.ts") && specifier === "./desktop") code = `
     const f=globalThis.advisoriesFixture;
     export const torrentFile=row=>row, nativePlaybackOwned=()=>true, captureNativePlayback=()=>()=>true,
-      captureNativeTracks = () => undefined, captureNativeReplay=()=>undefined, playTorrent=async()=>true, stopTorrent=async()=>{}, seekNative=async()=>{},
+      captureNativeSound = () => undefined, captureNativeTracks = () => undefined, captureNativeReplay=()=>undefined, playTorrent=async()=>true, stopTorrent=async()=>{}, seekNative=async()=>{},
       setNativePaused=async()=>{}, nativeStatus=async()=>({state:"playing"}),
       onNativeProgress=async cb=>{ f.progress=cb;return ()=>{}; };`;
   return code ? { url: "data:text/javascript," + encodeURIComponent(code), shortCircuit: true } : next(specifier, context);

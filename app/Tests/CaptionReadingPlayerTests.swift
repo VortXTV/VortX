@@ -111,7 +111,7 @@ enum MPVProperty {
 }
 enum SubtitleStyle {
     enum Position { case bottom, top, raised }
-    struct Adjustments { var position = Position.bottom }
+    struct Adjustments { func position(in size: CGSize) -> Position { .bottom } }
     struct Look { var adjustments = Adjustments(); var points = 55 }
     static var activeLook: Look { Look() }
 }

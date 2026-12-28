@@ -705,7 +705,7 @@ struct SettingsView: View {
                 }
                 .buttonStyle(RowFocusStyle())
             }
-            choiceRow(String(localized: "Audio output"), AudioOutputMode.allCases.map { ($0.rawValue, $0.label) }, selection: $audioOutput)
+            choiceRow(String(localized: "Audio output"), AudioOutputMode.settingsChoices.map { ($0.settingsTag(selected: audioOutput), $0.label) }, selection: $audioOutput)
                 .accessibilityLabel(String(localized: "Audio output"))
                 .accessibilityHint(String(localized: "Auto plays HLS and Dolby Vision through AVPlayer (AirPlay and Picture in Picture), with the full player controls, and uses the built-in libmpv player for torrents, MKV, and anything AVPlayer cannot open. If a stream will not start, choose Always libmpv."))
             Text(String(localized: "Auto plays HLS and Dolby Vision through AVPlayer (AirPlay and Picture in Picture), with the full player controls, and uses the built-in libmpv player for torrents, MKV, and anything AVPlayer cannot open. If a stream will not start, choose Always libmpv."))
@@ -837,6 +837,7 @@ struct SettingsView: View {
                       selection: Binding(get: { communityTrickplay ? "1" : "0" }, set: { communityTrickplay = ($0 == "1") }))
             Text("Share and reuse scrub-preview thumbnails across the community, so previews appear instantly without each device regenerating them. Only the generated thumbnails are shared, never any account data.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            PlayerSoundSettingsLink(core: core)
             // Default player volume (D5): the level a new playback starts at. The in-player volume slider
             // writes the same key, so this also reflects the last level used. Coarse 0/25/50/75/100 steps,
             // plus the exact current level as its own chip when the in-player slider left it off-step (e.g.

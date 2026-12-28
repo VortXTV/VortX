@@ -484,7 +484,8 @@ struct LiveChannelDestination {
         return provider == nil || origin?.utf8.elementsEqual(channel.addonBase.utf8) == true
     }
 
-    @MainActor func navigation(type: String, id: String, schedule: LiveProgrammeSchedule? = nil) -> LiveChannelNavigation? {
+    @MainActor func navigation(type: String, id: String, stationOrigin: SourceOrigin? = nil,
+                               schedule: LiveProgrammeSchedule? = nil) -> LiveChannelNavigation? {
         guard isCurrent, type == channel.type, id == channel.id else { return nil }
         let core = CoreBridge.shared
         let owner = PlaybackMutationTarget.capture(core: core)
@@ -493,12 +494,14 @@ struct LiveChannelDestination {
               ProfileStore.shared.active?.isKids == false, !ProfileStore.shared.needsPicker,
               owner.stillOwnsCurrentContext(core: core),
               let steps = access.catalogue?.visible.channelSteps(for: channel) else { return nil }
+        let sameProvider = stationOrigin?.engineBase?.utf8.elementsEqual(channel.addonBase.utf8) == true
         let navigation = LiveChannelNavigation(steps: steps, registry: registry, owner: owner,
                                                hasAlternatives: hasAlternatives,
                                                layoutRevision: LiveTVPreferences.shared.layoutRevision,
                                                original: selection.wrappedValue, selection: selection,
                                                visit: LiveTVPreferences.shared.beginPlayback(steps.current),
-                                               schedule: schedule?.base == steps.current.addonBase ? schedule : nil)
+                                               schedule: schedule?.base == steps.current.addonBase ? schedule : nil,
+                                               stationViewer: sameProvider ? LiveStationHistory.currentViewer : nil)
         return navigation.isCurrent ? navigation : nil
     }
 }
@@ -514,10 +517,14 @@ struct LiveChannelNavigation {
 
     let visit: LiveTVPreferences.Visit
     var schedule: LiveProgrammeSchedule? = nil
+    var stationViewer: RecommendationFeedback.Viewer? = nil
 
     @MainActor func confirmPlayback(_ meta: PlaybackMeta?) {
-        guard let meta, isCurrent,
-              LiveStationAccess().accepts(steps.current),
+        let access = LiveStationAccess()
+        guard let meta, isCurrent, let stationViewer, stationViewer == LiveStationHistory.currentViewer,
+              access.allowsAlternatives, let catalogue = access.catalogue,
+              LiveStationHistory.allows(steps.current, access: access,
+                  denied: LiveStationHistory.refusals(catalogue.id, region: LiveViewerLease.region)),
               LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows, matching: steps.current)
                 .contains(where: { $0.key == steps.current.key }), isCurrent else { return }
         LiveTVPreferences.shared.confirmPlayback(visit, type: meta.type, libraryID: meta.libraryId, videoID: meta.videoId)
@@ -616,6 +623,8 @@ private struct ViewerGuideGrid: View {
             live.reconcile(channel, programmes: rows, binding: binding, now: now)
         }))
     }
+    @ObservedObject private var historyViewer = RecommendationFeedback.shared
+    @ObservedObject private var historyParty = WatchPartyLobby.shared
     @StateObject private var numberEntry = LiveChannelNumberModel()
     @State private var numbers = LiveChannelNumbers.Lineup()
     @State private var numberedCatalogue: UUID?
@@ -860,7 +869,8 @@ private struct ViewerGuideGrid: View {
     }
 
     private var previous: LiveGuideChannel? {
-        live.previousKey.flatMap { key in channels.first { $0.matches(key) } }
+        guard let key = live.previousKey, LiveStationHistory().keys.contains(key) else { return nil }
+        return channels.first { $0.key == key }
     }
 
     #if os(tvOS) || os(macOS)
@@ -939,7 +949,8 @@ private struct ViewerGuideGrid: View {
                     sizeButton
                     if !finding, let previous {
                         let open = self.open
-                        Button { open(previous) } label: {
+                        let history = LiveStationHistory()
+                        Button { if history.permits(previous, previous: true) { open(previous) } } label: {
                             Label { Text("Previous: \(previous.guideName)") } icon: { Image(systemName: "arrow.uturn.backward") }
                         }
                         .buttonStyle(ChipButtonStyle(selected: false))

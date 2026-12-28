@@ -88,6 +88,12 @@ enum DevicePlaybackMemory {
     static func suppressHousekeeping(_ writes: @escaping @MainActor () -> Void) { writes() }
 }
 
+enum CaptionLookStorage {
+    static func reconcile(retaining profiles: Set<UUID>? = nil, binding: (UUID, String)? = nil) {
+        preconditionFailure("Fixture defaults must not retire installed caption styles")
+    }
+}
+
 enum LiveRecordingStorage {
     static func retire(profileID: UUID) { preconditionFailure("Fixture defaults must not remove installed recordings") }
     static func reconcile(retaining: Set<UUID>) { preconditionFailure("Fixture defaults must not prune installed recordings") }
@@ -210,6 +216,17 @@ enum LiveRecordingStorage {
         else { print("FAIL station tombstone retained deleted layout or affected other settings"); exit(1) }
         for key in [guideB, layoutB, groupB] { defaults.set("keep", forKey: key) }
         defaults.set("keep", forKey: "unrelated")
+        let liveA = "vortx.live.layout." + a.uuidString + ".stationPlayback." + store.viewer!.stamp
+        let liveB = "vortx.live.layout." + b.uuidString + ".stationPlayback." + store.viewer!.stamp
+        let disabledB = "vortx.live.layout." + b.uuidString + ".stationHistoryOff"
+        let recentsB = "vortx.live.recents." + b.uuidString
+        let presetB = "vortx.audio.savedPreset." + b.uuidString
+        let soundB = presetB + ".sound.v1"
+        let soundA = "vortx.audio.savedPreset." + a.uuidString + ".sound.v1"
+        let otherKey = soundB + ".unrelated"
+        for slot in [liveA, liveB, disabledB, recentsB, presetB, soundB, soundA, otherKey] {
+            defaults.set(Data([1]), forKey: slot)
+        }
         store.reconcile(retaining: [a, b])
         store.reconcile(retaining: [a])
         store.reconcile(retaining: [a, b])
@@ -217,6 +234,19 @@ enum LiveRecordingStorage {
         precondition(store.postPlayEnabled(for: store.viewer!))
         precondition(defaults.data(forKey: secondary) == nil && store.visible(source) == [series, different])
         precondition(defaults.string(forKey: "unrelated") == "keep")
+        guard defaults.data(forKey: soundB) == nil, defaults.data(forKey: presetB) == nil,
+              defaults.data(forKey: soundA) != nil, defaults.data(forKey: otherKey) != nil else {
+            print("FAIL remote deletion retained a sound preference or cleared an unrelated slot")
+            exit(1)
+        }
+        defaults.set(Data([2]), forKey: soundB)
+        store.removeDeleted([b.uuidString])
+        precondition(defaults.data(forKey: soundB) == nil && defaults.data(forKey: soundA) != nil)
+        guard defaults.data(forKey: liveB) == nil, defaults.data(forKey: disabledB) == nil,
+              defaults.data(forKey: recentsB) == nil, defaults.data(forKey: liveA) != nil else {
+            print("FAIL deleted profile retained station choices or another profile lost its own")
+            exit(1)
+        }
         precondition([guideB, layoutB, groupB].allSatisfy { defaults.string(forKey: $0) == nil })
         precondition([guideA, layout, group, alternatives, unrelated].allSatisfy { defaults.string(forKey: $0) == "keep" })
         install(a, account)
@@ -225,6 +255,8 @@ enum LiveRecordingStorage {
         core.current = .native(nil)
         precondition(store.viewer == nil && store.entries(for: previous).isEmpty)
         install(a, account, "replacement")
+        precondition(defaults.data(forKey: liveA) == nil)
+        print("PASS station history slots retire on roster deletion and acknowledged account replacement")
         precondition(!store.postPlayEnabled(for: store.viewer!))
         precondition(store.visible(source) == source && store.entries(for: store.viewer!).isEmpty)
         install(a, account)

@@ -1,4 +1,6 @@
 #if os(iOS) || os(tvOS) || os(macOS)
+import Combine
+import CoreText
 import Foundation
 import QuartzCore
 #if canImport(UIKit)
@@ -619,6 +621,8 @@ final class SubtitleOverlayView: UIView {
     private var labelBottom: NSLayoutConstraint!
     private var labelTop: NSLayoutConstraint!
     private var captionLook = SubtitleStyle.Look()
+    private var localFace: CTFont?
+    private var fontAuthority: AnyCancellable?
     private var styledSize = CGSize.zero
     /// The letterbox bar height (points) between the picture's bottom edge and the host view's bottom, for the
     /// current gravity. Zero when the video fills the height (fill/zoom/stretch, or an exact aspect match).
@@ -726,6 +730,7 @@ final class SubtitleOverlayView: UIView {
     /// Apply the current `SubtitleStyle` (size / colour / background). Re-called live when the user changes it.
     func applyStyle() {
         captionLook = SubtitleStyle.activeLook
+        refreshLocalFace()
         refreshAppearance()
     }
 
@@ -739,15 +744,15 @@ final class SubtitleOverlayView: UIView {
         let scaled = updatePlacement(fontScale: fontScale)
         let classic = captionLook.font == "classic"
         let weight: UIFont.Weight = captionLook.adjustments.bold ? (classic ? .heavy : .bold) : (classic ? .bold : .semibold)
-        let font = UIFont.systemFont(ofSize: scaled, weight: weight)
+        let font = localFace.map { CTFontCreateCopyWithAttributes($0, scaled, nil, nil) as UIFont }
+            ?? UIFont.systemFont(ofSize: scaled, weight: weight)
         let color = (uiColor(fromHex: captionLook.rgb) ?? .white).withAlphaComponent(captionLook.textAlpha)
         preparedDefaultFont = font
         preparedDefaultColor = color
         label.textColor = color
         label.font = font
-        label.backgroundColor = UIColor.black.withAlphaComponent(captionLook.boxAlpha)
-        setShadow(on: captionLook.boxAlpha == 0 && captionLook.edgeWidth > 0,
-                  heavy: classic || captionLook.adjustments.edge == .strong)
+        label.backgroundColor = (uiColor(fromHex: captionLook.boxRGB) ?? .black).withAlphaComponent(captionLook.boxAlpha)
+        setShadow(on: captionLook.drawsShadow, heavy: captionLook.deepShadow)
         if usesPreparedPresentation {
             redrawPreparedPresentation()
         } else if let text = lastText {
@@ -790,6 +795,8 @@ final class SubtitleOverlayView: NSView {
     private var labelBottom: NSLayoutConstraint!
     private var labelTop: NSLayoutConstraint!
     private var captionLook = SubtitleStyle.Look()
+    private var localFace: CTFont?
+    private var fontAuthority: AnyCancellable?
     private var styledSize = CGSize.zero
     private var letterboxBottom: CGFloat = 0
     private var controlsHeight: CGFloat = 0
@@ -883,6 +890,7 @@ final class SubtitleOverlayView: NSView {
 
     func applyStyle() {
         captionLook = SubtitleStyle.activeLook
+        refreshLocalFace()
         refreshAppearance()
     }
 
@@ -896,16 +904,16 @@ final class SubtitleOverlayView: NSView {
         let scaled = updatePlacement(fontScale: 0.42)
         let classic = captionLook.font == "classic"
         let weight: NSFont.Weight = captionLook.adjustments.bold ? (classic ? .heavy : .bold) : (classic ? .bold : .semibold)
-        let font = NSFont.systemFont(ofSize: scaled, weight: weight)
+        let font = localFace.map { CTFontCreateCopyWithAttributes($0, scaled, nil, nil) as NSFont }
+            ?? NSFont.systemFont(ofSize: scaled, weight: weight)
         let color = (nsColor(fromHex: captionLook.rgb) ?? .white).withAlphaComponent(captionLook.textAlpha)
         preparedDefaultFont = font
         preparedDefaultColor = color
         label.textColor = color
         label.font = font
         label.drawsBackground = captionLook.boxAlpha > 0
-        label.backgroundColor = NSColor.black.withAlphaComponent(captionLook.boxAlpha)
-        setShadow(on: captionLook.boxAlpha == 0 && captionLook.edgeWidth > 0,
-                  heavy: classic || captionLook.adjustments.edge == .strong)
+        label.backgroundColor = (nsColor(fromHex: captionLook.boxRGB) ?? .black).withAlphaComponent(captionLook.boxAlpha)
+        setShadow(on: captionLook.drawsShadow, heavy: captionLook.deepShadow)
         if usesPreparedPresentation {
             redrawPreparedPresentation()
         } else if let text = lastText {
@@ -983,13 +991,27 @@ extension SubtitleOverlayView {
 }
 
 private extension SubtitleOverlayView {
+    func refreshLocalFace() {
+        #if !os(tvOS)
+        fontAuthority = nil
+        localFace = nil
+        guard captionLook.adjustments.fontID != nil, let menu = SubtitleAppearanceActions(),
+              let grant = menu.grant, let face = menu.localFont() else { return }
+        localFace = face
+        fontAuthority = RecommendationFeedback.shared.$revision.dropFirst().receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                if RecommendationFeedback.shared.viewer != grant { self?.applyStyle() }
+            }
+        #endif
+    }
+
     func updatePlacement(fontScale: CGFloat) -> CGFloat {
         #if canImport(UIKit)
         let normal = bottomInset
         #else
         let normal = Self.baseInset
         #endif
-        let position = captionLook.adjustments.position
+        let position = captionLook.adjustments.position(in: bounds.size)
         let saved = position.inset(height: bounds.height, letterbox: letterboxBottom, normal: normal)
         let top = position == .top
         let clearance = min(bounds.height * 0.48, controlsHeight + 12)
@@ -1041,7 +1063,7 @@ private extension SubtitleOverlayView {
             #if canImport(UIKit)
             return base.withSize(size)
             #else
-            return NSFontManager.shared.convert(base, toSize: size)
+            return CTFontCreateCopyWithAttributes(base as CTFont, size, nil, nil) as NSFont
             #endif
         }
         var lower: CGFloat = 12
@@ -1061,14 +1083,16 @@ private extension SubtitleOverlayView {
     }
 
     func applyStrongEdge() {
-        guard captionLook.boxAlpha == 0, captionLook.adjustments.edge == .strong else { return }
+        guard captionLook.boxAlpha == 0, captionLook.edgeWidth > 0,
+              captionLook.adjustments.edge == .strong || captionLook.adjustments.shadow != nil else { return }
         #if canImport(UIKit)
         guard let source = label.attributedText else { return }
         #else
         let source = label.attributedStringValue
         #endif
         let decorated = NSMutableAttributedString(attributedString: source)
-        decorated.addAttributes([.strokeColor: SubtitleOverlayColor.black, .strokeWidth: -4.0],
+        decorated.addAttributes([.strokeColor: SubtitleOverlayColor.black,
+                                 .strokeWidth: captionLook.adjustments.edge == .strong ? -4.0 : -2.0],
                                 range: NSRange(location: 0, length: decorated.length))
         #if canImport(UIKit)
         label.attributedText = decorated

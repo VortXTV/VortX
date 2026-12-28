@@ -859,10 +859,15 @@ final class LiveTVPreferences: ObservableObject {
     }
 
     private var pendingVisit: UUID?
+    private var confirmedVisit: UUID?
+
+    func ownsPlayback(_ visit: Visit) -> Bool { confirmedVisit == visit.id }
+
     private(set) var binding = UUID()
     @Published private(set) var profileID: String
     @Published private(set) var favourites: [String] = []
     @Published private(set) var recents: [String] = []
+    @Published private(set) var remembersStations = true
     @Published private(set) var reminders: [LiveReminder] = []
 
     private let storage: LiveTVStorage
@@ -907,6 +912,7 @@ final class LiveTVPreferences: ObservableObject {
     /// Only the latest player launch may publish its first output. Playback retries share this visit.
     func beginPlayback(_ channel: LiveGuideChannel) -> Visit {
         let visit = Visit(channel: channel)
+        confirmedVisit = nil
         pendingVisit = visit.id
         return visit
     }
@@ -916,14 +922,51 @@ final class LiveTVPreferences: ObservableObject {
         guard pendingVisit == visit.id, station.isLinearStation, station.type == type,
               station.id == libraryID, libraryID == videoID else { return }
         pendingVisit = nil
+        confirmedVisit = visit.id
         recordOpened(station.key, replacing: station.legacyKey)
     }
 
     func recordOpened(_ key: String, replacing legacy: String? = nil) {
+        guard remembersStations else { return }
         let updated = LiveTVLibraryPolicy.opened(key, recents: recents.filter { $0 != legacy })
         guard updated != recents else { return }
         recents = updated
         saveStrings(recents, under: Self.recentsKey)
+    }
+
+    private var stationHistoryKey: String { key(Self.layoutKey) + ".stationHistoryOff" }
+
+    /// Use the existing device-local profile purge. A re-bound account with the same
+    /// profile ID also needs the acknowledged viewer stamp to read a station choice.
+    func withStationData<T>(stamp: String, binding expected: UUID, current: () -> Bool,
+                            _ operation: (LiveTVStorage, String) -> T?) -> T? {
+        guard UUID(uuidString: profileID) != nil, stamp.utf8.count == 44, Data(base64Encoded: stamp)?.count == 32,
+              binding == expected, current() else { return nil }
+        let value = operation(storage, key(Self.layoutKey) + ".stationPlayback." + stamp)
+        return binding == expected && current() ? value : nil
+    }
+
+    func clearStationHistory(stamp: String, binding expected: UUID, current: () -> Bool) -> Bool {
+        withStationData(stamp: stamp, binding: expected, current: current) { store, slot in
+            let recent = key(Self.recentsKey)
+            store.setData(nil, forKey: slot)
+            store.setData(nil, forKey: recent)
+            guard binding == expected, current(), !store.containsValue(forKey: slot),
+                  !store.containsValue(forKey: recent) else { return false }
+            pendingVisit = nil
+            recents = []
+            return true
+        } == true
+    }
+
+    func setStationHistory(_ remember: Bool, stamp: String, binding expected: UUID, current: () -> Bool) -> Bool {
+        guard remembersStations != remember, binding == expected, current() else { return false }
+        let policy = stationHistoryKey
+        guard clearStationHistory(stamp: stamp, binding: expected, current: current) else { return false }
+        storage.setData(remember ? nil : Data([1]), forKey: policy)
+        guard binding == expected, current(), storage.containsValue(forKey: policy) == !remember else { return false }
+        remembersStations = remember
+        return true
     }
 
     func hasReminder(channelKey: String, start: Date) -> Bool {
@@ -965,13 +1008,15 @@ final class LiveTVPreferences: ObservableObject {
 
     private func load(now: Date) {
         assignments = nil
+        confirmedVisit = nil
         pendingVisit = nil
         binding = UUID()
         layoutRevision = UUID()
         declinedRegistry = nil
         declined = []
         favourites = strings(under: Self.favouritesKey)
-        recents = Array(strings(under: Self.recentsKey).prefix(LiveTVLibraryPolicy.recentLimit))
+        remembersStations = !storage.containsValue(forKey: stationHistoryKey)
+        recents = remembersStations ? Array(strings(under: Self.recentsKey).prefix(LiveTVLibraryPolicy.recentLimit)) : []
         let stored = LiveReminderPolicy.decode(storage.data(forKey: key(Self.remindersKey)))
         reminders = LiveReminderPolicy.pruned(stored, now: now)
         if reminders.count != stored.count { saveReminders() }

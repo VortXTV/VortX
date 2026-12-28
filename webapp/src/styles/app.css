@@ -2711,6 +2711,8 @@ html.trailer-open, html.trailer-open body { overflow: hidden; }
   #pl-menu-subs .caption-sample { position: sticky; top: 0; z-index: 1; }
   #pl-menu-subs .caption-choices button { scroll-margin-top: 12rem; }
 }
+.caption-sample[data-gestures] { touch-action: none; user-select: none; cursor: grab; }
+.caption-sample[data-gestures]:active { cursor: grabbing; }
 .caption-sample[data-position="top"] { align-items: start; }
 .caption-sample[data-position="raised"] { align-items: center; }
 .caption-sample[data-position="bottom"] { padding-bottom: 1.25rem; }
@@ -2726,6 +2728,10 @@ html.trailer-open, html.trailer-open body { overflow: hidden; }
 }
 .caption-choices { display: flex; flex-wrap: wrap; gap: 0.25rem; }
 .settings-page .caption-choices { max-width: calc(100vw - 7rem); }
+.caption-choices [data-caption-title] { flex-basis: 100%; font-weight: 600; overflow-wrap: anywhere; }
+.caption-choices [data-caption-name] { min-width: 0; max-width: 100%; width: 18rem; scroll-margin-top: calc(var(--brandbar-h) + 12rem); }
+.caption-choices .chip { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.caption-choices .caption-note { max-width: 26rem; }
 .caption-note { font-size: 0.85rem; line-height: 1.4; margin: var(--space-sm) 0; }
 .caption-note:empty { margin: 0; }
 #pl-menu-subs { width: min(23rem, calc(100vw - 3rem)); min-width: 0; }

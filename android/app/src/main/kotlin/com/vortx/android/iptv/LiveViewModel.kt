@@ -107,7 +107,7 @@ class LiveViewModel internal constructor(
         return LiveRecordSources(snapshot, index).takeIf { it.current() && current() }
     }
 
-    private suspend fun localIndex(
+    internal suspend fun localIndex(
         board: LiveStationBoard, expected: UiState.Success<List<Catalog>>, publisher: ContinueWatchingOwner,
         current: () -> Boolean,
     ): Pair<AddonManagementSnapshot, LiveBackupIndex>? {

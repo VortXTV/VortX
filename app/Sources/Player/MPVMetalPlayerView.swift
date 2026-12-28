@@ -36,6 +36,7 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
         mpv.dolbyVisionFallbackInfo = coordinator.dolbyVisionFallbackInfo
         mpv.startMuted = coordinator.muted
         mpv.previewAudio = coordinator.previewAudio
+        mpv.previewSoundProfile = context.environment.playerPreviewSound
         mpv.startPaused = startsPaused
         mpv.playStartOrigin = startOriginSeconds
         mpv.loopPlayback = coordinator.loops
@@ -139,7 +140,22 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
     public final class Coordinator: MPVPlayerDelegate, ObservableObject {
         // `any PlayerEngine` so the same Coordinator + chrome can be driven by either the libmpv
         // controller or an AVFoundation engine; whichever is assigned here is what the chrome talks to.
-        weak var player: (any PlayerEngine)?
+        /// Resolve the captured launch owner once per mount. Apply before native autoplay,
+        /// including a fallback that creates a different player during the same session.
+        var openingSound: (() -> PlayerSoundOpening)?
+        private(set) var mountedSoundCeiling = 100
+        weak var player: (any PlayerEngine)? {
+            didSet {
+                guard let player, !muted, let opening = openingSound?() else { return }
+                mountedSoundCeiling = opening.preferences.ceiling
+                if let mpv = player as? MPVMetalViewController {
+                    mpv.openingSound = opening
+                } else {
+                    player.setVolume(opening.level)
+                    if opening.muted { player.setMuted(true) }
+                }
+            }
+        }
 
         weak var nativePlaybackLease: UsenetNodeClient.OperationLease?
         private var requestedPlayURL: URL?

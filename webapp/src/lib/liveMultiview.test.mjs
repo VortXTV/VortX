@@ -1237,3 +1237,23 @@ test("Multiview reads only the projected station under a lock and retires it on 
   assert.equal(find(modal), null);
   assert.equal(players[0].destroyed, true);
 });
+
+test("multiview caps only the current viewer’s local audio and never unmutes another pane", async () => {
+  await open();
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const { key } = viewerLocal("night-sound");
+  const set = ceiling => saved.set(key, JSON.stringify({ enabled: false, start: 1320, end: 420, ceiling, codecs: 0 }));
+  set(45);
+  await play(0, "Arena");
+  videos[0].volume = 1;
+  ready(videos[0]);
+  click(pane(0));
+  assert.equal(videos[0].muted, false);
+  assert.equal(videos[0].volume, .45);
+  set(20);
+  window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+  assert.equal(videos[0].volume, .2);
+  set(100);
+  window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+  assert.equal(videos[0].volume, .2);
+});

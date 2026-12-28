@@ -17,7 +17,8 @@ const mocks = {
     export const nativePlaybackOwned = () => true;
     export const captureNativePlayback = () => () => true;
     export const captureNativeTracks = () => undefined, captureNativeReplay = () => undefined;
-    export const playTorrent = async () => true;
+    export const captureNativeSound = () => s.applySound;
+    export const playTorrent = async (...args) => { if (s.applySound) s.launchSound = args[5]?.(); return true; };
     export const stopTorrent = async () => {};
     export const seekNative = async value => { s.seeks.push(value); return s.pendingSeek; };
     export const setNativePaused = async (value) => { s.paused.push(value); };
@@ -827,5 +828,98 @@ test("Up next desktop preserves both manual actions at EOF, including a pointer 
       delete bridge.terminal;
       host.remove();
     }
+  });
+});
+
+test("native night sound is applied before start and updated only for the open file", async t => {
+  const changes = [];
+  bridge.applySound = async sound => { changes.push(sound); return true; };
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const viewer = viewerLocal("night-sound");
+  const raw = JSON.stringify({ enabled: true, start: 1320, end: 420, ceiling: 80, codecs: 4 });
+  store.set(viewer.key, raw);
+  t.after(() => { delete bridge.applySound; store.delete(viewer.key); });
+  await withTimers(async ({ fire }) => {
+    const ui = await open();
+    const find = value => ui.host.querySelector('[data-native-night="' + value + '"]');
+    assert.deepEqual(bridge.launchSound, { night: false, ceiling: 80, codecs: 4 });
+    now += 3600_000;
+    fire(60_000);
+    await flush();
+    assert.deepEqual(changes.at(-1), { night: true, ceiling: 80, codecs: 4 });
+    ui.host.querySelector("[data-player-more]").click();
+    assert.equal(find("auto")?.getAttribute("aria-checked"), "true");
+    find("off").click();
+    await flush();
+    assert.equal(changes.at(-1).night, false);
+    assert.equal(find("off").getAttribute("aria-checked"), "true");
+    assert.equal(store.get(viewer.key), raw);
+    await ui.close();
+    const count = changes.length;
+    find("on")?.click();
+    fire(60_000);
+    await flush();
+    assert.equal(changes.length, count);
+  });
+});
+
+test("a missing native gain receipt always forces confirmation when returning to the schedule", async t => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const viewer = viewerLocal("night-sound");
+  store.set(viewer.key, JSON.stringify({ enabled: true, start: 1200, end: 420, ceiling: 100, codecs: 0 }));
+  t.after(() => { delete bridge.applySound; store.delete(viewer.key); });
+  for (const pending of [true, false]) await withTimers(async () => {
+    let release;
+    const calls = [];
+    bridge.applySound = async sound => {
+      calls.push(sound.night);
+      if (calls.length > 1) return true;
+      return new Promise(resolve => { release = () => resolve(false); });
+    };
+    const ui = await open();
+    const choice = value => ui.host.querySelector('[data-native-night="' + value + '"]').click();
+    const status = () => ui.host.querySelector('[data-native-sound] [role="status"]').textContent;
+    ui.host.querySelector("[data-player-more]").click();
+    choice("off");
+    if (pending) choice("auto");
+    release();
+    await flush();
+    if (!pending) {
+      assert.match(status(), /retry/i);
+      choice("auto");
+      await flush();
+    }
+    assert.deepEqual(calls, [false, true]);
+    assert.match(status(), /On.*50%/);
+    await ui.close();
+  });
+});
+
+test("an automatic native transition retries a missing receipt twice and retires with its file", async t => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const viewer = viewerLocal("night-sound");
+  store.set(viewer.key, JSON.stringify({ enabled: true, start: 1320, end: 420, ceiling: 100, codecs: 0 }));
+  t.after(() => { delete bridge.applySound; store.delete(viewer.key); });
+  for (const closeEarly of [true, false]) await withTimers(async ({ fire, pending }) => {
+    const calls = [];
+    bridge.applySound = async sound => { calls.push(sound.night); return false; };
+    const ui = await open();
+    now += 3600_000;
+    fire(60_000);
+    await flush();
+    assert.deepEqual(calls, [true]);
+    assert.equal(pending(500).length, 1);
+    if (closeEarly) await ui.close();
+    fire(500);
+    await flush();
+    fire(1000);
+    await flush();
+    if (!closeEarly) {
+      assert.match(ui.host.querySelector('[data-native-sound] [role="status"]').textContent, /choose again/i);
+      assert.equal(pending(500).length, 0);
+      assert.equal(pending(1000).filter(([,timer]) => !timer.repeat).length, 0);
+      await ui.close();
+    }
+    assert.deepEqual(calls, closeEarly ? [true] : [true, true, true]);
   });
 });

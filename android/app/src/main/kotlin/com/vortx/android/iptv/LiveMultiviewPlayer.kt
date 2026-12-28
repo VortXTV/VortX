@@ -143,6 +143,7 @@ internal class WallDecoder(
     private val wall: MultiviewSession, private val attempt: WallAttempt,
 ) : WallPlayer, Player.Listener {
     private var closed = false
+    private val volumeLimit = com.vortx.android.player.currentSoundRules(context).ceiling / 100f
     private var frame = false
     var aspect by mutableFloatStateOf(16f / 9f)
         private set
@@ -202,7 +203,7 @@ internal class WallDecoder(
     }
 
     override fun audio(enabled: Boolean) {
-        if (!closed) player.volume = if (enabled && wall.permitted(attempt)) 1f else 0f
+        if (!closed) player.volume = if (enabled && wall.permitted(attempt)) volumeLimit else 0f
     }
 
     override fun close() {
