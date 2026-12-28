@@ -8,8 +8,14 @@ out=$(mktemp -d "$build_root/home-layout.XXXXXX")
 trap 'rm -rf "$out"' EXIT
 {
   echo 'import Foundation'
-  echo 'struct CoreMeta: Decodable, Sendable {}'
-  for type in CoreBoardState CoreSearchSelected CoreCatalogPage CoreResourceRequest CoreResourcePath; do
+  echo 'enum CoreMetaItem { enum Credit {'
+  sed -n '/^        static func text(_ raw: String?)/,/^        }/p' app/SourcesShared/CoreModels.swift
+  echo '} }'
+  echo 'extension CoreMeta { init() { self.init(id: "fixture", type: "movie", name: "Test", poster: nil, posterShape: nil, logo: nil, background: nil, description: nil, releaseInfo: nil, links: nil) } }'
+  echo 'enum VortxNativeBootstrapArchive {'
+  sed -n '/^    enum Failure: Error { case malformed, ambiguousCredentialCarrier/p; /^    private static func jsonUTF8View(/,/^    }/p; /^    private static func decodeJSON(/,/^    }/p; /^    static func requireUnambiguousJSON(/,/^    }/p; /^    private struct JSONMemberScanner {/,/^    }/p' app/SourcesShared/VortxNativeBootstrapArchive.swift
+  echo '}'
+  for type in CoreMeta CoreLink CoreBoardState CoreSearchSelected CoreCatalogPage CoreResourceRequest CoreResourcePath; do
     sed -n "/^struct $type:/,/^}$/p" app/SourcesShared/CoreModels.swift
   done
   sed -n '/^enum CoreLoadable</,/^}$/p' app/SourcesShared/CoreModels.swift
@@ -47,7 +53,7 @@ trap 'rm -rf "$out"' EXIT
   echo '}'
 } > "$out/Demand.swift"
 swiftc -swift-version 6 -warnings-as-errors -j 1 "$out/Models.swift" \
-  app/SourcesShared/{HomeCatalogueLayout,HomeCatalogueDemand,HomeCatalogueTransfer,AddonURLGuard,XperienceCollections,ProfileAddonPreferences}.swift \
-  app/Tests/HomeCatalogueTransferTests.swift app/SourcesShared/HomeCatalogLoadPolicy.swift "$out/Demand.swift" \
+  app/SourcesShared/{HomeCatalogueLayout,HomeCatalogueDemand,HomeCatalogueTransfer,HomeGenreCatalogues,HomeGenreResults,AddonURLGuard,XperienceCollections,XperienceAddonBinding,XperienceCatalogClient,ProfileAddonPreferences}.swift \
+  app/Tests/HomeCatalogueTransferTests.swift app/Tests/HomeCatalogueGenreTests.swift app/SourcesShared/HomeCatalogLoadPolicy.swift "$out/Demand.swift" \
   app/Tests/HomeCatalogueLayoutTests.swift -o "$out/check"
 "$out/check"

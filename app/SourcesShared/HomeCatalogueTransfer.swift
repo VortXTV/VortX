@@ -6,11 +6,13 @@ struct BingeCatCatalogue: Equatable, Identifiable, Sendable {
     let id: String
     let title: String
     let instance: Int
+    let type: String
     let browseable: Bool
     let searchable: Bool
 
     static func choices(installed: [CoreDescriptor], disabled: Set<String>, hidden: Set<String>,
-                        layout: HomeCatalogueLayout) -> [Self] {
+                        layout: HomeCatalogueLayout,
+                        searchAllowed: (String, String) -> Bool = { _, _ in true }) -> [Self] {
         guard installed.contains(where: { HomeCatalogueLayout.isBingeCat($0.transportUrl) }) else { return [] }
         let screen = CatalogueExportScreen(installed)
         var choices: [Self] = []
@@ -25,21 +27,26 @@ struct BingeCatCatalogue: Equatable, Identifiable, Sendable {
                 guard !hidden.contains(key), layout.admitsCatalogue(key),
                       catalog.permitsHome || catalog.permitsSearch, addon.manifest.offers(catalog),
                       segment(catalog.type) != nil, segment(catalog.id) != nil else { continue }
+                let searchable = catalog.permitsSearch && searchAllowed(addon.transportUrl, catalog.type)
+                guard catalog.permitsHome || searchable else { continue }
                 let name = catalog.name ?? catalog.id
                 let title = screen?.allowsTitle(name) == true ? name : String(localized: "Catalogue \(number + 1)")
                 let type = screen?.allowsCoordinate(catalog.type) == true ? " · " + catalog.type : ""
                 choices.append(Self(id: id, title: title + type, instance: index + 1,
-                                    browseable: catalog.permitsHome, searchable: catalog.permitsSearch))
+                                    type: catalog.type, browseable: catalog.permitsHome, searchable: searchable))
             }
         }
         return choices.filter { !repeated.contains($0.id) }
     }
 
     func url(installed: [CoreDescriptor], disabled: Set<String>, hidden: Set<String>,
-             layout: HomeCatalogueLayout, query: String?, skip: Int?) -> URL? {
+             layout: HomeCatalogueLayout, query: String?, skip: Int?,
+             searchAllowed: (String, String) -> Bool = { _, _ in true }) -> URL? {
         let query = query?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard Self.choices(installed: installed, disabled: disabled, hidden: hidden, layout: layout).contains(self),
-              installed.indices.contains(instance - 1) else { return nil }
+        guard let current = Self.choices(installed: installed, disabled: disabled, hidden: hidden, layout: layout,
+                                         searchAllowed: searchAllowed).first(where: { $0.id == id && $0.instance == instance }),
+              current.type == type, current.title == title, installed.indices.contains(instance - 1),
+              query == nil ? (browseable && current.browseable) : (searchable && current.searchable) else { return nil }
         let addon = installed[instance - 1]
         guard let catalog = addon.manifest.catalogs.first(where: {
             HomeCatalogueLayout.catalogue(CatalogLayoutKey.make(base: addon.transportUrl, type: $0.type, id: $0.id)) == id
@@ -70,18 +77,117 @@ struct BingeCatCatalogue: Equatable, Identifiable, Sendable {
     }
 }
 
-private extension CoreManifest {
+/// A local projection of a validated preview. The file cannot nominate a transport,
+/// unhide a catalogue, or select a different installation from the browser's binding.
+struct HomeCatalogueImport: Equatable {
+    struct Row: Identifiable, Equatable {
+        let id: String
+        let title: String
+        let genre: HomeCatalogueLayout.Genre?
+    }
+    struct Group: Identifiable, Equatable {
+        let title: String
+        let pinned: Bool
+        let rows: [Row]
+        var id: String { title }
+    }
+    private(set) var groups: [Group] = []
+    private(set) var included = 0
+    private(set) var omitted: Int
+
+    init(document: XperienceCollections.Document, bindings: [String: XperienceAddonBinding.Mapping],
+         layout: HomeCatalogueLayout, eligible: [String], installed: [CoreDescriptor]) {
+        omitted = document.collections.flatMap(\.folders).reduce(0) { $0 + $1.sources.count }
+        guard let screen = CatalogueExportScreen(installed) else { return }
+        let available = Set(eligible)
+        let genres = HomeGenreCatalogues(installed: installed, only: available)
+        typealias Coordinate = HomeCatalogueTransfer.Source
+        var lookup: [Coordinate: (String, XperienceAddonBinding.Mapping)] = [:]
+        var seen = Set<Coordinate>(), repeated = Set<Coordinate>()
+        for addon in installed {
+            guard let manifest = addon.manifest.id, screen.allowsCoordinate(manifest) else { continue }
+            let candidate = try? XperienceAddonBinding.Candidate(manifestID: manifest, transport: addon.transportUrl, catalogs: [])
+            for catalog in addon.manifest.catalogs {
+                let coordinate = Coordinate(addonId: manifest, type: catalog.type, catalogId: catalog.id)
+                guard seen.insert(coordinate).inserted else { repeated.insert(coordinate); continue }
+                let key = CatalogLayoutKey.make(base: addon.transportUrl, type: catalog.type, id: catalog.id)
+                let id = HomeCatalogueLayout.catalogue(key)
+                guard available.contains(id), layout.admitsCatalogue(key), catalog.permitsHome,
+                      addon.manifest.resources != nil, addon.manifest.offers(catalog), let candidate,
+                      screen.allowsCoordinate(catalog.type), screen.allowsCoordinate(catalog.id) else { continue }
+                lookup[coordinate] = (id, candidate.mapping)
+            }
+        }
+        var used = Set<String>(), titles = Set<String>()
+        var remaining = 64 - layout.folders.count
+        for collection in document.collections where screen.allowsTitle(collection.title) {
+            for folder in collection.folders where screen.allowsTitle(folder.title) {
+                let qualified = collection.title + " · " + folder.title
+                let title = collection.title != folder.title && screen.allowsTitle(qualified) ? qualified : folder.title
+                guard !titles.contains(title.lowercased()) else { continue }
+                let existing = layout.folders.first { $0.title.caseInsensitiveCompare(title) == .orderedSame }
+                guard existing.map({ layout.visible($0.id) }) ?? (remaining > 0) else { continue }
+                var rows: [Row] = []
+                for source in folder.sources where source.isAddon {
+                    guard let manifest = source.addonID, let type = source.type, let catalog = source.catalogID else { continue }
+                    let coordinate = Coordinate(addonId: manifest, type: type, catalogId: catalog)
+                    guard !repeated.contains(coordinate), let (id, installedBinding) = lookup[coordinate],
+                          bindings[XperienceAddonBinding.key(for: source)] == installedBinding,
+                          !used.contains(id) else { continue }
+                    let genre: HomeCatalogueLayout.Genre?
+                    if let value = source.genre {
+                        guard let selection = genres.entries[id]?.selection(value) else { continue }
+                        genre = selection
+                    } else { genre = nil }
+                    used.insert(id)
+                    rows.append(.init(id: id, title: "\(manifest) · \(type) · \(catalog)", genre: genre))
+                }
+                guard !rows.isEmpty else { continue }
+                if existing == nil { remaining -= 1 }
+                titles.insert(title.lowercased())
+                let pinned = existing.map { layout.pins[$0.id] == true } ?? collection.pinToTop
+                groups.append(.init(title: title, pinned: pinned, rows: rows))
+                included += rows.count
+                omitted -= rows.count
+            }
+        }
+    }
+
+    func applying(to layout: HomeCatalogueLayout) -> HomeCatalogueLayout? {
+        guard !groups.isEmpty else { return nil }
+        var next = layout
+        for group in groups {
+            let existing = next.folders.first { $0.title.caseInsensitiveCompare(group.title) == .orderedSame }
+            guard let folder = existing?.id ?? next.createFolder(group.title), next.visible(folder) else { return nil }
+            if existing == nil { next.pins[folder] = group.pinned }
+            next.applyFolder(folder, rows: group.rows.map(\.id))
+            for row in group.rows { next.setGenre(row.genre, for: row.id) }
+        }
+        return next
+    }
+}
+
+extension CoreManifest {
+    var searchControlTypes: [String] {
+        ["movie", "series"].filter { type in
+            catalogs.contains { $0.type.lowercased() == type && $0.permitsSearch && offers($0) }
+        }
+    }
+
     func offers(_ catalog: CoreManifestCatalog) -> Bool {
-        guard types?.contains(catalog.type) != false else { return false }
-        return resources?.contains { $0.name == "catalog" && !$0.invalidTypes && ($0.types?.contains(catalog.type) ?? true) } ?? true
+        func matches(_ value: String) -> Bool { value.utf8.elementsEqual(catalog.type.utf8) }
+        guard types?.contains(where: matches) != false else { return false }
+        return resources?.contains {
+            $0.name == "catalog" && !$0.invalidTypes && ($0.types?.contains(where: matches) ?? true)
+        } ?? true
     }
 }
 
 /// A different add-on can reflect a configured path or query value in a public-looking
 /// catalogue ID. Check every candidate against every installation, including disabled ones.
-private struct CatalogueExportScreen {
+struct CatalogueExportScreen: Sendable {
     private let fragments: Set<String>
-    init?(_ installed: [CoreDescriptor]) {
+    init?(_ installed: [CoreDescriptor], local: Bool = false) {
         var values = Set<String>()
         func remember(_ raw: String) -> Bool {
             var decoded = raw
@@ -100,7 +206,8 @@ private struct CatalogueExportScreen {
             let raw = addon.transportUrl
             guard raw.utf8.count <= 8192, !raw.contains("\\"),
                   raw.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
-                  let url = URLComponents(string: raw), url.scheme?.lowercased() == "https",
+                  let url = URLComponents(string: raw),
+                  url.scheme?.lowercased() == "https" || (local && url.scheme?.lowercased() == "http"),
                   url.host?.isEmpty == false, url.user == nil, url.password == nil, url.fragment == nil else { return nil }
             var parts = url.percentEncodedPath.split(separator: "/")
             if parts.last?.lowercased() == "manifest.json" { parts.removeLast() }
@@ -132,7 +239,7 @@ private struct CatalogueExportScreen {
         guard value.range(of: #"\A[a-zA-Z0-9][a-zA-Z0-9._:-]{0,95}\z"#, options: .regularExpression) != nil,
               allows(value) else { return false }
         return value.range(
-            of: #"(?i)token|secret|password|api[-_]?key|bearer|[a-z0-9]{24,}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}"#,
+            of: #"(?i)(?:^|[._:-])(?:auth(?:orization)?|cookie|session|credentials?)(?:[._:-]|$)|token|secret|password|api[-_]?key|bearer|[a-z0-9]{24,}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}"#,
             options: .regularExpression) == nil
     }
 }
@@ -145,6 +252,7 @@ struct HomeCatalogueTransfer: Equatable {
         let addonId: String
         let type: String
         let catalogId: String
+        var genre: String?
     }
     struct Folder: Encodable, Equatable {
         let id: String
@@ -173,15 +281,21 @@ struct HomeCatalogueTransfer: Equatable {
         var candidates: [String: Source] = [:]
         var counts: [Source: Int] = [:]
         var seen = Set<String>(), repeated = Set<String>()
+        let genres = HomeGenreCatalogues(installed: installed, only: Set(layout.genres.keys))
         for addon in installed {
             guard let manifestID = addon.manifest.id, screen.allowsCoordinate(manifestID) else { continue }
+            // Personal installations still count towards ambiguity even when their
+            // public-looking coordinates and labels contain no configuration text.
+            let host = URLComponents(string: addon.transportUrl)?.host?.lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
             for catalog in addon.manifest.catalogs {
                 let key = CatalogLayoutKey.make(base: addon.transportUrl, type: catalog.type, id: catalog.id)
                 let id = HomeCatalogueLayout.catalogue(key)
-                guard seen.insert(id).inserted else { repeated.insert(id); continue }
                 let source = Source(addonId: manifestID, type: catalog.type, catalogId: catalog.id)
                 counts[source, default: 0] += 1
-                guard catalog.permitsHome, addon.manifest.offers(catalog),
+                guard seen.insert(id).inserted else { repeated.insert(id); continue }
+                guard let host, host != "bingecat.com", !host.hasSuffix(".bingecat.com"),
+                      catalog.permitsHome, addon.manifest.offers(catalog),
                       screen.allowsCoordinate(catalog.type), screen.allowsCoordinate(catalog.id) else { continue }
                 candidates[id] = source
             }
@@ -192,7 +306,11 @@ struct HomeCatalogueTransfer: Equatable {
             guard screen.allows(id) else { continue }
             let sources = group.children.compactMap { key -> Source? in
                 guard !repeated.contains(key), let source = candidates[key], counts[source] == 1 else { return nil }
-                return source
+                guard let filter = layout.genres[key] else { return source }
+                guard screen.allowsTitle(filter.value), genres.entries[key]?.url(for: filter) != nil else { return nil }
+                var filtered = source
+                filtered.genre = filter.value
+                return filtered
             }
             guard !sources.isEmpty else { continue }
             let value = Folder(id: id, title: folder.title, sources: sources)

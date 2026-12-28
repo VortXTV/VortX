@@ -57,9 +57,7 @@ struct LiveProgrammePlayback {
               let window = LiveGuidePolicy.SeekWindow(start: range.start.seconds, position: item.currentTime().seconds,
                                                       end: range.end.seconds, date: date,
                                                       recommendedDelay: item.recommendedTimeOffsetFromLive.seconds, now: now),
-              LiveGuidePolicy.channelSteps(in: LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows),
-                                           type: meta.type, id: meta.videoId, stationKey: navigation.steps.current.stationKey,
-                                           includingSingle: true)?.current == navigation.steps.current
+              LiveStationAccess().catalogue?.visible.channelSteps(for: navigation.steps.current) != nil
         else { return nil }
         self.item = item
         mount = Mount(load: load, generation: player.currentItemGeneration, item: ObjectIdentifier(item))

@@ -78,7 +78,7 @@ import SwiftUI
         }
     }
 
-    func save(_ layout: HomeCatalogueLayout, for original: Owner) -> Bool {
+    func save(_ layout: HomeCatalogueLayout, for original: Owner, retainingWindow: Bool = false) -> Bool {
         guard owner == original else { return false }
         var previous = self.layout
         let watchChanged = previous.watching != layout.watching
@@ -89,7 +89,7 @@ import SwiftUI
         // changed while the reader was off. Keep the open folder and Top Shelf intact.
         if watchChanged { watchRevision &+= 1 }
         if previous == layout { return true }
-        position = nil
+        if !retainingWindow { position = nil }
         revision = UUID()
         CoreBridge.shared.refreshHomeCatalogueDemand()
         #if os(tvOS)
@@ -111,6 +111,7 @@ struct HomeCatalogueVisibility: Equatable {
 struct HomeCataloguePresentation {
     let groups: [HomeCatalogueLayout.Group]
     let rows: [String: CoreBoardRow]
+    let genres: [String: HomeCatalogueLayout.Genre]
     let folders: [String: String]
     let customised: Bool
     let demand: HomeCatalogueDemand?
@@ -120,12 +121,13 @@ struct HomeCataloguePresentation {
         var ids: [String] = []
         var rows: [String: CoreBoardRow] = [:]
         self.demand = demand
+        genres = layout.genres
         let customised = demand != nil || layout.customisesCatalogues
         for row in board where !hidden.contains(row.id) {
             let id = HomeCatalogueLayout.catalogue(row.id)
             guard rows[id] == nil else { continue }
             ids.append(id)
-            rows[id] = row
+            if genres[id] == nil { rows[id] = row }
         }
         self.rows = rows
         self.customised = customised
@@ -146,12 +148,35 @@ struct HomeCataloguePresentation {
             return group.id == expanded ? group.children.compactMap { rows[$0] } : []
         }
     }
+
+    #if os(macOS)
+    static func genreRail(_ row: String) -> String { "\u{1F}genre:" + row }
+
+    /// Keep the keyboard in display order without admitting filtered titles to the
+    /// ordinary board or the hero's artwork and metadata lookups.
+    func keyboardRails(expanded: String?, genreIDs: [String: [String]],
+                       boardIDs: (CoreBoardRow) -> [String]) -> [(title: String, ids: [String])] {
+        var rails: [(String, [String])] = []
+        for group in groups {
+            for id in group.id == expanded ? group.children : [group.id] {
+                if genres[id] != nil {
+                    if let ids = genreIDs[id], !ids.isEmpty { rails.append((Self.genreRail(id), ids)) }
+                } else if let row = rows[id] {
+                    let ids = boardIDs(row)
+                    if !ids.isEmpty { rails.append((row.title, ids)) }
+                }
+            }
+        }
+        return rails
+    }
+    #endif
 }
 
 /// Inline disclosure keeps real poster navigation, retry controls, wall layout and scroll position.
 /// The same folder button remains mounted through expansion and receives focus again on Menu.
 struct HomeCatalogueRows<Content: View>: View {
     let presentation: HomeCataloguePresentation
+    let isActive: Bool
     @ViewBuilder let content: (CoreBoardRow) -> Content
     @FocusState private var focused: String?
     @ObservedObject private var store = HomeCatalogueStore.shared
@@ -162,18 +187,18 @@ struct HomeCatalogueRows<Content: View>: View {
         let revision = store.revision
         let window = presentation.demand?.window ?? store.window
         ForEach(presentation.groups) { group in
-            if let row = presentation.rows[group.id] {
-                content(row)
-            } else if let title = presentation.folders[group.id], let original {
+            if let title = presentation.folders[group.id], let original {
                 folder(group, title: title, window: window, original: original, revision: revision)
                 if expanded == group.id {
                     ForEach(group.children, id: \.self) { id in
-                        if let row = presentation.rows[id] { content(row) }
+                        catalogue(id, owner: original, revision: revision)
                     }
                     if let demand = presentation.demand, demand.hasMoreChildren {
                         more(demand, folder: group.id, original: original, revision: revision)
                     }
                 }
+            } else {
+                catalogue(group.id, owner: original, revision: revision)
             }
         }
         #if os(tvOS)
@@ -185,6 +210,15 @@ struct HomeCatalogueRows<Content: View>: View {
             } else if demand.busy && !demand.hasMoreChildren {
                 ProgressView().accessibilityLabel("Loading catalogues")
             }
+        }
+    }
+
+    @ViewBuilder private func catalogue(_ id: String, owner: HomeCatalogueStore.Owner?, revision: UUID) -> some View {
+        if let filter = presentation.genres[id], let owner {
+            HomeGenreView(row: id, filter: filter, owner: owner, revision: revision, isActive: isActive)
+                .id(revision).id(owner.id).id(owner.key)
+        } else if let row = presentation.rows[id] {
+            content(row)
         }
     }
 

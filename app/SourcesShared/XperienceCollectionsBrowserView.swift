@@ -3,6 +3,14 @@ import SwiftUI
 import UniformTypeIdentifiers
 #endif
 
+@MainActor @ViewBuilder private func genreLabel(_ value: String?, screen: CatalogueExportScreen?) -> some View {
+    if let value, HomeCatalogueLayout.Genre.isPlain(value), screen?.allowsTitle(value) == true {
+        Text("Genre · \(value)").font(Theme.Typography.label)
+    } else if value != nil {
+        Text("Genre label hidden").font(Theme.Typography.label)
+    }
+}
+
 private extension View {
     @ViewBuilder func xperienceFocusSection() -> some View {
         #if os(tvOS)
@@ -191,7 +199,8 @@ struct XperienceCollectionsBrowserView: View {
     }
 
     private func previewCard(_ document: XperienceCollections.Document, original: XperiencePresentationIdentity) -> some View {
-        card {
+        let screen = CatalogueExportScreen(CoreBridge.shared.addonsForManagement, local: true)
+        return card {
             Text("Import preview").font(Theme.Typography.cardTitle)
             Text("\(document.collections.count) collections · \(document.collections.flatMap(\.folders).count) folders")
             TextField("Import name", text: Binding(
@@ -221,6 +230,7 @@ struct XperienceCollectionsBrowserView: View {
             ForEach(model.bindingRows) { row in
                 VStack(alignment: .leading, spacing: Theme.Space.sm) {
                     Text(row.title).font(Theme.Typography.label)
+                    genreLabel(row.genre, screen: screen)
                     Text(row.status).foregroundStyle(Theme.Palette.textSecondary)
                     if !row.choices.isEmpty {
                         ScrollView(.horizontal) {
@@ -248,6 +258,7 @@ struct XperienceCollectionsBrowserView: View {
             }
             Text("Instance numbers follow the installed add-on registry order. Configured addresses and private parameters stay hidden. If the instances are unclear, leave that source unavailable.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            HomeCatalogueImportPreview(model: model, original: original)
             Text("Save first checks your VortX account backup and may merge account updates on this device. The import is confirmed after its local save; cloud upload is separate.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             Button {
@@ -391,6 +402,7 @@ private struct XperienceFolderPage: View {
     var body: some View {
         ScrollView {
             if let collection = model.collection(namespace: namespace, id: collectionID) {
+                let screen = CatalogueExportScreen(CoreBridge.shared.addonsForManagement, local: true)
                 VStack(alignment: .leading, spacing: Theme.Space.lg) {
                     Text(folderID.flatMap { id in collection.folders.first { $0.id == id }?.title } ?? "All catalogs").screenTitleStyle()
                     Text("Open a catalog to load its titles. Catalogs follow the exported folder and source order.")
@@ -400,8 +412,11 @@ private struct XperienceFolderPage: View {
                         ForEach(Array(folder.sources.enumerated()), id: \.offset) { index, source in
                             if source.isAddon {
                                 NavigationLink(value: model.route(.catalog(namespace, collectionID, folder.id, index))) {
-                                    Text("\(source.type ?? "") · \(source.catalogID ?? "Catalog")")
-                                        .padding(Theme.Space.md).frame(maxWidth: .infinity, alignment: .leading)
+                                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                                        Text("\(source.type ?? "") · \(source.catalogID ?? "Catalog")")
+                                        genreLabel(source.genre, screen: screen)
+                                    }
+                                    .padding(Theme.Space.md).frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .buttonStyle(RowFocusStyle())
                             } else {

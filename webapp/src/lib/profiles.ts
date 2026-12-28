@@ -367,7 +367,19 @@ function forgetLocalPlayback(id: string): void {
     if (!owns()) return;
     const home = canonicalJSONHashSync([session?.account.id ?? null, id, null], "home-viewer-v1");
     if (!owns()) return;
-    try { localStorage.removeItem("vortx.web.catalog-layout.v1." + home); } catch { /* Playback cleanup can still proceed. */ }
+    // A local secondary has an empty native scope, no binding and is never the owner.
+    // A restored ID must not revive an opt-in or a different viewer's searches.
+    const account = session?.account.id;
+    const binding = canonicalJSONHashSync([account ?? null, id, null], "addon-order-viewer-v1");
+    const search = canonicalJSONHashSync([binding, "", false], "addon-search-viewer-v1");
+    const recent = account
+      ? "vortx.web.account-recent." + canonicalJSONHashSync([account, id, "", null, false], "recent-search-viewer-v1")
+      : "vortx.web.recent.v1." + id;
+    for (const key of ["vortx.web.catalog-layout.v1." + home, "vortx.web.home.v1." + home,
+      "vortx.web.addon-search." + search, recent]) {
+      if (!owns()) return;
+      try { localStorage.removeItem(key); } catch { /* Continue with the remaining keys. */ }
+    }
     // An imported secondary with this ID must opt back into optional title lookups.
     const checks = canonicalJSONHashSync([session?.account.id ?? null, id, null], "source-checks-v1");
     if (!owns()) return;

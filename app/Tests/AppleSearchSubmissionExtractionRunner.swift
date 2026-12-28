@@ -7,7 +7,13 @@ final class SearchCoreSpy {
     private(set) var calls: [String] = []
     private(set) var loadRangeEquivalentCount = 0
 
-    func prepareSearch(_ query: String) { calls.append("prepare:\(query)") }
+    var searchRevision = UUID()
+    @discardableResult
+    func prepareSearch(_ query: String) -> @MainActor () -> Bool {
+        calls.append("prepare:\(query)")
+        let original = searchRevision
+        return { self.searchRevision == original }
+    }
     func suggestSearch(_ query: String) { calls.append("suggest:\(query)") }
     func search(_ query: String) {
         calls.append("search:\(query)")
@@ -19,6 +25,12 @@ final class SearchCoreSpy {
 final class MacSearchBridge {
     static let shared = MacSearchBridge()
     var pending: String?
+}
+
+@MainActor
+enum SearchHistoryStore {
+    static var current = true
+    static func currentQuery(_ pending: String?) -> String? { current ? pending : nil }
 }
 
 @MainActor
@@ -62,7 +74,8 @@ final class ExtractedSearchSurface {
     func submitTouchSearchForTest(_ value: String) { submitTouchSearch(value) }
     func submitMergedSearchForTest(_ value: String) { submitMergedSearch(value) }
 
-    func receiveDedicatedPending(_ pending: String?) {
+    func receiveDedicatedPending(_ pending: String?, current: Bool = true) {
+        SearchHistoryStore.current = current
         /*__DEDICATED_HANDOFF_BODY__*/
     }
 
@@ -70,7 +83,8 @@ final class ExtractedSearchSurface {
         /*__DEDICATED_CHANGE_BODY__*/
     }
 
-    func receiveMergedPending(_ pending: String?) {
+    func receiveMergedPending(_ pending: String?, current: Bool = true) {
+        SearchHistoryStore.current = current
         /*__MERGED_HANDOFF_BODY__*/
     }
 
@@ -283,6 +297,23 @@ enum AppleSearchSubmissionExtractionRunner {
 
     static func main() async {
         let baseline = CommandLine.arguments.contains("--baseline")
+        if !baseline {
+            let dedicated = ExtractedSearchSurface(), merged = ExtractedSearchSurface()
+            dedicated.receiveDedicatedPending("bird", current: false)
+            merged.receiveMergedPending("bird", current: false)
+            require(dedicated.core.searches.isEmpty && merged.core.searches.isEmpty &&
+                    dedicated.query.isEmpty && merged.searchQuery.isEmpty,
+                    "an old Mac handoff cannot fill a new viewer's field or submit a query")
+            dedicated.dedicatedQueryDidChange("bird")
+            merged.mergedQueryDidChange("bird")
+            dedicated.core.searchRevision = UUID()
+            merged.core.searchRevision = UUID()
+            await settleDebounce()
+            require(dedicated.core.searches.isEmpty && merged.core.searches.isEmpty,
+                    "retired account or search setting must not dispatch a pending query")
+            require(!dedicated.searchDebouncePending && !merged.searchDebouncePending, "retirement leaves no spinner")
+            print("GREEN retired Search and merged Discover queries send nothing")
+        }
         await runDedicatedTests(baseline: baseline)
         await runMergedTests(baseline: baseline)
         await runPresentationTests(baseline: baseline)

@@ -7,6 +7,12 @@ import SwiftUI
 extension Theme.Palette { static let hairline = Color.gray }
 
 struct CoreDescriptor {
+    struct Manifest {
+        struct Catalog { let type: String; let id: String }
+        let name: String
+        let catalogs: [Catalog]
+    }
+    let manifest: Manifest
     let transportUrl: String
     var providesMeta: Bool { true }
 }
@@ -41,6 +47,7 @@ extension CoreMeta { var focusedHero: FocusedHero { FocusedHero() } }
 extension FocusedItemModel {
     func focus(_ hero: FocusedHero) {}
     func seedIfEmpty(_ hero: FocusedHero?) {}
+    func resetFocus() {}
     static func configureMetaSources(transportUrls: [String]) {}
 }
 

@@ -22,21 +22,25 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
     private let lock = NSLock()
     private var responses: [Response] = []
     private var requests: [VortxResourceRequest] = []
+    private var sent: [String] = []
+    var leaves: [String] { lock.withLock { sent } }
     private var held: Token?
-    private var didFinishHeld = false
+    private var finishedHeld = 0
     let release = DispatchSemaphore(value: 0)
     func queue(_ response: Response) { lock.withLock { responses.append(response) } }
     var requestCount: Int { lock.withLock { requests.count } }
     var lastRequest: VortxResourceRequest? { lock.withLock { requests.last } }
     var heldStarted: Bool { lock.withLock { held != nil } }
     var heldCancelled: Bool { lock.withLock { held?.cancelled == true } }
-    var heldFinished: Bool { lock.withLock { didFinishHeld } }
+    var heldFinished: Bool { heldFinishedCount != 0 }
+    var heldFinishedCount: Int { lock.withLock { finishedHeld } }
     func makeCancellation() throws -> any VortxResourceCancellation { Token() }
     func load(_ requestJSON: String, cancellation: any VortxResourceCancellation) throws -> String {
         let input = try JSONDecoder().decode(VortxJSON.self, from: Data(requestJSON.utf8))
         let request = try input["request"]!.decode(VortxResourceRequest.self)
         let response: Response = lock.withLock {
             requests.append(request)
+            sent.append((input["addons"]!.array![0]["id"]!.stringValue ?? "") + "/" + request.type)
             precondition(!responses.isEmpty, "Unexpected provider request")
             return responses.removeFirst()
         }
@@ -46,7 +50,7 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
         case .heldFailure:
             lock.withLock { held = cancellation as? Token }
             precondition(release.wait(timeout: .now() + 10) == .success)
-            lock.withLock { didFinishHeld = true }
+            lock.withLock { finishedHeld += 1 }
             throw VortxNativeError.unavailable // Deliberately ignores cancellation.
         case .failed:
             group = .object(["addonId": input["addons"]!.array![0]["id"]!, "status": .string("error"),
@@ -88,8 +92,9 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
             "id": .string(id), "type": .string("movie"), "name": .string(id), "extra": .array([
                 .object(["name": .string("genre"), "options": .array([.string("Drama")])]), .object(["name": .string("skip")]),
                 .object(["name": .string("search")])])]) })]))]
-    private static func make(_ transport: DiscoverRecoveryTransport, registry: [VortxResourceAddon] = registry) async throws -> VortxNativeCoreFacade {
-        let session = try VortxNativeSession(scope: .init(account: "discover-fixture", ownerProfileID: "owner"), ownerName: "Owner",
+    private static func make(_ transport: DiscoverRecoveryTransport, registry: [VortxResourceAddon] = registry,
+                             account: String = "discover-fixture", viewer: String = "owner") async throws -> VortxNativeCoreFacade {
+        let session = try VortxNativeSession(scope: .init(account: account, ownerProfileID: viewer), ownerName: "Owner",
             abi: SessionABI(), store: SessionStore(), transport: transport, allowNewAccount: true)
         return try await VortxNativeCoreFacade.create(session: session, registry: registry, changed: { _ in })
     }
@@ -104,7 +109,175 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
     private static func snapshot(_ facade: VortxNativeCoreFacade) throws -> CoreDiscover {
         try JSONDecoder().decode(CoreDiscover.self, from: facade.stateData("discover")!)
     }
+    /// Two instances of the same add-on, two media types, and an explicit-only catalogue.
+    /// Check the actual transport inputs, not just the rows that survived presentation.
+    private static func searchControls() async throws {
+        func provider(_ name: String, _ transport: String) -> VortxResourceAddon {
+            .init(id: name, transportUrl: transport, manifest: .object([
+                "id": .string("shared-id"), "name": .string("Shared"),
+                "catalogs": .array(["movie", "series"].map { type in .object([
+                    "id": .string("top"), "type": .string(type),
+                    "extraSupported": .array([.string("search"), .string("skip")])
+                ]) })
+            ]))
+        }
+        let first = provider("first", "https://fixture.invalid/A/manifest.json")
+        let second = provider("second", "https://fixture.invalid/a/manifest.json")
+        let explicit = provider("explicit", "https://bingecat.com/stremio/fixture/manifest.json")
+        let transport = DiscoverRecoveryTransport()
+        let account = "search-fixture-" + UUID().uuidString
+        let facade = try await make(transport, registry: [first, second, explicit], account: account)
+        let search = Data(#"{"action":"Load","args":{"model":"CatalogsWithExtra","args":{"extra":[["search","bird"]]}}}"#.utf8)
+        let all = Data(#"{"action":"CatalogsWithExtra","args":{"action":"LoadRange","args":{"start":0,"end":30}}}"#.utf8)
+        let slot = "vortx.local.addonSearch.v1." + SHA256.hash(data: Data((account + "\0owner\0" + first.transportUrl).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        defer { UserDefaults.standard.removeObject(forKey: slot) }
+        guard let original = facade.installedSearchChoice(for: first.transportUrl),
+              let explicitChoice = facade.installedSearchChoice(for: explicit.transportUrl) else {
+            preconditionFailure("Missing installed choices")
+        }
+        check(explicitChoice.explicitOnly && explicitChoice.allows("series") && original.allows("movie") &&
+              original.allows("series") && facade.installedSearchChoice(for: "https://unknown.invalid") == nil,
+              "default permissions only exist for active installations")
+        check(facade.setInstalledSearch(false, type: "movie", for: first.transportUrl, replacing: original)
+              && !facade.setInstalledSearch(true, type: "movie", for: first.transportUrl, replacing: original),
+              "only the presented revision can edit the setting")
+        check(UserDefaults.standard.stringArray(forKey: slot) == ["movie"] && transport.requestCount == 0,
+              "only the exclusion is written under the opaque scoped key, without a query")
+        for _ in 0..<3 { transport.queue(.titles([("hidden", "movie"), ("allowed", "series")])) }
+        check(facade.dispatch(data: search, field: "search") && facade.dispatch(data: all, field: "search"),
+              "installed Search controls accept the original query")
+        await facade.settled()
+        check(transport.leaves.sorted() == ["first/series", "second/movie", "second/series"],
+              "only enabled installation and type pairs reach transport, excluding explicit-only sources")
+        let plan = try JSONDecoder().decode(VortxJSON.self, from: facade.stateData("search")!)
+        check(plan["catalogs"]?.array?.compactMap { $0.array?.first?["request"]?["base"] } ==
+              [first, second, second].map { .string($0.transportUrl) }, "filtering preserves installed ranking")
+        let firstContent = plan["catalogs"]?.array?.first?.array?.first?["content"]
+        check(firstContent?["content"]?.array?.compactMap { $0["id"] } == [.string("allowed")] &&
+              firstContent?["sourceCount"]?.projectedUInt64 == 2, "mixed replies exclude blocked types but preserve raw cursor counts")
+        let page = facade.searchPageOptions(query: "bird", through: 30).first!
+        transport.queue(.failed)
+        check(facade.dispatchCatalogPage(field: "search", index: page.index, expectedGeneration: page.generation) ==
+              .started(itemCount: 1, pageCount: 1), "allowed source can page by the original cursor")
+        await facade.settled()
+        let retry = facade.searchPageOptions(query: "bird", through: 30).first!
+        check(retry.retry && transport.leaves.last == "first/series" && transport.lastRequest?.extra.last == ["skip", "2"],
+              "the original selection owns a retry at the unfiltered offset")
+        let option = facade.installedSearchChoice(for: first.transportUrl)!
+        check(facade.setInstalledSearch(false, type: "series", for: first.transportUrl, replacing: option),
+              "second type can be withdrawn independently")
+        check(facade.dispatchCatalogPage(field: "search", index: retry.index, expectedGeneration: retry.generation) == .rejected &&
+              !facade.dispatch(data: all, field: "search") && transport.requestCount == 4 &&
+              facade.searchPageOptions(query: "bird", through: 30).isEmpty, "withdrawal retires paging, retry and delayed ranges")
+        let cleared = try JSONDecoder().decode(VortxJSON.self, from: facade.stateData("search")!)
+        check(cleared["catalogs"] == .array([]) && cleared["selected"] == .null, "cached results and query retired together")
+        let after = facade.installedSearchChoice(for: first.transportUrl)!
+        check(!after.allows("movie") && !after.allows("series"), "both exclusions survive the second write")
+        let home = Data(#"{"action":"Load","args":{"model":"CatalogsWithExtra","args":{"extra":[]}}}"#.utf8)
+        check(facade.dispatch(data: home, field: "board"), "Home still plans the installed catalogues")
+        let homePlan = try JSONDecoder().decode(VortxJSON.self, from: facade.stateData("board")!)
+        check(homePlan["catalogs"]?.array?.count == 6 && !facade.dispatch(data: search, field: "board"),
+              "Home is unaffected and cannot route a query through its unfiltered range")
+        try await facade.rebindRegistry([second], expected: facade.registryBinding!)
+        check(facade.installedSearchChoice(for: first.transportUrl) == nil &&
+              !facade.setInstalledSearch(true, type: "movie", for: first.transportUrl, replacing: after),
+              "a removed installation loses permission and editor authority")
+        try await facade.rebindRegistry([first, second], expected: facade.registryBinding!)
+        check(!facade.setInstalledSearch(true, type: "movie", for: first.transportUrl, replacing: after),
+              "reinstall cannot revive the stale editor")
+        await facade.shutdown()
+
+        let restored = try await make(DiscoverRecoveryTransport(), registry: [first], account: account)
+        let saved = restored.installedSearchChoice(for: first.transportUrl)!
+        check(!saved.allows("movie") && !saved.allows("series"), "exact installation choices persist across reopen")
+        check(restored.setInstalledSearch(true, type: "series", for: first.transportUrl, replacing: saved) &&
+              restored.installedSearchChoice(for: first.transportUrl)?.allows("movie") == false,
+              "restoring Series does not clear the Movies exclusion")
+        await restored.shutdown()
+        for (namespace, profile) in [(account, "different-viewer"), (account + "-other", "owner")] {
+            let isolated = try await make(DiscoverRecoveryTransport(), registry: [first], account: namespace, viewer: profile)
+            check(isolated.installedSearchChoice(for: first.transportUrl)?.allows("movie") == true,
+                  "other accounts and viewers do not inherit these exclusions")
+            await isolated.shutdown()
+        }
+        UserDefaults.standard.set("invalid", forKey: slot)
+        let malformed = try await make(DiscoverRecoveryTransport(), registry: [first], account: account)
+        let closed = malformed.installedSearchChoice(for: first.transportUrl)!
+        check(!closed.allows("movie") && !closed.allows("series"), "malformed local restrictions fail closed")
+        await malformed.shutdown()
+        UserDefaults.standard.removeObject(forKey: slot)
+
+        func restricted(_ id: String, _ rules: [String: VortxJSON]) -> VortxResourceAddon {
+            guard case .object(var manifest) = first.manifest else { preconditionFailure() }
+            manifest.merge(rules) { _, new in new }
+            return .init(id: id, transportUrl: "https://fixture.invalid/\(id)/manifest.json", manifest: .object(manifest))
+        }
+        let scoped = restricted("scoped", ["resources": .array([.object([
+            "name": .string("catalog"), "types": .array([.string("series")])])])])
+        let limited = restricted("limited", ["types": .array([.string("movie")]), "resources": .array([.string("catalog")])])
+        let streams = restricted("streams", ["resources": .array([.string("stream")])])
+        let bad = restricted("malformed", ["catalogs": .array([.object([
+            "id": .string("top"), "type": .string("movie"),
+            "extra": .array([.object(["name": .string("search"), "options": .integer(7)])])
+        ])])])
+        let proposals = DiscoverRecoveryTransport()
+        for _ in 0..<7 { proposals.queue(.empty) }
+        let scopedFacade = try await make(proposals, registry: [scoped, limited, streams, bad], account: account)
+        check(scopedFacade.dispatch(data: search, field: "search") && scopedFacade.dispatch(data: all, field: "search"),
+              "capability-constrained search dispatched")
+        await scopedFacade.settled()
+        check(proposals.leaves.sorted() == ["limited/movie", "scoped/series"],
+              "manifest resources, media types and malformed extras cannot bypass displayed Search controls")
+        await scopedFacade.shutdown()
+
+        let hidden = provider("hidden", "https://FIXTURE.invalid/A/manifest.json")
+        let inherited = Set(ProfileAddonPreferencesPolicy.disabled(override: nil, inherited: [first.transportUrl]))
+        let visibility = DiscoverRecoveryTransport()
+        for _ in 0..<4 { visibility.queue(.empty) }
+        let visible = try await make(visibility, registry: [hidden, second], account: account)
+        check(visible.dispatchSearch(data: search, registry: visible.registryBinding!, hidden: inherited) { true }
+              && visible.dispatch(data: all, field: "search"), "effective visibility captured at submission")
+        await visible.settled()
+        check(inherited.count == 1 && visibility.leaves.sorted() == ["second/movie", "second/series"],
+              "inherited hidden source cannot receive a search under a case-variant host")
+        let withheld = Set([first.transportUrl, second.transportUrl])
+        check(visible.dispatchSearch(data: search, registry: visible.registryBinding!, hidden: withheld) { true }
+              && visible.dispatch(data: all, field: "search"), "a fully hidden installation list settles")
+        await visible.settled()
+        let empty = try JSONDecoder().decode(VortxJSON.self, from: visible.stateData("search")!)
+        check(empty["catalogs"] == .array([]) && visibility.requestCount == 2, "no new transport when all are hidden")
+        let viewer = DiscoverRecoveryTransport.Token()
+        check(visible.dispatchSearch(data: search, registry: visible.registryBinding!, hidden: []) { !viewer.cancelled },
+              "an eligible viewer can plan a new search")
+        viewer.cancel()
+        _ = visible.dispatch(data: all, field: "search")
+        await visible.settled()
+        check(visibility.requestCount == 2, "revoked visibility prevents delayed range requests")
+        await visible.shutdown()
+
+        let stalled = DiscoverRecoveryTransport()
+        let extra = provider("third", "https://fixture.invalid/other/manifest.json")
+        let deferred = try await make(stalled, registry: [first, second, extra], account: account)
+        let originalDeferred = deferred.installedSearchChoice(for: first.transportUrl)!
+        for _ in 0..<4 { stalled.queue(.heldFailure) }
+        for _ in 0..<2 { stalled.queue(.empty) }
+        check(deferred.dispatch(data: search, field: "search") && deferred.dispatch(data: all, field: "search"),
+              "four held workers leave two deferred requests")
+        try await eventually { stalled.requestCount == 4 && stalled.heldStarted }
+        check(deferred.setInstalledSearch(false, type: "movie", for: first.transportUrl, replacing: originalDeferred),
+              "a settings change cancels the in-flight selection")
+        try await eventually { stalled.heldCancelled }
+        for _ in 0..<4 { stalled.release.signal() }
+        try await eventually { stalled.heldFinishedCount == 4 }
+        await deferred.settled()
+        let retired = try JSONDecoder().decode(VortxJSON.self, from: deferred.stateData("search")!)
+        check(stalled.requestCount == 4 && retired["catalogs"] == .array([]),
+              "late results and queued legs stay retired even if transport ignores cancellation")
+        await deferred.shutdown()
+    }
     static func main() async throws {
+        try await searchControls()
         let transport = DiscoverRecoveryTransport(), facade = try await make(transport)
         let genre = request(extra: [["genre", "Drama"]])
         transport.queue(.throwing)

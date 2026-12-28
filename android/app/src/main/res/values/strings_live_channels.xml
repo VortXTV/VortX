@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_manage_channels">Manage channels</string>
+    <string name="live_all_hidden">All channels are hidden. Open Manage channels to show them again.</string>
+    <string name="live_layout_groups">Back to groups</string>
+    <string name="live_layout_cancel">Cancel</string>
+    <string name="live_layout_save">Save</string>
+    <string name="live_layout_reset">Reset</string>
+    <string name="live_layout_error">Changes could not be saved. Reopen Manage channels and try again.</string>
+    <string name="live_layout_choose">Choose a playlist</string>
+    <string name="live_layout_source">Playlist %1$d · %2$s</string>
+    <string name="live_layout_description">Changes apply to this playlist and profile on this device. Reset restores the original order and shows all groups and channels when you save.</string>
+    <string name="live_layout_every_group">Hiding a channel hides it in every group in this playlist. Moving it changes only this group.</string>
+    <string name="live_layout_new_on">Hide new groups · On</string>
+    <string name="live_layout_new_off">Hide new groups · Off</string>
+    <string name="live_layout_find_group">Find a group</string>
+    <string name="live_layout_find_channel">Find a channel</string>
+    <string name="live_layout_empty">No matching entries</string>
+    <string name="live_layout_hidden">Hidden</string>
+    <string name="live_layout_group_hidden">Group hidden</string>
+    <string name="live_layout_visible">Visible</string>
+    <string name="live_layout_show">Show</string>
+    <string name="live_layout_hide">Hide</string>
+    <string name="live_layout_toggle">%1$s %2$s</string>
+    <string name="live_layout_channels">Channels (%1$d)</string>
+    <string name="live_layout_in_group">Channels in %1$s</string>
+    <string name="live_layout_up">Move %1$s up</string>
+    <string name="live_layout_down">Move %1$s down</string>
+</resources>

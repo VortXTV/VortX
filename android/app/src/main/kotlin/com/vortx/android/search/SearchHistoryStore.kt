@@ -2,6 +2,7 @@ package com.vortx.android.search
 
 import android.content.Context
 import com.vortx.android.VortXApplication
+import com.vortx.android.engine.VortxNativeSession
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.profile.AdmittedPickerRoster
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 
 /** Account generation and revocation fence live work. Only durable account and profile IDs key recents. */
@@ -26,6 +28,7 @@ internal data class SearchViewer(
     val kids: Boolean = false,
     val disabled: List<String>? = null,
     val hidden: List<String>? = null,
+    val searchRevision: Any? = null,
 ) {
     fun key(): String {
         val fields = JSONArray(listOf(account?.id, profile)).toString()
@@ -60,11 +63,16 @@ class SearchHistoryStore internal constructor(
             roster.profiles.none { it == profile } || !admitted(roster) ||
             rosters.value !== roster || !PlaybackOwnerEpoch.isCurrent(epoch)) return null
         return SearchViewer(profile.id, roster.account, epoch, profile.isKids,
-            profile.disabledAddons, profile.discovery?.hiddenCatalogs)
+            profile.disabledAddons, profile.discovery?.hiddenCatalogs,
+            (roster.mount as? VortxNativeSession)?.searchChanges?.value)
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     internal val viewers = if (profiles != null && rosters != null && localBucket == null) {
-        combine(profiles, rosters, mountChanges) { _, _, _ -> viewer() }.distinctUntilChanged()
+        val revisions = rosters.flatMapLatest { roster ->
+            (roster?.mount as? VortxNativeSession)?.searchChanges?.map { Unit } ?: flowOf(Unit)
+        }
+        combine(profiles, revisions, mountChanges) { _, _, _ -> viewer() }.distinctUntilChanged()
     } else flowOf(viewer())
 
     /** Called after the repository has acquired the actual native session on its IO dispatcher. */

@@ -30,7 +30,8 @@ Object.assign(window, { matchMedia: () => ({ matches: false }), setInterval: (fn
 const look = { accentID: "vortx", background: "warm", textScale: 1, audioLang: "", subtitleLang: "", subtitlesMode: "always" };
 values.set("vortx.web.profiles.v1", JSON.stringify([{ id: "owner", name: "Owner", avatar: "🦊", look }, { id: "viewer", name: "Viewer", avatar: "🐼", look }]));
 const store = await import("./store.ts");
-const { setActiveProfile } = await import("./profiles.ts");
+const { setActiveProfile, setNativeProfiles } = await import("./profiles.ts");
+const { startSessionAuthority, clearSession } = await import("./vault.ts");
 const { loadBoard, mountFeatured, disposeFeatured } = await import("../views/board.ts");
 const { renderDiscoverShell, loadDiscover } = await import("../views/discover.ts");
 const media = (name) => ({ id: "tt1", type: "movie", name, poster: "https://img.test/poster.jpg" });
@@ -39,7 +40,16 @@ values.set("vortx.web.addons.v1", JSON.stringify([addon.transportUrl]));
 const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
 const native = (scope, binding = "slot", restricted = false) => ({ scope, profiles: [{ id: "owner", binding, pending: false, locked: restricted, kids: false }] });
 
-test("recent searches retain the legacy owner key and isolate overlay, native account and binding scopes", () => {
+test("recent searches retain the legacy owner key and isolate overlay, native account and binding scopes", async () => {
+  const sessionKey = "vortx.session.v1";
+  startSessionAuthority();
+  const project = view => {
+    const id = view.scope.slice("account.".length);
+    values.set(sessionKey, JSON.stringify({ account: { id }, token: "test-" + id, dataKey: btoa("x".repeat(32)) }));
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: sessionKey }));
+    setNativeProfiles(view.scope, view.profiles.map(row => ({ ...row, look, name: "Owner", restricted: row.locked })));
+    store.setNativeAccountProjection(view);
+  };
   values.set("vortx.web.recent.v1", JSON.stringify(["legacy owner"]));
   assert.deepEqual(store.recentSearches(), ["legacy owner"]);
   setActiveProfile("viewer");
@@ -47,14 +57,24 @@ test("recent searches retain the legacy owner key and isolate overlay, native ac
   store.addRecentSearch("viewer query");
   setActiveProfile("owner");
   assert.deepEqual(store.recentSearches(), ["legacy owner"]);
-  store.setNativeAccountProjection(native("account.a")); store.addRecentSearch("account a");
-  store.setNativeAccountProjection(native("account.b")); assert.deepEqual(store.recentSearches(), []); store.addRecentSearch("account b");
-  store.setNativeAccountProjection(native("account.a")); assert.deepEqual(store.recentSearches(), ["account a"]);
-  store.setNativeAccountProjection(native("account.a", "other")); assert.deepEqual(store.recentSearches(), []);
-  store.setNativeAccountProjection(native("account.a", "slot", true)); const before = JSON.stringify([...values]);
+  store.setNativeAccountProjection(native("account.a"));
+  store.addRecentSearch("unverified projection");
+  assert.deepEqual(store.recentSearches(), [], "a projection by itself does not verify account ownership");
+  project(native("account.a"));
+  assert.deepEqual(store.recentSearches(), []);
+  store.addRecentSearch("account a");
+  project(native("account.b")); assert.deepEqual(store.recentSearches(), []); store.addRecentSearch("account b");
+  project(native("account.a")); assert.deepEqual(store.recentSearches(), ["account a"]);
+  project(native("account.a", "other")); assert.deepEqual(store.recentSearches(), []);
+  project(native("account.a", "slot", true)); const before = JSON.stringify([...values]);
   assert.deepEqual(store.recentSearches(), []); store.addRecentSearch("restricted"); assert.equal(JSON.stringify([...values]), before);
   store.blockNativeAccountProjection("account.a"); assert.deepEqual(store.recentSearches(), []); store.addRecentSearch("blocked"); assert.equal(JSON.stringify([...values]), before);
-  store.setNativeAccountProjection(null); assert.deepEqual(store.recentSearches(), ["legacy owner"]);
+  store.setNativeAccountProjection(null);
+  setNativeProfiles("", null);
+  assert.deepEqual(store.recentSearches(), [], "the signed-in local viewer cannot read guest history");
+  await clearSession();
+  values.delete(sessionKey);
+  assert.deepEqual(store.recentSearches(), ["legacy owner"]);
 });
 
 test("a disposed board cannot paint a replacement board or seed its hero", async () => {

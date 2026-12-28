@@ -5,6 +5,7 @@ import com.vortx.android.xperience.XperienceCollections
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -52,6 +53,51 @@ class NativeCatalogRepositoryXperienceProjectionTest {
         val raw = """[{"id":"collection","title":"Collection","folders":[{"id":"folder","title":"Folder","sources":[{"provider":"addon","addonId":"org.example.catalogs","type":"movie","catalogId":"popular","url":"https://untrusted.example/manifest.json"$extra}]}]}]"""
         return XperienceCollections.parse(raw.toByteArray(Charsets.UTF_8))
             .collections.single().folders.single().sources.single()
+    }
+
+    @Test fun genreOptionsAreExactAtPreviewAndDispatchEvenWhenRequired() {
+        val repository = NativeCatalogRepository(sessionProvider = { error("no IO for preview") })
+        fun resolve(genre: String?, options: Any, allowed: Boolean = true): XperienceAddonBinding.Resolution {
+            val extra = JSONObject().put("name", "genre").put("options", options).put("isRequired", true)
+            val catalog = JSONObject().put("type", "movie").put("id", "popular").put("extra", JSONArray().put(extra))
+            val raw = descriptorWithCatalog(firstURL, catalog)
+            raw.getJSONObject("manifest").put("resources", JSONArray().put(if (allowed) "catalog" else "stream"))
+            val snapshot = repository.xperienceCandidatesFromDescriptorSnapshot(read(), listOf(raw))
+            return snapshot.resolve(source(genre))
+        }
+        val values = JSONArray().put("Drama").put("None")
+        assertTrue(resolve("None", values) is XperienceAddonBinding.Resolution.Resolved)
+        assertEquals(XperienceAddonBinding.Resolution.UnsupportedGenreConfiguration, resolve(null, values))
+        assertEquals(XperienceAddonBinding.Resolution.UnsupportedGenreConfiguration, resolve("none", values))
+        assertFalse(resolve("Drama", "Drama") is XperienceAddonBinding.Resolution.Resolved)
+        assertFalse(resolve("Drama", values, allowed = false) is XperienceAddonBinding.Resolution.Resolved)
+    }
+
+    @Test fun malformedGenreChoicesDoNotBlockAnUnrelatedBoundCatalogue() {
+        val repository = NativeCatalogRepository(sessionProvider = { error("no IO for preview") })
+        val raw = descriptor(firstURL)
+        val other = JSONObject().put("type", "movie").put("id", "other").put("extra", JSONArray().put(
+            JSONObject().put("name", "genre").put("options", JSONArray().put(17))))
+        raw.getJSONObject("manifest").getJSONArray("catalogs").put(other)
+        val snapshot = repository.xperienceCandidatesFromDescriptorSnapshot(read(), listOf(raw))
+        assertTrue(snapshot.resolve(source()) is XperienceAddonBinding.Resolution.Resolved)
+    }
+
+    @Test fun genreChoicesDoNotLeakBetweenSameNamedConfiguredInstallations() {
+        val repository = NativeCatalogRepository(sessionProvider = { error("no IO for preview") })
+        fun configured(url: String, value: String) = descriptor(url).apply {
+            val manifest = getJSONObject("manifest").put("resources", JSONArray().put("catalog"))
+            manifest.getJSONArray("catalogs").getJSONObject(0).getJSONArray("extra").getJSONObject(0)
+                .put("options", JSONArray().put(value))
+        }
+        val snapshot = repository.xperienceCandidatesFromDescriptorSnapshot(read(),
+            listOf(configured(firstURL, "Drama"), configured(secondURL, "Comedy")))
+        val first = snapshot.candidates.single { it.canonicalTransport == firstURL }
+        val second = snapshot.candidates.single { it.canonicalTransport == secondURL }
+        assertEquals(XperienceAddonBinding.Resolution.Resolved(first), snapshot.resolve(source("Drama"), first.mapping))
+        assertEquals(XperienceAddonBinding.Resolution.UnsupportedGenreConfiguration, snapshot.resolve(source("Drama"), second.mapping))
+        assertEquals(XperienceAddonBinding.Resolution.Resolved(second), snapshot.resolve(source("Comedy"), second.mapping))
+        assertTrue(snapshot.resolve(source("Drama")) is XperienceAddonBinding.Resolution.Ambiguous)
     }
 
     @Test fun sameNameInstancesAreAmbiguousThenExactTransportMappingResolves() {

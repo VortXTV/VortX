@@ -245,16 +245,23 @@ object LiveGuidePolicy {
         listingBase(catalog)?.takeIf { it.endsWith("/manifest.json") && '?' !in it && '#' !in it }
 
     /** Unique channels from the live catalog rows (id `<add-on manifest URL>|<type>|<catalog>`), in row order. */
-    fun channels(catalogs: List<Catalog>): List<LiveGuideChannel> {
+    fun channels(catalogs: List<Catalog>): List<LiveGuideChannel> = channels(catalogs) { _, _ -> true }
+
+    /** Hidden memberships cannot classify visible stations. Always retain full provider and schedule evidence. */
+    internal fun channels(
+        catalogs: List<Catalog>, visibleGroup: (String, String) -> Boolean,
+    ): List<LiveGuideChannel> {
         val listed = linkedMapOf<Triple<String, String, String>, LiveGuideChannel>()
         for (catalog in catalogs) {
             val base = listingBase(catalog).orEmpty()
-            val events = GuideBrowse.category(catalog.type.orEmpty()) || GuideBrowse.category(catalog.title)
-            val news = GuideBrowse.bulletin.containsMatchIn(catalog.title)
+            val visible = visibleGroup(base, catalog.id)
+            val events = visible && (GuideBrowse.category(catalog.type.orEmpty()) || GuideBrowse.category(catalog.title))
+            val news = visible && GuideBrowse.bulletin.containsMatchIn(catalog.title)
             for (item in catalog.items) {
                 val key = Triple(base, item.type.id, item.id)
                 val prior = listed[key]
                 val eventChannel = when {
+                    !visible -> prior?.eventChannel
                     prior?.eventChannel == false || news || item.genres.any(GuideBrowse.bulletin::containsMatchIn) -> false
                     prior?.eventChannel == true || events || item.genres.any(GuideBrowse::category) -> true
                     else -> null

@@ -168,9 +168,11 @@ object DownloadStore {
     /** Ordinary legacy rows may lack a final length. A server original always needs an exact size. */
     internal fun matchesCompletedMedia(record: DownloadRecord, media: File): Boolean {
         if (!media.isFile) return false
-        val length = media.length()
-        return length > 0 && (length == record.bytesTotal || record.serverOriginal == null && record.bytesTotal <= 0)
+        return matchesCompletedLength(record, media.length())
     }
+
+    private fun matchesCompletedLength(record: DownloadRecord, length: Long) =
+        length > 0 && (length == record.bytesTotal || record.serverOriginal == null && record.bytesTotal <= 0)
 
     internal fun serverPartialSize(row: DownloadRecord): Long? = hydrationGate.withLock {
         val files = managedFilesFor(row) ?: return@withLock null
@@ -676,11 +678,37 @@ object DownloadStore {
         }
     }
 
+    /** One non-recursive directory inventory for the whole screen. Never open a media file to infer
+     * duration. This is display evidence only. Play still validates the exact indexed copy anew. */
+    internal fun readyInventory(snapshot: List<DownloadRecord>, directory: File): List<DownloadRecord> {
+        val sizes = hashMapOf<String, Long>()
+        val links = hashSetOf<String>()
+        java.nio.file.Files.find(directory.toPath(), 1, { path, attributes ->
+            val name = path.fileName.toString()
+            if (attributes.isSymbolicLink) links += name
+            if (attributes.isRegularFile) sizes[name] = attributes.size()
+            false
+        }).use { it.count() }
+        return snapshot.filter { row ->
+            val name = row.localFilename
+            row.state == DownloadState.COMPLETED && hasManagedCanonicalIdentity(row) &&
+                "$name.part" !in links && "$name$RECLAIM_TOMBSTONE_SUFFIX" !in links &&
+                matchesCompletedLength(row, sizes[name] ?: 0L)
+        }
+    }
+
     /** Validate local copies before grouping, so a series folder never pulls active siblings into Ready. */
     internal fun readyDownloads(
         snapshot: List<DownloadRecord>,
-        available: (DownloadRecord) -> Boolean = { completedPlaybackFile(it) != null },
-    ): List<DownloadGroup> = groupedDownloads(snapshot.filter { it.state == DownloadState.COMPLETED && available(it) })
+        available: ((DownloadRecord) -> Boolean)? = null,
+    ): List<DownloadGroup> {
+        if (available != null) return groupedDownloads(snapshot.filter { it.state == DownloadState.COMPLETED && available(it) })
+        if (snapshot.isEmpty()) return emptyList()
+        val files = readyInventory(snapshot, downloadsDirectory())
+        val indexed = _records.value.associateBy { it.id }
+        val viewer = if (files.any(ServerDownloads::scoped)) ServerDownloads.viewer() else null
+        return groupedDownloads(files.filter { indexed[it.id] == it && ServerDownloads.visible(it, viewer) })
+    }
 
     /**
      * Grouping key: a series collects ALL its episodes under the series id ([DownloadRecord.contentId]), so every

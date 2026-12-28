@@ -202,6 +202,36 @@ require(removal.contains("HomeCatalogueStore.shared.purge(account: binding.crede
         projected.contains("if cached?.key == key"), "acknowledged removal purges only the deleted profile's local layout and cache")
 let dedicated = source("app/SourcesShared/HomeBingeCatView.swift")
 let transfer = source("app/SourcesShared/HomeCatalogueExportView.swift")
+let filtered = source("app/SourcesShared/HomeGenreView.swift")
+let results = source("app/SourcesShared/HomeGenreResults.swift")
+require(touch.contains("cataloguePresentation.keyboardRails(") &&
+        touch.contains(".onPreferenceChange(HomeGenreKeyboard.self)") &&
+        touch.contains(".environment(\\.homeGenreFocus, $macFocus)") &&
+        filtered.contains(".focused(focus, equals: target)") &&
+        filtered.contains(".preference(key: HomeGenreKeyboard.self") &&
+        filtered.contains("scrollTo("),
+        "Mac arrows follow the displayed filtered rails with a distinct focus namespace, scrolling and a shared focus binding")
+require(layout.contains("HomeGenreCatalogues.missing(") &&
+        layout.contains("let missing = inventory.missing") && !layout.contains("unavailable.subtracting("),
+        "missing-filter cleanup does not treat hidden or disabled installations as removed")
+require(layout.contains("HomeGenrePicker(") && layout.contains("setGenre(") &&
+        projected.contains("HomeGenreView(") && projected.contains("presentation.genres[") &&
+        filtered.contains("Clear genre") && filtered.contains("accessibilityLabel") &&
+        filtered.contains(".macBackAffordance()") && filtered.contains("DetailView(type:") &&
+        filtered.contains("iOSDetailView(id:") && filtered.contains("Load more"),
+        "Home renders the filtered selection on both platforms with accessible detail, paging and clear controls")
+require(filtered.contains("nativeAddonOrderGeneration") && filtered.contains("captureNativePlaybackReadCapability") &&
+        filtered.contains("store.window.expanded") && filtered.contains(".onDisappear") &&
+        results.contains("followRedirects: false") && results.contains("XperienceCatalogClient.decode(") &&
+        !filtered.contains("URLSession") && !filtered.contains("AsyncImage"),
+        "genre pages use bounded metadata only and retire with the original viewer and catalogue")
+require(view.contains("HomeCatalogueImportPreview(") && model.contains("func homeBindings(") &&
+        transfer.contains("Apply folders to Home") && transfer.contains("model.homeBindings(") &&
+        transfer.contains("if let genre = source.genre"),
+        "an admitted file or paste preview can explicitly apply verified folders separately from saving the raw import")
+require(view.contains("genreLabel(row.genre") && view.contains("genreLabel(source.genre") &&
+        view.contains("screen?.allowsTitle(value)") && model.contains("genre: entry.source.genre"),
+        "the complete saved browser and its binding preview distinguish safe genre labels for repeated catalogues")
 require(layout.contains("Browse BingeCat") && layout.contains("Search BingeCat") &&
         dedicated.contains("followRedirects: false") && dedicated.contains("XperienceCatalogClient.decode(") &&
         dedicated.contains("captureNativePlaybackReadCapability(owner.target)") &&

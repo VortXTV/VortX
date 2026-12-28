@@ -73,6 +73,9 @@ struct HomeBingeCatView: View {
         .onDisappear { cancel() }
         .onReceive(core.$addons.receive(on: DispatchQueue.main)) { _ in refresh() }
         .onReceive(core.homeProfilePublished) { _ in refresh() }
+        .onReceive(core.$installedSearchRevision.dropFirst()) { _ in
+            if search { retire(); refresh() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)
             .receive(on: DispatchQueue.main)) { _ in refresh() }
         .onValueChange(of: store.revision) { _ in refresh() }
@@ -112,7 +115,8 @@ struct HomeBingeCatView: View {
         guard owner == store.owner else { retire(); query = ""; dismiss(); return }
         let next = BingeCatCatalogue.choices(installed: core.addons,
             disabled: ProfileStore.activeDisabledAddons(), hidden: CatalogPrefsStore.hidden(),
-            layout: store.layout).filter { search ? $0.searchable : $0.browseable }
+            layout: store.layout, searchAllowed: { core.installedSearchChoice(for: $0)?.allows($1) == true })
+            .filter { search ? $0.searchable : $0.browseable }
         if let selection, !next.contains(selection) { retire(); self.selection = nil }
         if selection == nil && next.count == 1 { selection = next.first }
         sources = next
@@ -135,7 +139,8 @@ struct HomeBingeCatView: View {
         guard owner == store.owner, selection == source else { return nil }
         return source.url(installed: core.addons, disabled: ProfileStore.activeDisabledAddons(),
                           hidden: CatalogPrefsStore.hidden(), layout: store.layout,
-                          query: search ? query : nil, skip: skip)
+                          query: search ? query : nil, skip: skip,
+                          searchAllowed: { core.installedSearchChoice(for: $0)?.allows($1) == true })
     }
 
     private func load(skip: Int? = nil) {
@@ -147,14 +152,20 @@ struct HomeBingeCatView: View {
         }
         let original = requestID
         message = nil
-        let permitted: @Sendable () -> Bool = { capability.isCurrent() && !ProfileStore.activeIsKids() }
+        let permission = search ? core.captureInstalledSearch(for: core.addons[source.instance - 1].transportUrl) : nil
+        let needsSearch = search
+        let permitted: @Sendable () -> Bool = {
+            capability.isCurrent() && !ProfileStore.activeIsKids() && (!needsSearch || permission?(source.type) == true)
+        }
         task = Task { @MainActor in
             defer { if requestID == original { task = nil } }
             do {
                 let page = try await Self.fetch(url, permitted: permitted)
                 guard !Task.isCancelled, requestID == original, permitted(), route(source, skip: skip) == url else { return }
                 var seen = Set(items.map(\.catalogIdentity))
-                let batch = page.filter { seen.insert($0.catalogIdentity).inserted }
+                let batch = page.filter {
+                    (!needsSearch || permission?($0.type) == true) && seen.insert($0.catalogIdentity).inserted
+                }
                 let count = (skip ?? 0) + page.count
                 items.append(contentsOf: batch.prefix(max(0, XperienceCatalogClient.maximumItems - items.count)))
                 offset = !batch.isEmpty && count < XperienceCatalogClient.maximumItems &&

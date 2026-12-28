@@ -112,6 +112,22 @@ enum HomeCatalogueDemandTests {
         precondition(empty.range == nil && empty.hasMore && !empty.autoAdvance && empty.groups.map(\.id) == [id(29)])
         let blank = page(board(empty: Set(0..<30)))
         precondition(blank.range == nil && blank.hasMore && !blank.autoAdvance && blank.groups.isEmpty)
+        layout.setGenre(.init(value: "None", source: HomeCatalogueLayout.catalogue("source")), for: id(0))
+        precondition(page().range == 1...29, "Filtered catalogue must not be read as unfiltered")
+        precondition(page(board(empty: [0])).groups.first?.id == id(0), "A previous empty board result cannot hide a genre row")
+        let group = layout.createFolder("Genre rows")!
+        layout.place(id(0), in: group)
+        window.open(group)
+        for item in 1..<120 { layout.visibility[id(item)] = false }
+        precondition(page().range == nil && page().groups.first?.children == [id(0)])
+        let stale = CoreBoardRow(id: key(0), title: "All", type: "movie", items: [CoreMeta()], engineIndex: 0)
+        let filtered = HomeCataloguePresentation(board: [stale], layout: layout, hidden: [], demand: page())
+        precondition(filtered.rows[id(0)] == nil && filtered.visibleRows(expanded: group).isEmpty)
+        precondition(filtered.genres[id(0)]?.value == "None")
+        window.open(nil)
+        precondition(page().range == nil && page().groups.first?.id == group)
+        layout.visibility[group] = false
+        precondition(page().groups.isEmpty && page().range == nil)
         exerciseBridge()
         print("PASS 120-row cold board, bounded scroll, hidden/empty windows, collapsed folders, distant pins and reorder, settled ranges and retry fences")
     }

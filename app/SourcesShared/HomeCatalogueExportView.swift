@@ -106,6 +106,9 @@ struct HomeCatalogueExportView: View {
                             ForEach(collection.folders.flatMap(\.sources), id: \.self) { source in
                                 Text("\(source.addonId) · \(source.type) · \(source.catalogId)")
                                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                                if let genre = source.genre {
+                                    Text("Genre · \(genre)").font(Theme.Typography.label)
+                                }
                             }
                             #if os(tvOS)
                             Button("Show folder QR code") { show(collection, in: transfer) }
@@ -168,4 +171,84 @@ struct HomeCatalogueExportView: View {
         exporting = true
     }
     #endif
+}
+
+/// Applying a file to Home is a local, opt-in action. Saving a complete import remains
+/// a separate account action and never changes these profile-specific layout choices.
+struct HomeCatalogueImportPreview: View {
+    @ObservedObject var model: XperienceCollectionsViewModel
+    let original: XperiencePresentationIdentity
+    @ObservedObject private var store = HomeCatalogueStore.shared
+    @ObservedObject private var profiles = ProfileStore.shared
+    @ObservedObject private var prefs = CatalogPreferences.shared
+    @State private var review: Review?
+    @State private var message: String?
+
+    private struct Review: Equatable {
+        let original: XperiencePresentationIdentity
+        let owner: HomeCatalogueStore.Owner
+        let revision: UUID
+        let plan: HomeCatalogueImport
+    }
+
+    var body: some View {
+        if let owner = store.owner, model.previewIdentity == original, model.isLive {
+            VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                Button { review = preview(owner); message = nil } label: {
+                    Label("Preview Home folders", systemImage: "folder.badge.plus")
+                }
+                .buttonStyle(ChipButtonStyle()).disabled(model.busy)
+                if let review, review.owner == owner, review.original == original, review.revision == store.revision {
+                    let plan = review.plan
+                    Text("\(plan.included) catalogues included · \(plan.omitted) skipped")
+                        .font(Theme.Typography.cardTitle)
+                    if plan.included == 0 {
+                        Text("No visible Home catalogues match these sources and genres.")
+                    } else {
+                        Text("Move the listed catalogues into folders on this device. Each row will use the genre shown. Saving the full import is separate.")
+                            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                        ForEach(plan.groups) { group in
+                            Label(group.title, systemImage: group.pinned ? "pin.fill" : "folder.fill")
+                                .font(Theme.Typography.cardTitle)
+                            ForEach(group.rows) { row in
+                                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                                    Text(row.title)
+                                    if let genre = row.genre { Text("Genre · \(genre.value)") }
+                                    else { Text("All genres") }
+                                }
+                                .font(Theme.Typography.label)
+                            }
+                        }
+                        Button("Apply folders to Home") { apply(review) }
+                            .buttonStyle(ChipButtonStyle(selected: true)).disabled(model.busy)
+                    }
+                }
+                if let message { Text(message).font(Theme.Typography.label) }
+            }
+            .onValueChange(of: original) { _ in reset() }
+            .onValueChange(of: model.bindingRows.map(\.selection)) { _ in reset() }
+            .onValueChange(of: prefs.hidden) { _ in reset() }
+        }
+    }
+
+    private func reset() { review = nil; message = nil }
+
+    private func preview(_ owner: HomeCatalogueStore.Owner) -> Review? {
+        guard owner == store.owner, let document = model.preview,
+              let bindings = model.homeBindings(original) else { return nil }
+        let plan = HomeCatalogueImport(document: document, bindings: bindings, layout: store.layout,
+            eligible: HomeCatalogueInventory(core: .shared).ids, installed: CoreBridge.shared.addonsForManagement)
+        return Review(original: original, owner: owner, revision: store.revision, plan: plan)
+    }
+
+    private func apply(_ prepared: Review) {
+        guard prepared == review, preview(prepared.owner) == prepared,
+              let next = prepared.plan.applying(to: store.layout), store.save(next, for: prepared.owner) else {
+            review = nil
+            message = String(localized: "Could not apply these folders. Preview them again.")
+            return
+        }
+        review = nil
+        message = String(localized: "Folders applied to Home on this device.")
+    }
 }

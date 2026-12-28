@@ -724,6 +724,9 @@ struct AddonsView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)   // the text column owns the row width
             }
+            if !isOff && !profiles.needsPicker && profiles.active?.isKids == false {
+                searchControls(row)
+            }
             addonActions(row, cards: cards, isOff: isOff)
             if let message = visibilityMessages[addon.transportUrl] {
                 Text(message).font(Theme.Typography.label)
@@ -737,6 +740,45 @@ struct AddonsView: View {
         #if !os(tvOS)
         .contextMenu { moveActions(cards, index: row.index) }
         #endif
+    }
+
+    /// These are search permissions only. Other capabilities and order stay intact.
+    @ViewBuilder private func searchControls(_ row: AddonCardOrder.Row) -> some View {
+        let addon = row.addon
+        let kinds = addon.manifest.searchControlTypes
+        if !kinds.isEmpty, let choice = core.installedSearchChoice(for: addon.transportUrl),
+           !choice.explicitOnly || HomeCatalogueLayout.isBingeCat(addon.transportUrl) {
+            VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                Text("Search only · This profile on this device")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if choice.explicitOnly {
+                    Text("BingeCat receives a search only when you choose it in Home layout.")
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
+                    ForEach(kinds, id: \.self) { type in
+                        let enabled = choice.allows(type)
+                        let title: LocalizedStringKey = type == "movie" ? "Movies" : "Series"
+                        Button {
+                            guard account.isSignedIn || vortxSync.isSignedIn else { return }
+                            let saved = core.setInstalledSearch(!enabled, type: type,
+                                for: addon.transportUrl, replacing: choice)
+                            visibilityMessages[addon.transportUrl] = saved ? nil :
+                                String(localized: "Couldn’t save search settings. Reopen Add-ons and try again.")
+                        } label: {
+                            Label(title, systemImage: enabled ? "checkmark.circle.fill" : "circle")
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: enabled))
+                        .disabled(visibilityUpdate != nil)
+                        .accessibilityLabel(type == "movie" ? Text("Search movies with add-on \(row.index + 1)") :
+                                                            Text("Search series with add-on \(row.index + 1)"))
+                        .accessibilityValue(enabled ? Text("On") : Text("Off"))
+                    }
+                }
+            }
+        }
     }
 
     /// The add-on's action chips, in their own row beneath the info so they never steal width from the name /

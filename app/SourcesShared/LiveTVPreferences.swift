@@ -62,6 +62,21 @@ enum LiveChannelNumbers {
         var prefixes: Set<Int> = []
         var conflict = false
         fileprivate var reserved: [String: Int] = [:]
+
+        /// Resolve conflicts against the complete provider inventory, then expose only
+        /// visible targets. A hidden station cannot be previewed or shorten another code.
+        func restricted(to visible: [LiveGuideChannel]) -> Lineup {
+            var result = Lineup()
+            result.conflict = conflict
+            for channel in visible {
+                guard let number = byKey[channel.key], byNumber[number]?.key == channel.key else { continue }
+                result.byKey[channel.key] = number
+                result.byNumber[number] = channel
+                var prefix = number / 10
+                while prefix > 0 { result.prefixes.insert(prefix); prefix /= 10 }
+            }
+            return result
+        }
     }
 
     static func lineup(_ channels: [LiveGuideChannel], previous: [String: Int] = [:], favourites: [String] = []) -> Lineup {
@@ -361,6 +376,99 @@ enum LiveTVJSON {
     }
 }
 
+/// Local to one viewer and one exact configured manifest. Only digests and order choices
+/// are durable. Never infer that an absent group was deleted during a partial board load.
+struct LiveChannelLayout: Codable, Equatable {
+    struct Scope {
+        let binding: UUID
+        let viewer: UUID
+        fileprivate let partition: String?
+
+        init(binding: UUID, viewer: UUID, owner: String, playlist: String) {
+            self.binding = binding
+            self.viewer = viewer
+            partition = owner.isEmpty || !LiveChannelLayout.digest(playlist) ? nil
+                : LiveGuideChannel.digest(owner + "." + playlist)
+        }
+    }
+
+    enum Order: String, Codable, CaseIterable {
+        case playlist, ascending, descending
+    }
+
+    var groupOrder = Order.playlist { didSet { groupMoves = [:] } }
+    var channelOrder = Order.playlist { didSet { channelMoves = [:] } }
+    private var groupMoves: [String: Int] = [:]
+    private var channelMoves: [String: Int] = [:]
+    private var sequence = 0
+
+    func hasMoves(groups: Bool) -> Bool { groups ? !groupMoves.isEmpty : !channelMoves.isEmpty }
+
+    /// Only moved identities need a rank. Preserve source order for equal ranks and names.
+    mutating func moveFirst(_ key: String, groups: Bool) {
+        guard sequence < Int.max else { return }
+        sequence += 1
+        if groups { groupMoves[key] = sequence } else { channelMoves[key] = sequence }
+    }
+
+    func arranged<T: Identifiable>(_ items: [T], groups: Bool, by name: (T) -> String) -> [T] where T.ID == String {
+        let order = groups ? groupOrder : channelOrder
+        let moves = groups ? groupMoves : channelMoves
+        guard !moves.isEmpty || order != .playlist else { return items }
+        return items.sorted { lhs, rhs in
+            if !moves.isEmpty {
+                let a = moves[lhs.id, default: 0], b = moves[rhs.id, default: 0]
+                if a != b { return a > b }
+            }
+            guard order != .playlist else { return false }
+            let direction: ComparisonResult = order == .ascending ? .orderedAscending : .orderedDescending
+            return name(lhs).localizedStandardCompare(name(rhs)) == direction
+        }
+    }
+
+    private var hiddenGroups = Set<String>()
+    private var hiddenChannels = Set<String>()
+    private var knownGroups: Set<String>?
+
+    var hideNew: Bool { knownGroups != nil }
+    var filtersVisibility: Bool { hideNew || !hiddenGroups.isEmpty || !hiddenChannels.isEmpty }
+    func hidesGroup(_ key: String) -> Bool { hiddenGroups.contains(key) || knownGroups?.contains(key) == false }
+    func hidesChannel(_ key: String) -> Bool { hiddenChannels.contains(key) }
+
+    mutating func setHideNew(_ enabled: Bool, current: Set<String>) {
+        guard enabled != hideNew else { return }
+        if let knownGroups { hiddenGroups.formUnion(current.subtracting(knownGroups)) }
+        knownGroups = enabled ? current : nil
+    }
+
+    mutating func toggleGroup(_ key: String) {
+        if hidesGroup(key) {
+            knownGroups?.insert(key)
+            hiddenGroups.remove(key)
+        } else {
+            hiddenGroups.insert(key)
+        }
+    }
+
+    mutating func toggleChannel(_ key: String) {
+        if !hiddenChannels.insert(key).inserted { hiddenChannels.remove(key) }
+    }
+
+    private static func digest(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    fileprivate var valid: Bool {
+        func rail(_ key: String) -> Bool { key.hasPrefix("rail.") && Self.digest(String(key.dropFirst(5))) }
+        func station(_ key: String) -> Bool { key.hasPrefix("station.") && Self.digest(String(key.dropFirst(8))) }
+        func rank(_ value: Int) -> Bool { value > 0 && value <= sequence }
+        return hiddenGroups.allSatisfy(rail) && knownGroups?.allSatisfy(rail) != false &&
+            hiddenChannels.allSatisfy(station) && sequence >= 0 && sequence < Int.max &&
+            groupMoves.keys.allSatisfy(rail) && groupMoves.values.allSatisfy(rank) &&
+            channelMoves.keys.allSatisfy(station) && channelMoves.values.allSatisfy(rank)
+    }
+}
+
 /// Where the Live TV memory is kept. The device store is the app's own defaults, beside the rest of this device's
 /// playback memory, where the account boundary purges it; settings sync and the backup leave its keys out.
 @MainActor
@@ -391,8 +499,47 @@ final class LiveTVPreferences: ObservableObject {
     static let recentsKey = "vortx.live.recents"
     static let remindersKey = "vortx.live.reminders"
     static let numbersKey = "vortx.live.numbers"
+    static let layoutKey = "vortx.live.layout"
     /// Each list is saved under `<key>.<profile id>`; the account boundary forgets every profile's by these.
-    static let profileKeyPrefixes = [favouritesKey, recentsKey, remindersKey, numbersKey].map { $0 + "." }
+    static let profileKeyPrefixes = [favouritesKey, recentsKey, remindersKey, numbersKey, layoutKey].map { $0 + "." }
+
+    @Published private(set) var layoutRevision = UUID()
+
+    private func layoutKey(_ scope: LiveChannelLayout.Scope) -> String? {
+        guard scope.binding == binding, scope.viewer.uuidString == profileID, let partition = scope.partition else { return nil }
+        return key(Self.layoutKey) + "." + partition
+    }
+
+    func layout(for scope: LiveChannelLayout.Scope, current: () -> Bool) -> LiveChannelLayout? {
+        guard let slot = layoutKey(scope), current() else { return nil }
+        let data = storage.data(forKey: slot)
+        guard current(), scope.binding == binding else { return nil }
+        guard let data, data.count <= 900_000,
+              let saved = try? JSONDecoder().decode(LiveChannelLayout.self, from: data),
+              saved.valid else { return LiveChannelLayout() }
+        return saved
+    }
+
+    /// Compare the version the viewer edited before writing, including after a sheet or dialog.
+    func save(_ next: LiveChannelLayout, replacing prior: LiveChannelLayout, for scope: LiveChannelLayout.Scope,
+              current: () -> Bool) -> Bool {
+        guard let slot = layoutKey(scope), next.valid,
+              layout(for: scope, current: current) == prior else { return false }
+        if next == prior { return true }
+        let bytes: Data?
+        if next == LiveChannelLayout() {
+            bytes = nil
+        } else {
+            guard let encoded = try? LiveTVJSON.encoder().encode(next), encoded.count <= 900_000 else { return false }
+            bytes = encoded
+        }
+        guard current(), scope.binding == binding else { return false }
+        storage.setData(bytes, forKey: slot)
+        guard current(), scope.binding == binding else { return false }
+        layoutRevision = UUID()
+        guard current(), scope.binding == binding else { return false }
+        return storage.data(forKey: slot) == bytes && current() && scope.binding == binding
+    }
 
     struct Visit {
         fileprivate let id = UUID()
@@ -545,6 +692,7 @@ final class LiveTVPreferences: ObservableObject {
         assignments = nil
         pendingVisit = nil
         binding = UUID()
+        layoutRevision = UUID()
         declinedRegistry = nil
         declined = []
         favourites = strings(under: Self.favouritesKey)

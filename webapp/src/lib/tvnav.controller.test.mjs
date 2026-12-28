@@ -207,6 +207,21 @@ test("Home Back dismisses the open layout and folder before leaving, and the D-p
 });
 
 
+test("Home Back closes a genre chooser before leaving the layout editor", () => {
+  reset();
+  document.getElementById("main").innerHTML = '<button id="edit-catalogs" aria-expanded="true">Done editing</button>' +
+    '<div id="catalog-dashboard"><button data-genre-cancel>Cancel</button></div>';
+  const editor = document.getElementById("edit-catalogs");
+  const cancel = document.getElementById("catalog-dashboard").querySelector("[data-genre-cancel]");
+  const closed = [];
+  cancel.addEventListener("click", () => { closed.push("chooser"); cancel.remove(); });
+  editor.addEventListener("click", () => { closed.push("editor"); editor.setAttribute("aria-expanded", "false"); });
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.deepEqual(closed, ["chooser"]);
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.deepEqual(closed, ["chooser", "editor"]);
+});
+
 test("controller Back cancels badge edits and then closes preferences before leaving Settings", () => {
   reset({ route: "settings" });
   const main = document.getElementById("main");

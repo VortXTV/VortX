@@ -764,17 +764,44 @@ test("a cross-tab revocation before its storage event forbids a late genre read"
 });
 
 test("unsupported genre, required second extras and unsupported resource type cannot trigger background reads", async () => {
-  for (const unsupported of ["genre", "extra", "type"]) {
+  for (const unsupported of ["genre", "extra", "type", "empty", "restrictive", "duplicate", "limited-manifest"]) {
     const f = await setup(["one"]);
     f.store.toggleLibrary(item("seed"));
     const manifest = f.addons[0].manifest;
     if (unsupported === "genre") delete manifest.catalogs[0].extraSupported;
     if (unsupported === "extra") manifest.catalogs[0].extraRequired = ["search"];
     if (unsupported === "type") manifest.resources[0] = { name: "catalog", types: ["series"] };
+    if (unsupported === "empty") manifest.resources = [{ name: "catalog", types: [] }, "meta"];
+    if (unsupported === "restrictive") manifest.resources = ["catalog", { name: "catalog", types: ["series"] }, "meta"];
+    if (unsupported === "duplicate") manifest.catalogs[0].extra = [{ name: "genre" }, { name: "genre", options: ["Kids"] }];
+    if (unsupported === "limited-manifest") {
+      manifest.types = ["series"];
+      manifest.resources = [{ name: "catalog", types: ["movie"] }, { name: "meta", types: ["movie"] }];
+    }
     f.replies.set("seed", { meta: { ...item("seed"), genres: ["Action"] } });
     await f.load(); f.enable(); await flush();
     assert.ok(!f.requests.some(url => url.includes("/meta/") || url.includes("genre=")), unsupported);
   }
+});
+
+test("a reimported local profile must opt in to Home suggestions again", async () => {
+  const f = await setup(["one"]);
+  const profiles = await import("./profiles.ts?auth-fixture=home" + realm);
+  f.local.values.set(active, "other");
+  f.store.toggleLibrary(item("seed"));
+  f.replies.set("seed", { meta: { ...item("seed"), genres: ["Drama"] } });
+  f.replies.set("Drama", { metas: [item("picked")] });
+  await f.load(); f.enable(); await flush();
+  assert.equal(f.el("home-taste").getAttribute("aria-pressed"), "true");
+  assert.ok(f.requests.some(url => url.includes("/meta/")));
+  f.local.values.set(active, "owner");
+  profiles.deleteProfile("other");
+  profiles.mergeSyncedProfiles([{ id: "owner", name: "Owner", main: true }, { id: "other", name: "Reimported" }]);
+  f.local.values.set(active, "other");
+  f.requests.length = 0;
+  await f.load(); await flush();
+  assert.equal(f.el("home-taste").getAttribute("aria-pressed"), "false");
+  assert.equal(f.requests.some(url => url.includes("/meta/")), false);
 });
 
 test("a failed opt-out write still aborts the pending seed and turns suggestions off in this tab", async () => {
@@ -1404,6 +1431,605 @@ test("deleting a local secondary forgets only that viewer's layout and preserves
   profiles.deleteProfile("other");
   assert.equal(f.local.getItem(local), null);
   for (const slot of others) assert.equal(f.local.getItem(slot), "present");
+});
+
+const genrePicks = f => f.el("catalog-list").querySelectorAll("[data-genre-choice]");
+function chooseGenre(f, i, value) {
+  f.el("catalog-genre-" + i).click();
+  const option = genrePicks(f).find(button => button.textContent === value);
+  assert.ok(option, value);
+  option.click();
+}
+
+test("Home genre choices use the installed values, follow the row into a folder and keep literal None across pages and export", async () => {
+  const f = await setup(["one", "two"]);
+  f.addons[1].manifest.id = "another";
+  const row = f.addons[0].manifest.catalogs[0];
+  row.extra = [{ name: "genre", options: ["Drama & Comedy", "None", "None", "private-two", "token=bad", "", "\ud801"] }, { name: "skip" }];
+  f.replies.set("None", { metas: [item("selected")] });
+  f.replies.set("None&skip=1", { metas: [item("continued")] });
+  await f.load();
+  editHome(f);
+  f.el("catalog-pin-0").click();
+  f.el("folder-new").value = "Movie night";
+  f.el("folder-add").click();
+  f.el("catalog-folder-0").click();
+  f.el("catalog-into-0").click();
+  f.el("catalog-genre-0").click();
+  assert.ok(f.el("catalog-genre-0").getAttribute("aria-label").includes("one"));
+  assert.deepEqual(genrePicks(f).map(b => b.textContent), ["Drama & Comedy", "None"]);
+  assert.equal(document.activeElement, genrePicks(f)[0]);
+  document.activeElement.dispatchEvent(new FakeEvent("keydown", { key: "Escape", bubbles: true }));
+  assert.equal(document.activeElement, f.el("catalog-genre-0"));
+  assert.equal(genrePicks(f).length, 0);
+  assert.equal(f.el("catalog-dashboard").hidden, false);
+  assert.equal(f.requests.length, 2);
+  chooseGenre(f, 0, "None");
+  await flush();
+  assert.deepEqual(f.requests.slice(2), ["https://test.invalid/private-one/catalog/movie/row/genre=None.json"]);
+  const { redirect, cache, credentials, referrerPolicy } = f.reads.at(-1);
+  assert.deepEqual([redirect, cache, credentials, referrerPolicy], ["error", "no-store", "omit", "no-referrer"]);
+  assert.equal(document.activeElement, f.el("catalog-genre-0"));
+  assert.ok(f.el("home-folder-rows-0").hidden);
+  assert.match(f.el("home-folder-0").textContent, /None/);
+  assert.match(f.el("rail-body-0").textContent, /selected/);
+  assert.equal(f.el("catalog-pin-0").getAttribute("aria-pressed"), "true");
+  f.el("xperience-export").click();
+  const raw = f.el("xperience-output").value;
+  assert.deepEqual(JSON.parse(raw)[0].folders[0].sources, [{ provider: "addon", addonId: "same", type: "movie", catalogId: "row", genre: "None" }]);
+  assert.doesNotMatch(raw + savedLayout(f)[1], /private-|test\.invalid|token=/);
+  f.el("catalog-done").click();
+  f.el("home-folder-0").click();
+  const body = f.el("rail-body-0");
+  assert.equal(document.activeElement, body.querySelector("a.poster"));
+  body.querySelector(".catalog-more").click();
+  await flush();
+  assert.match(f.requests.at(-1), /genre=None&skip=1\.json$/);
+  assert.match(body.textContent, /continued/);
+  editHome(f);
+  f.el("catalog-genre-0").click();
+  assert.equal(genrePicks(f)[1].getAttribute("aria-pressed"), "true");
+  f.el("catalog-clear-0").click();
+  await flush();
+  assert.equal(f.el("home-folder-rows-0").hidden, false);
+  assert.match(body.textContent, /one/);
+  assert.doesNotMatch(body.textContent, /continued|selected/);
+  assert.deepEqual(Object.values(JSON.parse(savedLayout(f)[1]).genres), []);
+  f.el("xperience-text").value = raw;
+  f.el("xperience-preview").click();
+  assert.match(f.el("xperience-summary").textContent, /None/);
+  f.el("xperience-apply").click();
+  await flush();
+  assert.match(body.textContent, /selected/);
+  assert.equal(JSON.parse(savedLayout(f)[1]).folders.length, 1);
+});
+
+test("Home genre edits and clearing a withdrawn option cannot unhide a row or a folder", async () => {
+  const f = await setup(["one"]);
+  const def = f.addons[0].manifest.catalogs[0];
+  def.extra = [{ name: "genre", options: ["Drama", "Mystery"] }];
+  f.replies.set("Drama", { metas: [item("selected")] });
+  await f.load();
+  editHome(f);
+  f.el("folder-new").value = "Hidden";
+  f.el("folder-add").click();
+  f.el("catalog-folder-0").click();
+  f.el("catalog-into-0").click();
+  f.el("folder-visibility-0").click();
+  f.requests.length = 0;
+  chooseGenre(f, 0, "Drama");
+  await flush();
+  assert.equal(f.requests.length, 0);
+  await f.load();
+  assert.equal(f.requests.length, 0);
+  editHome(f);
+  f.el("folder-visibility-0").click();
+  await flush();
+  assert.equal(f.requests.length, 1);
+  assert.match(f.requests[0], /genre=Drama/);
+  def.extra[0].options = [];
+  f.requests.length = 0;
+  await f.load();
+  editHome(f);
+  assert.ok(rowSection(f, 0).hidden);
+  assert.match(f.el("catalog-list").textContent, /unavailable/i);
+  f.el("catalog-visibility-0").click();
+  f.el("catalog-genre-0").click();
+  assert.equal(genrePicks(f).length, 0);
+  assert.equal(f.el("catalog-custom-0"), null);
+  f.el("catalog-clear-0").click();
+  assert.equal(f.el("catalog-genre-0"), null);
+  assert.ok(rowSection(f, 0).hidden);
+  assert.equal(f.requests.length, 0);
+  f.el("catalog-visibility-0").click();
+  await flush();
+  assert.equal(f.requests.length, 1);
+  assert.doesNotMatch(f.requests[0], /genre=/);
+});
+
+test("Home genre controls require an explicit optional extra, resource and current installation, even for text entry", async () => {
+  const f = await setup(["one", "two", "three", "four"]);
+  delete f.addons[1].manifest.catalogs[0].extraSupported;
+  f.addons[2].manifest.resources = [{ name: "catalog", types: ["series"] }];
+  f.addons[3].manifest.catalogs[0].extra = [{ name: "genre", options: [] }];
+  f.addons[1].manifest.catalogs.push({ type: "movie", id: "needsBoth", extraRequired: ["genre", "search"] });
+  await f.load();
+  editHome(f);
+  for (const i of [1, 2, 3, 4]) assert.equal(f.el("catalog-genre-" + i), null);
+  f.requests.length = 0;
+  f.el("catalog-genre-0").click();
+  const input = f.el("catalog-custom-0");
+  assert.equal(document.activeElement, input);
+  for (const value of ["", "private-two", "auth=problem", "https://test.invalid", "search?token=bad", "name@example.invalid"]) {
+    input.value = value;
+    f.el("catalog-applygenre-0").click();
+    assert.equal(savedLayout(f), undefined);
+    assert.equal(f.requests.length, 0);
+  }
+  input.value = "Drama & Comedy";
+  f.replies.set("Drama%20%26%20Comedy", { metas: [item("edited")] });
+  f.el("catalog-applygenre-0").click();
+  await flush();
+  assert.equal(f.requests.length, 1);
+  assert.match(f.requests[0], /private-one\/catalog\/movie\/row\/genre=Drama%20%26%20Comedy\.json$/);
+  const old = savedLayout(f)[1];
+  f.el("catalog-genre-0").click();
+  f.el("catalog-custom-0").value = "None";
+  f.local.values.set(active, "other");
+  f.el("catalog-applygenre-0").click();
+  assert.equal(savedLayout(f)[1], old);
+  f.requests.length = 0;
+  await f.load();
+  assert.ok(f.requests.every(url => !url.includes("genre=")));
+  f.local.values.set(active, "owner");
+  f.requests.length = 0;
+  await f.load([f.addons[1]]);
+  assert.equal(f.requests.length, 1);
+  assert.doesNotMatch(f.requests[0], /genre=/, "a different installation with the same manifest ID never inherits a filter");
+});
+
+test("switching genres cancels stale pages and hiding retires an active page before it can publish", async () => {
+  const f = await setup(["one"]);
+  const def = f.addons[0].manifest.catalogs[0];
+  def.extra = [{ name: "genre", options: ["Drama", "Mystery"] }, { name: "skip" }];
+  const slow = deferred(), more = deferred();
+  f.replies.set("Drama", slow.promise);
+  f.replies.set("Mystery", { metas: [item("second")] });
+  f.replies.set("Mystery&skip=1", more.promise);
+  await f.load();
+  editHome(f);
+  chooseGenre(f, 0, "Drama");
+  const pending = f.reads.at(-1).signal;
+  chooseGenre(f, 0, "Mystery");
+  assert.ok(pending.aborted);
+  slow.resolve({ metas: [item("stale")] });
+  await flush();
+  const body = f.el("rail-body-0");
+  assert.match(body.textContent, /second/);
+  assert.doesNotMatch(body.textContent, /stale/);
+  body.querySelector(".catalog-more").click();
+  const page = f.reads.at(-1).signal;
+  f.el("catalog-visibility-0").click();
+  assert.ok(page.aborted);
+  more.resolve({ metas: [item("late")] });
+  await flush();
+  f.el("catalog-visibility-0").click();
+  await flush();
+  assert.doesNotMatch(body.textContent, /late/);
+  f.replies.set("Mystery&skip=1", { metas: [item("fresh")] });
+  body.querySelector(".catalog-more").click();
+  await flush();
+  assert.match(body.textContent, /fresh/);
+  const [key, raw] = savedLayout(f);
+  f.local.values.set(key, JSON.stringify({ ...JSON.parse(raw), hidden: Object.keys(JSON.parse(raw).genres) }));
+  const before = f.requests.length;
+  body.querySelector(".catalog-more").click();
+  assert.equal(f.requests.length, before, "a pending cross-tab hide cannot send another page");
+});
+
+test("Home genre choices reject withdrawn or replaced grants before dispatch and fence profile retirement", async () => {
+  const f = await setup(["one"]);
+  const def = f.addons[0].manifest.catalogs[0];
+  def.extra = [{ name: "genre", options: ["Drama"] }];
+  await f.load();
+  editHome(f);
+  f.el("catalog-genre-0").click();
+  def.extra[0].options = ["Mystery"];
+  genrePicks(f)[0].click();
+  assert.equal(f.requests.length, 1);
+  assert.equal(savedLayout(f), undefined);
+  assert.match(f.el("catalog-status").textContent, /unavailable|changed/i);
+  await f.load();
+  editHome(f);
+  f.el("catalog-genre-0").click();
+  f.addons[0].manifest.catalogs = [{ ...def }];
+  genrePicks(f)[0].click();
+  assert.equal(f.requests.length, 2);
+  assert.equal(savedLayout(f), undefined);
+  await f.load();
+  editHome(f);
+  const slow = deferred();
+  f.replies.set("Mystery", slow.promise);
+  chooseGenre(f, 0, "Mystery");
+  const signal = f.reads.at(-1).signal;
+  f.local.values.set(active, "other");
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  assert.ok(signal.aborted);
+  slow.resolve({ metas: [item("stale")] });
+  await flush();
+  assert.equal(f.el("catalog-dashboard"), null);
+  assert.equal(f.el("home-catalogs"), null);
+});
+
+test("Xperience preview and an in-flight Home read cannot outlive the advertised genre", async () => {
+  const f = await setup(["one"]);
+  const def = f.addons[0].manifest.catalogs[0];
+  const extra = { name: "genre", options: ["Drama"] };
+  def.extra = [extra];
+  await f.load();
+  editHome(f);
+  f.el("xperience-text").value = JSON.stringify([xpFolder]).replace('"type":"movie"', '"type":"movie","genre":"Drama"');
+  f.el("xperience-preview").click();
+  assert.equal(f.el("xperience-apply").hidden, false);
+  extra.options = [];
+  f.el("xperience-apply").click();
+  assert.equal(savedLayout(f), undefined);
+  assert.match(f.el("catalog-status").textContent, /changed|unavailable/i);
+  assert.equal(f.requests.length, 1);
+  extra.options = ["Drama"];
+  await f.load();
+  editHome(f);
+  const slow = deferred();
+  f.replies.set("Drama", slow.promise);
+  chooseGenre(f, 0, "Drama");
+  extra.options = [];
+  slow.resolve({ metas: [item("withdrawn")] });
+  await flush();
+  assert.doesNotMatch(f.el("rail-body-0").textContent, /withdrawn/);
+  assert.ok(rowSection(f, 0).hidden);
+  assert.match(f.el("catalog-list").textContent, /unavailable/i);
+  f.el("catalog-genre-0").click();
+  f.el("catalog-clear-0").click();
+  await flush();
+  assert.match(f.el("rail-body-0").textContent, /one/);
+});
+
+test("genre-required Home rows start dormant and only an explicit genre selection or confirmed preview enables them", async () => {
+  const f = await setup(["one"]);
+  const def = f.addons[0].manifest.catalogs[0];
+  def.extra = [{ name: "genre", options: ["Mystery", "None"], isRequired: true }, { name: "skip" }];
+  f.addons[0].manifest.catalogs.push({ type: "series", id: "mixed", extraRequired: ["genre", "search"] });
+  f.replies.set("None", { metas: [item("specific")] });
+  f.replies.set("None&skip=1", { metas: [item("specific-next")] });
+  await f.load();
+  assert.equal(f.requests.length, 0);
+  assert.match(f.el("home-catalogs").textContent, /genre.*Home layout/i);
+  editHome(f);
+  assert.equal(f.el("catalog-genre-1"), null, "genre cannot fill a required search");
+  assert.match(f.el("catalog-label-0").textContent, /choose a genre/i);
+  f.el("xperience-text").value = JSON.stringify([xpFolder]);
+  f.el("xperience-preview").click();
+  assert.equal(f.el("xperience-apply").hidden, true, "a missing required genre is never imported");
+  chooseGenre(f, 0, "None");
+  await flush();
+  assert.equal(f.requests.length, 1);
+  assert.match(f.requests[0], /genre=None\.json$/);
+  const body = f.el("rail-body-0");
+  assert.match(body.textContent, /specific/);
+  body.querySelector(".catalog-more").click();
+  await flush();
+  assert.match(body.textContent, /specific-next/);
+  f.el("folder-new").value = "On demand";
+  f.el("folder-add").click();
+  f.el("catalog-folder-0").click();
+  f.el("catalog-into-0").click();
+  f.el("xperience-export").click();
+  const raw = f.el("xperience-output").value;
+  assert.equal(JSON.parse(raw)[0].folders[0].sources[0].genre, "None");
+  f.el("catalog-genre-0").click();
+  f.el("catalog-clear-0").click();
+  assert.ok(rowSection(f, 0).hidden);
+  assert.equal(f.requests.length, 2);
+  f.el("xperience-export").click();
+  assert.equal(f.el("xperience-output").value, "", "an unconfigured required genre has no portable broad form");
+  f.el("xperience-text").value = raw;
+  f.el("xperience-preview").click();
+  assert.equal(f.requests.length, 2);
+  f.el("xperience-apply").click();
+  await flush();
+  assert.equal(f.requests.length, 3);
+  assert.match(body.textContent, /specific/);
+  f.el("catalog-reset").click();
+  assert.ok(rowSection(f, 0).hidden);
+  assert.equal(f.requests.length, 3);
+  assert.ok(f.requests.every(url => url.includes("genre=None")));
+});
+
+test("Home stops a buffered page if its genre is withdrawn and discloses the missing grant without exposing hidden rows", async () => {
+  const f = await setup(["one"]);
+  const extra = { name: "genre", options: ["Drama"] };
+  f.addons[0].manifest.catalogs[0].extra = [extra];
+  f.replies.set("Drama", { metas: Array.from({ length: 40 }, (_, i) => item("film-" + i)) });
+  await f.load();
+  editHome(f);
+  chooseGenre(f, 0, "Drama");
+  await flush();
+  f.el("catalog-done").click();
+  const body = f.el("rail-body-0");
+  assert.equal(body.querySelectorAll("a.poster").length, 30);
+  extra.options = [];
+  body.querySelector(".catalog-more").click();
+  await flush();
+  assert.ok(rowSection(f, 0).hidden);
+  assert.match(f.el("home-catalogs").textContent, /genre.*Home layout/i);
+  editHome(f);
+  f.el("catalog-visibility-0").click();
+  assert.equal(f.el("home-genre-notice"), null);
+  assert.equal(f.requests.length, 2);
+});
+
+test("opted-in Top Picks never starts or finishes a genre read through a hidden Home folder", async () => {
+  const f = await setup(["one"]);
+  f.store.toggleLibrary(item("seed"));
+  const slow = deferred();
+  f.replies.set("seed", slow.promise);
+  f.replies.set("Drama", { metas: [item("from-hidden")] });
+  await f.load();
+  editHome(f);
+  f.el("folder-new").value = "Private";
+  f.el("folder-add").click();
+  f.el("catalog-folder-0").click();
+  f.el("catalog-into-0").click();
+  f.enable();
+  await flush();
+  assert.match(f.requests.at(-1), /\/meta\//);
+  f.el("folder-visibility-0").click();
+  slow.resolve({ meta: { ...item("seed"), genres: ["Drama"] } });
+  await flush();
+  assert.ok(f.requests.every(url => !url.includes("genre=")));
+  assert.deepEqual(f.picks(), []);
+  f.requests.length = 0;
+  await f.load();
+  await flush();
+  assert.equal(f.requests.length, 0);
+});
+
+test("Home does not send a general request if a saved filtered layout cannot be read", async () => {
+  const f = await setup(["one"]);
+  const def = f.addons[0].manifest.catalogs[0];
+  def.extra = [{ name: "genre", options: ["Drama"] }];
+  await f.load();
+  editHome(f);
+  chooseGenre(f, 0, "Drama");
+  await flush();
+  const [slot, original] = savedLayout(f);
+  f.requests.length = 0;
+  f.local.fault = (stage, key) => { if (stage === "get" && key === slot) throw new Error("unreadable"); };
+  await f.load();
+  assert.equal(f.requests.length, 0);
+  assert.match(document.body.textContent, /reload home/i);
+  f.local.fault = undefined;
+  f.local.values.set(slot, original.slice(0, -1));
+  await f.load();
+  assert.equal(f.requests.length, 0);
+  assert.match(document.body.textContent, /reload home/i);
+  assert.equal(savedLayout(f)[1], original.slice(0, -1));
+  f.local.values.set(slot, original);
+  await f.load();
+  assert.equal(f.requests.length, 1);
+  assert.match(f.requests[0], /genre=Drama\.json$/);
+});
+
+test("a required genre remains clearable after the entire option list is withdrawn", async () => {
+  const f = await setup(["one"]);
+  const extra = { name: "genre", isRequired: true, options: ["Comedy"] };
+  f.addons[0].manifest.catalogs[0].extra = [extra];
+  await f.load();
+  editHome(f);
+  chooseGenre(f, 0, "Comedy");
+  await flush();
+  extra.options = [];
+  await f.load();
+  editHome(f);
+  assert.match(f.el("catalog-list").textContent, /unavailable/i);
+  f.el("catalog-genre-0").click();
+  f.el("catalog-clear-0").click();
+  assert.deepEqual(Object.values(JSON.parse(savedLayout(f)[1]).genres), []);
+  assert.equal(f.el("catalog-genre-0"), null);
+  assert.match(f.el("catalog-list").textContent, /unavailable/i);
+  assert.equal(f.requests.length, 1);
+});
+
+test("hiding the final Home row cancels an in-flight Top Picks catalogue as well as its own pages", async () => {
+  const f = await setup(["one"]);
+  f.store.toggleLibrary(item("seed"));
+  f.replies.set("seed", { meta: { ...item("seed"), genres: ["Drama"] } });
+  const held = deferred();
+  f.replies.set("Drama", held.promise);
+  await f.load();
+  f.enable();
+  await flush();
+  assert.match(f.requests.at(-1), /genre=Drama/);
+  const request = f.reads.at(-1).signal;
+  editHome(f);
+  f.el("catalog-visibility-0").click();
+  f.el("catalog-visibility-0").click();
+  held.resolve({ metas: [item("stale")] });
+  await flush();
+  assert.ok(request.aborted);
+  assert.deepEqual(f.picks(), []);
+});
+
+test("an open genre field accepts a deliberate Enter and rejects a late page from a changed manifest", async () => {
+  const f = await setup(["one"]);
+  const held = deferred();
+  f.replies.set("Drama", held.promise);
+  await f.load();
+  editHome(f);
+  f.el("catalog-genre-0").click();
+  const input = f.el("catalog-custom-0");
+  input.value = "Drama";
+  for (const flags of [{ isComposing: true }, { repeat: true }]) {
+    input.dispatchEvent(new FakeEvent("keydown", { bubbles: true, key: "Enter", ...flags }));
+    assert.equal(savedLayout(f), undefined);
+  }
+  input.dispatchEvent(new FakeEvent("keydown", { bubbles: true, key: "Enter" }));
+  assert.match(f.requests.at(-1), /genre=Drama/);
+  f.addons[0].manifest.id = "replacement";
+  held.resolve({ metas: [item("outdated")] });
+  await flush();
+  assert.doesNotMatch(f.el("rail-body-0").textContent, /outdated/);
+  assert.ok(rowSection(f, 0).hidden);
+  assert.match(f.el("catalog-list").textContent, /unavailable/i);
+});
+
+test("unloaded and disabled configurations cannot provide genres, including through a preview or a saved selection", async () => {
+  const f = await setup(["one", "two", "three"]);
+  const profiles = await import("./profiles.ts?auth-fixture=home" + realm);
+  const { nativeAddonIdentity } = await import("./nativeSyncProjection.ts?auth-fixture=home" + realm);
+  const user = session("account-a");
+  seedOwned(user);
+  storageEvent();
+  const scope = "account." + user.account.id;
+  const options = ["private-two", "private-three", "safe", "private-query"];
+  f.addons[0].manifest.catalogs[0].extra = [{ name: "genre", options }];
+  f.addons[1].transportUrl += "?option=private-query";
+  const entries = f.addons.map(addon => ({ addon, identity: nativeAddonIdentity(addon.transportUrl) }));
+  const profile = { ...roster[0], main: true, binding: "bound", look: {},
+    settings: { disabledAddons: [f.addons[2].transportUrl] } };
+  profiles.setNativeProfiles(scope, [profile]);
+  f.store.setNativeAccountProjection({ scope, profiles: [profile], libraryByProfile: {}, continueByProfile: {}, watchRemovalsByProfile: {},
+    addonsByProfile: { owner: entries }, addonOrderByProfile: { owner: entries.map(entry => entry.identity) } });
+  const load = () => f.load([f.addons[0], f.addons[2]]);
+  await load();
+  editHome(f);
+  f.el("catalog-genre-0").click();
+  assert.deepEqual(genrePicks(f).map(button => button.textContent), ["safe"]);
+  assert.equal(f.el("catalog-genre-1"), null);
+  for (const value of options.filter(value => value !== "safe")) {
+    f.el("xperience-text").value = JSON.stringify([xpFolder]).replace('"type":"movie"', '"type":"movie","genre":"' + value + '"');
+    f.el("xperience-preview").click();
+    assert.ok(f.el("xperience-apply").hidden);
+  }
+  assert.equal(savedLayout(f), undefined);
+  assert.equal(f.requests.length, 1);
+  f.el("folder-new").value = "Weekend";
+  f.el("folder-add").click();
+  f.el("catalog-folder-0").click();
+  f.el("catalog-into-0").click();
+  const [slot, raw] = savedLayout(f);
+  const saved = JSON.parse(raw);
+  saved.genres = { [saved.folders[0].rows[0]]: "private-two" };
+  f.local.values.set(slot, JSON.stringify(saved));
+  await load();
+  assert.equal(f.requests.length, 1);
+  editHome(f);
+  f.el("xperience-export").click();
+  assert.equal(f.el("xperience-output").value, "");
+  assert.doesNotMatch(f.el("catalog-list").textContent, /private-two/);
+});
+
+test("a cross-tab hide blocks a fresh export and cancels an already prepared download or clipboard copy", async () => {
+  const f = await setup(["one"]);
+  await f.load();
+  editHome(f);
+  f.el("folder-new").value = "Local";
+  f.el("folder-add").click();
+  f.el("catalog-folder-0").click();
+  f.el("catalog-into-0").click();
+  const [slot, raw] = savedLayout(f);
+  const saved = JSON.parse(raw);
+  const hidden = JSON.stringify({ ...saved, hidden: [saved.folders[0].id] });
+  for (const [id, event] of [["xperience-export", "click"], ["xperience-download", "click"], ["xperience-output", "copy"]]) {
+    f.local.values.set(slot, raw);
+    f.el("xperience-export").click();
+    assert.match(f.el("xperience-output").value, /Local/);
+    f.local.values.set(slot, hidden);
+    const stale = new FakeEvent(event, { bubbles: true });
+    f.el(id).dispatchEvent(stale);
+    assert.equal(f.el("xperience-output").value, "", id);
+    assert.equal(f.el("xperience-download").getAttribute("href"), null);
+    assert.ok(f.el("xperience-export-panel").hidden);
+    assert.match(f.el("catalog-status").textContent, /changed|reload/i);
+    if (id !== "xperience-export") assert.ok(stale.defaultPrevented);
+  }
+});
+
+test("a prepared export checks legacy visibility and refreshed genre grants before sharing", async () => {
+  const f = await setup(["one"]);
+  const extra = { name: "genre", options: ["Drama"] };
+  f.addons[0].manifest.catalogs[0].extra = [extra];
+  await f.load();
+  editHome(f);
+  chooseGenre(f, 0, "Drama");
+  await flush();
+  f.el("folder-new").value = "Local";
+  f.el("folder-add").click();
+  f.el("catalog-folder-0").click();
+  f.el("catalog-into-0").click();
+  f.el("xperience-export").click();
+  assert.match(f.el("xperience-output").value, /Drama/);
+  f.local.values.set("vortx.web.hiddenRails.v1", JSON.stringify(["movie:row:same"]));
+  f.el("xperience-download").click();
+  assert.equal(f.el("xperience-output").value, "");
+  f.el("xperience-export").click();
+  assert.equal(f.el("xperience-output").value, "");
+  f.local.values.delete("vortx.web.hiddenRails.v1");
+  f.el("xperience-export").click();
+  assert.match(f.el("xperience-output").value, /Drama/);
+  extra.options = [];
+  const copy = new FakeEvent("copy", { bubbles: true });
+  f.el("xperience-output").dispatchEvent(copy);
+  assert.ok(copy.defaultPrevented);
+  assert.equal(f.el("xperience-output").value, "");
+});
+
+test("Home buffers belong to the exact manifest that provided the first thirty cards", async () => {
+  const f = await setup(["one"]);
+  f.addons[0].manifest.catalogs[0].extra = [{ name: "genre", options: ["Drama"] }];
+  f.replies.set("Drama", { metas: Array.from({ length: 40 }, (_, i) => item("title-" + i)) });
+  await f.load();
+  editHome(f);
+  chooseGenre(f, 0, "Drama");
+  await flush();
+  const body = f.el("rail-body-0");
+  assert.equal(body.querySelectorAll("a.poster").length, 30);
+  f.addons[0].manifest.id = "replacement";
+  body.querySelector(".catalog-more").click();
+  await flush();
+  assert.equal(body.querySelectorAll("a.poster").length, 30);
+  assert.ok(rowSection(f, 0).hidden);
+  assert.ok(f.el("home-genre-notice"));
+  assert.equal(f.requests.length, 2);
+});
+
+test("an unrelated visible sibling cannot revive recommendations after a hide and show or a new genre", async () => {
+  for (const mode of ["hide", "genre"]) {
+    const f = await setup(["one", "two"]);
+    f.store.toggleLibrary(item("seed"));
+    f.replies.set("seed", { meta: { ...item("seed"), genres: ["Drama"] } });
+    const held = deferred();
+    f.replies.set("Drama", held.promise);
+    await f.load();
+    f.enable();
+    await flush();
+    assert.match(f.requests.at(-1), /private-one.*genre=Drama/);
+    const pending = f.reads.at(-1).signal;
+    editHome(f);
+    if (mode === "hide") {
+      f.el("catalog-visibility-0").click();
+      f.el("catalog-visibility-0").click();
+    } else {
+      f.el("catalog-genre-0").click();
+      f.el("catalog-custom-0").value = "Mystery";
+      f.el("catalog-applygenre-0").click();
+      await flush();
+    }
+    held.resolve({ metas: [item("stale")] });
+    await flush();
+    assert.ok(pending.aborted);
+    assert.deepEqual(f.picks(), []);
+  }
 });
 
 test("Xperience applies an advertised genre to every page, exports it and refuses to widen a revoked filter", async () => {

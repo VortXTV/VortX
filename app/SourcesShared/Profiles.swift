@@ -1226,7 +1226,7 @@ final class ProfileStore: ObservableObject {
             legacyUseOrder: profile.playback?.useAddonOrder, inheritedRanking: ownerAddonRanking)
     }
 
-    private func effectiveDisabledAddons(for profile: UserProfile) -> [String] {
+    func effectiveDisabledAddons(for profile: UserProfile) -> [String] {
         let inherited: [String]
         if !profile.isOwner, !profile.usesOwnAccount, let owner = profiles.first(where: \.isOwner) {
             inherited = addonPreferences(for: owner).disabledAddonURLsOverride ?? owner.disabledAddons ?? []

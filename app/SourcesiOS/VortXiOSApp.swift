@@ -20,7 +20,7 @@ enum MacCommands {
 final class MacSearchBridge: ObservableObject {
     static let shared = MacSearchBridge()
     private init() {}
-    @Published var pending: String?
+    @Published var pending: SearchHistoryStore.Submission?
 }
 #endif
 #endif
@@ -410,7 +410,7 @@ final class MacSearchBridge: ObservableObject {
     static let shared = MacSearchBridge()
     private init() {}
     /// The query awaiting consumption; the consuming screen runs it and resets this to nil.
-    @Published var pending: String?
+    @Published var pending: SearchHistoryStore.Submission?
 }
 
 /// Hosts the original traffic-light buttons above full-size content without reviving the collapsed

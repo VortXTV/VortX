@@ -6419,16 +6419,7 @@ final class VortXSyncManager: ObservableObject {
                 }
             }
         }
-        if let searches = doc["searches"] as? [String: [String]] {
-            for (key, terms) in searches {
-                // "default" is the no-profile bucket (nil); everything else is a profile UUID. Merge keeps
-                // each profile's own list separate, so one profile's searches never leak to another.
-                let profileID = key == "default" ? nil : UUID(uuidString: key)
-                if key != "default", profileID == nil { continue }
-                SearchHistoryStore.merge(terms, for: profileID)
-            }
-            restored = true
-        }
+        // Legacy searches lack an account-bound viewer. Leave local recents untouched.
         if !pendingDebridServices.isEmpty {
             pendingDebridApply = PendingDebridApply(
                 capture: capture,

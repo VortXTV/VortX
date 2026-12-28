@@ -29,12 +29,16 @@ struct iOSLiveView: View {
                 Color.clear.frame(height: 0).scrollToTopAnchor()   // re-tap Live tab -> scroll here
                 if core.liveBoardRows.isEmpty {
                     emptyState
-                } else {
+                } else if let board = LiveStationAccess().catalogue?.visible {
                     LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
-                        let board = LiveStationBoard(core.liveBoardRows)
                         LiveReminderBanner(canWatch: { board.byKey[$0] != nil }, onWatch: watch)
                             .padding(.horizontal, Theme.Space.md)
                         chips(board)
+                        if board.channels.isEmpty {
+                            Text("All channels are hidden. Use Manage channels to show them again.")
+                                .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+                                .padding(.horizontal, Theme.Space.md)
+                        }
                         let favourites = board.saved(live.favourites)
                         if !favourites.isEmpty {
                             ChannelRail(title: String(localized: "Favourites"), items: favourites, onTap: handleTap)
@@ -50,6 +54,10 @@ struct iOSLiveView: View {
                         }
                     }
                     .padding(.vertical, Theme.Space.md)
+                } else {
+                    Text("The channel list has changed. Open Live TV to choose a channel.")
+                        .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+                        .padding(.horizontal, Theme.Space.md)
                 }
             }
             // Re-tapping the active Live tab scrolls back to the top anchor, like every other tab.
@@ -91,6 +99,8 @@ struct iOSLiveView: View {
                     Label("TV guide", systemImage: "calendar")
                 }
                 .buttonStyle(ChipButtonStyle(selected: false))
+                .disabled(board.channels.isEmpty)
+                LiveChannelManagementButton()
                 if let key = live.previousKey, let previous = board.byKey[key] {
                     let handleTap = self.handleTap
                     Button { handleTap(previous) } label: {
@@ -105,7 +115,7 @@ struct iOSLiveView: View {
     }
 
     private var channelsByKey: [String: LiveStationBoard.Listing] {
-        LiveStationBoard(core.liveBoardRows).byKey
+        LiveStationAccess().catalogue?.visible.byKey ?? [:]
     }
 
     /// Open the channel's detail page (which engages the Live branch via its `type`). Unlike the

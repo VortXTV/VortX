@@ -843,6 +843,15 @@ internal class VortxNativeSession private constructor(
     // retires that authority even if the same profile is selected again before the UI observes it.
     private val addonViewerIdentity = MutableStateFlow(Any())
     internal val addonViewer: StateFlow<Any> get() = addonViewerIdentity
+    private val searchIdentity = MutableStateFlow(Any())
+    internal val searchChanges: StateFlow<Any> get() = searchIdentity
+
+    /** Search preferences are device-only. Leave unrelated Home, detail and player slots alive. */
+    @Synchronized internal fun retireSearch() {
+        searchIdentity.value = Any()
+        for (name in listOf("search", "search-page", "home-bingecat-search")) slots.remove(name)?.close()
+    }
+
     private val playlistRevisions = MutableStateFlow(0L)
     // Read-only receipt identity: profile changes, including an ABA, advance this epoch.
     // Same-profile peer merges may invalidate mutation/resource revisions without replacing it.
@@ -854,6 +863,7 @@ internal class VortxNativeSession private constructor(
     private fun enterCheckpointUncertainty() {
         if (checkpointUncertain) return
         checkpointUncertain = true
+        retireSearch()
         addonViewerIdentity.value = Any()
         retireXperienceObservations()
         signalPlaylistInvalidation()
@@ -2081,6 +2091,7 @@ internal class VortxNativeSession private constructor(
                 beforeOwnerChange()
             } finally {
                 retireSlots()
+                searchIdentity.value = Any()
                 signalPlaylistInvalidation()
             }
         }
@@ -2189,9 +2200,19 @@ internal class VortxNativeSession private constructor(
     }
     @Synchronized private fun current(name: String, slot: Slot): Boolean =
         (if (slot.providerJob != null) acceptsSourceOwner(slot.owner) else accepts(slot.owner)) && slots[name] === slot
-    @Synchronized private fun bridge(name: String, slot: Slot): VortxResourceBridge {
+    @Synchronized private fun bridge(name: String, slot: Slot, admits: (() -> Boolean)? = null): VortxResourceBridge {
         check(current(name, slot)) { "Native request superseded" }
-        return VortxResourceBridge(transport).also { slot.bridges += it }
+        // The bridge serializes a request before scheduling its worker. Recheck at the actual
+        // handoff too, including legs that waited behind the search concurrency limit.
+        val guarded = if (admits == null) transport else object : VortxResourceTransport by transport {
+            override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
+                synchronized(this@VortxNativeSession) {
+                    check(slots[name] === slot && retainsPlaybackOwner(slot.owner) && admits()) { "Search changed" }
+                }
+                return transport.load(requestJson, cancellation)
+            }
+        }
+        return VortxResourceBridge(guarded).also { slot.bridges += it }
     }
     @Synchronized private fun retire(slot: Slot, bridge: VortxResourceBridge) {
         bridge.close()
@@ -2247,11 +2268,12 @@ internal class VortxNativeSession private constructor(
 
     /** A new request replaces only its own consumer slot. Close/profile/account changes fence all slots. */
     suspend fun load(name: String, owner: VortxNativeOwner,
-                     requests: List<Pair<VortxResourceRequest, List<VortxResourceAddon>>>): List<VortxResourceSnapshot> {
+                     requests: List<Pair<VortxResourceRequest, List<VortxResourceAddon>>>,
+                     admits: (() -> Boolean)? = null): List<VortxResourceSnapshot> {
         val slot = begin(name, owner)
         var completed = false
         try {
-            val bridge = bridge(name, slot)
+            val bridge = bridge(name, slot, admits)
             val result = requests.map { (request, addons) ->
                 check(current(name, slot)) { "Native request superseded" }
                 bridge.load("${scope.digest}:${owner.profileID}:${owner.revision}", request, addons).also {
@@ -2272,12 +2294,13 @@ internal class VortxNativeSession private constructor(
     suspend fun loadIncrementally(name: String, owner: VortxNativeOwner,
                                   requests: List<Pair<VortxResourceRequest, List<VortxResourceAddon>>>,
                                   publishUnavailable: Boolean = false,
+                                  admits: (() -> Boolean)? = null,
                                   onUpdate: suspend (List<VortxResourceSnapshot>, Boolean, UUID) -> Unit) {
         val slot = begin(name, owner)
         var completed = false
         try {
             collectNativeResourceBatch(requests.size, publishUnavailable = publishUnavailable, load = { index ->
-                val bridge = bridge(name, slot)
+                val bridge = bridge(name, slot, admits)
                 val (request, addons) = requests[index]
                 try {
                     bridge.load("${scope.digest}:${owner.profileID}:${owner.revision}", request, addons).also {

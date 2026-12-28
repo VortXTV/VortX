@@ -11,13 +11,14 @@ enum VortxResourceProjection {
               }) else { throw VortxNativeError.invalidResponse }
     }
     static func entry(_ group: VortxResourceGroup, request: VortxResourceRequest,
-                      registry: [VortxResourceAddon], generation: String? = nil) throws -> VortxJSON {
+                      registry: [VortxResourceAddon], generation: String? = nil, excluding: Set<String> = []) throws -> VortxJSON {
         var seen = Set<[String]>()
-        return try entry(group, request: request, registry: registry, generation: generation, seen: &seen)
+        return try entry(group, request: request, registry: registry, generation: generation, excluding: excluding, seen: &seen)
     }
 
     private static func entry(_ group: VortxResourceGroup, request: VortxResourceRequest,
-                              registry: [VortxResourceAddon], generation: String?, seen: inout Set<[String]>) throws -> VortxJSON {
+                              registry: [VortxResourceAddon], generation: String?, excluding: Set<String>,
+                              seen: inout Set<[String]>) throws -> VortxJSON {
         guard let addon = registry.first(where: { $0.id == group.addonId }) else { throw VortxNativeError.invalidResponse }
         let payload: VortxJSON
         if group.status == .ready {
@@ -30,6 +31,7 @@ enum VortxResourceProjection {
                     guard case .string(let type) = item["type"], !type.allSatisfy(\.isWhitespace),
                           case .string(let id) = item["id"], !id.allSatisfy(\.isWhitespace) else { return false }
                     hasIdentity = true
+                    guard excluding.isEmpty || !excluding.contains(type.lowercased()) else { return false }
                     return seen.insert([type, id]).inserted
                 }
                 if !items.isEmpty && !hasIdentity {
@@ -65,7 +67,8 @@ enum VortxResourceProjection {
 
     /// Pages append within the exact addon/type/catalog identity; the caller supplies accepted,
     /// ordered page snapshots. Different account owners can never be combined into one board.
-    static func board(pages: [VortxResourceSnapshot], registry: [VortxResourceAddon]) throws -> VortxJSON {
+    static func board(pages: [VortxResourceSnapshot], registry: [VortxResourceAddon],
+                      exclusions: [String: Set<String>] = [:]) throws -> VortxJSON {
         var rows: [[VortxJSON]] = []
         var keys: [[String]] = []
         var seenPages = Set<String>()
@@ -79,7 +82,8 @@ enum VortxResourceProjection {
                 // Exact page identity includes all extras (search/genre/skip), not just the title ID.
                 let pageKey = String(decoding: try JSONEncoder().encode(key + [String(decoding: JSONEncoder().encode(page.request.extra), as: UTF8.self)]), as: UTF8.self)
                 guard seenPages.insert(pageKey).inserted else { throw VortxNativeError.invalidResponse }
-                let value = try entry(group, request: page.request, registry: registry, generation: page.requestID, seen: &seenTitles[key, default: []])
+                let value = try entry(group, request: page.request, registry: registry, generation: page.requestID,
+                    excluding: exclusions[group.addonId] ?? [], seen: &seenTitles[key, default: []])
                 if let index = keys.firstIndex(of: key) { rows[index].append(value) }
                 else { keys.append(key); rows.append([value]) }
             }

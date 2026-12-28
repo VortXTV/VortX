@@ -124,7 +124,7 @@ class AndroidParityIntegrationContractTest {
                 Source.PHONE_HOME,
                 "onRemoveFromContinueWatching = viewModel::removeFromContinueWatching",
             ),
-            Requirement(Source.PHONE_HOME, "{ viewModel.loadNextPage(catalog) }"),
+            Requirement(Source.PHONE_HOME, "{ genres.page(catalog, viewModel::loadNextPage) }"),
             Requirement(Source.TV_HOME, "catalogLayout == HomeCatalogLayout.WALL"),
             Requirement(Source.TV_HOME, "remember(contentOwnerGeneration, catalogLayout)"),
             Requirement(Source.TV_HOME, "LaunchedEffect(contentOwnerGeneration, catalogLayout)"),

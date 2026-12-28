@@ -54,6 +54,7 @@ const vault = await import("./vault.ts");
 vault.startSessionAuthority();
 const { renderAddons, wireAddons } = await import("../views/addons.ts");
 const { renderBoardShell, loadBoard, disposeFeatured } = await import("../views/board.ts");
+const { disposeLibrary } = await import("../views/library.ts");
 const { disposeDiscover, renderDiscoverShell, loadDiscover, loadMoreDiscover } = await import("../views/discover.ts");
 const { renderSearchShell, bindSearchForm, disposeSearch, loadSearch, loadMoreSearch, updateSearchSuggestions } = await import("../views/search.ts");
 const { openDetail, closeDetail, handleDetailClick, refreshDesktopSources } = await import("../views/detail.ts");
@@ -111,7 +112,7 @@ function arrange() {
 }
 beforeEach(() => {
   streamReply=null; customMeta=null; quota=false; missingMeta=null; missingEpisodes=null; pending=new Map(); requests.length=0;
-  for (const [k] of local()) saved.delete(k);
+  for (const [k] of [...local(), ...policyEntries()]) saved.delete(k);
   saved.set(rosterKey, JSON.stringify(roster)); saved.set(selected,"one");
   allow(base);
   host.innerHTML="";
@@ -628,6 +629,588 @@ test("focus lookup never queues behind all four occupied foreground readers", as
   assert.equal(reads.length, 4, "a busy browse surface must not accumulate speculative work");
 });
 
+const searchToggle = (index, type) => `[data-search-type="${type}"][data-index="${index}"]`;
+const policyEntries = () => [...saved].filter(([key]) => key.startsWith("vortx.web.addon-search."));
+const policyEvent = key => window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+function setOff(list, index, type) {
+  show(list);
+  pick("search");
+  click(searchToggle(index, type));
+  assert.equal(find(searchToggle(index, type)).getAttribute("aria-pressed"), "false");
+  return policyEntries()[0];
+}
+
+function restoreSearchStorage() {
+  const before = new Map(saved);
+  return () => {
+    disposeSearch();
+    const changed = before.get(sessionKey) !== saved.get(sessionKey);
+    saved.clear();
+    for (const [key, value] of before) saved.set(key, value);
+    if (changed) policyEvent(sessionKey);
+  };
+}
+
+async function deletionLeavesNoSearchData(t, mode) {
+  const restore = restoreSearchStorage();
+  if (mode === "account" && !saved.has(sessionKey)) {
+    saved.set(sessionKey, session("test"));
+    policyEvent(sessionKey);
+  }
+  const original = profiles.profiles().map(profile => ({ ...profile }));
+  t.after(() => { profiles.mergeSyncedProfiles(original); restore(); });
+  saved.set(selected, "one");
+  store.addRecentSearch("Owner search");
+  saved.set(selected, "two");
+  store.addRecentSearch("Earlier viewer");
+  assert.ok(store.recentSearches().includes("Earlier viewer"));
+  const [key] = setOff(base, 0, "movie");
+  saved.set(selected, "one");
+  profiles.deleteProfile("two");
+  assert.equal(profiles.profiles().some(profile => profile.id === "two"), false);
+  assert.equal(store.recentSearches()[0], "Owner search");
+  assert.ok(profiles.mergeSyncedProfiles([{ id: "one", name: "Owner", main: true }, { id: "two", name: "Restored" }]));
+  saved.set(selected, "two");
+  renderSearchShell(host, "");
+  assert.equal(host.textContent.includes("Earlier viewer"), false);
+  assert.deepEqual(store.recentSearches(), []);
+  assert.equal(saved.has(key), false);
+}
+
+test("guest profile deletion clears only its Search terms and choices", t => deletionLeavesNoSearchData(t, "guest"));
+
+for (const selector of [".recent-chip", ".suggest-recent", ".suggest-row:not(.suggest-recent)"]) {
+  test("Search links stop at a viewer change: " + selector, async t => {
+    const original = location.hash, restore = restoreSearchStorage();
+    t.after(() => { restore(); location.hash = original; });
+    location.hash = "#/search/";
+    store.addRecentSearch("Earlier");
+    renderSearchShell(host, "");
+    bindSearchForm(() => base, () => assert.fail("unexpected submit"));
+    if (selector !== ".recent-chip") await updateSearchSuggestions(base, "Ear");
+    const control = find(selector);
+    assert.ok(control);
+    const cancelled = type => {
+      const event = new FakeEvent(type, { bubbles: true, cancelable: true });
+      control.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    assert.equal(cancelled("click"), false);
+    // The storage event can arrive after the user clicks a link from the old form.
+    saved.set(selected, "two");
+    assert.equal(cancelled("click"), true);
+    assert.equal(cancelled("auxclick"), true);
+  });
+}
+
+test("Search choices are per installation and type, keep order, and cover suggestions, paging and reload", async () => {
+  const first = make("First"), second = make("Second");
+  first.manifest.name = second.manifest.name = "Same";
+  first.manifest.catalogs.push(make("Shows", "series").manifest.catalogs[0]);
+  second.manifest.catalogs.push(make("OtherShows", "series").manifest.catalogs[0]);
+  const list = [first, second, C];
+  allow(list);
+  const [key, raw] = setOff(list, 0, "movie");
+  assert.match(panel().textContent, /search only/i);
+  assert.equal(document.activeElement, find(searchToggle(0, "movie")));
+  assert.equal(find(searchToggle(0, "series")).getAttribute("aria-pressed"), "true");
+  assert.equal(find(searchToggle(2, "series")), null);
+  assert.notEqual(find(searchToggle(0, "movie")).getAttribute("aria-label"), find(searchToggle(1, "movie")).getAttribute("aria-label"));
+  assert.match(key, /^vortx\.web\.addon-search\.[0-9a-f]{64}$/);
+  assert.doesNotMatch(key + raw + panel().innerHTML, /secret|invalid|https|First|Second|shared|one/);
+  assert.doesNotMatch(store.exportBackup(), /addon-search/);
+  assert.equal(local().length, 0);
+  assert.deepEqual(requests, []);
+  show(list); pick("search");
+  assert.equal(find(searchToggle(0, "movie")).getAttribute("aria-pressed"), "false");
+  click(searchToggle(1, "series"));
+  move(1);
+  assert.equal(find(searchToggle(0, "series")).getAttribute("aria-pressed"), "false");
+  assert.equal(find(searchToggle(1, "movie")).getAttribute("aria-pressed"), "false");
+  const prior = local();
+  renderSearchShell(host, "bird");
+  await updateSearchSuggestions(list, "bird");
+  await loadSearch(list, "bird", false);
+  await loadMoreSearch();
+  const typed = requests.map(([id,path]) => id + "/" + path.split("/")[3]);
+  assert.deepEqual(typed, ["second/movie","first/series","second/movie","first/series","charlie/tv",
+    "second/movie","first/series","charlie/tv"]);
+  assert.deepEqual(local(), prior);
+  show(list); pick("search"); click("[data-order-reset]");
+  assert.equal(find(searchToggle(0, "movie")).getAttribute("aria-pressed"), "false");
+  pick("catalog"); assert.deepEqual(names(), ["Same","Same","Charlie"]);
+  pick("stream"); assert.deepEqual(names(), ["Same","Same","Charlie"]);
+  disposeSearch();
+});
+
+test("Search choices cannot promote a limited or unsupported service or fall back from explicit BingeCat", async () => {
+  const b = make("Dedicated"), invalid = make("Unsupported");
+  b.transportUrl = "https://bingecat.com/stremio/synthetic/manifest.json";
+  b.manifest.catalogs.push(make("Shows", "series").manifest.catalogs[0]);
+  invalid.manifest.resources = [{ name: "catalog", types: ["series"] }];
+  const list = [A, invalid, b];
+  allow(list);
+  setOff(list, 0, "movie");
+  assert.deepEqual(names(), ["Alpha","Dedicated"]);
+  click(searchToggle(1, "series"));
+  renderSearchShell(host, "quiet");
+  await loadSearch(list, "quiet", false);
+  await updateSearchSuggestions(list, "quiet");
+  assert.deepEqual(requests, []);
+  assert.match(find("#search-grid").textContent, /add-ons/i);
+  renderSearchShell(host, "", true);
+  bindSearchForm(() => list, () => assert.fail("wrong route"));
+  find("#search-input").value = "quiet";
+  find("#search-form").dispatchEvent(new FakeEvent("submit"));
+  await tick();
+  assert.equal(requests.length, 1);
+  assert.match(requests[0][1], /catalog\/movie\//);
+  assert.equal(requests[0][0], "bingecat");
+  disposeSearch();
+  show(list); pick("search"); click(searchToggle(1, "movie"));
+  renderSearchShell(host, "", true);
+  bindSearchForm(() => list, () => assert.fail("wrong route"));
+  find("#search-input").value = "quiet";
+  find("#search-form").dispatchEvent(new FakeEvent("submit"));
+  await tick();
+  assert.equal(requests.length, 1);
+  disposeSearch();
+});
+
+test("Search choices protect guest switches, revoked and unfamiliar installs, quota errors and unreadable settings", async () => {
+  const [key, raw] = setOff(base, 0, "movie");
+  saved.set(selected, "two");
+  click(searchToggle(0, "movie"));
+  assert.equal(saved.get(key), raw);
+  await tick();
+  show(); pick("search");
+  assert.equal(find(searchToggle(0, "movie")).getAttribute("aria-pressed"), "true");
+  saved.set(selected, "one");
+  show(); pick("search");
+  quota = true;
+  click(searchToggle(0, "movie"));
+  assert.match(panel().querySelector('[role="status"]').textContent, /save/i);
+  assert.equal(find(searchToggle(0, "movie")).getAttribute("aria-pressed"), "false");
+  quota = false;
+  await tick();
+  allow([A]); show(); pick("search");
+  assert.deepEqual(names(), ["Alpha"]);
+  requests.length = 0;
+  renderSearchShell(host, "sample");
+  await loadSearch([...base, make("Unknown")], "sample", false);
+  assert.deepEqual(requests, []);
+  saved.set(key, "{broken");
+  await updateSearchSuggestions([A], "sample");
+  await loadSearch([A], "sample", false);
+  assert.deepEqual(requests, []);
+  show(); pick("search");
+  assert.match(panel().textContent, /unavailable|unreadable|could not read/i);
+  click("[data-search-reset]");
+  assert.equal(saved.has(key), false);
+  renderSearchShell(host, "sample");
+  await loadSearch(base, "sample", false);
+  assert.deepEqual(requests.map(([id]) => id), ["alpha"]);
+  disposeSearch();
+});
+
+test("Search choices retired during a debounce, suggestion, reader wait or response never leak a query or result", async t => {
+  const [key, blocked] = setOff(base, 0, "movie");
+  saved.delete(key);
+  const page = deferredSearch(t);
+  saved.set(key, blocked);
+  page.invoke(220);
+  await tick();
+  assert.deepEqual(page.writes, []);
+  assert.deepEqual(requests, []);
+  saved.delete(key);
+  page.mount();
+  const held = holdCatalogs(t, () => true);
+  const hint = updateSearchSuggestions(base, "first");
+  const initial = loadSearch(base, "first", false);
+  const { catalogPages } = await import("./addon.ts");
+  const cursor = catalogPages({ addon: A, def: A.manifest.catalogs[0] });
+  assert.equal(held.calls.length, 4);
+  const queued = loadSearch(base, "second", false);
+  saved.set(key, blocked);
+  policyEvent(key);
+  assert.ok(held.calls.every(call => call.signal.aborted));
+  held.release();
+  await Promise.all([hint, initial, queued]);
+  assert.equal(held.calls.length, 4);
+  assert.deepEqual(requests, []);
+  assert.equal(find("#search-suggest").hidden, true);
+  assert.equal(find("#search-grid").querySelector("a.poster"), null);
+  assert.ok((await cursor.read(() => true)).length, "a browse request remains available");
+  disposeSearch();
+});
+
+test("Search choices retire a held retry and paging action, even after the setting switches back", async t => {
+  const [key, blocked] = setOff(base, 0, "movie");
+  saved.delete(key);
+  const original = globalThis.fetch;
+  const calls = [];
+  t.after(() => { globalThis.fetch = original; disposeSearch(); });
+  globalThis.fetch = async (url, options) => {
+    calls.push(url);
+    return url.includes("/movie/") ? new Response("", { status: 503 }) : original(url, options);
+  };
+  renderSearchShell(host, "sample");
+  bindSearchForm(() => base, () => assert.fail("unexpected submit"));
+  await loadSearch(base, "sample", false);
+  const retry = find('[data-action="search-retry"]'), more = find('[data-action="search-more"]');
+  assert.ok(retry && more && find("#search-grid").querySelector("a.poster"));
+  saved.set(key, blocked);
+  await loadMoreSearch(true, retry);
+  await loadMoreSearch(false, more);
+  assert.equal(calls.length, 3);
+  policyEvent(key);
+  saved.delete(key);
+  policyEvent(key);
+  await loadMoreSearch(true);
+  await loadMoreSearch(false);
+  assert.equal(calls.length, 3);
+  assert.equal(find("#search-grid").querySelector("a.poster"), null);
+});
+
+test("Search choices keep a queued provider and stale manifest from being retargeted", async t => {
+  const list = [make("Alpha"), make("Bravo", "series"), C, make("Delta", "channel"), make("Echo", "other")];
+  allow(list);
+  const held = holdCatalogs(t, () => true);
+  renderSearchShell(host, "sample");
+  const initial = loadSearch(list, "sample", false);
+  assert.equal(held.calls.length, 4);
+  list.at(-1).manifest.catalogs = [];
+  held.release();
+  await initial;
+  assert.equal(held.calls.length, 4);
+  disposeSearch();
+});
+
+test("Search choices reject cache reuse, redirects and unrecognised BingeCat configurations on every query path", async t => {
+  const b = make("Private");
+  b.transportUrl = "https://BINGECAT.COM./stremio/opaque/manifest.json?setting=test";
+  const list = [b, A];
+  allow(list);
+  const calls = [], original = globalThis.fetch;
+  globalThis.fetch = (url, init) => { calls.push({ url, init }); return original(url, init); };
+  t.after(() => { globalThis.fetch = original; disposeSearch(); });
+  renderSearchShell(host, "term");
+  await updateSearchSuggestions(list, "term");
+  await loadSearch(list, "term", false);
+  await loadMoreSearch();
+  assert.equal(calls.length, 3);
+  for (const { url, init } of calls) {
+    assert.equal(new URL(url).hostname, "alpha.invalid");
+    assert.equal(init.cache, "no-store");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.credentials, "omit");
+    assert.equal(init.referrerPolicy, "no-referrer");
+  }
+});
+
+test("Search choices refresh only matching controls across tabs and cannot overwrite changed or unavailable storage", async t => {
+  const [key, blocked] = setOff(base, 0, "movie");
+  const toggle = searchToggle(0, "movie");
+  const old = find(toggle);
+  policyEvent(key + "other");
+  assert.equal(find(toggle), old);
+  saved.delete(key);
+  policyEvent(key);
+  assert.equal(find(toggle).getAttribute("aria-pressed"), "true");
+  old.click();
+  assert.equal(saved.has(key), false);
+  saved.set(key, blocked);
+  click(toggle);
+  assert.equal(saved.get(key), blocked, "a pre-event click cannot overwrite the adjacent tab");
+  const get = localStorage.getItem;
+  t.after(() => { localStorage.getItem = get; disposeSearch(); });
+  localStorage.getItem = name => {
+    if (name === key) throw Error("storage unavailable");
+    return get(name);
+  };
+  renderSearchShell(host, "term");
+  await loadSearch(base, "term", false);
+  await updateSearchSuggestions(base, "term");
+  assert.deepEqual(requests, []);
+});
+
+test("Search choices exclude blocked types throughout typed grid and later focused suggestions", async t => {
+  setOff(base, 0, "movie");
+  click(searchToggle(1, "series"));
+  const page = deferredSearch(t);
+  page.invoke(220);
+  await tick();
+  assert.deepEqual(requests.map(([id]) => id), ["charlie"]);
+  assert.doesNotMatch(find("#search-suggest").textContent, /alpha|bravo/);
+  assert.doesNotMatch(find("#search-grid").textContent, /alpha|bravo/);
+  page.input.dispatchEvent(new FakeEvent("focus"));
+  await tick();
+  assert.deepEqual(requests.map(([id]) => id), ["charlie","charlie"]);
+  disposeSearch();
+});
+
+test("Search choices do not send a previous query to the built-in fallback when installation storage is unreadable", async t => {
+  const { CINEMETA_URL } = await import("./addon.ts");
+  const builtin = { ...make("Default"), transportUrl: CINEMETA_URL };
+  const get = localStorage.getItem;
+  t.after(() => { localStorage.getItem = get; disposeSearch(); });
+  renderSearchShell(host, "term");
+  for (const raw of ["{broken", "{}", '["invalid",42]', "", undefined]) {
+    localStorage.getItem = name => {
+      if (name !== installed) return get(name);
+      if (raw === undefined) throw Error("unavailable");
+      return raw;
+    };
+    assert.ok(store.installedUrls().includes(CINEMETA_URL), "metadata still has the ordinary default");
+    await loadSearch([builtin], "term", false);
+    await updateSearchSuggestions([builtin], "term");
+  }
+  assert.deepEqual(requests, []);
+});
+
+test("Search choices keep reflected configuration out of control and retry labels", async t => {
+  const provider = make("Alpha");
+  provider.manifest.name = "Provider secret-Alpha";
+  const list = [provider];
+  show(list); pick("search");
+  assert.doesNotMatch(panel().innerHTML, /secret-Alpha/);
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; disposeSearch(); });
+  globalThis.fetch = async () => new Response("", { status: 503 });
+  renderSearchShell(host, "sample");
+  await loadSearch(list, "sample", false);
+  assert.match(find("#search-more-wrap").textContent, /Retry/);
+  assert.doesNotMatch(find("#search-more-wrap").textContent, /secret-Alpha/);
+});
+
+test("Search choices do not expose the owner’s recent queries through an unavailable viewer", async t => {
+  const recent = "vortx.web.recent.v1", old = saved.get(recent);
+  t.after(() => { if (old === undefined) saved.delete(recent); else saved.set(recent, old); });
+  saved.set(recent, JSON.stringify(["owner phrase"]));
+  renderSearchShell(host, "");
+  assert.match(find("#search-grid").textContent, /owner phrase/);
+  saved.set(selected, "removed");
+  renderSearchShell(host, "");
+  await updateSearchSuggestions(base, "owner");
+  assert.doesNotMatch(host.textContent, /owner phrase/);
+  await loadSearch(base, "unknown viewer");
+  assert.deepEqual(JSON.parse(saved.get(recent)), ["owner phrase"]);
+  assert.deepEqual(requests, []);
+  disposeSearch();
+});
+
+for (const change of ["profile", "install", "local reload"]) {
+  test("Search privacy retires visible query, posters and actions immediately on " + change, async t => {
+    const previous = { history: globalThis.history, hash: location.hash, title: document.title };
+    t.after(() => { disposeSearch(); globalThis.history = previous.history; location.hash = previous.hash; document.title = previous.title; });
+    location.hash = "#/search/earlier";
+    document.title = "earlier · Search · VortX";
+    globalThis.history = { replaceState(_state, _title, hash) { location.hash = hash; } };
+    const submits = [];
+    renderSearchShell(host, "earlier");
+    bindSearchForm(() => base, query => submits.push(query));
+    const old = find("#search-form");
+    await loadSearch(base, "earlier", false);
+    await updateSearchSuggestions(base, "earlier");
+    assert.ok(find("#search-grid").querySelector("a.poster"));
+    assert.ok(find('[data-action="search-more"]'));
+    const count = requests.length;
+    if (change === "profile") { saved.set(selected, "two"); policyEvent(selected); }
+    else if (change === "install") { allow([B]); policyEvent(installed); }
+    else disposeSearch(true);
+    assert.equal(location.hash, "#/search/");
+    assert.equal(document.title, "Search · VortX");
+    assert.doesNotMatch(host.innerHTML, /earlier|alpha|bravo|charlie|search-more"/i);
+    assert.equal(old.isConnected, false);
+    old.dispatchEvent(new FakeEvent("submit"));
+    await loadMoreSearch();
+    assert.deepEqual(submits, []);
+    assert.equal(requests.length, count);
+    if (change !== "local reload") {
+      find("#search-input").value = "fresh";
+      find("#search-form").dispatchEvent(new FakeEvent("submit"));
+      assert.deepEqual(submits, ["fresh"]);
+      await loadSearch(base, "fresh", false);
+      const providers = requests.slice(count).map(([name]) => name);
+      assert.deepEqual(providers, change === "install" ? ["bravo"] : ["alpha","bravo","charlie"]);
+    }
+  });
+}
+
+test("Search privacy keeps subdomains private and removes excluded mixed titles through suggestions, retry and paging", async t => {
+  const privateHost = make("Private"), both = make("Alpha");
+  privateHost.transportUrl = "https://catalogue.BINGECAT.com./public/manifest.json";
+  both.manifest.catalogs.push(make("Shows", "series").manifest.catalogs[0]);
+  const list = [both, privateHost];
+  allow(list);
+  setOff(list, 0, "movie");
+  const original = globalThis.fetch, paths = [];
+  t.after(() => { disposeSearch(); globalThis.fetch = original; });
+  globalThis.fetch = async (url) => {
+    paths.push(url);
+    if (paths.length === 3) return new Response("", { status: 503 });
+    const more = url.includes("skip=");
+    return Response.json({metas:[
+      { type: "movie", id: "m" + more, name: "Excluded movie" },
+      { type: "series", id: "s" + more, name: more ? "More shows" : "First show" },
+    ]});
+  };
+  renderSearchShell(host, "sample");
+  await updateSearchSuggestions(list, "sample");
+  assert.match(find("#search-suggest").textContent, /First show/);
+  assert.doesNotMatch(find("#search-suggest").textContent, /Excluded/);
+  await loadSearch(list, "sample", false);
+  await loadMoreSearch();
+  const retry = find('[data-action="search-retry"]');
+  assert.ok(retry);
+  await loadMoreSearch(true, retry);
+  assert.match(find("#search-grid").textContent, /First show.*More shows/s);
+  assert.doesNotMatch(find("#search-grid").textContent, /Excluded/);
+  assert.equal(paths.length, 4);
+  assert.ok(paths.every(url => url.includes("Alpha.invalid/") && url.includes("/catalog/series/")));
+  assert.ok(paths.slice(2).every(url => url.includes("skip=2")), "excluded entries still count toward provider offsets");
+});
+
+test("Search privacy never sends ordinary queries to a private service subdomain", async () => {
+  const privateHost = make("Private");
+  privateHost.transportUrl = "https://search.BINGECAT.com./stremio/synthetic/manifest.json";
+  const list = [privateHost, A];
+  allow(list);
+  renderSearchShell(host, "sample");
+  await updateSearchSuggestions(list, "sample");
+  await loadSearch(list, "sample", false);
+  await loadMoreSearch();
+  assert.deepEqual(requests.map(([id]) => id), ["alpha","alpha","alpha"]);
+  disposeSearch();
+});
+
+for (const restriction of ["manifest type", "resource type", "duplicate search", "duplicate skip"]) {
+  test("Search capability excludes a conflicting " + restriction + " from controls and every query path", async t => {
+    t.after(disposeSearch);
+    const { catalogRefs, catalogPages, fetchSearchPage } = await import("./addon.ts");
+    const row = make("Restricted"), def = row.manifest.catalogs[0];
+    row.manifest.resources = [{ name: "catalog" }];
+    if (restriction === "manifest type") row.manifest.types = ["series"];
+    else if (restriction === "resource type") row.manifest.resources.push({ name: "catalog", types: ["series"] });
+    else {
+      const name = restriction.split(" ")[1];
+      def.extra = [{ name }, { name, options: ["permitted"] }];
+    }
+    const list = [row, A];
+    allow(list);
+    assert.equal(catalogRefs([row]).length, 1, "ordinary browse is unchanged");
+    show(list); pick("search");
+    assert.deepEqual(names(), ["Alpha"]);
+    renderSearchShell(host, "unavailable");
+    await loadSearch(list, "unavailable", false);
+    await updateSearchSuggestions(list, "unavailable");
+    await loadMoreSearch();
+    assert.deepEqual(requests.map(([name]) => name), ["alpha", "alpha", "alpha"]);
+    assert.deepEqual(await fetchSearchPage({ addon: row, def }, "unavailable"), []);
+    assert.equal(await catalogPages({ addon: row, def }, "unavailable").read(() => true), null);
+    assert.equal(requests.length, 3);
+  });
+}
+
+for (const dedicated of [false, true]) {
+  test("Search capability honours split catalogue resource grants for " + (dedicated ? "BingeCat" : "ordinary search"), async t => {
+    t.after(disposeSearch);
+    const row = make("Split");
+    if (dedicated) row.transportUrl = "https://bingecat.com/stremio/synthetic/manifest.json";
+    row.manifest.types = ["movie", "series"];
+    row.manifest.resources = [{ name: "catalog", types: ["movie"] }, { name: "catalog", types: ["series"] }];
+    row.manifest.catalogs.push(make("Shows", "series").manifest.catalogs[0]);
+    const list = [row, A, B];
+    allow(list);
+    show(list); pick("search");
+    assert.deepEqual(names(), ["Split", "Alpha", "Bravo"]);
+    for (const type of ["movie", "series"]) assert.equal(find(searchToggle(0, type)).getAttribute("aria-pressed"), "true");
+    renderSearchShell(host, "sample", dedicated);
+    if (dedicated) {
+      bindSearchForm(() => list, () => assert.fail("unexpected fallback"));
+      find("#search-input").value = "sample";
+      find("#search-form").dispatchEvent(new FakeEvent("submit"));
+      await tick();
+    } else {
+      await loadSearch(list, "sample", false);
+    }
+    assert.deepEqual(requests.map(([name]) => name), Array(2).fill(dedicated ? "bingecat" : "split"));
+    assert.match(requests[0][1], /catalog\/movie\//);
+    assert.match(requests[1][1], /catalog\/series\//);
+  });
+}
+
+test("Search capability rechecks a held direct suggestion and cursor when an object resource loses its type", async t => {
+  const { catalogPages, fetchSearchPage } = await import("./addon.ts");
+  const addon = make("Held"), ref = { addon, def: addon.manifest.catalogs[0] };
+  addon.manifest.resources = [{ name: "catalog", types: ["movie"] }];
+  const held = holdCatalogs(t, () => true);
+  const focus = fetchSearchPage(ref, "sample"), page = catalogPages(ref, "sample").read(() => true);
+  assert.equal(held.calls.length, 2);
+  addon.manifest.types = ["series"];
+  held.release();
+  assert.deepEqual(await focus, []);
+  assert.equal(await page, null);
+});
+
+test("Search capability keeps explicit BingeCat within manifest, query and continuation grants", async t => {
+  t.after(disposeSearch);
+  const service = make("Limited"), def = service.manifest.catalogs[0];
+  service.transportUrl = "https://bingecat.com/stremio/synthetic/manifest.json";
+  service.manifest.resources = [{ name: "catalog" }];
+  const list = [service, A];
+  allow(list);
+  const submit = async () => {
+    renderSearchShell(host, "", true);
+    bindSearchForm(() => list, () => assert.fail("a private query escaped to an ordinary provider"));
+    find("#search-input").value = "sample";
+    find("#search-form").dispatchEvent(new FakeEvent("submit"));
+    await tick();
+  };
+  service.manifest.types = ["series"];
+  await submit();
+  assert.deepEqual(requests, []);
+  service.manifest.types = ["movie"];
+  def.extra = [{ name: "search" }, { name: "search", options: ["permitted"] }];
+  await submit();
+  assert.deepEqual(requests, []);
+  def.extra = [{ name: "search", options: ["sample"] }];
+  await submit();
+  assert.deepEqual(requests.map(([name]) => name), ["bingecat"]);
+  service.manifest.types = ["series"];
+  await loadMoreSearch();
+  assert.equal(requests.length, 1);
+});
+
+test("Search capability applies one switch to all type spellings and mixed replies without extra fanout", async t => {
+  const row = make("Variant", "Movie");
+  row.manifest.catalogs.push(make("Shows", "SERIES").manifest.catalogs[0]);
+  const list = [row, A, B];
+  allow(list);
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; disposeSearch(); });
+  globalThis.fetch = async (url, options) => {
+    const body = await (await original(url, options)).json();
+    return Response.json({ metas: body.metas.map(item => ({ ...item, type: "mOvIe" })) });
+  };
+  renderSearchShell(host, "sample");
+  await loadSearch(list, "sample", false);
+  assert.deepEqual(requests.map(([name]) => name), ["variant", "variant"]);
+  disposeSearch();
+  requests.length = 0;
+  setOff(list, 0, "movie");
+  assert.equal(find(searchToggle(0, "series")).getAttribute("aria-pressed"), "true");
+  click(searchToggle(1, "movie"));
+  renderSearchShell(host, "sample");
+  await loadSearch(list, "sample", false);
+  await updateSearchSuggestions(list, "sample");
+  await loadMoreSearch();
+  assert.equal(requests.length, 3);
+  assert.ok(requests.every(([name, path]) => name === "variant" && path.includes("/SERIES/")));
+  assert.equal(find("#search-grid").querySelector("a.poster"), null);
+  assert.equal(find("#search-suggest").querySelector(".suggest-name"), null);
+});
+
 test("BingeCat search uses an installed search-only catalogue without forwarding to the default provider or recent history", async () => {
   const b = make("BingeCat");
   b.transportUrl = "https://bingecat.com/stremio/opaque/manifest.json";
@@ -1103,6 +1686,47 @@ test("guest retirement before a storage event, signed-in binding change and bloc
   show();assert.equal(find('[data-order-move="up"]:not([disabled])'),null);
 });
 
+test("Search privacy isolates guest and account history before native projection and across account switches", async t => {
+  const recent = "vortx.web.recent.v1", old = saved.get(recent);
+  const change = id => {
+    saved.set(sessionKey, JSON.stringify({ ...JSON.parse(session("test")), account: { id } }));
+    policyEvent(sessionKey);
+  };
+  t.after(() => {
+    disposeSearch();
+    if (old === undefined) saved.delete(recent); else saved.set(recent, old);
+    change("account");
+  });
+  saved.set(recent, JSON.stringify(["guest term"]));
+  change("account-red");
+  renderSearchShell(host, "");
+  assert.doesNotMatch(host.textContent, /guest term/);
+  assert.deepEqual(store.recentSearches(), []);
+  bindSearchForm(() => base, () => assert.fail("unexpected submit"));
+  await loadSearch(base, "red term");
+  assert.deepEqual(store.recentSearches(), ["red term"]);
+  assert.deepEqual(JSON.parse(saved.get(recent)), ["guest term"]);
+  assert.doesNotMatch(store.exportBackup(), /red term|guest term/);
+  change("account-blue");
+  assert.doesNotMatch(host.innerHTML, /red term|guest term|a class="poster/);
+  assert.deepEqual(store.recentSearches(), []);
+  store.addRecentSearch("blue term");
+  saved.set(selected, "two");
+  assert.deepEqual(store.recentSearches(), []);
+  store.addRecentSearch("second viewer");
+  saved.set(selected, "one");
+  assert.deepEqual(store.recentSearches(), ["blue term"]);
+  change("account-red");
+  assert.deepEqual(store.recentSearches(), ["red term"]);
+  assert.deepEqual(JSON.parse(saved.get(recent)), ["guest term"]);
+  for (const [key, raw] of saved) {
+    if (/red term|blue term|second viewer/.test(raw)) assert.doesNotMatch(key, /account-red|account-blue|one|two/);
+  }
+});
+
+// The account transition deliberately retires guest authority in this test process.
+test("account profile deletion clears only its Search terms and choices", t => deletionLeavesNoSearchData(t, "account"));
+
 test("native disabled providers never reach controls or search, and profile bindings stay separate", async () => {
   saved.set(sessionKey,session("native"));
   window.dispatchEvent(Object.assign(new Event("storage"),{key:sessionKey}));
@@ -1143,6 +1767,50 @@ test("native disabled providers never reach controls or search, and profile bind
       assert.deepEqual(requests,[],"a stale loaded array cannot overrule a blocked projection");
     }
   } finally { profiles.setNativeProfiles("",null);store.setNativeAccountProjection(null); }
+});
+
+test("Search choices honour native disabled defaults, account bindings and live withdrawals", async () => {
+  const { CINEMETA_URL } = await import("./addon.ts");
+  const builtin = { ...make("Default"), transportUrl: CINEMETA_URL };
+  const list = [builtin, A, B];
+  const entries = list.map(addon => ({ identity: addon.transportUrl, addon }));
+  const scope = "account.account";
+  saved.set(sessionKey,session("native"));
+  policyEvent(sessionKey);
+  function project(binding, disabledAddons) {
+    const profile = { ...roster[0], binding, main:true, restricted:false, settings:{ disabledAddons } };
+    profiles.setNativeProfiles(scope,[profile]);
+    store.setNativeAccountProjection({ scope, profiles:[profile], ownerAddons:entries, addonsByProfile:{one:entries},
+      addonOrderByProfile:{one:entries.map(e=>e.identity)},libraryByProfile:{},watchlistByProfile:{} });
+  }
+  try {
+    project("first",[CINEMETA_URL]);
+    const [key, raw] = setOff(list, 0, "movie");
+    assert.deepEqual(names(), ["Alpha","Bravo"]);
+    project("second",[CINEMETA_URL]);
+    click(searchToggle(0,"movie"));
+    assert.equal(saved.get(key),raw);
+    show(list); pick("search");
+    assert.equal(find(searchToggle(0, "movie")).getAttribute("aria-pressed"), "true");
+    project("first",[CINEMETA_URL]);
+    renderSearchShell(host, "bird");
+    await loadSearch(list,"bird",false);
+    assert.deepEqual(requests.map(([id]) => id),["bravo"]);
+    const get = localStorage.getItem;
+    try {
+      localStorage.getItem = name => name.startsWith(installed + ".edits.") ? "{broken" : get(name);
+      await updateSearchSuggestions(list, "bird");
+      assert.equal(requests.length, 1, "an unreadable withdrawal must not restore the original provider");
+    } finally { localStorage.getItem = get; }
+    project("first",[CINEMETA_URL,B.transportUrl]);
+    await loadMoreSearch();
+    await updateSearchSuggestions(list,"bird");
+    assert.equal(requests.length,1);
+  } finally {
+    disposeSearch();
+    profiles.setNativeProfiles("",null);
+    store.setNativeAccountProjection(null);
+  }
 });
 
 test("delivered profile replacement with identical final storage retires the original controls", () => {
@@ -4354,7 +5022,7 @@ async function openingAtBoot(t, route) {
     bindFocusLookup(read) { const lookup = bindFocusLookup(read); t.after(lookup.dispose); return lookup; },
     el: () => host, closeDetail,
     disposeLogin: noop, disposeApprove: noop, disposeSettingsHistory: noop,
-    markActiveNav: noop, disposeFeatured: noop, disposeSearch, disposeDiscover, liveChannelLookup: noop,
+    markActiveNav: noop, disposeFeatured: noop, disposeSearch, disposeDiscover, disposeLibrary, liveChannelLookup: noop,
     isPlayerOpen: () => playing, closePlayer: () => assert.fail("boot closed playback"),
     parseRoute: () => ({ ...route }),
     onRouteChange: fn => { assert.equal(notify, undefined, "only one router subscription"); notify = fn; fn({ ...route }); },

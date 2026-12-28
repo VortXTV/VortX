@@ -305,6 +305,9 @@ final class CoreBridge: ObservableObject {
         func owns(_ original: PlaybackMutationTarget?) -> Bool {
             original == PlaybackMutationTarget.native(binding)
         }
+        func isCurrent(registryGeneration: UUID) -> Bool {
+            isCurrent() && facade.registryBinding?.generation == registryGeneration
+        }
         func isCurrent() -> Bool {
             guard originalInstallationIsCurrent(), originalEpochIsCurrent(),
                   CredentialScopeRegistry.shared.isCurrent(binding.credential),
@@ -3743,13 +3746,73 @@ final class CoreBridge: ObservableObject {
         let selected: Selection?
     }
 
+    @Published private(set) var installedSearchRevision = UUID()
+
+    @MainActor
+    func installedSearchChoice(for transport: String) -> VortxNativeCoreFacade.SearchChoice? {
+        let profiles = ProfileStore.shared
+        guard !enginePublicationBlocked, !profiles.needsPicker, profiles.active?.isKids == false,
+              !profiles.isAddonDisabledForActive(base: transport),
+              let (facade, profile) = nativePlaybackBinding(captureNativePlaybackTarget()),
+              profile == profiles.activeID else { return nil }
+        return facade.installedSearchChoice(for: transport)
+    }
+
+    @MainActor
+    func setInstalledSearch(_ enabled: Bool, type: String, for transport: String,
+                            replacing choice: VortxNativeCoreFacade.SearchChoice) -> Bool {
+        guard let facade = nativeFacade, installedSearchChoice(for: transport) == choice else { return false }
+        let saved = facade.setInstalledSearch(enabled, type: type, for: transport, replacing: choice)
+        // Do not replay the last text against a different set of recipients.
+        nativeFacadeLock.withLock { nativeSearchRequestScope = nil }
+        searchLoaded = false
+        searchPageOptions = []
+        _ = searchPublication.prepare("")
+        searchResults = []
+        searchSuggestions = []
+        searchIsLoading = false
+        installedSearchRevision = UUID()
+        return saved
+    }
+
+    /// Explicit single-provider searches also retain the original viewer and installation
+    /// through delayed title resolution, pagination and response delivery.
+    @MainActor
+    func captureInstalledSearch(for transport: String) -> (@Sendable (String) -> Bool)? {
+        guard let choice = installedSearchChoice(for: transport),
+              let reader = captureNativePlaybackReadCapability(captureNativePlaybackTarget()) else { return nil }
+        let identity = ProfileAddonPreferencesPolicy.identity(transport)
+        return { type in
+            choice.allows(type) && reader.isCurrent() && !ProfileStore.activeIsKids()
+                && !ProfileStore.activeDisabledAddons().contains(identity)
+                && reader.facade.installedSearchChoice(for: transport) == choice
+        }
+    }
+
+    @MainActor
+    func captureCinemetaSearch() -> AddonClient.TitleSearchPermit? {
+        let base = AddonClient.cinemeta + "/manifest.json"
+        guard let permitted = captureInstalledSearch(for: base),
+              let addon = addons.first(where: { $0.transportUrl == base }),
+              addon.manifest.id == "com.linvo.cinemeta" else { return nil }
+        let catalogs = addon.manifest.catalogs.filter { $0.id == "top" && $0.permitsSearch && addon.manifest.offers($0) }
+        return { type, query in
+            permitted(type) && catalogs.contains { $0.type == type && $0.accepts(query: query, skip: nil) }
+        }
+    }
+
     /// Call synchronously when the text changes, before starting a debounce. This retires the old
     /// query immediately; search(_:) still calls it for direct submissions and existing callers.
-    @MainActor
-    func prepareSearch(_ query: String) {
+    @MainActor @discardableResult
+    func prepareSearch(_ query: String) -> @MainActor () -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let prepared = searchPublication.prepare(trimmed)
-        guard prepared.changed else { return }
+        let owner = captureNativePlaybackTarget()
+        let current: @MainActor () -> Bool = { [weak self] in
+            guard let self, !ProfileStore.shared.needsPicker else { return false }
+            return self.searchPublication.accepts(prepared.token) && self.nativePlaybackTargetIsCurrent(owner)
+        }
+        guard prepared.changed else { return current }
         searchLoaded = false
         searchPageOptions = []
         dispatch(action: ["action": "Unload"], field: "search")
@@ -3759,6 +3822,7 @@ final class CoreBridge: ObservableObject {
             self.searchIsLoading = trimmed.count >= 2
         }
         if Thread.isMainThread { clear() } else { DispatchQueue.main.async(execute: clear) }
+        return current
     }
 
     /// Fetch the planned search catalogs the app actually wants: indices `0...searchLoadRangeEnd`,
@@ -3821,12 +3885,12 @@ final class CoreBridge: ObservableObject {
             }
             return
         }
-        searchLoaded = true
-        dispatch(action: ["action": "Load",
-                          "args": ["model": "CatalogsWithExtra",
-                                   "args": ["type": NSNull(), "extra": [["search", trimmed]]]]],
-                 field: "search")
-        loadSearchRange()
+        searchLoaded = dispatch(action: ["action": "Load",
+                                         "args": ["model": "CatalogsWithExtra",
+                                                  "args": ["type": NSNull(), "extra": [["search", trimmed]]]]],
+                                field: "search")
+        if searchLoaded { loadSearchRange() }
+        else { setSearchLoading(false, token: token) }
     }
 
     @MainActor
@@ -6546,6 +6610,22 @@ final class CoreBridge: ObservableObject {
         _ = json // The shared validation above remains identical on both build lanes.
         guard let nativeFacade, !enginePublicationBlocked,
               let nativeAction = try? JSONSerialization.data(withJSONObject: action) else { return false }
+        if field == "search", topLevelAction == "Load" {
+            let profiles = ProfileStore.shared
+            guard !profiles.needsPicker, let viewer = profiles.active,
+                  let reader = captureNativePlaybackReadCapability(captureNativePlaybackTarget()),
+                  viewer.id == reader.binding.profileID,
+                  reader.facade === nativeFacade, let registry = nativeFacade.registryBinding,
+                  registry.profileID == reader.binding.profileID.uuidString else { return false }
+            let credential = reader.binding.credential, profile = reader.binding.profileID
+            let installed = reader.originalInstallationIsCurrent, active = reader.originalEpochIsCurrent
+            let hidden = Set(profiles.effectiveDisabledAddons(for: viewer))
+            return nativeFacade.dispatchSearch(data: nativeAction, registry: registry, hidden: hidden) {
+                installed() && active() && CredentialScopeRegistry.shared.isCurrent(credential)
+                    && ProfileSelectionRead.snapshot()?.activeID == profile
+                    && ProfileStore.activeDisabledAddons() == hidden
+            }
+        }
         let accepted = nativeFacade.dispatch(data: nativeAction, field: field)
         if !accepted { NSLog("[CoreBridge] native action rejected: %@", nativeFacade.lastFailure ?? "unbound") }
         return accepted
@@ -7458,7 +7538,24 @@ extension CoreBridge {
         let watching     = continueWatching.map(\.name).filter { keep($0) }
         let engineMixed  = interleaved(from: searchSuggestions, typeAt: \.type, nameAt: \.name)
         let resultsMixed = interleaved(from: searchResults,     typeAt: \.type, nameAt: \.name)
-        let board        = boardRows.flatMap(\.items).filter { keep($0.name) }.map(\.name)
+        // Home remains unchanged. Its cached titles are suggestions only for the
+        // current viewer's still-enabled search sources.
+        var allowedRows: [String: VortxNativeCoreFacade.SearchChoice] = [:]
+        if let nativeFacade, !ProfileStore.shared.needsPicker, let viewer = ProfileStore.shared.active {
+            let hidden = Set(ProfileStore.shared.effectiveDisabledAddons(for: viewer))
+            for addon in addons {
+                guard !hidden.contains(ProfileAddonPreferencesPolicy.identity(addon.transportUrl)),
+                      let choice = nativeFacade.installedSearchChoice(for: addon.transportUrl),
+                      !choice.explicitOnly else { continue }
+                for catalog in addon.manifest.catalogs where choice.allows(catalog.type) {
+                    allowedRows[Self.catalogKey(base: addon.transportUrl, type: catalog.type, id: catalog.id)] = choice
+                }
+            }
+        }
+        let board = boardRows.flatMap { row -> [String] in
+            guard let choice = allowedRows[row.id] else { return [] }
+            return row.items.compactMap { choice.allows($0.type) && keep($0.name) ? $0.name : nil }
+        }
 
         return Array((watching + engineMixed + resultsMixed + board).prefix(10))
     }

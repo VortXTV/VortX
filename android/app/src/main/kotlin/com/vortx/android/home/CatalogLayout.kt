@@ -95,9 +95,17 @@ data class CatalogLayout(val hidden: Set<String> = emptySet(), val order: List<S
 }
 
 /** Local folder order and visibility are applied only to the profile's existing add-on slots. */
-internal fun HomeLayout.applyHomeLayout(rows: List<Catalog>): List<Catalog> {
-    if (folders.isEmpty() && order.isEmpty() && pinned.isEmpty() && hidden.isEmpty()) return rows
-    val arranged = sections(rows.filter(CatalogLayoutPolicy::isAddonCatalog)) { HomeLayout.rowKey(it.id) }.flatMap { it.rows }
+internal fun HomeLayout.applyHomeLayout(rows: List<Catalog>) = applyHomeLayout(rows, emptyMap())
+
+internal fun HomeLayout.applyHomeLayout(rows: List<Catalog>, filtered: Map<String, Catalog>): List<Catalog> {
+    if (folders.isEmpty() && order.isEmpty() && pinned.isEmpty() && hidden.isEmpty() && genres.isEmpty()) return rows
+    // The shared board also feeds Live. Never let its unfiltered posters or page handle enter a filtered Home slot.
+    val admitted = rows.filter(CatalogLayoutPolicy::isAddonCatalog).map { row ->
+        val id = HomeLayout.rowKey(row.id)
+        if (id !in genres) row else filtered[id]?.takeIf { it.id == row.id }
+            ?: Catalog(row.id, row.title, emptyList(), type = row.type)
+    }
+    val arranged = sections(admitted) { HomeLayout.rowKey(it.id) }.flatMap { it.rows }
     var next = 0
     return rows.mapNotNull { row -> if (CatalogLayoutPolicy.isAddonCatalog(row)) arranged.getOrNull(next++) else row }
 }

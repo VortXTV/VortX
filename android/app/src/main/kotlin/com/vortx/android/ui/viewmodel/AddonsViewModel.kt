@@ -10,6 +10,9 @@ import com.vortx.android.data.AddonViewer
 import com.vortx.android.data.addonViewers
 import com.vortx.android.engine.AddonHealth
 import com.vortx.android.engine.AddonHealthStore
+import com.vortx.android.engine.AddonSearchChoice
+import com.vortx.android.engine.AddonSearchEdit
+import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.model.InstalledAddon
 import com.vortx.android.ui.UiState
 import kotlinx.coroutines.channels.BufferOverflow
@@ -355,6 +358,19 @@ class AddonsViewModel(
         val force: Boolean,
         val retryWhenRateLimited: Boolean = false,
     )
+
+    internal suspend fun editAddonSearch(snapshot: AddonManagementSnapshot, addon: InstalledAddon): AddonSearchEdit? {
+        val current = viewer.value
+        if (snapshot !== managementSnapshot || !retains(current) || snapshot.viewerToken !== current?.token) return null
+        return (repo as? NativeCatalogRepository)?.editAddonSearch(snapshot, addon)?.getOrNull()
+            ?.takeIf { managementSnapshot === snapshot && retains(current) }
+    }
+
+    internal suspend fun saveAddonSearch(edit: AddonSearchEdit, choice: AddonSearchChoice): Boolean {
+        val current = viewer.value
+        if (edit.snapshot !== managementSnapshot || !retains(current) || edit.snapshot.viewerToken !== current?.token) return false
+        return (repo as? NativeCatalogRepository)?.saveAddonSearch(edit, choice)?.isSuccess == true
+    }
 
     /** A dialog retained across a viewer or installation change cannot edit the new viewer's slot. */
     internal fun withUsenetRouteSlot(snapshot: AddonManagementSnapshot, addon: InstalledAddon,

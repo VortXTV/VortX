@@ -1,8 +1,8 @@
-import { catalogRefs, supportsResource, supportsCatalogGenre, type CatalogRef } from "./addon";
+import { acceptsCatalog, admitsPublicCatalog, catalogRefs, supportsCatalogGenre, type CatalogRef } from "./addon";
 import type { Addon } from "./types";
 import { catalogKey } from "./homeChoices";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
-import { isRailHidden, libraryText } from "./store";
+import { communityExclusions, isRailHidden, libraryText } from "./store";
 import { catalogLayoutDigest } from "./nativeSyncProjection";
 import { readStrictJson, type JsonValue } from "./themeJson";
 
@@ -22,6 +22,11 @@ const rowID = (key: unknown): key is string => typeof key === "string" && /^[a-f
 export function layoutName(value: unknown): value is string {
   return libraryText(value) && value.length <= 60 && value === value.trim() &&
     !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]|:\/\/|www\.|\/manifest\.json|(?:auth(?:orization)?|access|session|cookie|token|password|secret|api[_-]?key|key|credentials?)\s*[:=]|bearer\s+|[a-z0-9_-]{32,}/i.test(value);
+}
+
+/** Provider options and typed values use the same privacy rules as portable sources. */
+export function layoutGenre(value: string, publishable: (value: string) => boolean): boolean {
+  return layoutName(value) && !/[?#=\\]|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}/i.test(value) && publishable(value);
 }
 
 function unique(list: unknown, valid: (key: string) => boolean, limit = 512): list is string[] {
@@ -79,7 +84,7 @@ export function visibleBingeSearch(addons: Addon[], saved: HomeLayout, synced?: 
   const seen = new Set<string>();
   return catalogRefs(addons.filter(addon => isBingeCat(addon.transportUrl)), "search").filter(ref => {
     const { addon, def } = ref;
-    if (!libraryText(def.type) || !libraryText(def.id) || !supportsResource(addon, "catalog", def.type) ||
+    if (!libraryText(def.type) || !libraryText(def.id) ||
         isRailHidden([def.type, def.id, addon.manifest.id ?? ""].join(":")) ||
         hidden.has(catalogLayoutDigest([addon.transportUrl, def.type, def.id].join("|")))) return false;
     const key = catalogKey(ref);
@@ -101,7 +106,7 @@ function identity(value: JsonValue | undefined): string {
 
 /** Only project layout onto installed Home rows. No URL, artwork, prompt, account setting or
  *  external identifier from the file is retained or used to make a request. */
-export function importXperience(text: string, refs: CatalogRef[], saved?: HomeLayout): LayoutPreview {
+export function importXperience(text: string, refs: CatalogRef[], saved?: HomeLayout, addons = refs.map(ref => ref.addon)): LayoutPreview {
   if (!text || text.length > importLimit || new TextEncoder().encode(text).length > importLimit) invalid();
   let collections = readStrictJson(text, 32);
   if (collections instanceof Map) {
@@ -113,7 +118,7 @@ export function importXperience(text: string, refs: CatalogRef[], saved?: HomeLa
   if (!Array.isArray(collections) || !collections.length || collections.length > 100) invalid();
   const installed = new Map<string, CatalogRef | null>();
   const genres: Record<string, string> = {};
-  const safeGenre = exportGuard(refs.map(ref => ref.addon));
+  const safeGenre = exportGuard(addons);
   for (const ref of refs) {
     const identity = JSON.stringify([ref.addon.manifest.id, ref.def.type, ref.def.id]);
     installed.set(identity, installed.has(identity) ? null : ref);
@@ -143,14 +148,15 @@ export function importXperience(text: string, refs: CatalogRef[], saved?: HomeLa
         if (typeof provider !== "string") invalid();
         if (provider.toLowerCase() !== "addon") { skipped++; continue; }
         const tuple = ["addonId", "type", "catalogId"].map(name => identity(source.get(name)));
-        const genre = source.get("genre") ?? "";
-        if (typeof genre !== "string") invalid();
+        const genre = source.get("genre") ?? undefined;
+        if (genre !== undefined && typeof genre !== "string") invalid();
         const unique = JSON.stringify([...tuple, genre]);
         if (sources.has(unique)) invalid();
         sources.add(unique);
         const ref = installed.get(JSON.stringify(tuple));
         // An unadvertised or unsupported genre cannot silently become a general catalogue.
-        if (!ref || (genre && (!layoutName(genre) || !safeGenre(genre) || !supportsCatalogGenre(ref, genre)))) { skipped++; continue; }
+        if (!ref || !(genre === undefined ? acceptsCatalog(ref.def, "browse") :
+            layoutGenre(genre, safeGenre) && supportsCatalogGenre(ref, genre))) { skipped++; continue; }
         const key = catalogKey(ref);
         // Resolve ambiguity first. A hidden installation must never redirect the import to its visible twin.
         if (used.has(key) || (saved && hiddenByLayout(saved, key))) { skipped++; continue; }
@@ -186,7 +192,11 @@ export function exportGuard(addons: Addon[]): (text: string) => boolean {
     }
   }
   try {
-    for (const raw of new Set(addons.map(addon => addon.transportUrl))) {
+    // Configuration stays private even when a manifest failed to load or is disabled for this viewer.
+    // These addresses only screen text. They never contribute a catalogue or authorise a request.
+    const locations = new Set(addons.map(addon => addon.transportUrl));
+    for (const url of communityExclusions()) locations.add(url.replace(/^stremio:\/\//i, "https://"));
+    for (const raw of locations) {
       if (raw.length > 8192 || /[\s\\]/.test(raw)) return () => false;
       const url = new URL(raw);
       if (url.protocol !== "https:" || url.username || url.password || url.hash) return () => false;
@@ -199,7 +209,8 @@ export function exportGuard(addons: Addon[]): (text: string) => boolean {
   } catch { return () => false; }
   return text => {
     const normal = text.normalize("NFKC").toLowerCase();
-    if (/[%@]|(?:auth(?:orization)?|access|session|cookie|token|password|pwd|passcode|signature|secret|api[_-]?key|key|credentials?)\s*[:=]|bearer\s+/i.test(normal)) return false;
+    if (/[\p{Cc}\p{Cf}%@]|:\/\/|www\.|\/manifest\.json/u.test(normal) ||
+        /(?:^|[^\p{L}\p{N}])(?:auth(?:orization)?|access|session|cookie|token|password|pwd|passcode|signature|secret|api[ _-]?key|key|credentials?|bearer)(?:\s*[:=]|\s+\S)/iu.test(normal)) return false;
     for (const part of fragments) if (normal.includes(part)) return false;
     return true;
   };
@@ -227,12 +238,13 @@ export function exportFolders(refs: CatalogRef[], folders: HomeFolder[], pinned:
     const sources = [];
     for (const key of folder.rows) {
       const ref = byKey.get(key);
-      if (!ref) continue;
+      if (!ref || !admitsPublicCatalog(ref.addon)) continue;
       const parts = coordinates(ref);
       if (!parts.every(safe) || !parts.every(publishable) || counts.get(JSON.stringify(parts)) !== 1) continue;
       const [addonId, type, catalogId] = parts;
       const genre = genres[key];
-      if (genre !== undefined && (!layoutName(genre) || !publishable(genre) || !supportsCatalogGenre(ref, genre))) continue;
+      if (!(genre === undefined ? acceptsCatalog(ref.def, "browse") :
+          layoutGenre(genre, publishable) && supportsCatalogGenre(ref, genre))) continue;
       sources.push({ provider: "addon", addonId, type, catalogId, ...(genre ? { genre } : {}) });
       included++;
     }

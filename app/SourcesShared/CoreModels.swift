@@ -627,8 +627,10 @@ struct CoreManifestCatalog: Decodable {
     let searchOnly: Bool
 
     let permitsSearch: Bool
+    let permitsGenre: Bool
+    let genreOptions: [String]?
     private let searchOptions: [String]?
-    private let permitsSkip: Bool
+    let permitsSkip: Bool
     private let skipOptions: [String]?
 
     private enum CodingKeys: CodingKey { case id, type, name, extra, extraRequired, extraSupported }
@@ -653,6 +655,8 @@ struct CoreManifestCatalog: Decodable {
             permitsHome = false
             searchOnly = false
             permitsSearch = false
+            permitsGenre = false
+            genreOptions = nil
             searchOptions = nil
             permitsSkip = false
             skipOptions = nil
@@ -661,6 +665,8 @@ struct CoreManifestCatalog: Decodable {
         let required = Set(legacy + extras.filter { $0.isRequired == true }.map(\.name))
         let supported = Set(optional + extras.map(\.name))
         permitsHome = required.isEmpty
+        genreOptions = extras.first { $0.name == "genre" }?.options
+        permitsGenre = permitsHome && supported.contains("genre") && genreOptions?.isEmpty != true
         searchOptions = extras.first { $0.name == "search" }?.options
         skipOptions = extras.first { $0.name == "skip" }?.options
         permitsSearch = (required == ["search"] || (required.isEmpty && supported.contains("search")))

@@ -52,6 +52,13 @@ export type ViewerHistory = {
   canonical?: (id: string, metaId?: string) => string;
 };
 const historyByViewer = new WeakMap<NativeViewer, ViewerHistory>();
+const movieTailByViewer = new WeakMap<NativeViewer, NativeMediaItem[]>();
+
+/** Only the Library planner may extend the displayed rail with these accepted movie winners. */
+export function nativeLibraryMovieTail(viewer: NativeViewer): readonly NativeMediaItem[] {
+  return nativeWatchHistory(viewer) ? movieTailByViewer.get(viewer) ?? [] : [];
+}
+
 /** Read-only and outside the serialised projection. A new viewer object requires a new read. */
 export function nativeWatchHistory(viewer: NativeViewer) {
   if (viewer.pending || viewer.locked || viewer.kids) return null;
@@ -374,6 +381,16 @@ function playback(raw: unknown, saved: NativeMediaItem[], alternates?: Record<st
       }
     }
     historyByViewer.set(viewer, history);
+    // Retain only exact movie resumes selected by the same title-level rules as
+    // Home. Raw history can still include a unit hidden by a whole-title edit.
+    const movies: NativeMediaItem[] = [];
+    for (const { id, type, resumeId, t, d, updatedAt } of rows.slice(visible.length)) {
+      if (type !== "movie" || resumeId !== id) continue;
+      const title = canonical(id);
+      if (titles.get(title)?.[0].key !== title) continue;
+      movies.push({ id, type, resumeId, t, d, updatedAt, name: id, source: "vortx" });
+    }
+    if (movies.length) movieTailByViewer.set(viewer, movies);
   }
   // Keep native winners unchanged. A later browser finish may hide a visible episode while
   // its unfinished siblings still exist only in this watch log. Never reopen a hidden title.

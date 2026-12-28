@@ -7,6 +7,7 @@ import Foundation
         try manifestAdmission()
         try HomeCatalogueDemandTests.run()
         try await HomeCatalogueTransferTests.run()
+        try await HomeCatalogueGenreTests.run()
         try layoutProjection()
         presentation()
         collections()
@@ -160,6 +161,17 @@ import Foundation
         precondition(opened.visibleRows(expanded: expanded).map(\.pageGeneration) == ["generation-32","generation-27","generation-42"])
         precondition(opened.collapse(&expanded) == folder && expanded == nil)
         precondition(opened.visibleRows(expanded: expanded).map(\.engineIndex) == [42])
+        var filtered = layout
+        filtered.setGenre(.init(value: "None", source: Layout.catalogue("manifest")), for: b)
+        let selection = HomeCataloguePresentation(board: all, layout: filtered, hidden: [])
+        let positions = [b: ["open", "first", "second"]]
+        let keys = selection.keyboardRails(expanded: folder, genreIDs: positions) { ["row-\($0.engineIndex)"] }
+        precondition(keys.map(\.ids) == [["open", "first", "second"], ["row-27"], ["row-42"]])
+        precondition(keys.first?.title != "Popular" && keys.first?.title.contains("secret") == false)
+        precondition(selection.keyboardRails(expanded: nil, genreIDs: positions) { ["row-\($0.engineIndex)"] }
+            .map(\.ids) == [["row-42"]])
+        precondition(selection.keyboardRails(expanded: folder, genreIDs: positions) { _ in [] }
+            .map(\.ids) == [["open", "first", "second"]])
         let removed = HomeCataloguePresentation(board: [first, third], layout: layout, hidden: [first.id])
         expanded = folder
         precondition(removed.collapse(&expanded) == nil && expanded == nil)

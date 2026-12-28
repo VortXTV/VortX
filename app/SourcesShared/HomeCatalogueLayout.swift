@@ -32,6 +32,26 @@ struct HomeCatalogueLayout: Codable, Equatable {
         let id: String
         let children: [String]
     }
+    struct Genre: Codable, Equatable, Sendable {
+        let value: String
+        /// The row already identifies its configured transport. Bind the manifest ID too.
+        let source: String
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.source == rhs.source && lhs.value.utf8.elementsEqual(rhs.value.utf8)
+        }
+
+        static func isPlain(_ value: String) -> Bool {
+            let text = value.precomposedStringWithCompatibilityMapping
+            guard (1...60).contains(value.utf16.count), value.utf8.count <= 240,
+                  value == value.trimmingCharacters(in: .whitespacesAndNewlines),
+                  value.rangeOfCharacter(from: .controlCharacters) == nil,
+                  text != ".", text != ".." else { return false }
+            return text.range(
+                of: #"(?i)://|www\.|[/\\@?#=%]|manifest\.json|[a-z0-9_-]{24,}|(?:auth(?:orization)?|access|session|cookie|token|password|pwd|passcode|signature|secret|api[_-]?key|key|credentials?)\s*:|bearer\s+"#,
+                options: .regularExpression) == nil
+        }
+    }
 
     static let byteLimit = 384 * 1024
     private static let maxEntries = 2048
@@ -46,6 +66,16 @@ struct HomeCatalogueLayout: Codable, Equatable {
     var watching: HomeWatchOptions {
         get { homeWatching ?? .init() }
         set { homeWatching = newValue == .init() ? nil : newValue }
+    }
+    // Optional for documents saved before genre filters were available.
+    private var storedGenres: [String: Genre]?
+    var genres: [String: Genre] { storedGenres ?? [:] }
+
+    mutating func setGenre(_ genre: Genre?, for id: String) {
+        guard id.hasPrefix("r.") else { return }
+        var updated = genres
+        updated[id] = genre
+        storedGenres = updated.isEmpty ? nil : updated
     }
 
     private static func digest(_ value: String) -> String {
@@ -69,7 +99,7 @@ struct HomeCatalogueLayout: Codable, Equatable {
     /// A board row can move above the initial window or hide its pagination trigger.
     /// Choosing an imported collection alone must never widen the catalogue range.
     var customisesCatalogues: Bool {
-        !members.isEmpty || order.contains { $0.hasPrefix("r.") }
+        !genres.isEmpty || !members.isEmpty || order.contains { $0.hasPrefix("r.") }
             || pins.contains { $0.key.hasPrefix("r.") && $0.value }
             || visibility.contains { $0.key.hasPrefix("r.") && !$0.value }
     }
@@ -140,6 +170,12 @@ struct HomeCatalogueLayout: Codable, Equatable {
         members[id] = folder
     }
 
+    mutating func applyFolder(_ id: String, rows: [String]) {
+        for row in rows { place(row, in: id) }
+        let ranked = Set(order)
+        order += rows.filter { !ranked.contains($0) }
+    }
+
     mutating func removeFolder(_ id: String) {
         guard folders.contains(where: { $0.id == id }) else { return }
         folders.removeAll { $0.id == id }
@@ -171,6 +207,10 @@ struct HomeCatalogueLayout: Codable, Equatable {
                   && Self.cleanTitle($0.title) == $0.title }),
               bingeCatFolder.map(folderIDs.contains) ?? true,
               [order.count, members.count, pins.count, visibility.count].allSatisfy({ $0 <= Self.maxEntries }),
+              genres.count <= Self.maxEntries, genres.allSatisfy({ id, genre in
+                  id.hasPrefix("r.") && validID(id) && genre.source.hasPrefix("r.") && validID(genre.source)
+                      && Genre.isPlain(genre.value)
+              }),
               Set(order).count == order.count, order.allSatisfy(validID),
               pins.keys.allSatisfy(validID), visibility.keys.allSatisfy(validID),
               members.allSatisfy({ $0.key.hasPrefix("r.") && validID($0.key) && folderIDs.contains($0.value) })

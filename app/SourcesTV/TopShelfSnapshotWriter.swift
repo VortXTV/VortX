@@ -1014,7 +1014,11 @@ enum TopShelfSnapshotWriter {
         // A catalog hidden since the board was built is left out at once.
         let hidden = CatalogPrefsStore.hidden()
         let layout = HomeCatalogueStore.shared.layout
-        let rows = core.builtInCatalogRows().filter { !hidden.contains($0.id) && layout.admitsCatalogue($0.id) }
+        // The shelf has only general board content. Do not substitute it for a filtered row.
+        let rows = core.builtInCatalogRows().filter {
+            !hidden.contains($0.id) && layout.admitsCatalogue($0.id)
+                && layout.genres[HomeCatalogueLayout.catalogue($0.id)] == nil
+        }
         let films = rows.first { (row: CoreBoardRow) -> Bool in row.type == "movie" }?.items ?? []
         let series = rows.first { (row: CoreBoardRow) -> Bool in row.type == "series" }?.items ?? []
         return .answered(TopShelfPlan.interleave(films: films.map(catalogCandidate), series: series.map(catalogCandidate)))

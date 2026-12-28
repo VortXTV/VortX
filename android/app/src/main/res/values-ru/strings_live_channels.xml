@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_manage_channels">Управление каналами</string>
+    <string name="live_all_hidden">Все каналы скрыты. Откройте «Управление каналами», чтобы снова их показать.</string>
+    <string name="live_layout_groups">К группам</string>
+    <string name="live_layout_cancel">Отмена</string>
+    <string name="live_layout_save">Сохранить</string>
+    <string name="live_layout_reset">Сбросить</string>
+    <string name="live_layout_error">Не удалось сохранить изменения. Снова откройте «Управление каналами» и повторите попытку.</string>
+    <string name="live_layout_choose">Выберите плейлист</string>
+    <string name="live_layout_source">Плейлист %1$d · %2$s</string>
+    <string name="live_layout_description">Изменения действуют для этого плейлиста и профиля на этом устройстве. После сброса и сохранения вернётся исходный порядок и будут видны все группы и каналы.</string>
+    <string name="live_layout_every_group">Скрытый канал исчезнет из всех групп плейлиста. Порядок меняется только в этой группе.</string>
+    <string name="live_layout_new_on">Скрывать новые группы · Вкл.</string>
+    <string name="live_layout_new_off">Скрывать новые группы · Выкл.</string>
+    <string name="live_layout_find_group">Поиск группы</string>
+    <string name="live_layout_find_channel">Поиск канала</string>
+    <string name="live_layout_empty">Совпадений нет</string>
+    <string name="live_layout_hidden">Скрыто</string>
+    <string name="live_layout_group_hidden">Группа скрыта</string>
+    <string name="live_layout_visible">Отображается</string>
+    <string name="live_layout_show">Показать</string>
+    <string name="live_layout_hide">Скрыть</string>
+    <string name="live_layout_toggle">%1$s %2$s</string>
+    <string name="live_layout_channels">Каналы (%1$d)</string>
+    <string name="live_layout_in_group">Каналы группы «%1$s»</string>
+    <string name="live_layout_up">Переместить «%1$s» вверх</string>
+    <string name="live_layout_down">Переместить «%1$s» вниз</string>
+</resources>

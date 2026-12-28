@@ -11,6 +11,7 @@ object CatalogLayoutEditor {
     data class Entry(
         val key: String, val name: String, val type: String, val addonName: String, val hidden: Boolean,
         val bingeCat: Boolean = false, val installation: Int? = null,
+        val genres: Map<String, String> = emptyMap(),
     ) {
         val localId = HomeLayout.rowKey(key)
         override fun toString() = "Catalogue($localId)"
@@ -35,11 +36,12 @@ object CatalogLayoutEditor {
         var search = 0
         val enabled = addons.filterNot { it.isDisabled }
         val sameNames = enabled.groupingBy { it.name }.eachCount()
+        val transports = enabled.groupingBy { it.transportUrl }.eachCount()
         for ((index, addon) in enabled.withIndex()) {
             checkActive()
             val bingeCat = HomeCatalogueSource.isBingeCat(addon.transportUrl)
             if (bingeCat) installed = true
-            val manifest = HomeCatalogueSource.parse(addon.rawDescriptorJson, bingeCat, checkActive)
+            val manifest = HomeCatalogueSource.parse(addon.rawDescriptorJson, bingeCat, addon.transportUrl, checkActive)
             if (bingeCat) search += manifest.searchOnly
             val addonName = manifest.name?.takeIf(HomeLayout::validLabel) ?: addon.name.takeIf(HomeLayout::validLabel).orEmpty()
             val installation = (index + 1).takeIf { (sameNames[addon.name] ?: 0) > 1 }
@@ -47,9 +49,15 @@ object CatalogLayoutEditor {
                 val key = CatalogLayoutKey.of(addon.transportUrl, catalog.type, catalog.id)
                 queries += Entry(key, catalog.title, catalog.type, addonName, false, true, installation)
             }
+            val filterable = transports[addon.transportUrl] == 1 && manifest.browse.any { it.genres.isNotEmpty() } &&
+                HomeCatalogueSource.genreTransport(addon.transportUrl)
             for (catalog in manifest.browse) {
                 val key = CatalogLayoutKey.of(addon.transportUrl, catalog.type, catalog.id)
-                if (seen.add(key)) entries.add(Entry(key, catalog.title, catalog.type, addonName, false, bingeCat, installation))
+                if (seen.add(key)) {
+                    val genres = if (filterable)
+                        manifest.genreOptions(HomeLayout.rowKey(key), catalog) else emptyMap()
+                    entries += Entry(key, catalog.title, catalog.type, addonName, false, bingeCat, installation, genres)
+                }
             }
         }
         return Inventory(entries, installed, search, queries.distinctBy { it.localId })

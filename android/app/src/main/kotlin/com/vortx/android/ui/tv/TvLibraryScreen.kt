@@ -39,6 +39,9 @@ import com.vortx.android.model.LibraryFilters
 import com.vortx.android.model.LibraryResult
 import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.library.FinishWithin
+import com.vortx.android.ui.library.FinishWithinControls
+import com.vortx.android.ui.library.finishLabel
 import com.vortx.android.ui.library.LibraryGenrePolicy
 import com.vortx.android.ui.library.LibrarySegment
 import com.vortx.android.ui.library.LibrarySmartFilter
@@ -93,6 +96,7 @@ fun TvLibraryScreen(
     var genreChoice by remember(viewModel, genreScope) { mutableStateOf(returning?.genre ?: LibraryGenrePolicy.Choice.All) }
     var segment by remember(viewModel, genreScope) { mutableStateOf(returning?.segment ?: LibrarySegment.ALL) }
     var smartSelected by remember(viewModel, genreScope) { mutableStateOf(returning?.filters.orEmpty()) }
+    var finish by remember(viewModel, genreScope) { mutableStateOf(returning?.finish ?: FinishWithin.OFF) }
     val pickerIsActive by rememberUpdatedState(pickerActive)
     DisposableEffect(viewModel, pickerActive) {
         if (!pickerActive) viewModel.clearRandomPick()
@@ -101,6 +105,7 @@ fun TvLibraryScreen(
     val randomPickHeader: @Composable () -> Unit = {
         RandomLibraryPickHeader(
             state = randomPick,
+            finishActive = finish != FinishWithin.OFF,
             onPick = { filter -> if (pickerIsActive) viewModel.pickRandom(filter) },
             onOpen = {
                 if (pickerIsActive) viewModel.randomPickForAction { item -> if (pickerIsActive) onItem(item) }
@@ -132,6 +137,13 @@ fun TvLibraryScreen(
                 segment = segment,
                 onSelectSegment = { segment = it },
                 smartSelected = smartSelected,
+                finish = finish,
+                onFinish = { choice ->
+                    if (pickerIsActive && choice != finish) {
+                        viewModel.clearRandomPick()
+                        finish = choice
+                    }
+                },
                 onToggleSmart = { smartSelected = LibrarySmartFilter.toggle(smartSelected, it) },
                 onItem = onItem,
                 onSelectSort = viewModel::load,
@@ -171,6 +183,8 @@ private fun TvLibraryContent(
     segment: LibrarySegment,
     onSelectSegment: (LibrarySegment) -> Unit,
     smartSelected: Set<LibrarySmartFilter>,
+    finish: FinishWithin,
+    onFinish: (FinishWithin) -> Unit,
     onToggleSmart: (LibrarySmartFilter) -> Unit,
     onItem: (MetaItem) -> Unit,
     onSelectSort: (String) -> Unit,
@@ -203,7 +217,13 @@ private fun TvLibraryContent(
     // Only keep selected filters that still partition the current set, so a filter left over from another
     // segment can never blank the grid.
     val activeFilters = smartSelected intersect applicableFilters.toSet()
-    val shown = remember(afterSegment, genreChoice, activeFilters) { LibraryGenrePolicy.refine(afterSegment, genreChoice, activeFilters) }
+    val refined = remember(afterSegment, genreChoice, activeFilters) {
+        LibraryGenrePolicy.refine(afterSegment, genreChoice, activeFilters)
+    }
+    val times = result.takeIf { finish != FinishWithin.OFF && it.owner == filterScope.second }
+        ?.finishTimes?.current().orEmpty()
+    val plan = remember(refined, finish, times) { finish.library(refined, times) }
+    val shown = plan.items
 
     var focusedItem by remember(filterScope) { mutableStateOf<MetaItem?>(null) }
     val heroItem = focusedItem?.let { focused -> shown.firstOrNull { it.id == focused.id && it.type == focused.type } }
@@ -219,7 +239,7 @@ private fun TvLibraryContent(
         val owner = result.owner ?: return
         val key = searchResultItemKey(item)
         val y = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == key }?.offset?.y ?: 0
-        onRemember(TvLibraryFocus(owner, keys, key, y, genreChoice, segment, smartSelected), item, open, mark)
+        onRemember(TvLibraryFocus(owner, keys, key, y, genreChoice, segment, smartSelected, finish), item, open, mark)
     }
     LaunchedEffect(restore, keys, active, landingState, filterScope) {
         if (!active || restore == null) return@LaunchedEffect
@@ -290,6 +310,12 @@ private fun TvLibraryContent(
                     onSelectSort = onSelectSort,
                 )
             }
+            if (allItems.isNotEmpty() || finish != FinishWithin.OFF) {
+                item(key = "library-finish", span = { GridItemSpan(maxLineSpan) }) {
+                    FinishWithinControls(finish, plan.matching, plan.unknown, tv = true,
+                        modifier = Modifier.padding(horizontal = TvDimens.edge), onSelect = onFinish)
+                }
+            }
             item(key = "library-random-pick", span = { GridItemSpan(maxLineSpan) }) {
                 randomPickHeader()
             }
@@ -304,6 +330,7 @@ private fun TvLibraryContent(
         TvLibraryPosterCard(
             item = item,
             focusRequester = requester.takeIf { searchResultItemKey(item) == target },
+            timeLabel = if (finish == FinishWithin.OFF) null else finishLabel(plan.times[item.type to item.id]),
             onClick = { rememberTvCard(item, open = { onItem(item) }) },
             onFocused = { focusedItem = item },
             onRemove = { rememberTvCard(item) },

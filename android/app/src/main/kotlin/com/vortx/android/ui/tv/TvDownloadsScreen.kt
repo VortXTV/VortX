@@ -52,6 +52,10 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
 import com.vortx.android.search.tvDirectLink
 import com.vortx.android.search.tvPlayLinkPreview
+import com.vortx.android.ui.library.OfflineControls
+import com.vortx.android.ui.library.OfflineTimeLabel
+import com.vortx.android.ui.library.OfflineTimePlan
+import com.vortx.android.ui.library.rememberOfflinePlanner
 import com.vortx.android.ui.screens.rememberDownloadRetryAction
 import com.vortx.android.ui.screens.DownloadReplacementAction
 import com.vortx.android.ui.theme.VortXIcons
@@ -84,8 +88,8 @@ fun TvDownloadsScreen(
 ) {
     val library = com.vortx.android.downloads.visibleDownloads()
     val records = library.orEmpty()
-    // groupedDownloads() derives from the record list; re-derive only when it changes, not on every recomposition.
-    val groups = remember(records) { DownloadStore.groupedDownloads(records) }
+    val planner = rememberOfflinePlanner(records)
+    val groups = planner.plan.groups
     val totalSize = remember(records) { DownloadStore.formattedTotalSize(records) }
     val colors = VortXTheme.colors
     var showLinkSheet by remember { mutableStateOf(false) }
@@ -110,7 +114,7 @@ fun TvDownloadsScreen(
 
             if (library == null) {
                 TvEmpty(com.vortx.android.downloads.DOWNLOADS_PROFILE_NOTICE)
-            } else if (groups.isEmpty()) {
+            } else if (records.isEmpty()) {
                 TvEmpty("Titles you download for offline viewing appear here.")
             } else {
                 LazyColumn(
@@ -122,6 +126,7 @@ fun TvDownloadsScreen(
                     ),
                     verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                 ) {
+                    item(key = "download-time") { OfflineControls(planner, tv = true) }
                     item {
                         // The eviction caption, always visible: Android reclaims app storage under pressure, so a
                         // saved download is not guaranteed to persist. The phone and Apple TV screens carry the
@@ -135,9 +140,9 @@ fun TvDownloadsScreen(
                     }
                     items(groups, key = { it.id }) { group ->
                         if (group.isShow) {
-                            TvDownloadShowFolder(group, onPlay, onChooseSource)
+                            TvDownloadShowFolder(group, onPlay, onChooseSource, planner.plan)
                         } else {
-                            group.records.firstOrNull()?.let { TvDownloadRow(it, null, onPlay, onChooseSource) }
+                            group.records.firstOrNull()?.let { TvDownloadRow(it, null, onPlay, onChooseSource, planner.plan) }
                         }
                     }
                 }
@@ -230,7 +235,8 @@ internal fun TvPlayLinkSheet(onPlay: (Playable) -> Unit, onDismiss: () -> Unit) 
 /// its episodes listed beneath, already sorted by season then episode). Always expanded like the Apple TV
 /// view: a collapsed section on a remote would hide every per-episode action behind an extra focus stop.
 @Composable
-private fun TvDownloadShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit, onChooseSource: ((MetaItem) -> Unit)?) {
+private fun TvDownloadShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit, onChooseSource: ((MetaItem) -> Unit)?,
+                                 plan: OfflineTimePlan) {
     val colors = VortXTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
         Row(
@@ -264,7 +270,9 @@ private fun TvDownloadShowFolder(group: DownloadGroup, onPlay: (Playable) -> Uni
             modifier = Modifier.padding(start = VortXTheme.spacing.md),
         ) {
             group.records.forEach { record ->
-                TvDownloadRow(record, tvEpisodeTitle(record), onPlay, onChooseSource)
+                androidx.compose.runtime.key(record.id) {
+                    TvDownloadRow(record, tvEpisodeTitle(record), onPlay, onChooseSource, plan)
+                }
             }
         }
     }
@@ -288,7 +296,7 @@ private fun tvEpisodeTitle(record: DownloadRecord): String {
 /// `SurfaceCard`); focus lands only on the action pills, so the D-pad steps action -> action -> next row.
 @Composable
 private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playable) -> Unit,
-                          onChooseSource: ((MetaItem) -> Unit)?) {
+                          onChooseSource: ((MetaItem) -> Unit)?, plan: OfflineTimePlan) {
     val retry = rememberDownloadRetryAction(record, onChooseSource)
     val context = LocalContext.current
     val colors = VortXTheme.colors
@@ -326,6 +334,7 @@ private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playa
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    OfflineTimeLabel(record, plan)
                 }
             }
             retry?.action?.note?.let { Text(it, style = VortXTheme.type.label, color = colors.textSecondary) }

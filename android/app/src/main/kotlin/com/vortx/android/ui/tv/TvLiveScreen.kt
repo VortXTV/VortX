@@ -4,6 +4,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,6 +64,9 @@ import com.vortx.android.iptv.legacyKey
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.LiveChannelMenu
+import com.vortx.android.ui.components.LiveChannelEditor
+import com.vortx.android.ui.components.LocalLiveStationBoard
+import com.vortx.android.ui.components.rememberLiveBoard
 import com.vortx.android.ui.components.LocalLiveBoardCurrent
 import com.vortx.android.ui.components.LiveNumberOverlay
 import com.vortx.android.ui.components.LiveReminderBanner
@@ -98,25 +103,28 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                     modifier,
                 )
             } else {
-                val publisher = viewModel.boardOwner.collectAsStateWithLifecycle().value
+                val publisher = viewModel.boardOwner.collectAsStateWithLifecycle().value ?: return TvLoading(modifier)
                 val live = rememberLiveTVPreferences(publisher)
-                val board = remember(s.data) { LiveStationBoard(s.data) }
                 val openedFor = live.state.collectAsStateWithLifecycle().value
                 val current = {
                     viewModel.isCurrentBoard(s, publisher, openedFor.profileId) &&
-                        live.isCurrent(openedFor, publisher)
+                        live.isCurrent(openedFor, publisher) && live.state.value.layoutRevision == openedFor.layoutRevision
                 }
+                if (!current()) return TvLoading(modifier)
+                var showGuide by remember { mutableStateOf(false) }
+                val board = rememberLiveBoard(s.data, live, openedFor, publisher, current) ?: return TvLoading(modifier)
+                var editing by remember(board) { mutableStateOf(false) }
                 // The tile, guide, Previous and reminders all lead to source selection.
                 val open: (LiveStationBoard.Listing) -> Unit = { listing ->
                     if (current() && live.isCurrent(openedFor) && current()) onItem(listing.item, listing.channel.key)
                 }
-                var showGuide by remember { mutableStateOf(false) }
-                // The wall and guide use the same full listing, regardless of favourites or sorting.
+                // The wall, guide and remote share the same visible lineup.
                 val channels = board.channels
-                if (!current()) return TvLoading(modifier)
                 androidx.compose.runtime.key(publisher, openedFor.binding) {
-                    CompositionLocalProvider(LocalLiveBoardCurrent provides current) {
-                        if (showGuide) {
+                    CompositionLocalProvider(LocalLiveBoardCurrent provides current, LocalLiveStationBoard provides board) {
+                        if (editing) {
+                            LiveChannelEditor(board, live, openedFor, publisher, tv = true, modifier = modifier) { editing = false }
+                        } else if (showGuide && board.channels.isNotEmpty()) {
                             TvLiveGuideScreen(
                                 channels = channels,
                                 onOpen = { channel -> board.byKey[channel.key]?.let(open) },
@@ -131,7 +139,11 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                                     .fillMaxSize()
                                     .onPreviewKeyEvent { event -> event.type == KeyEventType.KeyDown && numberInput.onKey(event.nativeKeyEvent.keyCode) },
                             ) {
-                                TvLiveContent(board, live, open, Modifier, onGuide = { showGuide = true })
+                                TvLiveContent(board, live, open, Modifier, onGuide = { showGuide = true },
+                                    onManage = {
+                                        numberInput.cancel()
+                                        if (current()) editing = true
+                                    })
                                 LiveNumberOverlay(numberInput, Modifier.align(Alignment.TopEnd).padding(TvDimens.edge))
                             }
                         }
@@ -151,6 +163,7 @@ private fun TvLiveContent(
     onItem: (LiveStationBoard.Listing) -> Unit,
     modifier: Modifier,
     onGuide: () -> Unit,
+    onManage: () -> Unit,
 ) {
     val colors = VortXTheme.colors
     val current = LocalLiveBoardCurrent.current
@@ -165,18 +178,18 @@ private fun TvLiveContent(
         buildList {
             board.saved(state.favourites).takeIf { it.isNotEmpty() }?.let { add(TvLiveRail("live-favourites", favouritesTitle, it)) }
             board.saved(state.recents).takeIf { it.isNotEmpty() }?.let { add(TvLiveRail("live-recents", recentsTitle, it)) }
-            rows.forEach { add(TvLiveRail(it.id, it.title, it.items)) }
+            rows.forEach { if (it.items.isNotEmpty()) add(TvLiveRail(it.id, it.title, it.items)) }
         }
     }
-    var heroItem by remember(rows.firstOrNull()?.id) {
-        mutableStateOf(rows.firstOrNull()?.items?.firstOrNull()?.item)
+    var heroItem by remember(board) {
+        mutableStateOf(rows.firstOrNull { it.items.isNotEmpty() }?.items?.firstOrNull()?.item)
     }
     val firstCardFocus = remember { FocusRequester() }
     var hasReceivedFocus by remember { mutableStateOf(false) }
     val heroHeight = (LocalConfiguration.current.screenHeightDp * 0.5f).dp.coerceIn(280.dp, 460.dp)
 
     Column(modifier = modifier.fillMaxSize().background(colors.canvas)) {
-        TvLiveHero(heroItem, modifier = Modifier.fillMaxWidth().height(heroHeight))
+        if (rails.isNotEmpty()) TvLiveHero(heroItem, modifier = Modifier.fillMaxWidth().height(heroHeight))
         LazyColumn(
             modifier = Modifier.fillMaxWidth().weight(1f),
             contentPadding = PaddingValues(top = TvDimens.rowGap, bottom = TvDimens.edge),
@@ -200,15 +213,25 @@ private fun TvLiveContent(
             // The schedule view (every channel down the side, programmes across time) and the previous channel.
             item(key = "live-chips") {
                 Row(
-                    modifier = Modifier.padding(horizontal = TvDimens.edge),
+                    modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = TvDimens.edge),
                     horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                 ) {
-                    TvFilterChip("TV guide", selected = false, onClick = onGuide)
+                    if (board.channels.isNotEmpty()) TvFilterChip(stringResource(R.string.live_guide_title), false, onGuide)
+                    if (board.playlists.isNotEmpty()) {
+                        TvFilterChip(stringResource(R.string.live_manage_channels), false, onManage,
+                            modifier = if (rails.isEmpty()) Modifier.focusRequester(firstCardFocus) else Modifier)
+                    }
                     if (previous != null) {
                         val description = stringResource(R.string.live_previous_description, previous.item.name)
                         TvFilterChip(stringResource(R.string.live_previous, previous.item.name), selected = false, leadingIcon = VortXIcons.back,
                             onClick = { onItem(previous) }, modifier = Modifier.semantics { contentDescription = description })
                     }
+                }
+            }
+            if (board.channels.isEmpty() && board.allChannels.isNotEmpty()) {
+                item(key = "live-hidden") {
+                    Text(stringResource(R.string.live_all_hidden), style = VortXTheme.type.body,
+                        modifier = Modifier.padding(horizontal = TvDimens.edge))
                 }
             }
             itemsIndexed(rails, key = { _, rail -> rail.id }) { index, rail ->

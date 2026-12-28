@@ -22,6 +22,9 @@ private val privateField = Regex(
 )
 private fun normalized(value: String) = Normalizer.normalize(value, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
 
+// DNS case and the optional root dot are immaterial to redaction, never to installation identity.
+private fun URI.redactionHost() = normalized(host.removeSuffix("."))
+
 /** Configurations can be reflected in unrelated labels and catalogue IDs. Screen against every installed URL. */
 private fun configurationFragments(installed: List<InstalledAddon>): Set<String>? {
     val parts = hashSetOf<String>()
@@ -44,6 +47,7 @@ private fun configurationFragments(installed: List<InstalledAddon>): Set<String>
             val uri = URI(url)
             if (!uri.scheme.equals("https", true) || uri.host.isNullOrBlank() ||
                 uri.rawUserInfo != null || uri.rawFragment != null) return null
+            parts += uri.redactionHost()
             val rawPath = if (HomeCatalogueSource.isBingeCat(url)) uri.rawPath.removePrefix("/stremio/") else uri.rawPath
             val path = rawPath.removeSuffix("/").split('/')
             val values = if (path.last().equals("manifest.json", true)) path.dropLast(1) else path
@@ -68,18 +72,23 @@ internal fun homeFolderExport(
     val fragments = configurationFragments(installed) ?: return empty
     fun public(value: String): Boolean {
         val canonical = normalized(value)
-        return !privateField.containsMatchIn(canonical) && fragments.none { it in canonical }
+        return HomeLayout.validLabel(canonical) && !privateField.containsMatchIn(canonical) &&
+            canonical.none { it in "?#=" } && fragments.none { it in canonical }
     }
-    data class Source(val row: String, val fields: List<String>)
+    data class Source(val row: String, val fields: List<String>, val genres: Map<String, String>, val personal: Boolean)
     val sources = mutableListOf<Source>()
     for (addon in installed) {
         checkActive()
         if (addon.isDisabled) continue
-        val manifest = HomeCatalogueSource.parse(addon.rawDescriptorJson, HomeCatalogueSource.isBingeCat(addon.transportUrl), checkActive)
+        val personal = !HomeCatalogueSource.ordinarySearch(addon.transportUrl)
+        val manifest = HomeCatalogueSource.parse(addon.rawDescriptorJson, personal, addon.transportUrl, checkActive)
         val id = manifest.manifestId ?: continue
         for (catalog in manifest.browse) {
             val key = CatalogLayoutKey.of(addon.transportUrl, catalog.type, catalog.id)
-            sources += Source(HomeLayout.rowKey(key), listOf(id, catalog.type, catalog.id))
+            val row = HomeLayout.rowKey(key)
+            val genres = if (row in layout.genres && HomeCatalogueSource.genreTransport(addon.transportUrl))
+                manifest.genreOptions(row, catalog) else emptyMap()
+            sources += Source(row, listOf(id, catalog.type, catalog.id), genres, personal)
             if (sources.size > HomeLayout.MAX_ROWS) return empty
         }
     }
@@ -92,13 +101,20 @@ internal fun homeFolderExport(
         val id = "folder-" + HomeLayout.folderKey("portable:${folder.id}").removePrefix("f:")
         if (!HomeLayout.validName(folder.name) || !public(folder.name) || !public(id)) continue
         val members = JSONArray()
-        for ((row, fields) in section.rows) {
+        for ((row, fields, genres, personal) in section.rows) {
             checkActive()
-            if (row in hidden || keys[row] != 1 || counts[fields] != 1 ||
+            if (personal || row in hidden || keys[row] != 1 || counts[fields] != 1 ||
                 fields.any { !coordinate.matches(it) || credential.containsMatchIn(it) || !public(it) }) continue
             val (addonId, type, catalogId) = fields
-            members.put(JSONObject().put("provider", "addon").put("addonId", addonId)
-                .put("type", type).put("catalogId", catalogId))
+            val source = JSONObject().put("provider", "addon").put("addonId", addonId)
+                .put("type", type).put("catalogId", catalogId)
+            val selection = layout.genres[row]
+            if (selection != null) {
+                val genre = genres[selection] ?: continue
+                if (credential.containsMatchIn(genre) || !public(genre)) continue
+                source.put("genre", genre)
+            }
+            members.put(source)
             included++
         }
         if (members.length() == 0) continue

@@ -95,6 +95,10 @@ import com.vortx.android.ui.components.PosterRail
 import com.vortx.android.ui.components.LoadingRail
 import com.vortx.android.ui.components.SignedOutState
 import com.vortx.android.ui.components.shimmer
+import com.vortx.android.ui.library.FinishWithin
+import com.vortx.android.ui.library.FinishWithinControls
+import com.vortx.android.ui.library.finishLabel
+import com.vortx.android.ui.library.LibraryTimePlan
 import com.vortx.android.ui.library.LibraryGenrePolicy
 import com.vortx.android.ui.library.LibrarySegment
 import com.vortx.android.ui.library.LibrarySmartFilter
@@ -319,6 +323,13 @@ fun LibraryScreen(
     val applicableFilters = remember(segmentedItems) { LibrarySmartFilter.applicable(segmentedItems) }
     var selectedFilters by remember(viewModel, genreScope) { mutableStateOf(emptySet<LibrarySmartFilter>()) }
     val activeFilters = selectedFilters intersect applicableFilters.toSet()
+    var finish by remember(viewModel, genreScope) { mutableStateOf(FinishWithin.OFF) }
+    val refined = remember(segmentedItems, genreChoice, activeFilters) {
+        LibraryGenrePolicy.refine(segmentedItems, genreChoice, activeFilters)
+    }
+    val times = result?.takeIf { finish != FinishWithin.OFF && it.owner == genreScope.second }
+        ?.finishTimes?.current().orEmpty()
+    val plan = remember(refined, finish, times) { finish.library(refined, times) }
 
     DisposableEffect(viewModel) {
         onDispose { viewModel.clearRandomPick() }
@@ -351,8 +362,18 @@ fun LibraryScreen(
                 active = activeFilters,
                 onToggle = { selectedFilters = LibrarySmartFilter.toggle(selectedFilters, it) },
             )
+            if (result != null && (allItems.isNotEmpty() || finish != FinishWithin.OFF)) {
+                FinishWithinControls(finish, plan.matching, plan.unknown, tv = false,
+                    modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) { choice ->
+                    if (choice != finish) {
+                        viewModel.clearRandomPick()
+                        finish = choice
+                    }
+                }
+            }
             RandomLibraryPickHeader(
                 state = randomPick,
+                finishActive = finish != FinishWithin.OFF,
                 onPick = viewModel::pickRandom,
                 onOpen = { viewModel.randomPickForAction(onItem) },
                 onPlay = {
@@ -374,9 +395,10 @@ fun LibraryScreen(
                 ErrorState(s.message, onRetry = viewModel::retry)
             }
             is UiState.Success -> PosterGrid(
-                items = LibraryGenrePolicy.refine(segmentedItems, genreChoice, activeFilters),
+                items = plan.items,
+                finishPlan = plan.takeIf { finish != FinishWithin.OFF },
                 onItem = onItem,
-                emptyHint = if (activeFilters.isEmpty() && genreChoice == LibraryGenrePolicy.Choice.All) "Titles you save appear here."
+                emptyHint = if (finish == FinishWithin.OFF && activeFilters.isEmpty() && genreChoice == LibraryGenrePolicy.Choice.All) "Titles you save appear here."
                             else stringResource(R.string.library_no_matches),
                 onRemove = viewModel::remove,
                 header = libraryHeader,
@@ -882,6 +904,15 @@ private fun ChipScrollRow(content: @Composable RowScope.() -> Unit) {
     )
 }
 
+@Composable
+private fun LibraryTimeCard(plan: LibraryTimePlan?, item: MetaItem, content: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit) {
+    if (plan == null) Box(content = content) else Column {
+        Box(content = content)
+        Text(finishLabel(plan.times[item.type to item.id]), style = VortXTheme.type.label,
+            color = VortXTheme.colors.textSecondary)
+    }
+}
+
 /// The dense poster grid shared by Discover/Library/Search (DESIGN-SYSTEM.md §4: "dense poster grid
 /// (auto-fill minmax)"). [onRemove] non-null adds the Library "x" remove control per poster (§4
 /// "Library": "poster grid with the remove (x) control"); [footer] renders a full-width trailing row
@@ -906,6 +937,7 @@ internal fun PosterGrid(
     /** Search keeps wide artwork, facts and synopsis together instead of reusing a catalog tile. */
     cinemaSearch: Boolean = false,
     homeCatalog: Catalog? = null,
+    finishPlan: LibraryTimePlan? = null,
 ) {
     val watch = LocalHomeWatch.current
     if (items.isEmpty() && header == null && footer == null) {
@@ -945,7 +977,7 @@ internal fun PosterGrid(
                 }
             }
             items(section.items, key = ::searchResultItemKey) { item ->
-                Box {
+                LibraryTimeCard(finishPlan, item) {
                     PosterCard(
                         title = item.name,
                         subtitle = cinemaCardFacts(item),

@@ -41,7 +41,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.vortx.android.R
 import com.vortx.android.VortXApplication
-import com.vortx.android.engine.BingeCatPage
+import com.vortx.android.engine.HomeCataloguePage
 import com.vortx.android.home.CatalogLayoutEditor.Entry
 import com.vortx.android.home.HomeLayoutAccess
 import com.vortx.android.home.homeFolderExport
@@ -62,7 +62,7 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun BingeCatBrowser(
     tv: Boolean, search: Boolean, entries: List<Entry>, onBack: () -> Unit, onItem: (MetaItem) -> Unit,
-    load: suspend (String, String?) -> Result<BingeCatPage>,
+    load: suspend (String, String?) -> Result<HomeCataloguePage>,
 ) {
     var query by remember { mutableStateOf("") }
     var selected by remember { mutableStateOf<Entry?>(null) }
@@ -116,9 +116,9 @@ internal fun BingeCatBrowser(
 }
 
 @Composable
-private fun BingeCatResults(tv: Boolean, onItem: (MetaItem) -> Unit, load: suspend () -> Result<BingeCatPage>) {
+private fun BingeCatResults(tv: Boolean, onItem: (MetaItem) -> Unit, load: suspend () -> Result<HomeCataloguePage>) {
     var items by remember { mutableStateOf(emptyList<MetaItem>()) }
-    var page by remember { mutableStateOf<BingeCatPage?>(null) }
+    var page by remember { mutableStateOf<HomeCataloguePage?>(null) }
     var pending by remember { mutableStateOf(true) }
     var failed by remember { mutableStateOf(false) }
     var limited by remember { mutableStateOf(false) }
@@ -181,7 +181,7 @@ internal fun HomeFolderExportAction(tv: Boolean, access: HomeLayoutAccess, edito
                 }
                 val bytes = plan.bytes
                 if (bytes == null) {
-                    status = context.getString(R.string.home_layout_export_empty)
+                    if (current()) status = context.getString(R.string.home_layout_export_empty, plan.omitted)
                     return@launch
                 }
                 val uri = chooseLibraryDocument(registry, "Home folders.json", ::current) ?: return@launch

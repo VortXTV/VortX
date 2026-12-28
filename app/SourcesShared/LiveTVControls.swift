@@ -49,22 +49,31 @@ private struct LiveTVProfileBinding: ViewModifier {
         return registered == active.uuidString
     }
 
+    var catalogue: LiveStationCatalogue? { LiveStationIndex.shared.catalogue(self) }
+
+    func layoutScope(for playlist: String) -> LiveChannelLayout.Scope? {
+        guard isCurrent, case .native(let target?) = owner,
+              target.profileID == ProfileStore.shared.activeID, target.profileID.uuidString == registry?.profileID,
+              !ProfileStore.shared.needsPicker else { return nil }
+        return .init(binding: binding, viewer: target.profileID, owner: target.credential.namespace, playlist: playlist)
+    }
+
     func allowsSchedule(_ channel: LiveGuideChannel) -> Bool {
-        canBrowseGuide && !LiveTVPreferences.shared.declinedSchedules(registry: registry?.generation).contains(channel.key) &&
+        canBrowseGuide && accepts(channel) && !LiveTVPreferences.shared.declinedSchedules(registry: registry?.generation).contains(channel.key) &&
             LiveGuideChannel.disabledSchedules(in: CoreBridge.shared.liveBoardRows, matching: channel).isEmpty
     }
 
     func allowsReminder(_ reminder: LiveReminder) -> Bool {
-        guard canBrowseGuide else { return false }
+        guard canBrowseGuide, let catalogue, catalogue.allowsReminder(reminder.channelKey) else { return false }
         let rows = CoreBridge.shared.liveBoardRows
         let disabled = LiveGuideChannel.disabledSchedules(in: rows)
             .union(LiveTVPreferences.shared.declinedSchedules(registry: registry?.generation))
         return LiveReminderPolicy.allowed(key: reminder.channelKey, disabled: disabled,
-                                          stations: LiveGuideChannel.channels(from: rows))
+                                          stations: catalogue.complete.channels)
     }
 
     func accepts(_ channel: LiveGuideChannel) -> Bool {
-        isCurrent && LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows, matching: channel).contains(channel)
+        isCurrent && catalogue?.visible.byKey[channel.key]?.channel == channel
     }
 }
 
@@ -150,8 +159,9 @@ struct LiveReminderBanner: View {
     var body: some View {
         Group {
             let access = LiveStationAccess()
-            if access.canBrowseGuide, let reminder = live.dueReminders(now: now).first(where: access.allowsReminder) {
-                banner(reminder)
+            if access.canBrowseGuide, let reminder = live.dueReminders(now: now).first(where: access.allowsReminder),
+               let channelName = access.catalogue?.reminderName(reminder) {
+                banner(reminder, channelName: channelName)
             }
         }
         .onReceive(tick) { now = $0 }
@@ -160,7 +170,7 @@ struct LiveReminderBanner: View {
         .onValueChange(of: core.nativeRegistryBinding?.generation) { _ in announced.removeAll() }
     }
 
-    private func banner(_ reminder: LiveReminder) -> some View {
+    private func banner(_ reminder: LiveReminder, channelName: String) -> some View {
         let access = LiveStationAccess()
         let started = reminder.start <= now
         let watchable = canWatch(reminder.channelKey)
@@ -171,7 +181,7 @@ struct LiveReminderBanner: View {
                 (started ? Text("On now") : Text("Starting soon"))
                     .font(Theme.Typography.label.weight(.semibold)).foregroundStyle(Theme.Palette.accent)
                 Text(reminder.title).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
-                Text("\(reminder.channelName) at \(time)").font(Theme.Typography.label)
+                Text("\(channelName) at \(time)").font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
                 if !watchable {
                     Text("This channel is not available right now").font(Theme.Typography.label)
@@ -189,13 +199,18 @@ struct LiveReminderBanner: View {
         }
         .padding(Theme.Space.sm)
         .vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-        .onAppear { if access.allowsReminder(reminder) && live.reminders.contains(reminder) { announce(reminder, started: started) } }
+        .onAppear {
+            if access.allowsReminder(reminder) && live.reminders.contains(reminder) {
+                announce(reminder, started: started, access: access)
+            }
+        }
     }
 
-    private func announce(_ reminder: LiveReminder, started: Bool) {
-        guard announced.insert(reminder.id).inserted else { return }
-        let text = started ? String(localized: "On now: \(reminder.title) on \(reminder.channelName)")
-            : String(localized: "Starting soon: \(reminder.title) on \(reminder.channelName)")
+    private func announce(_ reminder: LiveReminder, started: Bool, access: LiveStationAccess) {
+        guard let channelName = access.catalogue?.reminderName(reminder),
+              announced.insert(reminder.id).inserted else { return }
+        let text = started ? String(localized: "On now: \(reminder.title) on \(channelName)")
+            : String(localized: "Starting soon: \(reminder.title) on \(channelName)")
         if #available(iOS 17.0, macOS 14.0, tvOS 17.0, *) {
             AccessibilityNotification.Announcement(text).post()
         }

@@ -429,3 +429,34 @@
 @media (prefers-reduced-motion: reduce) {
   .live-fav, .live-fav-mini, .live-remind, .live-cell a { transition: none; }
 }
+
+/* The editor mounts one short page. Controls wrap for touch and larger profile text. */
+#live-editor, #live-list-rows, #live-list-rows [role="list"] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-sm);
+  overflow-wrap: anywhere;
+}
+#live-editor .chip, #live-editor .btn-primary, [data-action="live-organise"] {
+  min-height: 44px;
+  min-width: 44px;
+  max-width: 100%;
+  white-space: normal;
+}
+#live-list-note:empty { display: none; }
+#live-list-filter { max-width: 32rem; min-width: 0; }
+.live-edit-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  background: var(--surface);
+  border-radius: var(--radius-control);
+  padding: var(--space-sm);
+}
+.live-edit-name {
+  display: grid;
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+.live-edit-row .chip:disabled { opacity: 0.45; cursor: default; }

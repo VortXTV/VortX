@@ -285,6 +285,13 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         },
         withReclaimLifecycle = { action -> DownloadManager.withWatchedReclaimAdmission(this, action) },
         addonRoutes = com.vortx.android.usenet.AddonUsenetStore.instance(this),
+        addonSearch = com.vortx.android.engine.AddonSearchStore(if (BuildConfig.DEBUG) "debug" else "release") { noBackupFilesDir },
+        captureSearchViewer = {
+            val history = com.vortx.android.search.SearchHistoryStore(this)
+            val original = history.viewer()
+            val admission: com.vortx.android.data.SearchAdmission = { mount, profile -> history.admits(original, mount, profile) }
+            admission
+        },
         sourceIndexSource = com.vortx.android.engine.NativeSourceIndexSource(applicationScope,
             ::captureNativeSourceIndexAuthorization),
         captureAddonPublication = { session, update ->

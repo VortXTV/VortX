@@ -29,8 +29,8 @@ function railKey(ref: CatalogRef): string {
 }
 
 /** A missing route cannot identify a catalogue choice or form a usable request. */
-function homeCatalogs(addons: Addon[]): CatalogRef[] {
-  return catalogRefs(addons).filter(({ addon, def }) => libraryText(addon.transportUrl) &&
+function homeCatalogs(addons: Addon[], withLayout: boolean): CatalogRef[] {
+  return catalogRefs(addons, withLayout ? "home" : "browse").filter(({ addon, def }) => libraryText(addon.transportUrl) &&
     (!isBingeCat(addon.transportUrl) || supportsResource(addon, "catalog", def.type)) &&
     (addon.manifest.id == null || libraryText(addon.manifest.id)) && libraryText(def.type) && libraryText(def.id));
 }
@@ -38,7 +38,7 @@ function homeCatalogs(addons: Addon[]): CatalogRef[] {
 /** Render the static Home shell; rails are filled in by loadBoard as catalogs resolve. */
 export function renderBoardShell(host: HTMLElement, addons: Addon[]) {
   const order = addonOrder(addons, "catalog", "home");
-  const refs = homeCatalogs(order.addons);
+  const refs = homeCatalogs(order.addons, order.bound);
   if (!refs.length && !order.bound) {
     host.innerHTML = emptyBoard();
     return order;
@@ -129,7 +129,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
 } = addonOrder(addons, "catalog", "home")): Promise<void> {
   const generation = ++boardGeneration;
   releaseBoard?.();
-  const refs = homeCatalogs(order.addons);
+  const refs = homeCatalogs(order.addons, !!order.layout);
   // Only the rails change order. Keep metadata fallbacks in enabled installation order.
   const enabled = new Set(order.addons);
   const metadata = order.bound ? addons.filter(addon => enabled.has(addon)) : [];
@@ -152,35 +152,38 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
       tools.querySelector("#home-reload")?.addEventListener("click", () => location.reload());
     }
   };
-  if (!current()) { retire(); return; }
+  const readable = () => current() && (!order.layout || order.layout.readable());
+  if (!readable()) { retire(); return; }
   const viewer = order.bound ? openHomeChoices() : null;
   const repaint = new Map<number, () => void>();
-  const watch = bindHomeWatch(viewer, current, viewingRails, () => {
+  const watch = bindHomeWatch(viewer, readable, viewingRails, () => {
     repaint.forEach(refresh => refresh());
     board.refreshWatch();
     layout?.refreshPreview();
   });
-  const board = personaliseBoard(metadata, refs, current, posterCard, pool => mountFeatured(pool, current, () => order.bound),
+  const board = personaliseBoard(metadata, refs, readable, posterCard, pool => mountFeatured(pool, readable, () => order.bound),
     retire, viewer, watch);
   // Retire this board's queued and active rails immediately. Detail may still share its metadata.
   const readers = new Map<number, AbortController>();
   const offered = new Map<number, MetaItem[]>();
   const layout = order.layout?.bind(current, railTitle, (i, hide, changed) => {
-    if (changed) {
+    if (changed || hide) {
       readers.get(i)?.abort();
+      board.omit(i, true);
+    }
+    if (changed) {
       repaint.delete(i);
       offered.delete(i);
-      board.omit(i);
       const body = document.getElementById("rail-body-" + i);
       if (body) body.innerHTML = railSkeleton();
     }
-    if (hide) {
-      if (!offered.has(i)) readers.get(i)?.abort();
-      board.omit(i);
-    } else {
+    if (!hide) {
       const prior = offered.get(i);
-      if (prior) board.offer(i, prior);
-      else {
+      if (prior) {
+        // Resume the same cursor after a hide without reusing the cancelled page's signal.
+        readers.set(i, new AbortController());
+        board.offer(i, prior);
+      } else {
         document.getElementById("rail-body-" + i)?.closest(".rail-section")?.classList.remove("rail-empty");
         void fill(refs[i], i);
       }
@@ -197,12 +200,11 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
   async function fill(ref: CatalogRef, i: number) {
     const body = document.getElementById(`rail-body-${i}`);
     if (!body || !current() || order.layout?.hidden.has(i)) return;
-    const reader = new AbortController();
-    readers.set(i, reader);
+    readers.set(i, new AbortController());
     const genre = order.layout?.genres.get(i);
     const pages = catalogPages(ref, undefined, { genre, privateCatalog: genre !== undefined || isBingeCat(ref.addon.transportUrl) });
-    const mounted = () => !reader.signal.aborted && current() && document.getElementById("rail-body-" + i) === body &&
-      !order.layout?.hidden.has(i) && !isRailHidden(railKey(ref));
+    const mounted = () => readable() && document.getElementById("rail-body-" + i) === body &&
+      !order.layout?.hidden.has(i) && order.layout?.genres.get(i) === genre && !isRailHidden(railKey(ref));
     const pending: MetaItem[] = [];
     let painted = false;
     let lastVisible: HTMLElement | undefined;
@@ -222,9 +224,12 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
     let failure: HTMLElement | undefined;
     async function advance(pressed?: HTMLButtonElement) {
       if (!mounted() || !body || (pressed && pressed.parentNode !== body)) return;
+      if (genre !== undefined && !order.layout?.allowedGenre(i, genre)) { layout?.withdrawn(i); return; }
       if (!pending.length) {
-        const rows = await pages.read(mounted, reader.signal);
-        if (!rows || !mounted()) return;
+        const { signal } = readers.get(i)!;
+        const rows = await pages.read(mounted, signal);
+        if (signal.aborted || !mounted()) return;
+        if (!rows) { if (genre !== undefined) layout?.withdrawn(i); return; }
         const metas = rows.filter(item => libraryText(item.id) && libraryText(item.type));
         if (!painted && metas.length) {
           const art = metas.filter(m => httpUrl(m.background) || httpUrl(m.poster)).slice(0, 5);

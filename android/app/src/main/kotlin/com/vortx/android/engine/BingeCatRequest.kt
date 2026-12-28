@@ -16,7 +16,7 @@ internal fun bingeCatRequest(
         checkActive()
         if (!HomeCatalogueSource.isBingeCat(addon.transportUrl)) continue
         val raw = addon.manifestJson ?: continue
-        val manifest = HomeCatalogueSource.parse("""{"manifest":$raw}""", true, checkActive)
+        val manifest = HomeCatalogueSource.parse("""{"manifest":$raw}""", true, checkActive = checkActive)
         val rows = if (term == null) manifest.browse else manifest.search
         for (candidate in rows) {
             val key = CatalogLayoutKey.of(addon.transportUrl, candidate.type, candidate.id)
@@ -29,8 +29,8 @@ internal fun bingeCatRequest(
     return match
 }
 
-internal class BingeCatPage(
+internal class HomeCataloguePage(
     val items: List<MetaItem>,
     val current: () -> Boolean,
-    val next: (suspend () -> Result<BingeCatPage>)?,
+    val next: (suspend () -> Result<HomeCataloguePage>)?,
 )

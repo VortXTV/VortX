@@ -53,14 +53,17 @@ private class PublishedHomeRows(private val source: List<Catalog>) {
 
 /** The backing board stays intact for resume, dismissal, suggestions, and non-Home surfaces. */
 @Composable
-internal fun HomeWatchSurface(viewModel: HomeViewModel, rows: List<Catalog>, content: @Composable (List<Catalog>) -> Unit) {
+internal fun HomeWatchSurface(
+    viewModel: HomeViewModel, rows: List<Catalog>, projected: List<Catalog> = rows,
+    content: @Composable (List<Catalog>) -> Unit,
+) {
     val access = rememberHomeLayout()
-    HomeLayoutDialogHost(access) { HomeWatchRows(viewModel, rows, access, content) }
+    HomeLayoutDialogHost(access) { HomeWatchRows(viewModel, rows, projected, access, content) }
 }
 
 @Composable
 private fun HomeWatchRows(
-    viewModel: HomeViewModel, rows: List<Catalog>, access: HomeLayoutAccess?,
+    viewModel: HomeViewModel, rows: List<Catalog>, projected: List<Catalog>, access: HomeLayoutAccess?,
     content: @Composable (List<Catalog>) -> Unit,
 ) {
     val options = access?.layout?.watch ?: HomeWatchOptions()
@@ -81,15 +84,15 @@ private fun HomeWatchRows(
                 if (!viewModel.homeWatchCurrent(rows, owner, generation)) return LoadingRail()
                 val labels = HomeWatchLabels(stringResource(R.string.home_watch_movies), stringResource(R.string.home_watch_series),
                     stringResource(R.string.home_watch_other), stringResource(R.string.home_watch_recent))
-                remember(PublishedHomeRows(rows), admitted, labels) {
-                    HomeWatchDisplay(options.project(rows, admitted.history, labels)) {
+                remember(PublishedHomeRows(rows), PublishedHomeRows(projected), admitted, labels) {
+                    HomeWatchDisplay(options.project(projected, admitted.history, labels)) {
                         admitted.current() && viewModel.homeWatchCurrent(rows, owner, generation)
                     }
                 }
             }
         }
     } else null
-    CompositionLocalProvider(LocalHomeWatch provides display) { content(display?.board?.rows ?: rows) }
+    CompositionLocalProvider(LocalHomeWatch provides display) { content(display?.board?.rows ?: projected) }
 }
 
 /** A history card can reuse previously cached artwork, but never consults posters, ratings or metadata services. */

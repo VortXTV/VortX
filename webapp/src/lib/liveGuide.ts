@@ -34,6 +34,8 @@ export interface LiveGuideChannel {
   stationKey: string;
   legacyKey?: string;
   providerNumbers?: number[];
+  /** A station can occur in several groups of the same installed playlist. */
+  groups?: Map<string, { name: string; logo?: string; eventChannel: boolean }>;
   eventChannel?: boolean;
   noSchedule?: boolean;
 }
@@ -192,7 +194,19 @@ interface GuideGroup {
   addonBase: string;
   items: MetaItem[];
   category?: string;
+  groupName?: string;
   hasSchedule?: (item: MetaItem) => boolean;
+}
+
+function groupNames(item: MetaItem, fallback?: string): string[] {
+  const data = item as unknown as Record<string, unknown>;
+  for (const field of [data["group-title"], data.group, data.groups, data.category, data.categories,
+    data.genre, item.genres, fallback]) {
+    const labels = (Array.isArray(field) ? field : [field]).flatMap(value =>
+      typeof value === "string" && value.trim() && !/[\uD800-\uDFFF]/u.test(value) ? [value.trim().normalize()] : []);
+    if (labels.length) return labels;
+  }
+  return [""];
 }
 
 /** Unique channels from each live catalog's items, in catalog order. */
@@ -201,7 +215,7 @@ export function channelsFrom(groups: GuideGroup[], existing: readonly LiveGuideC
   const result: LiveGuideChannel[] = [];
   const legacy = new Map<string, LiveGuideChannel>();
   for (const original of existing) {
-    const copy = { ...original };
+    const copy = { ...original, groups: new Map(original.groups) };
     seen.set(JSON.stringify([copy.addonBase, copy.type, copy.id]), copy);
     result.push(copy);
     legacy.set(channelKey(copy.type, copy.id), copy);
@@ -218,7 +232,14 @@ export function channelsFrom(groups: GuideGroup[], existing: readonly LiveGuideC
         return typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 9999 ? [n] : [];
       });
       const earlier = seen.get(key);
+      const labels = groupNames(item, group.groupName);
+      const presentation = { name: item.name ?? "", logo: item.logo ?? item.poster, eventChannel };
       if (earlier) {
+        for (const label of labels) {
+          const prior = earlier.groups?.get(label);
+          if (!prior) earlier.groups?.set(label, presentation);
+          else if (eventChannel && !prior.eventChannel) earlier.groups?.set(label, { ...prior, eventChannel });
+        }
         if (eventChannel) earlier.eventChannel = true;
         if (noSchedule) earlier.noSchedule = true;
         if (claims.length) earlier.providerNumbers = [...new Set([...(earlier.providerNumbers ?? []), ...claims])];
@@ -226,7 +247,7 @@ export function channelsFrom(groups: GuideGroup[], existing: readonly LiveGuideC
       }
       const stationKey = "station." + canonicalJSONHashSync(key);
       const channel: LiveGuideChannel = { id: item.id, type: item.type, name: item.name ?? "",
-        logo: item.logo ?? item.poster, addonBase: group.addonBase, stationKey };
+        logo: presentation.logo, addonBase: group.addonBase, stationKey, groups: new Map(labels.map(label => [label, presentation])) };
       if (eventChannel) channel.eventChannel = true;
       if (noSchedule) channel.noSchedule = true;
       if (claims.length) channel.providerNumbers = [...new Set(claims)];
@@ -706,14 +727,13 @@ function browserStorage(): Storage | null {
   }
 }
 
-/** Removes every profile's Live TV memory from this browser: sign-out, and another account adopting it. */
-export function purgeAllLiveMemory(): void {
+function purgeLivePrefix(prefix: string): void {
   const storage = browserStorage();
   const owned: string[] = [];
   try {
     for (let index = 0; storage && index < storage.length; index++) {
       const key = storage.key(index);
-      if (key?.startsWith(LIVE_KEY_PREFIX)) owned.push(key);
+      if (key?.startsWith(prefix)) owned.push(key);
     }
   } catch {
     // Storage unavailable: nothing could be kept there.
@@ -725,12 +745,23 @@ export function purgeAllLiveMemory(): void {
       // Storage disabled: nothing more can be removed now.
     }
   }
+}
+
+/** Removes every profile's Live TV memory from this browser: sign-out, and another account adopting it. */
+export function purgeAllLiveMemory(): void {
+  purgeLivePrefix(LIVE_KEY_PREFIX);
   forgotten();
 }
 
-/** Removes a deleted profile's favourites, recent channels and reminders from this browser. */
+export function liveLineupPrefix(profileId: string): string {
+  return LIVE_KEY_PREFIX + "lineup.v1." + canonicalJSONHashSync(profileId, "live-lineup-profile-v1") + ".";
+}
+
+/** Removes only the deleted profile's Live TV memory, across all its playlists. */
 export function forgetLiveProfile(profileId: string): void {
   const storage = browserStorage();
+  try { purgeLivePrefix(liveLineupPrefix(profileId)); }
+  catch { /* An invalid profile ID could never hold a playlist. */ }
   for (const base of [LIVE_FAVOURITES_KEY, LIVE_RECENTS_KEY, LIVE_REMINDERS_KEY, LIVE_NUMBERS_KEY]) {
     try {
       storage?.removeItem(`${base}.${profileId}`);

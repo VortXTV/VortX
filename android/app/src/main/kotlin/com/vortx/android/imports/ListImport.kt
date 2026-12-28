@@ -1,6 +1,9 @@
 package com.vortx.android.imports
 
 import android.content.Context
+import com.vortx.android.VortXApplication
+import com.vortx.android.engine.NativeCatalogRepository
+import com.vortx.android.engine.TitleSearchAccess
 import com.vortx.android.home.ImportedListCatalog
 import com.vortx.android.home.ImportedListProvider
 import com.vortx.android.model.MediaType
@@ -179,6 +182,7 @@ internal object ListImport {
     suspend fun importList(context: Context, urlString: String): Result<ImportedListCatalog> {
         val detected = detect(urlString) ?: return Result.failure(ImportedListError.UnsupportedUrl)
 
+        val search = titleSearch(context)
         val raw = when (detected.provider) {
             ImportedListProvider.MDBLIST -> MdbListImportClient.fetchRawList(context, detected.user, detected.slug)
             ImportedListProvider.LETTERBOXD -> LetterboxdImportClient.fetchRawList(detected.user, detected.slug)
@@ -192,7 +196,7 @@ internal object ListImport {
         }
 
         if (raw.entries.isEmpty()) return Result.failure(ImportedListError.Empty)
-        val items = resolve(context, raw.entries.take(MAX_ITEMS))
+        val items = resolve(context, raw.entries.take(MAX_ITEMS), search)
         if (items.isEmpty()) return Result.failure(ImportedListError.Empty)
 
         val title = raw.title?.trim()?.takeIf { it.isNotEmpty() } ?: humanize(detected.slug)
@@ -210,8 +214,14 @@ internal object ListImport {
      * Resolve raw entries to engine-safe items, in list order, de-duplicated by `type:id`. Bounded concurrency
      * so a large list does not open a socket per entry. Mirrors Apple `ListImport.resolve`.
      */
-    suspend fun resolve(context: Context, entries: List<RawListEntry>): List<MetaItem> {
-        val resolved = boundedMap(entries, CONCURRENCY) { resolveOne(context, it) }.filterNotNull()
+    suspend fun resolve(context: Context, entries: List<RawListEntry>): List<MetaItem> =
+        resolve(context, entries, titleSearch(context))
+
+    private suspend fun titleSearch(context: Context) =
+        ((context.applicationContext as? VortXApplication)?.catalogRepository as? NativeCatalogRepository)?.titleSearch()
+
+    private suspend fun resolve(context: Context, entries: List<RawListEntry>, search: TitleSearchAccess?): List<MetaItem> {
+        val resolved = boundedMap(entries, CONCURRENCY) { resolveOne(context, it, search) }.filterNotNull()
         val seen = HashSet<String>()
         return resolved.filter { seen.add("${it.type.id}:${it.id}") }
     }
@@ -222,7 +232,7 @@ internal object ListImport {
      * Every branch yields a `tt…` id where possible so the poster is the deterministic metahub image and the
      * card taps through the engine. Returns null when nothing resolves. Mirrors Apple `ListImport.resolveOne`.
      */
-    private suspend fun resolveOne(context: Context, entry: RawListEntry): MetaItem? {
+    private suspend fun resolveOne(context: Context, entry: RawListEntry, search: TitleSearchAccess?): MetaItem? {
         val type = entry.typeHint ?: if (entry.tmdbType == "tv") "series" else "movie"
         val mediaType = MediaType.fromId(type)
 
@@ -236,8 +246,8 @@ internal object ListImport {
             }
         }
         val title = entry.title
-        if (!title.isNullOrEmpty()) {
-            searchCinemeta(title, type)?.let { hit ->
+        if (!title.isNullOrEmpty() && search != null && search.allows(type, title)) {
+            searchCinemeta(title, type, search)?.let { hit ->
                 val poster = hit.poster ?: metahubPoster(hit.id).takeIf { hit.id.startsWith("tt") }
                 return hit.copy(poster = poster)
             }
@@ -250,13 +260,15 @@ internal object ListImport {
      * (Cinemeta ranks by relevance). Fail-soft to null. Mirrors Apple `ListImport.searchCinemeta` /
      * `AddonClient.search` (`/catalog/{type}/top/search={q}.json`).
      */
-    private suspend fun searchCinemeta(title: String, type: String): MetaItem? {
+    private suspend fun searchCinemeta(title: String, type: String, search: TitleSearchAccess): MetaItem? {
         val query = encodePath(title)
-        val text = ImportHttp.fetchText("$CINEMETA/catalog/$type/top/search=$query.json") ?: return null
+        val text = ImportHttp.fetchText("$CINEMETA/catalog/$type/top/search=$query.json", followRedirects = false,
+            admits = { search.allows(type, title) }) ?: return null
         val metas = runCatching { org.json.JSONObject(text).optJSONArray("metas") }.getOrNull() ?: return null
         val hits = ArrayList<MetaItem>(metas.length())
         for (index in 0 until metas.length()) {
             val obj = metas.optJSONObject(index) ?: continue
+            if (obj.optString("type", type) != type) continue
             val id = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
             hits.add(
                 MetaItem(
@@ -267,7 +279,7 @@ internal object ListImport {
                 ),
             )
         }
-        if (hits.isEmpty()) return null
+        if (hits.isEmpty() || !search.allows(type, title)) return null
         return hits.firstOrNull { it.name.equals(title, ignoreCase = true) } ?: hits.first()
     }
 

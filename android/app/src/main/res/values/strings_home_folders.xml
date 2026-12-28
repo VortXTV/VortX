@@ -1,13 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="home_layout_edit">Home layout</string>
-    <string name="home_layout_intro">Select a catalogue to make a folder, pin it, move it or hide it. Changes apply immediately to this profile on this device.</string>
+    <string name="home_layout_intro">Select a catalogue to filter by genre, make a folder, pin it, move it or hide it. Changes apply immediately to this profile on this device.</string>
     <string name="home_layout_preview">Your layout</string>
     <string name="home_layout_base_hidden">Catalogues hidden by your synced profile stay hidden. You can show them in Customize Home.</string>
     <string name="home_layout_done">Done</string>
     <string name="home_layout_reset">Reset layout</string>
-    <string name="home_layout_reset_detail">Reset local watching options and remove folders, pins and visibility changes? Your installed catalogues and saved collections stay intact.</string>
+    <string name="home_layout_reset_detail">Reset local watching options and remove folders, genre filters, pins and visibility changes? Your installed catalogues and saved collections stay intact.</string>
     <string name="home_layout_error">This change could not be saved. Reopen Home layout and try again.</string>
+    <string name="home_layout_genre">Filter by genre</string>
+    <string name="home_layout_genre_for">Genre for %1$s</string>
+    <string name="home_layout_genre_all">All genres</string>
+    <string name="home_layout_genre_clear">All genres • Clear filter</string>
+    <string name="home_layout_genre_selected">Selected genre</string>
+    <string name="home_layout_genre_value">Genre • %1$s</string>
+    <string name="home_layout_genre_unavailable">Genre unavailable. Clear the filter in Home layout.</string>
+    <string name="home_layout_genre_missing">Clear filters for missing catalogues</string>
+    <string name="home_layout_genre_missing_detail">Unavailable catalogues with a saved genre • %1$d. Other filters and folders stay in place.</string>
+    <string name="home_layout_genre_loading">Loading filtered catalogue…</string>
+    <string name="home_layout_genre_limit">Clear another genre filter before adding one.</string>
+    <string name="home_layout_genre_failed">Could not load this genre. Retry or clear the filter in Home layout.</string>
+    <string name="home_layout_genre_page_limit">Catalogue display limit reached.</string>
     <string name="home_layout_hidden">Hidden</string>
     <string name="home_layout_pinned">Pinned</string>
     <string name="home_layout_pin">Pin to top</string>
@@ -36,9 +49,9 @@
     <string name="home_layout_provider_error">This catalogue is unavailable. Try again or return to the catalogue list.</string>
     <string name="home_layout_result_limit">Showing the first 2,000 titles.</string>
     <string name="home_layout_export">Export folders</string>
-    <string name="home_layout_export_detail">Save visible folder names and matching public catalogue IDs as Xperience JSON. Private and ambiguous sources are skipped.</string>
+    <string name="home_layout_export_detail">Save visible folder names, public catalogue IDs and supported genre filters as Xperience JSON. Private and ambiguous sources are skipped.</string>
     <string name="home_layout_export_complete">Saved %1$d catalogues. Skipped %2$d.</string>
-    <string name="home_layout_export_empty">No folders can be exported. Check visibility, catalogue matches, names and file size.</string>
+    <string name="home_layout_export_empty">No folders can be exported. Skipped %1$d. Check visibility, catalogue matches, names and file size.</string>
     <string name="home_layout_picker_missing">A document picker is needed to save this file. Enable a file manager or use another device.</string>
     <string name="home_layout_export_error">The file could not be saved. Check the profile and file location, then try again.</string>
     <string name="home_layout_group">Group catalogues</string>
@@ -49,9 +62,9 @@
     <string name="home_layout_addons">Open Add-ons</string>
     <string name="home_layout_xperience">Xperience collections</string>
     <string name="home_layout_apply">Use folders on Home</string>
-    <string name="home_layout_apply_detail">Group matching installed catalogues on this device. Filtered sources and unavailable catalogues stay in the collection browser.</string>
+    <string name="home_layout_apply_detail">Group matching installed catalogues with their supported optional genres. Other sources stay in the collection browser.</string>
     <string name="home_layout_imported">Added %1$d folders to your Home layout. %2$d sources were skipped.</string>
-    <string name="home_layout_unmatched">No matching Home catalogues. Check saved bindings or browse the collection here.</string>
+    <string name="home_layout_unmatched">No matching Home catalogues. Skipped %1$d sources. Check saved bindings or browse the collection here.</string>
     <string name="home_layout_limit">The layout is full. Remove a folder or reset the layout before adding more.</string>
     <plurals name="home_layout_count">
         <item quantity="one">%d catalogue</item>

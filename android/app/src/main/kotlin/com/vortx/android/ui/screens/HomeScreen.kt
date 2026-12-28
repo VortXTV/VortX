@@ -59,7 +59,6 @@ import com.vortx.android.home.UPCOMING_MOVIES_CATALOG_ID
 import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HOME_RECENT_ID
 import com.vortx.android.home.isHomeContinue
-import com.vortx.android.ui.components.HomeWatchSurface
 import com.vortx.android.ui.home.PhoneHeroPolicy
 import com.vortx.android.ui.home.PhoneHeroRequest
 import com.vortx.android.ui.HomeRowItem
@@ -67,6 +66,10 @@ import com.vortx.android.ui.homeRowsWithFolders
 import com.vortx.android.ui.homeFolderReturnIndex
 import com.vortx.android.ui.components.HomeFolderButton
 import com.vortx.android.ui.components.HomeLayoutButton
+import com.vortx.android.ui.components.HomeGenreBoard
+import com.vortx.android.ui.components.HomeGenreGrid
+import com.vortx.android.ui.components.HomeGenreSurface
+import com.vortx.android.home.HomeRailSurface
 import com.vortx.android.ui.components.rememberHomeLayout
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.collectionsHubSlot
@@ -139,11 +142,11 @@ fun HomeScreen(
             HomeLayoutButton(false, onAddons, onImportedCollections, Modifier.padding(VortXTheme.spacing.edge), onItem = onItem)
             ErrorState(s.message, onRetry = viewModel::load, modifier = Modifier.weight(1f))
         }
-        is UiState.Success -> HomeWatchSurface(viewModel, s.data) { displayed ->
+        is UiState.Success -> HomeGenreSurface(viewModel, s.data, HomeRailSurface.PHONE) { genres ->
             // Belt-and-braces: the ViewModel never publishes an empty Success today, but if that
             // contract ever regresses, render the composed empty state -- a bare black Home screen
             // (a symptom seen on device) must be unrepresentable here.
-            if (displayed.isEmpty()) {
+            if (genres.catalogs.isEmpty()) {
                 Column(modifier.fillMaxSize()) {
                     HomeLayoutButton(false, onAddons, onImportedCollections, Modifier.padding(VortXTheme.spacing.edge), onItem = onItem)
                     EmptyState("No Home rows are visible. Turn rows back on in Settings > Appearance > Customize Home.",
@@ -154,7 +157,7 @@ fun HomeScreen(
                     com.vortx.android.ui.components.MovieFocusHome(viewModel, s.data, modifier,
                         usesQuickView = opensQuickView) { homeModifier ->
                         HomeContent(
-                            displayed,
+                            genres,
                             collections,
                             hubOrder,
                             hubHidden,
@@ -179,7 +182,7 @@ fun HomeScreen(
 
 @Composable
 private fun HomeContent(
-    catalogs: List<Catalog>,
+    genres: HomeGenreBoard,
     collections: CollectionsHubSnapshot,
     hubOrder: List<HomeRail>,
     hubHidden: Boolean,
@@ -195,6 +198,7 @@ private fun HomeContent(
     viewModel: HomeViewModel,
     modifier: Modifier,
 ) {
+    val catalogs = genres.catalogs
     val visibleCatalogs = remember(catalogs) { normalizeHomeCatalogs(catalogs) }
     // The hub is not a catalog, so the hero candidate pool is unaffected by it.
     val heroCatalogs = remember(visibleCatalogs) { com.vortx.android.home.continueWatchingHeroCatalogs(visibleCatalogs) }
@@ -237,6 +241,12 @@ private fun HomeContent(
     }
     val rows = remember(baseRows, layout, expanded) {
         if (layout == null) baseRows else homeRowsWithFolders(baseRows, layout, expanded)
+    }
+    var genreGrid by remember(access) { mutableStateOf<String?>(null) }
+    genreGrid?.let { id ->
+        val selected = rows.filterIsInstance<HomeRowItem.CatalogRow>().firstOrNull { it.key == id }?.catalog
+        if (selected != null && genres.filtered(selected))
+            HomeGenreGrid(genres, selected, { genreGrid = null }, onCatalogItem ?: onItem)
     }
     fun toggleFolder(id: String) {
         if (expanded == id) { returning = id; expanded = null } else expanded = id
@@ -352,6 +362,7 @@ private fun HomeContent(
                 }
                 is HomeRowItem.CatalogRow -> {
                     val catalog = row.catalog
+                    genres.Load(catalog)
                     // The leading Continue Watching rail carries the editorial kicker, like tvOS.
                     val eyebrow = if (isHomeContinue(catalog.id)) "Pick up where you left off" else when (catalog.id) {
                         TOP_PICKS_CATALOG_ID -> "Based on what you watch"
@@ -366,6 +377,7 @@ private fun HomeContent(
                         // Watching keeps its established direct-detail/resume behavior and long-press menu.
                         onItem = { item ->
                             when {
+                                !genres.accepts(catalog, item) -> Unit
                                 isHomeContinue(catalog.id) && !viewModel.isContinueWatchingTapCurrent(item) -> Unit
                                 isHomeContinue(catalog.id) && catalog.readOnly -> onItem(item)
                                 isHomeContinue(catalog.id) -> viewModel.localContinueWatchingResume(item)?.let(onDirectResume)
@@ -377,14 +389,15 @@ private fun HomeContent(
                         onRemoveFromContinueWatching = viewModel::removeFromContinueWatching,
                         eyebrow = eyebrow,
                         onEndReached = if (catalog.hasNextPage) {
-                            { viewModel.loadNextPage(catalog) }
+                            { genres.page(catalog, viewModel::loadNextPage) }
                         } else {
                             null
                         },
                         // Engine/CW rows retain repository paging; client rails open their published Home
                         // projection. Every shelf therefore has a complete grid without a duplicate fetch.
-                        onSeeAll = onBrowseCatalog?.let { browse -> { browse(catalog) } },
-                        onQuickView = onQuickView,
+                        onSeeAll = if (genres.filtered(catalog)) ({ genreGrid = row.key })
+                            else onBrowseCatalog?.let { browse -> { browse(catalog) } },
+                        onQuickView = onQuickView?.let { open -> { item -> if (genres.accepts(catalog, item)) open(item) } },
                     )
                 }
             }

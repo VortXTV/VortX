@@ -105,6 +105,7 @@ struct iOSRootView: View {
     @FocusState private var tabFocus: MacBrowseFocus?
     /// The persistent desktop search field's text and focus state.
     @State private var macQuery = ""
+    @State private var macQueryViewer: SearchHistoryStore.Viewer?
     @State private var macSearchPresented = false
     @FocusState private var macSearchFocused: Bool
     #endif
@@ -301,6 +302,13 @@ struct iOSRootView: View {
                                 || quickViewPresenter.presentation != nil || updates.prompt != nil || showSeedingNag)
         #if os(macOS)
         .trailerAutoplayCovered(macSearchPresented || updateCheckFeedback != nil)
+        .modifier(SearchViewerObserver {
+            macQuery = ""
+            macQueryViewer = nil
+            macSearchPresented = false
+            macSearchFocused = false
+            MacSearchBridge.shared.pending = nil
+        })
         #endif
         .environment(\.cinemaQuickViewPresenter, quickViewPresenter)
         .vortxNativeNavigationAppearance()
@@ -659,7 +667,10 @@ struct iOSRootView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.Palette.textSecondary)
-            TextField(text: $macQuery) {
+            TextField(text: Binding(get: { macQuery }, set: { value in
+                macQueryViewer = SearchHistoryStore.currentViewer(includingKids: true)
+                macQuery = value
+            })) {
                 Text("Search movies or series").foregroundStyle(Theme.Palette.textTertiary)
             }
             .textFieldStyle(.plain)
@@ -699,9 +710,10 @@ struct iOSRootView: View {
 
     private func submitMacSearch() {
         let query = macQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return }
+        guard !query.isEmpty, let viewer = macQueryViewer,
+              viewer == SearchHistoryStore.currentViewer(includingKids: true) else { return }
         let destination = searchDestination
-        if destination != .home { MacSearchBridge.shared.pending = query }
+        if destination != .home { MacSearchBridge.shared.pending = .init(query: query, viewer: viewer) }
         selectTab(destination)
         macSearchPresented = false
     }
@@ -1399,6 +1411,7 @@ struct iOSHomeView: View {
     /// macOS keyboard browse: which Home poster card is focused. Passed to each rail so its cards become
     /// `.focusable()` and join native arrow traversal; nil on iOS (this whole member is macOS-only).
     @FocusState private var macFocus: MacBrowseFocus?
+    @State private var macGenreIDs: [String: [String]] = [:]
     /// Debounces the focus -> hero feature: focus churns rapidly as the rails enrich, so we wait for ~300ms
     /// of focus stability before cross-fading the billboard (otherwise the hero flickers every 0.3-0.5s).
     @State private var macFocusDebounceTask: Task<Void, Never>?
@@ -1564,9 +1577,12 @@ struct iOSHomeView: View {
             case .becauseYouWatched:
                 if let rail = suggestions.watched { add(rail.title, rail.items) }
             case .addonCatalogs:
-                for row in visibleHomeRows where !row.items.isEmpty {
-                    if LiveTypes.contains(row.type) { rails.append((row.title, row.items.map(\.id))) }
-                    else { add(row.title, row.items) }
+                if !profiles.needsPicker {
+                    rails += cataloguePresentation.keyboardRails(expanded: homeLayout.window.expanded,
+                        genreIDs: macGenreIDs) { row in
+                            let cards = LiveTypes.contains(row.type) ? row.items : watchHistory.visible(row.items)
+                            return cards.map(\.id)
+                        }
                 }
             case .editorialCollections:
                 if showCuratedRails {
@@ -1879,6 +1895,10 @@ struct iOSHomeView: View {
             .onMoveCommand {
                 SourceFocus.shared.directionMoved()
                 advanceMacFocus($0)
+            }
+            .onPreferenceChange(HomeGenreKeyboard.self) { ids in
+                macGenreIDs = ids
+                if isActive { restoreWatchingFocus() }
             }
             // Escape steps focus up a level: drop the focused card so the keyboard browse returns to a
             // neutral state (the bottom tab strip is its own focus space, reachable via Tab / arrows).
@@ -2572,7 +2592,7 @@ struct iOSHomeView: View {
 
     @ViewBuilder
     private func addonCatalogHomeRails(_ watchHistory: HomeWatchHistory) -> some View {
-        HomeCatalogueRows(presentation: cataloguePresentation) { row in
+        HomeCatalogueRows(presentation: cataloguePresentation, isActive: isActive) { row in
             let history = LiveTypes.contains(row.type) ? HomeWatchHistory() : watchHistory
             let cards = history.visible(row.items)
             if !cards.isEmpty {
@@ -2614,6 +2634,10 @@ struct iOSHomeView: View {
                 }
             }
         }
+        .environment(\.homeGenreHistory, watchHistory)
+        #if os(macOS)
+        .environment(\.homeGenreFocus, $macFocus)
+        #endif
     }
 
     @ViewBuilder
@@ -3115,6 +3139,7 @@ struct iOSLibraryView: View {
     @State private var activeFilters: Set<LibrarySmartFilter> = []
     @State private var genreChoice: LibraryGenreFilter.Choice = .all
     @State private var genreOwner: PlaybackMutationTarget?
+    @State private var finishWithin: FinishWithin = .off
 
     // BEGIN RANDOM PICK LIBRARY STATE
     @State private var randomLibrarySession = RandomPickPolicy.Session()
@@ -3322,20 +3347,9 @@ struct iOSLibraryView: View {
                             let genres = genreProjection(source)
                             genreFilterBar(genres)
                             smartFilterBar(source)
-                            Button(action: selectRandomLibraryItem) {
-                                Label("Random pick", systemImage: "shuffle")
-                            }
-                            .buttonStyle(ChipButtonStyle())
-                            .padding(.horizontal, Theme.Space.md)
-                            let shown = smartFiltered(genres.filter(segmented(libraryItems), selected: genreChoice,
-                                                                   key: { .init(id: $0.id, type: $0.type) }), pass: smartPassIDs(source))
-                            if shown.isEmpty {
-                                Text("Nothing matches these filters.").foregroundStyle(Theme.Palette.textSecondary)
-                                    .padding(.horizontal, Theme.Space.md)
-                            }
-                            LibraryFranchiseGrid(items: shown, key: { ($0.id, $0.type) }) { titles in
-                                PosterGrid(items: titles, onTap: handleTap, onWatch: watchFromQuickView, menu: .library)
-                            }
+                            let rows = smartFiltered(genres.filter(segmented(libraryItems), selected: genreChoice,
+                                                                  key: { .init(id: $0.id, type: $0.type) }), pass: smartPassIDs(source))
+                            timedGrid(rows)
                         }
                     }
                     .padding(.bottom, Theme.Space.md)
@@ -3422,6 +3436,7 @@ struct iOSLibraryView: View {
         }
         .onReceive(profiles.$activeID) { profileID in
             genreChoice = .all
+            finishWithin = .off
             if let ticket = randomLibrarySession.ticket, ticket.profileID != profileID { clearRandomLibraryPick() }
         }
         .onReceive(profiles.$profiles) { incoming in
@@ -3434,10 +3449,11 @@ struct iOSLibraryView: View {
         .onReceive(profiles.$pickedThisLaunch) { picked in
             if !picked, profiles.profiles.count > 1 { clearRandomLibraryPick() }
         }
-        .onValueChange(of: account.credentialBoundaryGeneration) { _ in genreOwner = nil; genreChoice = .all; clearRandomLibraryPick() }
+        .onValueChange(of: account.credentialBoundaryGeneration) { _ in genreOwner = nil; genreChoice = .all; finishWithin = .off; clearRandomLibraryPick() }
         .onValueChange(of: segment) { _ in clearRandomLibraryPick() }
         .onValueChange(of: activeFilters) { _ in clearRandomLibraryPick() }
         .onValueChange(of: genreChoice) { _ in clearRandomLibraryPick() }
+        .onValueChange(of: finishWithin) { _ in clearRandomLibraryPick() }
         .onReceive(core.$revision) { _ in
             resetGenreOwnerIfNeeded()
             if let route = randomLibraryRoute {
@@ -3534,9 +3550,37 @@ struct iOSLibraryView: View {
     }
 
 
+    @ViewBuilder private func timedGrid(_ rows: [RailItem]) -> some View {
+        let timed = watchTime.library(rows, limit: finishWithin, key: { ($0.id, $0.type) })
+        let shown = timed.matches
+        FinishWithinBar(limit: $finishWithin, timedTitles: timed.matches.count)
+            .padding(.horizontal, Theme.Space.md)
+        Button(action: selectRandomLibraryItem) {
+            Label("Random pick", systemImage: "shuffle")
+        }
+        .buttonStyle(ChipButtonStyle())
+        .disabled(finishWithin != .off && shown.isEmpty)
+        .padding(.horizontal, Theme.Space.md)
+        if finishWithin == .off && shown.isEmpty {
+            Text("Nothing matches these filters.").foregroundStyle(Theme.Palette.textSecondary)
+                .padding(.horizontal, Theme.Space.md)
+        }
+        LibraryFranchiseGrid(items: shown, key: { ($0.id, $0.type) }) { titles in
+            PosterGrid(items: titles, onTap: handleTap, onWatch: watchFromQuickView, menu: .library)
+        }
+        if !timed.unknown.isEmpty {
+            UnknownDurationHeading(count: timed.unknown.count)
+            PosterGrid(items: timed.unknown, onTap: handleTap, onWatch: watchFromQuickView, menu: .library)
+        }
+    }
+
+    private var watchTime: WatchTimePlan {
+        .current(core: core, profiles: profiles, enabled: finishWithin != .off)
+    }
+
     // BEGIN RANDOM PICK LIBRARY HELPERS
     private var randomLibraryScope: String {
-        "library:\(segment.rawValue):\(activeFilters.map(\.rawValue).sorted().joined(separator: ",")):\(genreChoice.id)"
+        "library:\(segment.rawValue):\(activeFilters.map(\.rawValue).sorted().joined(separator: ",")):\(genreChoice.id):\(finishWithin.rawValue)"
     }
 
     /// Runs on an explicit pick/revalidation, never as a body signature.
@@ -3544,7 +3588,8 @@ struct iOSLibraryView: View {
         let source = segmentedSource()
         let items = genreProjection(source).filter(source, selected: genreChoice, key: genreKey)
         let pass = smartPassIDs(source)
-        return RandomPickPolicy.eligibleLibraryItems(items.filter { pass?.contains(genreKey($0)) ?? true })
+        let filtered = items.filter { pass?.contains(genreKey($0)) ?? true }
+        return RandomPickPolicy.eligibleLibraryItems(watchTime.library(filtered, limit: finishWithin, key: { ($0.id, $0.type) }).matches)
     }
 
     private func selectRandomLibraryItem() {
@@ -3735,7 +3780,7 @@ struct iOSLibraryView: View {
     }
     private func resetGenreOwnerIfNeeded() {
         let owner = PlaybackMutationTarget.capture(core: core)
-        if genreOwner != owner { genreOwner = owner; genreChoice = .all }
+        if genreOwner != owner { genreOwner = owner; genreChoice = .all; finishWithin = .off }
     }
     private func genreFilterBar(_ genres: LibraryGenreFilter.Projection) -> some View {
         chipScroll { ForEach(genres.choices) { choice in
@@ -3908,6 +3953,13 @@ struct DownloadsView: View {
     var readyOnly = false
     @State private var readyGroups: [DownloadGroup] = []
 
+    @VisibleCore private var core
+    @ObservedObject private var profiles = ProfileStore.shared
+    @ObservedObject private var serverDownloads = ServerOriginalStore.shared
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.engineObservationActive) private var visible
+    @State private var finishWithin: FinishWithin = .off
+    @State private var readyFor: DownloadTimeQuery?
     @ObservedObject private var store = DownloadStore.shared
     @ObservedObject private var manager = DownloadManager.shared
     #if os(macOS)
@@ -3916,6 +3968,11 @@ struct DownloadsView: View {
     #endif
 
     var body: some View {
+        let query = DownloadTimeQuery(core: core, profiles: profiles, store: store, active: visible && scenePhase == .active)
+        let checked = readyFor == query && query.enabled
+        let available = checked ? readyGroups : []
+        let plan = WatchTimePlan.current(core: core, profiles: profiles, enabled: !available.isEmpty)
+        let offline = plan.offline(ready: available, serverCount: readyOnly ? 0 : serverDownloads.copies.count, checked: checked)
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             HStack {
                 Text(readyOnly ? "Ready to watch" : "Downloads")
@@ -3937,26 +3994,39 @@ struct DownloadsView: View {
             // Grouped: each series is ONE folder holding its episodes sorted season-then-episode (regardless
             // of download order); a movie renders as a standalone row. The grouping is derived from the shared
             // store, so this iOS/Mac screen renders the SAME per-show folders as the Apple TV downloads screen.
-            if !readyOnly { ServerOriginalDownloads(onPlay: onPlay) }
-            if readyOnly && readyGroups.isEmpty {
-                Text("No downloads are ready to watch on this device.")
-                    .foregroundStyle(Theme.Palette.textSecondary)
+            if query.enabled {
+                DownloadTimeSummary(offline: offline, limit: $finishWithin, checking: !checked && !query.completed.isEmpty)
             }
-            ForEach(readyOnly ? readyGroups : store.groupedDownloads()) { group in
+            if !readyOnly { ServerOriginalDownloads(onPlay: onPlay) }
+            if readyOnly && available.isEmpty {
+                if checked {
+                    Text("No downloads are ready to watch on this device.")
+                        .foregroundStyle(Theme.Palette.textSecondary)
+                } else {
+                    ProgressView()
+                }
+            }
+            ForEach(offline.groups(readyOnly ? available : store.groupedDownloads(), limit: finishWithin)) { group in
                 if group.isShow {
-                    showFolder(group)
+                    showFolder(group, offline: offline)
                 } else if let movie = group.records.first {
-                    row(movie)
+                    row(movie, offline: offline)
                 }
             }
         }
-        // Check local files on entry and completed-list changes, never on each progress tick.
-        .task(id: readyOnly ? store.records.filter { $0.state == .completed } : []) {
-            guard readyOnly else { return }
+        .onValueChange(of: query.owner) { _ in finishWithin = .off }
+        .onValueChange(of: query.profile) { _ in finishWithin = .off }
+        .task(id: query) {
+            guard !Task.isCancelled else { return }
+            readyFor = nil
+            readyGroups = []
+            guard query.enabled else { return }
             let available = await store.readyDownloads()
             guard !Task.isCancelled else { return }
             readyGroups = available
+            readyFor = query
         }
+        .onDisappear { readyFor = nil; readyGroups = [] }
         #if os(macOS)
         .alert("Download unavailable", isPresented: $showsUnavailableExternalDownload) {
             Button("OK", role: .cancel) {}
@@ -3973,12 +4043,12 @@ struct DownloadsView: View {
     /// `TVDownloadsView` so both surfaces render the same per-show folders from `groupedDownloads()`. Each
     /// episode reuses the standard row, titled "S1E2" (the header carries the show name), so the existing
     /// per-item play / retry / delete actions stay intact.
-    @ViewBuilder private func showFolder(_ group: DownloadGroup) -> some View {
+    @ViewBuilder private func showFolder(_ group: DownloadGroup, offline: WatchTimePlan.Offline) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             folderHeader(group)
             VStack(spacing: Theme.Space.sm) {
                 ForEach(group.records) { record in
-                    row(record, title: episodeTitle(record))
+                    row(record, title: episodeTitle(record), offline: offline)
                 }
             }
             .padding(.leading, Theme.Space.md)   // indent the episodes under their folder
@@ -4025,7 +4095,7 @@ struct DownloadsView: View {
 
     /// `title` overrides the row heading (a show folder titles each episode "S1E2" instead of repeating the
     /// show name); nil uses the record's own display title (movies + standalone rows).
-    @ViewBuilder private func row(_ record: DownloadRecord, title: String? = nil) -> some View {
+    @ViewBuilder private func row(_ record: DownloadRecord, title: String? = nil, offline: WatchTimePlan.Offline) -> some View {
         HStack(alignment: .top, spacing: Theme.Space.md) {
             leadingGlyph(record)
             VStack(alignment: .leading, spacing: 4) {
@@ -4034,6 +4104,7 @@ struct DownloadsView: View {
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(2)
                 subtitle(record)
+                DownloadTimeLabel(record: record, offline: offline)
                 if !readyOnly, record.state == .completed {
                     DownloadSubtitleButton(record: record)
                 }
@@ -4360,6 +4431,36 @@ struct iOSDownloadsScreen: View {
 }
 #endif
 
+/// A shell or merged field can stay mounted while two accounts use the same profile ID.
+private struct SearchViewerObserver: ViewModifier {
+    @EnvironmentObject private var profiles: ProfileStore
+    @State private var viewer: SearchHistoryStore.Viewer?
+    @State private var initialized = false
+    let retire: () -> Void
+
+    init(retire: @escaping () -> Void) { self.retire = retire }
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { refresh() }
+            .onValueChange(of: profiles.activeID) { _ in refresh() }
+            .onValueChange(of: profiles.needsPicker) { _ in refresh() }
+            .onReceive(CoreBridge.shared.homeProfilePublished) { _ in refresh() }
+            .onReceive(NotificationCenter.default.publisher(for: LegacyWatchOwnership.sessionDidChange)
+                .merge(with: NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote))
+                .receive(on: DispatchQueue.main)) { _ in refresh() }
+    }
+
+    private func refresh() {
+        let next = SearchHistoryStore.currentViewer(includingKids: true)
+        guard !initialized || viewer != next else { return }
+        let previous = initialized
+        viewer = next
+        initialized = true
+        if previous { retire() }
+    }
+}
+
 /// One shared presentation subscriber for both Apple search surfaces. CoreBridge owns query/
 /// owner fencing; only its accepted result publisher can rebuild the card projection.
 @MainActor
@@ -4455,7 +4556,8 @@ struct iOSSearchView: View {
     @State private var showOpenLink = false
     @State private var pastedPlayer: iOSPlayerLaunch?   // paste-a-link player, presented from here (not the sheet)
     @State private var pendingLaunch: iOSPlayerLaunch?  // staged while the link sheet dismisses, presented in onDismiss
-    @State private var history: [String] = []           // recent searches for the active profile (#90)
+    @State private var recentSearches = SearchHistoryStore()
+    private var history: [String] { recentSearches.terms }
     @AppStorage(PlaybackSettings.Key.directLinksOnly) private var directLinksOnly = false
 
     init(isActive: Bool = true, core: CoreBridge = .shared) {
@@ -4517,7 +4619,7 @@ struct iOSSearchView: View {
                 searchPresentation.bind(to: core)
                 searchPresentation.setQuery(query)
                 core.loadSearchSuggestions()
-                history = SearchHistoryStore.load(profileID: profiles.activeID)
+                refreshRecentSearches()
             }
             .onValueChange(of: query) { value in
                 searchPresentation.setQuery(value)
@@ -4533,9 +4635,12 @@ struct iOSSearchView: View {
             .onValueChange(of: isActive) { active in if !active { macInlineSearchFocused = false } }
             .onValueChange(of: path.count) { count in if count > 0 { macInlineSearchFocused = false } }
             #endif
-            .onValueChange(of: profiles.activeID) { _ in
-                history = SearchHistoryStore.load(profileID: profiles.activeID)
-            }
+            .onValueChange(of: profiles.activeID) { _ in refreshRecentSearches() }
+            .onValueChange(of: profiles.needsPicker) { _ in refreshRecentSearches() }
+            .onReceive(core.homeProfilePublished) { _ in refreshRecentSearches() }
+            .onReceive(NotificationCenter.default.publisher(for: LegacyWatchOwnership.sessionDidChange)
+                .merge(with: NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote))
+                .receive(on: DispatchQueue.main)) { _ in refreshRecentSearches() }
             .onDisappear { searchTask?.cancel() }
             .sheet(isPresented: $showOpenLink, onDismiss: {
                 // Present the player only AFTER the link sheet has fully dismissed. On macOS a still-open
@@ -4562,7 +4667,7 @@ struct iOSSearchView: View {
         // so a submit that lazily mounts this screen still lands: onReceive gets the pending value on
         // subscribe). Runs the engine search exactly like a local submit, then clears the handoff.
         .onReceive(MacSearchBridge.shared.$pending) { pending in
-            guard let q = pending, !q.isEmpty else { return }
+            guard let q = SearchHistoryStore.currentQuery(pending), !q.isEmpty else { return }
             searchTask?.cancel()
             searchDebouncePending = false
             if query != q {
@@ -4711,10 +4816,11 @@ struct iOSSearchView: View {
     /// is long enough it groups the results into rail sections, falling back to a loading / no-results
     /// line. Gating at ≥2 chars stops a single-char query showing a misleading "No results".
     @ViewBuilder private var results: some View {
+        let owner = recentSearches.viewer, term = query
         if hasSearchQuery { CinemaSearchCollections(query: query) { path.append($0) } }
         if hasSearchQuery {
             CinemaPeopleResults(query: query) { person in
-                saveToHistory(query)
+                recentSearches.add(term, for: owner)
                 path.append(person)
             }
         }
@@ -4734,9 +4840,12 @@ struct iOSSearchView: View {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 ForEach(resultSections, id: \.title) { section in
                     PosterRail(title: section.title, items: section.items, onTap: { item in
-                            saveToHistory(query)
+                            recentSearches.add(term, for: owner)
                             path.append(FeaturedHeroItem.from(rail: item))
-                        }, onWatch: watchFromQuickView, menu: .catalog, showWatchedBadges: true)
+                        }, onWatch: { item in
+                            recentSearches.add(term, for: owner)
+                            watchFromQuickView(item)
+                        }, menu: .catalog, showWatchedBadges: true)
                 }
             }
         }
@@ -4759,10 +4868,11 @@ struct iOSSearchView: View {
 
     private var suggestionTitles: [String] { searchPresentation.suggestionTitles }
 
-    /// Recent searches (per profile, sync-backed) shown when the field is empty, the touch/Mac twin of
+    /// Recent searches for this viewer on this device shown when the field is empty, the touch/Mac twin of
     /// the tvOS SearchView history row (#90). Tap a chip to re-run it; Clear wipes the list.
     private var historySection: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+        let owner = recentSearches.viewer
+        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Text("Recent Searches")
                 .font(Theme.Typography.sectionTitle)
                 .foregroundStyle(Theme.Palette.textPrimary)
@@ -4770,12 +4880,13 @@ struct iOSSearchView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: Theme.Space.sm) {
                     ForEach(history, id: \.self) { term in
-                        Button { query = term } label: { Label(term, systemImage: "clock") }
-                            .buttonStyle(ChipButtonStyle(selected: false))
+                        Button {
+                            if recentSearches.isCurrent(owner) { query = term }
+                        } label: { Label(term, systemImage: "clock") }
+                        .buttonStyle(ChipButtonStyle(selected: false))
                     }
                     Button {
-                        SearchHistoryStore.clear(profileID: profiles.activeID)
-                        history = []
+                        recentSearches.clear(for: owner)
                     } label: { Label("Clear", systemImage: "trash") }
                         .buttonStyle(ChipButtonStyle(selected: false))
                 }
@@ -4789,16 +4900,16 @@ struct iOSSearchView: View {
         !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Record a query the user actually engaged with (opened a result for), mirroring tvOS.
-    private func saveToHistory(_ value: String) {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2 else { return }
-        SearchHistoryStore.add(trimmed, profileID: profiles.activeID)
-        history = SearchHistoryStore.load(profileID: profiles.activeID)
+    private func refreshRecentSearches() {
+        guard recentSearches.refresh() else { return }
+        searchTask?.cancel()
+        searchDebouncePending = false
+        submittedSuggestion = nil
+        query = ""
+        searchPresentation.setQuery("")
     }
 
     private func watchFromQuickView(_ item: RailItem) {
-        saveToHistory(query)
         path.append(CinemaDetailTarget(item: FeaturedHeroItem.from(rail: item), autoPlay: true))
     }
 
@@ -4813,13 +4924,14 @@ struct iOSSearchView: View {
     private func scheduleSearch(_ value: String) {
         searchTask?.cancel()
         let q = value.trimmingCharacters(in: .whitespaces)
-        core.prepareSearch(q)
+        let current = core.prepareSearch(q)
         core.suggestSearch(q)
         searchDebouncePending = q.count >= 2
         guard !q.isEmpty else { searchDebouncePending = false; core.search(""); return }
         searchTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
+            guard current() else { searchDebouncePending = false; return }
             core.search(q)
             searchDebouncePending = false
         }
@@ -5035,7 +5147,7 @@ struct iOSDiscoverView: View {
         // Merged Discover+Search mode: the Search tab is dropped, so the persistent top bar's submit
         // routes here. Consume the pending query into the inline merged search (same engine contract).
         .onReceive(MacSearchBridge.shared.$pending) { pending in
-            guard mergeDiscoverSearch, let q = pending, !q.isEmpty else { return }
+            guard mergeDiscoverSearch, let q = SearchHistoryStore.currentQuery(pending), !q.isEmpty else { return }
             searchTask?.cancel()
             searchDebouncePending = false
             if searchQuery != q {
@@ -5051,6 +5163,13 @@ struct iOSDiscoverView: View {
             MacSearchBridge.shared.pending = nil
         }
         #endif
+        .modifier(SearchViewerObserver {
+            searchTask?.cancel()
+            searchDebouncePending = false
+            submittedSuggestion = nil
+            searchQuery = ""
+            if mergeDiscoverSearch { searchPresentation.setQuery("") }
+        })
         // Merged search: debounce the query into the engine (same contract as iOSSearchView), and clear the
         // field/results when the user turns the merge off so Discover returns to the plain catalog browse.
         .onValueChange(of: searchQuery) { value in
@@ -5162,13 +5281,14 @@ struct iOSDiscoverView: View {
     private func scheduleMergedSearch(_ value: String) {
         searchTask?.cancel()
         let q = value.trimmingCharacters(in: .whitespaces)
-        core.prepareSearch(q)
+        let current = core.prepareSearch(q)
         core.suggestSearch(q)
         searchDebouncePending = q.count >= 2
         guard !q.isEmpty else { searchDebouncePending = false; core.search(""); return }
         searchTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
+            guard current() else { searchDebouncePending = false; return }
             core.search(q)
             searchDebouncePending = false
         }

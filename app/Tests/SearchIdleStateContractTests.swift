@@ -261,8 +261,8 @@ enum SearchIdleStateContractTests {
         // MARK: production source contract
 
         let bridge = source("SourcesShared/CoreBridge.swift")
-        let searchBranch = slice(bridge, from: #"if fields.contains("search") {"#,
-                                 to: #"if fields.contains("local_search")"#)
+        let searchBranch = slice(bridge, from: #"if work.fields.contains("search") {"#,
+                                 to: #"let local = work.fields.contains("local_search")"#)
         let searchFunc = slice(bridge, from: "func search(_ query: String) {",
                                to: "private func setSearchLoading(")
         let boardReconcile = slice(bridge, from: "private func reconcileBoardRowPagination(",
@@ -273,7 +273,7 @@ enum SearchIdleStateContractTests {
         expect(searchBranch.contains("board?.selected != nil && catalogs.indices.contains { index in"),
                "source: the search branch gates on selected, then walks catalogs BY INDEX, not flattened pages")
         expect(containsInOrder(searchBranch, [
-            "let wasRequested = index <= Self.searchLoadRangeEnd",
+            "let wasRequested = index <= searchLoadRangeEnd",
             "guard let content = page.content else { return wasRequested }",
             "return content.isLoading",
         ]), "source: a nil content is loading only for a catalog the app actually requested")

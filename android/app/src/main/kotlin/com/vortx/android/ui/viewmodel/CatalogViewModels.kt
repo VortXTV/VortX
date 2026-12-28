@@ -1802,7 +1802,11 @@ class SearchViewModel(
         _request.map { it.viewer }.distinctUntilChanged().flatMapLatest { viewer ->
             flow<HomeUpdate?> {
                 emit(null)
-                if (viewer != null && viewer == historyStore.viewer()) emitAll(repo.homeUpdates())
+                if (viewer != null && viewer == historyStore.viewer()) {
+                    if (repo is com.vortx.android.engine.NativeCatalogRepository) {
+                        emitAll(repo.searchHomeUpdates { mount, profile -> historyStore.admits(viewer, mount, profile) })
+                    } else emitAll(repo.homeUpdates())
+                }
             }.catch { emit(null) }.map { viewer to it }
         },
         engineSuggestions,

@@ -1,9 +1,13 @@
 package com.vortx.android.library
 
 import com.vortx.android.data.CatalogRepository
+import com.vortx.android.engine.NativeCatalogRepository
+import com.vortx.android.engine.TitleSearchAccess
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
@@ -55,8 +59,9 @@ object PlayedLinkLibrary {
 
         // #81: accept a hit ONLY when its title confidently matches the cleaned torrent name (see
         // [matchScore]). No confident match -> add nothing.
-        val preview = bestMatch(search(primary, parsed.query), parsed.query)
-            ?: bestMatch(search(secondary, parsed.query), parsed.query)
+        val access = (repo as? NativeCatalogRepository)?.titleSearch() ?: return
+        val preview = bestMatch(search(primary, parsed.query, access), parsed.query)
+            ?: bestMatch(search(secondary, parsed.query, access), parsed.query)
             ?: return
 
         // A real Cinemeta catalog id, safe for official-client account sync. The engine re-derives the rest
@@ -68,7 +73,8 @@ object PlayedLinkLibrary {
                 name = preview.name,
                 poster = preview.poster,
             ),
-        )
+            access.owner,
+        ) { access.allows(preview.type, parsed.query) }
     }
 
     /** A Cinemeta search result (grid card), the fields #81 matching needs. Mirrors Apple `MetaPreview`. */
@@ -81,7 +87,7 @@ object PlayedLinkLibrary {
      * GET Cinemeta's search catalog for [type]/[query], fail-soft to [] on any error. Endpoint matches Apple
      * `AddonClient.search`: `{cinemeta}/catalog/{type}/top/search={q}.json` -> `{ metas: [...] }`.
      */
-    private suspend fun search(type: String, query: String): List<CinemetaPreview> = withContext(Dispatchers.IO) {
+    private suspend fun search(type: String, query: String, access: TitleSearchAccess): List<CinemetaPreview> = withContext(Dispatchers.IO) {
         var connection: HttpURLConnection? = null
         try {
             val q = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
@@ -90,9 +96,11 @@ object PlayedLinkLibrary {
                 connectTimeout = TIMEOUT_MS
                 readTimeout = TIMEOUT_MS
                 useCaches = false
+                instanceFollowRedirects = false
                 setRequestProperty("accept", "application/json")
             }
-            if (connection.responseCode != 200) return@withContext emptyList()
+            currentCoroutineContext().ensureActive()
+            if (!access.allows(type, query) || connection.responseCode != 200) return@withContext emptyList()
             val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val metas = runCatching { JSONObject(text) }.getOrNull()?.optJSONArray("metas")
                 ?: return@withContext emptyList()
@@ -101,10 +109,11 @@ object PlayedLinkLibrary {
                 val entry = metas.optJSONObject(i) ?: continue
                 val id = entry.optStringOrNull("id") ?: continue
                 val type2 = entry.optStringOrNull("type") ?: continue
+                if (type2 != type) continue
                 val name = entry.optStringOrNull("name") ?: continue
                 out += CinemetaPreview(id = id, type = type2, name = name, poster = entry.optStringOrNull("poster"))
             }
-            out
+            if (access.allows(type, query)) out else emptyList()
         } catch (_: IOException) {
             emptyList()
         } finally {

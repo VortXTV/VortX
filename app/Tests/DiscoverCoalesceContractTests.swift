@@ -296,9 +296,11 @@ enum DiscoverCoalesceContractTests {
             "guard trimmed.count >= 2 else {",
             "searchLoaded = false",
             "return",
-            "searchLoaded = true",
-            "loadSearchRange()",
-        ]), "source: the clear path marks the search inactive before returning; the load path marks it active, then loads")
+            #"searchLoaded = dispatch(action: ["action": "Load","#,
+            #"field: "search")"#,
+            "if searchLoaded { loadSearchRange() }",
+            "else { setSearchLoading(false, token: token) }",
+        ]), "source: a cleared or rejected search settles and only an accepted load requests a range")
 
         print(failures == 0 ? "\nALL PASS" : "\n\(failures) FAILURE(S)")
         exit(failures == 0 ? 0 : 1)

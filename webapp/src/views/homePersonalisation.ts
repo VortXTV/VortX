@@ -172,7 +172,7 @@ export function personaliseBoard(
         const active = current();
         return !!active && !signal.aborted && owner() && viewer.allowsTaste() &&
           sources(active).has(recommendationKey(seed));
-      }, batch => { results = batch; paintPicks(); }, { owner, signal });
+      }, batch => { results = batch; paintPicks(); }, { owner, signal, visible: ref => listed.has(catalogKey(ref)) });
   }
 
   if (viewer) {
@@ -210,10 +210,11 @@ export function personaliseBoard(
     refreshPicks();
   }
 
-  function omit(i: number): void {
+  function omit(i: number, sourceChanged = false): void {
     if (!currentBoard()) return;
     const featured = selection().includes(catalogs[i]);
-    listed.delete(catalogs[i]);
+    // A quick hide/show or genre change must not revive a response from the old selection.
+    if (listed.delete(catalogs[i]) && sourceChanged) metadata.abort();
     available.delete(catalogs[i]);
     mountedPins.delete(catalogs[i]);
     controls();

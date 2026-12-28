@@ -155,6 +155,8 @@ enum TraktMyListsClient {
         guard TraktAuth.isConfigured else { return .failure(.notConfigured(.trakt)) }
         guard !Task.isCancelled, TraktAuth.storedSessionID == sessionID else { return .failure(.network) }
 
+        let client = await AddonClient.forTitleSearch()
+        guard !Task.isCancelled, TraktAuth.storedSessionID == sessionID else { return .failure(.network) }
         let raw = await TraktListImportClient.fetchRawList(
             user: list.owner,
             slug: list.slug,
@@ -163,7 +165,7 @@ enum TraktMyListsClient {
         )
         guard !Task.isCancelled, TraktAuth.storedSessionID == sessionID else { return .failure(.network) }
         guard !raw.entries.isEmpty else { return .failure(.empty) }
-        let items = await ListImport.resolve(Array(raw.entries.prefix(ListImport.maxItems)))
+        let items = await ListImport.resolve(Array(raw.entries.prefix(ListImport.maxItems)), client: client)
         guard !Task.isCancelled, TraktAuth.storedSessionID == sessionID else { return .failure(.network) }
         guard !items.isEmpty else { return .failure(.empty) }
 

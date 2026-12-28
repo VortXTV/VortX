@@ -1,9 +1,12 @@
 import type { Addon, MetaItem } from "./types";
+import { canonicalJSONHashSync } from "./nativeProfileEvents";
+import { canDisplaySavedPosters, sessionOwner } from "./vault";
 import { CINEMETA_URL, loadAddon, type CommunityReview } from "./addon";
 import * as profileStore from "./profiles";
 import { BADGE_KEYS } from "./sourceBadgeSettings";
-import { nativeAddonIdentity, nativeWatchHistory, watchOrderUnresolved, type NativeMediaItem, type NativeSyncProjection } from "./nativeSyncProjection";
+import { nativeAddonIdentity, nativeLibraryMovieTail, nativeWatchHistory, watchOrderUnresolved, type NativeMediaItem, type NativeSyncProjection } from "./nativeSyncProjection";
 import { historyArchive } from "./watchHistoryDevice";
+import { libraryTiming, movieMinutes } from "./libraryTime";
 import {
   canonicalPlaybackIdentity,
   continueWatchingIdentityKeys,
@@ -130,7 +133,7 @@ export function sourcePreferenceProfile(accountId?: string) {
 const STORAGE_KEY = "vortx.web.addons.v1";
 
 /** The persisted transport URLs (manifest.json links), Cinemeta first, then user-added. */
-export function installedUrls(): string[] {
+export function installedUrls(purpose?: "search"): string[] {
   if (nativeBlockedScope) return [];
   const profile = nativeProfile();
   if (nativeProjection && !profile) return [];
@@ -141,7 +144,12 @@ export function installedUrls(): string[] {
     const urls = (nativeProjection!.addonOrderByProfile[profile.id] ?? []).map((key) => byIdentity.get(key)?.addon?.transportUrl as string)
       .filter((url) => typeof url === "string" && /^https:\/\//i.test(url));
     let edits: Record<string, { added: boolean; basis: string }> = {};
-    try { edits = JSON.parse(localStorage.getItem(nativeKey(STORAGE_KEY + ".edits")) ?? "{}"); } catch { /* optional */ }
+    // An unreadable edit may be a withdrawal. Never restore its provider for Search.
+    try {
+      edits = JSON.parse(localStorage.getItem(nativeKey(STORAGE_KEY + ".edits")) ?? "{}");
+      if (purpose === "search" && (!edits || typeof edits !== "object" || Array.isArray(edits) ||
+          Object.values(edits).some(edit => typeof edit?.added !== "boolean" || typeof edit.basis !== "string"))) return [];
+    } catch { if (purpose === "search") return []; }
     const apply = (url: string, added: boolean): void => {
       const index = urls.findIndex((value) => addonIdentity(value) === addonIdentity(url));
       if (added && index < 0) urls.push(url);
@@ -155,13 +163,17 @@ export function installedUrls(): string[] {
       for (const edit of nativePending().addons) apply(edit.url, edit.added);
     }
     const disabled = new Set((profile.settings.disabledAddons as string[]).map(nativeAddonIdentity));
-    return [CINEMETA_URL, ...urls.filter((url) => url !== CINEMETA_URL && !disabled.has(nativeAddonIdentity(url)))];
+    // The built-in metadata fallback does not authorise sending a search to a disabled installation.
+    const defaults = purpose === "search" && disabled.has(nativeAddonIdentity(CINEMETA_URL)) ? [] : [CINEMETA_URL];
+    return [...defaults, ...urls.filter((url) => url !== CINEMETA_URL && !disabled.has(nativeAddonIdentity(url)))];
   }
   let saved: string[] = [];
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) saved = JSON.parse(raw) as string[];
+    if (raw !== null) saved = JSON.parse(raw) as string[];
+    if (purpose === "search" && (!Array.isArray(saved) || saved.some(url => typeof url !== "string"))) return [];
   } catch {
+    if (purpose === "search") return [];
     saved = [];
   }
   const urls = Array.isArray(saved) ? saved.filter((u) => typeof u === "string") : [];
@@ -442,9 +454,18 @@ export function hasWatchClockWarning(): boolean {
 export function browserLibraryItems(): MetaItem[] {
   return browserLibraryRows(mediaTarget()?.key(LIBRARY_KEY) ?? null);
 }
+// Browser bookmarks can remember a movie's displayed runtime without adding a
+// field to an account projection, progress record or synced Library item.
+function browserBookmark(value: unknown): MetaItem | null {
+  const item = libraryItem(value);
+  if (!item) return null;
+  const minutes = movieMinutes(value as MetaItem);
+  if (minutes) item.runtime = minutes + " min";
+  return item;
+}
 function browserLibraryRows(key: string | null): MetaItem[] {
   const current = key && readLibrary(key);
-  return current ? current.rows.map(libraryItem).filter(item => item !== null) : [];
+  return current ? current.rows.map(browserBookmark).filter(item => item !== null) : [];
 }
 
 /** Capture one exact profile for a whole Home read. Never look the viewer up again
@@ -470,6 +491,11 @@ export function homeProfile(accountId?: string) {
     confirmedHistory() {
       try { return openWatchHistory(target.id, target.binding)?.confirmed() ?? null; }
       catch { return null; }
+    },
+    libraryTimes() {
+      const older: CWEntry[] = [];
+      const progress = profile ? foldContinueWatching(rawCW(target, undefined, older), cwIdentity).concat(older) : this.history();
+      return { progress, time: libraryTiming(progress, profile ? nativeWatchHistory(profile) : null) };
     },
     history(): CWEntry[] {
       const known = homeProgress.get(key(CW_KEY));
@@ -513,7 +539,7 @@ function changeBrowserSave(id: string, addIfMissing?: MetaItem): boolean {
 
 /** Add or remove a title; return its actual membership even if storage rejected the edit. */
 export function toggleLibrary(item: MetaItem): boolean {
-  const valid = libraryItem(item);
+  const valid = browserBookmark(item);
   if (!valid) return false;
   changeBrowserSave(valid.id, valid);
   return inLibrary(valid.id);
@@ -774,7 +800,7 @@ export function completedMovieIds(): ReadonlySet<string> | null {
 }
 
 /** Every stored progress entry (one per played id), most-recently-watched first. */
-function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>): CWEntry[] {
+function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>, libraryMovies?: CWEntry[]): CWEntry[] {
   if (nativeBlockedScope || !target) return [];
   const { profile, key: keyFor } = target;
   if (profile) {
@@ -826,7 +852,10 @@ function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>): CWE
         const keys = episode.size ? episode : continueWatchingIdentityKeys({ ...row, aliases: [row.resumeId, ...row.aliases] });
         return { keys: [...keys], removedAt: row.removedAt };
       })] : [];
-    for (const row of [...remote, ...local, ...queued]) {
+    // Only a Library read includes movies beyond the Home cap. Run them through
+    // the same dismissal, queued-edit and fresh local position checks as the rail.
+    const older = libraryMovies ? nativeLibraryMovieTail(profile).map(fromNative) : [];
+    for (const row of [...remote, ...older, ...local, ...queued]) {
       const key = canonicalPlaybackIdentity(row.resumeId, row.type) ?? row.resumeId;
       const dirty = queued.includes(row);
       // A pending title dismissal owns the overlay until acknowledged. A finish yields to a newer rewatch.
@@ -844,6 +873,13 @@ function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>): CWE
         }
         byKey.set(key, row);
       }
+    }
+    // These exact movie winners need neither episode folding nor another sort.
+    if (libraryMovies) for (const row of older) {
+      const key = canonicalPlaybackIdentity(row.resumeId, row.type) ?? row.resumeId;
+      if (byKey.get(key) !== row) continue;
+      libraryMovies.push(row);
+      byKey.delete(key);
     }
     return [...byKey.values()].sort((a, b) => b.updatedAt - a.updatedAt);
   }
@@ -1247,29 +1283,51 @@ export function mergeContinueWatchingTombstonesForScope(scope: string, incoming:
 const RECENT_KEY = "vortx.web.recent.v1";
 const RECENT_MAX = 8;
 
+/** Legacy local slots belong to guests. A signed-in viewer may already be active before
+ * its native projection arrives, so the presence of a projection cannot identify a guest. */
+function recentTarget() {
+  const { session, revision } = sessionOwner();
+  const account = session?.account.id;
+  const selected = sourcePreferenceProfile(account);
+  if (!selected || !canDisplaySavedPosters(revision)) return null;
+  const key = account
+    ? "vortx.web.account-recent." + canonicalJSONHashSync([account, selected.id, selected.nativeScope,
+        selected.binding ?? null, selected.owner], "recent-search-viewer-v1")
+    : scopedBaseKey(RECENT_KEY, selected.owner ? "" : selected.id);
+  const legacy = selected.nativeScope && selected.binding
+    ? nativeProfileKey(RECENT_KEY, selected.nativeScope, selected.id, selected.binding) : null;
+  const current = () => {
+    const active = sourcePreferenceProfile(account);
+    return active?.id === selected.id && active.binding === selected.binding && active.owner === selected.owner &&
+      active.nativeScope === selected.nativeScope && canDisplaySavedPosters(revision);
+  };
+  return { key, legacy, current };
+}
+
+function readRecent(target: NonNullable<ReturnType<typeof recentTarget>>): string[] {
+  const raw = localStorage.getItem(target.key) ?? (target.legacy && localStorage.getItem(target.legacy));
+  const parsed: unknown = raw ? JSON.parse(raw) : [];
+  return Array.isArray(parsed) && target.current() ? parsed.filter(s => typeof s === "string") : [];
+}
+
 /** Recent search queries, newest first. */
 export function recentSearches(): string[] {
-  if (nativeBlockedScope || (nativeProjection && (!nativeProfile() || nativeProfile()!.pending || nativeProfile()!.locked || nativeProfile()!.kids))) return [];
   try {
-    const raw = localStorage.getItem(scopedKey(RECENT_KEY));
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? (parsed as string[]).filter((s) => typeof s === "string") : [];
-  } catch {
-    return [];
-  }
+    const target = recentTarget();
+    return target ? readRecent(target) : [];
+  } catch { return []; }
 }
 
 /** Record a search query (trimmed, de-duped case-insensitively, capped). */
 export function addRecentSearch(query: string): void {
-  if (nativeBlockedScope || (nativeProjection && (!nativeProfile() || nativeProfile()!.pending || nativeProfile()!.locked || nativeProfile()!.kids))) return;
   const q = query.trim();
   if (!q) return;
-  const next = [q, ...recentSearches().filter((s) => s.toLowerCase() !== q.toLowerCase())].slice(0, RECENT_MAX);
   try {
-    localStorage.setItem(scopedKey(RECENT_KEY), JSON.stringify(next));
-  } catch {
-    /* storage disabled or full: best-effort */
-  }
+    const target = recentTarget();
+    if (!target) return;
+    const next = [q, ...readRecent(target).filter(s => s.toLowerCase() !== q.toLowerCase())].slice(0, RECENT_MAX);
+    if (target.current()) localStorage.setItem(target.key, JSON.stringify(next));
+  } catch { /* Storage disabled or full. */ }
 }
 
 /** Remove a title from the Library by id (the rail × control). */
@@ -1315,6 +1373,7 @@ function keepBrowserPermissions(settings: object, previous: string | null = null
 export function exportBackup(): string {
   const data: Record<string, unknown> = {};
   for (const key of BACKUP_KEYS) {
+    if (key === RECENT_KEY && recentTarget()?.key !== RECENT_KEY) continue;
     const raw = localStorage.getItem(key);
     if (raw == null) continue;
     try {
@@ -1394,7 +1453,10 @@ export function importBackup(json: string): boolean {
       Object.assign(settings, plan.active);
       Object.assign(writes, plan.writes);
     }
-    for (const key of keys) writes[key] = JSON.stringify(data[key]);
+    for (const key of keys) {
+      if (key === RECENT_KEY && recentTarget()?.key !== RECENT_KEY) continue;
+      writes[key] = JSON.stringify(data[key]);
+    }
     const changes = Object.entries(writes).map(([key, next]) => ({ key, previous: localStorage.getItem(key), next }));
     for (const change of changes) {
       if (change.key === "vortx.web.settings.v1" && settings && typeof settings === "object") {

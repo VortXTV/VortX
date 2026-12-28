@@ -427,6 +427,108 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             return dispatch(data: data, field: field)
         }
     }
+    /// Device-only exclusions. The registry is the only source of installations and
+    /// eligibility. A saved choice can narrow that set but can never add a provider.
+    struct SearchChoice: Equatable, Sendable {
+        fileprivate let slot: String
+        fileprivate let registry: UUID
+        fileprivate let revision: UUID
+        fileprivate let excluded: Set<String>
+        let explicitOnly: Bool
+
+        func allows(_ type: String) -> Bool { !excluded.contains(type.lowercased()) }
+    }
+    private var searchRevision = UUID()
+    private var editingSearch = false
+    private struct SearchAudience {
+        let hidden: Set<String>
+        let current: @Sendable () -> Bool
+    }
+    private var searchAudience: SearchAudience?
+
+    // Build once per acknowledged registry and local revision. Suggestions and settings
+    // may ask for every row in a single frame.
+    private var searchChoices: [Data: SearchChoice]?
+
+    func installedSearchChoice(for transport: String) -> SearchChoice? {
+        lock.withLock {
+            guard !closed, !editingSearch, resourceRegistryValid, pendingOwnerTransitions == 0,
+                  let profile = string(values["native_state"]?["activeProfileId"]) else { return nil }
+            if searchChoices == nil {
+                let installations = Dictionary(grouping: registry) { addonMemberKey($0.transportUrl) }
+                var next: [Data: SearchChoice] = [:]
+                for (identity, matches) in installations {
+                    guard let key = identity, !key.contains("\0"), matches.count == 1, let addon = matches.first,
+                          let host = URLComponents(string: addon.transportUrl)?.host?.lowercased()
+                            .trimmingCharacters(in: CharacterSet(charactersIn: ".")), !host.isEmpty else { continue }
+                    let bytes = Data((session.scope.account + "\0" + profile + "\0" + key).utf8)
+                    let slot = "vortx.local.addonSearch.v1." + SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                    let kinds: Set<String> = ["movie", "series"]
+                    let excluded: Set<String>
+                    if let saved = UserDefaults.standard.object(forKey: slot) {
+                        let names = saved as? [String]
+                        excluded = names.map { $0.allSatisfy(kinds.contains) ? Set($0) : kinds } ?? kinds
+                    } else { excluded = [] }
+                    // A noncanonical BingeCat installation still cannot join a broad query.
+                    next[Data(addon.transportUrl.utf8)] = SearchChoice(slot: slot, registry: registryGeneration,
+                        revision: searchRevision, excluded: excluded,
+                        explicitOnly: host == "bingecat.com" || host.hasSuffix(".bingecat.com"))
+                }
+                searchChoices = next
+            }
+            return searchChoices?[Data(transport.utf8)]
+        }
+    }
+
+    func setInstalledSearch(_ enabled: Bool, type: String, for transport: String, replacing choice: SearchChoice) -> Bool {
+        var excluded = choice.excluded
+        if enabled { excluded.remove(type) } else { excluded.insert(type) }
+        let names = excluded.sorted()
+        let admitted = lock.withLock {
+            guard ["movie", "series"].contains(type), pendingProfileTransitions == 0, !checkpointReopenRequired,
+                  installedSearchChoice(for: transport) == choice, let ticket = begin("search") else { return false }
+            editingSearch = true
+            searchChoices = nil
+            searchRevision = UUID()
+            selections["search"] = nil
+            searchAudience = nil
+            publish(["search": .object(["selected": .null, "catalogs": .array([])])], field: "search", ticket: ticket)
+            return true
+        }
+        guard admitted else { return false }
+        // Defaults notifications may re-enter the host. Retire outstanding requests
+        // first and do not hold the facade lock across the write or its observers.
+        UserDefaults.standard.set(names, forKey: choice.slot)
+        return lock.withLock {
+            editingSearch = false
+            guard let saved = installedSearchChoice(for: transport), saved.registry == choice.registry,
+                  saved.slot == choice.slot else { return false }
+            return UserDefaults.standard.stringArray(forKey: choice.slot) == names
+        }
+    }
+
+    /// Recheck before each worker leaves its queue. A new query, viewer, binding or
+    /// preference retires every pending leg, even when the transport ignores cancellation.
+    private func catalogAdmission(_ field: String) -> VortxNativeSession.CatalogAccess {
+        guard field == "search" else { return .init() }
+        var exclusions: [String: Set<String>] = [:]
+        for addon in registry {
+            if let choice = installedSearchChoice(for: addon.transportUrl), !choice.excluded.isEmpty {
+                exclusions[addon.id] = choice.excluded
+            }
+        }
+        let selection = resourceSelections[field], revision = searchRevision, generation = registryGeneration
+        let owner = searchAudience?.current
+        return .init(exclusions: exclusions, permitted: { [weak self] in
+            guard let self, owner?() != false else { return false }
+            return self.lock.withLock {
+                !self.closed && !self.editingSearch && self.resourceRegistryValid && self.pendingOwnerTransitions == 0
+                    && self.registryGeneration == generation && self.searchRevision == revision
+                    && selection != nil && self.resourceSelections[field] == selection
+            }
+        })
+    }
+
     struct SearchPageOption: Equatable, Identifiable, Sendable {
         let index: Int
         let generation: String
@@ -939,6 +1041,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         externalMetadataReceipts.removeAll()
         addonInventories = [:]
         resourceRegistryValid = false
+        searchChoices = nil
+        searchAudience = nil
         for (field, task) in tasks where field != "native_state" { task.cancel() }
         generations = generations.filter { $0.key == "native_state" }
         resourceSelections.removeAll(); resourceValueTasks.removeAll()
@@ -1968,12 +2072,21 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         for task in pending { await task.value }
     }
 
+    func dispatchSearch(data: Data, registry expected: RegistryBinding, hidden: Set<String>,
+                        owner: @escaping @Sendable () -> Bool) -> Bool {
+        guard owner() else { return false }
+        return lock.withLock {
+            guard registryBinding == expected else { return false }
+            return dispatchLocked(data: data, field: "search", audience: .init(hidden: hidden, current: owner))
+        }
+    }
     func dispatch(data: Data, field: String?) -> Bool {
         lock.lock(); defer { lock.unlock() }
         return dispatchLocked(data: data, field: field, focusedLookup: nil)
     }
 
-    private func dispatchLocked(data: Data, field: String?, focusedLookup: VortxProviderLegPolicy.SourceLookup?) -> Bool {
+    private func dispatchLocked(data: Data, field: String?, focusedLookup: VortxProviderLegPolicy.SourceLookup? = nil,
+                                audience: SearchAudience? = nil) -> Bool {
         guard !closed else { return false }
         guard let action = try? JSONDecoder().decode(VortxJSON.self, from: data),
               let name = string(action["action"]) else { return fail("invalid_action") }
@@ -1981,6 +2094,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         if name == "Unload", ["board", "search", "discover", "meta_details", "subtitles", "player"].contains(field) {
             guard let ticket = begin(field) else { return false }
             _ = lock.withLock { selections.removeValue(forKey: field) }
+            if field == "search" { self.searchAudience = nil }
             publish([field: .object(["selected": .null, "catalogs": .array([]), "metaItems": .array([]), "streams": .array([]), "metaStreams": .array([])])], field: field, ticket: ticket)
             return true
         }
@@ -2076,10 +2190,12 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             return enqueueMutation(type: "report_progress", raw: String(decoding: bytes, as: UTF8.self))
         }
         if name == "Load", model == "CatalogsWithExtra", ["board", "search"].contains(field) {
-            guard let ticket = begin(field) else { return false }
             let selection = action["args"]?["args"] ?? .object([:])
-            lock.withLock { selections[field] = selection }
             let extra = (try? selection["extra"]?.decode([[String]].self)) ?? []
+            guard extra.contains(where: { $0.first == "search" }) == (field == "search"),
+                  field != "search" || !editingSearch, let ticket = begin(field) else { return false }
+            if field == "search" { searchAudience = audience }
+            selections[field] = selection
             let loading = catalogRequests(extra: extra, type: string(selection["type"])).compactMap { try? loadingEntry($0.0, $0.1) }
             publish([field: .object(["selected": selection, "catalogs": .array(loading.map { .array([$0]) })])], field: field, ticket: ticket)
             return true
@@ -2094,9 +2210,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             guard start >= 0, end >= start else { return fail("invalid_range") }
             let previous = values[field]
             guard let profile = string(values["native_state"]?["activeProfileId"]) else { return fail("missing_profile") }
+            let access = catalogAdmission(field)
             return enqueue(field, replacingSelection: false) { [self] publish in
                 [field: try await session.loadCatalogs(screen, catalogs: catalogs, selection: selection,
-                    range: start...end, previous: previous, expectedProfileID: profile, onUpdate: publish)]
+                    range: start...end, previous: previous, expectedProfileID: profile, access: access, onUpdate: publish)]
             }
         }
         if name == "CatalogsWithExtra", string(action["args"]?["action"]) == "LoadNextPage", ["board", "search"].contains(field) {
@@ -2112,8 +2229,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             var pendingRows = rows
             pendingRows[index] = .array(pages + [loading])
             let pending: VortxJSON = .object(["selected": values[field]?["selected"] ?? .null, "catalogs": .array(pendingRows)])
+            let access = catalogAdmission(field)
             return enqueue(field, initial: pending, replacingSelection: false) { [self] in
-                [field: try await session.loadCatalog(screen, request: next.1, addons: [next.0], append: true)]
+                [field: try await session.loadCatalog(screen, request: next.1, addons: [next.0], append: true, access: access)]
             }
         }
         if name == "Load", model == "MetaDetails", field == "meta_details" {
@@ -2173,7 +2291,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             }
             let requests = catalogRequests(extra: [], type: nil)
             let chosen: (VortxResourceAddon, VortxResourceRequest)?
-            if let supplied, let request = try? path(supplied["path"]), let addon = registrySnapshot.first(where: { .string($0.transportUrl) == supplied["base"] }), validCatalogRequest(request, addon: addon) { chosen = (addon, request) }
+            if let supplied, let request = try? path(supplied["path"]), !request.extra.contains(where: { $0.first == "search" }),
+               let addon = registrySnapshot.first(where: { .string($0.transportUrl) == supplied["base"] }), validCatalogRequest(request, addon: addon) { chosen = (addon, request) }
             else if supplied == nil { chosen = requests.first } else { return fail("invalid_catalog_request") }
             guard let chosen else {
                 guard let ticket = begin(field) else { return false }
@@ -2393,8 +2512,48 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     private func catalogDefinition(_ request: VortxResourceRequest, addon: VortxResourceAddon) -> VortxJSON? {
         addon.manifest?["catalogs"]?.array?.first { $0["id"] == .string(request.id) && $0["type"] == .string(request.type) }
     }
+    /// Match the settings manifest decoder before admitting a search extra. An omitted
+    /// resource list is a supported legacy shape. An explicit list can only narrow it.
+    private func offersSearch(_ catalog: VortxJSON, addon: VortxResourceAddon) -> Bool {
+        guard let type = string(catalog["type"]), !type.isEmpty, string(catalog["id"])?.isEmpty == false else { return false }
+        func includesType(_ types: VortxJSON?) -> Bool {
+            guard let types else { return true }
+            return types.array?.allSatisfy { $0.stringValue != nil } == true && types.array?.contains(.string(type)) == true
+        }
+        if let types = addon.manifest?["types"], types != .null, !includesType(types) { return false }
+        if let resources = addon.manifest?["resources"], resources != .null {
+            guard resources.array?.contains(where: {
+                $0 == .string("catalog") || ($0["name"] == .string("catalog") && includesType($0["types"]))
+            }) == true else { return false }
+        }
+        for name in ["extraRequired", "extraSupported"] {
+            if let raw = catalog[name], raw.array?.allSatisfy({ $0.stringValue?.isEmpty == false }) != true { return false }
+        }
+        guard let extras = (catalog["extra"] ?? .array([])).array else { return false }
+        var names = Set<String>()
+        for definition in extras {
+            guard let name = string(definition["name"]), !name.isEmpty, names.insert(name).inserted else { return false }
+            if let value = definition["isRequired"], value != .null {
+                guard case .bool = value else { return false }
+            }
+            if let options = definition["options"], options != .null,
+               options.array?.allSatisfy({ $0.stringValue != nil }) != true { return false }
+        }
+        return true
+    }
+
+    private func federatedSearchChoice(_ addon: VortxResourceAddon) -> SearchChoice? {
+        guard searchAudience?.hidden.contains(ProfileAddonPreferencesPolicy.identity(addon.transportUrl)) != true,
+              let choice = installedSearchChoice(for: addon.transportUrl), !choice.explicitOnly else { return nil }
+        return choice
+    }
+
     private func validCatalogRequest(_ request: VortxResourceRequest, addon: VortxResourceAddon) -> Bool {
         guard request.resource == .catalog, let definition = catalogDefinition(request, addon: addon) else { return false }
+        if request.extra.contains(where: { $0.first == "search" }) {
+            guard let choice = federatedSearchChoice(addon),
+                  choice.allows(request.type), offersSearch(definition, addon: addon) else { return false }
+        }
         return validCatalogExtras(request.extra, definition: definition)
     }
     private func validCatalogExtras(_ values: [[String]], definition: VortxJSON) -> Bool {
@@ -2518,10 +2677,14 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         .object(["request": .object(["base": .string(addon.transportUrl), "path": try VortxResourceProjection.path(request)]), "content": .object(["type": .string("Loading")])])
     }
     private func catalogRequests(extra: [[String]], type: String?) -> [(VortxResourceAddon, VortxResourceRequest)] {
-        registrySnapshot.flatMap { addon in
-            (addon.manifest?["catalogs"]?.array ?? []).compactMap { catalog in
+        let searching = extra.contains { $0.first == "search" }
+        return registrySnapshot.flatMap { addon -> [(VortxResourceAddon, VortxResourceRequest)] in
+            let choice = searching ? federatedSearchChoice(addon) : nil
+            guard !searching || choice != nil else { return [] }
+            return (addon.manifest?["catalogs"]?.array ?? []).compactMap { catalog in
                 guard let id = string(catalog["id"]), let kind = string(catalog["type"]), type == nil || type == kind else { return nil }
-                guard validCatalogExtras(extra, definition: catalog) else { return nil }
+                guard choice?.allows(kind) != false, !searching || offersSearch(catalog, addon: addon),
+                      validCatalogExtras(extra, definition: catalog) else { return nil }
                 return (addon, VortxResourceRequest(resource: .catalog, type: kind, id: id, extra: extra))
             }
         }

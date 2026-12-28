@@ -305,46 +305,98 @@ export interface CatalogRef {
   def: AddonCatalogDef;
 }
 
-function acceptsValue(def: AddonCatalogDef, name: "search" | "skip" | "genre", value?: string): boolean {
+function acceptsValue(def: AddonCatalogDef, name: "search" | "skip" | "genre", value?: string, allowRequired = false): boolean {
   const declared = def.extra?.find(extra => extra.name === name);
   if (declared) return !declared.options ||
     (value === undefined ? declared.options.length > 0 : declared.options.includes(value));
-  return !!(def.extraSupported?.includes(name) || (name === "search" && def.extraRequired?.includes(name)));
+  return !!(def.extraSupported?.includes(name) || (allowRequired && def.extraRequired?.includes(name)));
 }
 
-export function acceptsCatalog(def: AddonCatalogDef, purpose: "browse" | "search", query?: string): boolean {
+function allowsCatalogRoute(def: AddonCatalogDef, supplied?: "search" | "genre"): boolean {
   // encodeURIComponent preserves dot segments, which a URL parser then removes from the path.
   if (def.id === "." || def.id === ".." || def.type === "." || def.type === "..") return false;
-  const supplied = purpose === "search" ? "search" : undefined;
-  if (def.extra?.some(extra => extra.isRequired && extra.name !== supplied) ||
-      def.extraRequired?.some(name => name !== supplied)) return false;
-  return purpose === "browse" || ((query === undefined || catalogText(query)) && acceptsValue(def, "search", query));
+  return !def.extra?.some(extra => extra.isRequired && extra.name !== supplied) &&
+    !def.extraRequired?.some(name => name !== supplied);
 }
 
-export function supportsCatalogGenre(ref: CatalogRef, genre: string): boolean {
-  return catalogText(genre) && acceptsCatalog(ref.def, "browse") && acceptsValue(ref.def, "genre", genre) &&
-    supportsResource(ref.addon, "catalog", ref.def.type);
+export function acceptsCatalog(def: AddonCatalogDef, purpose: "browse" | "search" | "genre", query?: string): boolean {
+  const supplied = purpose === "browse" ? undefined : purpose;
+  // Duplicate declarations can put an unrestricted field ahead of the actual constraints.
+  const extras = def.extra;
+  if (supplied && extras && [supplied, "skip"].some(name => extras.filter(extra => extra.name === name).length > 1)) return false;
+  return allowsCatalogRoute(def, supplied) &&
+    (!supplied || ((query === undefined || catalogText(query)) && acceptsValue(def, supplied, query, true)));
+}
+
+/** Match policy and provider priority without rewriting the provider's catalogue URL. */
+export function searchType(type: string): string {
+  const folded = type.trim().toLowerCase();
+  return folded === "movie" || folded === "series" ? folded : type;
+}
+
+/** Personal feeds have their own explicit search and stay out of portable folder files. */
+export function admitsPublicCatalog(addon: Addon): boolean {
+  try {
+    const url = new URL(addon.transportUrl);
+    return url.protocol === "https:" && !url.username && !url.password && !url.hash &&
+      !/(?:^|\.)bingecat\.com\.*$/i.test(url.hostname);
+  } catch { return false; }
+}
+
+/** Add-ons may list their catalogue types separately. Broad declarations must not
+ * override specific lists, including an explicitly empty list. */
+function admitsCatalogType({ manifest }: Addon, type: string): boolean {
+  if (manifest.types && !manifest.types.includes(type)) return false;
+  const catalogs = manifest.resources?.filter(row => (typeof row === "string" ? row : row.name) === "catalog");
+  const typed = catalogs?.filter((resource): resource is AddonResource =>
+    typeof resource !== "string" && resource.types !== undefined);
+  return typed?.length ? typed.some(resource => resource.types?.includes(type)) : !!catalogs?.length;
+}
+
+export function acceptsSearch({ addon, def }: CatalogRef, query?: string): boolean {
+  return catalogText(def.type) && catalogText(def.id) && admitsCatalogType(addon, def.type) &&
+    acceptsCatalog(def, "search", query);
+}
+
+/** With no value, check whether the installed catalogue admits a genre selection. */
+export function supportsCatalogGenre({ addon, def }: CatalogRef, genre?: string): boolean {
+  if (!acceptsCatalog(def, "genre", genre) || !admitsCatalogType(addon, def.type) ||
+      !addon.manifest.catalogs?.includes(def) ||
+      !/^https:\/\/[^/?#\\\s]+(?:[/?][^#\\\s]*)?$/i.test(addon.transportUrl)) return false;
+  try {
+    const url = new URL(addon.transportUrl);
+    return !url.username && !url.password;
+  } catch { return false; }
 }
 
 function acceptsOffset(def: AddonCatalogDef, skip: number): boolean {
   return skip === 0 || (Number.isSafeInteger(skip) && skip > 0 && acceptsValue(def, "skip", String(skip)));
 }
 
-/** A search-only type can be absent from Home and Discover. Keep provider order in both lists. */
-export function catalogRefs(addons: Addon[], purpose: "browse" | "search" = "browse"): CatalogRef[] {
-  const refs: CatalogRef[] = [];
+/** Preserve ordinary rail indices. Only the Home editor sees dormant genre-required slots,
+ *  including those whose last option was withdrawn, so a saved selection can still be cleared. */
+export function catalogRefs(addons: Addon[], purpose: "browse" | "search" | "home" = "browse"): CatalogRef[] {
+  const refs: CatalogRef[] = [], dormant: CatalogRef[] = [];
   for (const addon of addons) {
     if (!resourceNames(addon.manifest).includes("catalog")) continue;
     for (const def of addon.manifest.catalogs ?? []) {
-      if (acceptsCatalog(def, purpose)) refs.push({ addon, def });
+      const ref = { addon, def };
+      if (purpose === "search" ? acceptsSearch(ref) : acceptsCatalog(def, "browse")) refs.push(ref);
+      else if (purpose === "home" && allowsCatalogRoute(def, "genre") && admitsCatalogType(addon, def.type)) {
+        dormant.push({ addon, def });
+      }
     }
   }
-  return refs;
+  return dormant.length ? refs.concat(dormant) : refs;
 }
 
 /** Build the resource URL for a catalog page, with an optional `skip` for pagination. */
 function catalogUrl(ref: CatalogRef, extra?: Record<string, string | number>): string {
-  const base = addonBaseDir(ref.addon.transportUrl);
+  // A configured query belongs after the resource path, including all genre and skip extras.
+  const { transportUrl } = ref.addon;
+  const split = transportUrl.indexOf("?");
+  const base = addonBaseDir(split < 0 ? transportUrl : transportUrl.slice(0, split));
+  const query = split < 0 ? "" : transportUrl.slice(split);
   const { type, id } = ref.def;
   const extras = extra
     ? "/" +
@@ -352,7 +404,7 @@ function catalogUrl(ref: CatalogRef, extra?: Record<string, string | number>): s
         .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
         .join("&")
     : "";
-  return `${base}/catalog/${encodeURIComponent(type)}/${encodeURIComponent(id)}${extras}.json`;
+  return `${base}/catalog/${encodeURIComponent(type)}/${encodeURIComponent(id)}${extras}.json${query}`;
 }
 
 // Like libraryText, reject isolated surrogates before URL encoding or cursor advancement.
@@ -374,14 +426,14 @@ function catalogCards(list: unknown): MetaItem[] {
 
 /** A provider cursor belongs to one catalogue selection, including its query. The protocol counts
  * raw entries, while end detection counts distinct typed titles, before any local visibility filter. */
-export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?: string; privateCatalog?: boolean; retainDuplicate?: (card: MetaItem) => boolean }) {
+export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?: string; privateCatalog?: boolean; include?: (card: MetaItem) => boolean; retainDuplicate?: (card: MetaItem) => boolean }) {
   const { genre, retainDuplicate } = options ?? {};
-  const { transportUrl } = ref.addon;
+  const { transportUrl, manifest: { id: manifestID } } = ref.addon;
   const { type, id } = ref.def;
   const seen = new Set<string>();
   let skip = 0, loading = false, issue = "";
-  const allowed = () => acceptsCatalog(ref.def, query === undefined ? "browse" : "search", query) &&
-    (genre === undefined || (query === undefined && supportsCatalogGenre(ref, genre))) && acceptsOffset(ref.def, skip);
+  const allowed = () => (genre === undefined ? (query === undefined ? acceptsCatalog(ref.def, "browse") : acceptsSearch(ref, query))
+    : query === undefined && ref.addon.manifest.id === manifestID && supportsCatalogGenre(ref, genre)) && acceptsOffset(ref.def, skip);
   let done = !allowed();
   return {
     get done() { return done; },
@@ -399,7 +451,7 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
       if (skip) extra.skip = skip;
       try {
         const url = catalogUrl(ref, Object.keys(extra).length ? extra : undefined);
-        const data = await resourceJson<CatalogResponse>(url, current, { signal, privateCatalog: options?.privateCatalog });
+        const data = await resourceJson<CatalogResponse>(url, current, { signal, privateCatalog: query !== undefined || options?.privateCatalog });
         if (!current()) return null;
         if (!Array.isArray(data?.metas)) throw new ProviderError("Invalid catalogue");
         const cards = catalogCards(data.metas);
@@ -409,6 +461,8 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
         skip += data.metas.length;
         done = !fresh.length || !acceptsOffset(ref.def, skip);
         if (done) seen.clear();
+        // Count the raw provider page even if a mixed reply contains titles excluded from Search.
+        if (options?.include) return fresh.filter(options.include);
         // Live can receive a schedule withdrawal on a repeated station, even on the final page.
         // Only distinct cards count towards pagination and ordinary catalogues still return those alone.
         if (!retainDuplicate || fresh.length === cards.length) return fresh;
@@ -445,34 +499,36 @@ export async function fetchCatalog(ref: CatalogRef, skip = 0, current = () => tr
   }
 }
 
+type RecommendationSources = Required<MetadataRead> & { visible?: (ref: CatalogRef) => boolean };
+
 /** Only an enabled catalogue explicitly declaring genre may receive a recommendation request. */
-function genreSource(addons: Addon[], type: string, owner: (transport: string) => boolean, genre?: string) {
+function genreSource(addons: Addon[], type: string, { owner, visible }: RecommendationSources, genre?: string) {
   if (type !== "movie" && type !== "series") return;
   for (const addon of addons) {
-    if (!supportsResource(addon, "catalog", type) || !owner(addon.transportUrl)) continue;
+    if (!admitsPublicCatalog(addon) || !owner(addon.transportUrl)) continue;
     for (const def of addon.manifest.catalogs ?? []) {
-      if (def.type !== type || !def.id || def.id === "." || def.id === "..") continue;
-      if (!acceptsValue(def, "genre", genre)) continue;
-      if (def.extra?.some(e => e.isRequired && e.name !== "genre") ||
-          def.extraRequired?.some(name => name !== "genre")) continue;
-      return { addon, def };
+      const ref = { addon, def };
+      // Background reads require an advertised option, not just a legacy required field.
+      if (def.type !== type || !catalogText(def.id) || !acceptsValue(def, "genre", genre) ||
+          !supportsCatalogGenre(ref, genre) || (visible && !visible(ref))) continue;
+      return ref;
     }
   }
 }
 
-export type RecommendationRead = Required<MetadataRead> & { current(): boolean };
+export type RecommendationRead = RecommendationSources & { current(): boolean };
 
 export async function fetchSimilar(meta: MetaItem, addons: Addon[], request: RecommendationRead): Promise<MetaItem[]> {
   const genre = meta.genres?.[0]?.trim();
   if (!genre || genre.length > 128 || request.signal.aborted || !request.current()) return [];
   try {
-    const ref = genreSource(addons, meta.type, request.owner, genre);
+    const ref = genreSource(addons, meta.type, request, genre);
     if (!ref) return [];
     const transport = ref.addon.transportUrl;
     const url = catalogUrl(ref, { genre });
     const current = () => !request.signal.aborted && request.current() && request.owner(transport) &&
       ref.addon.transportUrl === transport && catalogUrl(ref, { genre }) === url &&
-      genreSource([ref.addon], meta.type, request.owner, genre)?.def === ref.def;
+      genreSource([ref.addon], meta.type, request, genre)?.def === ref.def;
     if (!current()) return [];
     const data = await boundedJson(url, 2 * 1024 * 1024, request.signal) as CatalogResponse;
     if (!current()) return [];
@@ -505,10 +561,10 @@ export async function fetchTopPicks(
   excludeIds: Set<string>,
   current: (seed: MetaItem) => boolean,
   publish: (picks: TopPick[]) => void,
-  request: Required<MetadataRead>,
+  request: RecommendationSources,
 ): Promise<MetaItem[]> {
   if (!request?.owner || !request.signal || request.signal.aborted) return [];
-  const available = new Set(["movie", "series"].filter(type => genreSource(addons, type, request.owner)));
+  const available = new Set(["movie", "series"].filter(type => genreSource(addons, type, request)));
   const top = seeds.filter(seed => available.has(seed.type)).slice(0, 4);
   const lists: MetaItem[][] = top.map(() => []);
   let picks: TopPick[] = [];
@@ -540,22 +596,24 @@ export async function fetchTopPicks(
 // ---- Search ------------------------------------------------------------------------------------
 
 /** Keep the first eligible provider for each requested type. */
-export function searchableRefs(addons: Addon[], types: string[], query?: string): CatalogRef[] {
+export function searchableRefs(addons: Addon[], types: string[], query?: string,
+  allowed: (ref: CatalogRef) => boolean = () => true): CatalogRef[] {
   const refs = catalogRefs(addons, "search");
-  return types
-    .map(type => refs.find(ref => ref.def.type === type && acceptsCatalog(ref.def, "search", query)))
+  return [...new Set(types.map(searchType))]
+    .map(type => refs.find(ref => searchType(ref.def.type) === type && acceptsSearch(ref, query) && allowed(ref)))
     .filter((r): r is CatalogRef => r !== undefined);
 }
 
 /** Fetch one searchable catalog's page of results for `query`, with an optional `skip` for paging.
  *  Validated + empty on failure, so one bad add-on never breaks the merged results grid. */
 export async function fetchSearchPage(ref: CatalogRef, query: string, skip = 0, current = () => true, signal?: AbortSignal): Promise<MetaItem[]> {
-  if (!acceptsCatalog(ref.def, "search", query) || !acceptsOffset(ref.def, skip)) return [];
+  const allowed = () => current() && acceptsSearch(ref, query) && acceptsOffset(ref.def, skip);
+  if (!allowed()) return [];
   const extra: Record<string, string | number> = { search: query };
   if (skip > 0) extra.skip = skip;
   try {
-    const data = await resourceJson<CatalogResponse>(catalogUrl(ref, extra), current, { signal });
-    return catalogCards(data.metas);
+    const data = await resourceJson<CatalogResponse>(catalogUrl(ref, extra), allowed, { signal, privateCatalog: true });
+    return allowed() ? catalogCards(data.metas) : [];
   } catch {
     return [];
   }

@@ -62,6 +62,7 @@ internal fun TvLibraryPosterCard(
     onMarkWatched: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     focusRequester: FocusRequester? = null,
+    timeLabel: String? = null,
 ) {
     val colors = VortXTheme.colors
     val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
@@ -99,7 +100,7 @@ internal fun TvLibraryPosterCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(layout.aspectRatio)
-                .semantics { contentDescription = item.name }
+                .semantics { contentDescription = timeLabel?.let { "${item.name}, $it" } ?: item.name }
                 .onFocusChanged {
                     focused = it.isFocused
                     if (it.isFocused) onFocused()
@@ -160,5 +161,6 @@ internal fun TvLibraryPosterCard(
                 modifier = Modifier.padding(top = 8.dp),
             )
         }
+        if (timeLabel != null) Text(timeLabel, style = VortXTheme.type.label, color = colors.textSecondary)
     }
 }

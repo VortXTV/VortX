@@ -4,6 +4,7 @@ import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.model.MetaItem
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.ui.library.FinishWithin
 import com.vortx.android.ui.library.LibraryGenrePolicy
 import com.vortx.android.ui.library.LibrarySegment
 import com.vortx.android.ui.library.LibrarySmartFilter
@@ -17,6 +18,7 @@ internal class TvLibraryFocus(
     val genre: LibraryGenrePolicy.Choice = LibraryGenrePolicy.Choice.All,
     val segment: LibrarySegment = LibrarySegment.ALL,
     val filters: Set<LibrarySmartFilter> = emptySet(),
+    val finish: FinishWithin = FinishWithin.OFF,
 ) {
     private val epoch = PlaybackOwnerEpoch.capture()
     private val viewer = access()

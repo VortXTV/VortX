@@ -2,6 +2,8 @@ package com.vortx.android.engine
 
 import com.vortx.android.home.HomeWatchHistory
 import com.vortx.android.home.HomeWatchOptions
+import com.vortx.android.home.HomeCatalogueSource
+import com.vortx.android.home.HomeLayoutAccess
 import com.vortx.android.iptv.LiveStationSelection
 import com.vortx.android.iptv.LiveGuideChannel
 import com.vortx.android.iptv.LiveGuidePolicy
@@ -156,7 +158,10 @@ internal class XperienceInstalledCatalogSnapshot private constructor(
     pairings: List<Pair<XperienceAddonBinding.Candidate, VortxResourceAddon>>,
     rejectedIDs: Set<String>,
     rejectedConfiguredIdentities: Map<String, Set<String>>,
+    options: Map<XperienceAddonBinding.Catalog, Set<String>>,
 ) {
+    // Two installations can have equal coordinates and different definitions.
+    private val genreOptions = java.util.IdentityHashMap(options)
     private val pairings = pairings.toList()
     val candidates: List<XperienceAddonBinding.Candidate> = java.util.Collections.unmodifiableList(this.pairings.map { it.first })
     // Strings have already passed scalar admission. Java String equality is exact UTF16;
@@ -174,6 +179,12 @@ internal class XperienceInstalledCatalogSnapshot private constructor(
             result.candidate.transportFingerprint in rejectedConfiguredIdentities[result.candidate.manifestID].orEmpty()) {
             return XperienceAddonBinding.Resolution.InvalidRegistry
         }
+        val genre = source.genre
+        if (genre != null && result is XperienceAddonBinding.Resolution.Resolved) {
+            val catalog = result.candidate.catalogs.single { it.type == source.type && it.id == source.catalogId }
+            if (genreOptions[catalog]?.contains(genre) == false)
+                return XperienceAddonBinding.Resolution.UnsupportedGenreConfiguration
+        }
         return result
     }
     /** Only the same captured Candidate OBJECT selects its original immutable configured addon.
@@ -186,7 +197,8 @@ internal class XperienceInstalledCatalogSnapshot private constructor(
         internal fun capture(owner: VortxNativeOwner, bucket: String,
             pairings: List<Pair<XperienceAddonBinding.Candidate, VortxResourceAddon>>,
             rejectedIDs: Set<String>, rejectedConfiguredIdentities: Map<String, Set<String>>,
-        ) = XperienceInstalledCatalogSnapshot(owner, bucket, pairings, rejectedIDs, rejectedConfiguredIdentities)
+            options: Map<XperienceAddonBinding.Catalog, Set<String>> = emptyMap(),
+        ) = XperienceInstalledCatalogSnapshot(owner, bucket, pairings, rejectedIDs, rejectedConfiguredIdentities, options)
     }
 }
 
@@ -271,6 +283,8 @@ internal class NativeCatalogRepository(
         delay((StreamRanking.WANTED_SOURCE_DEADLINE_SECONDS * 1_000).toLong())
     },
     private val filmOrders: () -> com.vortx.android.catalog.FilmWatchOrders? = { null },
+    private val addonSearch: AddonSearchStore? = null,
+    private val captureSearchViewer: (() -> SearchAdmission)? = null,
     private val sessionProvider: () -> VortxNativeSession,
 ) : CatalogRepository, AuthRepository, PagedCatalogSearch {
     private data class CatalogSpec(val addon: VortxResourceAddon, val catalog: JSONObject) {
@@ -730,9 +744,17 @@ internal class NativeCatalogRepository(
         val order = NativeAddonPreferences.order(read) ?: return items
         return items.sortedBy { order.indexOf(AddonOrder.normalize(transportUrl(it))).let { index -> if (index < 0) Int.MAX_VALUE else index } }
     }
-    private fun catalogSpecs(addon: VortxResourceAddon, allowMissingCatalogs: Boolean = false): List<CatalogSpec> {
+    private fun catalogSpecs(addon: VortxResourceAddon, allowMissingCatalogs: Boolean = false,
+        forSearch: Boolean = false): List<CatalogSpec> {
         val manifest = JSONObject(requireNotNull(addon.manifestJson))
         if (allowMissingCatalogs && !manifest.has("catalogs")) return emptyList()
+        if (forSearch) {
+            val rows = manifest.optJSONArray("catalogs") ?: return emptyList()
+            return (0 until rows.length()).mapNotNull { index ->
+                val row = rows.optJSONObject(index) ?: return@mapNotNull null
+                if (HomeCatalogueSource.searchDefinition(manifest, row) == null) null else CatalogSpec(addon, row)
+            }
+        }
         return manifest.getJSONArray("catalogs").objects().map { CatalogSpec(addon, it) }
     }
     private fun catalogs(read: VortxNativeRead) = catalogs(registry(read))
@@ -826,33 +848,82 @@ internal class NativeCatalogRepository(
         }
     }
 
+    /** Only opaque row IDs enter the picker. Changing policy retires the selected search, even
+     * when the same options are restored before the next frame. No catalog requests are issued. */
+    internal fun bingeCatSearchRows(admits: SearchAdmission): Flow<Pair<Any, Set<String>>> = flow {
+        val mounted = session()
+        mounted.searchChanges.collect { revision ->
+            val read = mounted.read()
+            fun current() = mounted.searchChanges.value === revision && sessionProvider() === mounted &&
+                admits(mounted, read.owner.profileID) && mounted.retainsPlaybackOwner(read.owner)
+            val rows = mutableSetOf<String>()
+            if (current()) for (addon in registry(mounted, read)) {
+                if (!HomeCatalogueSource.isBingeCat(addon.transportUrl)) continue
+                val choice = searchChoice(read.owner, addon)
+                for (spec in catalogSpecs(addon, forSearch = true)) {
+                    if (choice.allows(spec.type)) rows += com.vortx.android.home.HomeLayout.rowKey(spec.key)
+                }
+            }
+            emit(revision to if (current()) rows.toSet() else emptySet())
+        }
+    }.catch { emit(Any() to emptySet()) }.flowOn(Dispatchers.IO)
+
     /** Dedicated browse/search retains the original viewer and installation through every page. */
-    internal suspend fun bingeCatPage(row: String, query: String?, admits: SearchAdmission): Result<BingeCatPage> = attempt {
+    internal suspend fun bingeCatPage(row: String, query: String?, expectedRevision: Any? = null,
+        admits: SearchAdmission): Result<HomeCataloguePage> =
+        homeCataloguePage(if (query == null) "home-bingecat" else "home-bingecat-search", admits,
+            search = query != null, expectedRevision = expectedRevision) { installed, checkActive ->
+            bingeCatRequest(installed, row, query, checkActive)
+        }
+
+    internal suspend fun homeGenrePage(row: String, access: HomeLayoutAccess, current: () -> Boolean): Result<HomeCataloguePage> =
+        homeCataloguePage("home-genre:$row", { mount, profile ->
+            current() && access.admits(mount, profile) && access.visible(row)
+        }, access) { installed, checkActive ->
+            homeGenreRequest(installed, access, row, checkActive)
+        }
+
+    private suspend fun homeCataloguePage(
+        slot: String, admits: SearchAdmission, access: HomeLayoutAccess? = null,
+        search: Boolean = false, expectedRevision: Any? = null,
+        selection: (List<VortxResourceAddon>, () -> Unit) -> Pair<VortxResourceRequest, List<VortxResourceAddon>>?,
+    ): Result<HomeCataloguePage> = attempt {
         val mounted = session()
         val read = mounted.read()
-        val slot = "home-bingecat"
-        fun current() = admits(mounted, read.owner.profileID) && mounted.retainsPlaybackOwner(read.owner)
+        if (access != null) {
+            check(access.owner.admitsNative(read.owner.scope.accountID, read.owner.profileID))
+            checkAddonViewer(read)
+        }
+        val revision = mounted.searchChanges.value
+        fun current() = (!search || (mounted.searchChanges.value === revision &&
+            (expectedRevision == null || expectedRevision === revision))) &&
+            admits(mounted, read.owner.profileID) && mounted.retainsPlaybackOwner(read.owner)
         check(current())
         val caller = currentCoroutineContext()
-        val (request, addons) = checkNotNull(bingeCatRequest(registry(mounted, read), row, query) { caller.ensureActive() })
+        val (request, addons) = checkNotNull(selection(registry(mounted, read)) { caller.ensureActive() })
         val addon = addons.single()
         val spec = catalogSpecs(addon).single { it.type == request.type && it.id == request.id }
-        suspend fun fetch(previous: CatalogCursor?): BingeCatPage {
+        val choice = if (search) searchChoice(read.owner, addon) else AddonSearchChoice()
+        check(choice.allows(request.type)) { "Search is off for this catalog" }
+        suspend fun fetch(previous: CatalogCursor?): HomeCataloguePage {
             val extras = request.extra + previous?.let { listOf("skip" to it.offset.toString()) }.orEmpty()
             require(canLoad(spec, extras.mapTo(hashSetOf()) { it.first }) && extras.all { spec.accepts(it.first, it.second) })
-            currentCoroutineContext().ensureActive()
+            val fetching = currentCoroutineContext()
+            fetching.ensureActive()
             check(current())
-            val page = mounted.load(slot, read.owner, listOf(spec.request(extras) to addons)).single()
+            val page = mounted.load(slot, read.owner, listOf(spec.request(extras) to addons)) {
+                fetching.isActive && current()
+            }.single()
             currentCoroutineContext().ensureActive()
             check(current() && page.groups.singleOrNull()?.let { it.addonId == addon.id && it.status == "ready" } == true)
             val admitted = policyPage(mounted, page, read, slot, listOf(page))
             val items = EngineState.parseCatalogs(VortxResourceProjection.board(listOf(admitted), addons))
-                .flatMap { it.items }.distinctBy { it.type to it.id }
+                .flatMap { it.items }.filter { choice.allows(it.type.id) }.distinctBy { it.type to it.id }
             val cursor = CatalogCursor(mounted, spec, page, previous)
             currentCoroutineContext().ensureActive()
             return mounted.publish(slot, read.owner, listOf(page)) {
                 check(current())
-                BingeCatPage(items, ::current, if (cursor.more) suspend { attempt { fetch(cursor) } } else null)
+                HomeCataloguePage(items, ::current, if (cursor.more) suspend { attempt { fetch(cursor) } } else null)
             }
         }
         fetch(null)
@@ -900,19 +971,35 @@ internal class NativeCatalogRepository(
         return try { XperienceAddonBinding.Candidate.fromInstalled(XperienceAddonBinding.InstalledDescriptor(id, transport, catalogs)) }
         catch (_: IllegalArgumentException) { throw XperienceDescriptorFault() }
     }
-    private fun xperienceCatalogs(manifest: JSONObject): List<XperienceAddonBinding.Catalog> {
+    private fun xperienceCatalogs(
+        manifest: JSONObject, options: MutableMap<XperienceAddonBinding.Catalog, Set<String>>,
+    ): List<XperienceAddonBinding.Catalog> {
         val catalogs = manifest.opt("catalogs") as? JSONArray ?: throw XperienceDescriptorFault()
         return (0 until catalogs.length()).mapNotNull { index ->
             val catalog = catalogs.opt(index) as? JSONObject ?: throw XperienceDescriptorFault()
             val type = xperienceString(catalog.opt("type"))
             val id = xperienceString(catalog.opt("id"))
             val supported = mutableSetOf<String>()
+            var declaredGenres: Set<String>? = null
             val required = mutableSetOf<String>()
             if (catalog.has("extra")) {
                 val extras = catalog.opt("extra") as? JSONArray ?: throw XperienceDescriptorFault()
                 for (at in 0 until extras.length()) {
                     val extra = extras.opt(at) as? JSONObject ?: throw XperienceDescriptorFault()
-                    val name = xperienceString(extra.opt("name")); supported.add(name)
+                    val name = xperienceString(extra.opt("name"))
+                    if (name == "genre") {
+                        if (name in supported) declaredGenres = emptySet()
+                        else if (extra.has("options")) {
+                            declaredGenres = try {
+                                val values = extra.optJSONArray("options") ?: throw XperienceDescriptorFault()
+                                (0 until values.length()).mapTo(hashSetOf()) { xperienceString(values.opt(it)) }
+                            } catch (_: XperienceDescriptorFault) {
+                                // An unusable option list cannot disable unrelated catalogues on the same installation.
+                                emptySet()
+                            }
+                        }
+                    }
+                    supported.add(name)
                     if (extra.has("isRequired")) {
                         val needed = extra.opt("isRequired") as? Boolean ?: throw XperienceDescriptorFault()
                         if (needed) required.add(name)
@@ -928,9 +1015,11 @@ internal class NativeCatalogRepository(
                     }
                 }
             }
-            if (required.any { it != "genre" }) return@mapNotNull null
+            if (required.any { it != "genre" } || !HomeCatalogueSource.catalogAllowed(manifest, type)) return@mapNotNull null
             XperienceAddonBinding.Catalog(type, id, "genre" in supported || "genre" in required,
-                "genre" in required, "skip" in supported)
+                "genre" in required, "skip" in supported).also { spec ->
+                declaredGenres?.let { options[spec] = it }
+            }
         }
     }
     private fun projectXperienceCandidates(
@@ -951,6 +1040,7 @@ internal class NativeCatalogRepository(
         val disabled = NativeAddonPreferences.disabled(read)
         val order = NativeAddonPreferences.order(read)
         val pairings = mutableListOf<Pair<XperienceAddonBinding.Candidate, VortxResourceAddon>>()
+        val options = java.util.IdentityHashMap<XperienceAddonBinding.Catalog, Set<String>>()
         val rejectedIDs = mutableSetOf<String>()
         val rejectedConfigurations = mutableMapOf<String, MutableSet<String>>()
         for (entry in identified) {
@@ -964,7 +1054,7 @@ internal class NativeCatalogRepository(
             try {
                 if (url == null) throw XperienceDescriptorFault()
                 transportIdentity = xperienceCandidate(entry.id, url, emptyList())
-                val candidate = xperienceCandidate(entry.id, url, xperienceCatalogs(entry.manifest))
+                val candidate = xperienceCandidate(entry.id, url, xperienceCatalogs(entry.manifest, options))
                 val addon = VortxResourceAddon.fromTransportUrl(url, entry.manifest.toString())
                 pairings.add(candidate to addon)
             } catch (_: XperienceDescriptorFault) {
@@ -977,7 +1067,7 @@ internal class NativeCatalogRepository(
         val ordered = if (order == null) pairings else pairings.sortedBy { (_, addon) ->
             order.indexOf(AddonOrder.normalize(addon.transportUrl)).let { if (it < 0) Int.MAX_VALUE else it }
         }
-        return XperienceInstalledCatalogSnapshot.capture(read.owner, addonOwner(read), ordered, rejectedIDs, rejectedConfigurations)
+        return XperienceInstalledCatalogSnapshot.capture(read.owner, addonOwner(read), ordered, rejectedIDs, rejectedConfigurations, options)
     }
     private fun canLoad(spec: CatalogSpec, extras: Set<String>) =
         spec.extras.none { it.optBoolean("isRequired") && it.getString("name") !in extras } &&
@@ -1422,6 +1512,58 @@ internal class NativeCatalogRepository(
             genres = genres.map { genre -> DiscoverGenreOption(genre, extra.contains("genre" to genre), selected.wire(listOf("genre" to genre))) },
             hasNextPage = cursor.more, pageGeneration = cursor.generation)
     }
+    private fun searchChoice(owner: VortxNativeOwner, addon: VortxResourceAddon): AddonSearchChoice {
+        val store = addonSearch ?: return AddonSearchChoice()
+        return try { store.read(owner, addon.id) ?: AddonSearchChoice.none }
+        catch (_: Exception) { AddonSearchChoice.none }
+    }
+
+    /** The two title-match fallbacks use only the fixed public top catalog. Never grant them
+     * a different configured installation, owner, or an implicit search of every provider. */
+    internal suspend fun titleSearch(): TitleSearchAccess? {
+        val viewer = captureSearchViewer?.invoke()
+        return attempt {
+            val mounted = session()
+            val read = mounted.read()
+            val revision = mounted.searchChanges.value
+            fun current() = mounted.searchChanges.value === revision && mounted.retainsPlaybackOwner(read.owner) &&
+                viewer?.invoke(mounted, read.owner.profileID) != false && sessionProvider() === mounted
+            if (!current() || parental(read)) return@attempt null
+            val addon = registry(mounted, read).singleOrNull {
+                it.transportUrl == "https://v3-cinemeta.strem.io/manifest.json"
+            } ?: return@attempt null
+            val choice = searchChoice(read.owner, addon)
+            val available = catalogSpecs(addon, forSearch = true).filter { it.id == "top" && it.type in setOf("movie", "series") &&
+                choice.allows(it.type) && canLoad(it, setOf("search")) }
+            TitleSearchAccess(owner(read.owner)) { type, title ->
+                runCatching {
+                    current() && available.any { it.type == type && it.accepts("search", title) }
+                }.getOrDefault(false)
+            }
+        }.getOrNull()
+    }
+
+    /** A cached Home row may suggest a title only while its original enabled installation still
+     * owns it. This is a search-only projection. Home itself continues to show the complete row. */
+    internal fun searchHomeUpdates(admits: SearchAdmission): Flow<HomeUpdate> = homeUpdates().map { update ->
+        val mounted = session()
+        val read = mounted.read()
+        if (owner(read.owner) != update.owner || !admits(mounted, read.owner.profileID)) {
+            return@map update.copy(rows = emptyList())
+        }
+        val choices = mutableMapOf<String, AddonSearchChoice>()
+        val rows = update.rows.mapNotNull { row ->
+            if (row.id == "continue") return@mapNotNull row
+            val source = synchronized(this) { homePages[row.id] }?.takeIf {
+                it.owner == read.owner && it.cursor.mount.get() === mounted && it.catalog.pageGeneration == row.pageGeneration
+            }?.spec ?: return@mapNotNull null
+            if (!HomeCatalogueSource.ordinarySearch(source.addon.transportUrl)) return@mapNotNull null
+            val choice = choices.getOrPut(source.addon.id) { searchChoice(read.owner, source.addon) }
+            if (!choice.allows(source.type)) null else row.copy(items = row.items.filter { choice.allows(it.type.id) })
+        }
+        update.copy(rows = if (admits(mounted, read.owner.profileID) && mounted.retainsPlaybackOwner(read.owner)) rows else emptyList())
+    }.flowOn(Dispatchers.IO)
+
     /** Suggestions read live bookmarks only. History and remote add-ons have separate admission rules. */
     override fun searchSuggestionUpdates(query: String): Flow<List<CoreSearchSuggestion>> {
         val needle = normalizeForSuggestion(query)
@@ -1453,16 +1595,19 @@ internal class NativeCatalogRepository(
         }.catch { emit(emptyList()) }.distinctUntilChanged().flowOn(Dispatchers.IO)
     }
 
-    override suspend fun search(query: String): Result<List<MetaItem>> = attempt {
-        var result = emptyList<MetaItem>()
-        searchUpdates(query).collect { (items, _) -> result = items }
-        result
+    override suspend fun search(query: String): Result<List<MetaItem>> {
+        val updates = searchUpdates(query)
+        return attempt {
+            var result = emptyList<MetaItem>()
+            updates.collect { (items, _) -> result = items }
+            result
+        }
     }
     override fun searchUpdates(query: String): Flow<Pair<List<MetaItem>, Boolean>> =
-        searchSettlements(query, null).map { it.items to it.loading }
+        searchSettlements(query, null, captureSearchViewer?.invoke()).map { it.items to it.loading }
 
     override fun searchPages(query: String, requests: Flow<SearchPageAction>, admits: SearchAdmission?): Flow<SearchPageSnapshot> =
-        searchSettlements(query, requests, admits)
+        searchSettlements(query, requests, admits ?: captureSearchViewer?.invoke())
 
     private class SearchSource(index: Int, val spec: CatalogSpec, val cursor: CatalogCursor?, failed: Boolean) {
         val action: SearchPageAction
@@ -1477,14 +1622,32 @@ internal class NativeCatalogRepository(
 
     /** Source state lives only in the collecting query. Legacy one-shot searches still terminate. */
     private fun searchSettlements(
-        query: String, requests: Flow<SearchPageAction>?, admits: SearchAdmission? = null,
+        query: String, requests: Flow<SearchPageAction>?, admits: SearchAdmission?,
     ): Flow<SearchPageSnapshot> = flow {
         val session = session(); val read = session.read(); val text = query.trim()
         // A queued query may have crossed to a different mount during the dispatcher hop.
-        fun viewerCurrent() = admits?.invoke(session, read.owner.profileID) != false
+        val revision = session.searchChanges.value
+        val caller = currentCoroutineContext()
+        fun viewerCurrent() = caller.isActive && session.searchChanges.value === revision &&
+            admits?.invoke(session, read.owner.profileID) != false &&
+            sessionProvider() === session
         check(viewerCurrent()) { "Search viewer changed" }
-        val addons = if (text.length >= 2) registry(session, read) else emptyList()
-        val specs = catalogs(addons).filter { it.accepts("search", text) && canLoad(it, setOf("search")) }
+        val installed = if (text.length >= 2) registry(session, read) else emptyList()
+        val counts = installed.groupingBy { it.id }.eachCount()
+        val addons = installed.filter { counts[it.id] == 1 && HomeCatalogueSource.ordinarySearch(it.transportUrl) }
+        val choices = addons.associate { it.id to searchChoice(read.owner, it) }
+        val specs = addons.flatMap { addon ->
+            catalogSpecs(addon, forSearch = true).filter {
+                choices.getValue(addon.id).allows(it.type) && it.accepts("search", text) && canLoad(it, setOf("search"))
+            }
+        }
+        // A series catalog can return movies too. Apply the original installation's restrictions
+        // before de-duplication, so an allowed peer still gets to contribute that title.
+        val byRow = specs.groupBy { it.key }.mapValues { (_, matches) -> matches.singleOrNull()?.let { choices[it.addon.id] } }
+        fun visible(json: String) = EngineState.parseCatalogs(json).flatMap { row ->
+            val choice = byRow[row.id] ?: return@flatMap emptyList()
+            row.items.filter { choice.allows(it.type.id) }
+        }
         val queryExtra = listOf("search" to text)
         val sources = linkedMapOf<Int, SearchSource>()
         var batch: java.util.UUID? = null
@@ -1494,11 +1657,12 @@ internal class NativeCatalogRepository(
         // An empty query starts an empty batch too, revoking the preceding native consumer slot.
         check(viewerCurrent()) { "Search viewer changed" }
         session.loadIncrementally("search", read.owner, specs.map { it.request(queryExtra) to listOf(it.addon) },
-            publishUnavailable = requests != null) { pages, pending, ticket ->
+            publishUnavailable = requests != null, admits = ::viewerCurrent) { pages, pending, ticket ->
+            check(viewerCurrent()) { "Search viewer changed" }
             if (!pending && requests == null) requireAnySettled(pages)
             items = session.publish("search", read.owner, pages, ticket) {
-                check(sessionProvider() === session) { "Search session changed" }
-                EngineState.parseCatalogs(board(pages, addons, read, "search")).flatMap { it.items }.distinctBy { it.type to it.id }
+                check(viewerCurrent()) { "Search session changed" }
+                visible(board(pages, addons, read, "search")).distinctBy { it.type to it.id }
             }
             if (!pending && requests != null) {
                 batch = ticket
@@ -1514,11 +1678,12 @@ internal class NativeCatalogRepository(
                     if (failed || cursor?.more == true) sources[index] = SearchSource(index, spec, cursor, failed)
                 }
             }
+            check(viewerCurrent()) { "Search changed" }
             emit(snapshot(pending))
         }
         val ticket = batch ?: return@flow
         if (sources.isEmpty() || requests == null) return@flow
-        fun current() = viewerCurrent() && sessionProvider() === session && session.retainsSearchTicket(read.owner, ticket)
+        fun current() = viewerCurrent() && session.retainsSearchTicket(read.owner, ticket)
         requests.collect { requested ->
             val (index, source) = sources.entries.singleOrNull { it.value.action == requested } ?: return@collect
             check(current()) { "Search changed" }
@@ -1533,7 +1698,7 @@ internal class NativeCatalogRepository(
             val slot = "search-page"
             check(current()) { "Search changed" }
             try {
-                val page = session.load(slot, read.owner, listOf(spec.request(extras) to listOf(spec.addon))).single()
+                val page = session.load(slot, read.owner, listOf(spec.request(extras) to listOf(spec.addon)), ::current).single()
                 // This request always targets one provider. A missing receipt is not a ready
                 // provider returning zero matches.
                 check(page.groups.singleOrNull()?.let { it.addonId == spec.addon.id && it.status == "ready" } == true) {
@@ -1541,7 +1706,7 @@ internal class NativeCatalogRepository(
                 }
                 session.publish(slot, read.owner, listOf(page)) {
                     check(current()) { "Search changed" }
-                    val next = EngineState.parseCatalogs(board(listOf(page), listOf(spec.addon), read, slot)).flatMap { it.items }
+                    val next = visible(board(listOf(page), listOf(spec.addon), read, slot))
                     val cursor = CatalogCursor(session, spec, page, source.cursor)
                     items = (items + next).distinctBy { it.type to it.id }
                     if (cursor.more) sources[index] = SearchSource(index, spec, cursor, false) else sources.remove(index)
@@ -2614,8 +2779,41 @@ internal class NativeCatalogRepository(
             titles.optInt(detail.id, 0)))
     }
 
+    private fun cachedMovie(owner: VortxNativeOwner, id: String): MetaDetail? = synchronized(this) {
+        detailCache[MediaType.MOVIE to id]?.takeIf { it.first == owner }?.second
+    }
+
+    /** Use the same mounted-account publication gate as profile metadata. No state serialization on render. */
+    private fun <K> finishReceipt(session: VortxNativeSession, owner: VortxNativeOwner, update: Long,
+                                  rows: Map<K, FinishTime>, token: PlaybackOwnerToken?): FinishTimes<K> {
+        val publication = captureAddonPublication?.invoke(session, update)
+        return FinishTimes(rows) {
+            token != null && PlaybackOwnerEpoch.isCurrent(token) && session.sourceGenerationMatches(owner) &&
+                session.updates.value == update && runCatching {
+                    if (captureAddonPublication == null) sessionProvider() === session
+                    else publication?.invoke {} == true
+                }.getOrDefault(false)
+        }
+    }
+
+    internal suspend fun downloadFinishTimes(records: List<DownloadRecord>, profileId: String, token: PlaybackOwnerToken):
+        FinishTimes<DownloadRecord>? = attempt {
+        check(PlaybackOwnerEpoch.isCurrent(token))
+        val session = session()
+        session.withCurrentRead { read ->
+            check(read.owner.profileID == profileId && !parental(read) && PlaybackOwnerEpoch.isCurrent(token))
+            val update = session.updates.value
+            val index = NativeFinishTime(playback(read, session), library(read))
+            val times = index.downloads(records) { cachedMovie(read.owner, it) }
+            finishReceipt(session, read.owner, update, times, token)
+        }
+    }.getOrNull()
+
     override suspend fun library(requestJson: String?): Result<LibraryResult> = attempt {
-        val session = session(); val read = session.read()
+        val token = PlaybackOwnerEpoch.capture()
+        val session = session()
+        val update = session.updates.value
+        val read = session.read()
         val request = requestJson?.let(::JSONObject) ?: JSONObject().put("type", "all").put("sort", "recent")
         val type = request.getString("type"); val sort = request.getString("sort")
         require(sort in setOf("recent", "name"))
@@ -2623,15 +2821,18 @@ internal class NativeCatalogRepository(
         val saved = savedItems(read)
         val records = read.state.optJSONObject("nativeSync")?.optJSONObject("libraries")
             ?.optJSONObject(read.owner.profileID)?.optJSONObject("records")
-        val watched = NativePreviouslyWatched.titles(playback(read), saved.map { it.id }.toSet()) { kind, id ->
+        val projection = playback(read, session)
+        val watched = NativePreviouslyWatched.titles(projection, saved.map { it.id }.toSet()) { kind, id ->
             records?.optJSONObject("$kind:$id")?.optLong("removedAt", 0)
         }
         val all = visibleLocal(saved + watched, read); var items = all.filter { type == "all" || it.type.id == type }
         if (sort == "name") items = items.sortedBy { it.name.lowercase() }
         fun wire(t: String = type, s: String = sort) = JSONObject().put("type", t).put("sort", s).toString()
+        val times = NativeFinishTime(projection, library(read)).library(items) { cachedMovie(read.owner, it) }
         session.owned(read.owner) { LibraryResult(items, LibraryFilters(
             types = (listOf("all") + all.map { it.type.id }.distinct()).map { LibraryTypeOption(it, it == type, wire(t = it)) },
-            sorts = listOf("recent", "name").map { LibrarySortOption(it, it == sort, wire(s = it)) }), owner = owner(read.owner)) }
+            sorts = listOf("recent", "name").map { LibrarySortOption(it, it == sort, wire(s = it)) }), owner = owner(read.owner),
+            finishTimes = finishReceipt(session, read.owner, update, times, token)) }
     }
     internal class LibraryTransferOwner(val identity: ContinueWatchingOwner, private val retained: () -> Boolean) {
         fun current(): Boolean = runCatching(retained).getOrDefault(false)
@@ -2992,6 +3193,50 @@ internal class NativeCatalogRepository(
         if (authority.issuer !== this ||
             snapshot.addons.singleOrNull { it.transportUrl == addon.transportUrl } != addon) return null
         return AddonUsenetStore.slot(authority.owner, VortxResourceAddon.fromTransportUrl(addon.transportUrl).id)
+    }
+
+    /** Reads and writes are admitted by the original rendered row. A shared viewer changes
+     * only their own device setting, even when the installation belongs to the primary. */
+    internal suspend fun editAddonSearch(snapshot: AddonManagementSnapshot, addon: InstalledAddon) =
+        accessAddonSearch(snapshot, addon) { session, owner, store ->
+            val supported = AddonSearchChoice.supported(addon)
+            check(supported != AddonSearchChoice.none)
+            AddonSearchEdit(snapshot, addon, session.searchChanges.value, supported, store.read(owner, addon.presentationKey))
+        }
+
+    internal suspend fun saveAddonSearch(edit: AddonSearchEdit, choice: AddonSearchChoice) =
+        accessAddonSearch(edit.snapshot, edit.addon) { session, owner, store ->
+            check(edit.revision === session.searchChanges.value && store.read(owner, edit.addon.presentationKey) == edit.choice)
+            val old = edit.choice ?: AddonSearchChoice.none
+            val next = AddonSearchChoice(if (edit.supported.movies) choice.movies else old.movies,
+                if (edit.supported.series) choice.series else old.series)
+            if (next != edit.choice) {
+                session.retireSearch()
+                store.save(owner, edit.addon.presentationKey, next)
+            }
+        }
+
+    private suspend fun <T : Any> accessAddonSearch(snapshot: AddonManagementSnapshot, addon: InstalledAddon,
+        action: (VortxNativeSession, VortxNativeOwner, AddonSearchStore) -> T): Result<T> {
+        val viewer = captureSearchViewer?.invoke()
+        return attempt(addonVisibilityDispatcher) {
+            val authority = snapshot.visibilityOwner as? AddonManagementOwner
+            check(authority != null && authority.issuer === this && sessionProvider() === authority.session)
+            val session = authority.session
+            session.withCurrentRead { read ->
+                check(read.owner == authority.owner && session.updates.value == authority.update &&
+                    snapshot.viewerToken === session.addonViewer.value)
+                checkAddonViewer(read)
+                check(!addon.isDisabled && snapshot.addons.singleOrNull { it.transportUrl == addon.transportUrl } == addon &&
+                    registry(session, read).singleOrNull { it.transportUrl == addon.transportUrl } != null)
+                var result: T? = null
+                check(snapshot.publishIfCurrent {
+                    check(viewer?.invoke(session, read.owner.profileID) != false)
+                    result = action(session, read.owner, checkNotNull(addonSearch))
+                })
+                checkNotNull(result)
+            }
+        }
     }
 
     override suspend fun addonManagementSnapshot() = attempt {

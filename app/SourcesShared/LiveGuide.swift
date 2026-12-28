@@ -43,6 +43,15 @@ struct LiveGuideChannel: Identifiable, Hashable, Sendable, CustomStringConvertib
         legacyKey = "\(type)|\(id)"
     }
 
+    /// Use art and text from a visible rail without narrowing the full board's
+    /// provider-number claims or reviving a provider-free legacy alias.
+    func presenting(name: String, logo: String?) -> Self {
+        guard name != self.name || logo != self.logo else { return self }
+        var channel = Self(id: id, type: type, name: name, logo: logo, addonBase: addonBase, providerNumbers: providerNumbers)
+        channel.legacyKey = legacyKey
+        return channel
+    }
+
     /// Mixed Live rails also carry sports, events and on-demand titles.
     var isLinearStation: Bool {
         ["tv", "channel", "channels", "linear", "iptv", "live"].contains(type.lowercased())

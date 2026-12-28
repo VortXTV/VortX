@@ -123,8 +123,9 @@ private enum Fixture {
     static func lastStreamKey(_ profile: UUID) -> String { LastStreamStore.keyPrefix + profile.uuidString }
 
     /// The Live TV memory's key families, `<base>.<profile id>`: favourite channels, recent channels, reminders.
-    static let livePrefixes = [LiveTVPreferences.favouritesKey, LiveTVPreferences.recentsKey,
-                               LiveTVPreferences.remindersKey, LiveTVPreferences.numbersKey].map { $0 + "." }
+    static let liveLists = [LiveTVPreferences.favouritesKey, LiveTVPreferences.recentsKey,
+                            LiveTVPreferences.remindersKey, LiveTVPreferences.numbersKey].map { $0 + "." }
+    static let livePrefixes = liveLists + [LiveTVPreferences.layoutKey + "."]
     /// A reminder for a programme a day ahead, on whole seconds as the store saves it.
     static let liveReminder: LiveReminder = {
         let start = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 + 86_400).rounded())
@@ -140,6 +141,11 @@ private enum Fixture {
         let channel = LiveGuideChannel(id: "news", type: "tv", name: "News", logo: nil,
                                        addonBase: "https://example.invalid/manifest.json", providerNumbers: [701])
         _ = live.numbering(for: [channel], binding: live.binding)
+        let scope = LiveChannelLayout.Scope(binding: live.binding, viewer: profile, owner: "test",
+                                            playlist: LiveGuideChannel.digest(channel.addonBase))
+        var layout = LiveChannelLayout()
+        layout.toggleChannel(channel.key)
+        _ = live.save(layout, replacing: LiveChannelLayout(), for: scope, current: { true })
         if !live.isFavourite("tv|news") { live.toggleFavourite("tv|news") }
         live.recordOpened("tv|sport")
         live.recordOpened("tv|news")
@@ -151,7 +157,12 @@ private enum Fixture {
     /// The owner profile's Live TV memory as the store reads it back, in memory.
     static var liveIntact: Bool {
         let live = LiveTVPreferences.shared
-        return live.profileID == owner.uuidString && live.favourites == ["tv|news"]
+        let scope = LiveChannelLayout.Scope(binding: live.binding, viewer: owner, owner: "test",
+                                            playlist: LiveGuideChannel.digest("https://example.invalid/manifest.json"))
+        let channel = LiveGuideChannel(id: "news", type: "tv", name: "News", logo: nil,
+                                       addonBase: "https://example.invalid/manifest.json")
+        return live.layout(for: scope, current: { true })?.hidesChannel(channel.key) == true
+            && live.profileID == owner.uuidString && live.favourites == ["tv|news"]
             && live.recents == ["tv|news", "tv|sport"] && live.reminders == [liveReminder]
     }
 
@@ -437,7 +448,7 @@ struct DevicePlaybackMemoryTests {
                    "the account purge forgets this profile’s add-on caption preference")
             expect(defaults.object(forKey: Fixture.chipsKey(profile)) == nil,
                    "the account purge forgets the source list chips Remember filters kept for \(name)")
-            expect(Fixture.savedKeys(ofClass: Fixture.livePrefixes).allSatisfy { !$0.hasSuffix(profile.uuidString) },
+            expect(Fixture.savedKeys(ofClass: Fixture.livePrefixes).allSatisfy { !$0.contains(profile.uuidString) },
                    "the account purge forgets the Live TV favourites, recent channels and reminders of \(name)")
         }
         expect(Fixture.liveEmpty,
@@ -497,7 +508,7 @@ struct DevicePlaybackMemoryTests {
                 defaults.object(forKey: $0 + second.uuidString) == nil
         }, "deleting a profile removes only that viewer's intro and recap choices")
         expect(Fixture.liveIntact
-                && Fixture.livePrefixes.allSatisfy { defaults.data(forKey: $0 + owner.uuidString) != nil },
+                && Fixture.liveLists.allSatisfy { defaults.data(forKey: $0 + owner.uuidString) != nil },
                "deleting one profile keeps every other profile's Live TV memory")
         expect(LastStreamStore.entry(for: "tt0001", profileID: owner) == Fixture.savedEntry("first")
                 && LastStreamStore.entry(for: "tt0002", profileID: owner) == Fixture.savedEntry("second")

@@ -1,6 +1,20 @@
 import SwiftUI
 import Combine
 
+/// Provider identities use exact UTF-8 bytes. Swift String equality folds canonically
+/// equivalent spellings which can still identify different stations on the same feed.
+private struct LiveStationIdentity: Hashable {
+    let source: Data
+    let type: Data
+    let id: Data
+
+    init(_ source: String, _ type: String, _ id: String) {
+        self.source = Data(source.utf8)
+        self.type = Data(type.utf8)
+        self.id = Data(id.utf8)
+    }
+}
+
 extension LiveGuideChannel {
     /// The guide's channels: every live catalog row's items, unique, in row order. A row id is
     /// `<add-on manifest URL>|<type>|<catalog>`, which names the add-on that serves each channel's schedule.
@@ -35,11 +49,13 @@ extension LiveGuideChannel {
     }
 
     /// Merge genre and rail evidence without changing station identity or legacy favourite aliases.
-    static func eventKinds(from rows: [CoreBoardRow], channels: [LiveGuideChannel]) -> [String: LiveGuideDiscovery.Kind] {
-        var matches: [[String]: LiveGuideDiscovery.Kind] = [:]
+    static func eventKinds(from rows: [CoreBoardRow], channels: [LiveGuideChannel],
+                           visibleGroups: Set<String>? = nil) -> [String: LiveGuideDiscovery.Kind] {
+        var matches: [LiveStationIdentity: LiveGuideDiscovery.Kind] = [:]
         for row in rows {
             let base = base(of: row)
             guard !base.isEmpty else { continue }
+            if let visibleGroups, !visibleGroups.contains("rail." + digest(row.id)) { continue }
             let rail = LiveGuideDiscovery.kind(row.type, category: true)
                 .combining(LiveGuideDiscovery.kind(row.title, category: true))
             for item in row.items {
@@ -47,13 +63,13 @@ extension LiveGuideChannel {
                     $0.combining(LiveGuideDiscovery.kind($1, category: true))
                 }
                 guard kind != .other else { continue }
-                let key = [base, item.type, item.id]
+                let key = LiveStationIdentity(base, item.type, item.id)
                 matches[key] = (matches[key] ?? .other).combining(kind)
             }
         }
         var result: [String: LiveGuideDiscovery.Kind] = [:]
         for channel in channels {
-            result[channel.stationKey] = matches[[channel.addonBase, channel.type, channel.id]]
+            result[channel.stationKey] = matches[LiveStationIdentity(channel.addonBase, channel.type, channel.id)]
         }
         return result
     }
@@ -78,19 +94,27 @@ struct LiveStationBoard {
         let id: String
         let title: String
         let items: [Listing]
+        var playlist = ""
     }
-    let channels: [LiveGuideChannel]
-    var rows: [Rail] = []
-    var byKey: [String: Listing] = [:]
+    private(set) var channels: [LiveGuideChannel]
+    private(set) var rows: [Rail] = []
+    private(set) var byKey: [String: Listing] = [:]
+    private(set) var hiddenKeys = Set<String>()
+    private var ambiguousIDs = Set<String>()
+    var groupKeys: Set<String> { Set(rows.map(\.id)) }
 
     init(_ source: [CoreBoardRow]) {
         channels = LiveGuideChannel.channels(from: source)
-        let exact = Dictionary(channels.map { ([$0.addonBase, $0.type, $0.id], $0) }, uniquingKeysWith: { first, _ in first })
+        var ids = Set<String>()
+        for channel in channels where !ids.insert(channel.id).inserted { ambiguousIDs.insert(channel.id) }
+        let exact = Dictionary(channels.map { (LiveStationIdentity($0.addonBase, $0.type, $0.id), $0) },
+                               uniquingKeysWith: { first, _ in first })
         for row in source {
             let base = LiveGuideChannel.base(of: row)
             var seen = Set<String>()
             let items = row.items.compactMap { meta -> Listing? in
-                guard let channel = exact[[base, meta.type, meta.id]], seen.insert(channel.key).inserted else { return nil }
+                guard let channel = exact[LiveStationIdentity(base, meta.type, meta.id)],
+                      seen.insert(channel.key).inserted else { return nil }
                 let listing = Listing(channel: channel, meta: meta)
                 if byKey[channel.key] == nil {
                     byKey[channel.key] = listing
@@ -99,9 +123,80 @@ struct LiveStationBoard {
                 return listing
             }
             if !items.isEmpty {
-                rows.append(.init(id: "rail." + LiveGuideChannel.digest(row.id), title: row.title, items: items))
+                rows.append(.init(id: "rail." + LiveGuideChannel.digest(row.id), title: row.title,
+                                  items: items, playlist: base.isEmpty ? "" : LiveGuideChannel.digest(base)))
             }
         }
+    }
+
+    /// The board omits empty and loading catalogues. Retain the current viewer's
+    /// choices for each installed live source even while its stations are absent.
+    func layoutSources(in addons: [CoreDescriptor]) -> Set<String> {
+        var sources = Set(rows.map(\.playlist))
+        for addon in addons where addon.manifest.catalogs.contains(where: { LiveTypes.contains($0.type) }) {
+            sources.insert(LiveGuideChannel.digest(addon.transportUrl))
+        }
+        sources.remove("")
+        return sources
+    }
+
+    func sourcesAvailable(in manifests: [String]) -> Bool {
+        let installed = Set(manifests.map(LiveGuideChannel.digest))
+        return rows.allSatisfy { $0.playlist.isEmpty || installed.contains($0.playlist) }
+    }
+
+    /// Sort each playlist within its own positions. Form the guide from these same rails,
+    /// retaining station identities, provider-number claims and legacy ambiguity from the full board.
+    func applying(_ layouts: [String: LiveChannelLayout]) -> LiveStationBoard {
+        guard !layouts.isEmpty else { return self }
+        var ordered = rows
+        let positions = Dictionary(grouping: rows.indices, by: { rows[$0].playlist })
+        for (playlist, layout) in layouts where layout.groupOrder != .playlist || layout.hasMoves(groups: true) {
+            guard let indices = positions[playlist] else { continue }
+            let sorted = layout.arranged(indices.map { rows[$0] }, groups: true, by: { $0.title })
+            for (index, rail) in zip(indices, sorted) { ordered[index] = rail }
+        }
+        var result = self
+        result.rows = []
+        result.channels = []
+        result.byKey = [:]
+        for rail in ordered {
+            var items = rail.items
+            if let layout = layouts[rail.playlist] {
+                guard !layout.hidesGroup(rail.id) else { continue }
+                items = layout.arranged(items.filter { !layout.hidesChannel($0.id) }, groups: false, by: { $0.name })
+            }
+            guard !items.isEmpty else { continue }
+            for index in items.indices {
+                let item = items[index]
+                let channel = result.byKey[item.id]?.channel ??
+                    item.channel.presenting(name: item.meta.name, logo: item.meta.logo ?? item.meta.poster)
+                if channel != item.channel { items[index] = Listing(channel: channel, meta: item.meta) }
+                if result.byKey[item.id] == nil {
+                    result.channels.append(channel)
+                    result.byKey[item.id] = items[index]
+                    if let old = channel.legacyKey { result.byKey[old] = items[index] }
+                }
+            }
+            result.rows.append(Rail(id: rail.id, title: rail.title, items: items, playlist: rail.playlist))
+        }
+        for station in channels where result.byKey[station.key] == nil {
+            result.hiddenKeys.insert(station.key)
+            result.hiddenKeys.insert("\(station.type)|\(station.id)")
+        }
+        return result
+    }
+
+    /// A hidden provider must not make an overlapping neighbour safe to select by bare ID.
+    func channelSteps(for station: LiveGuideChannel) -> LiveGuidePolicy.ChannelSteps? {
+        guard let steps = LiveGuidePolicy.channelSteps(in: channels, type: station.type, id: station.id,
+                                                       stationKey: station.key, includingSingle: true),
+              steps.current == station else { return nil }
+        func permitted(_ channel: LiveGuideChannel?) -> LiveGuideChannel? {
+            guard let channel, !ambiguousIDs.contains(channel.id) else { return nil }
+            return channel
+        }
+        return .init(current: station, previous: permitted(steps.previous), next: permitted(steps.next))
     }
 
     func saved(_ keys: [String]) -> [Listing] {
@@ -183,10 +278,9 @@ struct LiveChannelDestination {
               let viewer = ProfileStore.shared.activeID, registry.profileID == viewer.uuidString,
               ProfileStore.shared.active?.isKids == false, !ProfileStore.shared.needsPicker,
               owner.stillOwnsCurrentContext(core: core),
-              let steps = LiveGuidePolicy.channelSteps(in: LiveGuideChannel.channels(from: core.liveBoardRows),
-                                                      type: type, id: id, stationKey: channel.stationKey,
-                                                      includingSingle: true) else { return nil }
+              let steps = access.catalogue?.visible.channelSteps(for: channel) else { return nil }
         let navigation = LiveChannelNavigation(steps: steps, registry: registry, owner: owner,
+                                               layoutRevision: LiveTVPreferences.shared.layoutRevision,
                                                original: selection.wrappedValue, selection: selection,
                                                visit: LiveTVPreferences.shared.beginPlayback(steps.current),
                                                schedule: schedule?.base == steps.current.addonBase ? schedule : nil)
@@ -198,6 +292,7 @@ struct LiveChannelNavigation {
     let steps: LiveGuidePolicy.ChannelSteps
     let registry: VortxNativeCoreFacade.RegistryBinding
     let owner: PlaybackMutationTarget
+    let layoutRevision: UUID
     let original: LiveGuideChannel?
     let selection: Binding<LiveGuideChannel?>
 
@@ -206,8 +301,9 @@ struct LiveChannelNavigation {
 
     @MainActor func confirmPlayback(_ meta: PlaybackMeta?) {
         guard let meta, isCurrent,
+              LiveStationAccess().accepts(steps.current),
               LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows, matching: steps.current)
-                .contains(steps.current), isCurrent else { return }
+                .contains(where: { $0.key == steps.current.key }), isCurrent else { return }
         LiveTVPreferences.shared.confirmPlayback(visit, type: meta.type, libraryID: meta.libraryId, videoID: meta.videoId)
     }
 
@@ -217,14 +313,16 @@ struct LiveChannelNavigation {
         return ProfileStore.shared.activeID?.uuidString == registry.profileID &&
             ProfileStore.shared.active?.isKids == false && !ProfileStore.shared.needsPicker &&
             LiveTVPreferences.shared.profileID == registry.profileID && selection.wrappedValue == original &&
+            LiveTVPreferences.shared.layoutRevision == layoutRevision &&
             owner.stillOwnsCurrentContext(core: core) && core.nativeRegistryBinding == registry
     }
 
     /// The destination is the normal source picker. There is no speculative stream lookup
     /// and the previous stream is torn down before the new detail page is selected.
     @MainActor func open(_ station: LiveGuideChannel, leave: () -> Void) -> Bool {
-        guard isCurrent, steps.permits(station, in: LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows)),
-              isCurrent else { return false }
+        guard isCurrent, let board = LiveStationAccess().catalogue?.visible,
+              let fresh = board.channelSteps(for: steps.current), station == fresh.previous || station == fresh.next,
+              steps.permits(station, in: board.channels), isCurrent else { return false }
         leave()
         guard isCurrent else { return false }
         selection.wrappedValue = station
@@ -247,14 +345,15 @@ struct LiveGuideGrid: View {
     }
 
     var body: some View {
-        if profiles.active?.isKids == false && !profiles.needsPicker && LiveStationAccess().canBrowseGuide {
+        if profiles.active?.isKids == false && !profiles.needsPicker && LiveStationAccess().canBrowseGuide,
+           let board = LiveStationAccess().catalogue?.visible {
             let rows = core.liveBoardRows
-            let listed = Set(LiveGuideChannel.channels(from: rows))
-            let visible = channels.filter(listed.contains)
+            let listed = Set(channels)
+            let visible = board.channels.filter(listed.contains)
             let disabled = LiveGuideChannel.disabledSchedules(in: rows)
                 .union(live.declinedSchedules(registry: core.nativeRegistryBinding?.generation))
-            ViewerGuideGrid(channels: visible, events: LiveGuideChannel.eventKinds(from: rows, channels: visible),
-                            disabled: disabled, onOpen: onOpen)
+            let events = LiveGuideChannel.eventKinds(from: rows, channels: visible, visibleGroups: board.groupKeys)
+            ViewerGuideGrid(channels: visible, events: events, disabled: disabled, onOpen: onOpen)
                 .id(Viewer(binding: live.binding, registry: core.nativeRegistryBinding?.generation))
         } else {
             Text("The guide is unavailable for this profile.")
@@ -281,7 +380,7 @@ private struct ViewerGuideGrid: View {
         let binding = live.binding
         let registry = CoreBridge.shared.nativeRegistryBinding?.generation
         _model = StateObject(wrappedValue: LiveGuideModel(current: { access.canBrowseGuide }, listed: { channel in
-            LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows, matching: channel).contains(channel)
+            access.accepts(channel)
         }, enabled: { access.allowsSchedule($0) }, onDisabled: { channel in
             guard let registry, access.canBrowseGuide, access.accepts(channel) else { return }
             live.declineSchedule(channel, binding: binding, registry: registry)
@@ -429,7 +528,9 @@ private struct ViewerGuideGrid: View {
 
     private func refreshNumbers() {
         numberEntry.cancel()
-        numbers = model.current() ? live.numbering(for: channels, binding: live.binding) : .init()
+        guard model.current(), let catalogue = LiveStationAccess().catalogue else { numbers = .init(); return }
+        let complete = live.numbering(for: catalogue.complete.channels, binding: live.binding)
+        numbers = complete.restricted(to: channels)
     }
 
     private var open: (LiveGuideChannel) -> Void {

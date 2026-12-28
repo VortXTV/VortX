@@ -30,34 +30,86 @@ val LiveGuideChannel.key: String get() = "station.$stationKey"
 val LiveGuideChannel.legacyKey: String? get() = if (legacyAllowed) LiveChannelKey.make(type, id) else null
 
 /** Keep the original metadata object for playback, even when two providers list the same channel ID. */
-class LiveStationBoard(catalogs: List<Catalog>) {
-    data class Listing(val channel: LiveGuideChannel, val item: MetaItem)
-    data class Rail(val id: String, val title: String, val items: List<Listing>)
+class LiveStationBoard internal constructor(
+    catalogs: List<Catalog>, internal val layouts: Map<String, LiveChannelLayout>, omittedVisibility: Boolean,
+) {
+    constructor(catalogs: List<Catalog>) : this(catalogs, emptyMap(), false)
+    internal constructor(catalogs: List<Catalog>, layouts: Map<String, LiveChannelLayout>) : this(catalogs, layouts, false)
 
-    val channels = LiveGuidePolicy.channels(catalogs)
+    data class Listing(val channel: LiveGuideChannel, val item: MetaItem)
+    data class Rail(val id: String, val title: String, val items: List<Listing>, val source: String? = null)
+
+    // Resolve provider collisions, schedule vetoes and number claims before applying display choices.
+    internal val allChannels = LiveGuidePolicy.channels(catalogs) { base, id ->
+        layouts.isEmpty() || base.isEmpty() || layouts[guideDigest(base)]?.groupHidden(guideDigest(id)) != true
+    }
+    internal val playlists: Map<String, List<Rail>>
+    val channels: List<LiveGuideChannel>
     val rows: List<Rail>
     val byKey: Map<String, Listing>
+    private val filtering = omittedVisibility || layouts.values.any { it.filtersVisibility }
 
     init {
-        val byStation = channels.associateBy { Triple(it.addonBase, it.type, it.id) }
+        val byStation = allChannels.associateBy { Triple(it.addonBase, it.type, it.id) }
+        val groups = catalogs.groupBy { it.id to LiveGuidePolicy.listingBase(it) }.map { (key, matches) ->
+            val (id, base) = key
+            val items = matches.asSequence().flatMap { it.items }.map { item ->
+                val station = byStation.getValue(Triple(base.orEmpty(), item.type.id, item.id))
+                // A shared station can have a different name or logo in a hidden group.
+                val logo = item.logo ?: item.poster
+                val channel = if (station.name == item.name && station.logo == logo) station
+                    else station.copy(name = item.name, logo = logo)
+                Listing(channel, item)
+            }.distinctBy { it.channel.key }.toList()
+            val groupKey = if (base == null) "unassigned." + guideDigest(id) else guideDigest(id)
+            Rail(groupKey, matches.first().title, items, base?.let(::guideDigest))
+        }
+        playlists = groups.filter { it.source != null }.groupBy { checkNotNull(it.source) }
+        rows = arrangedLiveRows(groups, playlists, layouts)
         val index = mutableMapOf<String, Listing>()
-        rows = catalogs.map { catalog ->
-            val base = LiveGuidePolicy.listingBase(catalog).orEmpty()
-            val items = catalog.items.map { item ->
-                val channel = byStation.getValue(Triple(base, item.type.id, item.id))
-                val listing = Listing(channel, item)
-                index.putIfAbsent(channel.key, listing)
+        channels = buildList {
+            for (group in rows) for (listing in group.items) {
+                val channel = listing.channel
+                if (index.putIfAbsent(channel.key, listing) != null) continue
                 channel.legacyKey?.let { index.putIfAbsent(it, listing) }
-                listing
-            }.distinctBy { it.channel.key }
-            Rail("rail." + guideDigest(catalog.id), catalog.title, items)
+                add(channel)
+            }
         }
         byKey = index
     }
 
     fun saved(keys: List<String>): List<Listing> = keys.mapNotNull(byKey::get).distinctBy { it.channel.key }
-    fun reminderTarget(reminder: LiveReminder): Listing? =
-        channels.singleOrNull { reminder.matches(it) }?.let { byKey[it.key] }
+
+    fun reminderTarget(reminder: LiveReminder): Listing? {
+        val key = reminder.stationKey?.let { "station.$it" } ?: reminder.channelKey
+        return byKey[key]?.takeIf { reminder.matches(it.channel) }
+    }
+
+    // An incomplete board cannot tell an unavailable channel from one in a still-loading hidden group.
+    // Resolve only a display string. Watch and Dismiss require the original saved reminder instance.
+    internal fun reminderChannelName(reminder: LiveReminder): String? =
+        reminderTarget(reminder)?.channel?.name ?: reminder.channelName.takeUnless { filtering }
+
+    internal fun showsReminder(reminder: LiveReminder) = reminderChannelName(reminder) != null
+
+    /** Maintain all provider reservations. Only visible stations can preview, tune or delay a prefix. */
+    internal fun visibleNumbers(numbers: LiveChannelNumbers.Lineup): LiveChannelNumbers.Lineup {
+        if (layouts.isEmpty()) return numbers
+        val visible = buildMap {
+            for ((number, station) in numbers.byNumber) byKey[station.key]?.let { put(number, it.channel) }
+        }
+        val prefixes = buildSet {
+            for (number in visible.keys) {
+                var prefix = number / 10
+                while (prefix > 0) {
+                    add(prefix)
+                    prefix /= 10
+                }
+            }
+        }
+        return LiveChannelNumbers.Lineup(numbers.byKey.filterKeys { it in byKey }, visible, prefixes,
+            numbers.conflict, numbers.reserved)
+    }
 }
 
 /** Favourites and recent channels. Favourites keep the order they were added; recents put the newest first. */
@@ -362,6 +414,7 @@ object LiveReminderPolicy {
 /** Where the memory is kept, so tests can use a map. */
 interface LiveTVStorage {
     fun read(key: String): String?
+    fun keys(prefix: String): Set<String> = emptySet()
     fun write(key: String, value: String?)
 
     /** Forgets everything kept here, for every profile. */
@@ -376,6 +429,7 @@ class SharedPreferencesLiveTVStorage(context: Context) : LiveTVStorage {
     private val prefs = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
     override fun read(key: String): String? = prefs.getString(key, null)
+    override fun keys(prefix: String) = prefs.all.keys.filterTo(mutableSetOf()) { it.startsWith(prefix) }
 
     override fun write(key: String, value: String?) {
         prefs.edit().apply { if (value == null) remove(key) else putString(key, value) }.apply()
@@ -416,6 +470,7 @@ class LiveTVPreferences(
         val ownerTag: String? = null,
         /** Stays with state copies, changes even when switching away from and back to the same profile. */
         internal val binding: Any = Any(),
+        internal val layoutRevision: Long = 0,
     ) {
         val previousKey: String? get() = LiveTVLibraryPolicy.previous(recents)
         fun favouriteKey(channel: LiveGuideChannel): String =
@@ -456,9 +511,93 @@ class LiveTVPreferences(
     @Synchronized
     fun refresh(nowMs: Long = System.currentTimeMillis()) = bind(mutableState.value.profileId, nowMs)
 
+    internal fun layoutCurrent(expected: State, publisher: ContinueWatchingOwner?) =
+        isCurrent(expected, publisher) && expected.layoutRevision == state.value.layoutRevision
+
+    private fun viewerLayoutPrefix(expected: State, publisher: ContinueWatchingOwner): String {
+        val slot = publisher.accountSlot
+        val viewer = guideDigest("${expected.ownerTag}:${slot.length}:$slot${publisher.principal}")
+        return layoutPrefix(expected.profileId) + viewer + "."
+    }
+
+    private fun layoutSlot(expected: State, publisher: ContinueWatchingOwner, source: String) =
+        viewerLayoutPrefix(expected, publisher) + guideDigest(source)
+
+    // Check both the board publication and the device's confirmed account around each storage access.
+    private fun admitsLayout(expected: State, publisher: ContinueWatchingOwner, current: () -> Boolean) =
+        current() && layoutCurrent(expected, publisher) && storage.read(OWNER_KEY) == expected.ownerTag &&
+            current() && layoutCurrent(expected, publisher)
+
+    internal fun stationBoard(
+        catalogs: List<Catalog>, expected: State, publisher: ContinueWatchingOwner, current: () -> Boolean,
+    ): LiveStationBoard? {
+        val prefix = viewerLayoutPrefix(expected, publisher)
+        val layouts = mutableMapOf<String, LiveChannelLayout>()
+        val present = mutableSetOf<String>()
+        for (base in catalogs.mapNotNull(LiveGuidePolicy::listingBase).distinct()) {
+            val source = guideDigest(base)
+            present.add(prefix + guideDigest(source))
+            val layout = channelLayout(expected, publisher, source, current) ?: return null
+            if (layout != LiveChannelLayout()) layouts[source] = layout
+        }
+        // A successful empty playlist may have no catalog row at all. The station digest alone cannot
+        // identify the missing playlist. Check this viewer's other slots only for a visibility rule.
+        var omittedVisibility = false
+        if (layouts.values.none { it.filtersVisibility }) {
+            val slots = synchronized(this) {
+                if (!admitsLayout(expected, publisher, current)) return null
+                storage.keys(prefix)
+            }
+            for (slot in slots) {
+                if (slot in present || !slot.startsWith(prefix) || slot.length != prefix.length + 64) continue
+                val layout = readLayout(expected, publisher, slot, current) ?: return null
+                if (layout.filtersVisibility) {
+                    omittedVisibility = true
+                    break
+                }
+            }
+        }
+        if (!current() || !layoutCurrent(expected, publisher)) return null
+        val board = LiveStationBoard(catalogs, layouts, omittedVisibility)
+        return board.takeIf { current() && layoutCurrent(expected, publisher) }
+    }
+
+    internal fun channelLayout(
+        expected: State, publisher: ContinueWatchingOwner, source: String, current: () -> Boolean,
+    ) = readLayout(expected, publisher, layoutSlot(expected, publisher, source), current)
+
+    private fun readLayout(
+        expected: State, publisher: ContinueWatchingOwner, slot: String, current: () -> Boolean,
+    ): LiveChannelLayout? {
+        val raw = synchronized(this) {
+            if (!admitsLayout(expected, publisher, current)) return null
+            try { storage.read(slot) } catch (_: ClassCastException) { null }
+        }
+        val result = LiveChannelLayout.decode(raw) ?: LiveChannelLayout()
+        return result.takeIf { synchronized(this) { admitsLayout(expected, publisher, current) } }
+    }
+
+    internal fun saveChannelLayout(
+        expected: State, publisher: ContinueWatchingOwner, source: String, layout: LiveChannelLayout, current: () -> Boolean,
+    ): Boolean {
+        if (!current() || !layoutCurrent(expected, publisher)) return false
+        val slot = layoutSlot(expected, publisher, source)
+        val encoded = layout.encode()
+        return synchronized(this) {
+            if (!admitsLayout(expected, publisher, current)) return false
+            storage.write(slot, encoded)
+            if (!layoutCurrent(expected, publisher)) return false
+            mutableState.value = state.value.copy(layoutRevision = expected.layoutRevision + 1)
+            true
+        }
+    }
+
     @Synchronized
-    internal fun numbering(expected: State, channels: List<LiveGuideChannel>): LiveChannelNumbers.Lineup {
-        fun admitted() = isCurrent(expected) && storage.read(OWNER_KEY) == expected.ownerTag
+    internal fun numbering(
+        expected: State, channels: List<LiveGuideChannel>, current: () -> Boolean = { true },
+    ): LiveChannelNumbers.Lineup {
+        fun admitted() = current() && isCurrent(expected) && expected.layoutRevision == state.value.layoutRevision &&
+            storage.read(OWNER_KEY) == expected.ownerTag && current() && isCurrent(expected)
         if (!admitted()) return LiveChannelNumbers.Lineup()
         val slot = key(NUMBERS_KEY, expected.profileId)
         val previous = assignments ?: readNumbers(slot)
@@ -661,6 +800,7 @@ class LiveTVPreferences(
         private const val OWNER_TAG_CHARS = 16
 
         private fun key(base: String, profileId: String) = "$base.$profileId"
+        private fun layoutPrefix(profileId: String) = "vortx.live.layout.${guideDigest(profileId)}."
 
         /** The owner the memory names: a digest of the owner, so no account id is ever stored. */
         internal fun ownerTag(owner: String): String =
@@ -669,6 +809,8 @@ class LiveTVPreferences(
 
         /** Removes one profile's favourites, recent channels and reminders from [storage]. */
         fun forget(storage: LiveTVStorage, profileId: String) {
+            val prefix = layoutPrefix(profileId)
+            storage.keys(prefix).forEach { storage.write(it, null) }
             listOf(FAVOURITES_KEY, RECENTS_KEY, REMINDERS_KEY, NUMBERS_KEY).forEach { storage.write(key(it, profileId), null) }
         }
 

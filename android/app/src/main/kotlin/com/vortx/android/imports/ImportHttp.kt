@@ -14,8 +14,12 @@ internal object ImportHttp {
         urlString: String,
         headers: Map<String, String> = emptyMap(),
         followRedirects: Boolean = true,
+        admits: () -> Boolean = { true },
     ): String? = withContext(Dispatchers.IO) {
         val context = currentCoroutineContext()
-        fetcher.fetch(urlString, headers, followRedirects) { context.ensureActive() }
+        fetcher.fetch(urlString, headers, followRedirects) {
+            context.ensureActive()
+            check(admits()) { "Import viewer changed" }
+        }
     }
 }

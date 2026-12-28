@@ -1,5 +1,8 @@
 package com.vortx.android.engine
 
+import com.vortx.android.home.HomeLayout
+import com.vortx.android.home.HomeLayoutAccess
+import com.vortx.android.home.HomeLayoutStore
 import com.vortx.android.sync.NativeAccountReadCapture
 import com.vortx.android.sync.NativePlaylistAccountProducer
 import com.vortx.android.sync.SessionOwnerSnapshot
@@ -56,12 +59,14 @@ class NativeXperienceCatalogSourceTest {
         .set("nativeSync", b("""{"schemaVersion":5,"scope":"${scope.accountID}","ownerProfileId":"$owner","profiles":{},"addons":{},"libraries":{},"watches":{}}"""))
         .set("hostProfilePreferences", b("""{"$owner":{"id":"$owner","name":"Owner"}}"""))
         .set("nativeHostPreferenceState", raw).encoded()
-    private inner class Fixture(initial: ByteArray = local()) : AutoCloseable {
+    private inner class Fixture(initial: ByteArray = local(), adult: Boolean = false, genreChoices: Boolean = false) : AutoCloseable {
         var auth = 1; var writes = 0; var stateReads = 0; var producerCalls = 0; var requests = 0
         var raw = initial.copyOf(); var onLoad: (() -> Unit)? = null
         val requestExtras = mutableListOf<List<Pair<String, String>>>()
         private val issuer = Any(); private var generation = 0L
-        var checkpoint = NativeCheckpointRead(OHJson.utf8(snapshot(raw)), issuer, scope, 0, byteArrayOf(0))
+        var checkpoint = NativeCheckpointRead(OHJson.utf8(snapshot(raw)).let {
+            if (adult) it.replace("\"kids\":true", "\"kids\":false") else it
+        }, issuer, scope, 0, byteArrayOf(0))
         val store = object : VortxCheckpointStore {
             override val supportsCheckpointAuthority = true
             override fun read(scope: VortxAccountScope) = checkpoint.plaintext
@@ -80,6 +85,10 @@ class NativeXperienceCatalogSourceTest {
                 val catalog = JSONObject().put("type", "movie").put("id", "popular").put("extra", extras)
                 val manifest = JSONObject().put("id", "fixture").put("name", "Do not expose configured URL")
                     .put("catalogs", JSONArray().put(catalog))
+                if (genreChoices) {
+                    manifest.put("resources", JSONArray().put("catalog"))
+                    extras.getJSONObject(0).put("options", JSONArray().put("None"))
+                }
                 return JSONObject().put("transportUrl", url).put("manifest", manifest)
             }
             override fun create(ownerId: String, ownerName: String) = error("Hydrate controlled fixture only")
@@ -146,6 +155,34 @@ class NativeXperienceCatalogSourceTest {
         }
         override fun close() { coordinator.retire(); jobs.coroutineContext[Job]?.cancel(); raw.fill(0) }
     }
+    @Test fun homeGenreUsesTheBoundInstallationAndRawCursorAndFencesVisits() = runBlocking {
+        val key = HomeLayout.rowKey("$configuredURL|movie|popular")
+        val selected = HomeLayout().selectGenre(key, HomeLayout.genreKey(key, "fixture", "None"))
+        for (adult in listOf(true, false)) Fixture(adult = adult, genreChoices = true).use { f ->
+            val native = NativeCatalogRepository(sessionProvider = { f.session })
+            val viewer = HomeLayoutStore.Owner(account.id, owner, Any(), Any())
+            val store = HomeLayoutStore({ viewer }, { selected.encode() }) { _, _ -> }
+            val access = HomeLayoutAccess(store, viewer, 0, mounted = f.session)
+            val result = native.homeGenrePage(key, access) { true }
+            if (!adult) {
+                assertTrue(result.isFailure)
+                assertEquals(0, f.requests)
+                return@use
+            }
+            val page = result.getOrThrow()
+            assertEquals(listOf("tt1", "tt2"), page.items.map { it.id })
+            val next = checkNotNull(page.next).invoke().getOrThrow()
+            assertNull(next.next)
+            assertEquals(listOf(listOf("genre" to "None"), listOf("genre" to "None", "skip" to "2")), f.requestExtras)
+            f.onLoad = { assertTrue(access.save(selected.toggleHidden(key))) }
+            assertTrue(native.homeGenrePage(key, access) { true }.isFailure)
+            assertFalse(page.current())
+            assertTrue(checkNotNull(page.next).invoke().isFailure)
+            assertEquals(3, f.requests)
+            assertEquals(0, f.producerCalls)
+        }
+    }
+
     @Test fun orphanHostBucketStillFailsEvenWhenEmpty() {
         val raw = local()
         val roster = JSONObject(OHJson.utf8(snapshot(raw))).getJSONObject("roster").getJSONObject("profiles")

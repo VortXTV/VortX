@@ -1679,6 +1679,62 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun finishWithinReadsOneAdmittedSnapshotAndRetiresIt() = runBlocking {
+        val runtime = Runtime()
+        open(runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val token = checkNotNull(com.vortx.android.player.PlaybackOwnerEpoch.capture())
+            fun row(offset: Long) = JSONObject().put("metaId", "tt12").put("videoId", "tt12")
+                .put("name", "Film").put("type", "movie").put("durationMs", 3_600_000)
+                .put("updatedAt", 100).put("watched", false).put("offsetMs", offset)
+            val film = MetaItem("tt12", MediaType.MOVIE, "Film")
+            repo.addToLibrary(film).getOrThrow()
+            runtime.playbackSnapshot = JSONObject().put("kind", "profile_playback").put("profileId", "owner")
+                .put("history", JSONArray()).put("continueWatching", JSONArray().put(row(1_200_000L)))
+            val reads = runtime.playbackReads
+            val first = repo.library(null).getOrThrow()
+            val facts = checkNotNull(first.finishTimes)
+            assertEquals(2_400_000L, facts.current()[film.type to film.id]?.remainingMs)
+            assertEquals(reads + 1, runtime.playbackReads)
+            val file = com.vortx.android.model.DownloadRecord(id = "film", contentId = "tt12", videoId = "tt12",
+                type = "movie", name = "Film", remoteURL = "", localFilename = "film.mp4",
+                state = com.vortx.android.model.DownloadState.COMPLETED)
+            val files = listOf(file) + (1..128).map { file.copy(id = "extra$it", contentId = "extra$it", videoId = "extra$it") }
+            val offline = checkNotNull(repo.downloadFinishTimes(files, "owner", token))
+            assertEquals(1, offline.current().size)
+            assertEquals(2_400_000L, offline.current()[file]?.remainingMs)
+            assertEquals(reads + 2, runtime.playbackReads)
+            assertNull(repo.downloadFinishTimes(listOf(file), "guest", token))
+            runtime.playbackSnapshot!!.put("continueWatching", JSONArray().put(row(2_500_000L)))
+            val refreshed = checkNotNull(repo.library(null).getOrThrow().finishTimes)
+            assertEquals(1_100_000L, refreshed.current()[film.type to film.id]?.remainingMs)
+            session.close()
+            assertTrue(refreshed.current().isEmpty())
+            assertTrue(offline.current().isEmpty())
+        }
+    }
+
+    @Test fun finishWithinRejectsRestrictedOfflineHistory() = runBlocking {
+        for (kids in listOf(true, false)) {
+            val runtime = Runtime()
+            val store = Store()
+            open(runtime, store).close()
+            val state = JSONObject(checkNotNull(store.value))
+            val policy = state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner").getJSONObject("parental")
+            if (kids) policy.put("kids", true) else policy.put("maturityCeiling", 12)
+            store.value = state.toString()
+            open(runtime, store).use { session ->
+                val token = checkNotNull(com.vortx.android.player.PlaybackOwnerEpoch.capture())
+                val reads = runtime.playbackReads
+                val file = com.vortx.android.model.DownloadRecord(id = "film", contentId = "tt12", videoId = "tt12",
+                    type = "movie", name = "Film", remoteURL = "", localFilename = "film.mp4",
+                    state = com.vortx.android.model.DownloadState.COMPLETED)
+                assertNull(NativeCatalogRepository { session }.downloadFinishTimes(listOf(file), "owner", token))
+                assertEquals(reads, runtime.playbackReads)
+            }
+        }
+    }
+
     @Test fun `native stats keeps each unit date until the viewer selects a year`() = runBlocking {
         val runtime = Runtime()
         open(runtime).use { session ->

@@ -148,6 +148,7 @@ struct ServerOriginalDownloads: View {
         if let season = copy.season, let episode = copy.episode { details.append("S\(season) E\(episode)") }
         details.append(copy.quality)
         details.append(ByteCountFormatter.string(fromByteCount: copy.bytes, countStyle: .file))
+        details.append(String(localized: "Duration unknown"))
         return details.joined(separator: " · ")
     }
 }

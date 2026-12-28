@@ -196,6 +196,7 @@ enum AddonURLGuard {
                       access: AccessScope = .publicNetwork,
                       timeout: TimeInterval = 15,
                       followRedirects: Bool = true,
+                      beforeSend: (@MainActor @Sendable () -> Bool)? = nil,
                       permitted: @Sendable () -> Bool = { true },
                       testURLProtocolClasses: TestURLProtocolClasses? = nil) async throws -> Response {
         let deadline = Date().addingTimeInterval(timeout)
@@ -230,6 +231,11 @@ enum AddonURLGuard {
             defer { session.invalidateAndCancel() }
 
             do {
+                // A visible Home row can close while address validation is suspended.
+                if let beforeSend {
+                    guard await beforeSend() else { throw CancellationError() }
+                    try Task.checkCancellation()
+                }
                 guard permitted() else { throw CancellationError() }
                 let (byteStream, response) = try await session.bytes(for: request)
                 try Task.checkCancellation()

@@ -41,6 +41,9 @@ struct HomeCatalogueEditorLink: View {
     var canBrowse = false
     var searchOnly = 0
     var hidden = 0
+    var filterable = Set<String>()
+    var unavailable = Set<String>()
+    var missing = Set<String>()
 
     init() {}
 
@@ -50,7 +53,8 @@ struct HomeCatalogueEditorLink: View {
         let allowed = Dictionary(uniqueKeysWithValues: core.allCatalogs.map { ($0.key, $0) })
         installed = core.addonsForManagement.contains { HomeCatalogueLayout.isBingeCat($0.transportUrl) }
         let available = BingeCatCatalogue.choices(installed: core.addons,
-            disabled: ProfileStore.activeDisabledAddons(), hidden: legacyHidden, layout: .init())
+            disabled: ProfileStore.activeDisabledAddons(), hidden: legacyHidden, layout: .init(),
+            searchAllowed: { core.installedSearchChoice(for: $0)?.allows($1) == true })
         let byID = Dictionary(uniqueKeysWithValues: available.map { ($0.id, $0) })
         let layout = HomeCatalogueStore.shared.layout
         for source in available where layout.visible(source.id) && (layout.members[source.id].map { layout.visible($0) } ?? true) {
@@ -75,6 +79,15 @@ struct HomeCatalogueEditorLink: View {
             }
         }
         ids = order.sorted { $0.rank < $1.rank }.map(\.id)
+        let genres = HomeGenreCatalogues(installed: core.addonsForManagement,
+            disabled: ProfileStore.activeDisabledAddons(), only: Set(ids))
+        filterable = Set(genres.entries.keys)
+        if let profile = ProfileStore.shared.active, core.nativeAddonOrderGeneration(for: profile) != nil {
+            missing = HomeGenreCatalogues.missing(layout.genres, installed: core.addonsForManagement)
+        }
+        unavailable = Set(layout.genres.compactMap { id, filter in
+            genres.entries[id]?.url(for: filter) == nil ? id : nil
+        })
     }
 }
 
@@ -112,6 +125,7 @@ private struct HomeCatalogueEditor: View {
             .background(Theme.Palette.canvas.ignoresSafeArea())
             .onReceive(CoreBridge.shared.$addons.receive(on: DispatchQueue.main)) { _ in refreshInventory() }
             .onReceive(CoreBridge.shared.homeProfilePublished) { _ in refreshInventory() }
+            .onReceive(CoreBridge.shared.$installedSearchRevision.dropFirst()) { _ in refreshInventory() }
             .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)
                 .receive(on: DispatchQueue.main)) { _ in refreshInventory() }
             .onValueChange(of: store.revision) { _ in refreshInventory() }
@@ -180,7 +194,7 @@ private struct HomeCatalogueEditor: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Remove local folders, pins, order and visibility choices. Installed add-ons, imported collections and account preferences stay unchanged.")
+            Text("Remove local folders, genre filters, pins, order and visibility choices. Installed add-ons, imported collections and account preferences stay unchanged.")
         }
         .confirmationDialog("Remove folder?", isPresented: Binding(
             get: { removal != nil }, set: { if !$0 { removal = nil } }
@@ -376,6 +390,20 @@ private struct HomeCatalogueEditor: View {
             Text("No browse catalogues are available. Check Add-ons or Customize catalogs.")
                 .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
         }
+        let missing = inventory.missing
+        if !missing.isEmpty {
+            Text("Some genre filters belong to catalogues that are no longer installed.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            Button("Clear filters for missing catalogues") {
+                let fresh = HomeCatalogueInventory(core: .shared)
+                guard missing == fresh.missing else {
+                    refreshInventory()
+                    return
+                }
+                update { layout in for id in missing { layout.setGenre(nil, for: id) } }
+            }
+            .buttonStyle(ChipButtonStyle())
+        }
         Button {
             renaming = nil
             name = ""
@@ -425,6 +453,26 @@ private struct HomeCatalogueEditor: View {
                 Text("\(item.addon) · Installed instance \(item.instance)")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 controls(id: id, siblings: siblings, title: item.title)
+                if inventory.filterable.contains(id) || layout.genres[id] != nil {
+                    let selected = layout.genres[id]?.value
+                    let unavailable = inventory.unavailable.contains(id)
+                    NavigationLink {
+                        HomeGenrePicker(row: id, title: item.title, owner: owner, revision: store.revision)
+                            #if os(macOS)
+                            .macBackAffordance()
+                            #endif
+                    } label: {
+                        if unavailable {
+                            Label("Genre unavailable", systemImage: "exclamationmark.triangle")
+                        } else if let selected {
+                            Label("Genre · \(selected)", systemImage: "line.3.horizontal.decrease.circle.fill")
+                        } else {
+                            Label("Choose genre", systemImage: "line.3.horizontal.decrease.circle")
+                        }
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: selected != nil))
+                    .accessibilityHint("Filter \(item.title) on Home")
+                }
                 if !layout.folders.isEmpty {
                     Button { choosingFolder = choosingFolder == id ? nil : id } label: {
                         Label("Move to folder", systemImage: "folder")
@@ -508,5 +556,97 @@ private struct HomeCatalogueEditor: View {
 
     private func save(_ next: HomeCatalogueLayout) {
         message = store.save(next, for: owner) ? nil : String(localized: "Could not save this layout. Reopen Home layout and try again.")
+    }
+}
+
+private struct HomeGenrePicker: View {
+    let row: String
+    let title: String
+    let owner: HomeCatalogueStore.Owner
+    let revision: UUID
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var store = HomeCatalogueStore.shared
+    @ObservedObject private var profiles = ProfileStore.shared
+    @State private var source: HomeGenreCatalogues.Entry?
+    @State private var text = ""
+    @State private var generation: UUID?
+    @State private var error: String?
+
+    var body: some View {
+        ScrollView {
+            if store.owner == owner, revision == store.revision {
+                let selected = store.layout.genres[row]
+                LazyVStack(alignment: .leading, spacing: Theme.Space.md) {
+                    Text(title).screenTitleStyle()
+                    Text("Choose a genre for this catalogue on Home.").font(Theme.Typography.body)
+                    if let selected, source?.url(for: selected) == nil {
+                        Text("This genre filter is unavailable. Check the add-on or clear the filter.")
+                            .foregroundStyle(Theme.Palette.warn)
+                    }
+                    if let error { Text(error).foregroundStyle(Theme.Palette.warn) }
+                    Button("Clear genre") { apply(nil) }
+                        .buttonStyle(ChipButtonStyle()).disabled(selected == nil)
+                    if let source {
+                        if let options = source.options {
+                            ForEach(options.indices, id: \.self) { index in
+                                let value = options[index]
+                                let chosen = selected?.value.utf8.elementsEqual(value.utf8) == true
+                                Button { apply(value) } label: {
+                                    Label(value, systemImage: chosen ? "checkmark.circle.fill" : "circle")
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .buttonStyle(RowFocusStyle())
+                                .accessibilityLabel(Text(value))
+                                .accessibilityAddTraits(chosen ? .isSelected : [])
+                            }
+                        } else {
+                            TextField("Genre", text: $text).autocorrectionDisabled(true)
+                                .privacySensitive().onSubmit { apply(text) }
+                            Button("Apply genre") { apply(text) }
+                                .buttonStyle(ChipButtonStyle(selected: true)).disabled(text.isEmpty)
+                        }
+                    } else if selected == nil {
+                        Text("Genre unavailable")
+                    }
+                    Button("Cancel") { dismiss() }.buttonStyle(ChipButtonStyle())
+                }
+                .padding(Theme.Space.screenInset)
+                .frame(maxWidth: 900, alignment: .leading)
+            }
+        }
+        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .onAppear {
+            guard store.owner == owner, store.revision == revision, let profile = profiles.active else { dismiss(); return }
+            generation = CoreBridge.shared.nativeAddonOrderGeneration(for: profile)
+            source = currentSource()
+            if let filter = store.layout.genres[row], source?.url(for: filter) != nil { text = filter.value }
+        }
+        .onReceive(CoreBridge.shared.$addons.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if currentSource() == nil { source = nil; text = "" }
+        }
+    }
+
+    private func currentSource() -> HomeGenreCatalogues.Entry? {
+        guard store.owner == owner, store.revision == revision, let profile = profiles.active,
+              let generation, CoreBridge.shared.nativeAddonOrderGeneration(for: profile) == generation,
+              !CatalogPrefsStore.hidden().contains(where: { HomeCatalogueLayout.catalogue($0) == row }) else { return nil }
+        return HomeGenreCatalogues(installed: CoreBridge.shared.addonsForManagement,
+            disabled: ProfileStore.activeDisabledAddons(), only: [row]).entries[row]
+    }
+
+    private func apply(_ value: String?) {
+        guard store.owner == owner, store.revision == revision else { dismiss(); return }
+        var layout = store.layout
+        if let value {
+            guard let selection = currentSource()?.selection(value) else {
+                error = String(localized: "Choose a supported genre without links or private details.")
+                return
+            }
+            layout.setGenre(selection, for: row)
+        } else {
+            layout.setGenre(nil, for: row)
+        }
+        if store.save(layout, for: owner, retainingWindow: true) { dismiss() }
+        else { error = String(localized: "Could not save this layout. Reopen Home layout and try again.") }
     }
 }

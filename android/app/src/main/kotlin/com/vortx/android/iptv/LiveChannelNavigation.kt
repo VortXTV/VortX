@@ -87,7 +87,9 @@ private fun MetaItem.isStation() = (type == MediaType.TV || type == MediaType.CH
     continueWatchingUnavailableMessage == null
 
 /** Retain guide order. A shared identifier from two providers cannot safely identify a station. */
-internal fun liveNeighbours(rows: List<Catalog>, from: MetaItem): List<Pair<Boolean, MetaItem>> {
+internal fun liveNeighbours(
+    rows: List<Catalog>, from: MetaItem, visible: LiveStationBoard? = null,
+): List<Pair<Boolean, MetaItem>> {
     if (!from.isStation()) return emptyList()
     val stations = linkedMapOf<Pair<MediaType, String>, Pair<String, MetaItem>>()
     val ambiguous = mutableSetOf<Pair<MediaType, String>>()
@@ -107,7 +109,15 @@ internal fun liveNeighbours(rows: List<Catalog>, from: MetaItem): List<Pair<Bool
             if (first != null && first.first != provider) ambiguous.add(key)
         }
     }
-    val keys = stations.keys.toList()
+    // Keep ambiguity checks against the original publication even when one alias is hidden.
+    val keys = visible?.channels?.mapNotNull { channel ->
+        val item = visible.byKey[channel.key]?.item ?: return@mapNotNull null
+        val key = item.type to item.id
+        val provider = stations[key]?.first ?: return@mapNotNull null
+        if (provider != channel.addonBase || !channel.legacyAllowed) ambiguous.add(key)
+        stations[key] = provider to item
+        key
+    } ?: stations.keys.toList()
     val key = from.type to from.id
     val index = keys.indexOf(key)
     if (index < 0 || key in ambiguous) return emptyList()

@@ -13,6 +13,8 @@ internal data class HomeLayout(
     val pinned: Set<String> = emptySet(),
     val hidden: Set<String> = emptySet(),
     val watch: HomeWatchOptions = HomeWatchOptions(),
+    /** Row -> digest of its exact installation, manifest and selected option. Never persist manifest text. */
+    val genres: Map<String, String> = emptyMap(),
 ) {
     data class Folder(val id: String, val name: String, val members: List<String>)
     data class Section<T>(val id: String, val folder: Folder?, val rows: List<T>)
@@ -41,6 +43,9 @@ internal data class HomeLayout(
         }
         return result.sortedWith(compareByDescending<Section<T>> { it.id in pinned }.thenBy { ranks[it.id] ?: Int.MAX_VALUE })
     }
+
+    fun selectGenre(row: String, option: String?): HomeLayout =
+        copy(genres = if (option == null) genres - row else genres + (row to option)).validatedOr(this)
 
     fun toggleHidden(id: String) = copy(hidden = hidden.toggled(id)).validatedOr(this)
     fun togglePin(id: String) = copy(pinned = pinned.toggled(id)).validatedOr(this)
@@ -104,7 +109,7 @@ internal data class HomeLayout(
     }
 
     /** Keep unrelated local choices. Imported members move as a unit in the original collection order. */
-    fun importFolders(incoming: List<Folder>, pins: Set<String>): HomeLayout? {
+    fun importFolders(incoming: List<Folder>, pins: Set<String>, filters: Map<String, String> = emptyMap()): HomeLayout? {
         if (incoming.isEmpty()) return this
         val ids = incoming.mapTo(linkedSetOf()) { it.id }
         val moved = incoming.flatMapTo(hashSetOf()) { it.members }
@@ -112,7 +117,7 @@ internal data class HomeLayout(
             folder.copy(members = folder.members.filterNot(moved::contains)).takeIf { it.members.isNotEmpty() }
         }
         return copy(folders = incoming + others, order = ids.toList() + order.filterNot(ids::contains),
-            pinned = (pinned - ids) + pins).cleaned().takeIf { it.valid() }
+            pinned = (pinned - ids) + pins, genres = (genres - moved) + filters.filterKeys { it in moved }).cleaned().takeIf { it.valid() }
     }
 
     private fun cleaned(): HomeLayout {
@@ -124,6 +129,7 @@ internal data class HomeLayout(
 
     private fun valid(): Boolean {
         if (folders.size > MAX_FOLDERS || listOf(order.size, hidden.size, pinned.size).any { it > MAX_KEYS }) return false
+        if (genres.size > MAX_GENRES || genres.any { !rowId.matches(it.key) || !genreId.matches(it.value) }) return false
         val ids = hashSetOf<String>()
         val members = hashSetOf<String>()
         for (folder in folders) {
@@ -144,15 +150,18 @@ internal data class HomeLayout(
         }
         return JSONObject().put("version", 1).put("folders", groups).put("order", JSONArray(order))
             .put("pinned", JSONArray(pinned.toList())).put("hidden", JSONArray(hidden.toList()))
-            .apply { if (watch != HomeWatchOptions()) put("watch", watch.encode()) }.toString()
+            .apply { if (watch != HomeWatchOptions()) put("watch", watch.encode()) }
+            .apply { if (genres.isNotEmpty()) put("genres", JSONObject(genres)) }.toString()
     }
 
     companion object {
         const val MAX_ROWS = 4096
         const val MAX_FOLDERS = 100
+        const val MAX_GENRES = 512
+        private val genreId = Regex("g:[a-f0-9]{64}")
         const val NAME_LIMIT = 60
         private const val MAX_KEYS = MAX_ROWS + MAX_FOLDERS
-        private const val MAX_CHARS = 1_300_000
+        const val MAX_CHARS = 1_300_000
         private val rowId = Regex("r:[a-f0-9]{64}")
         private val folderId = Regex("f:[a-f0-9]{64}")
         private val secret = Regex("://|(?:^|[?&\\s])(token|key|api[_-]?key|auth|password)=|/manifest\\.json", RegexOption.IGNORE_CASE)
@@ -166,6 +175,7 @@ internal data class HomeLayout(
             validLabel(value) && !unsafeName.containsMatchIn(value)
         private fun hash(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).toHexString()
         fun rowKey(key: String) = "r:" + hash(key)
+        fun genreKey(row: String, manifest: String, value: String) = "g:" + hash("$row:${manifest.length}:$manifest:$value")
         fun folderKey(seed: String) = "f:" + hash(seed)
         fun ownerKey(account: String, profile: String) = hash("layout:${account.length}:$account:$profile")
         val bingeCat = folderKey("bingecat")
@@ -193,12 +203,16 @@ internal data class HomeLayout(
                 }
                 val folders = value.getJSONArray("folders")
                 require(folders.length() <= MAX_FOLDERS)
+                val genres = if (!value.has("genres")) emptyMap() else value.getJSONObject("genres").let { saved ->
+                    require(saved.length() <= MAX_GENRES)
+                    saved.keys().asSequence().associateWith { saved.get(it) as String }
+                }
                 HomeLayout(List(folders.length()) { index ->
                     val item = folders.getJSONObject(index)
                     Folder(item.get("id") as String, item.get("name") as String, item.getJSONArray("rows").strings())
                 }, value.getJSONArray("order").strings(), value.getJSONArray("pinned").strings().toSet(),
                     value.getJSONArray("hidden").strings().toSet(),
-                    HomeWatchOptions.decode(value.optJSONObject("watch"))).validatedOr(HomeLayout())
+                    HomeWatchOptions.decode(value.optJSONObject("watch")), genres).validatedOr(HomeLayout())
             } catch (_: Exception) { HomeLayout() }
         }
     }
@@ -243,7 +257,7 @@ internal class HomeLayoutStore(
         val raw = if (layout == HomeLayout()) null else layout.encode()
         return {
             synchronized(this) {
-                if (expectedRevision != changes.value || !isCurrent(owner)) false
+                if ((raw?.length ?: 0) > HomeLayout.MAX_CHARS || expectedRevision != changes.value || !isCurrent(owner)) false
                 else {
                     persist(owner.key, raw)
                     cached = owner to layout

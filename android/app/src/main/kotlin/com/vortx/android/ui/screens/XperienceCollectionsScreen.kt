@@ -371,6 +371,11 @@ private fun XperiencePasteDialog(tv: Boolean, onDismiss: () -> Unit, onSubmit: (
 private fun XperiencePreview(viewModel: XperienceCollectionsViewModel, original: Preview, tv: Boolean, enabled: Boolean, modifier: Modifier,
     onReplaceFile: () -> Unit, onReplacePaste: () -> Unit) {
     // Binding refresh keeps the same document/handle. A newly imported replacement gets its own draft.
+    val genres = remember(original.document) {
+        original.document.collections.flatMap { it.folders }.flatMap { it.sources }.associate {
+            it.semanticDigest to it.genre?.takeIf(com.vortx.android.home.HomeCatalogueSource::validGenre)
+        }
+    }
     var labelDraft by rememberSaveable(original.document, original.replacing) { mutableStateOf(original.label) }
     LazyColumn(modifier.focusRestorer().focusGroup(), verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(vertical = 16.dp)) {
         item {
@@ -387,6 +392,7 @@ private fun XperiencePreview(viewModel: XperienceCollectionsViewModel, original:
         items(original.bindings, key = { it.key }) { row ->
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(stringResource(R.string.xperience_source_number, row.ordinal), style = VortXTheme.type.body)
+                genres[row.key]?.let { XperienceMessage(stringResource(R.string.home_layout_genre_value, it)) }
                 XperienceMessage(sourceLabel(row.status))
                 XperienceAction(stringResource(R.string.xperience_leave_unavailable), tv, enabled) { viewModel.chooseBinding(original, row.key, null) }
                 var choosing by remember(original, row.key) { mutableStateOf(false) }
@@ -453,7 +459,7 @@ private fun XperienceBrowser(viewModel: XperienceCollectionsViewModel, original:
                         original.layoutResult?.let { result ->
                             XperienceMessage(when {
                                 result.full -> stringResource(R.string.home_layout_limit)
-                                result.added == 0 -> stringResource(R.string.home_layout_unmatched)
+                                result.added == 0 -> stringResource(R.string.home_layout_unmatched, result.skipped)
                                 else -> stringResource(R.string.home_layout_imported, result.added, result.skipped)
                             })
                         }
@@ -492,8 +498,10 @@ private fun XperienceBrowser(viewModel: XperienceCollectionsViewModel, original:
             }
             XperienceCollectionsViewModel.Page.SOURCES -> {
                 if (folder?.sources.isNullOrEmpty()) item { XperienceMessage(stringResource(R.string.xperience_empty_sources)) }
-                itemsIndexed(folder?.sources.orEmpty()) { index, _ ->
-                    XperienceAction(stringResource(R.string.xperience_source_number, index + 1), tv) { viewModel.openSource(original, index) }
+                itemsIndexed(folder?.sources.orEmpty()) { index, source ->
+                    val genre = source.genre?.takeIf(com.vortx.android.home.HomeCatalogueSource::validGenre)
+                    XperienceAction(stringResource(R.string.xperience_source_number, index + 1), tv,
+                        detail = genre?.let { stringResource(R.string.home_layout_genre_value, it) }) { viewModel.openSource(original, index) }
                 }
             }
             XperienceCollectionsViewModel.Page.CATALOG -> {

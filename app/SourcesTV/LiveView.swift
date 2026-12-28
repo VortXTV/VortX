@@ -33,17 +33,25 @@ struct LiveView: View {
                 BrowseHeroBackdrop(model: focusModel, detailsBottom: 520)
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
-                        if !core.liveBoardRows.isEmpty {
-                            let board = LiveStationBoard(core.liveBoardRows)
+                        if !core.liveBoardRows.isEmpty, let board = LiveStationAccess().catalogue?.visible {
                             LiveReminderBanner(canWatch: { board.byKey[$0] != nil }, onWatch: watch)
                                 .padding(.horizontal, Theme.Space.screenEdge)
                             chips(board)
+                            if board.channels.isEmpty {
+                                Text("All channels are hidden. Use Manage channels to show them again.")
+                                    .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+                                    .padding(.horizontal, Theme.Space.screenEdge)
+                            }
                             ForEach(memoryRows(board)) { row in
                                 CoreChannelRowView(row: row, focusModel: focusModel, onOpen: open)
                             }
                             ForEach(board.rows) { row in
                                 CoreChannelRowView(row: row, focusModel: focusModel, onOpen: open)
                             }
+                        } else if !core.liveBoardRows.isEmpty {
+                            Text("The channel list has changed. Open Live TV to choose a channel.")
+                                .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+                                .padding(.horizontal, Theme.Space.screenEdge)
                         } else if account.isSignedIn || vortxSync.isSignedIn {
                             emptyState
                         } else {
@@ -70,6 +78,7 @@ struct LiveView: View {
         // outside the default window) hydrate here; re-run when add-ons finish loading async.
         .onAppear { core.ensureLiveCatalogsLoaded(); seed() }
         .onChange(of: core.liveBoardRows.first?.id) { seed() }
+        .onChange(of: live.layoutRevision) { focusModel.resetFocus(); seed() }
         .onChange(of: core.addons.count) { core.ensureLiveCatalogsLoaded() }
     }
 
@@ -80,6 +89,8 @@ struct LiveView: View {
                 Label("TV guide", systemImage: "calendar")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
+            .disabled(board.channels.isEmpty)
+            LiveChannelManagementButton()
             // Keep the selected value stable when playback reorders the rail.
             if let key = live.previousKey, let previous = board.byKey[key] {
                 let open = self.open
@@ -94,7 +105,7 @@ struct LiveView: View {
     }
 
     private var channelsByKey: [String: LiveStationBoard.Listing] {
-        LiveStationBoard(core.liveBoardRows).byKey
+        LiveStationAccess().catalogue?.visible.byKey ?? [:]
     }
 
     private func memoryRows(_ board: LiveStationBoard) -> [LiveStationBoard.Rail] {
@@ -127,7 +138,7 @@ struct LiveView: View {
 
     /// First render shows the first channel's art, so the hero is never an empty canvas.
     private func seed() {
-        focusModel.seedIfEmpty(core.liveBoardRows.first?.items.first?.focusedHero)
+        focusModel.seedIfEmpty(LiveStationAccess().catalogue?.visible.rows.first?.items.first?.meta.focusedHero)
     }
 
     /// When no installed add-on exposes a live catalog, point the user at Add-ons rather than a blank page.
@@ -155,10 +166,11 @@ struct CoreChannelRowView: View {
             RailHeader(title: row.title)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
+                    let access = LiveStationAccess()
                     ForEach(row.items) { item in
                         ChannelTile(meta: item.meta, channel: item.channel, onOpen: { onOpen(item) },
                                     onFocus: focusModel.map { model in
-                                        { model.focus(item.meta.focusedHero) }
+                                        { if access.accepts(item.channel) { model.focus(item.meta.focusedHero) } }
                                     })
                     }
                 }

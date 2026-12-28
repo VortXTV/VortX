@@ -75,13 +75,16 @@ struct HomeCatalogueIndex: Sendable {
         if !order.isEmpty { active.sort { ranks.rank($0.key) < ranks.rank($1.key) } }
         let entries = Dictionary(uniqueKeysWithValues: active.map { ($0.id, $0) })
         let roots = layout.groups(active.map(\.id))
+        // The ordinary board has no genre extra. Its pending, empty and failed states
+        // are unrelated to the filtered row, including a result from before the edit.
+        let filtered = layout.genres
         var requested: [Int] = []
         var groups: [HomeCatalogueLayout.Group] = []
         var lastRoots = 0, lastChildren = 0, childCount = 0
         for (position, group) in roots.prefix(window.roots).enumerated() {
             if let slot = entries[group.id] {
-                if slot.pending { requested.append(slot.index) }
-                guard !slot.empty else { continue }
+                if slot.pending && filtered[group.id] == nil { requested.append(slot.index) }
+                guard !slot.empty || filtered[group.id] != nil else { continue }
                 groups.append(group)
             } else {
                 let opened = group.id == window.expanded
@@ -90,8 +93,8 @@ struct HomeCatalogueIndex: Sendable {
                 var children: [String] = []
                 for (childPosition, id) in group.children.prefix(limit).enumerated() {
                     guard let slot = entries[id] else { continue }
-                    if opened && slot.pending { requested.append(slot.index) }
-                    guard !slot.empty else { continue }
+                    if opened && slot.pending && filtered[id] == nil { requested.append(slot.index) }
+                    guard !slot.empty || filtered[id] != nil else { continue }
                     children.append(id)
                     if opened && childPosition >= limit - HomeCatalogueWindow.batch { lastChildren += 1 }
                 }

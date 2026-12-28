@@ -29,7 +29,7 @@ export function dashboardShell(): string {
       <div id="catalog-preview"></div>
     </section>
     <div id="xperience-export-panel" hidden>
-      <p>Share this JSON only with people you trust. It includes your folder names and public catalogue IDs.</p>
+      <p>Share this JSON only with people you trust. It includes your folder names, public catalogue IDs and selected genres.</p>
       <textarea class="search-input" id="xperience-output" rows="4" readonly aria-label="Exported Xperience folders"></textarea>
       <a class="board-unhide" id="xperience-download" download="VortX-folders.json">Download JSON</a>
     </div>
@@ -135,12 +135,13 @@ interface Entry {
   source: string;
   group?: number;
   folder?: boolean;
+  genre?: { expanded: boolean; options?: string[]; selected?: string };
   first: boolean;
   last: boolean;
 }
 
 export function layoutEntry(saved: HomeLayout, entry: Entry, choosing: boolean): string {
-  const { key, name, number, source, folder, group } = entry;
+  const { key, name, number, source, folder, group, genre } = entry;
   const pinned = saved.pinned.includes(key), hidden = saved.hidden.includes(key);
   const folderHidden = group !== undefined && saved.hidden.includes(saved.folders[group].id);
   const prefix = folder ? "folder" : "catalog";
@@ -153,6 +154,7 @@ export function layoutEntry(saved: HomeLayout, entry: Entry, choosing: boolean):
       <div class="layout-caption"><h3 id="${id("label")}">${escapeHtml(name)}</h3>
       <p>${escapeHtml(source)}${hidden ? " · Hidden" : folderHidden ? " · Folder hidden" : ""}${pinned ? " · Pinned" : ""}</p></div>
       <div class="layout-line layout-actions">
+        ${genre ? button("genre", "Genre", `aria-label="Genre for ${escapeHtml(name)}" aria-expanded="${genre.expanded}"`) : ""}
         ${button("pin", pinned ? "Unpin" : "Pin", `aria-pressed="${pinned}"`)}
         ${button("up", "Move up", entry.first ? "disabled" : "")}
         ${button("down", "Move down", entry.last ? "disabled" : "")}
@@ -161,6 +163,15 @@ export function layoutEntry(saved: HomeLayout, entry: Entry, choosing: boolean):
           button("folder", group === undefined ? "Move to folder" : "Change folder", `aria-expanded="${choosing}"`)}
       </div>
     </div>
+    ${genre?.expanded ? `<div class="layout-line layout-genres" role="group" aria-label="Choose a genre for ${escapeHtml(name)}">
+      ${genre.options ? genre.options.map((option, i) =>
+        `<button type="button" class="board-unhide" id="${id("pick")}-${i}" data-genre-choice aria-pressed="${option === genre.selected}">${escapeHtml(option)}</button>`).join("") :
+        `<input class="search-input" id="${id("custom")}" maxlength="60" autocomplete="off" spellcheck="false"
+          aria-label="Genre for ${escapeHtml(name)}" placeholder="Genre name" value="${escapeHtml(genre.selected ?? "")}">
+        ${button("applygenre", "Apply genre")}`}
+      ${saved.genres?.[key] ? button("clear", "Clear genre") : ""}
+      ${button("cancelgenre", "Cancel", "data-genre-cancel")}
+    </div>` : ""}
     ${choosing ? `<div class="layout-line layout-destinations" role="group" aria-label="Choose a destination">
       ${group !== undefined ? button("out", "Move to Home") : ""}
       ${saved.folders.map((target, i) => i === group ? "" :

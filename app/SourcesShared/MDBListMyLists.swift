@@ -225,8 +225,9 @@ final class MDBListMyListsModel: ObservableObject {
         generation += 1
         let ticket = generation
         loadingRows = []
+        let client = AddonClient.forTitleSearch()
         work = Task { @MainActor [weak self] in
-            await self?.run(ticket: ticket, fetchLists: fetchLists, rowMode: rowMode)
+            await self?.run(ticket: ticket, fetchLists: fetchLists, rowMode: rowMode, client: client)
         }
     }
 
@@ -235,7 +236,7 @@ final class MDBListMyListsModel: ObservableObject {
             && keyFingerprint == Self.currentFingerprint()
     }
 
-    private func run(ticket: Int, fetchLists: Bool, rowMode: RowMode) async {
+    private func run(ticket: Int, fetchLists: Bool, rowMode: RowMode, client: AddonClient) async {
         guard ticket == generation, !Task.isCancelled, boundViewer != nil, boundViewer == Self.currentViewer() else { return }
         let key: String
         switch MDBListUserLists.usableKey(ApiKeys.mdblistKey()) {
@@ -306,7 +307,7 @@ final class MDBListMyListsModel: ObservableObject {
             case .success(let read):
                 quota = read.quota ?? quota
                 if isShown(id), read.partialFailure == nil || rows[id] == nil {
-                    let items = await ListImport.resolve(read.entries.map(Self.rawEntry))
+                    let items = await ListImport.resolve(read.entries.map(Self.rawEntry), client: client)
                     guard isCurrent(ticket) else { return }
                     if isShown(id) {
                         rows[id] = items.isEmpty ? nil : Self.catalog(for: list, items: items)

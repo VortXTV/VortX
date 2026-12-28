@@ -736,9 +736,10 @@ struct HomeView: View {
                 upcomingMoviesSection
             }
         case .addonCatalogs:
-            HomeCatalogueRows(presentation: cataloguePresentation) { row in
+            HomeCatalogueRows(presentation: cataloguePresentation, isActive: isActive) { row in
                 boardSection(row, watchHistory: watchHistory)
             }
+            .environment(\.homeGenreHistory, watchHistory)
         case .editorialCollections:
             // No editorial rails on tvOS (iOS-only); never in tvDefaultOrder, so this never renders.
             EmptyView()

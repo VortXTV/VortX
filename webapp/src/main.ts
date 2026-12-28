@@ -8,7 +8,7 @@ import type { Addon } from "./lib/types";
 import { loadInstalledAddons } from "./lib/store";
 import { actionOf, el } from "./lib/dom";
 import { clearProgress, removeFromLibrary, hideRail, clearHiddenRails, hiddenRailCount, setAccountWatchlist, nativeWatchlistItems } from "./lib/store";
-import { adoptWatchPath, navigate, onRouteChange, parseRoute, type Route } from "./lib/router";
+import { adoptWatchPath, navigate, onRouteChange, parseRoute, replaceRoute, type Route } from "./lib/router";
 import { editingKey } from "./lib/playerSeek";
 import { close as closePlayer, isPlayerOpen } from "./lib/player";
 import { isDesktop, primeTorrentServer, torrentsAvailable } from "./lib/desktop";
@@ -26,7 +26,7 @@ import {
 } from "./views/discover";
 import { bindSearchForm, disposeSearch, loadMoreSearch, loadSearch, renderSearchShell } from "./views/search";
 import { renderAddons, wireAddons } from "./views/addons";
-import { renderLibrary } from "./views/library";
+import { disposeLibrary, renderLibrary } from "./views/library";
 import { liveChannelLookup, loadLive, observeLiveStorage, renderLive } from "./views/live";
 import { closeDetail, handleDetailClick, openDetail, refreshDesktopSources } from "./views/detail";
 import { disposeSettingsHistory, handleSettingsClick, renderSettings } from "./views/settings";
@@ -148,6 +148,7 @@ async function renderRoute(route: Route): Promise<void> {
   // Detail can cover still-mounted lists. Free their readers before starting the next route.
   disposeSearch();
   disposeDiscover();
+  disposeLibrary();
 
   switch (route.name) {
     case "home": {
@@ -210,6 +211,7 @@ async function renderRoute(route: Route): Promise<void> {
 /** Reload the installed add-ons (after an install/remove) and re-render the current route. */
 async function reloadAddonsAndRender(preservePlayback = false, checked?: Addon): Promise<void> {
   const generation = ++addonReloadGeneration;
+  disposeSearch(true);
   const loaded = await loadInstalledAddons(checked);
   if (generation !== addonReloadGeneration) return;
   addons = loaded;
@@ -218,6 +220,12 @@ async function reloadAddonsAndRender(preservePlayback = false, checked?: Addon):
   const route = parseRoute();
   // An account pull can finish while Login owns a pending adoption/recovery surface.
   if (preservePlayback && (route.name === "login" || route.name === "approve")) return;
+  // A refresh can replace the viewer or the eligible add-ons. Never replay an earlier query to them.
+  if (route.name === "search" && route.query) {
+    const blank = { ...route, query: "" };
+    replaceRoute(blank);
+    return renderRoute(blank);
+  }
   await renderRoute(route);
 }
 

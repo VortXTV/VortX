@@ -164,6 +164,10 @@ enum SettingsBackup {
         // Local folder names and source choices belong to one viewer on this installation.
         "vortx.local.homeLayout.v1.",
         "vortx.streams.focusLookup.v1.",
+        // Local viewer choices and recents. Legacy search keys carry no account identity.
+        "vortx.local.addonSearch.v1.",
+        "vortx.local.searchRecents.v1.",
+        "stremiox.searchHistory.",
         // Never move an install identity, legacy unclaimed collection or private
         // account partition through generic settings. Only verified account
         // settlement may restore a server grant.
@@ -412,9 +416,9 @@ enum SettingsBackup {
     ///  - A key ABSENT locally is resolved by the applied-blob BASELINE (`appliedBaseline`), the set of syncable
     ///    keys the LAST account document this device applied actually wrote. The claim that used to sit here, that
     ///    "the app has no delete-a-setting path so absence can only mean not-yet-learned", was FALSE, and it is
-    ///    false on at least five syncable keys: the language override and the Discover region + filter overrides
-    ///    (each cleared with `removeObject` when the user picks "System" / clears the override), per-profile search
-    ///    history (`clear`), and the per-profile track/subtitle keys (a `resetUnset` sweep on a profile switch).
+    ///    false for the language override and the Discover region + filter overrides (each cleared with
+    ///    `removeObject` when the user picks "System" / clears the override), and the per-profile track/subtitle
+    ///    keys (a `resetUnset` sweep on a profile switch). Search history now stays on the device.
     ///    Without the baseline, clearing one of those on a RESTORED device left the key absent locally but still
     ///    present in the account, so the very next pull wrote it back and re-pinned it (the resurrection bug). The
     ///    baseline splits the two meanings of "absent":

@@ -43,6 +43,7 @@ import com.vortx.android.R
 import com.vortx.android.VortXApplication
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.iptv.LiveStationBoard
+import com.vortx.android.model.Catalog
 import com.vortx.android.iptv.key
 import com.vortx.android.iptv.legacyKey
 import com.vortx.android.iptv.LiveChannelVisit
@@ -66,7 +67,10 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.theme.VortXTheme
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 
 // Live TV controls shared by the phone and Android TV list and guide screens: the profile's Live TV memory as
 // Compose state, the typed channel number, the reminder banner's body, and the channel menu with the same choices
@@ -74,6 +78,26 @@ import kotlinx.coroutines.delay
 
 /** A control captured before the Live board was replaced must not act on its replacement. */
 internal val LocalLiveBoardCurrent = compositionLocalOf<() -> Boolean> { { false } }
+
+internal val LocalLiveStationBoard = compositionLocalOf<LiveStationBoard?> { null }
+
+/** Do not flash the unfiltered lineup or carry a previous viewer's projection through a refresh. */
+@Composable
+internal fun rememberLiveBoard(
+    catalogs: List<Catalog>, live: LiveTVPreferences, expected: LiveTVPreferences.State,
+    publisher: ContinueWatchingOwner, current: () -> Boolean,
+): LiveStationBoard? {
+    val result = remember(catalogs, live, publisher, expected.binding, expected.layoutRevision) {
+        mutableStateOf<LiveStationBoard?>(null)
+    }
+    LaunchedEffect(result) {
+        val board = withContext(Dispatchers.Default) {
+            live.stationBoard(catalogs, expected, publisher) { isActive && current() }
+        }
+        if (current() && live.layoutCurrent(expected, publisher)) result.value = board
+    }
+    return result.value
+}
 
 /** The app's Live TV memory, which follows the active profile. */
 @Composable
@@ -105,17 +129,23 @@ internal fun playerChannelSteps(
     val board by visit.vm.state.collectAsStateWithLifecycle()
     if (board !== visit.board) return null
     val live = rememberLiveTVPreferences()
-    val original = remember(visit) { live.state.value }
+    val memory by live.state.collectAsStateWithLifecycle()
+    val original = remember(visit) { memory }
+    if (memory.binding !== original.binding || memory.layoutRevision != original.layoutRevision) return null
     val profile = profiles.active ?: return null
     val access = profiles.preparedPlaybackAccess ?: return null
     fun eligible() = profiles.preparedPlaybackAccess === access && !profile.isKids && profiles.active == profile &&
-        profile.id == visit.owner.profileId && original.profileId == profile.id && live.isCurrent(original, visit.owner) &&
+        profile.id == visit.owner.profileId && original.profileId == profile.id && live.layoutCurrent(original, visit.owner) &&
         onRoute(visit.generation)
     if (!eligible()) return null
-    val neighbours = remember(visit) { liveNeighbours(visit.board.data, visit.item) }
-    val stations = remember(visit) { LiveStationBoard(visit.board.data) }
-    val steps = neighbours.mapNotNull { (forward, item) ->
-        if (stations.byKey.values.none { it.item === item }) return@mapNotNull null
+    val stations = rememberLiveBoard(visit.board.data, live, original, visit.owner, visit.current) ?: return null
+    if (visit.station.channel.key !in stations.byKey) return null
+    var neighbours by remember(visit, stations) { mutableStateOf(emptyList<Pair<Boolean, MetaItem>>()) }
+    LaunchedEffect(visit, stations) {
+        val steps = withContext(Dispatchers.Default) { liveNeighbours(visit.board.data, visit.item, stations) }
+        if (eligible() && visit.current()) neighbours = steps
+    }
+    val steps = neighbours.map { (forward, item) ->
         LivePlayerChannel(forward, item.name, visit.item) { exit ->
             if (eligible() && ownsMount() && visit.vm.admitsChannel(visit, item) && eligible() && ownsMount()) {
                 exit()
@@ -185,9 +215,16 @@ class LiveNumberInput internal constructor(private val numbers: LiveChannelNumbe
 internal fun rememberLiveNumbers(
     channels: List<LiveGuideChannel>, live: LiveTVPreferences, state: LiveTVPreferences.State, current: () -> Boolean,
 ): LiveChannelNumbers.Lineup {
-    val result = remember(live, state.binding, channels) { mutableStateOf(LiveChannelNumbers.Lineup()) }
+    val board = LocalLiveStationBoard.current
+    val result = remember(live, state.binding, channels, board) { mutableStateOf(LiveChannelNumbers.Lineup()) }
     LaunchedEffect(result) {
-        if (current() && live.isCurrent(state)) result.value = live.numbering(state, channels)
+        if (current() && live.isCurrent(state)) {
+            val numbers = withContext(Dispatchers.Default) {
+                val all = live.numbering(state, board?.allChannels ?: channels) { isActive && current() }
+                board?.visibleNumbers(all) ?: all
+            }
+            if (current() && live.isCurrent(state)) result.value = numbers
+        }
     }
     return result.value
 }
@@ -249,7 +286,8 @@ fun rememberDueReminder(live: LiveTVPreferences): Pair<LiveReminder, Long>? {
         }
     }
     if (!live.isCurrent(state)) return null
-    val reminder = LiveReminderPolicy.due(state.reminders, now).firstOrNull() ?: return null
+    val board = LocalLiveStationBoard.current
+    val reminder = LiveReminderPolicy.due(state.reminders, now).firstOrNull { board?.showsReminder(it) != false } ?: return null
     return reminder to now
 }
 
@@ -267,6 +305,8 @@ fun LiveReminderBanner(
     available: Boolean = true,
     actions: @Composable RowScope.() -> Unit,
 ) {
+    val board = LocalLiveStationBoard.current
+    val channelName = if (board == null) reminder.channelName else board.reminderChannelName(reminder) ?: return
     val colors = VortXTheme.colors
     val time = remember(reminder.startMs) { DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(reminder.startMs)) }
     Row(
@@ -282,7 +322,7 @@ fun LiveReminderBanner(
             Text(stringResource(if (reminder.startMs <= nowMs) R.string.live_on_now else R.string.live_starting_soon),
                 style = VortXTheme.type.label.copy(color = colors.accentBright, fontWeight = FontWeight.SemiBold))
             Text(reminder.title, style = VortXTheme.type.cardTitle.copy(color = colors.textPrimary), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(stringResource(R.string.live_reminder_channel_time, reminder.channelName, time),
+            Text(stringResource(R.string.live_reminder_channel_time, channelName, time),
                 style = VortXTheme.type.label.copy(color = colors.textSecondary), maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (!available) {
                 Text(stringResource(R.string.live_channel_unavailable),

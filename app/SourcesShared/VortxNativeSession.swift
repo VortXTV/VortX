@@ -1545,6 +1545,10 @@ actor VortxNativeSession {
         UInt64(exactly: seconds.rounded(.towardZero)) ?? 0
     }
 
+    struct CatalogAccess: Sendable {
+        var exclusions: [String: Set<String>] = [:]
+        var permitted: @Sendable () -> Bool = { true }
+    }
     enum CatalogScreen: String, Sendable { case board, discover, search }
     /// Installed by the real opener, never synthesized from a later account capture.
     /// Unconfigured synthetic/generic sessions keep nil and cannot select the typed owner.
@@ -3463,7 +3467,7 @@ actor VortxNativeSession {
     /// catalog; the shared ticket/epoch/lease still retire every leg at an owner or query boundary.
     func loadCatalogs(_ screen: CatalogScreen, catalogs: [(VortxResourceAddon, VortxResourceRequest)],
                       selection: VortxJSON, range: ClosedRange<Int>, previous: VortxJSON?,
-                      expectedProfileID: String,
+                      expectedProfileID: String, access: CatalogAccess = .init(),
                       onUpdate: @escaping @Sendable (VortxJSON) -> Void) async throws -> VortxJSON {
         guard catalogs.allSatisfy({ $0.1.resource == .catalog }) else { throw VortxNativeError.invalidResponse }
         let name = screen.rawValue
@@ -3506,7 +3510,7 @@ actor VortxNativeSession {
         }
         func publish() throws -> VortxJSON {
             try Task.checkCancellation()
-            guard current(name, ticket, capturedEpoch) else { throw VortxNativeError.superseded }
+            guard access.permitted(), current(name, ticket, capturedEpoch) else { throw VortxNativeError.superseded }
             let board: VortxJSON = .object(["selected": selection, "catalogs": .array(rows)])
             catalogPlans[name] = board; screens[name] = .ready(board); onUpdate(board)
             return board
@@ -3516,7 +3520,7 @@ actor VortxNativeSession {
             func schedule(_ offset: Int) {
                 let item = catalogs[pending[offset]], bridge = workers[offset]
                 group.addTask {
-                    do { return (offset, try await bridge.load(ownerID: profile, request: item.1, addons: [item.0])) }
+                    do { return (offset, try await bridge.load(ownerID: profile, request: item.1, addons: [item.0], permitted: access.permitted)) }
                     catch { return (offset, nil) }
                 }
             }
@@ -3524,7 +3528,7 @@ actor VortxNativeSession {
             for offset in 0..<scheduled { schedule(offset) }
             while let (offset, result) = try await group.next() {
                 try Task.checkCancellation()
-                guard current(name, ticket, capturedEpoch) else { throw VortxNativeError.superseded }
+                guard access.permitted(), current(name, ticket, capturedEpoch) else { throw VortxNativeError.superseded }
                 let index = pending[offset], item = catalogs[index]
                 let snapshot: VortxResourceSnapshot
                 if let result {
@@ -3539,26 +3543,28 @@ actor VortxNativeSession {
                 let accepted = VortxResourceSnapshot(ownerID: snapshot.ownerID, requestID: snapshot.requestID,
                     generation: snapshot.generation, request: snapshot.request, groups: [content], sourceURLs: snapshot.sourceURLs)
                 pages[name, default: []].append(accepted)
-                rows[index] = .array([try VortxResourceProjection.entry(content, request: item.1, registry: registry, generation: snapshot.requestID)])
+                rows[index] = .array([try VortxResourceProjection.entry(content, request: item.1, registry: registry,
+                    generation: snapshot.requestID, excluding: access.exclusions[item.0.id] ?? [])])
                 _ = try publish()
                 if scheduled < pending.count { schedule(scheduled); scheduled += 1 }
             }
             return .object(["selected": selection, "catalogs": .array(rows)])
         }
     }
-    func loadCatalog(_ screen: CatalogScreen, request: VortxResourceRequest, addons: [VortxResourceAddon], append: Bool = false) async throws -> VortxJSON {
+    func loadCatalog(_ screen: CatalogScreen, request: VortxResourceRequest, addons: [VortxResourceAddon],
+                     append: Bool = false, access: CatalogAccess = .init()) async throws -> VortxJSON {
         guard request.resource == .catalog else { throw VortxNativeError.invalidResponse }
         let name = screen.rawValue
         let (bridge, ticket, capturedEpoch, profile) = try begin(name)
         do {
             let result: VortxResourceSnapshot
             do {
-                let received = try await bridge.load(ownerID: profile, request: request, addons: addons)
-                guard current(name, ticket, capturedEpoch), bridge.accepts(received) else { throw VortxNativeError.superseded }
+                let received = try await bridge.load(ownerID: profile, request: request, addons: addons, permitted: access.permitted)
+                guard access.permitted(), current(name, ticket, capturedEpoch), bridge.accepts(received) else { throw VortxNativeError.superseded }
                 result = received
             } catch {
                 try Task.checkCancellation()
-                guard current(name, ticket, capturedEpoch) else { throw VortxNativeError.superseded }
+                guard access.permitted(), current(name, ticket, capturedEpoch) else { throw VortxNativeError.superseded }
                 if case VortxNativeError.superseded = error { throw error }
                 guard append else { throw error }
                 // A failed page settles only its requested catalog. Keep prior pages and peers;
@@ -3581,7 +3587,7 @@ actor VortxNativeSession {
                     guard previous.transportUrl == addon.transportUrl else { throw VortxNativeError.invalidResponse }
                 } else { registry.append(addon) }
             }
-            var projection = try VortxResourceProjection.board(pages: accepted, registry: registry)
+            var projection = try VortxResourceProjection.board(pages: accepted, registry: registry, exclusions: access.exclusions)
             if append, let plan = catalogPlans[name], var rows = plan["catalogs"]?.array {
                 // Pagination retains the full planned order and the selected query, even when a
                 // different catalog completed first or an unrequested row still has nil content.

@@ -251,7 +251,11 @@ function back(canExit = true): boolean {
     return true;
   }
   const edit = el("edit-catalogs");
-  if (edit?.getAttribute("aria-expanded") === "true") { edit.click(); return true; }
+  if (edit?.getAttribute("aria-expanded") === "true") {
+    const cancel = el("catalog-dashboard")?.querySelector<HTMLElement>("[data-genre-cancel]");
+    (cancel ?? edit).click();
+    return true;
+  }
   const folder = el("main")?.querySelector<HTMLElement>('[data-home-folder][aria-expanded="true"]');
   if (folder) { folder.click(); return true; }
   if (!canExit) return false;

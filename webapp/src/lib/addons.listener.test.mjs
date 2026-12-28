@@ -290,7 +290,7 @@ test("real Add-ons route reuses the reviewed response without fetching its manif
   const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
   const routes = main.slice(main.indexOf("async function renderRoute("), main.indexOf("/** Wire the search box:"));
   const none = () => {};
-  const deps = { disposeLogin: none, disposeApprove: none, disposeFeatured: none, disposeSearch: none, disposeDiscover: none, disposeSettingsHistory: none, isPlayerOpen: () => false,
+  const deps = { disposeLogin: none, disposeApprove: none, disposeFeatured: none, disposeSearch: none, disposeDiscover: none, disposeLibrary: none, disposeSettingsHistory: none, isPlayerOpen: () => false,
     markActiveNav: none, pageTitle: none, document: {}, setDetailVisible: none, mainHost: () => host,
     parseRoute: () => ({ name: "addons" }), renderAddons, wireAddons, loadInstalledAddons };
   const state = main.slice(main.indexOf("let addons: Addon[]"), main.indexOf("const APP_SHELL ="));

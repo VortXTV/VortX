@@ -1,16 +1,19 @@
 import { bindPosterOwner, capturePosterViewer } from "../lib/posterOwner";
 import {
   browserLibraryItems, continueWatching, hasNativeAccountProjection, nativeLibraryItems,
-  nativeWatchlistItems, profileLocalKey,
+  nativeWatchlistItems, profileLocalKey, type CWEntry,
 } from "../lib/store";
 import { continueWatchingIdentityKeys } from "../lib/continue-watching-dedupe";
 import type { MetaItem } from "../lib/types";
+import type { LibraryTiming } from "../lib/libraryTime";
+import { openHomeViewer } from "../lib/homeChoices";
+import { onSessionAuthority } from "../lib/vault";
 import { removableCard, posterCard } from "./board";
 import { mdblistSectionHtml, mountMdblistLists } from "./mdblistLists";
 
 const byName = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 
-function sortedTitles(items: MetaItem[], order: string): MetaItem[] {
+function sortedTitles(items: MetaItem[], order: string, progress?: CWEntry[]): MetaItem[] {
   if (order === "az" || order === "za") {
     const direction = order === "az" ? 1 : -1;
     return items.slice().sort((a, b) => direction * byName.compare(a.name, b.name));
@@ -20,7 +23,7 @@ function sortedTitles(items: MetaItem[], order: string): MetaItem[] {
   // Missing history doesn't imply completion. Keep undated progress ahead of unknown titles,
   // and retain the source order for ties, including different editions with the same title.
   const times = new Map<string, number>();
-  for (const row of continueWatching()) {
+  for (const row of progress ?? continueWatching()) {
     if (!Number.isFinite(row.position) || !Number.isFinite(row.duration) || row.position <= 0 || row.position >= row.duration) continue;
     const time = Number.isFinite(row.updatedAt) && row.updatedAt > 0 ? row.updatedAt : 0;
     for (const key of continueWatchingIdentityKeys({ id: row.id, type: row.type, aliases: [row.resumeId] })) {
@@ -41,8 +44,56 @@ interface LibraryList {
   card: (item: MetaItem) => string;
 }
 
+type Timing = { time: LibraryTiming; progress: CWEntry[] };
+const limits = [0, 30, 60, 120];
+let visit: { resume: (host: HTMLElement) => number; dispose: () => void } | undefined;
+
+export function disposeLibrary(): void {
+  visit?.dispose();
+  visit = undefined;
+}
+
+// Live edits can move a surviving title. If it vanished, focus a nearby poster
+// instead of handing a held remote OK to the next Remove button.
+function preserveFocus(host: HTMLElement) {
+  const active = document.activeElement;
+  if (!active || !host.contains(active)) return;
+  const choice = active.getAttribute("data-finish");
+  if (choice) return () => host.querySelector<HTMLElement>(`[data-finish="${choice}"]`)?.focus();
+  const section = active.closest(".rail-section");
+  if (!section?.querySelector(".library-count")) return;
+  const id = section.getAttribute("aria-labelledby");
+  const remove = active.matches(".card-remove");
+  const poster = remove ? active.closest(".card-wrap")?.querySelector(".poster") : active;
+  const index = poster ? [...section.querySelectorAll(".poster")].indexOf(poster) : -1;
+  const href = poster?.getAttribute("href");
+  return () => {
+    const row = host.querySelector(`[aria-labelledby="${id}"]`);
+    const cards = [...row?.querySelectorAll<HTMLElement>(".poster") ?? []];
+    const match = cards.find(card => card.getAttribute("href") === href);
+    const button = remove && match?.closest(".card-wrap")?.querySelector<HTMLElement>(".card-remove");
+    const fallback = cards[Math.min(index, cards.length - 1)] ?? row?.querySelector<HTMLSelectElement>("label:not([hidden]) select");
+    (button || match || fallback || host.querySelector<HTMLElement>('[data-finish="0"]'))?.focus();
+  };
+}
+
+function finishControls(): string {
+  return `<div class="library-finish" role="group" aria-label="Finish within">
+    <span>Finish within</span>
+    ${limits.map(value => `<button class="chip" type="button" data-finish="${value}" aria-pressed="${!value}">${value ? value + " min" : "Off"}</button>`).join("")}
+    <p hidden>Saved lists only. Replays use the full movie length. Series use the current unfinished episode. Unknown times stay visible.</p>
+  </div>`;
+}
+
 /** Library sort choices affect only the active profile's view on this device. */
 export function renderLibrary(host: HTMLElement): void {
+  // A watchlist edit can repaint the same visit. Navigation and viewer changes start at Off.
+  const previous = visit?.resume(host) ?? 0;
+  const restore = previous ? preserveFocus(host) : undefined;
+  disposeLibrary();
+  const lifetime = new AbortController();
+  const viewer = openHomeViewer();
+  let limit = 0;
   const native = hasNativeAccountProjection();
   const lists: LibraryList[] = [];
   if (native) {
@@ -59,11 +110,15 @@ export function renderLibrary(host: HTMLElement): void {
     card: item => removableCard(item, "lib", native ? "Remove browser save" : "Remove from Library"),
   });
 
+  const redraw: ((timing?: Timing, keepPlace?: boolean) => void)[] = [];
   const bind: (() => void)[] = [];
+  let hasTitles = false;
   const sections = lists.map(({ id, label, defaultLabel, read, card }) => {
     const items = read();
     const heading = `<h2 class="rail-title" id="${id}">${label}</h2>`;
-    if (!items.length) return native
+    if (items.length) hasTitles = true;
+    // An empty account list can receive titles while another list is being timed.
+    if (!items.length && (!native || !viewer)) return native
       ? `<section class="rail-section" aria-labelledby="${id}">${heading}<p>No titles in this profile.</p></section>`
       : `<div class="empty-state">
           <h2>Your Library is empty</h2>
@@ -79,31 +134,119 @@ export function renderLibrary(host: HTMLElement): void {
     if (!choices.has(order)) order = "default";
     const options = [...choices].map(([value, text]) =>
       `<option value="${value}"${value === order ? " selected" : ""}>${text}</option>`).join("");
-    const cards = (rows: MetaItem[], sort: string) => sortedTitles(rows, sort).map(card).join("");
-
     bind.push(() => {
       const section = host.querySelector?.<HTMLElement>(`[aria-labelledby="${id}"]`);
       const select = section?.querySelector("select"), rail = section?.querySelector<HTMLElement>(".rail");
-      if (!key || !select || !rail) return;
+      const status = section?.querySelector<HTMLElement>(".library-count");
+      const sort = select?.closest("label");
+      if (!key || !select || !rail || !status || !sort) return;
+      const available = () => {
+        if (lifetime.signal.aborted || !host.contains(select) || !select.isConnected) return false;
+        if (viewer && !viewer.current()) { retire(); return false; }
+        return key === profileLocalKey(base);
+      };
+      const draw = (timing?: Timing, keepPlace = false) => {
+        if (!available()) return;
+        const rows = sortedTitles(read(), order, timing?.progress);
+        if (!available()) return;
+        const lengths: string[] = [];
+        let unknown = 0;
+        const shown = timing ? rows.filter(item => {
+          const length = timing.time(item);
+          if (length && length.minutes > limit) return false;
+          if (!length) unknown++;
+          lengths.push(length?.label ?? "Time unknown");
+          return true;
+        }) : rows;
+        const scroll = keepPlace ? rail.scrollLeft : 0;
+        sort.hidden = !rows.length;
+        rail.hidden = !shown.length;
+        rail.innerHTML = shown.map(card).join("");
+        rail.scrollLeft = scroll;
+        if (timing) rail.querySelectorAll(".poster").forEach((poster, i) => {
+          const label = document.createElement("span");
+          label.className = "library-length";
+          label.textContent = lengths[i];
+          poster.appendChild(label);
+        });
+        const count = shown.length - unknown;
+        status.hidden = !timing && !!rows.length;
+        if (!rows.length) status.textContent = "No titles in this profile.";
+        else if (!timing) status.textContent = "";
+        else if (!shown.length) status.textContent = "No titles fit. Change the time or choose Off.";
+        else status.textContent = `${count} ${count === 1 ? "fits" : "fit"} · ${unknown} unknown`;
+      };
+      redraw.push(draw);
       select.addEventListener("change", () => {
-        if (!host.contains(select) || !select.isConnected || key !== profileLocalKey(base) || !choices.has(select.value)) return;
-        // Read again so a removed bookmark cannot reappear. Leave other rails and focus alone.
-        rail.innerHTML = cards(read(), select.value);
-        rail.scrollLeft = 0;
-        try { localStorage.setItem(key, select.value); } catch { /* The sort lasts for this visit. */ }
+        if (!available() || !choices.has(select.value)) return;
+        order = select.value;
+        draw(limit ? viewer?.current()?.libraryTimes() : undefined);
+        if (!available()) return;
+        try { localStorage.setItem(key, order); } catch { /* The sort lasts for this visit. */ }
       });
     });
     return `<section class="rail-section" aria-labelledby="${id}">
       <div class="rail-head library-head">${heading}
-        <label>Sort <select class="settings-select" aria-label="Sort ${label}">${options}</select></label>
+        <label${items.length ? "" : " hidden"}>Sort <select class="settings-select" aria-label="Sort ${label}">${options}</select></label>
       </div>
-      <div class="rail" role="list">${cards(items, order)}</div>
+      <p class="library-count" role="status"${items.length ? " hidden" : ""}>${items.length ? "" : "No titles in this profile."}</p>
+      <div class="rail" role="list"${items.length ? "" : " hidden"}>${sortedTitles(items, order).map(card).join("")}</div>
     </section>`;
   }).join("");
   const note = native ? `<p>Account Watchlist changes sync automatically and stay queued offline. Save keeps a separate browser-local bookmark; native Account Library membership is managed in VortX.</p>` : "";
-  host.innerHTML = `<div class="board">${sections}${note}${mdblistSectionHtml()}</div>`;
+  host.innerHTML = `<div class="board">${viewer && hasTitles ? finishControls() : ""}${sections}${note}${mdblistSectionHtml()}</div>`;
   const board = host.querySelector?.<HTMLElement>(".board");
   if (board) bindPosterOwner(board, capturePosterViewer());
   for (const mount of bind) mount();
   mountMdblistLists(host);
+
+  const controls = host.querySelector?.<HTMLElement>(".library-finish");
+  const buttons = controls?.querySelectorAll<HTMLButtonElement>("[data-finish]");
+  const hint = controls?.querySelector("p");
+  const mounted = () => !lifetime.signal.aborted && !!controls?.isConnected && host.contains(controls);
+  const unsubscribe = viewer && controls ? onSessionAuthority(retire) : undefined;
+  function retire() {
+    if (mounted()) {
+      host.innerHTML = '<p role="status">Reopen Library after selecting your profile.</p>';
+      visit = undefined;
+    }
+    lifetime.abort();
+    unsubscribe?.();
+  }
+  visit = {
+    resume: next => next === host && mounted() && viewer?.current() ? limit : 0,
+    dispose: () => {
+      // Detail covers the main host without unmounting it. Remove private timing
+      // before dropping the viewer guard, even if the next route loads slowly.
+      if (limit && mounted()) controls?.closest(".board")?.remove();
+      lifetime.abort();
+      unsubscribe?.();
+    },
+  };
+  if (!viewer || !controls || !buttons || !hint) return;
+  const refresh = (value: number, keepPlace = false) => {
+    if (!mounted()) return;
+    const profile = viewer.current();
+    if (!profile) return retire();
+    if (!value && !limit) return;
+    const timing = value ? profile.libraryTimes() : undefined;
+    if (!viewer.current()) return retire();
+    limit = value;
+    buttons.forEach((button, i) => button.setAttribute("aria-pressed", String(limits[i] === limit)));
+    hint.hidden = !limit;
+    const refocus = keepPlace ? preserveFocus(host) : undefined;
+    for (const draw of redraw) draw(timing, keepPlace);
+    refocus?.();
+  };
+  buttons.forEach((button, i) => button.addEventListener("click", () => refresh(limits[i])));
+  const changed = () => refresh(limit, true);
+  const options = { signal: lifetime.signal };
+  for (const name of ["vortx:library-changed", "vortx:progress-removed", "vortx:profile-changed", "pageshow"]) {
+    window.addEventListener(name, changed, options);
+  }
+  window.addEventListener("storage", ({ key }) => {
+    if (!key || key.startsWith("vortx.web.cw.") || key.startsWith("vortx.web.library.v1") ||
+        key.startsWith("vortx.web.activeProfile.v1") || key === "vortx.web.profiles.v1") changed();
+  }, options);
+  if (previous) { refresh(previous); restore?.(); }
 }

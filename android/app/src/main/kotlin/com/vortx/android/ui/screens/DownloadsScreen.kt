@@ -52,6 +52,10 @@ import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.SurfaceCard
+import com.vortx.android.ui.library.OfflineControls
+import com.vortx.android.ui.library.OfflineTimeLabel
+import com.vortx.android.ui.library.OfflineTimePlan
+import com.vortx.android.ui.library.rememberOfflinePlanner
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlassStrip
@@ -99,19 +103,8 @@ fun DownloadsScreen(
             openDownloadedPlayback(context, record, selection)?.takeIf { readyViewerIsCurrent() }?.let(onPlay)
         }
     })
-    val groups = if (readyOnly) {
-        // Recheck on entry and completed-list changes, never on each active progress tick.
-        val completed = remember(records) { records.filter { it.state == DownloadState.COMPLETED } }
-        key(completed) {
-            val ready by produceState<List<DownloadGroup>?>(initialValue = null) {
-                val grouped = withContext(Dispatchers.IO) { DownloadStore.readyDownloads(completed) }
-                value = if (readyViewerIsCurrent()) grouped else emptyList()
-            }
-            ready
-        }
-    } else {
-        remember(records) { DownloadStore.groupedDownloads(records) }
-    }
+    val planner = rememberOfflinePlanner(records, readyOnly, readyViewerIsCurrent)
+    val groups = planner.plan.groups
     val totalSize = remember(records) { DownloadStore.formattedTotalSize(records) }
     val colors = VortXTheme.colors
 
@@ -154,11 +147,15 @@ fun DownloadsScreen(
                 modifier = Modifier.padding(padding).padding(VortXTheme.spacing.edge), color = colors.textSecondary)
             return@Scaffold
         }
-        if (groups == null) {
+        if (readyOnly && planner.failed) {
+            Box(Modifier.padding(padding).padding(VortXTheme.spacing.edge)) { OfflineControls(planner, tv = false) }
+            return@Scaffold
+        }
+        if (readyOnly && planner.checking) {
             LinearProgressIndicator(modifier = Modifier.padding(padding).fillMaxWidth())
             return@Scaffold
         }
-        if (groups.isEmpty() && readyOnly) {
+        if (readyOnly && planner.plan.times.isEmpty()) {
             Text(
                 "No downloads are ready to watch on this device.",
                 modifier = Modifier.padding(padding).padding(VortXTheme.spacing.edge),
@@ -166,7 +163,7 @@ fun DownloadsScreen(
             )
             return@Scaffold
         }
-        if (groups.isEmpty()) {
+        if (records.isEmpty()) {
             // Keep the auto-delete policy reachable even with an empty list: enabling it can EMPTY the list,
             // so hiding the toggle when empty would trap a viewer who wanted to turn it back off.
             Column(modifier = Modifier.fillMaxSize().padding(padding)) {
@@ -182,6 +179,7 @@ fun DownloadsScreen(
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
             contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = VortXTheme.spacing.sm),
         ) {
+            item(key = "download-time") { OfflineControls(planner, tv = false) }
             if (!readyOnly) item { AutoDeleteWatchedToggle() }
             item {
                 // The eviction caption, always visible: Android reclaims app storage under pressure, so a saved
@@ -196,9 +194,9 @@ fun DownloadsScreen(
             }
             items(groups, key = { it.id }) { group ->
                 if (group.isShow) {
-                    ShowFolder(group, onPlay, openReady, onChooseSource)
+                    ShowFolder(group, onPlay, openReady, onChooseSource, planner.plan)
                 } else {
-                    group.records.firstOrNull()?.let { DownloadRow(it, null, onPlay, openReady, onChooseSource) }
+                    group.records.firstOrNull()?.let { DownloadRow(it, null, onPlay, openReady, onChooseSource, planner.plan) }
                 }
             }
         }
@@ -258,7 +256,7 @@ private fun EmptyDownloads(modifier: Modifier) {
 /// the per-episode actions behind an extra tap, and on a TV remote behind an extra focus stop.
 @Composable
 private fun ShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit, openReady: ((DownloadRecord) -> Unit)?,
-                       onChooseSource: ((MetaItem) -> Unit)?) {
+                       onChooseSource: ((MetaItem) -> Unit)?, plan: OfflineTimePlan) {
     val colors = VortXTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
         Row(
@@ -293,7 +291,7 @@ private fun ShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit, openRea
             modifier = Modifier.padding(start = VortXTheme.spacing.md),
         ) {
             group.records.forEach { record ->
-                DownloadRow(record, episodeTitle(record), onPlay, openReady, onChooseSource)
+                key(record.id) { DownloadRow(record, episodeTitle(record), onPlay, openReady, onChooseSource, plan) }
             }
         }
     }
@@ -370,6 +368,7 @@ private fun DownloadRow(
     onPlay: (Playable) -> Unit,
     openReady: ((DownloadRecord) -> Unit)?,
     onChooseSource: ((MetaItem) -> Unit)?,
+    plan: OfflineTimePlan,
 ) {
     val colors = VortXTheme.colors
     val retry = rememberDownloadRetryAction(record, onChooseSource)
@@ -400,6 +399,7 @@ private fun DownloadRow(
                     maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
+                OfflineTimeLabel(record, plan)
                 retry?.action?.note?.let { Text(it, style = VortXTheme.type.label, color = colors.textSecondary) }
                 if (record.state == DownloadState.DOWNLOADING || record.state == DownloadState.PAUSED) {
                     // An unknown total (bytesTotal == 0: every torrent loopback transfer, and any debrid link that

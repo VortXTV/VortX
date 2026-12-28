@@ -30,6 +30,25 @@ class HomeWatchOptionsTest {
     private val evidence = HomeWatchHistory.from(playback(record("shared", 3),
         record("shared", 4, "series", "shared:1:4")))
 
+    @Test fun genreAndWatchShareSettingsWithoutLosingTheFilteredCursor() {
+        val row = HomeLayout.rowKey(source.id)
+        val option = HomeLayout.genreKey(row, "demo", "Drama")
+        val saved = HomeLayout(watch = hide).selectGenre(row, option)
+        val layout = HomeLayout.decode(saved.encode())
+        assertEquals(saved, layout)
+        assertEquals(option, layout.genres[row])
+        val filtered = source.copy(items = listOf(movie), hasNextPage = true, pageGeneration = UUID.randomUUID())
+        val shown = layout.applyHomeLayout(listOf(source), mapOf(row to filtered))
+        val hidden = layout.watch.project(shown, evidence, labels).rows.single()
+        assertTrue(hidden.items.isEmpty())
+        assertEquals(CatalogPagePrompt.CONTINUE, hidden.pagePrompt)
+        assertEquals(filtered.pageGeneration, hidden.pageGeneration)
+        val dim = layout.watch.copy(watched = HomeWatchedVisibility.DIM).project(shown, evidence, labels)
+        assertEquals(listOf(movie), dim.rows.single().items)
+        assertTrue(dim.dimmed(dim.rows.single(), movie))
+        assertEquals(hide, saved.selectGenre(row, null).watch)
+    }
+
     @Test fun legacyLayoutAndInvalidOptionsKeepFoldersAndDefaults() {
         val initial = HomeLayout().togglePin(HomeLayout.rowKey(source.id))
         val raw = JSONObject(initial.encode())

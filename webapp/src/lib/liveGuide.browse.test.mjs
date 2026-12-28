@@ -46,7 +46,6 @@ const { startSessionAuthority } = await import("./vault.ts");
 startSessionAuthority();
 const { initTvPlatform, controllerNavigate } = await import("./tvnav.ts");
 const { renderLive, loadLive, liveChannelLookup } = await import("../views/live.ts");
-initTvPlatform();
 const base = Date.parse("2027-01-15T08:00:00Z");
 const minute = 60_000;
 let now = base;
@@ -120,6 +119,25 @@ afterEach(() => {
   renderLive(host, []);
   reads.length = 0;
 });
+
+// Run before installing the packaged TV key handler, which also cancels repeated OK.
+await test("browser button default activation cannot follow held Enter onto another Live control", async () => {
+  await open();
+  const enter = repeat => {
+    const button = document.activeElement;
+    const event = key("Enter", { repeat });
+    if (!event.defaultPrevented && button.tagName === "BUTTON") button.click();
+  };
+  find(action("organise")).focus();
+  enter(false);
+  enter(true);
+  assert.equal(find(action("list-new")).getAttribute("aria-pressed"), "false");
+  find(action("list-up") + '[data-index="1"]').focus();
+  enter(false);
+  enter(true);
+  assert.match(find(action("list-toggle")).getAttribute("aria-label"), /^Hide /);
+});
+initTvPlatform();
 
 test("Sport and search use only listed channels and loaded schedules, in channel and time order", async () => {
   await open();
@@ -570,4 +588,439 @@ test("a later duplicate schedule veto blocks an in-flight response without exhau
   assert.equal(host.querySelectorAll(".live-row").length, 2);
   assert.match(host.textContent, /Breakfast/);
   assert.doesNotMatch(host.textContent, /Blue v Red|Green v Gold/);
+});
+
+const manage = () => click(action("organise"));
+const saveList = () => click(action("apply-list"));
+const edit = (op, index) => action("list-" + op) + '[data-index="' + index + '"]';
+const lineupKeys = () => [...saved.keys()].filter(k => k.startsWith("vortx.live.lineup."));
+const titles = () => [...host.querySelectorAll(".live-chan-name")].map(row => row.textContent.trim());
+const grouped = [
+  station("one", "Arena", { "group-title": "Match day", channelNumber: 8 }),
+  station("two", "Café", { "group-title": "Match day", channelNumber: 7 }),
+  station("three", "Regional News", { "group-title": "Local" }),
+  station("two", "Duplicate", { "group-title": "Local" }),
+];
+
+test("Manage channels keeps shared stations in visible groups, hides stations everywhere, and restores an empty guide", async () => {
+  await open(grouped);
+  assert.deepEqual(titles(), ["Arena", "Café", "Regional News"]);
+  const readsBefore = reads.length;
+  manage();
+  assert.match(find("#live-editor").textContent, /Match day.*Local/s);
+  click(edit("toggle", 0));
+  assert.match(find(edit("toggle", 0)).getAttribute("aria-label"), /Show Match day/);
+  assert.ok(document.activeElement === find(edit("toggle", 0)));
+  click(edit("channels", 1));
+  assert.match(find("#live-editor").textContent, /Duplicate/);
+  key("Unidentified", { keyCode: 461 });
+  assert.ok(document.activeElement === find(edit("channels", 1)));
+  saveList();
+  assert.deepEqual(titles(), ["Duplicate", "Regional News"]);
+  assert.ok(document.activeElement === find(action("organise")));
+  manage();
+  click(edit("toggle", 0));
+  click(edit("channels", 0));
+  click(edit("toggle", 1));
+  saveList();
+  assert.deepEqual(titles(), ["Arena", "Regional News"], "a station hide applies in every group");
+  const raw = lineupKeys().map(key => [key, saved.get(key)]);
+  assert.equal(raw.length, 1);
+  assert.doesNotMatch(JSON.stringify(raw), /private-fixture|station\.invalid|Match day|Local|Café|two|Arena|one|Regional/);
+  manage();
+  click(edit("toggle", 0));
+  click(edit("toggle", 1));
+  saveList();
+  assert.match(find("#live-body").textContent, /all channels are hidden/i);
+  assert.equal(reads.length, readsBefore);
+  await open(grouped);
+  assert.equal(reads.length, readsBefore + 1, "hidden channels never request metadata on reload");
+  manage();
+  click(action("list-reset"));
+  assert.equal(controllerNavigate("back"), true);
+  assert.ok(document.activeElement === find(action("organise")));
+  assert.deepEqual(titles(), [], "Back cancels the draft reset");
+  manage();
+  click(action("list-reset"));
+  saveList();
+  assert.deepEqual(titles(), ["Arena", "Café", "Regional News"]);
+  assert.deepEqual(lineupKeys(), []);
+});
+
+test("hidden Live choices leave no reminders, favourite, history, keyword, keypad or neighbour targets", async () => {
+  await open(grouped);
+  click(".live-fav-mini");
+  click(".live-row .live-remind");
+  const links = host.querySelectorAll(".live-chan-name").map(n => n.getAttribute("href"));
+  for (const [index, id] of [[0, "one"], [1, "two"]]) {
+    location.hash = links[index];
+    liveChannelLookup("tv", id).confirmPlayback();
+    location.hash = "#/live";
+  }
+  manage();
+  click(edit("channels", 0));
+  click(edit("toggle", 0));
+  saveList();
+  now += 39 * minute;
+  poll();
+  assert.doesNotMatch(find("#live-banner").textContent, /Arena|Green v Gold/);
+  search("Arena");
+  assert.match(find("#live-results").textContent, /No matches/);
+  click(action("clear"));
+  key("8");
+  assert.equal(location.hash, "#/live");
+  assert.doesNotMatch(find("#live-number").textContent, /Arena/);
+  click(action("view") + '[data-view="channels"]');
+  assert.doesNotMatch(host.textContent, /Previous|Arena/);
+  location.hash = links[1];
+  const lookup = liveChannelLookup("tv", "two");
+  assert.equal(lookup(-1), undefined);
+  assert.match(lookup(1).label, /Regional News/);
+  location.hash = links[0];
+  assert.equal(liveChannelLookup("tv", "one"), undefined);
+  location.hash = "#/live";
+  manage();
+  click(action("list-reset"));
+  saveList();
+  assert.match(host.textContent, /Previous.*Arena/s);
+  assert.match(find("#live-banner").textContent, /Green v Gold/);
+});
+
+test("group and channel moves persist, keep stable shortcuts, and hide-new preserves old visibility", async () => {
+  const initial = grouped.slice(0, 3);
+  await open(initial);
+  manage();
+  click(edit("up", 1));
+  assert.match(find("#live-editor").textContent, /Local.*Match day/s);
+  click(edit("channels", 1));
+  click(edit("up", 1));
+  key("Escape");
+  click(action("list-new"));
+  saveList();
+  assert.deepEqual(titles(), ["Regional News", "Café", "Arena"]);
+  const more = [...initial, station("four", "Hall", { "group-title": "Festival" }), station("five", "Studio", { "group-title": "Local" })];
+  await open(more);
+  assert.deepEqual(titles(), ["Regional News", "Studio", "Café", "Arena"]);
+  key("7");
+  assert.match(location.hash, /^#\/detail\/tv\/two/);
+  location.hash = "#/live";
+  manage();
+  assert.match(find(edit("toggle", 2)).getAttribute("aria-label"), /Show Festival/);
+  click(edit("toggle", 2));
+  saveList();
+  await open(more);
+  assert.deepEqual(titles(), ["Regional News", "Studio", "Café", "Arena", "Hall"]);
+  manage();
+  click(edit("toggle", 2));
+  key("Unidentified", { keyCode: 10009 });
+  assert.equal(titles().length, 5, "remote Back discards changes");
+  assert.equal(location.hash, "#/live");
+});
+
+test("organiser rejects stale viewer, source and tab edits, and reports a failed save without losing the draft", async () => {
+  await open(grouped);
+  manage();
+  click(edit("toggle", 0));
+  quota = true;
+  saveList();
+  assert.match(find("#live-editor").textContent, /could not save/i);
+  assert.equal(lineupKeys().length, 0);
+  quota = false;
+  saveList();
+  const [key] = lineupKeys(), old = saved.get(key);
+  manage();
+  click(edit("toggle", 1));
+  saved.delete(key);
+  saveList();
+  assert.equal(saved.has(key), false, "a newer tab reset wins");
+  assert.deepEqual(titles(), ["Arena", "Café", "Regional News"]);
+  saved.set(key, old);
+  await open(grouped);
+  manage();
+  click(edit("toggle", 1));
+  saved.set(selected, "two");
+  saveList();
+  assert.equal(saved.get(key), old);
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  assert.doesNotMatch(host.textContent, /Match day|Café/);
+  await open(grouped);
+  assert.equal(titles().length, 3);
+  const other = { ...addon, transportUrl: "https://station.invalid/other/manifest.json" };
+  saved.set(selected, "one");
+  await open(grouped, shows, other);
+  assert.equal(titles().length, 3);
+  manage();
+  click(edit("toggle", 0));
+  other.transportUrl = addon.transportUrl;
+  saveList();
+  assert.deepEqual(lineupKeys(), [key]);
+  assert.equal(saved.get(key), old);
+});
+
+test("organiser pages and searches a large group locally, including escaped labels and accessible focus", async () => {
+  const list = Array.from({ length: 151 }, (_, n) => station("s" + n, "Name " + n,
+    { "group-title": "<Local & music>", behaviorHints: { hasScheduledVideos: false } }));
+  await open(list);
+  manage();
+  assert.equal(find("#live-editor local"), null);
+  assert.match(find("#live-editor").textContent, /<Local & music>/);
+  click(edit("channels", 0));
+  assert.ok(host.querySelectorAll(action("list-toggle")).length <= 30);
+  click(action("list-next"));
+  assert.ok(document.activeElement === find(edit("toggle", 24)));
+  const field = find("#live-list-filter");
+  field.focus();
+  field.value = "Name 150";
+  field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  assert.ok(document.activeElement === field && field.isConnected);
+  assert.equal(host.querySelectorAll(action("list-toggle")).length, 1);
+  click(edit("toggle", 150));
+  saveList();
+  assert.equal(titles().length, 150);
+  assert.equal(titles().includes("Name 150"), false);
+  assert.equal(reads.length, 1);
+});
+
+test("large Live lists bound both grids while search, station shortcuts and neighbours span every page", async t => {
+  const list = Array.from({ length: 10000 }, (_, n) => station("s" + n, "Station " + n,
+    { "group-title": "Group " + (n % 100), channelNumber: n + 1, behaviorHints: { hasScheduledVideos: false } }));
+  const start = performance.now();
+  await open(list);
+  const count = titles().length;
+  assert.ok(count <= 250 && count > 0);
+  const loaded = performance.now();
+  manage();
+  click(edit("channels", 0));
+  assert.equal(host.querySelectorAll(action("list-toggle")).length, 24);
+  click(edit("toggle", 0));
+  const edited = performance.now();
+  saveList();
+  assert.equal(titles()[0], "Station 1");
+  t.diagnostic("10k station simulated DOM, listing and guide " + (loaded - start).toFixed(1) +
+    " ms, opening and editing " + (edited - loaded).toFixed(1) + " ms, applying and redrawing " +
+    (performance.now() - edited).toFixed(1) + " ms");
+  manage();
+  click(action("list-reset"));
+  saveList();
+  assert.ok(find(action("range-next")));
+  const route = host.querySelectorAll(".live-chan-name").at(-1).getAttribute("href");
+  location.hash = route;
+  assert.match(liveChannelLookup("tv", "s" + (count - 1))(1).label, new RegExp("Station " + count));
+  location.hash = "#/live";
+  click(action("range-next"));
+  assert.equal(titles()[0], "Station " + count);
+  assert.ok(document.activeElement === find(".live-chan-name"));
+  click(action("range-prev"));
+  search("Station 9998");
+  assert.match(find("#live-results").textContent, /Station 9998/);
+  assert.equal(find(action("range-next")).closest("[hidden]") !== null, true);
+  click(action("clear"));
+  find(".live-chan-name").focus();
+  key("9"); key("9"); key("9"); key("9");
+  assert.match(location.hash, /^#\/detail\/tv\/s9998/);
+  location.hash = "#/live";
+  click(action("view") + '[data-view="channels"]');
+  assert.equal(host.querySelectorAll(".live-card").length, count);
+  click(action("range-next"));
+  assert.equal(find(".live-card a").getAttribute("title"), "Station " + count);
+  assert.ok(document.activeElement === find(".live-card a"));
+  assert.equal(reads.length, 1);
+});
+
+test("a playlist selection isolates overlapping providers, honours late duplicates and retires stale neighbour actions", async () => {
+  const other = { ...addon, transportUrl: "https://second.invalid/private-b/manifest.json" };
+  const providers = [addon, other].map(a => ({ ...a, manifest: { ...a.manifest, resources: ["catalog"],
+    catalogs: [{ type: "tv", id: "channels", extraSupported: ["skip"] }] } }));
+  saved.set("vortx.web.addons.v1", JSON.stringify(providers.map(p => p.transportUrl)));
+  location.hash = "#/live";
+  globalThis.fetch = async url => {
+    const { hostname, pathname } = new URL(url);
+    if (pathname.includes("skip=")) return Response.json({ metas: [
+      station("same", "Old name", { "group-title": "Visible" }),
+      station("new", "Late arrival", { "group-title": "New group" }),
+    ] });
+    return Response.json({ metas: [station("same", hostname === "second.invalid" ? "Overseas" : "Domestic",
+      { "group-title": "Shared" }), station("local", "Local " + hostname[0], { "group-title": "Visible" })] });
+  };
+  renderLive(host, providers);
+  await loadLive(providers);
+  click(action("view") + '[data-view="guide"]');
+  manage();
+  assert.doesNotMatch(host.innerHTML, /private-b|private-fixture/);
+  click(edit("source", 0));
+  click(edit("toggle", 0));
+  click(action("list-new"));
+  saveList();
+  assert.deepEqual(titles(), ["Local s", "Overseas", "Local s"]);
+  location.hash = "#/detail/tv/same";
+  assert.equal(liveChannelLookup("tv", "same"), undefined, "hiding a duplicate does not make the bare station unambiguous");
+  location.hash = "#/live";
+  click(action("more"));
+  await tick();
+  assert.deepEqual(titles(), ["Old name", "Local s", "Overseas", "Local s"]);
+  const route = find(".live-chan-name").getAttribute("href");
+  location.hash = route;
+  const lookup = liveChannelLookup("tv", "same");
+  const next = lookup(1);
+  const [key] = lineupKeys();
+  saved.delete(key);
+  next.open();
+  assert.equal(location.hash, route);
+  assert.equal(lookup(1), undefined, "without waiting for a storage event");
+  location.hash = "#/live";
+  window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+  assert.deepEqual(titles(), ["Domestic", "Local s", "Overseas", "Local s", "Late arrival"]);
+});
+
+test("a replacement playlist under the same transport cannot inherit the prior manifest's settings or draft", async () => {
+  const source = { ...addon, manifest: { ...addon.manifest } };
+  await open(grouped, shows, source);
+  manage();
+  click(edit("toggle", 0));
+  saveList();
+  const before = lineupKeys().map(k => [k, saved.get(k)]);
+  manage();
+  click(edit("toggle", 1));
+  source.manifest.id = "replacement";
+  saveList();
+  assert.deepEqual(lineupKeys().map(k => [k, saved.get(k)]), before);
+  await open(grouped, shows, source);
+  assert.deepEqual(titles(), ["Arena", "Café", "Regional News"]);
+});
+
+test("a TV Back reported as Escape closes one editor level and restores the filtered page's focus", async () => {
+  const list = Array.from({ length: 55 }, (_, i) => station("s" + i, "Station " + i, {
+    "group-title": (i % 2 ? "Day " : "Night ") + i, behaviorHints: { hasScheduledVideos: false },
+  }));
+  await open(list);
+  manage();
+  const field = find("#live-list-filter");
+  field.value = "night";
+  field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  click(action("list-next"));
+  click(edit("channels", 48));
+  click(edit("toggle", 0));
+  key("Escape", { keyCode: 461 });
+  assert.ok(find("#live-editor"));
+  assert.ok(document.activeElement === find(edit("channels", 48)));
+  assert.equal(lineupKeys().length, 0);
+  saveList();
+  assert.equal(titles().includes("Station 48"), false);
+});
+
+test("a changed add-on immediately retires the open editor without applying its draft", async () => {
+  await open(grouped);
+  manage();
+  click(edit("toggle", 0));
+  const old = find(action("apply-list"));
+  window.dispatchEvent(new Event("vortx:addons-changed"));
+  assert.equal(find("#live-editor"), null);
+  old.click();
+  assert.deepEqual(lineupKeys(), []);
+  assert.doesNotMatch(host.textContent, /Arena|Café|Match day/);
+});
+
+test("an installed but empty or failed catalogue keeps its hidden reminders private", async () => {
+  await open(grouped);
+  click(".live-row .live-remind");
+  manage();
+  click(edit("channels", 0));
+  click(edit("toggle", 0));
+  saveList();
+  now += 39 * minute;
+  for (const items of [[], null, grouped]) {
+    await open(items);
+    poll();
+    assert.doesNotMatch(find("#live-banner").textContent, /Arena|Green v Gold/);
+  }
+  manage();
+  click(action("list-reset"));
+  saveList();
+  assert.match(find("#live-banner").textContent, /Green v Gold.*Arena/s);
+});
+
+test("the visible membership supplies the editor, guide, keypad, reminders, search and neighbour labels", async () => {
+  const list = [
+    station("one", "Hidden alias", { "group-title": "First", logo: "https://art.invalid/hidden", channelNumber: 8 }),
+    station("one", "Visible alias", { "group-title": "Second", logo: "https://art.invalid/visible" }),
+    station("two", "Next station", { "group-title": "Second", channelNumber: 80 }),
+  ];
+  await open(list);
+  click(".live-row .live-remind");
+  click(".live-cell.on-air a");
+  assert.match(find("#live-programme").textContent, /Hidden alias/);
+  manage();
+  click(edit("toggle", 0));
+  click(edit("channels", 1));
+  assert.match(find("#live-editor").textContent, /Visible alias/);
+  assert.doesNotMatch(find("#live-editor").textContent, /Hidden alias/);
+  saveList();
+  assert.deepEqual(titles(), ["Visible alias", "Next station"]);
+  assert.match(find(".live-logo").getAttribute("src"), /visible/);
+  assert.doesNotMatch(host.innerHTML, /Hidden alias|art.invalid\/hidden/);
+  assert.match(find("#live-programme").textContent, /Visible alias/);
+  click(action("close"));
+  key("8");
+  assert.match(find("#live-number").textContent, /Visible alias/);
+  key("Escape");
+  search("Hidden alias");
+  assert.match(find("#live-results").textContent, /No matches/);
+  click(action("clear"));
+  const [first, second] = host.querySelectorAll(".live-chan-name").map(n => n.getAttribute("href"));
+  location.hash = second;
+  assert.match(liveChannelLookup("tv", "two")(-1).label, /^Visible alias/);
+  location.hash = "#/live";
+  now += 39 * minute;
+  poll();
+  assert.match(find("#live-banner").textContent, /Green v Gold.*Visible alias/s);
+  assert.doesNotMatch(find("#live-banner").textContent, /Hidden alias/);
+  click(action("watch"));
+  assert.equal(location.hash, first);
+  location.hash = "#/live";
+  manage();
+  click(action("list-reset"));
+  saveList();
+  assert.equal(titles()[0], "Hidden alias");
+  assert.match(find(".live-logo").getAttribute("src"), /hidden/);
+});
+
+test("held Enter cannot change visibility after focus moves, and held Escape preserves the underlying search", async () => {
+  await open(grouped);
+  search("Arena");
+  const enter = repeat => {
+    const button = document.activeElement;
+    const event = key("Enter", { repeat });
+    if (!event.defaultPrevented && button.tagName === "BUTTON") button.click();
+  };
+  find(action("organise")).focus();
+  enter(false);
+  enter(true);
+  assert.equal(find(action("list-new")).getAttribute("aria-pressed"), "false");
+  find(edit("up", 1)).focus();
+  enter(false);
+  enter(true);
+  assert.match(find(edit("toggle", 0)).getAttribute("aria-label"), /Hide Local/);
+  key("Escape");
+  key("Escape", { repeat: true });
+  assert.equal(find(".live-grid").hidden, true);
+  assert.match(find("#live-results").textContent, /Arena/);
+  assert.deepEqual(lineupKeys(), []);
+});
+
+test("a hidden sports membership supplies neither the remaining station's tag nor its artwork", async () => {
+  const list = [
+    station("one", "Sport venue", { "group-title": "Sports", poster: "https://art.invalid/sports", hasScheduledVideos: false }),
+    station("one", "General", { "group-title": "Local" }),
+  ];
+  await open(list);
+  click(action("sport"));
+  assert.match(find("#live-results").textContent, /Sport venue/);
+  manage();
+  click(edit("toggle", 0));
+  saveList();
+  assert.match(find("#live-results").textContent, /No matches/);
+  click(action("sport"));
+  assert.deepEqual(titles(), ["General"]);
+  assert.equal(find(".live-logo"), null);
+  assert.equal(reads.length, 1, "a hidden membership's schedule veto remains effective");
 });

@@ -30,7 +30,7 @@ function environment() {
   let profile = "A", playerOpen = false, parseCalls = 0, application, accountChanged;
   let route = "home", closedPlayer = 0, clearedDetail = 0;
   let owner = { revision: 0, session: null, mode: "guest" };
-  const requests = [], renders = [], listeners = new Map(), releaseAccounts = [];
+  const requests = [], renders = [], listeners = new Map(), releaseAccounts = [], replaced = [], searchDisposals = [];
   const window = { addEventListener(type, listener) {
     assert.equal(listeners.has(type), false, `duplicate receiver: ${type}`);
     listeners.set(type, listener);
@@ -44,7 +44,9 @@ function environment() {
   const bindings = {
     window, CustomEvent: ProfileSyncEvent, loadInstalledAddons,
     isPlayerOpen: () => playerOpen,
-    parseRoute: () => { parseCalls++; return { name: route }; },
+    disposeSearch: clearVisible => searchDisposals.push(clearVisible),
+    parseRoute: () => { parseCalls++; return typeof route === "string" ? { name: route } : route; },
+    replaceRoute: route => replaced.push(route),
     sessionOwner: () => owner,
     setReleaseAccount: (id) => releaseAccounts.push(id),
     subscribe: (listener) => { accountChanged = listener; listener(owner.session); },
@@ -63,7 +65,7 @@ function environment() {
     listener(event);
   }
   return {
-    requests, renders, application, releaseAccounts,
+    requests, renders, application, releaseAccounts, replaced, searchDisposals,
     setProfile: (value) => { profile = value; },
     setPlayerOpen: (value) => { playerOpen = value; },
     setRoute: (value) => { route = value; },
@@ -197,4 +199,17 @@ test("sync notifications cannot recreate a pending sign-in or approval surface",
   await env.finishLoad(1, a);
   assert.equal(env.application.readAddons(), a);
   assert.deepEqual(env.renders, []);
+});
+
+test("Search choices never replay a previous viewer's query on an account or installation reload", async () => {
+  const env = environment();
+  env.setRoute({ name: "search", query: "earlier" });
+  env.profileChanged();
+  assert.deepEqual(env.searchDisposals, [true], "clear before the first manifest returns");
+  await env.finishLoad(0, catalog("profile"));
+  env.addonsChanged();
+  await env.finishLoad(1, catalog("new-install"));
+  const blank = { name: "search", query: "" };
+  assert.deepEqual(env.replaced, [blank, blank]);
+  assert.deepEqual(env.renders.map(render => render.route), [blank, blank]);
 });

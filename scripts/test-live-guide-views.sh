@@ -11,7 +11,7 @@ trap 'rm -rf "$dir"' EXIT
 {
   printf '%s\n' 'import Foundation'
   # Exercise the production catalogue and selected-provider decoders, including restart admission.
-  sed -n '/^struct CoreMeta: /,/^}/p; /^struct CoreMetaItem: /,/^}/p; /^struct CoreMetaBehaviorHints: /,/^}/p;
+  sed -n '/^enum LiveTypes /,/^}/p; /^struct CoreMeta: /,/^}/p; /^struct CoreMetaItem: /,/^}/p; /^struct CoreMetaBehaviorHints: /,/^}/p;
           /^struct CoreLink: /,/^}/p; /^struct CoreVideo: /,/^}/p; /^struct EPGSchedule /,/^}/p;
           /^extension Array where Element == CoreVideo /,/^}/p; /^extension ISO8601DateFormatter /,/^}/p' \
     app/SourcesShared/CoreModels.swift
@@ -30,7 +30,7 @@ shared=(
   "$dir/support.swift" app/Tests/ForYouViewStubs.swift app/Tests/NetworkShareViewStubs.swift app/Tests/LiveGuideViewStubs.swift
   app/Tests/LiveViewStubs.swift app/SourcesShared/ValueChangeObservation.swift
   app/SourcesShared/LiveGuide.swift app/SourcesShared/LiveGuideGrid.swift app/SourcesShared/LiveProgrammePlayback.swift
-  app/SourcesShared/LiveTVPreferences.swift app/SourcesShared/LiveTVControls.swift
+  app/SourcesShared/LiveTVPreferences.swift app/SourcesShared/LiveTVControls.swift app/SourcesShared/LiveChannelManagement.swift
 )
 check() {
   local sdk=$1 target=$2
@@ -70,6 +70,9 @@ check(banner.includes('@ObservedObject private var profiles = ProfileStore.share
       banner.includes('access.allowsReminder(reminder) { live.dismissReminder(reminder)') &&
       banner.includes('access.allowsReminder(reminder) && live.reminders.contains(reminder)'),
       'the banner observes profile policy and guards presentation, Watch, Dismiss and announcements');
+check(!banner.includes('reminder.channelName') && banner.includes('catalogue?.reminderName(reminder)') &&
+      banner.includes('banner(reminder, channelName: channelName)') && banner.includes('announce(reminder, started: started, access: access)'),
+      'banner and spoken reminder use only the current presentation and preserve the saved reminder for actions');
 check(banner.includes('let canWatch: (String) -> Bool'), 'the banner is told which channels can open');
 check(banner.includes('if canWatch(reminder.channelKey) {'), 'Watch shows only for a channel that is listed right now');
 check(!/dismissReminder\(reminder\)\s*onWatch\(reminder\)/.test(banner), 'Watch never forgets the reminder before its channel opens');
@@ -186,6 +189,20 @@ check(grid.includes('LiveGuideChannel.disabledSchedules(') && grid.includes('mod
       grid.includes('live.declineSchedule(') && controls.includes('LiveReminderPolicy.allowed(') &&
       banner.includes('access.allowsReminder(reminder)'),
       'catalogue and provider schedule opt-outs retire programme UI and reminders while preserving the channel');
+const management = read('app/SourcesShared/LiveChannelManagement.swift');
+for (const file of ['app/SourcesTV/LiveView.swift', 'app/SourcesiOS/iOSLiveView.swift']) {
+  const page = read(file);
+  check(page.includes('LiveChannelManagementButton(') && page.includes('catalogue?.visible') &&
+        !page.includes('LiveStationBoard(core.liveBoardRows)'),
+        file + ' exposes editing for a completely hidden lineup and filters the memory rails');
+}
+check(management.includes('request.access.canBrowseGuide') && management.includes('current:') &&
+      management.includes('live.save(') && management.includes('LiveStationCatalogue.Playlist') &&
+      management.includes('.accessibilityValue(') && management.includes('.focused('),
+      'playlist editing has named focus and revalidates the opening grant at Save');
+check(grid.includes('catalogue?.visible') && navigation.includes('catalogue?.visible') &&
+      controls.includes('catalogue.allowsReminder(reminder.channelKey)') && controls.includes('catalogue?.visible.byKey'),
+      'guide, channel actions, reminder banners and player steps honour the same visible board');
 const programmePlayer = read('app/SourcesShared/LiveProgrammePlayback.swift');
 check(programmePlayer.includes('!meta.scheduleDisabled') &&
       programmePlayer.includes('allowsSchedule(navigation.steps.current)'),

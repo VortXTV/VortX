@@ -58,6 +58,7 @@ data class LibraryResult(
     val filters: LibraryFilters = LibraryFilters(),
     /** Read-only presentation scope from the same admitted Library snapshot; never mutation authority. */
     val owner: com.vortx.android.data.ContinueWatchingOwner? = null,
+    @Transient internal val finishTimes: FinishTimes<Pair<MediaType, String>>? = null,
 )
 
 /// One installed add-on, parsed from `ctx.profile.addons` (mirrors Apple `CoreDescriptor`).

@@ -1,53 +1,89 @@
+import CryptoKit
 import Foundation
 
-/// Per-profile recent search terms (last 5), stored in UserDefaults under a `stremiox.` key so they
-/// ride SettingsBackup / VortX-account sync to the user's other devices. Shared by the tvOS SearchView
-/// and the iOS/Mac search screen (#90, ported to touch + Mac).
-enum SearchHistoryStore {
-    private static let limit = 5
+/// The owner profile UUID is reused across accounts. Keep recent searches on this device
+/// and require an acknowledged viewer for both presentation and delayed gestures.
+@MainActor
+struct SearchHistoryStore {
+    struct Viewer: Equatable {
+        let credential: CredentialScopeRegistry.Capture
+        let profile: UUID?
+        let session: UUID?
+        let epoch: UUID
+        let kids: Bool
 
-    private static func storageKey(_ profileID: UUID?) -> String {
-        "stremiox.searchHistory.\(profileID?.uuidString ?? "default")"
-    }
-
-    static func load(profileID: UUID?) -> [String] {
-        UserDefaults.standard.stringArray(forKey: storageKey(profileID)) ?? []
-    }
-
-    static func add(_ query: String, profileID: UUID?) {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        var history = load(profileID: profileID).filter { $0.lowercased() != trimmed.lowercased() }
-        history.insert(trimmed, at: 0)
-        UserDefaults.standard.set(Array(history.prefix(limit)), forKey: storageKey(profileID))
-    }
-
-    static func clear(profileID: UUID?) {
-        UserDefaults.standard.removeObject(forKey: storageKey(profileID))
-    }
-
-    /// All recent terms for a given profile (mirrors `load`, used by VortX-account sync to read every
-    /// profile's list when building the sync doc).
-    static func allTerms(for profileID: UUID?) -> [String] {
-        load(profileID: profileID)
-    }
-
-    /// Apply pulled terms from another device into a profile's list, newest-wins and de-duplicated
-    /// (case-insensitive), keeping the same cap. The pulled list leads, then this device's local terms
-    /// fill in behind it, so nothing already here is lost. No-op on an empty pull.
-    static func merge(_ terms: [String], for profileID: UUID?) {
-        let incoming = terms
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !incoming.isEmpty else { return }
-        var seen = Set<String>()
-        var merged: [String] = []
-        for term in incoming + load(profileID: profileID) {
-            let key = term.lowercased()
-            guard !seen.contains(key) else { continue }
-            seen.insert(key)
-            merged.append(term)
+        fileprivate var key: String {
+            let identity = credential.namespace + "\0" + (profile?.uuidString ?? "default")
+            return "vortx.local.searchRecents.v1." + SHA256.hash(data: Data(identity.utf8))
+                .map { String(format: "%02x", $0) }.joined()
         }
-        UserDefaults.standard.set(Array(merged.prefix(limit)), forKey: storageKey(profileID))
+    }
+
+    struct Submission {
+        let query: String
+        let viewer: Viewer
+    }
+
+    static func currentQuery(_ pending: Submission?) -> String? {
+        guard let pending, pending.viewer == currentViewer(includingKids: true) else { return nil }
+        return pending.query
+    }
+
+    static func currentViewer(includingKids: Bool = false) -> Viewer? {
+        let profiles = ProfileStore.shared
+        let credential = CredentialScopeRegistry.shared.capture()
+        let epoch = LegacyWatchOwnership.session()
+        guard !profiles.needsPicker, includingKids || !ProfileStore.activeIsKids(),
+              LegacyWatchOwnership.applicationEpochIsCurrent(epoch)
+        else { return nil }
+        if let id = profiles.activeID {
+            guard let profile = profiles.active, profile.id == id, includingKids || !profile.isKids,
+                  case .native(let binding?) = CoreBridge.shared.captureNativePlaybackTarget(),
+                  binding.credential == credential, binding.profileID == id else { return nil }
+            return Viewer(credential: credential, profile: id, session: binding.sessionGeneration, epoch: epoch,
+                          kids: profile.isKids || ProfileStore.activeIsKids())
+        }
+        guard credential.scope == .signedOutDevice, profiles.active == nil else { return nil }
+        return Viewer(credential: credential, profile: nil, session: nil, epoch: epoch, kids: ProfileStore.activeIsKids())
+    }
+
+    private let defaults: UserDefaults
+    private var initialized = false
+    private var stored: [String] = []
+    private var presentation: Viewer?
+    var viewer: Viewer? { presentation?.kids == true ? nil : presentation }
+
+    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+
+    func isCurrent(_ original: Viewer?) -> Bool {
+        guard let original, original == viewer else { return false }
+        return original == Self.currentViewer()
+    }
+
+    var terms: [String] { isCurrent(viewer) ? stored : [] }
+
+    /// A mounted search screen must clear its text too, including on same-profile account switches.
+    mutating func refresh() -> Bool {
+        let next = Self.currentViewer(includingKids: true)
+        let changed = initialized && presentation != next
+        initialized = true
+        presentation = next
+        stored = viewer.flatMap { defaults.stringArray(forKey: $0.key) } ?? []
+        return changed
+    }
+
+    mutating func add(_ query: String, for original: Viewer?) {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard term.count >= 2, let original, isCurrent(original) else { return }
+        var recent = defaults.stringArray(forKey: original.key) ?? []
+        recent.removeAll { $0.caseInsensitiveCompare(term) == .orderedSame }
+        stored = [term] + recent.prefix(4)
+        defaults.set(stored, forKey: original.key)
+    }
+
+    mutating func clear(for original: Viewer?) {
+        guard let original, isCurrent(original) else { return }
+        defaults.removeObject(forKey: original.key)
+        stored = []
     }
 }

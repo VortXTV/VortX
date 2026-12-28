@@ -118,6 +118,95 @@ test("portable exports reject standalone credential labels and email-like folder
   assert.deepEqual(result, { json: "", omitted: 1 });
 });
 
+test("Xperience never turns explicit empty, private or unbound genres into ordinary catalogue reads", () => {
+  const def = { ...row.def, extra: [{ name: "genre", options: ["None", "customValue", "search?x=123", "Drama"] }] };
+  const addon = { ...row.addon, manifest: { ...row.addon.manifest, resources: ["catalog"], catalogs: [def] } };
+  const ref = { addon, def };
+  const other = { transportUrl: "https://else.invalid/customValue/manifest.json", manifest: { id: "private" } };
+  const parseGenre = genre => importXperience(JSON.stringify([{ ...collection, folders: [{ ...folder, sources: [{ ...source, genre }] }] }]),
+    [ref], undefined, [addon, other]);
+  for (const genre of ["", "customValue", "search?x=123", "Unknown"]) assert.throws(() => parseGenre(genre), genre);
+  assert.deepEqual(parseGenre(null).genres, {});
+  assert.deepEqual(parseGenre("None").genres, { [catalogKey(ref)]: "None" });
+  addon.manifest.catalogs = [];
+  assert.throws(() => parseGenre("Drama"));
+});
+
+test("genre catalogues preserve configured query placement and decline withdrawn or ambiguous declarations", async t => {
+  const { catalogPages, supportsCatalogGenre } = await import("./addon.ts");
+  const def = { ...row.def, extra: [{ name: "genre", options: ["Drama & Comedy"] }, { name: "skip" }] };
+  const ref = { addon: { transportUrl: "https://example.invalid/opaque/manifest.json?setting=Keep%2BCase",
+    manifest: { id: "catalogues", resources: ["catalog"], catalogs: [def] } }, def };
+  const requests = [];
+  const prior = globalThis.fetch;
+  t.after(() => { globalThis.fetch = prior; });
+  globalThis.fetch = async url => {
+    requests.push(url);
+    return Response.json({ metas: [{ id: "a", name: "Film", type: "movie" }] });
+  };
+  const pages = catalogPages(ref, undefined, { genre: "Drama & Comedy", privateCatalog: true });
+  await pages.read(() => true);
+  await pages.read(() => true);
+  assert.deepEqual(requests, [
+    "https://example.invalid/opaque/catalog/movie/recent/genre=Drama%20%26%20Comedy.json?setting=Keep%2BCase",
+    "https://example.invalid/opaque/catalog/movie/recent/genre=Drama%20%26%20Comedy&skip=1.json?setting=Keep%2BCase",
+  ]);
+  def.extra.push({ name: "genre", options: ["Mystery"] });
+  assert.equal(supportsCatalogGenre(ref, "Drama & Comedy"), false);
+  def.extra.pop();
+  ref.addon.manifest.catalogs = [{ ...def }];
+  assert.equal(supportsCatalogGenre(ref, "Drama & Comedy"), false);
+  ref.addon.manifest.catalogs = [def];
+  for (const url of ["https://user:pass@example.invalid/manifest.json", "https://example.invalid/manifest.json#bad", "http://example.invalid/manifest.json"]) {
+    ref.addon.transportUrl = url;
+    assert.equal(supportsCatalogGenre(ref, "Drama & Comedy"), false);
+  }
+});
+
+test("a required-only legacy declaration enables manual Home selection without adding a background recommendation source", async t => {
+  const { catalogPages, fetchSimilar } = await import("./addon.ts");
+  const def = { ...row.def, extraRequired: ["genre"] };
+  const ref = { addon: { ...row.addon, manifest: { resources: ["catalog"], catalogs: [def] } }, def };
+  const requests = [];
+  const prior = globalThis.fetch;
+  t.after(() => { globalThis.fetch = prior; });
+  globalThis.fetch = async url => { requests.push(url); return Response.json({ metas: [] }); };
+  await fetchSimilar({ type: "movie", id: "one", genres: ["Drama"] }, [ref.addon], {
+    current: () => true, owner: () => true, signal: new AbortController().signal,
+  });
+  assert.equal(requests.length, 0);
+  await catalogPages(ref, undefined, { genre: "None", privateCatalog: true }).read(() => true);
+  assert.deepEqual(requests, ["https://example.invalid/opaque/catalog/movie/recent/genre=None.json"]);
+});
+
+test("portable labels and genre choices screen hidden separators, normalized URLs and unpunctuated credentials", async () => {
+  const { exportGuard, layoutGenre } = await import("./homeLayout.ts");
+  const allowed = exportGuard([row.addon]);
+  for (const value of ["Authorization PrivateFixture", "TOKEN PrivateFixture", "Cookie PrivateFixture", "api-key PrivateFixture",
+    "Bearer PrivateFixture", "ＴＯＫＥＮ：PrivateFixture", "token\u200b:PrivateFixture", "toke\u2060n:PrivateFixture",
+    "https：／／foo.example.invalid/x", "https:\u200b//foo.example.invalid/x"]) {
+    assert.equal(allowed(value), false, value);
+    assert.equal(layoutGenre(value, allowed), false, value);
+  }
+  for (const value of ["Drama", "None", "Action/Adventure", "Hockey Highlights"]) {
+    assert.equal(layoutGenre(value, allowed), true, value);
+  }
+});
+
+test("genre admission intersects declared manifest and resource types, including explicit empty lists", async () => {
+  const { supportsCatalogGenre, catalogRefs } = await import("./addon.ts");
+  const def = { ...row.def, extra: [{ name: "genre", isRequired: true, options: ["Drama"] }] };
+  for (const [types, resource, allowed] of [
+    [["movie"], "catalog", true], [undefined, { name: "catalog", types: ["movie"] }, true],
+    [["series"], { name: "catalog" }, false], [["series"], { name: "catalog", types: ["movie"] }, false],
+    [[], "catalog", false], [["movie"], { name: "catalog", types: [] }, false],
+  ]) {
+    const addon = { ...row.addon, manifest: { ...row.addon.manifest, types, resources: [resource], catalogs: [def] } };
+    assert.equal(supportsCatalogGenre({ addon, def }, "Drama"), allowed);
+    assert.equal(catalogRefs([addon], "home").length, Number(allowed));
+  }
+});
+
 test("catalogue IDs and types cannot escape the selected provider path via dot segments", async () => {
   const { acceptsCatalog } = await import("./addon.ts");
   for (const part of [".", ".."]) {
@@ -125,5 +214,33 @@ test("catalogue IDs and types cannot escape the selected provider path via dot s
       assert.equal(acceptsCatalog(def, "browse"), false);
       assert.equal(acceptsCatalog({ ...def, extraRequired: ["search"] }, "search", "Film"), false);
     }
+  }
+});
+
+test("portable folders omit personal hosts even when the descriptor looks public", async () => {
+  const { exportFolders, folderID } = await import("./homeLayout.ts");
+  for (const host of ["bingecat.com", "BiNgEcAt.CoM.:443", "api.bingecat.com", "api.bingecat.com."]) {
+    const ref = { ...row, addon: { ...row.addon, transportUrl: `https://${host}/stremio/hidden/manifest.json` } };
+    const group = { id: folderID(["local", "test"]), name: "Weekend", rows: [catalogKey(ref)] };
+    assert.deepEqual(exportFolders([ref], [group], []), { json: "", omitted: 1 }, host);
+  }
+});
+
+test("genre and search agree on split, empty and mixed catalogue grants", async () => {
+  const { acceptsSearch, supportsCatalogGenre } = await import("./addon.ts");
+  const def = { ...row.def, extra: [{ name: "genre", options: ["Drama"] }, { name: "search" }] };
+  const grant = (...types) => ({ name: "catalog", types });
+  for (const [types, resources, expected] of [
+    [undefined, [grant("series"), grant("movie")], true],
+    [["movie"], [grant(), grant("movie")], true],
+    [[], ["catalog"], false],
+    [["movie"], [grant()], false],
+    [undefined, ["catalog", grant("series")], false],
+    [["series"], [grant("movie")], false],
+  ]) {
+    const addon = { ...row.addon, manifest: { ...row.addon.manifest, types, resources, catalogs: [def] } };
+    const label = JSON.stringify({ types, resources });
+    assert.equal(acceptsSearch({ addon, def }, "test"), expected, label);
+    assert.equal(supportsCatalogGenre({ addon, def }, "Drama"), expected, label);
   }
 });

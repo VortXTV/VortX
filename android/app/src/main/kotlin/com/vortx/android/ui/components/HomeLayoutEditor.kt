@@ -6,10 +6,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -21,6 +23,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -37,6 +40,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -138,7 +142,12 @@ private fun HomeLayoutDialog(access: HomeLayoutAccess, state: HomeLayoutDialogSt
     val repository = (LocalContext.current.applicationContext as? VortXApplication)?.catalogRepository as? NativeCatalogRepository
     val inventory = editor.inventory
     val browseRows = remember(access, inventory) { inventory?.entries.orEmpty().filter { it.bingeCat && access.visible(it.localId) } }
-    val queries = remember(access, inventory) { inventory?.queries.orEmpty().filter { access.visible(it.localId) } }
+    val searchRows = remember(repository, access, inventory) {
+        if (inventory?.queries.isNullOrEmpty()) null else repository?.bingeCatSearchRows(access::admits)
+    }?.collectAsStateWithLifecycle(initialValue = null)?.value
+    val queries = remember(access, inventory, searchRows) {
+        inventory?.queries.orEmpty().filter { access.visible(it.localId) && searchRows?.second?.contains(it.localId) == true }
+    }
     val grouped = remember(browseRows) { browseRows.mapTo(linkedSetOf()) { it.localId } }
     var browsing by remember(access, inventory) { mutableStateOf<Boolean?>(null) }
     fun close() { state.opening = null; state.returning = tv }
@@ -159,17 +168,20 @@ private fun HomeLayoutDialog(access: HomeLayoutAccess, state: HomeLayoutDialogSt
             }
         } else if (search != null && repository != null && onItem != null) {
             val sources = if (search) queries else browseRows
-            BingeCatBrowser(tv, search, sources, onBack = ::back, onItem = { item ->
-                if (access.isSnapshotCurrent() && inventory === editor.inventory) { close(); onItem(item) }
-            }) { id, query ->
-                repository.bingeCatPage(id, query) { mount, profile ->
-                    access.admits(mount, profile) && access.visible(id) && inventory === editor.inventory
+            val revision = if (search) searchRows?.first else null
+            key(revision) {
+                BingeCatBrowser(tv, search, sources, onBack = ::back, onItem = { item ->
+                    if (access.isSnapshotCurrent() && inventory === editor.inventory) { close(); onItem(item) }
+                }) { id, query ->
+                    repository.bingeCatPage(id, query, revision) { mount, profile ->
+                        access.admits(mount, profile) && access.visible(id) && inventory === editor.inventory
+                    }
                 }
             }
         } else {
             HomeLayoutEditor(tv, access.layout, editor.entries, inventory.bingeCatInstalled, queries.count { it.localId !in grouped },
                 bingeCatRows = grouped,
-                onSave = access::save,
+                onSave = { next -> inventory === editor.inventory && access.save(next) },
                 onAddons = onAddons?.let { { close(); it() } },
                 onImport = onImport?.let { { close(); it() } },
                 onClose = ::close,
@@ -208,6 +220,7 @@ internal fun HomeLayoutEditor(
     bingeCatRows: Set<String>? = null, catalogueActions: @Composable () -> Unit = {},
 ) {
     val rows = remember(layout, entries) { editRows(layout, entries) }
+    val missing = remember(layout, entries) { layout.genres.keys - entries.mapTo(hashSetOf()) { it.localId } }
     val bingeCat = remember(entries, bingeCatRows) {
         entries.filter { it.bingeCat && !it.hidden && (bingeCatRows == null || it.localId in bingeCatRows) }.map { it.localId }
     }
@@ -249,6 +262,13 @@ internal fun HomeLayoutEditor(
                         failed = !onSave(layout.copy(watch = options))
                     }
                     if (entries.any { it.hidden }) Text(stringResource(R.string.home_layout_base_hidden), style = VortXTheme.type.label)
+                    if (missing.isNotEmpty()) {
+                        XperienceAction(stringResource(R.string.home_layout_genre_missing), tv,
+                            detail = stringResource(R.string.home_layout_genre_missing_detail, missing.size),
+                            modifier = Modifier.fillMaxWidth().testTag("layout-genre-missing")) {
+                            save(layout.copy(genres = layout.genres - missing), null)
+                        }
+                    }
                     val brand = stringResource(R.string.home_layout_bingecat)
                     if (bingeCat.isNotEmpty()) {
                         XperienceAction(stringResource(R.string.home_layout_group), tv,
@@ -283,6 +303,11 @@ internal fun HomeLayoutEditor(
                         add(entry.installation?.let { stringResource(R.string.home_layout_install_number, entry.addonName, it) }
                             ?: entry.addonName)
                     }
+                    layout.genres[row.id]?.let { selected ->
+                        val genre = entry?.genres?.get(selected)
+                        add(if (genre == null) stringResource(R.string.home_layout_genre_unavailable)
+                            else stringResource(R.string.home_layout_genre_value, genre))
+                    }
                     if (row.id in layout.pinned) add(stringResource(R.string.home_layout_pinned))
                     if (row.id in layout.hidden || row.folder?.id in layout.hidden) add(stringResource(R.string.home_layout_hidden))
                 }.joinToString(" • ")
@@ -310,12 +335,51 @@ private fun HomeLayoutRowActions(
     val folder = row.folder
     val id = row.id
     val editingFolder = row.entry == null
+    var choosing by remember(id) { mutableStateOf(false) }
+    val selection = layout.genres[id]
+    val options = row.entry?.genres.orEmpty()
     var naming by remember(id) { mutableStateOf(false) }
     val title = if (editingFolder) checkNotNull(folder).name else catalogLayoutTitle(checkNotNull(row.entry))
     var name by remember(id) { mutableStateOf(if (editingFolder) title else "") }
     val nameLabel = stringResource(if (editingFolder) R.string.home_layout_folder_rename else R.string.home_layout_folder_create)
     val pin = remember { FocusRequester() }
-    LaunchedEffect(tv, naming) { if (tv && !naming) { withFrameNanos { }; pin.focusIfAttached() } }
+    val genreButton = remember { FocusRequester() }
+    var returnToGenre by remember(id) { mutableStateOf(false) }
+    LaunchedEffect(tv, naming, choosing) {
+        if (tv && !naming && !choosing) {
+            withFrameNanos { }
+            (if (returnToGenre) genreButton else pin).focusIfAttached()
+            returnToGenre = false
+        }
+    }
+    if (choosing) {
+        val clear = remember { FocusRequester() }
+        LaunchedEffect(tv) { if (tv) { withFrameNanos { }; clear.focusIfAttached() } }
+        fun back() { returnToGenre = true; choosing = false }
+        AlertDialog(onDismissRequest = ::back,
+            title = { Text(stringResource(R.string.home_layout_genre_for, title), maxLines = 2) },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 400.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item {
+                        XperienceAction(stringResource(R.string.home_layout_genre_clear), tv,
+                            detail = if (selection != null && selection !in options) stringResource(R.string.home_layout_genre_unavailable) else null,
+                            modifier = Modifier.fillMaxWidth().focusRequester(clear).testTag("layout-genre-clear")
+                                .semantics { selected = selection == null }) { onSave(layout.selectGenre(id, null), id) }
+                    }
+                    itemsIndexed(options.entries.toList(), key = { _, option -> option.key }) { index, option ->
+                        val active = option.key == selection
+                        XperienceAction(option.value, tv, enabled = selection != null || layout.genres.size < HomeLayout.MAX_GENRES,
+                            detail = if (active) stringResource(R.string.home_layout_genre_selected) else null,
+                            modifier = Modifier.fillMaxWidth().testTag("layout-genre-option-$index")
+                                .semantics { selected = active }) { onSave(layout.selectGenre(id, option.key), id) }
+                    }
+                    if (selection == null && layout.genres.size >= HomeLayout.MAX_GENRES)
+                        item { Text(stringResource(R.string.home_layout_genre_limit)) }
+                }
+            },
+            confirmButton = { XperienceAction(stringResource(R.string.xperience_cancel), tv, onClick = ::back) })
+        return
+    }
     if (naming) {
         val valid = HomeLayout.validName(name.trim())
         AlertDialog(onDismissRequest = { naming = false }, title = { Text(nameLabel) },
@@ -344,6 +408,15 @@ private fun HomeLayoutRowActions(
                 tv, modifier = Modifier.focusRequester(pin).testTag("layout-pin")) { onSave(layout.togglePin(id), id) }
             XperienceAction(stringResource(if (id in layout.hidden) R.string.home_layout_show else R.string.home_layout_hide),
                 tv) { onSave(layout.toggleHidden(id), id) }
+            if (!editingFolder && (options.isNotEmpty() || selection != null)) {
+                val detail = when {
+                    selection == null -> stringResource(R.string.home_layout_genre_all)
+                    selection in options -> stringResource(R.string.home_layout_genre_value, options.getValue(selection))
+                    else -> stringResource(R.string.home_layout_genre_unavailable)
+                }
+                XperienceAction(stringResource(R.string.home_layout_genre), tv, detail = detail,
+                    modifier = Modifier.focusRequester(genreButton).testTag("layout-genre")) { choosing = true }
+            }
             for (delta in listOf(-1, 1)) {
                 val next = layout.move(row.siblings, id, delta)
                 XperienceAction(stringResource(if (delta < 0) R.string.catalog_layout_move_up else R.string.catalog_layout_move_down),

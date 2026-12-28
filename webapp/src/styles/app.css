@@ -1353,6 +1353,17 @@ input:focus-visible {
   gap: 0.4rem;
   flex: 0 0 auto;
 }
+#addon-order .addon-search,
+#addon-order .addon-search .addon-actions {
+  flex-wrap: wrap;
+}
+#addon-order .addon-search .addon-text {
+  flex-basis: 12rem;
+  overflow-wrap: anywhere;
+}
+#addon-order .addon-search .addon-actions {
+  max-width: 100%;
+}
 .addon-logo {
   width: 44px;
   height: 44px;
@@ -2522,6 +2533,28 @@ video::cue {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-sm);
+}
+.library-finish {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+.library-finish .chip {
+  min-width: 44px;
+  min-height: 44px;
+  justify-content: center;
+}
+.library-finish p, .library-count {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.library-length {
+  display: block;
+  margin-top: 0.2rem;
+  font-size: 0.85rem;
 }
 .library-head {
   flex-wrap: wrap;

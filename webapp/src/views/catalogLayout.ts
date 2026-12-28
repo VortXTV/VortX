@@ -1,8 +1,9 @@
-import { catalogRefs, supportsCatalogGenre, type CatalogRef } from "../lib/addon";
+import { acceptsCatalog, catalogRefs, supportsCatalogGenre, type CatalogRef } from "../lib/addon";
 import { escapeHtml } from "../lib/dom";
 import { catalogKey, openHomeViewer } from "../lib/homeChoices";
 import {
-  blankLayout, exportFolders, folderID, hiddenByLayout, importXperience, isBingeCat, layoutName, readLayout, visibleBingeSearch, type HomeLayout, type HomeFolder,
+  blankLayout, exportFolders, exportGuard, folderID, hiddenByLayout, importXperience, isBingeCat, layoutGenre, layoutName,
+  readLayout, visibleBingeSearch, type HomeLayout, type HomeFolder,
 } from "../lib/homeLayout";
 import { newProfileEditEventID } from "../lib/nativeProfileEvents";
 import { catalogLayoutDigest } from "../lib/nativeSyncProjection";
@@ -27,28 +28,45 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
   wire.forEach((key, i) => { if (excluded.has(key)) blocked.add(i); });
   const indices = refs.map((_, i) => i).sort((a, b) => (rank.get(wire[a]) ?? Infinity) - (rank.get(wire[b]) ?? Infinity));
   const hidden = new Set(blocked);
+  const required = refs.map(({ def }) => !acceptsCatalog(def, "browse"));
+  indices.forEach(i => { if (required[i]) hidden.add(i); });
   const genres = new Map<number, string>();
-  const fallback = { indices, hidden, blocked, genres, editable: false, names: {} as Record<number, string>, bind: () => {} };
+  const fallback = { indices, hidden, blocked, genres, editable: false, names: {} as Record<number, string>,
+    readable: () => false, allowedGenre: () => false, bind: () => {} };
   if (!viewer) return fallback;
   const key = "vortx.web.catalog-layout.v1." + viewer.binding;
-  let raw: string | null;
+  const legacyKey = "vortx.web.hiddenRails.v1", discovery = JSON.stringify(received);
+  let raw: string | null, legacyHidden: string | null;
   let saved: HomeLayout;
   try {
     raw = localStorage.getItem(key);
+    legacyHidden = localStorage.getItem(legacyKey);
     const parsed = readLayout(raw);
     if (!parsed) return fallback;
     saved = parsed;
   } catch { return fallback; }
+  const publishable = exportGuard(addons);
+  const allowedGenre = (i: number, genre: string) => layoutGenre(genre, publishable) &&
+    supportsCatalogGenre(refs[i], genre) && keys[i] === catalogKey(refs[i]);
+  // A queued page can resume before another tab's visibility change delivers its storage event.
+  const readable = () => {
+    try { return localStorage.getItem(key) === raw; } catch { return false; }
+  };
+  const needsGenre = (i: number) => {
+    const genre = saved.genres?.[keys[i]];
+    return genre ? !allowedGenre(i, genre) : required[i];
+  };
   const names: Record<number, string | undefined> = {};
   indices.forEach(i => {
     names[i] = saved.names[keys[i]];
     const genre = saved.genres?.[keys[i]];
     if (genre) genres.set(i, genre);
-    if (hiddenByLayout(saved, keys[i]) || (genre && !supportsCatalogGenre(refs[i], genre))) hidden.add(i);
+    if (blocked.has(i) || hiddenByLayout(saved, keys[i]) || needsGenre(i)) hidden.add(i);
+    else hidden.delete(i);
   });
 
   // Ambiguous or oversized manifests disable edits, but never cancel saved exclusions or filters.
-  if (refs.length > 512 || new Set(keys).size !== keys.length) return fallback;
+  if (refs.length > 512 || new Set(keys).size !== keys.length) return { ...fallback, readable, allowedGenre };
 
   function bind(current: () => boolean, title: (ref: CatalogRef) => string, visibility: (index: number, hide: boolean, changed: boolean) => void,
     retire: () => void, resetWatch: () => void) {
@@ -69,7 +87,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
     const bingeRows = available.filter(i => installed.includes(refs[i].addon));
     const browse = new Set(catalogRefs(installed).map(ref => ref.def));
     const groupID = folderID(["bingecat"]);
-    let editing = false, choosing: number | undefined, opened: string | undefined;
+    let editing = false, choosing: number | undefined, filtering: number | undefined, opened: string | undefined;
     const binding = viewer!.binding;
     const returning = back?.binding === binding && index.has(back.row) && !hidden.has(index.get(back.row)!) &&
       saved.folders.some(f => f.id === back.folder && f.rows.includes(back.row)) ? back : undefined;
@@ -84,11 +102,16 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
         returns.set(home, { binding, folder: opened, row: keys[i], href });
       }
     });
+    // Missing options means the declared extra accepts text. An explicit empty list permits no values.
+    const genreOptions = (i: number) => supportsCatalogGenre(refs[i])
+      ? refs[i].def.extra?.find(extra => extra.name === "genre")?.options ?? undefined : [];
+    const canChoose = (options?: string[]) => !options || options.some(value => layoutGenre(value, publishable));
     const name = (i: number) => {
       const label = saved.names[keys[i]] ?? title(refs[i]);
       const genre = saved.genres?.[keys[i]];
-      if (!genre) return label;
-      return label + " · " + genre + (supportsCatalogGenre(refs[i], genre) ? "" : " (unavailable)");
+      if (!genre) return required[i] ? label + (canChoose(genreOptions(i)) ? " · Choose a genre" : " · Genre unavailable") : label;
+      if (!layoutGenre(genre, publishable)) return label + " · Genre unavailable";
+      return label + " · " + genre + (allowedGenre(i, genre) ? "" : " (unavailable)");
     };
     const members = (folder: HomeFolder) => folder.rows.filter(key => index.has(key)).sort(byPin);
     const byPin = (a: string, b: string) => Number(saved.pinned.includes(b)) - Number(saved.pinned.includes(a));
@@ -110,14 +133,32 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
       output.value = "";
       panel.hidden = true;
     }
-    document.getElementById("xperience-export")!.addEventListener("click", () => {
-      if (!active() || !editing) return;
-      clearExport();
+    function portable() {
       const folders = roots().flatMap(id => {
         const group = saved.folders.find(folder => folder.id === id);
         return group && !saved.hidden.includes(id) ? [{ ...group, rows: members(group).filter(key => !saved.hidden.includes(key)) }] : [];
       });
-      const { json, omitted: skipped } = exportFolders(safeRefs, folders, saved.pinned, addons, saved.genres);
+      return exportFolders(safeRefs, folders, saved.pinned, addons, saved.genres);
+    }
+    function canShare(event: Event): boolean {
+      try {
+        if (editing && active() && readable() && localStorage.getItem(legacyKey) === legacyHidden &&
+            JSON.stringify(viewer?.current()?.catalogLayout) === discovery &&
+            (event.currentTarget !== panel || output.value === portable().json)) return true;
+      } catch { /* An unreadable visibility grant cannot release a prepared file. */ }
+      event.preventDefault();
+      clearExport();
+      status.textContent = "Home has changed. Reload Home before exporting.";
+      return false;
+    }
+    // Recheck a prepared file or selection before the browser can copy or save it.
+    for (const action of ["click", "auxclick", "copy", "cut", "dragstart", "contextmenu"]) {
+      panel.addEventListener(action, canShare, true);
+    }
+    document.getElementById("xperience-export")!.addEventListener("click", event => {
+      if (!canShare(event)) return;
+      clearExport();
+      const { json, omitted: skipped } = portable();
       const missing = saved.folders.flatMap(group => group.rows).filter(key => !index.has(key)).length;
       const omitted = skipped + available.length - safeRefs.length + missing;
       const omissions = omitted ? ` ${omitted} ungrouped, hidden, unavailable, ambiguous or private catalogue${omitted === 1 ? "" : "s"} omitted.` : "";
@@ -127,7 +168,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
       panel.hidden = false;
       try {
         url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
-        download.href = url;
+        download.setAttribute("href", url);
         download.hidden = false;
       } catch { download.hidden = true; }
       output.focus();
@@ -147,7 +188,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
         status.textContent = "Could not save. Reload Home and try again.";
         return false;
       }
-      choosing = undefined;
+      choosing = filtering = undefined;
       clearImport();
       clearExport();
       paintHome();
@@ -156,8 +197,15 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
       return true;
     }
 
-    const parseImport = (text: string) => importXperience(text, safeRefs, saved);
+    const parseImport = (text: string) => importXperience(text, safeRefs, saved, addons);
     const clearImport = bindImport(() => editing && active(), parseImport, status, ({ groups, genres: importedGenres }) => {
+      for (const [key, genre] of Object.entries(importedGenres)) {
+        const i = index.get(key);
+        if (i === undefined || !allowedGenre(i, genre)) {
+          status.textContent = "An imported genre is unavailable. Preview the file again.";
+          return false;
+        }
+      }
       const ids = groups.map(group => group.id);
       const moved = new Set(groups.flatMap(group => group.rows));
       const kept = saved.folders.filter(group => !ids.includes(group.id))
@@ -200,8 +248,15 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
         row.querySelector(".rail-hide")!.setAttribute("aria-label", "Hide " + label);
         const addon = refs[i].addon.manifest.name;
         row.querySelector("[data-feature]")!.setAttribute("aria-label", "Feature " + label + " from " + (layoutName(addon) ? addon : "catalogue"));
-        const genre = saved.genres?.[keys[i]];
-        row.hidden = hiddenByLayout(saved, keys[i]) || (!!genre && !supportsCatalogGenre(refs[i], genre));
+        row.hidden = hiddenByLayout(saved, keys[i]) || needsGenre(i);
+      }
+      if (available.some(i => !hiddenByLayout(saved, keys[i]) && needsGenre(i))) {
+        const notice = document.createElement("p");
+        notice.id = "home-genre-notice";
+        notice.className = "muted";
+        notice.setAttribute("role", "status");
+        notice.textContent = "Some catalogues need a genre or no longer offer your selection. Check Home layout.";
+        home.appendChild(notice);
       }
       for (const id of roots()) {
         const i = index.get(id);
@@ -309,7 +364,14 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
           if (row !== undefined) {
             const addon = refs[row].addon;
             const source = layoutName(addon.manifest.name) ? addon.manifest.name : "Catalogue";
-            return layoutEntry(saved, { ...flags, number: row, name: name(row), group,
+            const selected = saved.genres?.[key];
+            const options = genreOptions(row);
+            const expanded = filtering === row;
+            const genre = selected || canChoose(options) ? {
+              expanded, selected: selected && layoutGenre(selected, publishable) ? selected : undefined,
+              options: expanded && options ? [...new Set(options.filter(value => layoutGenre(value, publishable)))] : undefined,
+            } : undefined;
+            return layoutEntry(saved, { ...flags, number: row, name: name(row), group, genre,
               source: source + " · Add-on " + (addons.indexOf(addon) + 1) }, choosing === row);
           }
           const number = saved.folders.findIndex(folder => folder.id === key);
@@ -347,6 +409,14 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
       commit({ ...saved, ...change }, `Moved to ${to + 1} of ${order.length}.`, focus);
     }
 
+    list.addEventListener("keydown", event => {
+      if (event.key !== "Enter" || event.defaultPrevented || event.isComposing || event.repeat || filtering === undefined) return;
+      const input = document.getElementById("catalog-custom-" + filtering) as HTMLInputElement | null;
+      if (!input?.value.trim() || event.target !== input) return;
+      event.preventDefault();
+      document.getElementById("catalog-applygenre-" + filtering)?.click();
+    });
+
     list.addEventListener("click", event => {
       const button = (event.target as HTMLElement).closest("button");
       if (!editing || !active() || !button?.isConnected || button.disabled) return;
@@ -362,6 +432,30 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
         return;
       }
       if (!id) return;
+      if (action === "genre" || action === "cancelgenre") {
+        choosing = undefined;
+        filtering = filtering === i ? undefined : i;
+        paintEditor(filtering === undefined ? "catalog-genre-" + i : undefined);
+        const menu = list.querySelector<HTMLElement>(".layout-genres");
+        (menu?.querySelector<HTMLElement>('[aria-pressed="true"]') ?? menu?.querySelector<HTMLElement>("input, button"))?.focus();
+        return;
+      }
+      if (action === "pick" || action === "applygenre" || action === "clear") {
+        if (folder || filtering !== i) return;
+        const input = document.getElementById("catalog-custom-" + i) as HTMLInputElement | null;
+        const value = action === "clear" ? undefined : input?.value.trim() ?? button.textContent ?? "";
+        if (catalogKey(refs[i]) !== id || !refs[i].addon.manifest.catalogs?.includes(refs[i].def) ||
+            (value !== undefined && !allowedGenre(i, value))) {
+          status.textContent = input ? "Enter a short, supported genre without a link or access key." : "This genre is unavailable. Reload Home.";
+          input?.focus();
+          return;
+        }
+        const genres = { ...saved.genres };
+        if (value === undefined) delete genres[id]; else genres[id] = value;
+        const focus = value === undefined && !canChoose(genreOptions(i)) ? "catalog-pin-" + i : "catalog-genre-" + i;
+        commit({ ...saved, genres }, value ? "Genre applied." : "Genre cleared.", focus);
+        return;
+      }
       if (action === "up" || action === "down") move(id, action === "up" ? -1 : 1, button.id);
       if (action === "pin") {
         const pinned = saved.pinned.includes(id) ? saved.pinned.filter(key => key !== id) : [...saved.pinned, id];
@@ -370,6 +464,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
       if (action === "visibility") toggleHidden(i, folder);
       if (action === "folder" || action === "cancel") {
         if (!saved.folders.length) { status.textContent = "Create a folder first."; document.getElementById("folder-new")!.focus(); return; }
+        filtering = undefined;
         choosing = choosing === i ? undefined : i;
         paintEditor(choosing === undefined ? "catalog-folder-" + i : undefined);
         if (choosing !== undefined) list.querySelector<HTMLElement>(".layout-destinations")?.querySelector("button")?.focus();
@@ -410,7 +505,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
       if (editing) {
         paintEditor("catalog-done");
       } else {
-        choosing = undefined;
+        choosing = filtering = undefined;
         clearImport();
         clearExport();
         edit.focus();
@@ -435,7 +530,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
     }
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || !active()) return;
-      if (editing) edit.click();
+      if (editing) (list.querySelector<HTMLElement>("[data-genre-cancel]") ?? edit).click();
       else home.querySelector<HTMLElement>('[data-home-folder][aria-expanded="true"]')?.click();
     };
     const storage = (event: StorageEvent) => { if (event.key === key) retire(); };
@@ -446,6 +541,12 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
     origin?.focus();
     return {
       refreshPreview() { if (editing) previewOrder(roots()); },
+      withdrawn(i: number) {
+        if (!active() || !genres.has(i) || allowedGenre(i, genres.get(i)!)) return;
+        paintHome();
+        if (editing) paintEditor("catalog-genre-" + i);
+        status.textContent = "This genre is unavailable. Clear it or choose another genre.";
+      },
       rendered(i: number) {
         const panel = rows[i]?.closest<HTMLElement>(".home-folder-rows");
         if (panel) showEmptyState(panel);
@@ -461,5 +562,5 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
       },
     };
   }
-  return { indices, names, hidden, blocked, genres, bind, editable: true };
+  return { indices, names, hidden, blocked, genres, readable, allowedGenre, bind, editable: true };
 }

@@ -14,7 +14,8 @@ enum VortXEdgeAuth { static func sign(_ request: inout URLRequest) {} }
 @MainActor
 private final class MemoryStorage: LiveTVStorage {
     var values: [String: Data] = [:]
-    func data(forKey key: String) -> Data? { values[key] }
+    var reads = 0
+    func data(forKey key: String) -> Data? { reads += 1; return values[key] }
     func setData(_ data: Data?, forKey key: String) { values[key] = data }
 }
 
@@ -25,6 +26,7 @@ enum LiveTVPreferencesTests {
         library()
         numbers()
         stationNumbers()
+        channelLayout()
         reminders()
         eventReminders()
         await fetchedReminders()
@@ -92,6 +94,83 @@ enum LiveTVPreferencesTests {
               LiveTVLibraryPolicy.channels(for: ["tv|3", "tv|gone", "tv|1"], in: channels).map(\.name) == ["Three", "One"])
     }
 
+    static func channelLayout() {
+        let storage = MemoryStorage()
+        let profile = UUID(), second = UUID()
+        let live = LiveTVPreferences(storage: storage, profileID: profile.uuidString)
+        let first = channel("private-channel", "Private channel name")
+        let secondStation = channel("other", "Other")
+        let group = "rail." + LiveGuideChannel.digest("Private group")
+        let hidden = "rail." + LiveGuideChannel.digest("Not shown")
+        let arriving = "rail." + LiveGuideChannel.digest("Later group")
+        let source = LiveGuideChannel.digest("https://example.invalid/private-credential")
+        let slot = LiveChannelLayout.Scope(binding: live.binding, viewer: profile, owner: "first", playlist: source)
+        let other = LiveChannelLayout.Scope(binding: live.binding, viewer: profile, owner: "first",
+                                            playlist: LiveGuideChannel.digest("https://example.invalid/second"))
+        let sameProfile = LiveChannelLayout.Scope(binding: live.binding, viewer: profile, owner: "second", playlist: source)
+        let empty = LiveChannelLayout()
+        var layout = empty
+        layout.toggleGroup(hidden)
+        layout.toggleChannel(first.key)
+        layout.groupOrder = .ascending
+        layout.channelOrder = .descending
+        layout.setHideNew(true, current: [group, hidden])
+        check("hide new preserves both visible and deliberately hidden groups",
+              !layout.hidesGroup(group) && layout.hidesGroup(hidden) && layout.hidesGroup(arriving))
+        var later = layout
+        later.setHideNew(false, current: [group, hidden, arriving])
+        check("turning off hide new keeps groups already hidden and admits future groups",
+              later.hidesGroup(arriving) && !later.hidesGroup("future"))
+        layout.toggleGroup(arriving)
+        check("a new group can be explicitly shown while the option stays on",
+              !layout.hidesGroup(arriving) && layout.hideNew && layout.hidesChannel(first.key) && !layout.hidesChannel(secondStation.key))
+        layout.moveFirst(group, groups: true)
+        layout.moveFirst(first.key, groups: false)
+        var off = layout
+        off.setHideNew(false, current: [])
+        check("disabling hide new restores only implicit hides",
+              !off.hideNew && off.hidesGroup(hidden) && !off.hidesGroup("unknown"))
+        let initialReads = storage.reads
+        check("revoked sessions cannot even read a layout",
+              live.layout(for: slot, current: { false }) == nil && storage.reads == initialReads)
+        check("opening an untouched playlist writes nothing",
+              live.layout(for: slot, current: { true }) == empty && storage.values.isEmpty)
+        check("an edit requires current authority throughout the storage read",
+              !live.save(layout, replacing: empty, for: slot, current: { storage.reads == initialReads + 1 }) && storage.values.isEmpty)
+        check("a current viewer can customise one playlist",
+              live.save(layout, replacing: empty, for: slot, current: { true }) &&
+              live.layout(for: slot, current: { true }) == layout && storage.values.count == 1)
+        check("no playlist credential, station name, raw ID, group name or account is stored",
+              storage.values.allSatisfy { key, value in
+                  let raw = key + String(decoding: value, as: UTF8.self)
+                  return !["https", "example", "private-", "Private", "first", "Later group"].contains(where: raw.contains)
+              })
+        check("layouts do not follow another playlist, account with the same profile or stale editor",
+              live.layout(for: other, current: { true }) == empty &&
+              live.layout(for: sameProfile, current: { true }) == empty &&
+              !live.save(off, replacing: empty, for: slot, current: { true }))
+        var invalid = layout
+        invalid.toggleChannel("https://invalid.example/credential")
+        check("storage rejects names or credentials even if a malformed editor supplies them",
+              !live.save(invalid, replacing: layout, for: slot, current: { true }))
+        live.bind(profileID: second.uuidString)
+        let secondSlot = LiveChannelLayout.Scope(binding: live.binding, viewer: second, owner: "first", playlist: source)
+        check("profile switches revoke old layout reads and edits", live.layout(for: slot, current: { true }) == nil &&
+              !live.save(empty, replacing: layout, for: slot, current: { true }) &&
+              live.layout(for: secondSlot, current: { true }) == empty)
+        live.bind(profileID: profile.uuidString)
+        let fresh = LiveChannelLayout.Scope(binding: live.binding, viewer: profile, owner: "first", playlist: source)
+        check("a return to the same profile needs a fresh editor and respects earlier choices",
+              live.layout(for: slot, current: { true }) == nil && live.layout(for: fresh, current: { true }) == layout)
+        let sibling = LiveChannelLayout.Scope(binding: live.binding, viewer: profile, owner: "first",
+                                              playlist: LiveGuideChannel.digest("https://example.invalid/second"))
+        live.toggleFavourite(first.key)
+        check("reset removes only that playlist and leaves favourite channels alone",
+              live.save(off, replacing: empty, for: sibling, current: { true }) &&
+              live.save(empty, replacing: layout, for: fresh, current: { true }) &&
+              live.layout(for: fresh, current: { true }) == empty && storage.values.count == 2 && live.isFavourite(first.key))
+    }
+
     static func stationNumbers() {
         let storage = MemoryStorage()
         let live = LiveTVPreferences(storage: storage, profileID: "viewer")
@@ -126,6 +205,13 @@ enum LiveTVPreferencesTests {
         let clash = again.numbering(for: [other, numbered, other], binding: again.binding)
         check("no duplicate number silently chooses a provider",
               clash.conflict && clash.byNumber[701] == nil && Set(clash.byKey.values).count == 2)
+        let restricted = clash.restricted(to: [other])
+        check("a hidden duplicate cannot silently reassign a disputed shortcut",
+              restricted.byNumber[701] == nil && restricted.byKey[other.key] == clash.byKey[other.key] &&
+              restricted.byKey[numbered.key] == nil && restricted.byNumber.count == 1)
+        let one = initial.restricted(to: [first])
+        check("a hidden station cannot be previewed and leaves no keypad prefix",
+              one.byNumber[701] == nil && !one.prefixes.contains(70) && one.byNumber[1] == first)
         let large = (0..<5000).map { channel("station\($0)", "Station") }
         let all = again.numbering(for: large, binding: again.binding)
         check("5,000 stations use one lookup table in both directions",

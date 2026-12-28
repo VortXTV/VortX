@@ -142,6 +142,19 @@
   padding-inline-start: var(--space-sm);
   margin-inline-start: var(--space-xs);
 }
+.layout-genres {
+  padding: var(--space-sm);
+  margin-top: var(--space-xs);
+  background: var(--bg);
+  border-radius: var(--radius-control);
+}
+.layout-genres .board-unhide {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.layout-genres .search-input {
+  max-width: 23rem;
+}
 .layout-rename,
 .layout-destinations {
   margin-top: var(--space-xs);

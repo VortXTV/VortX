@@ -1,10 +1,14 @@
 import { bindPosterOwner } from "../lib/posterOwner";
 import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
-import { acceptsCatalog, catalogPages, distinctTitles, fetchSearchPage, searchableRefs, supportsResource, type CatalogRef } from "../lib/addon";
+import { acceptsSearch, catalogPages, distinctTitles, fetchSearchPage, searchableRefs, searchType, type CatalogRef } from "../lib/addon";
+import { onSearchStorageChanged, ordinarySearch } from "../lib/addonSearch";
 import { exportGuard, layoutName, readLayout, visibleBingeSearch } from "../lib/homeLayout";
 import { openHomeViewer } from "../lib/homeChoices";
 import { discoverTypes } from "./discover";
+import { replaceRoute } from "../lib/router";
+import { acceptNewLocalViewer } from "../lib/profiles";
+import { onSessionAuthority } from "../lib/vault";
 import { escapeHtml } from "../lib/dom";
 import { posterCard, updatePageAction } from "./board";
 import { addRecentSearch, recentSearches } from "../lib/store";
@@ -39,6 +43,7 @@ interface BingeSearch {
   current: () => boolean;
   custom: boolean;
   labels: string[];
+  allows?: (addon: Addon, type: string) => boolean;
 }
 
 /** Capture the visible set once. A revised layout invalidates this form and all held page actions. */
@@ -55,13 +60,10 @@ function bindBingeSearch(addons: Addon[]): (query: string) => BingeSearch {
     hidden = localStorage.getItem(legacy);
     const saved = readLayout(raw);
     if (!saved) return unavailable;
-    candidates = visibleBingeSearch(owner.addons, saved, viewer.catalogLayout?.hidden);
+    candidates = visibleBingeSearch(owner.addons, saved, viewer.catalogLayout?.hidden)
+      .filter(({ addon, def }) => owner.search?.allows(addon, def.type));
   } catch { return unavailable; }
-  const grants = candidates.map(({ addon, def }) => {
-    const transport = addon.transportUrl, provider = addon.manifest.id, type = def.type, id = def.id;
-    return () => addon.transportUrl === transport && addon.manifest.id === provider &&
-      def.type === type && def.id === id && supportsResource(addon, "catalog", type);
-  });
+  const grants = candidates.map(ref => searchGrant(ref));
   const current = () => {
     try {
       const profile = viewer.current();
@@ -96,13 +98,26 @@ function bindBingeSearch(addons: Addon[]): (query: string) => BingeSearch {
     if (!current()) return unavailable();
     const types = new Set<string>();
     const refs = candidates.filter((ref, i) => {
-      if ((selected >= 0 && i !== selected) || types.has(ref.def.type) || !acceptsCatalog(ref.def, "search", query)) return false;
-      types.add(ref.def.type);
+      const type = searchType(ref.def.type);
+      if ((selected >= 0 && i !== selected) || types.has(type) || !acceptsSearch(ref, query)) return false;
+      types.add(type);
       return true;
     });
-    return { refs, current, custom: true, labels: refs.map(ref => labels[candidates.indexOf(ref)]) };
+    return { refs, current: () => current() && refs.every(ref => acceptsSearch(ref, query)),
+      custom: true, allows: owner.search?.allows, labels: refs.map(ref => labels[candidates.indexOf(ref)]) };
   };
 }
+
+// Re-check the captured manifest as well as the installation before dispatch, after a reader
+// wait, and before showing a result. An old grant cannot follow a replaced definition.
+function searchGrant({ addon, def }: CatalogRef, query?: string) {
+  const transport = addon.transportUrl, provider = addon.manifest.id, type = def.type, id = def.id;
+  return () => addon.transportUrl === transport && addon.manifest.id === provider &&
+    def.type === type && def.id === id && addon.manifest.catalogs?.includes(def) &&
+    acceptsSearch({ addon, def }, query);
+}
+
+let unwatchSearch: (() => void) | undefined;
 
 // Detail may leave the old form in the DOM underneath its overlay.
 let formRevision = 0;
@@ -113,7 +128,7 @@ export function bindSearchForm(getAddons: () => Addon[], submit: (query: string)
   const form = document.getElementById("search-form");
   const input = document.getElementById("search-input") as HTMLInputElement | null;
   if (!form || !input) return;
-  const addons = getAddons(), viewer = addonOrder(addons, "search").current;
+  const addons = getAddons(), order = addonOrder(addons, "search"), viewer = order.current;
   const bingecat = form.hasAttribute("data-bingecat") ? bindBingeSearch(addons) : undefined;
   const binding = ++formRevision;
   const mounted = () => binding === formRevision && document.getElementById("search-form") === form &&
@@ -123,6 +138,27 @@ export function bindSearchForm(getAddons: () => Addon[], submit: (query: string)
     window.clearTimeout(timer);
     revision++;
     cancelSuggestions();
+  };
+  // A different tab can change exclusions while this page is visible. Retire the entire
+  // form, including already painted titles, and wait for fresh input before sending anything.
+  unwatchSearch?.();
+  const refresh = (key: string | null) => {
+    if ((key !== null && key !== order.search?.key) || binding !== formRevision || document.getElementById("search-form") !== form) return;
+    const host = form.closest(".discover")?.parentNode;
+    const focused = document.activeElement === input;
+    disposeSearch(true);
+    if (!(host instanceof HTMLElement)) return;
+    if (key === null) acceptNewLocalViewer();
+    renderSearchShell(host, "", !!bingecat);
+    bindSearchForm(getAddons, submit);
+    if (focused) document.getElementById("search-input")?.focus();
+  };
+  const unsubscribe = onSearchStorageChanged(refresh);
+  const offSession = onSessionAuthority(() => refresh(null));
+  unwatchSearch = () => {
+    unsubscribe();
+    offSession();
+    cancel();
   };
   const defer = (ms: number, perform: () => void) => {
     if (!mounted()) return;
@@ -142,6 +178,17 @@ export function bindSearchForm(getAddons: () => Addon[], submit: (query: string)
   });
   // On the dedicated surface, no text goes into the address bar, recents or typeahead.
   if (bingecat) return;
+  // A storage change may retire the viewer before the event that repaints this form.
+  // Catch both ordinary navigation and middle-click while the links still exist.
+  const stopStaleLink = (event: Event) => {
+    if ((event.target as Element | null)?.closest("a") && !mounted()) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  };
+  const shell = form.closest(".discover");
+  shell?.addEventListener("click", stopStaleLink, true);
+  shell?.addEventListener("auxclick", stopStaleLink, true);
   input.addEventListener("input", () => {
     const q = input.value.trim();
     defer(220, () => {
@@ -185,19 +232,39 @@ function cancelGrid(): void {
   paging = null;
 }
 
-export function disposeSearch(): void {
+export function disposeSearch(clearVisible = false): void {
   formRevision++;
+  unwatchSearch?.();
+  unwatchSearch = undefined;
   cancelGrid();
   hideSuggestions();
+  if (!clearVisible) return;
+  const surface = document.getElementById("search-form")?.closest(".discover");
+  if (surface) surface.innerHTML = '<p class="muted" role="status">Refreshing Search…</p>';
+  if (/^#\/search(?:\/|$)/.test(globalThis.location?.hash ?? "")) {
+    replaceRoute({ name: "search", query: "" });
+    document.title = "Search · VortX";
+  }
 }
 
 // Keep one searchable catalogue per type. An explicit order decides both which one and which
 // results come first, without sending a query to any additional provider.
 function searchOrder(addons: Addon[], query?: string) {
   const order = addonOrder(addons, "search");
-  const refs = searchableRefs(order.addons, discoverTypes(order.addons, "search"), query);
+  // A disabled first choice can expose the next provider. BingeCat always needs its
+  // dedicated submission and must never inherit a generic query or a focus suggestion.
+  const ordinary = order.addons.filter(ordinarySearch);
+  const refs = searchableRefs(ordinary, discoverTypes(ordinary, "search"), query, ({ addon, def }) =>
+    order.search?.allows(addon, def.type) ?? true);
+  const grants = refs.map(ref => searchGrant(ref, query));
   if (order.custom) refs.sort((a, b) => order.addons.indexOf(a.addon) - order.addons.indexOf(b.addon));
-  return { ...order, refs };
+  const safe = exportGuard(order.addons);
+  const labels = refs.map(({ addon, def }, i) => {
+    const name = addon.manifest.name;
+    const provider = layoutName(name) && safe(name) ? name : "Add-on " + (i + 1);
+    return layoutName(def.type) && safe(def.type) ? provider + " · " + def.type : provider;
+  });
+  return { ...order, refs, labels, allows: order.search?.allows, current: () => order.current() && grants.every(valid => valid()) };
 }
 
 /** Keep healthy cursors independent of an unavailable catalog and its pending offset. */
@@ -242,17 +309,18 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
     if (suggest) void updateSearchSuggestions(addons, "");
     return;
   }
-  if (record) addRecentSearch(query);
+  const selection = bingecat ?? searchOrder(addons, query);
+  const { refs, custom, current } = selection;
+  if (record && refs.length && "bound" in selection && selection.bound && current()) addRecentSearch(query);
   grid.innerHTML = `<p class="muted">Searching for “${escapeHtml(query)}”…</p>`;
   if (wrap) wrap.innerHTML = "";
-  const { refs, custom, current } = bingecat ?? searchOrder(addons, query);
   const route = globalThis.location?.hash;
   const p: SearchPaging = {
     controller: new AbortController(),
     query,
     refs: refs.map((ref, index) => {
-      const page = catalogPages(ref, query, { privateCatalog: !!bingecat });
-      if (bingecat) page.label = bingecat.labels[index];
+      const page = catalogPages(ref, query, { include: item => selection.allows?.(ref.addon, item.type) ?? true });
+      page.label = selection.labels[index];
       return page;
     }),
     seen: new Set<string>(),
@@ -268,10 +336,13 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
   const pages = p.refs.map(ref => ref.read(p.current, p.controller.signal));
   if (suggest) void updateSearchSuggestions(addons, query, { pages, current: p.current });
   if (!refs.length) {
+    const eligible = bingecat ? undefined : searchOrder(addons);
     grid.innerHTML = bingecat
       ? '<p class="muted">BingeCat has no search catalogue for this query. Check <a href="#/addons">Add-ons</a>.</p>'
-      : searchOrder(addons).refs.length
+      : eligible?.refs.length
       ? `<p class="muted">Your add-ons don’t accept this query. Try a different search.</p>`
+      : eligible?.addons.length
+      ? '<p class="muted">No eligible search is on. Check Search in <a href="#/addons">Add-ons</a>.</p>'
       : `<p class="muted">No search-capable add-on is installed yet. Add one on the Add-ons page.</p>`;
     return;
   }
@@ -351,7 +422,7 @@ function cancelSuggestions(): void {
  *  not need every source). De-duped by id, capped at `limit`. [] on any failure. */
 async function fetchSuggestions(addons: Addon[], query: string, mounted: () => boolean, signal: AbortSignal,
   preview?: SearchPreview, limit = 6): Promise<MetaItem[] | null> {
-  const { refs, current: owner } = searchOrder(addons, query);
+  const { refs, current: owner, allows } = searchOrder(addons, query);
   const current = () => mounted() && owner();
   if (!refs.length) return [];
   const seen = new Set<string>();
@@ -366,7 +437,7 @@ async function fetchSuggestions(addons: Addon[], query: string, mounted: () => b
     }
     if (!current()) return null;
     for (const m of metas) {
-      if (seen.has(m.id)) continue;
+      if (seen.has(m.id) || (allows && !allows(ref.addon, m.type))) continue;
       seen.add(m.id);
       out.push(m);
       if (out.length >= limit) return out;
@@ -411,7 +482,7 @@ export function hideSuggestions(): void {
 export async function updateSearchSuggestions(addons: Addon[], query: string, preview?: SearchPreview): Promise<void> {
   const q = query.trim();
   cancelSuggestions();
-  const recents = recentSearches().filter(
+  const recents = viewerRecents().filter(
     (r) => r.toLowerCase() !== q.toLowerCase() && (!q || r.toLowerCase().includes(q.toLowerCase())),
   );
   const recentHtml = recents.slice(0, 5).map(recentRow).join("");
@@ -431,9 +502,18 @@ function prompt(): string {
   return `<p class="muted">Type a title to search across your installed catalog add-ons.</p>`;
 }
 
+/** Navigation can fall back to the owner. A missing or temporary viewer cannot borrow
+ * that history, even when a cross-tab change rebuilds the form before navigation. */
+function viewerRecents(): string[] {
+  const viewer = addonOrder([], "search");
+  if (!viewer.bound) return [];
+  const recents = recentSearches();
+  return viewer.current() ? recents : [];
+}
+
 /** Recent-search chips (one-tap repeat), or the prompt when there is no history. */
 function recentChips(): string {
-  const recents = recentSearches();
+  const recents = viewerRecents();
   if (!recents.length) return prompt();
   const chips = recents
     .map((q) => `<a class="chip recent-chip" href="#/search/${encodeURIComponent(q)}">${escapeHtml(q)}</a>`)
