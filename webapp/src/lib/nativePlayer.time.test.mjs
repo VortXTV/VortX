@@ -18,7 +18,7 @@ const mocks = {
     export const captureNativePlayback = () => () => true;
     export const captureNativeTracks = () => undefined, captureNativeReplay = () => undefined;
     export const captureNativeSound = () => s.applySound;
-    export const playTorrent = async (...args) => { if (s.applySound) s.launchSound = args[5]?.(); return true; };
+    export const playTorrent = async (...args) => { s.startSeconds = args[1]; if (s.applySound) s.launchSound = args[5]?.(); return true; };
     export const stopTorrent = async () => {};
     export const seekNative = async value => { s.seeks.push(value); return s.pendingSeek; };
     export const setNativePaused = async (value) => { s.paused.push(value); };
@@ -949,5 +949,31 @@ test("native desktop shows shared film preferences, explains absent timing and n
     row("reset").click();
     await closeNative();
     host.remove();
+  });
+});
+
+test("provider-bound desktop playback leaves the general resume point and completion untouched", async () => {
+  const { recordProgress } = await import("./store.ts");
+  await withTimers(async ({ fire }) => {
+    const host = bridge.host = dom.document.createElement("div");
+    dom.document.body.appendChild(host);
+    const item = { id: "local-film", type: "movie", name: "Another film" };
+    recordProgress(item, 45, 100);
+    assert.equal(cwPosition(item.id), 45);
+    try {
+      await playNative({ infoHash: "a".repeat(40), fileIdx: 2 }, "Film", { item, providerBound: true });
+      assert.equal(bridge.startSeconds, 0);
+      bridge.progress({ positionMs: 65000, durationMs: 100000 }, true);
+      assert.equal(cwPosition(item.id), 45);
+      bridge.progress({ positionMs: 98000, durationMs: 100000 }, true);
+      bridge.terminal = { state: "idle", reason: "eof", sessionId: "2" };
+      fire(2000);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(cwPosition(item.id), 45);
+    } finally {
+      delete bridge.terminal;
+      await closeNative();
+      host.remove();
+    }
   });
 });

@@ -44,12 +44,11 @@ class LiveStationBoard internal constructor(
     data class Rail(
         val id: String, val title: String, val items: List<Listing>, val source: String? = null,
         internal val incomplete: Boolean = false,
+        internal val lockAliases: Set<String> = emptySet(),
     )
 
     // Resolve provider collisions, schedule vetoes and number claims before applying display choices.
-    internal val allChannels = LiveGuidePolicy.channels(catalogs) { base, id ->
-        layouts.isEmpty() || base.isEmpty() || layouts[guideDigest(base)]?.groupHidden(guideDigest(id)) != true
-    }.let { rows -> if (searchProjection) rows.map { it.copy(legacyAllowed = false) } else rows }
+    internal val allChannels: List<LiveGuideChannel>
     internal val playlists: Map<String, List<Rail>>
     internal val lockSources: List<String>
     internal val incompleteLocks: Boolean
@@ -59,11 +58,16 @@ class LiveStationBoard internal constructor(
     private val filtering = locks.protected || omittedVisibility || layouts.values.any { it.filtersVisibility }
 
     init {
-        val byStation = allChannels.associateBy { Triple(it.addonBase, it.type, it.id) }
+        val declared = LiveGuidePolicy.channels(catalogs) { base, id ->
+            layouts.isEmpty() || base.isEmpty() || layouts[guideDigest(base)]?.groupHidden(guideDigest(id)) != true
+        }.let { rows -> if (searchProjection) rows.map { it.copy(legacyAllowed = false) } else rows }
+        val byStation = declared.associateBy { Triple(it.addonBase, it.type, it.id) }
+        val onAir = mutableSetOf<String>()
         val raw = catalogs.groupBy { it.id to LiveGuidePolicy.listingBase(it) }.map { (key, matches) ->
             val (id, base) = key
             val items = matches.asSequence().flatMap { it.items }.map { item ->
                 val station = byStation.getValue(Triple(base.orEmpty(), item.type.id, item.id))
+                if (item.liveEvidence) onAir.add(station.stationKey)
                 // A shared station can have a different name or logo in a hidden group.
                 val logo = item.logo ?: item.poster
                 val channel = if (station.name == item.name && station.logo == logo && !locks.protected) station
@@ -74,12 +78,15 @@ class LiveStationBoard internal constructor(
             Rail(groupKey, matches.first().title, items, base?.let(::guideDigest),
                 matches.any { it.pageLoading || it.hasNextPage || it.pagePrompt != null })
         }
+        allChannels = declared.filter { it.stationKey in onAir }
         lockSources = (raw.mapNotNull { it.source } + locks.playlists.keys).distinct()
         // The Live tab can omit films that connect two station aliases. Its own projection
         // can narrow the full Home publication but must never widen it.
         val projection = locks.onBoard(catalogs).visible(raw)
         val admitted = published?.visible(projection.rows)
-        val groups = admitted?.rows ?: projection.rows
+        // Keep every identity for lock membership, including a malformed VOD alias. Only
+        // declared live listings belong in the tuner, backups, guide and station editor.
+        val groups = (admitted?.rows ?: projection.rows).map { it.liveListings() }
         incompleteLocks = projection.incomplete || admitted?.incomplete == true
         playlists = groups.filter { it.source != null }.groupBy { checkNotNull(it.source) }
         rows = arrangedLiveRows(groups, playlists, layouts)
@@ -755,6 +762,65 @@ class LiveTVPreferences(
                 storage.writeGuide(slot, encoded).also { saved -> if (saved) guideRevision.value++ } &&
                 admitsLayout(expected, publisher, current)
         }
+    } catch (_: Exception) { false }
+
+    @Synchronized
+    internal fun vodSplits(
+        expected: State, publisher: ContinueWatchingOwner, current: () -> Boolean,
+    ): Set<String>? = try {
+        if (!admitsLayout(expected, publisher, current)) return null
+        val raw = storage.read(viewerLayoutPrefix(expected, publisher) + "vod-splits")
+        if (raw == null) emptySet() else {
+            require(raw.length <= 36_000)
+            stationIds(JSONArray(raw)).toSet().takeIf { it.size <= 500 && admitsLayout(expected, publisher, current) }
+        }
+    } catch (_: Exception) { null }
+
+    @Synchronized
+    internal fun saveVodSplits(
+        expected: State, publisher: ContinueWatchingOwner, previous: Set<String>, next: Set<String>, current: () -> Boolean,
+    ): Boolean = try {
+        val slot = viewerLayoutPrefix(expected, publisher) + "vod-splits"
+        next.size <= 500 && vodSplits(expected, publisher, current) == previous &&
+            admitsLayout(expected, publisher, current) &&
+            storage.writeStationChanges(mapOf(slot to next.takeIf { it.isNotEmpty() }?.let { stationIds(it).toString() })) &&
+            admitsLayout(expected, publisher, current)
+    } catch (cancel: kotlinx.coroutines.CancellationException) {
+        throw cancel
+    } catch (_: Exception) { false }
+
+    /** Favourites and all affected lists are one local transaction. Do not overwrite a newer edit,
+     * a damaged layout or a list acquired under a different account while the preview was visible. */
+    internal fun mergeLiveTransfer(
+        expected: State, publisher: ContinueWatchingOwner, preview: LiveTransferPreview, current: () -> Boolean,
+    ): Boolean = try {
+        fun valid() = state.value === expected && admitsLayout(expected, publisher, current)
+        if (!preview.canMerge || expected.favourites != preview.original || !valid()) return false
+        val changes = mutableMapOf<String, String?>()
+        val original = mutableMapOf<String, String?>()
+        for ((source, layout) in preview.changes) {
+            val slot = layoutSlot(expected, publisher, source)
+            val raw = synchronized(this) { if (!valid()) return false else storage.read(slot) }
+            if (LiveChannelLayout.decode(raw) != preview.before[source]) return false
+            original[slot] = raw
+            changes[slot] = layout.encode()
+        }
+        if (preview.addedFavourites > 0) {
+            val slot = key(FAVOURITES_KEY, expected.profileId)
+            val raw = synchronized(this) { if (!valid()) return false else storage.read(slot) }
+            val saved = raw?.let { JSONArray(it) }
+            if (List(saved?.length() ?: 0) { checkNotNull(saved).getString(it) } != expected.favourites) return false
+            original[slot] = raw
+            changes[slot] = JSONArray(preview.favourites).toString()
+        }
+        synchronized(this) {
+            if (!valid() || original.any { (slot, raw) -> storage.read(slot) != raw } || !valid() ||
+                !storage.writeStationChanges(changes) || !layoutCurrent(expected, publisher)) return false
+            mutableState.value = expected.copy(favourites = preview.favourites, layoutRevision = expected.layoutRevision + 1)
+            true
+        }
+    } catch (cancel: kotlinx.coroutines.CancellationException) {
+        throw cancel
     } catch (_: Exception) { false }
 
     internal fun historyCurrent(expected: State) = state.value.let {

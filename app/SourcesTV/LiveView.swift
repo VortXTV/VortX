@@ -63,6 +63,7 @@ struct LiveView: View {
                                 .padding(.horizontal, Theme.Space.screenEdge)
                         } else if account.isSignedIn || vortxSync.isSignedIn {
                             if LiveStationPrivacy.current?.restrictsListings == true { LiveStationLockButton() }
+                            LiveOnDemandLink().padding(.horizontal, Theme.Space.screenEdge)
                             emptyState
                         } else {
                             CoreEmptyState.signedOut
@@ -101,7 +102,9 @@ struct LiveView: View {
             .buttonStyle(ChipButtonStyle(selected: false))
             .disabled(board.channels.isEmpty)
             LiveMultiviewButton()
+            LiveOnDemandLink()
             LiveChannelManagementButton()
+            LiveStationTransferButton()
             #if !CINEMA_UI_SMOKE_RENDERER
             LiveRecordingsButton()
             #endif

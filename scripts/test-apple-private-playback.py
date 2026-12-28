@@ -28,9 +28,12 @@ touch = read("app/Sources/PlayerScreen.swift")
 tv = read("app/SourcesTV/TVPlayerView.swift")
 shared = ["func publishAssetSanityStartEffectsIfNeeded(", "func automaticHistoryDuration(", "var seriesStickyKey:", "func rememberSeriesAudio("]
 fixture = read("app/Tests/PrivatePlaybackBoundaryTests.swift")
+models = read("app/SourcesShared/CoreModels.swift")
+index = models.index("    static func engineWritesAllowed(")
+fixture = fixture.replace("// ENGINE WRITES", models[index:models.index("\n    }", index) + 6])
 for source, key, methods in [
     (touch, "TOUCH", ["func recordLastStream(", "func restartFromBeginning(", "func reportProgress(", "func reportSeek(", "var engineWritesOpen:", "func saveAccountProgress("]),
-    (tv, "TV", ["var continuityChoice:", "func saveProgress(", "func flushExitProgress("]),
+    (tv, "TV", ["var engineOwnsDisplayedVideo:", "var continuityChoice:", "func saveProgress(", "func flushExitProgress("]),
 ]:
     fixture = fixture.replace("// " + key + " METHODS", "\n".join(method(source, m) for m in shared + methods))
 bridge = read("app/SourcesShared/CoreBridge.swift")

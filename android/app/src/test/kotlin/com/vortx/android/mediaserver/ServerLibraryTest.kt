@@ -3,7 +3,11 @@ package com.vortx.android.mediaserver
 import com.vortx.android.model.MediaType
 import java.time.Instant
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.Dns
 import okhttp3.Protocol
 import okhttp3.Request
@@ -39,8 +43,9 @@ class ServerLibraryTest {
         }.build()
         val http = MediaServerHttp(client)
 
+        var watchAllowed = false
         fun library(config: MediaServerConfig) = ServerLibrary(config, "client", { active },
-            { refused.add(it) }, http, now = { now })
+            { refused.add(it) }, http, watchEligible = { watchAllowed }, now = { now })
     }
 
     @Test fun recentHomeSeedsRequireAnExplicitMatchingServerTypeBeforeEnrichment() = runBlocking {
@@ -345,5 +350,238 @@ class ServerLibraryTest {
             f.body = body
             assertTrue(runCatching { shelf.page(24) }.isFailure)
         }
+    }
+
+    @Test fun titleFactsUseTheReturnedUserPageWithNoProgressOrTrackerRequest() = runBlocking {
+        for (kind in listOf(MediaServerKind.JELLYFIN, MediaServerKind.EMBY)) {
+            val f = Fixture()
+            f.watchAllowed = true
+            val library = f.library(config(kind))
+            f.body = """{"TotalRecordCount":10000,"StartIndex":0,"Items":[
+                {"Id":"1","Name":"Été","Type":"Movie","ProductionYear":1999,"Genres":["Drama","Action"],
+                 "DateCreated":"2026-12-23T23:00:00-02:00","PremiereDate":"1999-12-22T03:00:00Z",
+                 "UserData":{"Played":false},"ProviderIds":{"Imdb":"tt12","Tmdb":"42"}},
+                {"Id":"2","Name":"Été","Type":"Movie","ProductionYear":2026},
+                {"Id":"3","Name":"Other","Type":"Series","ProviderIds":{"Tmdb":"42"}}]}"""
+            val movies = library.shelves.first()
+            val page = movies.page(0)
+            assertEquals(3, page.next)
+            assertEquals(10_000, page.total)
+            val facts = checkNotNull(page.rows.first().facts)
+            assertEquals("2026-12-24", facts.added.toString())
+            assertEquals("1999-12-22", facts.released.toString())
+            assertEquals(false, facts.played)
+            assertEquals(listOf("Drama", "Action"), facts.genres)
+            assertEquals(setOf("tt12", "tmdb:42"), facts.ids.map { it.id }.toSet())
+            assertTrue(facts.ids.all { it.type == MediaType.MOVIE })
+            assertEquals(2, page.rows.size)
+            val sparse = checkNotNull(page.rows.last().facts)
+            assertNull(sparse.released)
+            assertNull(sparse.played)
+            assertTrue(sparse.ids.isEmpty())
+            assertEquals("GET", f.requests.single().method)
+            assertEquals("/subpath/Items", f.requests.single().url.encodedPath)
+            assertTrue(movies.browsable)
+            assertFalse(library.shelves.any { it.television && it.browsable })
+        }
+    }
+
+    @Test fun plexMetadataStaysWithinTheSectionAndLeavesSparseHistoryUnknown() = runBlocking {
+        val f = Fixture()
+        f.watchAllowed = true
+        val library = f.library(config(MediaServerKind.PLEX))
+        f.body = """{"MediaContainer":{"size":1,"Directory":[{"type":"show","key":"3","title":"TV"}]}}"""
+        val titles = library.shelves.first().page(0).rows.single().shelves.first()
+        f.body = """{"MediaContainer":{"size":3,"totalSize":3,"Metadata":[
+            {"type":"show","librarySectionID":3,"ratingKey":"1","title":"Series",
+            "addedAt":1798243200,"originallyAvailableAt":"2024-03-01","viewCount":1,
+            "Genre":[{"tag":"Drama"},{"tag":"$secret"}],"Guid":[{"id":"tmdb://42"}]},
+            {"type":"show","librarySectionID":3,"ratingKey":"2","title":"Series","viewOffset":3210},
+            {"type":"show","librarySectionID":4,"ratingKey":"3","title":"Series","viewCount":0}]}}"""
+        val rows = titles.page(0).rows
+        assertEquals(2, rows.size)
+        val facts = checkNotNull(rows.first().facts)
+        assertEquals("2026-12-26", facts.added.toString())
+        assertEquals("2024-03-01", facts.released.toString())
+        assertEquals(true, facts.played)
+        assertEquals(listOf("Drama"), facts.genres)
+        assertEquals(ServerCreditId(MediaType.SERIES, "tmdb:42"), facts.ids.single())
+        assertNull(rows.last().facts?.played)
+        assertEquals(2, f.requests.size)
+        val filtered = ServerBrowseFilter(status = ServerPlayedFilter.PLAYED).applyTo(rows, java.time.LocalDate.now())
+        assertSame(rows.first().shelves.single(), filtered.single().shelves.single())
+    }
+
+    @Test fun titleSearchEncodesOneTermOnTheOriginalRouteAndKeepsWirePaging() = runBlocking {
+        for (kind in listOf(MediaServerKind.JELLYFIN, MediaServerKind.EMBY)) {
+            val f = Fixture()
+            val library = f.library(config(kind))
+            val shelf = library.shelves.first()
+            val term = "東京 & 9?x=1"
+            f.body = """{"Items":[{"Type":"Movie","Id":"a","Name":"東京 & 9?x=1"},
+                {"Type":"Episode","Id":"b","Name":"Wrong type"}],"StartIndex":0,"TotalRecordCount":10000}"""
+            val result = shelf.read(0, term)
+            assertEquals(term, result.rows.single().title)
+            assertEquals(2, result.next)
+            val request = f.requests.single()
+            assertEquals("fixture.invalid", request.url.host)
+            assertEquals("/subpath/Items", request.url.encodedPath)
+            assertEquals(listOf(term), request.url.queryParameterValues("SearchTerm"))
+            assertEquals("viewer-1", request.url.queryParameter("UserId"))
+            assertEquals("Movie", request.url.queryParameter("IncludeItemTypes"))
+            assertEquals("24", request.url.queryParameter("Limit"))
+            assertNull(request.url.queryParameter("x"))
+            assertFalse(request.url.toString().contains(secret))
+            f.body = """{"Items":[],"StartIndex":2,"TotalRecordCount":2}"""
+            assertNull(shelf.read(2, term).next)
+            assertEquals("2", f.requests.last().url.queryParameter("StartIndex"))
+            for (bad in listOf("", " ", secret, "a".repeat(121), "\nTitle", "https://private.invalid")) {
+                assertTrue(runCatching { shelf.read(0, bad) }.isFailure)
+            }
+            f.active = false
+            assertTrue(runCatching { shelf.read(0, term) }.isFailure)
+            assertEquals(2, f.requests.size)
+        }
+    }
+
+    @Test fun plexSearchRequiresPositiveSectionEvidenceAndNeverSearchesAcrossACollection() = runBlocking {
+        val f = Fixture()
+        val library = f.library(config(MediaServerKind.PLEX))
+        val rootShelf = library.shelves.first()
+        f.body = """{"MediaContainer":{"size":1,"Directory":[{"type":"movie","key":"3","title":"Films"}]}}"""
+        val section = rootShelf.page(0).rows.single()
+        val titles = section.shelves.first()
+        f.body = """{"MediaContainer":{"size":3,"offset":0,"totalSize":1000,"Metadata":[
+            {"type":"movie","librarySectionID":3,"ratingKey":"1","title":"Moon"},
+            {"type":"movie","librarySectionID":4,"ratingKey":"2","title":"Moon"},
+            {"type":"movie","ratingKey":"3","title":"Moon"}]}}"""
+        val result = titles.read(0, "Moon")
+        assertEquals(1, result.rows.size)
+        assertEquals(3, result.next)
+        assertEquals("/subpath/search", f.requests.last().url.encodedPath)
+        assertEquals("Moon", f.requests.last().url.queryParameter("query"))
+        assertEquals("24", f.requests.last().header("X-Plex-Container-Size"))
+        f.body = """{"MediaContainer":{"size":1,"Metadata":[{"type":"collection","ratingKey":"5","title":"Films"}]}}"""
+        val collection = section.shelves.last().page(0).rows.single().shelves.first()
+        for (shelf in listOf(rootShelf, section.shelves.last(), collection)) {
+            assertFalse(shelf.canSearchServer)
+            assertTrue(runCatching { shelf.read(0, "Moon") }.isFailure)
+        }
+        assertEquals(3, f.requests.size)
+    }
+
+    @Test fun cancelSearchInterruptsAPendingReadWithoutPublishingOrRefusing() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val stopped = CompletableDeferred<Unit>()
+        val client = MediaServerHttp.client.newBuilder().dns(object : Dns {
+            override fun lookup(hostname: String) = error("No DNS")
+        }).addInterceptor { chain ->
+            started.complete(Unit)
+            val stop = System.nanoTime() + 4_000_000_000L
+            while (!chain.call().isCanceled() && System.nanoTime() < stop) Thread.sleep(5)
+            if (chain.call().isCanceled()) stopped.complete(Unit)
+            throw java.io.IOException("cancelled")
+        }.build()
+        val library = ServerLibrary(config(MediaServerKind.JELLYFIN), "client", { true },
+            { fail("No refusal") }, MediaServerHttp(client))
+        val job = launch { library.shelves.first().read(0, "Moon"); fail("Stale search published") }
+        withTimeout(2_000) { started.await() }
+        withTimeout(2_000) { job.cancelAndJoin(); stopped.await() }
+        assertTrue(library.current())
+    }
+
+    @Test fun browsingWithoutOwnerPermissionNeverExposesServerHistory() = runBlocking {
+        for (kind in MediaServerKind.entries) {
+            val f = Fixture()
+            val library = f.library(config(kind))
+            val first = library.shelves.first()
+            val titles = if (kind != MediaServerKind.PLEX) first else {
+                f.body = """{"MediaContainer":{"size":1,"Directory":[{"type":"movie","key":"4","title":"Films"}]}}"""
+                first.page(0).rows.single().shelves.first()
+            }
+            f.body = if (kind != MediaServerKind.PLEX) """{"Items":[
+                {"Id":"a","Name":"Watched","Type":"Movie","UserData":{"Played":true}},
+                {"Id":"b","Name":"New","Type":"Movie","UserData":{"Played":false}}]}"""
+                else """{"MediaContainer":{"size":2,"Metadata":[
+                {"type":"movie","ratingKey":"42","title":"Watched","viewCount":1},
+                {"type":"movie","ratingKey":"43","title":"New","viewCount":0}]}}"""
+            val rows = titles.page(0).rows
+            assertEquals(2, rows.size)
+            assertTrue(rows.all { it.facts != null && it.facts.played == null })
+            if (kind != MediaServerKind.PLEX) assertEquals("false", f.requests.last().url.queryParameter("EnableUserData"))
+        }
+    }
+
+    @Test fun deniedPlaceholderForeignAndDuplicateItemsNeverProveServerMembership() = runBlocking {
+        val f = Fixture()
+        val movies = f.library(config(MediaServerKind.JELLYFIN)).shelves.first()
+        f.body = """{"Items":[
+            {"Id":"1","Name":"Denied","Type":"Movie","PlayAccess":"None","ProviderIds":{"Tmdb":"1"}},
+            {"Id":"2","Name":"Placeholder","Type":"Movie","IsPlaceHolder":true,"ProviderIds":{"Tmdb":"2"}},
+            {"Id":"3","Name":"Missing","Type":"Movie","LocationType":"Virtual","ProviderIds":{"Tmdb":"3"}},
+            {"Id":"4","Name":"Foreign","Type":"Movie","UserId":"other","ProviderIds":{"Tmdb":"4"}},
+            {"Id":"5","Name":"One","Type":"Movie","ProviderIds":{"Tmdb":"5"}},
+            {"Id":"5","Name":"Two","Type":"Movie","ProviderIds":{"Tmdb":"6"}},
+            {"Id":"7","Name":"Nested foreign","Type":"Movie","UserData":{"UserId":"other","Played":true},
+             "ProviderIds":{"Tmdb":"8"}},
+            {"Id":"6","Name":"Here","Type":"Movie","PlayAccess":"Full","ProviderIds":{"Tmdb":"7"}}],
+            "TotalRecordCount":100}"""
+        val page = movies.page(0)
+        assertEquals(8, page.next)
+        assertEquals(listOf("Here"), page.rows.map { it.title })
+        val root = f.library(config(MediaServerKind.PLEX)).shelves.first()
+        f.body = """{"MediaContainer":{"size":1,"Directory":[{"type":"movie","key":"4","title":"Films"}]}}"""
+        val titles = root.page(0).rows.single().shelves.first()
+        f.body = """{"MediaContainer":{"size":3,"totalSize":200,"Metadata":[
+            {"type":"movie","ratingKey":"42","title":"One","guid":"tmdb://1"},
+            {"type":"movie","ratingKey":42,"title":"Two","guid":"tmdb://2"},
+            {"type":"movie","ratingKey":"43","title":"One","guid":"tmdb://3"}]}}"""
+        val plex = titles.page(0)
+        assertEquals(3, plex.next)
+        assertEquals("tmdb:3", plex.rows.single().facts?.ids?.single()?.id)
+    }
+
+    @Test fun eligibilityChangingDuringAReadRetiresTheExactLibraryPermanently() = runBlocking {
+        val f = Fixture()
+        f.watchAllowed = true
+        val first = f.library(config(MediaServerKind.JELLYFIN)).shelves.first()
+        f.body = """{"Items":[{"Id":"1","Name":"Private","Type":"Movie","UserData":{"Played":true}}]}"""
+        f.afterSend = { f.watchAllowed = false }
+        assertTrue(runCatching { first.page(0) }.isFailure)
+        f.watchAllowed = true
+        assertTrue(runCatching { first.page(0) }.isFailure)
+        assertEquals("true", f.requests.single().url.queryParameter("EnableUserData"))
+    }
+
+    @Test fun watchMetadataMustBelongToThisExactItemWhenTheServerReportsItsId() = runBlocking {
+        val f = Fixture()
+        f.watchAllowed = true
+        val first = f.library(config(MediaServerKind.JELLYFIN)).shelves.first()
+        f.body = """{"Items":[
+            {"Id":"1","Name":"Wrong","Type":"Movie","UserData":{"ItemId":"2","Played":true}},
+            {"Id":"AABBCCDDEEFF00112233445566778899","Name":"Right","Type":"Movie",
+             "UserData":{"ItemId":"aabbccdd-eeff-0011-2233-445566778899","UserId":"viewer-1","Played":false}}]}"""
+        val rows = first.page(0).rows
+        assertEquals(listOf("Right"), rows.map { it.title })
+        assertEquals(false, rows.single().facts?.played)
+    }
+
+    @Test fun ambiguousJsonCannotSupplyAnIdentityOrAWatchedFlag() = runBlocking {
+        val f = Fixture()
+        f.watchAllowed = true
+        val first = f.library(config(MediaServerKind.JELLYFIN)).shelves.first()
+        for (body in listOf(
+            """{"Items":[{"Id":"1","Id":"2","Name":"Wrong","Type":"Movie"}]}""",
+            """{"Items":[{"Id":"1","Name":"Wrong","Type":"Movie","UserData":{"Played":true,"Played":false}}]}""",
+            """{"Items":[{"Id":'2',"Name":"Invalid","Type":"Movie"}]}""",
+        )) {
+            f.body = body
+            assertTrue(runCatching { first.page(0) }.isFailure)
+        }
+        val root = f.library(config(MediaServerKind.PLEX)).shelves.first()
+        f.body = """{"MediaContainer":{"size":1,"Directory":[{"type":"movie","key":"4","title":"Films"}]}}"""
+        val titles = root.page(0).rows.single().shelves.first()
+        f.body = """{"MediaContainer":{"size":1,"Metadata":[{"type":"movie","ratingKey":"42","title":'Invalid'}]}}"""
+        assertTrue(runCatching { titles.page(0) }.isFailure)
     }
 }

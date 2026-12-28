@@ -206,7 +206,10 @@ struct LiveStationBoard {
     /// retaining station identities, provider-number claims and legacy ambiguity from the full board.
     func applying(_ layouts: [String: LiveChannelLayout], groups: LiveStationGroups = .init(),
                   unavailable: Set<String> = []) -> LiveStationBoard {
-        guard !layouts.isEmpty || groups != LiveStationGroups() || !unavailable.isEmpty else { return self }
+        // The unfiltered inventory still supplies every alias to PIN checks. Only declared
+        // stations and events may enter a guide, favourite, recent or provider channel rail.
+        guard !layouts.isEmpty || groups != LiveStationGroups() || !unavailable.isEmpty ||
+              channels.contains(where: { !$0.isLinearStation && !$0.isEventListing }) else { return self }
         var result = self
         result.collections = groups
         for (playlist, layout) in layouts {
@@ -231,7 +234,7 @@ struct LiveStationBoard {
         for rail in ordered {
             let layout = layouts[rail.playlist]
             guard !unavailable.contains(rail.id), layout?.hidesGroup(rail.id) != true else { continue }
-            var items = rail.items
+            var items = rail.items.filter { $0.channel.isLinearStation || $0.channel.isEventListing }
             if let layout {
                 items = layout.arranged(items.filter { !layout.hidesChannel($0.id) }, groups: false, by: {
                     $0.channel.isLinearStation ? layout.title($0.id, original: $0.meta.name) : $0.meta.name

@@ -347,7 +347,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
       ${episodeEditor ? episodeSection(episodeEditor) : ""}
       ${unavailable || active.kids ? "" : notificationsSection()}
       ${streamsSection(s)}
-      ${usenetReleasesSection()}
+      ${usenetReleasesSection(!unavailable && !active.kids)}
       ${appearanceSection(s.accentID, s.background, s.textScale, s.performance, badgeEditor ? look : null)}
       ${audioSubtitlesSection(languages.audioLang, languages.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming,
         s.subOnlyPreferred, languages.audioFallbackLang, languages.subtitleFallbackLang, tracks, sound?.html)}
@@ -975,13 +975,30 @@ function streamsSection(s: Settings): string {
   );
 }
 
-/** What this browser remembers about the profile's usenet links, and the one way to forget it (the web twin of
- *  the app's usenet settings row). */
-function usenetReleasesSection(): string {
+// Fictional fields only. The preview lives in the mounted controls and never edits an add-on.
+const usenetExample = [
+  { label: "Provider", text: "Example News" },
+  { label: "Title", text: "The Quiet Observatory" },
+  { label: "Description", text: "1080p WEB · 2.4 GB" },
+];
+
+function usenetPreview(): string {
+  const fields = segmented(usenetExample.map(({ label }) => ({ label, value: label, on: true })),
+    "usenet-preview", "field", "Fields in the Usenet example");
+  const text = escapeHtml(usenetExample.map(field => field.text).join(" · "));
+  return row("Indexer quota and connections", "",
+    "This browser receives direct Usenet links from add-ons. Check your provider for quota, reset time and connection limits.",
+    "If you hit a limit, wait for the reset or reduce simultaneous connections in the add-on. Retry only the affected provider.") +
+    row("Format preview", `<div class="usenet-example">${fields}<p data-usenet-example role="status">${text}</p></div>`,
+      "Choose which fields to include in this example. Your source labels stay unchanged.");
+}
+
+function usenetReleasesSection(showPreview: boolean): string {
   const remembered = webReleaseMemory.rememberedCount();
   if (remembered > 0) releasesNotice = "";
   const forget = `<button class="chip" data-action="forget-usenet-releases"${remembered ? "" : " disabled"}>Forget remembered releases</button>`;
   const body =
+    (showPreview ? usenetPreview() : "") +
     row("Remembered releases", forget, remembered === 1 ? "1 link" : `${remembered} links`) +
     `<p class="settings-footer" role="status">${escapeHtml(releasesNotice)}</p>`;
   return group(
@@ -1634,6 +1651,17 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
     case "select-backup":
       host?.querySelector<HTMLInputElement>("[data-import-backup]")?.click();
       return true;
+    case "usenet-preview": {
+      const panel = hit.node.closest(".usenet-example");
+      const example = panel?.querySelector<HTMLElement>("[data-usenet-example]");
+      if (!panel || !example || !host?.contains(hit.node)) return true;
+      const pressed = hit.node.getAttribute("aria-pressed") !== "true";
+      hit.node.setAttribute("aria-pressed", String(pressed));
+      hit.node.classList.toggle("selected", pressed);
+      const fields = usenetExample.filter(({ label }) => panel.querySelector(`[data-field="${label}"][aria-pressed="true"]`));
+      example.textContent = fields.map(field => field.text).join(" · ") || "Choose a field to preview.";
+      return true;
+    }
     case "forget-usenet-releases":
       webReleaseMemory.forgetAll();
       releasesNotice = "Remembered releases forgotten.";

@@ -1429,7 +1429,7 @@ fun VortXApp(
                     qualityOptions = playerQualityOptions,
                     episodeOptions = playerEpisodeOptions,
                     browseHost = advanceVm?.takeIf {
-                        queueProfileForComposition?.isKids == false && !retryingSource && !manualSourcePick &&
+                        it.titleActionsAllowed && queueProfileForComposition?.isKids == false && !retryingSource && !manualSourcePick &&
                             (it.routeType == MediaType.MOVIE || it.routeType == MediaType.SERIES) &&
                             pendingQueueToken == null
                     }?.let { vm ->
@@ -2333,7 +2333,7 @@ fun VortXApp(
                     ) { video, metadata ->
                         autoAdvanceStreak[0] = 0
                         playingEngineOverride = automaticEngineFor(video)
-                        playingMeta = metadata
+                        playingMeta = metadata.takeIf { detailVm.titleActionsAllowed }
                         playing = video
                     }
                     return@keyedContent
@@ -2441,7 +2441,7 @@ fun VortXApp(
                                 playable = playable,
                                 mpvAvailable = MpvEngineFactory.isBundled,
                             )
-                            playingMeta = loadedMeta
+                            playingMeta = loadedMeta.takeIf { detailVm.titleActionsAllowed }
                             detailVm.acceptPlayerMount(playable)
                             mixLaunch?.mounted(appScope)
                             firstQueueMount?.bindMount(playable)

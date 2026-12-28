@@ -21,7 +21,7 @@ extension CoreDescriptor { var liveAllowance: CoreMeta.LiveAllowance? { nil } }
 
 enum DiagnosticsLog { static func log(_ category: String, _ text: String) {} }
 enum DebridPublicURLPolicy { static func permits(_ url: URL) -> Bool { false } }
-@MainActor final class CatalogPreferences {
+@MainActor final class CatalogPreferences: ObservableObject {
     static let shared = CatalogPreferences()
     var regionOverride: String?
 }

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="server_browse_refine">Search and filter</string>
+    <string name="server_browse_query">Title contains</string>
+    <string name="server_browse_local">Filter titles on this page. Your choices also apply to the next pages you open.</string>
+    <string name="server_browse_server">Search on server</string>
+    <string name="server_browse_server_note">Only a server search sends text or an initial. Results stay within this library.</string>
+    <string name="server_browse_searching">Search results for “%1$s”</string>
+    <string name="server_browse_end_search">End search</string>
+    <string name="server_browse_initial">Jump by initial</string>
+    <string name="server_browse_symbol">Numbers and symbols</string>
+    <string name="server_browse_genre">Genre</string>
+    <string name="server_browse_date">Dates · Last 30 days</string>
+    <string name="server_browse_added">Newly added</string>
+    <string name="server_browse_released">New releases</string>
+    <string name="server_browse_added_unknown">Added date unknown</string>
+    <string name="server_browse_released_unknown">Release date unknown</string>
+    <string name="server_browse_row_added">Added %1$s</string>
+    <string name="server_browse_row_released">Released %1$s</string>
+    <string name="server_browse_status">Server watch status</string>
+    <string name="server_browse_played">Played</string>
+    <string name="server_browse_unwatched">Unwatched</string>
+    <string name="server_browse_unknown">Unknown</string>
+    <string name="server_browse_unknown_played">Watch status unknown</string>
+    <string name="server_browse_history">Browsing never changes your watch history or resume position. Any progress import is a separate choice in the player.</string>
+    <string name="server_browse_all">All</string>
+    <string name="server_browse_clear">Clear filters</string>
+    <string name="server_browse_cancel">Cancel</string>
+    <string name="server_browse_apply">Show %1$d</string>
+    <string name="server_browse_empty">No matches on this page. Change the filters or open another page.</string>
+    <string name="server_browse_position">Start at result 1–%1$d</string>
+    <string name="server_browse_go">Go</string>
+    <string name="server_browse_count">%1$d of %2$d on this page</string>
+    <string name="server_browse_start">From %1$d of %2$d</string>
+    <string name="server_browse_page">Page %1$d</string>
+    <string name="server_browse_previous">Previous</string>
+    <string name="server_browse_next">Next</string>
+    <string name="server_browse_credits">On my servers</string>
+    <string name="server_browse_credit_note">Only titles confirmed by ID on library pages you opened in this session are included.</string>
+    <string name="server_browse_credit_empty">No matching credits on the pages checked. Other titles may be available.</string>
+    <string name="server_browse_credit_all">All credits</string>
+    <string name="server_browse_credit_server">%1$s · %2$s</string>
+    <string name="server_browse_credit_number">%1$s · %2$d</string>
+    <string name="server_browse_index_hint">The index remembers initials on pages you open. Jump reopens the first matching page.</string>
+    <string name="server_browse_jump_letter">Jump to %1$s</string>
+    <string name="server_browse_search_letter">Search %1$s on server</string>
+</resources>

@@ -734,6 +734,8 @@ struct HomeView: View {
             }
         case .mediaServers:
             // "Recently added on <server>": client-side rails from the user's own Plex/Jellyfin/Emby servers.
+            ServerLibraryLinks()
+                .padding(.horizontal, Theme.Space.screenInset)
             ForEach(mediaServerRails.notices) { notice in
                 Text("\(notice.name) · \(notice.state.message)").font(Theme.Typography.label)
             }

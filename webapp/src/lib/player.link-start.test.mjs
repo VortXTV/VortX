@@ -271,3 +271,19 @@ test("a first playing event queued during the required seek is credited only on 
     assert.deepEqual(state.progress, [90]);
   } finally { player.close(); }
 });
+
+test("provider-bound playback retains explicit seeks but cannot resume or update an ID-only title", async () => {
+  state.saved = 600;
+  state.progress = [];
+  for (const startSeconds of [undefined, 25]) {
+    await player.play("https://media.test/a.mp4", "Film", { item: ITEM, providerBound: true, startSeconds });
+    try {
+      loaded(current());
+      assert.equal(current().currentTime, startSeconds ?? 0);
+      current().currentTime = 80;
+      current().dispatchEvent(new Event("timeupdate"));
+      current().dispatchEvent(new Event("ended"));
+    } finally { player.close(); }
+  }
+  assert.deepEqual(state.progress, []);
+});

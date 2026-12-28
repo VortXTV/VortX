@@ -27,7 +27,14 @@ trap 'rm -rf "$dir"' EXIT
   sed -n '/    static func playableTorrentFileIndex(/,/^    }/p; /    static func usesSeriesLifecycle(/,/^    }/p' app/SourcesShared/CoreModels.swift
   printf '%s\n' '}'
   sed -n '/^enum StremioServer {/,$p' app/Tests/ProviderResourceHostStubs.swift | sed '/^final class CommunityStreamGateway:/,/^}/d'
-  sed -n '/^indirect enum VortxJSON/,/^}/p' app/SourcesShared/VortxResourceBridge.swift
+  sed -n '/^indirect enum VortxJSON/,/^}/p; /^struct VortxResourceRequest:/,/^}/p; /^struct VortxResourceAddon:/,/^}/p; /^struct VortxResourceGroup:/,/^}/p; /^struct VortxResourceSnapshot:/,/^}/p' app/SourcesShared/VortxResourceBridge.swift
+  sed -n '/^enum VortxResourceProjection {/,/^}/p' app/SourcesShared/VortxResourceProjection.swift
+  printf '%s\n' 'import CryptoKit'
+  sed -n '/^extension LiveAgendaCaption {/,/^}$/p; /^extension LiveGuideChannel {/,/^}$/p' app/SourcesShared/ReleaseGrid.swift
+  echo 'enum ReleaseGrid {'
+  sed -n '/^    static func caption(/,/^    }$/p; /^    static func liveCaption(/,/^    }$/p; /^    static func stationName(/,/^    }$/p' app/SourcesShared/ReleaseGrid.swift
+  echo '}'
+  sed -n '/^enum VortxOnDemandProvider {/,/^}/p' app/SourcesShared/VortxNativeCoreFacade.swift
   sed -n '/^enum VortxNativeError/,/^}/p' app/SourcesShared/VortxNativeRuntime.swift
   printf '%s\n' 'enum VortxNativeHostPreferences {'
   sed -n '/^    static let forYouPrefix = /,/^    }$/p' app/SourcesShared/VortxNativeHostPreferences.swift
@@ -66,6 +73,9 @@ shared=(
   app/SourcesShared/LiveGuideEditing.swift app/SourcesShared/LiveGuideSettings.swift
   app/SourcesShared/LiveTVPreferences.swift app/SourcesShared/LiveTVControls.swift app/SourcesShared/LiveChannelManagement.swift
   app/SourcesShared/LiveStationGroupEditor.swift
+  app/SourcesShared/AddonDisplayText.swift app/SourcesShared/LiveOnDemand.swift app/SourcesShared/LiveOnDemandMedia.swift app/SourcesShared/LiveStationTransfer.swift
+  app/Tests/LiveOnDemandStubs.swift app/SourcesShared/LiveOnDemandPlayback.swift
+  app/SourcesShared/LiveOnDemandView.swift app/SourcesShared/LiveStationTransferView.swift app/SourcesShared/QRCodeImage.swift
 )
 check() {
   local sdk=$1 target=$2
@@ -83,6 +93,9 @@ check iphonesimulator arm64-apple-ios16.0-simulator "${shared[@]}" app/SourcesiO
 xcrun --sdk macosx swiftc -swift-version 5 -target arm64-apple-macos14.0 -parse-as-library "${shared[@]}" \
   app/SourcesiOS/iOSLiveGuideView.swift app/SourcesiOS/iOSLiveView.swift app/Tests/LiveGuideRenderingTests.swift -o "$dir/guide-ui"
 "$dir/guide-ui"
+xcrun --sdk macosx swiftc -swift-version 5 -target arm64-apple-macos14.0 -parse-as-library "${shared[@]}" \
+  app/SourcesiOS/iOSLiveGuideView.swift app/SourcesiOS/iOSLiveView.swift app/Tests/LiveOnDemandTests.swift -o "$dir/on-demand"
+"$dir/on-demand"
 xcrun --sdk macosx swiftc -swift-version 5 -target arm64-apple-macos14.0 -parse-as-library "${shared[@]}" \
   app/SourcesiOS/iOSLiveGuideView.swift app/SourcesiOS/iOSLiveView.swift app/Tests/LiveMultiviewPresentationTests.swift -o "$dir/multiview-ui"
 "$dir/multiview-ui"
@@ -361,6 +374,22 @@ check(controls.split('if access.accepts(channel) { live.toggleFavourite(').lengt
 check(!tv.includes('.onAppear { LiveTVPreferences.shared.recordOpened(') &&
       tv.includes('Button(action: onOpen)') && tv.includes('access.accepts(item.channel)'),
       'returning to a TV channel cannot file an old visit');
+
+const providerView = read('app/SourcesShared/LiveOnDemandPlayback.swift');
+const providerLookup = read('app/SourcesShared/FocusedSourceLookup.swift');
+check(!providerView.includes('.loadMeta(') && !providerView.includes('DetailView(') &&
+      providerView.includes('current.streams.contains(stream)') && providerView.includes('sourceGroupID: current.base') &&
+      providerView.includes('sourceInstallation: installation') && providerView.includes('wasExplicitPick: true') &&
+      providerView.includes('core.onDemandMovieUnclaimed') && !providerView.includes('loadEpisode:'),
+      'exact on-demand playback is a fresh explicit source choice without unscoped episode backfill');
+check(bridge.includes('intent.host.action["args"]?["args"]?["onDemandProvider"] == nil') &&
+      providerLookup.includes('args["onDemandProvider"] == nil') &&
+      bridge.includes('guard details.selected?.onDemandProvider == nil else { return [] }'),
+      'an on-demand selection is isolated from generic lookup and source switching');
+check(phonePlayer.includes('guard privatePlayback == nil, curMeta != nil else { return false }') &&
+      tvPlayer.includes('EpisodePlaybackIdentity.engineWritesAllowed(boundVideoID: enginePlayerVideoId, displayedVideoID: curMeta?.videoId)') &&
+      !tvPlayer.includes('enginePlayerVideoId == curMeta?.videoId') && !tvPlayer.includes('enginePlayerVideoId == playingVideoID'),
+      'a no-history launch cannot deliver progress to an idle prior engine selection');
 
 const catalogue = JSON.parse(read('app/Resources/Localizable.xcstrings')).strings;
 function localised(source, label) {

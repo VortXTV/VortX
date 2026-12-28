@@ -2313,7 +2313,10 @@ final class VortXSyncManager: ObservableObject {
     /// Shared account-owner epoch. Every async sync/auth operation captures this before its first await and
     /// must still own it before applying a result, so an account switch cannot commit A's pull into B.
     private let credentialAuthority = CredentialScopeRegistry.shared
-    private var authOperationGeneration: UInt64 = 0
+    private let sourceRetryAuthEpoch = VortXWatchPartyProfileEpoch()
+    private var authOperationGeneration: UInt64 = 0 {
+        willSet { sourceRetryAuthEpoch.invalidate() }
+    }
     private let watchPartyProfileEpoch = VortXWatchPartyProfileEpoch()
     private var watchPartyProfileObservation: AnyCancellable?
     private var restoreTaskCapture: CredentialScopeRegistry.Capture?
@@ -2324,7 +2327,9 @@ final class VortXSyncManager: ObservableObject {
         let credential: CredentialScopeRegistry.Capture
     }
     private var credentialOwnerRetryTask: Task<Void, Never>?
-    private var credentialOwnerRetryFence: AuthOperationCapture?
+    private var credentialOwnerRetryFence: AuthOperationCapture? {
+        willSet { if newValue != nil { sourceRetryAuthEpoch.invalidate() } }
+    }
     private let credentialOwnerMaximumAttempts = 3
     private let credentialOwnerRetryNanos: UInt64 = 100_000_000
     /// Newest doc version this device has pushed or applied. Persisted to UserDefaults per account (see
@@ -2937,6 +2942,22 @@ final class VortXSyncManager: ObservableObject {
         credentialOwnerRetryTask?.cancel()
         credentialOwnerRetryTask = nil
         credentialOwnerRetryFence = nil
+    }
+
+    /// A queued restore or sign-out keeps the previous credential bound until secure storage
+    /// settles. Never allow a manual provider retry to borrow that credential in the interim.
+    var sourceRetryGeneration: UInt64? {
+        credentialOwnerRetryFence == nil && !accountReconnectRequired ? authOperationGeneration : nil
+    }
+
+    /// Off-main workers use these revocation witnesses before dispatch. Neither
+    /// witness conveys account access, and neither contains a token or provider ID.
+    func captureSourceRetryOwner() -> (@Sendable () -> Bool)? {
+        guard sourceRetryGeneration != nil else { return nil }
+        observeWatchPartyProfileEpochIfNeeded()
+        let auth = sourceRetryAuthEpoch, profile = watchPartyProfileEpoch
+        let operation = auth.capture(), viewer = profile.capture()
+        return { auth.capture() == operation && profile.capture() == viewer }
     }
 
     private func currentCredentialOwnerIntent() -> AuthOperationCapture {

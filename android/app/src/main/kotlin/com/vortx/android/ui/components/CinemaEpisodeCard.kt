@@ -54,7 +54,7 @@ fun CinemaEpisodeCard(
     runtime: String?,
     quality: String?,
     onClick: () -> Unit,
-    onToggleWatched: () -> Unit,
+    onToggleWatched: (() -> Unit)?,
     focusRequester: FocusRequester,
     modifier: Modifier = Modifier,
     scores: MdbListRatings? = null,
@@ -67,7 +67,7 @@ fun CinemaEpisodeCard(
     val name = title.displayLabel()
     Column(
         modifier = modifier.vortxGlass(VortXShapes.card, VortXGlass.cardFillAlpha, shadow = VortXGlass.Shadow.flat)
-            .semantics { contentDescription = "$code, $name"; stateDescription = status }
+            .semantics { contentDescription = "$code, $name"; if (onToggleWatched != null) stateDescription = status }
             .focusRequester(focusRequester)
             .combinedClickable(onClick = onClick, onLongClick = onToggleWatched)
             .padding(VortXTheme.spacing.md),
@@ -92,7 +92,7 @@ fun CinemaEpisodeCard(
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(code, style = VortXTheme.type.eyebrow.copy(color = VortXTheme.colors.accent), modifier = Modifier.weight(1f))
-            Text(status, style = VortXTheme.type.label.copy(color = VortXTheme.colors.textPrimary))
+            if (onToggleWatched != null) Text(status, style = VortXTheme.type.label.copy(color = VortXTheme.colors.textPrimary))
         }
         Text(name, style = VortXTheme.type.cardTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
         listOfNotNull(airDate?.takeIf(String::isNotBlank), runtime?.takeIf(String::isNotBlank)?.let { "Typical · $it" }, quality?.takeIf(String::isNotBlank))
@@ -102,7 +102,7 @@ fun CinemaEpisodeCard(
         overview?.takeIf(String::isNotBlank)?.let {
             Text(it.displayLabel(multiline = true), style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary), maxLines = 4, overflow = TextOverflow.Ellipsis)
         }
-        Chip(label = if (watched) "Mark unwatched" else "Mark watched", selected = watched, onClick = onToggleWatched)
+        if (onToggleWatched != null) Chip(label = if (watched) "Mark unwatched" else "Mark watched", selected = watched, onClick = onToggleWatched)
         onMarkThrough?.let { EpisodePrefixButton(code, tv = false, it) }
         episodeAction?.invoke()
         onPlayDownloaded?.let { Chip(label = "Play Downloaded", selected = false, onClick = it) }

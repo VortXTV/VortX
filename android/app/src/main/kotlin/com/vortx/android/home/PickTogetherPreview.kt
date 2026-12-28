@@ -226,15 +226,19 @@ data class GroupPreview internal constructor(
 
 /** A repeated identity can revoke a group choice. Keep the original Home card and its display hints. */
 internal fun MetaItem.withGroupEvidence(other: MetaItem): MetaItem {
-    val combined = groupPreview?.let { first ->
-        other.groupPreview?.takeIf { name == other.name && genres == other.genres }?.let(first::intersect)?.let { shared ->
+    val live = liveEvidence || other.liveEvidence
+    // A later page may withdraw a station or reuse its ID for a different channel.
+    val combined = if (live && (name != other.name || groupPreview?.sensitive == true || other.groupPreview?.sensitive == true))
+        GroupPreview(null, null, true)
+    else groupPreview?.let { first ->
+        other.groupPreview?.takeIf { name == other.name && genres == other.genres &&
+            (liveSource == null || year == other.year) }?.let(first::intersect)?.let { shared ->
             if (description == other.description) shared else shared.copy(shelfFacts = null)
         }
     } ?: if (groupPreview != null || other.groupPreview != null) {
         // A conflicting merge is an explicit veto. A null preview denotes ordinary local content.
         GroupPreview(null, null, sensitive = true)
     } else null
-    val live = liveEvidence || other.liveEvidence
     val aliases = if (other.liveAliases.isEmpty()) liveAliases else liveAliases + other.liveAliases
     return if (groupPreview == combined && liveEvidence == live && liveAliases == aliases) this
         else copy(groupPreview = combined, liveEvidence = live, liveAliases = aliases)

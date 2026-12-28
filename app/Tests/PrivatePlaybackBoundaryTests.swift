@@ -81,7 +81,7 @@ private enum ShortTitlePlaybackPolicy {
     static func allowsAutomaticHistory(durationSeconds: Double?, expectedRuntimeSeconds: Double?, isOnlineTitle: Bool) -> Bool { true }
 }
 private enum EpisodePlaybackIdentity {
-    static func engineWritesAllowed(boundVideoID: String?, displayedVideoID: String?) -> Bool { true }
+    // ENGINE WRITES
 }
 private enum BingeAudioContinuityPolicy { static func canonical(_ s: String) -> String? { s } }
 private enum VXProbeRedaction { static func identityToken(_ s: String) -> String { s } }
@@ -165,6 +165,7 @@ private enum DiagnosticsLog { static func log(_ topic: String, _ message: String
     func onPlaybackIdentityCommitted(_ meta: Meta) { writes.append("identity") }
     var onSeriesMixStarted: (@MainActor (Meta) -> Void)? = { _ in writes.append("mix") }
     func attachDownloadSubtitle(load: Int) {}
+    func restoreSeasonSubtitle(explicit: Bool = false) -> Bool { false }
     func applyTrackerResume(owner: Int, duration: Double) { writes.append("tracker") }
     func rememberAcceptedSeriesChoice() { writes.append("choice") }
     func publishAcceptedDurationSideEffectsIfNeeded(loadToken: Int, durationSeconds: Double) { writes.append("duration") }
@@ -201,9 +202,12 @@ private enum DiagnosticsLog { static func log(_ topic: String, _ message: String
         reportProgress(500, castDurationSeconds: 2000)
         rememberSeriesAudio("fr", explicit: false)
         curMeta = nil
+        enginePlayerVideoId = nil
         isEpisodePlaybackContext = false
+        let before = writes
         reportProgress(600)
         reportSeek(700)
+        precondition(writes == before, "an untracked play sent progress or a seek to a prior player")
     }
 }
 @MainActor private final class Television: State {
@@ -226,7 +230,9 @@ private enum DiagnosticsLog { static func log(_ topic: String, _ message: String
         // A direct launch with no title ID and nil engine binding must not pass nil == nil.
         curMeta = nil
         enginePlayerVideoId = nil
+        let before = writes
         flushExitProgress(integrityOwner: 1, assetSanityAccepted: true)
+        precondition(writes == before, "an untracked play sent final progress to a prior player")
     }
 }
 

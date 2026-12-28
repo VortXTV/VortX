@@ -387,12 +387,14 @@ function wireGlobalClicks(): void {
       return;
     }
     if (el("detail-host")?.classList.contains("active")) {
-      const cast = el("detail-host")?.querySelector<HTMLButtonElement>("[data-cast-return]");
-      if (cast) {
-        (el("detail-host")?.querySelector<HTMLButtonElement>('.trailer-overlay [data-action="close-trailer"]') ?? cast).click();
+      const back = el("detail-host")?.querySelector<HTMLButtonElement>("[data-cast-return]") ??
+        el("detail-host")?.querySelector<HTMLButtonElement>("[data-on-demand-episode]");
+      if (back) {
+        (el("detail-host")?.querySelector<HTMLButtonElement>('.trailer-overlay [data-action="close-trailer"]') ?? back).click();
         return;
       }
-      navigate({ name: el("detail-host")?.querySelector("[data-mix-return]") ? "library" : "home" });
+      navigate({ name: el("detail-host")?.querySelector("[data-on-demand-return]") ? "live" :
+        el("detail-host")?.querySelector("[data-mix-return]") ? "library" : "home" });
     }
   });
 }

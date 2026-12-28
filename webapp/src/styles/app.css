@@ -1320,6 +1320,34 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
 .quick-options {
   margin-top: 0.15rem;
 }
+.usenet-order { align-items: center; }
+.usenet-order > span { font-weight: 600; margin-inline-end: .3rem; }
+[data-provider-issues] .chip {
+  height: auto;
+  min-height: 48px;
+  max-width: 100%;
+  padding-block: .5rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+[data-provider-issues] .source-guidance:not(:empty) { flex-basis: 100%; }
+.usenet-example { display: grid; min-width: 0; gap: .65rem; }
+.usenet-example p {
+  margin: 0;
+  padding: .75rem;
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.usenet-order .chip:focus-visible, [data-provider-issues] .chip:focus-visible, .usenet-example .seg:focus-visible {
+  outline: 3px solid var(--text);
+  outline-offset: 3px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .usenet-order .chip, [data-provider-issues] .chip, .usenet-example .seg { transition: none; transform: none; }
+}
 .source-shortlist {
   min-width: 0;
   overflow-wrap: anywhere;
@@ -4649,24 +4677,24 @@ a.poster, .featured-actions a[data-trailer-title] { -webkit-touch-callout: none;
 
 /* Discover filters use native text fields and the same focusable chips as the catalog switch. */
 #discover-filters { margin-bottom: var(--space-md); overflow-wrap: anywhere; }
-#discover-editor {
+#discover-editor, #discover-index {
   padding: var(--space-md);
   margin-block: var(--space-sm);
   background: var(--surface);
   border-radius: var(--radius-card);
 }
-#discover-editor p, .discover-filter-row { margin-block: var(--space-sm); }
+#discover-editor p, #discover-index p, .discover-filter-row { margin-block: var(--space-sm); }
 .discover-filter-row:not([hidden]) { display: flex; gap: var(--space-xs); align-items: center; flex-wrap: wrap; }
 .discover-filter-row .chip { min-height: 44px; justify-content: center; white-space: normal; }
 .discover-filter-row [data-discover="choice"], [data-discover="saved"] span { flex: 1 1 12rem; min-width: 0; }
-.discover-fields, .discover-taste {
+.discover-fields, .discover-taste, .index-fields {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
   gap: var(--space-sm);
   margin-block: var(--space-sm);
 }
-#discover-editor label { min-width: 0; font-size: .93rem; font-weight: 600; }
-#discover-editor input {
+#discover-editor label, #discover-index label { min-width: 0; font-size: .93rem; font-weight: 600; }
+#discover-editor input, #discover-index input {
   display: block;
   box-sizing: border-box;
   width: 100%;
@@ -4679,6 +4707,9 @@ a.poster, .featured-actions a[data-trailer-title] { -webkit-touch-callout: none;
   border-radius: var(--radius-chip);
   font: 400 max(1rem, 16px) var(--font);
 }
+#discover-index .chip { min-width: 44px; overflow-wrap: anywhere; }
+#discover-index [data-browse="initials"] { border-top: 1px solid var(--hairline); padding-top: var(--space-sm); }
+#discover-index .chip[aria-pressed="true"] { box-shadow: inset 0 0 0 2px currentColor; }
 .discover-store { border-top: 1px solid var(--hairline); padding-top: var(--space-sm); align-items: end; }
 .discover-shortcuts label { flex: 1 1 15rem; }
 .discover-shortcuts .chip { align-self: end; }

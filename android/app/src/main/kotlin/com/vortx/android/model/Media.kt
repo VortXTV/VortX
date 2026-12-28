@@ -751,6 +751,9 @@ class ExternalSubtitle(
 
 /** Evidence from the exact result that created this row. Never populated by the add-on decoder. */
 sealed class SourceMeasurement {
+    /** Exact enclosure size from a direct indexer, never a measured video or evidence of availability. */
+    internal data class Nzb(val bytes: Long?) : SourceMeasurement()
+
     internal data class File(
         val sourceId: String, val provider: String, val type: String, val height: Int, val bytes: Long,
         val durationMs: Long?, val durationTicks: Long?,

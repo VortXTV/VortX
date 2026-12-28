@@ -2684,6 +2684,8 @@ struct iOSHomeView: View {
     private var mediaServerHomeRails: some View {
         // "Recently added on <server>": client-side rails from the user's own Plex/Jellyfin/Emby
         // servers, imdb-keyed cards that open the normal detail page. Hidden with no server.
+        ServerLibraryLinks()
+            .padding(.horizontal, Theme.Space.screenInset)
         ForEach(mediaServerRails.notices) { notice in
             Text("\(notice.name) · \(notice.state.message)").font(Theme.Typography.label)
         }

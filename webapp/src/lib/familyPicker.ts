@@ -128,10 +128,10 @@ function familyVisible(value: unknown, facts: Evidence, nested = false, label = 
 
 const privateFeed = /(?:^|[^a-z])(?:my|your|our|watch ?(?:history|list|later)|continue ?watching|recently ?(?:watched|played|viewed)|recommend(?:ations?|ed) ?for|for ?you|because ?you|private|personal(?:i[sz]ed)?)(?:$|[^a-z])/i;
 const compactFeed = /(?:^|[^a-z])(?:my|your|our)(?:lists?|favou?rites?|library|downloads?|watchlist|history|saved|recommendations?|movies?|series|shows?)(?:$|[^a-z])/i;
-export function familySource(source: { id: string; name?: string }): boolean {
+export function familySource(source: { id: string; name?: string }, purpose: "picks" | "index" = "picks"): boolean {
   return !!recommendationFacts(source) && [source.id, source.name, plainDisplayText(source.name)].every(value => value == null ||
     (typeof value === "string" && value.length <= 256 && !restrictedText(value) &&
-      !privateFeed.test(value.replace(/[\s_.:/-]+/g, " ")) && !compactFeed.test(value)));
+      (purpose === "index" || !privateFeed.test(value.replace(/[\s_.:/-]+/g, " ")) && !compactFeed.test(value))));
 }
 // These are ordered certificate choices, never a conversion from audience scores or genre names.
 const certificates = new Map([["G", 0], ["U", 0], ["TV-G", 0], ["TV-Y", 0], ["TV-Y7", 7],

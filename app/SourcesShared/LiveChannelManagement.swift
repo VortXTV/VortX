@@ -207,7 +207,7 @@ struct LiveStationCatalogue {
             }
         }
         let permitted = raw.protected(by: policy, pageable: pageable, unavailable: blocked,
-                                      installed: addons, previous: LiveStationPrivacy.shared.previous)
+                                      installed: addons, previous: LiveStationPrivacy.shared.previous).applying([:])
         let visible = permitted.applying(layouts, groups: groups, unavailable: blocked)
         let snapshot = LiveStationCatalogue(complete: permitted, visible: visible, layouts: layouts,
                                              revision: live.layoutRevision, unavailable: blocked, groupRepair: groupRepair)

@@ -36,6 +36,7 @@ internal fun MediaServerLookup.Notice.message(): String? = when (stage) {
 
 @Composable
 internal fun ServerLookupNotices(viewModel: DetailViewModel, tv: Boolean, onManualAction: () -> Boolean) {
+    SourceRetryNotices(viewModel, tv, onManualAction)
     val state by viewModel.serverProgress.collectAsStateWithLifecycle()
     val result = state ?: return
     if (result.notices.isEmpty()) return

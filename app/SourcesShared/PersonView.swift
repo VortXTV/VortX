@@ -22,6 +22,8 @@ struct PersonView: View {
     @State private var didLoadCredits = false
     @State private var bioExpanded = false
     @State private var filter: FilmographyFilter = .all
+    @State private var serverChoice: ServerLibraryChoice?
+    @ObservedObject private var serverMemory = ServerLibraryMemory.shared
 
     // The filmography grid derives its column width from the user's Poster Style preset, so it stays in
     // lockstep with the hub grids (both platforms do this; PosterCard[iOS] read the same preset for card width).
@@ -33,11 +35,11 @@ struct PersonView: View {
     @Environment(\.horizontalSizeClass) private var hSize
     #endif
 
-    #if !os(tvOS)
-    // iOS / macOS resolve-before-push target for a tapped filmography tile.
     @State private var filmoTarget: MetaPreview?
+    @State private var filmoRole: ServerLibraryRole?
     @State private var showFilmo = false
-    @State private var resolvingFilmo = false
+    #if !os(tvOS)
+    @State private var resolvingFilmo: Task<Void, Never>?
     /// The page width, published to the cards so a landscape Poster Style sizes them like the catalogue grid.
     @State private var viewportWidth: CGFloat = 0
     #endif
@@ -64,7 +66,12 @@ struct PersonView: View {
     // so the header is fully painted the instant the page appears.
     private var displayName: String { detail?.name ?? seedName }
     private var photoURL: String? { detail?.profileURL ?? seedProfileURL }
-    private var visibleCredits: [TMDBClient.PersonCredit] { credits.filter(filter.admits) }
+    private var visibleCredits: [TMDBClient.PersonCredit] {
+        let known = serverChoice?.known(in: serverMemory)
+        return credits.filter {
+            filter.admits($0) && (known?.contains(.init(type: $0.preview.type, id: $0.preview.id)) ?? true)
+        }
+    }
     /// The filter only appears when it can actually narrow the list (a person with both movies and shows).
     private var offersFilter: Bool {
         credits.contains { $0.preview.type == "movie" } && credits.contains { $0.preview.type == "series" }
@@ -106,12 +113,21 @@ struct PersonView: View {
             }
         }
         .environment(\.cinemaCardViewportWidth, viewportWidth)
+        .onDisappear { cancelFilmography() }
+        .onValueChange(of: serverChoice) { _ in cancelFilmography() }
+        .onValueChange(of: filter) { _ in cancelFilmography() }
+        #endif
         .navigationDestination(isPresented: $showFilmo) {
             if let m = filmoTarget {
-                iOSDetailView(id: m.id, type: m.type, title: m.name)
+                if let filmoRole {
+                    ServerCreditDestination(role: filmoRole, item: m)
+                } else {
+                    #if !os(tvOS)
+                    iOSDetailView(id: m.id, type: m.type, title: m.name)
+                    #endif
+                }
             }
         }
-        #endif
     }
 
     // MARK: Header (instant paint: portrait + serif name, then birth details, links and biography stream in)
@@ -236,13 +252,14 @@ struct PersonView: View {
                 Spacer(minLength: Theme.Space.md)
                 if offersFilter { filterControl }
             }
+            ServerCreditFilter(selection: $serverChoice)
             if !visibleCredits.isEmpty {
                 filmographyGrid
             } else if !didLoadCredits {
                 ProgressView()
                     .frame(maxWidth: .infinity, minHeight: 120)
             } else {
-                Text("No filmography available.")
+                Text(serverChoice == nil ? "No filmography available." : "No matching credits in the server pages you’ve browsed.")
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textSecondary)
                     .frame(maxWidth: .infinity, minHeight: 80, alignment: .center)
@@ -278,10 +295,19 @@ struct PersonView: View {
         LazyVGrid(columns: filmographyColumns, spacing: Theme.Space.xl) {
             ForEach(visibleCredits) { credit in
                 let item = credit.preview
-                // PosterCard self-navigates to DetailView; the tvOS stream path resolves a tmdb: id directly.
+                let source = serverChoice
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
-                               width: TVGridMetrics.posterCellWidth, landscapeWidth: TVGridMetrics.landscapeCellWidth)
+                               width: TVGridMetrics.posterCellWidth, landscapeWidth: TVGridMetrics.landscapeCellWidth,
+                               privateArtwork: source != nil, onDetails: source.map { server in
+                        {
+                            let role = ServerLibraryRole(server: server, credit: .init(type: item.type, id: item.id))
+                            guard server == serverChoice, role.current(in: serverMemory) else { return }
+                            filmoRole = role
+                            filmoTarget = item
+                            showFilmo = true
+                        }
+                    })
                     if let year = credit.year {
                         Text(year)
                             .font(Theme.Typography.label)
@@ -308,9 +334,10 @@ struct PersonView: View {
         LazyVGrid(columns: filmographyColumns, alignment: .center, spacing: Theme.Space.md) {
             ForEach(visibleCredits) { credit in
                 let item = credit.preview
-                Button { openFilmography(item) } label: {
+                let source = serverChoice
+                Button { openFilmography(item, source: source) } label: {
                     PosterCardiOS(id: item.id, type: item.type, name: item.name,
-                                  poster: item.poster, releaseInfo: credit.year, progress: 0)
+                                  poster: item.poster, releaseInfo: credit.year, progress: 0, privateArtwork: source != nil)
                 }
                 .buttonStyle(.plain)
             }
@@ -319,18 +346,30 @@ struct PersonView: View {
 
     /// Resolve tmdb: -> tt BEFORE pushing, the same fail-soft resolve the hub grids use (push the unresolved
     /// id if the lookup fails, so the detail page still opens). Guarded so a rapid double-tap can't push twice.
-    private func openFilmography(_ item: MetaPreview) {
-        guard !resolvingFilmo else { return }
-        resolvingFilmo = true
-        Task { @MainActor in
-            let tt = await TMDBClient.imdbID(forCatalogID: item.id, type: item.type)
-            resolvingFilmo = false
+    private func openFilmography(_ item: MetaPreview, source: ServerLibraryChoice?) {
+        guard resolvingFilmo == nil, source == serverChoice else { return }
+        let role = source.map { ServerLibraryRole(server: $0, credit: .init(type: item.type, id: item.id)) }
+        let admission: (@MainActor @Sendable () -> Bool)?
+        if let role {
+            guard role.current(in: serverMemory) else { return }
+            admission = { [serverMemory] in role.current(in: serverMemory) }
+        } else { admission = nil }
+        resolvingFilmo = Task { @MainActor in
+            let tt = await TMDBClient.imdbID(forCatalogID: item.id, type: item.type, recommendation: admission)
+            guard !Task.isCancelled else { return }
+            resolvingFilmo = nil
+            guard source == serverChoice, admission?() != false else { return }
+            filmoRole = role
             filmoTarget = tt.map {
                 MetaPreview(id: $0, type: item.type, name: item.name,
                             poster: item.poster, posterShape: item.posterShape, popularity: item.popularity)
             } ?? item
             showFilmo = true
         }
+    }
+    private func cancelFilmography() {
+        resolvingFilmo?.cancel()
+        resolvingFilmo = nil
     }
     #endif
 

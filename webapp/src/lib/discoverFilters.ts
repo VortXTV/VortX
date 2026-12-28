@@ -38,18 +38,18 @@ function stated(value: unknown, options: string[]) {
   return options.find(option => option.toLowerCase() === label) ?? null;
 }
 
-// A bounded ISO instant with an explicit offset or a calendar day in this viewer's zone.
+// A bounded ISO instant with an explicit offset, or a calendar day in the selected zone.
 // Invalid supplied dates cannot silently disappear in favour of another alias.
-function timestamp(value: unknown): number {
+export function catalogueTimestamp(value: unknown, zone: "local" | "utc" = "local"): number {
   if (typeof value !== "string") return NaN;
   const raw = value.trim();
   if (!raw || !episodeHasAired({ id: "", released: raw }, Infinity) || /[+-](?:14:(?!00)|1[5-8]:)/.test(raw)) return NaN;
-  return Date.parse(raw.length === 10 ? raw + "T00:00:00" : raw);
+  return Date.parse(raw.length === 10 && zone === "local" ? raw + "T00:00:00" : raw);
 }
 
 function movieStage(source: Record<string, unknown>, now: number) {
   const dates = (keys: string[]): number | undefined => {
-    const values = keys.filter(key => source[key] != null).map(key => timestamp(source[key]));
+    const values = keys.filter(key => source[key] != null).map(key => catalogueTimestamp(source[key]));
     return values.every(value => value === values[0]) ? values[0] : NaN;
   };
   const publicDate = dates(["released", "releaseDate", "release_date"]);

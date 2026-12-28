@@ -1850,7 +1850,13 @@ test("Discover keeps an explicit choice and never pages a no-longer-installed ca
   assert.equal(requests.length,2);
 });
 
-test("Live keeps provider order when the last provider responds first and station IDs overlap", async () => {
+test("Live keeps provider order when the last provider responds first and station IDs overlap", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async url => {
+    const { metas } = await (await original(url)).json();
+    return Response.json({ metas: metas.map(row => ({ ...row, type: "tv" })) });
+  };
   const { renderLive, loadLive } = await import("../views/live.ts");
   const list = [make("Alpha","tv"),make("Bravo","tv"),C];
   show(list); move(2); move(1);
@@ -3242,12 +3248,13 @@ test("a playing channel uses its admitted guide order and opens only adjacent de
     }
     if (!String(url).includes("/catalog/")) return original(url, init);
     return Response.json({ metas: [
+      // Keep the guide in double-digit number mode using actual channels.
+      ...Array.from({ length: 7 }, (_, i) => ({ type: "tv", id: "other-" + i, name: "Other " + i })),
       { type: "movie", id: "ignore", name: "Film" },
       { type: "tv", id: "first", name: "First" },
       { type: "tv", id: "centre", name: "Current" },
       { type: "tv", id: "centre", name: "Duplicate" },
       { type: "tv", id: "next/one", name: "Next <one>" },
-      ...Array.from({ length: 7 }, (_, i) => ({ type: "movie", id: "ignore-" + i, name: "Film" })),
     ] });
   };
   location.hash = "#/live";
@@ -6405,4 +6412,179 @@ test("installed cards and ordering screen encoded credentials before adding dire
     pick(task);
     assert.deepEqual(names(), ["Add-on"]);
   }
+});
+
+test("source list retry stays local while offline and never repeats a held remote press", async t => {
+  const previous = navigator.onLine;
+  t.after(() => { if (previous === undefined) delete navigator.onLine; else navigator.onLine = previous; });
+  globalThis.episodePlays = [];
+  streamReply = id => id === "alpha" ? new Response("private", { status: 429 }) : Response.json({ streams: [direct(id)] });
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  const issues = find(".stream-panel [data-provider-issues]");
+  assert.ok(issues);
+  assert.equal(host.querySelectorAll("[data-provider-issues]").length, 1);
+  assert.match(issues.textContent, /rate limit.*wait/i);
+  assert.doesNotMatch(issues.innerHTML, /private|secret-|https?:/i);
+  const button = retrySource(0);
+  const repeat = keydown("Enter", { repeat: true });
+  button.dispatchEvent(repeat);
+  assert.ok(repeat.defaultPrevented);
+  navigator.onLine = false;
+  button.focus();
+  await handleDetailClick(button);
+  assert.equal(document.activeElement, button);
+  assert.match(issues.textContent, /offline/i);
+  assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+  assert.equal(host.querySelectorAll(".stream").length, 2);
+  navigator.onLine = true;
+  window.dispatchEvent(new Event("online"));
+  await tick();
+  assert.equal(streamHosts().length, 3);
+  streamReply = id => Response.json({ streams: [direct(id)] });
+  await handleDetailClick(retrySource(0));
+  assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie", "alpha"]);
+  assert.equal(host.querySelectorAll(".stream").length, 3);
+  assert.equal(find("[data-provider-issues]"), null);
+});
+
+test("an offline event cancels a provider retry and late success cannot consume a newer retry", async t => {
+  globalThis.episodePlays = [];
+  const original = globalThis.fetch, old = Promise.withResolvers(), latest = Promise.withResolvers();
+  t.after(() => { globalThis.fetch = original; old.resolve(); latest.resolve(); });
+  streamReply = id => id === "alpha" ? new Response("", { status: 503 }) : Response.json({ streams: [direct(id)] });
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  let signal, calls = 0;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).includes("/stream/")) return original(url, init);
+    const first = ++calls === 1;
+    if (first) signal = init.signal;
+    await (first ? old : latest).promise;
+    return Response.json({ streams: [{ ...direct("alpha"), name: first ? "STALE" : "Recovered" }] });
+  };
+  const prior = handleDetailClick(retrySource(0));
+  assert.equal(calls, 1);
+  window.dispatchEvent(new Event("offline"));
+  assert.ok(signal.aborted);
+  assert.match(retrySource(0).textContent, /Retry/);
+  assert.equal(host.querySelectorAll(".stream").length, 2);
+  window.dispatchEvent(new Event("online"));
+  const next = handleDetailClick(retrySource(0));
+  assert.equal(calls, 2);
+  old.resolve();
+  await prior;
+  assert.match(retrySource(0).textContent, /Checking/);
+  assert.doesNotMatch(host.textContent, /STALE/);
+  await handleDetailClick(retrySource(0));
+  assert.equal(calls, 2);
+  latest.resolve();
+  await next;
+  assert.equal(retrySource(0), null);
+  assert.match(host.textContent, /Recovered/);
+  assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), base.map(addon => addon.transportUrl));
+});
+
+test("a provider retry cannot change episodes when metadata is updated in place", async () => {
+  globalThis.episodePlays = [];
+  streamReply = id => id === "alpha" ? new Response("", { status: 503 }) : Response.json({ streams: [direct(id, 1)] });
+  await openDetail(host, base, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="play-best"]'));
+  const current = episodePlays[0].browse.episode;
+  assert.equal(current.id, "tt123:1:1");
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  wait("alpha");
+  streamReply = () => Response.json({ streams: [{ ...direct("stale", 1), name: "Stale episode" }] });
+  const pendingRead = handleDetailClick(retrySource(0));
+  assert.equal(streamHosts().length, 4);
+  current.id = "tt123:1:2";
+  await finish("alpha");
+  await pendingRead;
+  assert.doesNotMatch(host.textContent, /Stale episode/);
+  assert.equal(episodePlays.length, 1);
+});
+
+for (const listing of ["opened", "preparing", "prepared"]) {
+  for (const field of ["id", "season", "episode"]) {
+    test("provider retry binds the " + listing + " episode's original " + field + " before the press", async () => {
+      const failed = id => id === "alpha" ? new Response("", { status: 503 }) :
+        Response.json({ streams: [direct(id, listing === "opened" ? 1 : 2)] });
+      let target;
+      if (listing === "opened") {
+        globalThis.episodePlays = [];
+        streamReply = failed;
+        await openDetail(host, base, "series", "tt123", null);
+        await handleDetailClick(find('[data-action="open-episode"]'));
+        await handleDetailClick(find('[data-action="play-best"]'));
+        target = episodePlays[0].browse.episode;
+        await handleDetailClick(find('[data-action="toggle-sources"]'));
+      } else {
+        const play = await watchFirstEpisode();
+        target = play.browse.item.videos[1];
+        streamReply = failed;
+        if (listing === "preparing") wait("alpha");
+        play.onPrepareNextEpisode();
+        await tick(); await tick();
+        play.upNext.choose();
+        if (listing === "preparing") await finish("alpha");
+        await tick(); await tick();
+      }
+      const button = retrySource(0);
+      assert.ok(button);
+      const before = movieReads();
+      assert.equal(before.length, 3);
+      assert.ok(before.every(([, id]) => id === target.id));
+      target[field] = field === "id" ? "tt123:1:3" : 3;
+      streamReply = () => Response.json({ streams: [{ ...direct("wrong"), name: "Wrong episode" }] });
+      await handleDetailClick(button);
+      assert.deepEqual(movieReads(), before);
+      assert.doesNotMatch(host.textContent, /Wrong episode/);
+      assert.equal(episodePlays.length, 1);
+    });
+  }
+}
+
+test("provider retry binds the original movie video ID before the press", async () => {
+  globalThis.episodePlays = [];
+  customMeta = aliasMovie();
+  streamReply = id => id === "alpha" ? new Response("", { status: 503 }) : Response.json({ streams: [direct(id)] });
+  await openDetail(host, base, "movie", customMeta.id, null);
+  await tick(); await tick();
+  await handleDetailClick(find('[data-action="play-best"]'));
+  const button = retrySource(0), before = movieReads();
+  assert.equal(before.length, 3);
+  assert.ok(button);
+  episodePlays[0].browse.item.behaviorHints.defaultVideoId = "tt700002";
+  await handleDetailClick(button);
+  assert.deepEqual(movieReads(), before);
+});
+
+test("sign-out retires a pending provider retry and prevents a press on the old listing", async t => {
+  const restore = restoreSearchStorage();
+  t.after(async () => {
+    restore();
+    // A missing token after a storage event leaves the synthetic vault blocked.
+    if (!saved.has(sessionKey)) await vault.clearSession();
+  });
+  saved.set(sessionKey, session("synthetic"));
+  policyEvent(sessionKey);
+  globalThis.episodePlays = [];
+  streamReply = id => id === "alpha" ? new Response("", { status: 503 }) : Response.json({ streams: [direct(id)] });
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  const old = retrySource(0);
+  assert.ok(old);
+  wait("alpha");
+  streamReply = () => Response.json({ streams: [{ ...direct("late"), name: "Prior session" }] });
+  const pendingRead = handleDetailClick(old);
+  assert.equal(streamHosts().length, 4);
+  saved.delete(sessionKey);
+  policyEvent(sessionKey);
+  await finish("alpha");
+  await pendingRead;
+  await handleDetailClick(old);
+  assert.doesNotMatch(host.textContent, /Prior session/);
+  assert.equal(streamHosts().length, 4);
+  assert.equal(episodePlays.length, 0);
 });

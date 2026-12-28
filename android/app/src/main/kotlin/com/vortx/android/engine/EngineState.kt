@@ -6,6 +6,7 @@ import com.vortx.android.iptv.guideDigest
 import com.vortx.android.home.GroupPreview
 import com.vortx.android.home.withGroupEvidence
 import com.vortx.android.iptv.LiveGuidePolicy
+import com.vortx.android.iptv.LivePublicationAccess
 import com.vortx.android.model.AddonOrder
 import com.vortx.android.model.AuthState
 import com.vortx.android.model.Catalog
@@ -114,6 +115,7 @@ internal object EngineState {
                     pageLoading = true
                 }
                 val content = page.readyArray("content") ?: continue
+                val displayDenied = page.optJSONObject("content")?.optBoolean("displayDenied") == true
                 // Live entries are already bound to a playlist by the board. General cards
                 // travel separately through Search, Discover and other presentation caches.
                 val source = if (rowType?.let(LiveTypes::contains) == true) null
@@ -122,10 +124,14 @@ internal object EngineState {
                 val limits = if (homeLimits == null) catalogue else homeLimits[rowId] ?: GroupPreview(null, null, sensitive = true)
                 for (metaIdx in 0 until content.length()) {
                     val raw = content.optJSONObject(metaIdx) ?: continue
-                    // Only Discover needs a veto for a live card. On the board a station
-                    // has no film limits and must retain its ordinary guide identity.
-                    val evidence = if (!discover && LiveTypes.contains(raw.optString("type"))) null
-                        else GroupPreview.from(raw).withinCatalogue(limits)
+                    // Ordinary stations have no movie limits. Retain a provider veto through
+                    // projection and pagination so local transfers cannot expose a denied station.
+                    val live = LiveTypes.contains(raw.optString("type"))
+                    val evidence = when {
+                        !discover && (displayDenied || !LivePublicationAccess.catalogItem(raw, live)) -> GroupPreview(null, null, true)
+                        !discover && live -> null
+                        else -> GroupPreview.from(raw).withinCatalogue(limits)
+                    }
                     val item = parseMetaPreview(raw, evidence, discover, source)
                     if (search) {
                         if (SearchTitleFacts.visible(raw)) {

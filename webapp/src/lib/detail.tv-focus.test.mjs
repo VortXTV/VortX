@@ -1658,3 +1658,71 @@ test("source pagination rejects unsafe names before and after decoding", async (
     assert.doesNotMatch(host.querySelector(".stream").getAttribute("aria-label"), /synthetic/);
   } finally { cleanUp(host); }
 });
+
+for (const tv of [false, true]) test((tv ? "TV" : "browser") + " Usenet order is stable, manual and keeps the selected file", async () => {
+  const { webReleaseMemory } = await import("./usenetReleaseMemory.ts");
+  const groups = [
+    titled("a", ["Usenet 1080p 1 GB", "Direct 1080p 5 GB", "Usenet ⚡ 1080p 800 MB", "NZB 1080p"]),
+    titled("b", ["Usenet 1080p 1 GB", "Usenet ⚡ 1080p 4 GB", "Direct 720p"]),
+  ];
+  const before = JSON.stringify(groups);
+  let lookups = 0;
+  const host = await overlay({ tv, streams: async () => { lookups++; return groups; } });
+  const rows = () => host.querySelectorAll(".stream").map(row => row.dataset.base + row.dataset.index);
+  const sort = async value => {
+    await press(host, '[data-action="usenet-sort"][data-sort="' + value + '"]');
+    assert.deepEqual(focused(host), { action: "usenet-sort", sort: value });
+    assert.equal(document.activeElement.getAttribute("aria-pressed"), "true");
+  };
+  webReleaseMemory.recordPlayed(groups[1].streams[0]);
+  webReleaseMemory.recordDead(groups[1].streams[1]);
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    const watch = host.querySelector('[data-action="play-best"]').textContent;
+    await press(host, '[data-action="toggle-sources"]');
+    const original = ["a0", "a1", "a2", "a3", "b0", "b1", "b2"];
+    assert.deepEqual(rows(), original);
+    assert.equal(host.querySelectorAll('[data-action="usenet-sort"]').length, 5);
+    await sort("largest");
+    assert.deepEqual(rows(), ["b2", "a1", "a0", "b0", "a2", "b1", "a3"]);
+    await sort("smallest");
+    assert.deepEqual(rows(), ["a2", "a1", "a0", "b0", "b2", "b1", "a3"]);
+    await sort("availability");
+    assert.deepEqual(rows(), ["a2", "a1", "a0", "a3", "b0", "b1", "b2"]);
+    await sort("status");
+    assert.deepEqual(rows(), ["b0", "a1", "a0", "a2", "a3", "b1", "b2"]);
+    assert.equal(host.querySelector('[data-action="play-best"]').textContent, watch);
+    await sort("original");
+    assert.deepEqual(rows(), original);
+    await sort("smallest");
+    assert.equal(lookups, 1);
+    assert.deepEqual(tvFocusFixture.played, []);
+    assert.equal(JSON.stringify(groups), before);
+    await press(host, '[data-action="play-stream"]');
+    assert.deepEqual(tvFocusFixture.played, [groups[0].streams[2].url]);
+    await openDetail(host, [], "movie", "tt2"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    assert.deepEqual(rows(), original);
+  } finally { webReleaseMemory.forgetAll(); cleanUp(host); }
+});
+
+test("Usenet order ignores raw NZBs, ordinary links and private playback history", async () => {
+  const { webReleaseMemory } = await import("./usenetReleaseMemory.ts");
+  const links = titled("a", ["Usenet 1080p", "Usenet 720p"]);
+  const host = await overlay({ streams: async id => id === "tt1" ? [links] : [
+    { ...links, streams: [{ name: "NZB", url: "https://media.invalid/show.nzb?token=private" },
+      { name: "Usenet", url: "https://media.invalid/news", nzbUrl: "https://media.invalid/raw" }] }, ...SOURCES,
+  ] });
+  webReleaseMemory.recordPlayed(links.streams[1]);
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    await press(host, '[data-action="private-playback"]');
+    await press(host, '[data-action="usenet-sort"][data-sort="status"]');
+    assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.index), ["0", "1"]);
+    assert.doesNotMatch(host.textContent, /Played fine/);
+    await openDetail(host, [], "movie", "tt2"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    assert.equal(host.querySelector('[data-action="usenet-sort"]'), null);
+  } finally { webReleaseMemory.forgetAll(); cleanUp(host); }
+});

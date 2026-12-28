@@ -515,7 +515,7 @@ class NativeSourceIndexRepositoryTest {
     @Test fun smartSourceAndExplicitSwitchPassThePreferenceWithoutReprobingOnTimeout() {
         val source = detailViewModelSource()
         val load = source.substringAfter("private suspend fun loadSources(").substringBefore("private fun buildContext(")
-        assertTrue("pendingAutoPick -> sourceSticky.preference(id)?.addon" in load)
+        assertTrue("pendingAutoPick && titleActionsAllowed -> sourceSticky.preference(id)?.addon" in load)
         assertTrue("forceRefresh ||" in load && "wantedAddon = wantedAddon" in load.substringAfter("else repo.streamUpdates("))
         val choice = source.indexOf("val selection = if (automatic || advance) automaticChoiceForAdvance(target.id)")
         val lookup = source.indexOf("startSourceLoad(target.id, switchAddon = if (selection != null) null else bingePreference()?.addon, advance = selection)")

@@ -9216,6 +9216,15 @@ struct iOSSourceList: View {
             }
             .id(SourceReturnToTop.controls)
 
+            if !isSuspended, let playbackMeta, let onShortlist, !LiveTypes.contains(playbackMeta.type) {
+                SourceProviderRetryControls(title: playbackMeta.libraryId, episode: progressStreamID) {
+                    guard !isSuspended, handoffRouteIsCurrent(handoffRoute) else { return false }
+                    sourceHandoff.retire()
+                    onShortlist()
+                    return true
+                }
+            }
+
             if groups.isEmpty {
                 if loading {
                     SourceLoadingLabel(kind: .empty, streamID: progressStreamID)
@@ -9252,6 +9261,12 @@ struct iOSSourceList: View {
                                             }, play: { stream, url, origin in
                                                 playSourceRow(stream, url, origin: origin)
                                             })
+                                    }
+                                    if sortMode == .addon {
+                                        NZBOrderControl(model: libraryModel, filter: sourceFilter) {
+                                            cloudSession.clear()
+                                            resetSourceWindow()
+                                        }
                                     }
                                     CloudSourceOrderControl(session: cloudSession, sourceList: libraryModel,
                                         meta: playbackMeta, isEpisode: isEpisode, filter: sourceFilter)
@@ -9310,6 +9325,7 @@ struct iOSSourceList: View {
             resetSourceWindow()
         }
         .onValueChange(of: sortMode) { mode in
+            if libraryModel?.nzbOrder != .original { libraryModel?.nzbOrder = .original }
             onManualBest?(mode == .best)
             resetSourceWindow()
         }
@@ -10086,6 +10102,7 @@ struct iOSStreamLabel: View {
             VStack(alignment: .leading, spacing: 6) {
                 iOSSourceRowBadges(addon: addon, stream: stream, facts: facts, pinned: pinned, enabled: enabled,
                                    release: release, compactLabels: compactLabels)
+                if let bytes = stream.indexerEvidence?.bytes { NZBReleaseSize(bytes: bytes) }
                 if let reason {
                     Text(verbatim: reason)
                         .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textPrimary)

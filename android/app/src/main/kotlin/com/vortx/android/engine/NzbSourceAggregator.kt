@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.model.SourceMeasurement
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.data.StreamLoadUpdate
@@ -39,9 +40,11 @@ internal class NzbSourceAggregator(
     private val scopeCurrent: (NzbIndexerStore.Scope) -> Boolean,
     private val searchReleases: suspend (NzbIndexerConfig, String, NzbSearch, () -> Boolean) -> NzbSearchReport,
     private val activity: NzbIndexerActivity = NzbIndexerActivity(),
+    private val captureDelivery: ((NzbIndexerStore.Scope) -> () -> Boolean)? = null,
 ) {
     constructor(store: NzbIndexerStore, client: NzbIndexerClient = NzbIndexerClient()) :
-        this(store::captureScope, store::read, store::keyFor, store::isCurrent, client::searchReport, NzbIndexerActivity.session)
+        this(store::captureScope, store::read, store::keyFor, store::isCurrent, client::searchReport,
+            NzbIndexerActivity.session, store::deliveryWitness)
 
     /** Capture one configured participant before resource suspension. Empty/disabled/unavailable
      * configuration must not delay ordinary source selection; a null scope must never retarget. */
@@ -60,32 +63,9 @@ internal class NzbSourceAggregator(
             ?: return@coroutineScope NzbSourceAggregation.empty()
         val revision = document.revision
         val admission = NzbSearchAdmission(scope, revision, epoch)
-        val indexed = document.indexers.filter { it.enabled }.map { config ->
-            async {
-                try {
-                    if (config.searchPlan?.mode == NzbSearchMode.ID && !config.hasSupportedId(search)) return@async null
-                    fun paused() = activity.snapshot(scope, revision, config.id)?.paused == true
-                    if (paused()) return@async null
-                    val key = keyFor(config.id, scope, revision) ?: return@async null
-                    fun current(): Boolean {
-                        val saved = (readScope(scope) as? NzbIndexerStore.Read.Ready)?.document
-                        return saved?.revision == revision && config in saved.indexers && scopeCurrent(scope) &&
-                            PlaybackOwnerEpoch.isCurrent(epoch)
-                    }
-                    if (!current()) return@async null
-                    val report = searchReleases(config, key, search) { current() && !paused() }
-                    coroutineContext.ensureActive()
-                    if (!current()) return@async null
-                    coroutineContext.ensureActive()
-                    activity.record(scope, revision, config.id, report)
-                    val releases = report.result.getOrNull() ?: return@async null
-                    config to releases
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    null
-                }
-            }
+        val configs = document.indexers.filter { it.enabled }
+        val indexed = configs.map { config ->
+            async { query(config, search, admission) { true } }
         }.awaitAll().filterNotNull()
         coroutineContext.ensureActive()
         // A late result cannot admit across account/profile/config mutations.
@@ -94,17 +74,67 @@ internal class NzbSourceAggregator(
             return@coroutineScope NzbSourceAggregation.empty(admission)
         }
         NzbSourceAggregation(
-            groups = indexed.mapNotNull { (config, releases) ->
-                releases.takeIf(List<NzbRelease>::isNotEmpty)?.let { releaseList ->
-                    StreamGroup(
-                        addon = config.name,
-                        base = "$BASE${config.id}",
-                        streams = releaseList.map { release -> release.toStream(config.id, config.name) },
-                    )
-                }
-            },
+            groups = indexed.mapNotNull { it.group },
             admission = admission,
+            failures = indexed.mapNotNull { it.failed },
+            order = configs.map { "$BASE${it.id}" },
         )
+    }
+
+    /** Capture before the final secure read on IO. Only the in-memory witness runs on delivery. */
+    fun deliveryWitness(result: NzbSourceAggregation): () -> Boolean {
+        val admission = result.admission ?: return { result.groups.isEmpty() }
+        val unchanged = captureDelivery?.invoke(admission.scope) ?: return { isAdmitted(result) }
+        return { unchanged() && admission.accepts(true, admission.configRevision, true) }
+    }
+
+    /** Only the failed, previously admitted indexer may read its saved key. */
+    suspend fun retry(original: NzbSourceAggregation, failed: NzbSearchFailure, search: NzbSearch,
+                      admitted: () -> Boolean): List<StreamGroup>? {
+        val receipt = original.admission ?: return null
+        if (failed !in original.failures || !admitted() || !isAdmitted(original)) return null
+        val saved = (readScope(receipt.scope) as? NzbIndexerStore.Read.Ready)?.document ?: return null
+        val config = saved.indexers.singleOrNull { it.id == failed.id && it.enabled } ?: return null
+        if (saved.revision != receipt.configRevision) return null
+        val reply = query(config, search, receipt, admitted) ?: return null
+        if (reply.failed != null || !admitted() || !isAdmitted(original, coroutineContext.isActive)) return null
+        return listOfNotNull(reply.group)
+    }
+
+    private class Reply(val group: StreamGroup? = null, val failed: NzbSearchFailure? = null)
+
+    private suspend fun query(config: NzbIndexerConfig, search: NzbSearch, admission: NzbSearchAdmission,
+                              admitted: () -> Boolean): Reply? {
+        val scope = admission.scope
+        val revision = admission.configRevision
+        if (config.searchPlan?.mode == NzbSearchMode.ID && !config.hasSupportedId(search)) return null
+        fun paused() = activity.snapshot(scope, revision, config.id)?.paused == true
+        val task = coroutineContext
+        fun current(): Boolean {
+            if (!task.isActive || !admitted()) return false
+            val saved = (readScope(scope) as? NzbIndexerStore.Read.Ready)?.document
+            return saved != null && config in saved.indexers && admission.accepts(scopeCurrent(scope), saved.revision, task.isActive)
+        }
+        fun failure() = Reply(failed = NzbSearchFailure(config.id, config.name))
+        return try {
+            if (paused() || !admitted()) return null
+            val key = keyFor(config.id, scope, revision) ?: return null
+            if (!current()) return null
+            val report = searchReleases(config, key, search) { current() && !paused() }
+            coroutineContext.ensureActive()
+            if (!current()) return null
+            coroutineContext.ensureActive()
+            activity.record(scope, revision, config.id, report)
+            val releases = report.result.getOrNull() ?: return failure()
+            Reply(releases.takeIf { it.isNotEmpty() }?.let { rows ->
+                StreamGroup(addon = config.name, base = "$BASE${config.id}",
+                    streams = rows.map { it.toStream(config.id, config.name) })
+            })
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            failure()
+        }
     }
 
     /** Re-check immediately before the terminal update reaches a visible/prewarm consumer. */
@@ -125,6 +155,7 @@ internal class NzbSourceAggregator(
             // `handle` is UI identity only, never a claimed NZB/content hash or cache-readiness signal.
             nzbUrl = enclosureUrl,
             filename = title,
+            measurement = SourceMeasurement.Nzb(sizeBytes?.takeIf { it >= 0 }),
         )
     }
 
@@ -166,10 +197,14 @@ internal fun nativeNzbSearch(detail: MetaDetail?, type: MediaType, id: String, e
     return search.takeIf(NzbSearch::isValid)
 }
 
+internal class NzbSearchFailure(val id: String, val name: String)
+
 /** A direct-source result carries the exact scope/config receipt which authorized its groups. */
 internal data class NzbSourceAggregation(
     val groups: List<StreamGroup>,
     val admission: NzbSearchAdmission?,
+    val failures: List<NzbSearchFailure> = emptyList(),
+    val order: List<String> = emptyList(),
 ) {
     companion object {
         fun empty(admission: NzbSearchAdmission? = null) = NzbSourceAggregation(emptyList(), admission)

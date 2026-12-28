@@ -18794,7 +18794,7 @@ struct PlayerScreen: View {
     /// Movies keep their historical engine-write behavior. Series writes require a confirmed explicit load
     /// whose video id matches the episode currently published by the first-frame identity commit.
     private var engineWritesOpen: Bool {
-        guard privatePlayback == nil else { return false }
+        guard privatePlayback == nil, curMeta != nil else { return false }
         guard isEpisodePlaybackContext else { return true }
         return EpisodePlaybackIdentity.engineWritesAllowed(
             boundVideoID: enginePlayerVideoId,

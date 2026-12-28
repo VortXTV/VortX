@@ -33,6 +33,7 @@ struct NZBIndexerSettingsView: View {
                                 if let counts = activityByID[indexer.id] {
                                     Text("This session · Completed \(counts.completed) · Results \(counts.results) · Failed \(counts.failures)")
                                         .font(.caption).foregroundStyle(.secondary)
+                                    if let quota = counts.quota { NZBQuotaLine(quota: quota) }
                                 }
                             }
                             Spacer()
@@ -52,6 +53,11 @@ struct NZBIndexerSettingsView: View {
                 }
                 Button { editing = NZBIndexerConfig(name: "NZBGeek", endpoint: "https://api.nzbgeek.info/api") } label: { Label("Add Newznab indexer", systemImage: "plus") }
             }
+            Section {
+                Text("Limits appear when an indexer reports them during a search or a connection test. Other apps may use the same allowance.")
+                Text("To save requests, choose a supported single search mode. If you reach a limit, wait for the reset before trying again.")
+            }
+            .font(.footnote).foregroundStyle(.secondary)
         }
         .navigationTitle("NZB indexers")
         // Item-driven, so the sheet always receives the indexer it was opened for. A flag plus a separately
@@ -129,6 +135,7 @@ struct NZBIndexerEditor: View {
                     }
                 }
             }
+            NZBFormatPreviewSection()
             if NZBIndexerStore.load(scope: scope).indexers.contains(where: { $0.id == config.id }) {
                 Button("Remove indexer", role: .destructive) { guard NZBIndexerStore.remove(indexerID: config.id, scope: scope, expectedRevision: revision) != nil else { error = "Could not remove this indexer."; return }; apiKey = ""; CoreBridge.shared.nzbIndexerConfigurationDidChange(); saved(); dismiss() }
             }
@@ -170,7 +177,15 @@ struct NZBIndexerEditor: View {
                 }
             }
             .accessibilityHint(NZBIndexerConnectionTest.buttonHint)
-            if let testReport { NZBIndexerTestResultRow(report: testReport) }
+            if let testReport {
+                NZBIndexerTestResultRow(report: testReport)
+                if let quota = testReport.quota, NZBIndexerActivity.permits(scope) {
+                    NZBQuotaLine(quota: quota)
+                        #if os(tvOS)
+                        .focusable()
+                        #endif
+                }
+            }
         } footer: {
             Text(NZBIndexerConnectionTest.requestNote)
         }
@@ -203,6 +218,13 @@ struct NZBIndexerEditor: View {
     private func show(_ report: NZBIndexerConnectionTest.Report, for draft: Int) {
         guard draft == draftRevision, NZBIndexerStore.isCurrent(scope) else { return }
         testReport = report
+        // A test using typed credentials belongs only to this draft. A test of the
+        // unchanged saved credentials can also update this indexer's last report.
+        if draft == 0, apiKey.isEmpty, let quota = report.quota,
+           NZBIndexerStore.load(scope: scope).indexers.contains(where: { $0 == config }) {
+            NZBIndexerActivity.session.observe(quota, scope: scope, revision: revision, id: config.id,
+                                               isCurrent: { NZBIndexerStore.isCurrent(scope, revision: revision) })
+        }
         Self.announce(NZBIndexerConnectionTest.spokenSummary(report))
     }
     /// VoiceOver reads the result as soon as it arrives, wherever focus is.
@@ -255,5 +277,60 @@ private struct NZBIndexerTestResultRow: View {
         // Lets the Apple TV remote (and VoiceOver) move onto the result to read it again.
         .focusable()
         #endif
+    }
+}
+
+private struct NZBQuotaLine: View {
+    let quota: NZBQuota
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if quota.limited { Text("Indexer request limit reached") }
+            if let remaining = quota.remaining, let limit = quota.limit {
+                Text("Requests remaining · \(remaining) of \(limit)")
+            } else if let remaining = quota.remaining {
+                Text("Requests remaining · \(remaining)")
+            } else if let limit = quota.limit {
+                Text("Request limit · \(limit)")
+            }
+            if let reset = quota.reset {
+                Text("Reported reset · \(reset.formatted(date: .abbreviated, time: .shortened))")
+            }
+            if let retry = quota.retryAfter {
+                Text("Try again after \(retry.formatted(date: .abbreviated, time: .shortened))")
+            }
+            Text("Last report · \(quota.observed.formatted(date: .abbreviated, time: .shortened))")
+                .foregroundStyle(.secondary)
+        }
+        .font(.caption)
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct NZBFormatPreviewSection: View {
+    @State private var preview = NZBFormatPreview()
+
+    var body: some View {
+        Section {
+            Toggle("Provider", isOn: $preview.provider)
+            Toggle("Title", isOn: $preview.title)
+            Toggle("Description", isOn: $preview.description)
+            VStack(alignment: .leading, spacing: 4) {
+                let lines = preview.lines
+                if lines.isEmpty { Text("Choose a field to preview.") }
+                ForEach(lines, id: \.self) { line in Text(verbatim: line) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .combine)
+            #if os(tvOS)
+            .focusable()
+            #endif
+        } header: {
+            Text("Source preview")
+        } footer: {
+            Text("Sample text only. Preview choices stay here and use no requests.")
+        }
     }
 }

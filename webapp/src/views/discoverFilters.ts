@@ -3,29 +3,71 @@ import { openDiscoverDraws, publicDiscoveryPage } from "../lib/discoverDraws";
 import { blankFilters, chooseTitle, compileFilters, discoverFacts, matchReason, moods, shortcutFilters, stages, statuses, type DiscoverFilters } from "../lib/discoverFilters";
 import { escapeHtml } from "../lib/dom";
 import { displayText } from "../lib/displayText";
-import { navigate } from "../lib/router";
+import { captureMetadataScope } from "../lib/addonOrder";
+import type { BrowseSelection, CatalogueFacts } from "../lib/catalogueIndex";
+import { onSessionAuthority } from "../lib/vault";
+import { bindCatalogueIndex, indexActions, indexMarkup } from "./catalogueIndex";
+import { hashFor, navigate } from "../lib/router";
 import type { MetaItem } from "../lib/types";
 import { dismissDiscoverPreview, showDiscoverDialog } from "./discoverPreview";
 import { layoutName } from "../lib/homeLayout";
 
-type Entry = { item: MetaItem; card: HTMLElement; facts: ReturnType<typeof discoverFacts>; allowed: boolean };
+type Entry = { item: MetaItem; browse?: CatalogueFacts; card: HTMLElement; facts: ReturnType<typeof discoverFacts>; allowed: boolean };
+// One in-memory return from an intentional poster press. Never retain pages, add a route
+// parameter or fetch a page automatically to find a title outside the current results.
+type Position = {
+  id: string; owner: string; catalogue: string; draws: boolean; ownsWatch: boolean; selection: BrowseSelection; filters: DiscoverFilters;
+};
+let returning: (Position & { current: (ref: CatalogRef) => boolean; leave: () => void }) | undefined;
+
+function rememberPosition(ref: CatalogRef, position: Position) {
+  const grant = captureMetadataScope();
+  const { manifest, transportUrl } = ref.addon;
+  if (!grant?.(transportUrl)) return;
+  returning?.leave();
+  const from = location.hash;
+  const to = hashFor({ name: "detail", type: ref.def.type, id: position.id });
+  const retire = ["pagehide", "vortx:profile-changed", "vortx:addons-changed", "vortx:recommendations-changed"];
+  const off = onSessionAuthority(leave);
+  let visited = false;
+  function changed() {
+    if (!visited && location.hash === to && grant?.(transportUrl)) visited = true;
+    else if (!visited || location.hash !== from) leave();
+  }
+  function leave() {
+    off();
+    window.removeEventListener("hashchange", changed);
+    for (const event of retire) window.removeEventListener(event, leave);
+    if (returning?.leave === leave) returning = undefined;
+  }
+  returning = { ...position, leave, current: next => visited && location.hash === from &&
+    next.addon === ref.addon && next.addon.manifest === manifest && next.def === ref.def && grant(transportUrl) };
+  window.addEventListener("hashchange", changed);
+  for (const event of retire) window.addEventListener(event, leave);
+}
+
 const button = (action: string, label: string, extra = "") =>
   `<button class="chip" type="button" data-discover="${action}" ${extra}>${label}</button>`;
 const field = (key: keyof DiscoverFilters | "name" | "shortcut", label: string, mode = "text") =>
   `<label>${label}<input type="text" data-filter="${key}" autocomplete="off" autocapitalize="none" spellcheck="false"
     maxlength="${key === "shortcut" ? 120 : key === "genre" || key === "name" ? 60 : mode === "text" ? 240 : 16}" inputmode="${mode}"></label>`;
 
-function editor(series: boolean) {
+function editor(series: boolean, draws: boolean, ownsWatch: boolean) {
   const kind = series ? "status" : "stage";
   const caption = series ? "Series status" : "Release stage";
-  return `<div class="discover-filter-row">
-      ${button("edit", "Filters", 'aria-expanded="false" aria-controls="discover-editor"')}
+  const tools = draws ? `${button("edit", "Filters", 'aria-expanded="false" aria-controls="discover-editor"')}
       ${button("clear", "Clear filters", "hidden")}
       ${button("draw", "Pick for me", "disabled")}
       ${button("why", "Why these titles?", 'aria-pressed="false" hidden')}
-      ${button("share", "Preview share", 'aria-haspopup="dialog" hidden')}
+      ${button("share", "Preview share", 'aria-haspopup="dialog" hidden')}` : "";
+  const toolbar = `<div class="discover-filter-row">
+      ${indexActions}${tools}
       <span data-discover="count" class="muted" role="status"></span>
-    </div>
+      <span data-browse="summary" class="muted"></span>
+    </div>${indexMarkup(ownsWatch)}`;
+  const feedback = '<div data-discover="feedback" role="status"></div>';
+  if (!draws) return toolbar + feedback;
+  return `${toolbar}
     <div class="discover-filter-row" data-discover="result" hidden>
       <strong data-discover="choice" role="status" aria-live="polite"></strong>
       ${button("details", "View details")}${button("dismiss", "Dismiss")}
@@ -80,7 +122,7 @@ function editor(series: boolean) {
         ${button("shelf", "Save to Home")}</div>
       <p class="muted">Saved filters stay with this profile and catalog on this device. Home shelves update from visible ${series ? "series" : "movie"} catalogs on Home. Use a unique shelf name up to 48 characters. Manage up to 12 shelves in Home layout.</p>
     </section>
-    <div data-discover="feedback" role="status"></div>`;
+    ${feedback}`;
 }
 
 function sharePreview(trigger: HTMLElement, selection: () => string) {
@@ -119,31 +161,70 @@ function details(entry: Entry): string {
 /** Keep the original poster nodes, in catalogue order. Draft edits never scan the grid, load
  * another page, change the hash or write anything. Only explicit Apply changes the result set. */
 export function bindDiscoverFilters(root: HTMLElement, ref: CatalogRef, grid: HTMLElement,
-  permitted: () => boolean, filterHero: (active: boolean) => void, withdraw: () => void) {
-  const viewer = openDiscoverDraws(ref, permitted);
+  permitted: () => boolean, filterHero: (active: boolean) => void, withdraw: () => void,
+  track: (card: HTMLElement) => void) {
+  const previous = returning;
+  previous?.leave();
+  const viewer = openDiscoverDraws(ref, permitted, true);
   if (!viewer) return;
   const type = ref.def.type;
-  root.innerHTML = editor(type === "series");
+  const restore = previous?.owner === viewer.owner && previous.catalogue === viewer.catalogId &&
+    previous.draws === viewer.draws && previous.ownsWatch === viewer.ownsWatch && previous.current(ref)
+    ? previous : undefined;
+  let position = restore?.id;
+  root.innerHTML = editor(type === "series", viewer.draws, viewer.ownsWatch);
   const control = (action: string) => root.querySelector<HTMLButtonElement>(`[data-discover="${action}"]`)!;
   const input = (key: string) => root.querySelector<HTMLInputElement>(`[data-filter="${key}"]`)!;
   const panel = root.querySelector<HTMLElement>("#discover-editor")!;
-  const edit = control("edit"), draw = control("draw"), result = control("result"), feedback = control("feedback");
-  let publishable = !!viewer.public;
-  control("shelf").hidden = control("interests").hidden = !publishable;
+  const edit = control("edit") ?? root.querySelector<HTMLButtonElement>('[data-browse="open"]')!;
+  const draw = control("draw"), result = control("result"), feedback = control("feedback");
+  let publishable = viewer.draws && !!viewer.public;
+  if (viewer.draws) control("shelf").hidden = control("interests").hidden = !publishable;
   const kind = type === "series" ? "status" : "stage";
   const entries: Entry[] = [];
   const eligible = new Map<string, Entry>();
   let matches: Entry[] = [], chosen: Entry | undefined;
   let group = new Set<string>();
-  let applied = blankFilters(), draft = blankFilters(), active = false, disposed = false;
+  let applied = restore?.filters ?? blankFilters(), draft = blankFilters(), disposed = false;
   let explaining = false;
+  let advanced = Object.values(applied).some(Boolean);
+  const browse = bindCatalogueIndex(root, () => entries.flatMap(row => row.allowed && row.browse ? [row.browse] : []),
+    check, () => { if (panel && !panel.hidden) editing(false); }, jump => {
+      position = undefined;
+      feedback.textContent = "";
+      active = advanced || browse.active;
+      filterHero(active);
+      project();
+      pick(false);
+      schedule();
+      if (!matches.length && active) feedback.textContent = "No matches in the loaded titles. Change filters or load more.";
+      if (jump) focusPoster(matches[0]);
+    }, restore?.selection);
+  let active = advanced || browse.active;
   let accepts = compileFilters(applied, type).matches!;
   let nextChange = Infinity, timer: ReturnType<typeof setTimeout> | undefined;
   const off = viewer.observe(check);
+  function focusPoster(row?: Entry) {
+    const target = row?.card.querySelector<HTMLElement>("a.poster");
+    if (!target?.isConnected) return;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  function remember(event: Event) {
+    const target = (event.target as HTMLElement).closest("a.poster, .discover-preview-trigger");
+    const node = target?.closest(".discover-card");
+    if (!node?.isConnected || !check()) return;
+    const row = matches.find(entry => entry.card === node);
+    if (row) rememberPosition(ref, { owner: viewer!.owner, catalogue: viewer!.catalogId, draws: viewer!.draws, ownsWatch: viewer!.ownsWatch,
+      id: row.item.id, selection: browse.selection, filters: applied });
+  }
+  grid.addEventListener("click", remember);
   function dispose() {
     if (disposed) return;
     disposed = true;
     clearTimeout(timer);
+    grid.removeEventListener("click", remember);
+    browse.dispose();
     for (const row of grid.querySelectorAll(".discover-facts, .discover-reason")) row.remove();
     entries.length = matches.length = 0;
     eligible.clear();
@@ -151,12 +232,12 @@ export function bindDiscoverFilters(root: HTMLElement, ref: CatalogRef, grid: HT
     const slot = document.getElementById("family-picker-slot");
     if (slot) { slot.hidden = true; slot.textContent = ""; }
     if (document.querySelector(".family-picker")) dismissDiscoverPreview();
-    dismissDiscoverPreview(control("share"));
+    if (viewer?.draws) dismissDiscoverPreview(control("share"));
     chosen = undefined;
     off();
     root.removeEventListener("click", click);
     root.removeEventListener("keydown", keydown);
-    root.removeEventListener("input", paintToggles);
+    panel?.removeEventListener("input", paintToggles);
     window.removeEventListener("pageshow", check);
     window.removeEventListener("hashchange", check);
     document.removeEventListener("visibilitychange", check);
@@ -168,7 +249,7 @@ export function bindDiscoverFilters(root: HTMLElement, ref: CatalogRef, grid: HT
       if (Date.now() >= nextChange) refreshDates();
       return true;
     }
-    if (!disposed && active) withdraw();
+    if (!disposed && (active || browse.open)) withdraw();
     dispose();
     return false;
   }
@@ -222,6 +303,7 @@ export function bindDiscoverFilters(root: HTMLElement, ref: CatalogRef, grid: HT
     }
   }
   function editing(open: boolean) {
+    if (open) browse.close();
     draft = { ...applied };
     for (const field of panel.querySelectorAll<HTMLInputElement>("input"))
       field.value = draft[field.dataset.filter as keyof DiscoverFilters] ?? "";
@@ -237,13 +319,14 @@ export function bindDiscoverFilters(root: HTMLElement, ref: CatalogRef, grid: HT
     const total = entries.length;
     root.hidden = !total;
     control("count").textContent = active ? `${matches.length} of ${total} loaded titles match` : `${total} loaded`;
+    if (!viewer?.draws) return;
     draw.disabled = !matches.length || (!!chosen && matches.length === 1);
     draw.textContent = chosen ? (matches.length > 1 ? "Pick again" : "Only match") : "Pick for me";
-    control("clear").hidden = !active;
+    control("clear").hidden = !advanced;
     control("why").hidden = !active;
     control("share").hidden = !active || !publishable;
     control("share").disabled = !active || !publishable || !matches.some(publicID);
-    edit.classList.toggle("selected", active);
+    edit.classList.toggle("selected", advanced);
   }
   function publicID(entry: Entry) {
     return entry.allowed && (entry.facts.stage !== "Announced" || applied.stage === "Announced") &&
@@ -261,6 +344,7 @@ export function bindDiscoverFilters(root: HTMLElement, ref: CatalogRef, grid: HT
     entry.card.appendChild(reason);
   }
   function pick(choose: boolean) {
+    if (!viewer?.draws) return count();
     chosen = choose ? chooseTitle(matches, chosen) : undefined;
     result.hidden = !chosen;
     control("choice").textContent = chosen ? [displayText(chosen.item.name), details(chosen)].filter(Boolean).join(" · ") : "";
@@ -270,7 +354,7 @@ export function bindDiscoverFilters(root: HTMLElement, ref: CatalogRef, grid: HT
   }
   function click(event: Event) {
     const target = (event.target as HTMLElement).closest<HTMLButtonElement>("button");
-    if (!target || target.disabled || target.closest("[hidden]") || !root.contains(target) || !check()) return;
+    if (!viewer?.draws || !target?.dataset.discover || target.disabled || target.closest("[hidden]") || !root.contains(target) || !check()) return;
     const action = target.dataset.discover;
     feedback.textContent = "";
     if (action === "edit") return editing(!!panel.hidden);
@@ -350,27 +434,36 @@ export function bindDiscoverFilters(root: HTMLElement, ref: CatalogRef, grid: HT
       }
       saved();
     }
-    if (active !== filter.active) filterHero(filter.active);
-    active = filter.active;
+    position = undefined;
+    advanced = filter.active;
+    active = advanced || browse.active;
+    filterHero(active);
     applied = filter.values;
     accepts = filter.matches;
     project();
+    schedule();
     editing(false);
     pick(action === "apply-draw" || action === "saved-draw");
     if (action === "save") feedback.textContent = "Filters saved on this device.";
     if (action === "shelf") feedback.textContent = "Saved to Home. Reorder or remove shelves in Home layout.";
   }
+  function included(entry: Entry) {
+    return entry.allowed && accepts(entry.facts) && !!entry.browse && browse.accepts(entry.browse);
+  }
   function project() {
-    dismissDiscoverPreview(control("share"));
+    if (viewer?.draws) dismissDiscoverPreview(control("share"));
     // A held group vote belongs to the precise applied selection, including release dates.
     if (document.querySelector(".family-picker")) dismissDiscoverPreview();
     group = new Set();
     matches = [];
+    browse.refresh();
+    nextChange = Infinity;
     let next: HTMLElement | null = null;
     // Reverse insertion preserves focusable nodes and their original page order.
     for (let i = entries.length - 1; i >= 0; --i) {
       const entry = entries[i];
-      const match = entry.allowed && accepts(entry.facts);
+      nextChange = Math.min(nextChange, entry.facts.next);
+      const match = included(entry);
       if (match) {
         matches.push(entry);
         if (entry.facts.stage !== "Announced") group.add(entry.item.id);
@@ -380,7 +473,10 @@ export function bindDiscoverFilters(root: HTMLElement, ref: CatalogRef, grid: HT
         dismissDiscoverPreview(entry.card);
         entry.card.remove();
       } else {
-        if (!entry.card.isConnected) grid.insertBefore(entry.card, next);
+        if (!entry.card.isConnected) {
+          grid.insertBefore(entry.card, next);
+          track(entry.card);
+        }
         next = entry.card;
       }
     }
@@ -388,7 +484,7 @@ export function bindDiscoverFilters(root: HTMLElement, ref: CatalogRef, grid: HT
   }
   function showFacts(entry: Entry) {
     entry.card.querySelector(".discover-facts")?.remove();
-    const facts = entry.allowed && entry.facts.type === type && details(entry);
+    const facts = viewer?.draws && entry.allowed && entry.facts.type === type && details(entry);
     if (!facts) return;
     const text = document.createElement("div");
     text.className = "discover-facts muted";
@@ -397,6 +493,13 @@ export function bindDiscoverFilters(root: HTMLElement, ref: CatalogRef, grid: HT
   }
   function schedule() {
     clearTimeout(timer);
+    if (browse.selection.added || browse.selection.released) {
+      const now = Date.now(), today = new Date(now);
+      nextChange = Math.min(nextChange, Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() + 1));
+      for (const { browse: facts } of entries) {
+        for (const date of [facts?.added, facts?.released]) if (date && date > now) nextChange = Math.min(nextChange, date);
+      }
+    }
     if (!Number.isFinite(nextChange)) return;
     const target = nextChange;
     timer = setTimeout(() => {
@@ -407,13 +510,11 @@ export function bindDiscoverFilters(root: HTMLElement, ref: CatalogRef, grid: HT
   function refreshDates(withdrawn = false) {
     const now = Date.now();
     const focused = document.activeElement;
-    nextChange = Infinity;
     for (const entry of entries) {
       if (entry.facts.next <= now) {
         entry.facts = discoverFacts(entry.item, now);
         showFacts(entry);
       }
-      nextChange = Math.min(nextChange, entry.facts.next);
     }
     project();
     if (chosen && !matches.includes(chosen)) {
@@ -428,7 +529,7 @@ export function bindDiscoverFilters(root: HTMLElement, ref: CatalogRef, grid: HT
     schedule();
   }
   function keydown(event: KeyboardEvent) {
-    if (event.isComposing || event.keyCode === 229) return;
+    if (!viewer?.draws || (event.target as Element)?.closest("[data-browse]") || event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape" && !panel.hidden) {
       event.preventDefault();
       event.stopPropagation();
@@ -440,21 +541,21 @@ export function bindDiscoverFilters(root: HTMLElement, ref: CatalogRef, grid: HT
       event.preventDefault();
     }
   }
-  saved();
+  if (viewer.draws) saved();
   root.addEventListener("click", click);
   root.addEventListener("keydown", keydown);
-  root.addEventListener("input", paintToggles);
+  panel?.addEventListener("input", paintToggles);
   window.addEventListener("pageshow", check);
   window.addEventListener("hashchange", check);
   document.addEventListener("visibilitychange", check);
   return {
-    dispose, check, admitted: () => !active || check(),
+    dispose, check, draws: viewer.draws, admitted: () => (!active && !browse.open) || check(),
     groupMatches: () => check() ? group : undefined,
     observePage(rows: readonly unknown[], envelope: unknown, headers: Headers, redirected: boolean) {
       if (!check()) return false;
       if (publishable && !publicDiscoveryPage(envelope, headers, redirected)) {
         publishable = false;
-        dismissDiscoverPreview(control("share"));
+        if (viewer?.draws) dismissDiscoverPreview(control("share"));
         control("share").hidden = control("shelf").hidden = control("interests").hidden = true;
       }
       let withdrawn = false;
@@ -470,13 +571,27 @@ export function bindDiscoverFilters(root: HTMLElement, ref: CatalogRef, grid: HT
       if (withdrawn) refreshDates(true);
       return true;
     },
-    pageAdded() { dismissDiscoverPreview(control("share")); count(); schedule(); },
+    pageAdded(done: boolean) {
+      if (viewer.draws) dismissDiscoverPreview(control("share"));
+      browse.refresh();
+      count();
+      schedule();
+      if (active) filterHero(true);
+      if (position) {
+        const row = matches.find(entry => entry.item.id === position);
+        if (row || done) {
+          position = undefined;
+          feedback.textContent = "";
+          focusPoster(row);
+        } else feedback.textContent = "Load more to return to the previous title.";
+      } else if (matches.length && feedback.textContent?.startsWith("No matches")) feedback.textContent = "";
+    },
     add(item: MetaItem, card: HTMLElement) {
       if (disposed) return !active;
-      const entry = { item, card, facts: discoverFacts(item), allowed: viewer.catalog.allows(item) };
+      const entry = { item, card, browse: viewer.catalog.facts(item.id), facts: discoverFacts(item), allowed: viewer.catalog.allows(item) };
       entries.push(entry);
       if (entry.allowed) eligible.set(item.id, entry);
-      const match = entry.allowed && accepts(entry.facts);
+      const match = included(entry);
       if (match) {
         matches.push(entry);
         explain(entry);

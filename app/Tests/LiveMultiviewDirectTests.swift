@@ -38,7 +38,19 @@ struct LiveMultiviewDirectTests {
         check(descriptor("", resources: #"["meta",{"name":"stream","maxStreams":0}]"#).liveAllowance?.remaining == 0)
         check(descriptor("", resources: #"[{"name":"meta","maxStreams":0},"stream"]"#).liveAllowance?.remaining == 3)
         let movies = #"["meta","stream",{"name":"stream","types":["movie"],"maxConnections":0}]"#
-        check(descriptor("", resources: movies).liveAllowance?.remaining == 3)
+        let scoped = descriptor("", resources: movies)
+        check(scoped.liveAllowance?.remaining == 3)
+        check(scoped.onDemandAllowance?.permitsOnDemand(in: "GB") == true)
+        check(scoped.manifest.resources?.last?.onDemandAllowance.permitsOnDemand(in: "GB") == false)
+        let linear = descriptor("", resources: #"[{"name":"stream","types":["tv"],"allowPlayback":false}]"#)
+        check(linear.liveAllowance?.permitsSinglePlayback == false)
+        check(linear.onDemandAllowance?.permitsOnDemand(in: "GB") == true)
+        let blocked = descriptor(#","permissions":{"blockedRegions":["GB"]}"#)
+        check(blocked.onDemandAllowance?.permitsOnDemand(in: "GB") == false)
+        check(blocked.onDemandAllowance?.permitsOnDemand(in: "US") == true)
+        let catalog = try! JSONDecoder().decode(CoreManifestCatalog.self, from: Data(
+            #"{"type":"movie","id":"one","behavior_hints":{"allow_playback":false}}"#.utf8))
+        check(catalog.permitsHome && !catalog.onDemandAllowance.permitsOnDemand(in: "GB"))
         let mixed = #"["meta",{"name":"stream","types":["movie","channel"],"behaviorHints":{"maxStreams":2}}]"#
         check(descriptor(#","active_cons":1"#, resources: mixed).liveAllowance?.remaining == 1)
         let permissions = #"["meta",{"name":"stream","permissions":{"allowMultiview":false}}]"#

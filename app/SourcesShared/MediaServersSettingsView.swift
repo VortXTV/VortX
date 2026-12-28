@@ -73,6 +73,8 @@ private struct MSAccountSettings: View {
                         }
                     }
 
+                    ServerLibraryLinks()
+
                     ForEach(store.servers) { record in
                         MSServerCard(record: record, owner: owner) { if owner == MediaServerOwner.current { store.remove(id: record.id) } }
                     }

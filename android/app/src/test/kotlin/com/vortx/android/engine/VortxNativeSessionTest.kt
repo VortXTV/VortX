@@ -1289,6 +1289,99 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun onDemandCannotReadOrReplaceHistoryOfAnUnrelatedSavedTitleWithTheSameId() = runBlocking {
+        val selected = "https://selected.invalid/private/manifest.json"
+        val transport = Transport()
+        val id = "local-film"
+        transport.fixture.put("meta", JSONObject().put("meta", JSONObject().put("type", "movie").put("id", id)
+            .put("name", "Playlist title")))
+        transport.fixture.put("stream", JSONObject().put("streams", JSONArray().put(
+            JSONObject().put("url", "https://media.invalid/film.mp4"))))
+        catalogFixture(transport, secondProvider = selected).use { session ->
+            val repo = NativeCatalogRepository { session }
+            repo.addToLibrary(MetaItem(id, MediaType.MOVIE, "Other title")).getOrThrow()
+            val original = repo.streams(MediaType.MOVIE, id, null).getOrThrow().first().streams.first()
+            val context = requireNotNull(repo.resolve(original).getOrThrow().playbackContext)
+            val owner = repo.continueWatchingOwner()
+            val token = repo.beginPlaybackSession(context, owner).getOrThrow()
+            repo.reportProgress(token, 4321, 24000).getOrThrow()
+            val station = com.vortx.android.iptv.LiveGuideChannel(id, "movie", "Playlist title", null, selected)
+            val scoped = com.vortx.android.iptv.LiveStationSelection(owner, station, onDemand = true) { true }
+            val detail = repo.liveMeta(MediaType.MOVIE, id, scoped).getOrThrow()
+            assertNull(detail.libraryItem)
+            assertTrue(detail.watchedVideoIds.isEmpty())
+            val source = repo.liveStationStreams(MediaType.MOVIE, id, scoped).toList().last().groups.single().streams.single()
+            val video = repo.resolve(source).getOrThrow()
+            assertNull(video.playbackContext)
+            assertEquals(0L, video.startPositionMs)
+            val other = repo.beginPlaybackSession(video.playbackContext, owner).getOrThrow()
+            repo.reportProgress(other, 9999, 24000).getOrThrow()
+            assertEquals(4321, session.read().state.getInt("fixtureProgress"))
+            assertEquals("Other title", repo.library().getOrThrow().items.single().name)
+            assertTrue(repo.meta(MediaType.MOVIE, id).getOrThrow().libraryItem?.savedToLibrary == true)
+        }
+    }
+
+    @Test fun onDemandHonoursProviderWideCatalogueDenialsBeforeDisplay() = runBlocking {
+        val transport = Transport()
+        transport.fixture.put("catalog", JSONObject().put("metas", catalogTitles("series"))
+            .put("rights", JSONObject().put("playbackAllowed", false)))
+        catalogFixture(transport).use { session ->
+            val rows = NativeCatalogRepository { session }.home().getOrThrow()
+            val card = rows.single { it.title == "popular" }.items.single()
+            assertTrue(card.groupPreview?.sensitive == true)
+        }
+    }
+
+    @Test fun onDemandEpisodesUseOnlyTheSelectedInstallationAndFreshTypedMetadata() = runBlocking {
+        val selected = "https://selected.invalid/private/manifest.json"
+        val transport = Transport()
+        val requests = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+        transport.observeRequest = { input ->
+            val addons = input.getJSONArray("addons")
+            for (i in 0 until addons.length()) requests += input.getJSONObject("request").getString("id") to
+                addons.getJSONObject(i).getString("transportUrl")
+        }
+        transport.fixture.put("stream", JSONObject().put("streams", JSONArray()
+            .put(JSONObject().put("url", "https://media.invalid/watch.mp4"))
+            .put(JSONObject().put("url", "https://media.invalid/live.m3u8").put("isLive", true))))
+        catalogFixture(transport, secondProvider = selected).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val channel = com.vortx.android.iptv.LiveGuideChannel("tt-fixture", "series", "Fixture Series", null, selected)
+            val choice = com.vortx.android.iptv.LiveStationSelection(repo.continueWatchingOwner(), channel, onDemand = true) { true }
+            val detail = repo.liveMeta(MediaType.SERIES, channel.id, choice).getOrThrow()
+            val episode = detail.videos.single()
+            fun sources() = repo.liveStationStreams(MediaType.SERIES, channel.id, choice, episode)
+            val result = sources().toList().last()
+            assertEquals(listOf(selected), result.groups.map { it.base }.distinct())
+            assertTrue(result.groups.flatMap { it.streams }.any { it.url == "https://media.invalid/watch.mp4" })
+            assertTrue(result.groups.flatMap { it.streams }.none { it.liveEvidence || it.url?.contains("live.m3u8") == true })
+            assertTrue(requests.all { it.second == selected })
+            assertEquals(setOf(channel.id, episode.id), requests.map { it.first }.toSet())
+            val metadata = transport.fixture.getJSONObject("meta").getJSONObject("meta")
+            val envelope = transport.fixture.getJSONObject("stream")
+            val stream = envelope.getJSONArray("streams").getJSONObject(0)
+            val episodeRow = metadata.getJSONArray("videos").getJSONObject(0)
+            for (denied in listOf(envelope, stream, episodeRow, episodeRow.getJSONArray("streams").getJSONObject(0),
+                metadata, transport.fixture.getJSONObject("meta"))) {
+                denied.put("rights", JSONObject().put("playbackAllowed", false))
+                val result = runCatching { sources().toList().flatMap { it.groups }.flatMap { it.streams } }
+                assertTrue("Provider denial leaked", result.getOrNull().orEmpty().none {
+                    it.url == "https://media.invalid/watch.mp4" || it.url == "https://media.example/embedded.m3u8"
+                })
+                denied.remove("rights")
+            }
+            metadata.getJSONArray("videos").getJSONObject(0).put("episode", 5)
+            assertTrue(runCatching { sources().toList() }.isFailure)
+            metadata.put("isLive", true)
+            assertTrue(repo.liveMeta(MediaType.SERIES, channel.id, choice).isFailure)
+            metadata.remove("isLive")
+            metadata.put("type", "event")
+            assertTrue(repo.liveMeta(MediaType.SERIES, channel.id, choice).isFailure)
+            assertTrue(requests.all { it.second == selected })
+        }
+    }
+
     @Test fun overlappingStationsConstrainTheRealMetadataAndSourceRequests() = runBlocking {
         val selected = "https://second.invalid/configured/manifest.json"
         val transport = Transport()

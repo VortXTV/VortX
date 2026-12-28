@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import Network
+import os
 
 /// Process-wide connectivity signal (#120): ONE `NWPathMonitor` on a utility queue, published on the
 /// main thread for the SwiftUI shells on every platform (iOS, iPadOS, macOS, tvOS). Until this class,
@@ -47,6 +48,18 @@ final class ConnectivityMonitor: ObservableObject {
 
     /// Sample the existing path directly. A delayed banner must never opt the viewer
     /// into extra work during a handover or before the first confirmed path.
+    var permitsSourceRetry: Bool {
+        firstVerdictSeen && !isOffline && !lastRawOffline && monitor.currentPath.status == .satisfied
+    }
+
+    private let sourceRetryPathEpoch = OSAllocatedUnfairLock(initialState: UInt64(0))
+    func captureSourceRetryPath() -> (@Sendable () -> Bool)? {
+        let epoch = sourceRetryPathEpoch
+        let current = epoch.withLock { $0 }
+        guard permitsSourceRetry else { return nil }
+        return { epoch.withLock { $0 == current } }
+    }
+
     var permitsSourceFocus: Bool {
         let path = monitor.currentPath
         return firstVerdictSeen && !lastRawOffline && path.status == .satisfied &&
@@ -84,9 +97,10 @@ final class ConnectivityMonitor: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
-        monitor.pathUpdateHandler = { [weak self] path in
-            VXLocalLANAddress.update(from: path)
+        monitor.pathUpdateHandler = { [weak self, sourceRetryPathEpoch] path in
             let offline = path.status != .satisfied
+            if offline { sourceRetryPathEpoch.withLock { $0 &+= 1 } }
+            VXLocalLANAddress.update(from: path)
             DispatchQueue.main.async { self?.apply(offline: offline) }
         }
         monitor.start(queue: queue)

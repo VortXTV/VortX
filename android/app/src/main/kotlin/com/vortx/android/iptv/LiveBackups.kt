@@ -91,7 +91,7 @@ internal class LiveBackupIndex(rows: List<Catalog>, board: LiveStationBoard, ins
             val unique = mutableSetOf<Pair<String, String>>()
             for (item in row.items) {
                 val id = item.type.id to item.id
-                if (repeated[row.id] != 1 || !unique.add(id) || !item.isStation() ||
+                if (repeated[row.id] != 1 || !unique.add(id) || !item.isStation() || item.groupPreview?.sensitive == true ||
                     !manifest.offers("meta", item) || !manifest.offers("stream", item) ||
                     item.id != item.id.trim() || item.id.equals("null", ignoreCase = true) ||
                     item.id.any(Char::isISOControl) || item.serverTitleOnly || item.inferredEditorialType) {
@@ -131,12 +131,12 @@ internal class LiveBackupIndex(rows: List<Catalog>, board: LiveStationBoard, ins
         }
     }
 
-    private companion object {
-        val stationRows = setOf("tv", "channel", "channels", "live", "linear", "iptv")
+    internal companion object {
+        private val stationRows = setOf("tv", "channel", "channels", "live", "linear", "iptv")
 
         // A provider may advertise streams only for films or for a different set of station IDs.
         // Short declarations use the manifest scope. Resource objects can narrow that scope.
-        private fun JSONObject.offers(name: String, item: MetaItem): Boolean {
+        internal fun JSONObject.offers(name: String, item: MetaItem): Boolean {
             val resources = optJSONArray("resources") ?: return false
             return (0 until resources.length()).any { i ->
                 val scope = when (val entry = resources.opt(i)) {
@@ -144,6 +144,7 @@ internal class LiveBackupIndex(rows: List<Catalog>, board: LiveStationBoard, ins
                     is JSONObject -> entry.takeIf { it.opt("name") == name } ?: return@any false
                     else -> return@any false
                 }
+                if (scope !== this && !LivePublicationAccess.permits(scope, false)) return@any false
                 val types = (if (scope.has("types")) scope else this).optJSONArray("types") ?: return@any false
                 if ((0 until types.length()).none { types.opt(it) == item.type.id }) return@any false
                 val ids = if (scope.has("idPrefixes")) scope else this
@@ -156,7 +157,7 @@ internal class LiveBackupIndex(rows: List<Catalog>, board: LiveStationBoard, ins
             }
         }
 
-        private fun installedGroups(installed: List<InstalledAddon>): Map<String, JSONObject> {
+        internal fun installedGroups(installed: List<InstalledAddon>): Map<String, JSONObject> {
             val groups = mutableMapOf<String, JSONObject>()
             val duplicate = mutableSetOf<String>()
             for (candidates in installed.groupBy { AddonOrder.normalize(it.transportUrl) }.values) {
@@ -168,13 +169,15 @@ internal class LiveBackupIndex(rows: List<Catalog>, board: LiveStationBoard, ins
                 val raw = try { JSONObject(provider.rawDescriptorJson) } catch (_: JSONException) { continue }
                 if (raw.opt("transportUrl") != base) continue
                 val manifest = raw.optJSONObject("manifest") ?: continue
+                if (!LivePublicationAccess.permits(raw, false) || !LivePublicationAccess.permits(manifest, false)) continue
                 val catalogs = manifest.optJSONArray("catalogs") ?: continue
                 for (i in 0 until catalogs.length()) {
                     val row = catalogs.optJSONObject(i) ?: continue
                     val type = row.opt("type") as? String ?: continue
                     val id = row.opt("id") as? String ?: continue
                     val key = CatalogLayoutKey.of(base, type, id)
-                    if (groups.put(key, manifest) != null) duplicate.add(key)
+                    if (groups.put(key, manifest) != null ||
+                        !LivePublicationAccess.permits(row, type == "movie" || type == "series")) duplicate.add(key)
                 }
             }
             return groups - duplicate

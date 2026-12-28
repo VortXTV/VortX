@@ -410,7 +410,8 @@ final class CoreBridge: ObservableObject {
               nativeMetadataSelectionLifecycleIsCurrent(intent, selection: selection),
               let original = reader.facade.captureHostChange(fields: ["meta_details"]),
               reader.facade.metadataSelection(for: original, expected: intent.owner.navigation) == selection,
-              details.selected?.liveProvider == nil, let provider = details.selectedEpisodeProvider,
+              details.selected?.liveProvider == nil, details.selected?.onDemandProvider == nil,
+              let provider = details.selectedEpisodeProvider,
               let items = original.values["meta_details"]?["metaItems"]?.array,
               let inventory = EpisodeWatchPrefix.inventory(items, title: title, provider: provider) else {
             throw VortxNativeError.superseded
@@ -2259,6 +2260,8 @@ final class CoreBridge: ObservableObject {
     @MainActor private var activeNZBIndexerKey: NZBIndexerResultKey?
     @MainActor private var activeNZBIndexerCount = 0
     @MainActor private var nzbIndexerGeneration = 0
+    @MainActor private var nzbRecoveryBatch: NZBRecoveryBatch?
+    @MainActor private(set) lazy var sourceRetries = SourceRetryQueue()
     /// True while we're seeding the engine from the old app's authKey and waiting for the user fetch.
     @MainActor
     private var awaitingAuthMigration = false
@@ -4175,7 +4178,8 @@ final class CoreBridge: ObservableObject {
     /// before replacing the selection so a late inline link or corrected ID always wins.
     static func emptyInlineMovieID(in details: CoreMetaDetails?) -> String? {
         guard let details, let selected = details.selected, selected.streamPath == nil,
-              selected.liveProvider == nil, selected.metaPath.resource == "meta", selected.metaPath.type == "movie",
+              selected.liveProvider == nil, selected.onDemandProvider == nil,
+              selected.metaPath.resource == "meta", selected.metaPath.type == "movie",
               details.streams.isEmpty, let inline = details.metaStreams, !inline.isEmpty else { return nil }
         let id = selected.metaPath.id
         guard !id.isEmpty, !id.hasPrefix("tt"), inline.allSatisfy({
@@ -4229,6 +4233,7 @@ final class CoreBridge: ObservableObject {
     }
 
     @MainActor private func admittedStreamGroups(_ details: CoreMetaDetails, streamID: String?) -> [CoreStreamSourceGroup] {
+        guard details.selected?.onDemandProvider == nil else { return [] }
         let groups = assembleStreamGroups(details, streamId: streamID) + indexerGroups(for: details, streamID: streamID)
         guard LiveStationPrivacy.restrictsListings else { return groups }
         if let selected = details.selected, LiveTypes.contains(selected.metaPath.type) || selected.liveProvider != nil {
@@ -4347,7 +4352,7 @@ final class CoreBridge: ObservableObject {
     /// never bleed into a subsequent title or auto-next episode.
 
     @MainActor private func indexerGroups(for details: CoreMetaDetails, streamID: String?) -> [CoreStreamSourceGroup] {
-        guard details.selected?.liveProvider == nil,
+        guard details.selected?.liveProvider == nil, details.selected?.onDemandProvider == nil,
               let key = activeNZBIndexerKey, key.owner == NZBIndexerStore.captureScope().identity,
               key.titleID == details.meta?.id,
               key.streamID == (streamID ?? details.selected?.streamPath?.id),
@@ -4390,6 +4395,7 @@ final class CoreBridge: ObservableObject {
         guard var stream = try? JSONDecoder().decode(CoreStream.self, from: data) else { return nil }
         stream.indexerEvidence = UsenetIndexerRefusals.evidence(scope: scope, provider: provider,
                                                                link: release.enclosureURL.absoluteString)
+        stream.indexerEvidence?.bytes = release.size.flatMap { $0 > 0 ? $0 : nil }
         return stream
     }
 
@@ -4485,7 +4491,7 @@ final class CoreBridge: ObservableObject {
         guard streamContributorSettlement(metaId: metaId, streamId: streamId) == .notDispatched,
               let data = metaLoadTargetLock.withLock({ nativeMetaRequestAction }),
               let action = try? JSONDecoder().decode(VortxJSON.self, from: data),
-              let args = action["args"]?["args"],
+              let args = action["args"]?["args"], args["onDemandProvider"] == nil,
               case .string(let type)? = args["metaPath"]?["type"], args["metaPath"]?["id"] == .string(metaId),
               case .string(let streamType)? = args["streamPath"]?["type"],
               args["streamPath"]?["id"] == .string(streamId) else { return }
@@ -7594,6 +7600,12 @@ final class CoreBridge: ObservableObject {
         return stationInventory.filter { LiveTypes.contains($0.type) }
     }
 
+    /// The ordinary, lock-filtered board may briefly outlive its original viewer.
+    @MainActor var liveOnDemandRows: [CoreBoardRow] {
+        guard stationViewer?.isCurrentViewer == true else { return [] }
+        return boardRows
+    }
+
     /// Invalidate already-published, unbound content synchronously. A subscriber can
     /// switch profiles during any setter, so never replay the previous viewer's rows.
     @MainActor func refreshLiveProtection(boardRefresh: Bool = false) {
@@ -8754,7 +8766,8 @@ extension CoreBridge {
     /// The small wire action is constructed without decoding resident metadata.
     /// Invalid/incomplete stream arguments preserve the current null-stream-path policy.
     private static func nativeDirectMetadataLoadAction(type: String, id: String,
-        streamType: String?, streamID: String?, liveProvider: String? = nil, guessStream: Bool = true) -> VortxJSON {
+        streamType: String?, streamID: String?, liveProvider: String? = nil, guessStream: Bool = true,
+        onDemandProvider: String? = nil) -> VortxJSON {
         let stream: VortxJSON
         if let streamType, let streamID {
             stream = .object(["resource": .string("stream"), "type": .string(streamType),
@@ -8765,6 +8778,7 @@ extension CoreBridge {
                 "id": .string(id), "extra": .array([])]),
             "guessStream": .bool(guessStream), "streamPath": stream]
         if let liveProvider { args["liveProvider"] = .string(liveProvider) }
+        if let onDemandProvider { args["onDemandProvider"] = .string(onDemandProvider) }
         return .object(["action": .string("Load"), "args": .object([
             "model": .string("MetaDetails"), "args": .object(args)])])
     }
@@ -8851,6 +8865,37 @@ extension CoreBridge {
         return seriesMixOwner(host)
     }
 
+    /// A caller can inspect only its own installed catalogue. The returned receipt
+    /// expires on a newer selection, registry, viewer or account.
+    @MainActor func beginOnDemandLookup(type: String, id: String, provider: String,
+                                        videoID: String?) -> (current: @MainActor () -> Bool, release: @MainActor () -> Void)? {
+        let access = LiveStationAccess()
+        guard access.allowsAlternatives, let catalogue = access.catalogue,
+              LiveStationPrivacy.current != nil, type == "movie" || type == "series",
+              !catalogue.visible.membership.unavailable(provider),
+              !catalogue.visible.membership.withholds(id, provider: provider),
+              videoID.map({ !catalogue.visible.membership.withholds($0, provider: provider) }) != false,
+              let host = loadDirectMetadata(type: type, id: id, streamType: videoID == nil ? nil : type,
+                                            streamId: videoID, liveProvider: nil, guessStream: false,
+                                            onDemandProvider: provider),
+              let owns = seriesMixOwner(host) else { return nil }
+        // Losing viewing rights must still let this visit discard its own result. Never unload a successor.
+        return (current: { access.allowsAlternatives && access.catalogue?.id == catalogue.id && owns() },
+                release: { [weak self] in if owns() { self?.unloadMeta() } })
+    }
+
+    @MainActor func onDemandMovieUnclaimed(_ id: String) -> Bool {
+        guard !enginePublicationBlocked, let selection = ownedMetadataSelection,
+              let viewer = stationViewer, viewer.isCurrentViewer else { return false }
+        return nativeFacade?.onDemandMovieUnclaimed(id, expected: selection) == true
+    }
+
+    @MainActor func onDemandFrame(provider: String) -> VortxJSON? {
+        guard let raw = playerBindingDetails(), raw["selected"]?["onDemandProvider"] == .string(provider),
+              raw["selected"]?["liveProvider"] == nil else { return nil }
+        return raw
+    }
+
     @MainActor
     func beginCWSourceLookup(type: String, id: String, videoID: String?) -> (@MainActor () -> Bool)? {
         guard type == "series" || type == "movie",
@@ -8874,10 +8919,12 @@ extension CoreBridge {
 
     @MainActor
     private func loadDirectMetadata(type: String, id: String, streamType: String?, streamId: String?,
-                                    liveProvider: String?, guessStream: Bool) -> NativeMetadataHostRequest? {
+                                    liveProvider: String?, guessStream: Bool,
+                                    onDemandProvider: String? = nil) -> NativeMetadataHostRequest? {
         guard LiveStationPrivacy.permitsLookup(type: type, id: id, provider: liveProvider) else { return nil }
         let action = Self.nativeDirectMetadataLoadAction(type: type, id: id, streamType: streamType,
-            streamID: streamId, liveProvider: liveProvider, guessStream: guessStream)
+            streamID: streamId, liveProvider: liveProvider, guessStream: guessStream,
+            onDemandProvider: onDemandProvider)
         guard let entry = prepareNativeMetadataDirectEntry(action: action) else { return nil }
         // Plain replacement state is established BEFORE cancelling either old task.
         appleCWMetaRefreshRequest = nil
@@ -8887,7 +8934,8 @@ extension CoreBridge {
         guard startNativeMetadataDirectEntry(entry, refind: refindGeneration,
             invalidateIndexer: true) else { return nil }
         let selected = metaDetails?.selected
-        let sameMeta = selected?.liveProvider == liveProvider && selected?.metaPath.resource == "meta"
+        let sameMeta = selected?.liveProvider == liveProvider && selected?.onDemandProvider == onDemandProvider
+            && selected?.metaPath.resource == "meta"
             && selected?.metaPath.type == type && selected?.metaPath.id == id
         let sameStream: Bool
         if let streamType, let streamId {
@@ -9197,8 +9245,14 @@ extension CoreBridge {
         let primary = ownedMetadataTask, overlay = ownedMetadataOverlayTask
         ownedMetadataTask = nil; ownedMetadataOverlayTask = nil
         ownedMetadataDecode = UUID(); ownedMetadataOverlayDecode = UUID()
+        let request = ownedMetadataIntent?.host.request
+        let retries = sourceRetries
         ownedMetadataIntent = nil; ownedMetadataSelection = nil
-        return { primary?.cancel(); overlay?.cancel() }
+        return {
+            primary?.cancel()
+            overlay?.cancel()
+            if let request { retries.cancel(request: request) }
+        }
     }
 
     @MainActor @discardableResult
@@ -9274,7 +9328,9 @@ extension CoreBridge {
     /// owner is recaptured. Old work is detached and cancelled before the new dispatch, as on any host entry.
     @MainActor @discardableResult
     private func redispatchOwnedMetadataIntent(_ intent: NativeMetadataIntent, cause: String) -> Bool {
-        guard ownedMetadataIntent?.identity == intent.identity,
+        // A different owner must choose an installed on-demand source again.
+        guard intent.host.action["args"]?["args"]?["onDemandProvider"] == nil,
+              ownedMetadataIntent?.identity == intent.identity,
               ownedMetadataIntent?.host.request == intent.host.request,
               ownedMetadataHostRequestIsCurrent(intent.host),
               appleCWMetaRefreshRequest?.generation == intent.refresh,
@@ -9413,7 +9469,7 @@ extension CoreBridge {
                 return self.nativeMetadataSelectionLifecycleIsCurrent(operation.intent, selection: operation.selection)
             }, finalAdmission: .host(facade: operation.intent.owner.facade, selection: operation.selection))
         }
-        guard owns() else { return }
+        guard owns(), details?.selected?.onDemandProvider == nil else { return }
         replayPendingEpisodeWatched(isCurrent: owns)
         guard owns() else { return }
         advanceOwnedMetadataPhase(details, operation: operation)
@@ -9531,10 +9587,15 @@ extension CoreBridge {
     }
     @MainActor private func detachNZBIndexerResults() -> @MainActor () -> Void {
         let old = Array(nzbIndexerTasks.values)
+        let retries = sourceRetries, retiring = nzbIndexerGeneration
+        nzbRecoveryBatch = nil
         nzbIndexerGeneration &+= 1
         nzbIndexerTasks.removeAll(); nzbIndexerResults.removeAll(); nzbIndexerTerminal.removeAll()
         activeNZBIndexerKey = nil; activeNZBIndexerCount = 0
-        return { for task in old { task.cancel() } }
+        return {
+            retries.cancel(indexerGeneration: retiring)
+            for task in old { task.cancel() }
+        }
     }
     @MainActor private func invalidateNZBIndexerResults() { detachNZBIndexerResults()() }
 
@@ -9542,7 +9603,8 @@ extension CoreBridge {
         isCurrent: @escaping @MainActor @Sendable () -> Bool,
         lifecycleIsCurrent: @escaping @MainActor @Sendable () -> Bool,
         finalAdmission: NativeMetadataFrameAdmission) {
-        guard details.selected?.liveProvider == nil, isCurrent(), lifecycleIsCurrent() else { return }
+        guard details.selected?.liveProvider == nil, details.selected?.onDemandProvider == nil,
+              isCurrent(), lifecycleIsCurrent() else { return }
         let scope = NZBIndexerStore.captureScope()
         let document = NZBIndexerStore.load(scope: scope)
         guard !document.enabled.isEmpty, let meta = details.meta else { return }
@@ -9569,6 +9631,7 @@ extension CoreBridge {
         guard !configs.isEmpty, isCurrent(), lifecycleIsCurrent(),
               nzbIndexerGeneration == beforeCancellation else { return }
         nzbIndexerResults.removeAll(); nzbIndexerTerminal.removeAll()
+        nzbRecoveryBatch = nil
         activeNZBIndexerKey = key; activeNZBIndexerCount = configs.count
         nzbIndexerGeneration &+= 1
         let generation = nzbIndexerGeneration
@@ -9591,25 +9654,22 @@ extension CoreBridge {
                 if let self, self.nzbIndexerGeneration == generation { self.nzbIndexerTasks[key] = nil }
             }
             var output: [(Int, CoreStreamSourceGroup)] = []
-            await withTaskGroup(of: (Int, CoreStreamSourceGroup)?.self) { group in
+            var failed: Set<Int> = []
+            await withTaskGroup(of: (Int, IndexerAnswer).self) { group in
                 for (index, pair) in configs.enumerated() {
                     let (config, apiKey) = pair
                     group.addTask {
-                        guard !Task.isCancelled,
-                              let releases = try? await NZBIndexerClient.search(config: config,
-                                  apiKey: apiKey, search: query, scope: activityScope, revision: document.revision, isCurrent: {
-                                      ownsIndexer() && NZBIndexerStore.isCurrent(scope, revision: document.revision)
-                                  }) else { return nil }
-                        let scopeStamp = key.refusalScope
-                        let provider = UsenetIndexerRefusals.provider(scope: scopeStamp, id: config.id)
-                        let streams = releases.compactMap {
-                            Self.nzbIndexerStream($0, indexerName: config.name, scope: scopeStamp, provider: provider)
-                        }
-                        return streams.isEmpty ? nil : (index, CoreStreamSourceGroup(
-                            id: "nzbindexer:" + config.id, addon: config.name, streams: streams))
+                        (index, await Self.searchIndexer(config: config, apiKey: apiKey, query: query, scope: scope,
+                            activityScope: activityScope, document: document, key: key, isCurrent: ownsIndexer))
                     }
                 }
-                for await result in group { if let result { output.append(result) } }
+                for await (slot, result) in group {
+                    switch result {
+                    case .failed: failed.insert(slot)
+                    case .answered(let rows?): output.append((slot, rows))
+                    case .answered(nil), .retired: break
+                    }
+                }
             }
             guard !Task.isCancelled, let self, ownsIndexer(), NZBIndexerStore.isCurrent(scope),
                   NZBIndexerStore.load(scope: scope).revision == key.revision,
@@ -9620,6 +9680,10 @@ extension CoreBridge {
             // not only these user-facing ID checks. Later same-selection batches
             // need not discard this already-authorized independent indexer job.
             self.nzbIndexerResults[key] = output.sorted { $0.0 < $1.0 }.map(\.1)
+            if !failed.isEmpty {
+                self.nzbRecoveryBatch = NZBRecoveryBatch(query: query,
+                    providers: configs.map { ($0.0.id, $0.0.name) }, failed: failed)
+            }
             self.nzbIndexerTerminal.insert(key)
             let finalProposal = self.captureNativeMetadataPresentationProposal()
             _ = self.advanceNativeStreamsEpoch(expectedProposal: finalProposal.streams,
@@ -10006,3 +10070,163 @@ extension CoreBridge {
     }
 }
 #endif
+
+extension CoreBridge {
+    struct FailedSource: Identifiable {
+        let id: SourceRetryQueue.Key
+        let name: String
+
+        init(id: SourceRetryQueue.Key, name: String) {
+            self.id = id
+            self.name = id.provider.safeName(name)
+        }
+    }
+
+    /// No keychain reads or requests from the view. Only opaque slot IDs leave this projector.
+    @MainActor func failedSources(title: String, episode: String?) -> [FailedSource] {
+        guard nzbRecoveryBatch?.failed.isEmpty == false ||
+                metadataPresentation.acceptedStatus?.rows.contains(where: { $0.error != nil }) == true,
+              let details = metaDetails, let selected = details.selected, selected.liveProvider == nil,
+              selected.metaPath.id == title, !title.isEmpty,
+              episode.map({ $0 == selected.streamPath?.id }) ?? (selected.metaPath.type == "movie"),
+              let intent = ownedMetadataIntent, let selection = ownedMetadataSelection,
+              selection.selection?["onDemandProvider"] == nil || selection.selection?["onDemandProvider"] == .null,
+              let scope = sourceRetryOwner(intent: intent, selection: selection),
+              let account = VortXSyncManager.shared.sourceRetryGeneration else { return [] }
+        let profile = ContinueWatchingPreferences.selectionEpoch
+        func identifier(_ provider: SourceRetryQueue.Provider) -> SourceRetryQueue.Key {
+            .init(request: intent.host.request, accountIntent: account, profileVisit: profile, provider: provider)
+        }
+        var result: [FailedSource] = []
+        if let projection = metadataPresentation.acceptedStatus, projection.selected == selected,
+           projection.rows.contains(where: { $0.error != nil }),
+           let frame = intent.owner.facade.metadataSnapshot(expected: selection),
+           VortxResourceProjection.ordinaryStreamsComplete(frame),
+           frame["metaItems"]?.array?.contains(where: { $0["content"]?["type"] == .string("Loading") }) == false,
+           let rows = frame["streams"]?.array, rows.count == projection.rows.count {
+            let names = addonNamesByBase()
+            let disabled = ProfileStore.activeDisabledAddons()
+            for (slot, row) in projection.rows.enumerated() where row.error != nil {
+                let raw = rows[slot]
+                guard raw["request"]?["base"] == .string(row.request.base),
+                      raw["request"]?["path"] == selection.selection?["streamPath"],
+                      !disabled.contains(ProfileAddonPreferencesPolicy.identity(row.request.base)),
+                      raw["content"]?["type"] == .string("Err"),
+                      let code = raw["content"]?["content"]?["code"]?.stringValue,
+                      VortxResourceProjection.StreamRetry.supports(code) else { continue }
+                result.append(.init(id: identifier(.addon(slot)),
+                                    name: names[row.request.base] ?? String(localized: "Add-on")))
+            }
+        }
+        if let batch = nzbRecoveryBatch, let key = activeNZBIndexerKey, key.owner == scope.identity,
+           key.titleID == title, key.streamID == selected.streamPath?.id, nzbIndexerTerminal.contains(key) {
+            for slot in batch.failed.sorted() where batch.providers.indices.contains(slot) {
+                result.append(.init(id: identifier(.indexer(slot, generation: nzbIndexerGeneration)),
+                                    name: batch.providers[slot].name))
+            }
+        }
+        return result
+    }
+
+    @MainActor private func sourceRetryOwner(intent: NativeMetadataIntent,
+        selection: VortxNativeCoreFacade.MetadataSelectionReceipt) -> NZBIndexerStore.Scope? {
+        let scope = NZBIndexerStore.captureScope()
+        guard !enginePublicationBlocked, !switchInFlight, !logoutAccountMutationPending,
+              VortXSyncManager.shared.sourceRetryGeneration != nil, NZBIndexerActivity.permits(scope),
+              scope.capture == intent.owner.credential, intent.host.scope.profileID == scope.profileID,
+              nativeMetadataSelectionLifecycleIsCurrent(intent, selection: selection) else { return nil }
+        return scope
+    }
+
+    @MainActor func retrySource(_ key: SourceRetryQueue.Key, title: String, episode: String?, visit: UUID) {
+        guard let intent = ownedMetadataIntent, key.request == intent.host.request,
+              let selection = ownedMetadataSelection, let scope = sourceRetryOwner(intent: intent, selection: selection),
+              key.accountIntent == VortXSyncManager.shared.sourceRetryGeneration,
+              key.profileVisit == ContinueWatchingPreferences.selectionEpoch,
+              let owner = VortXSyncManager.shared.captureSourceRetryOwner(),
+              let online = ConnectivityMonitor.shared.captureSourceRetryPath(),
+              failedSources(title: title, episode: episode).contains(where: { $0.id == key }) else { return }
+        let permitted: @Sendable () -> Bool = {
+            owner() && online() && CredentialScopeRegistry.shared.isCurrent(scope.capture) &&
+                ProfileSelectionRead.snapshot()?.activeID == scope.profileID && !ProfileStore.activeIsKids()
+        }
+        let current: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self, permitted(), ConnectivityMonitor.shared.permitsSourceRetry,
+                  ContinueWatchingPreferences.selectionEpoch == key.profileVisit,
+                  self.sourceRetryOwner(intent: intent, selection: selection) == scope else { return false }
+            if case .indexer(_, let generation) = key.provider {
+                return self.nzbIndexerGeneration == generation
+            }
+            return true
+        }
+        sourceRetries.begin(key, visit: visit, current: current) { [weak self] in
+            guard let self else { return false }
+            switch key.provider {
+            case .addon(let slot):
+                guard let rows = self.metadataPresentation.acceptedStatus?.rows, rows.indices.contains(slot),
+                      !ProfileStore.shared.isAddonDisabledForActive(base: rows[slot].request.base) else { return false }
+                let provider = ProfileAddonPreferencesPolicy.identity(rows[slot].request.base)
+                return await intent.owner.facade.retryStream(slot: slot, expected: selection,
+                    admissionFence: self.nativeMetadataAdmissionFence,
+                    original: .init(installation: intent.owner.installation, request: key.request),
+                    permitted: { permitted() && !ProfileStore.activeDisabledAddons().contains(provider) },
+                    current: current)
+            case .indexer(let slot, _):
+                guard let batch = self.nzbRecoveryBatch, batch.failed.contains(slot), batch.providers.indices.contains(slot),
+                      let original = self.activeNZBIndexerKey, original.owner == scope.identity,
+                      let groups = self.nzbIndexerResults[original],
+                      !groups.contains(where: { $0.id == "nzbindexer:" + batch.providers[slot].id }) else { return false }
+                let document = NZBIndexerStore.load(scope: scope)
+                guard document.revision == original.revision,
+                      let config = document.enabled.first(where: { $0.id == batch.providers[slot].id }),
+                      let apiKey = NZBIndexerStore.apiKey(for: config.id, scope: scope, expectedRevision: original.revision)
+                      else { return false }
+                let answer = await Self.searchIndexer(config: config, apiKey: apiKey, query: batch.query,
+                    scope: scope, activityScope: scope, document: document, key: original, isCurrent: current,
+                    permitted: permitted)
+                guard !Task.isCancelled, current(), self.activeNZBIndexerKey == original,
+                      NZBIndexerStore.isCurrent(scope, revision: original.revision),
+                      let latest = self.nzbRecoveryBatch, latest.failed.contains(slot),
+                      let rows = self.nzbIndexerResults[original], case .answered(let recovered) = answer else { return false }
+                if let recovered {
+                    guard let merged = latest.inserting(recovered, into: rows, slot: slot, id: { $0.id }) else { return false }
+                    self.nzbIndexerResults[original] = merged
+                }
+                self.nzbRecoveryBatch?.failed.remove(slot)
+                let proposal = self.captureNativeMetadataPresentationProposal()
+                return self.advanceNativeStreamsEpoch(expectedProposal: proposal.streams, isCurrent: current,
+                    finalAdmission: .host(facade: intent.owner.facade, selection: selection))
+            }
+        }
+    }
+
+    private enum IndexerAnswer: Sendable {
+        case answered(CoreStreamSourceGroup?)
+        case failed, retired
+    }
+
+    private static func searchIndexer(config: NZBIndexerConfig, apiKey: String, query: NZBIndexerClient.Search,
+        scope: NZBIndexerStore.Scope, activityScope: NZBIndexerStore.Scope?, document: NZBIndexerStoreDocument,
+        key: NZBIndexerResultKey, isCurrent: @escaping @MainActor @Sendable () -> Bool,
+        permitted: @Sendable () -> Bool = { true }) async -> IndexerAnswer {
+        do {
+            try Task.checkCancellation()
+            let releases = try await NZBIndexerClient.search(config: config, apiKey: apiKey, search: query,
+                scope: activityScope, revision: document.revision, isCurrent: {
+                    isCurrent() && NZBIndexerStore.isCurrent(scope, revision: document.revision)
+                }, permitted: permitted)
+            try Task.checkCancellation()
+            let stamp = key.refusalScope
+            let provider = UsenetIndexerRefusals.provider(scope: stamp, id: config.id)
+            let streams = releases.compactMap {
+                Self.nzbIndexerStream($0, indexerName: config.name, scope: stamp, provider: provider)
+            }
+            return .answered(streams.isEmpty ? nil : CoreStreamSourceGroup(
+                id: "nzbindexer:" + config.id, addon: config.name, streams: streams))
+        } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled ||
+                (error as? NZBIndexerClient.Failure) == .invalidRequest { return .retired }
+            return .failed
+        }
+    }
+}

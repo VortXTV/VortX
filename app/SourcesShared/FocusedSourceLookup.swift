@@ -104,7 +104,7 @@ final class FocusedSourceLookup {
         }
         guard !fresh, let target = entry?.target, action["action"] == .string("Load"),
               action["args"]?["model"] == .string("MetaDetails"), let args = action["args"]?["args"],
-              args["liveProvider"] == nil, matches(args["metaPath"], target.request),
+              args["liveProvider"] == nil, args["onDemandProvider"] == nil, matches(args["metaPath"], target.request),
               matches(args["streamPath"], target.stream) else { clear(); return nil }
         return take(request: target.request, stream: target.stream, fresh: fresh, now: now)
     }

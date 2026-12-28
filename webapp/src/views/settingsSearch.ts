@@ -68,6 +68,7 @@ const aliases: Record<string, string> = {
   "anime-subtitle": "anime subtitles language",
   "set-quality": "resolution 4k",
   "set-source-sort": "sort sources seeders",
+  "usenet-preview": "provider title description NZB format example",
   "forget-usenet-releases": "forget history links",
   "require": "include keywords",
   "hide": "exclude keywords",
@@ -98,6 +99,7 @@ const accountOverrides = new Set(["toggle-direct", "toggle-autoplay", "set-perf"
 
 function scopeFor(key: string, signedIn: boolean, accountProfiles: boolean): string {
   if (!key) return "";
+  if (key === "usenet-preview") return "Preview only";
   if (key === "preview-permission") return "This session";
   if (localProfile.has(key)) return "This profile on this browser";
   if (profile.has(key)) return "This profile";

@@ -55,6 +55,9 @@ class LiveViewModel internal constructor(
     // StateFlow can coalesce equal row lists across a viewer change. Observe their publisher separately.
     private val publisher = MutableStateFlow<ContinueWatchingOwner?>(null)
     internal val boardOwner = publisher.asStateFlow()
+    private val vod = MutableStateFlow<LiveVodFeed?>(null)
+    internal val onDemandFeed = vod.asStateFlow()
+    @Volatile private var displayedVod: LiveVodPage? = null
 
     internal fun ownsGuide(source: CatalogRepository) = repo === source && scope.isActive
 
@@ -75,6 +78,20 @@ class LiveViewModel internal constructor(
         val epoch = PlaybackOwnerEpoch.capture() ?: return null
         val board = state.value as? UiState.Success ?: return null
         val owner = boardOwner.value ?: return null
+        if (key?.startsWith("vod.") == true) {
+            val page = displayedVod ?: return null
+            val offer = page.index.offer(key) ?: return null
+            if (offer.item !== item || page.board !== board || page.feed.owner != owner ||
+                !page.current() || repo.continueWatchingOwner() != owner) return null
+            val channel = LiveGuideChannel(item.id, item.type.id, item.name, null, offer.base, legacyAllowed = false)
+            val retained = page.retained
+            val onBoard = { retained() && PlaybackOwnerEpoch.isCurrent(epoch) }
+            val selected = LiveStationSelection(owner, channel, onDemand = true, onBoard = onBoard)
+            return LiveChannelVisit(this, owner, generation, item, board, selected) {
+                onBoard() && repo.continueWatchingOwner() == owner
+            }
+        }
+        if (!item.liveEvidence) return null
         val locks = liveLocks?.read(owner.accountSlot)
         val protected = locks?.rules?.protected == true
         val visible = if (protected) LiveStationBoard(board.data, emptyMap(), false, checkNotNull(locks).rules,
@@ -96,6 +113,38 @@ class LiveViewModel internal constructor(
         return LiveChannelVisit(this, owner, generation, item, board, station) {
             onBoard() && repo.continueWatchingOwner() == owner
         }
+    }
+
+    /** Read the same admitted board, without scanning providers. The tap remains pinned to this exact
+     * item and installation even when a progress event later retires the management snapshot. */
+    internal suspend fun onDemandPage(
+        expected: UiState.Success<List<Catalog>>, owner: ContinueWatchingOwner, access: () -> Boolean,
+    ): LiveVodPage? {
+        val feed = vod.value ?: return null
+        val revision = liveLocks?.changes?.value
+        fun retained() = access() && vod.value === feed && state.value === expected && boardOwner.value == owner &&
+            liveLocks?.changes?.value === revision
+        if (searchProjection || feed.owner != owner || !retained() || repo.continueWatchingOwner() != owner) return null
+        val snapshot = repo.addonManagementSnapshot().getOrNull() ?: return null
+        currentCoroutineContext().ensureActive()
+        if (!retained()) return null
+        val policy = (repo as? NativeCatalogRepository)?.livePolicy(owner)
+            ?: liveLocks?.read(owner.accountSlot)?.rules?.onBoard(expected.data + feed.rows) ?: LiveLockRules()
+        val admitted = repo.admitClientHomeRows(feed.rows, owner).getOrNull() ?: return null
+        val page = LiveVodPage(LiveOnDemandIndex(admitted, expected.data, snapshot.addons, policy),
+            expected, feed, snapshot, ::retained)
+        currentCoroutineContext().ensureActive()
+        if (!page.current() || repo.continueWatchingOwner() != owner) return null
+        displayedVod = page
+        return page
+    }
+
+    internal suspend fun moreOnDemand(page: LiveVodPage, catalog: Catalog): Boolean {
+        if (displayedVod !== page || page.index.more.none { it === catalog } ||
+            !page.current() || repo.continueWatchingOwner() != page.feed.owner) return false
+        val result = repo.loadHomeRowNextPage(catalog)
+        currentCoroutineContext().ensureActive()
+        return result.isSuccess
     }
 
     /** Only local installation metadata. A stale board cannot restore a disabled provider or group. */
@@ -146,6 +195,14 @@ class LiveViewModel internal constructor(
 
     internal fun admitsChannel(visit: LiveChannelVisit, item: MetaItem): Boolean {
         if (visit.vm !== this || !visit.current()) return false
+        if (visit.station.onDemand) {
+            if (item !== visit.item) return false
+            val row = vod.value?.rows?.firstOrNull { catalog ->
+                visit.station.belongsTo(catalog) && catalog.items.any { it === item }
+            } ?: return false
+            val admitted = repo.admitClientHomeRows(listOf(row.copy(items = listOf(item))), visit.owner).getOrNull()
+            return admitted?.singleOrNull()?.items?.singleOrNull() === item && visit.current()
+        }
         if (item !== visit.item && liveLocks?.read(visit.owner.accountSlot)?.rules?.protected == true &&
             channelVisit(item, visit.generation) == null) return false
         val row = visit.board.data.firstOrNull { catalog ->
@@ -190,6 +247,8 @@ class LiveViewModel internal constructor(
     fun load() {
         if (searchProjection) return
         collectJob?.cancel()
+        displayedVod = null
+        vod.value = null
         publisher.value = null
         _state.value = UiState.Loading
         collectJob = scope.launch {
@@ -215,9 +274,13 @@ class LiveViewModel internal constructor(
                     // sign-out clear), so reaching here means the board has content to classify.
                     val reduced = reducer.reduce(update) ?: return@collect
                     val liveRows = (reduced as UiState.Success).data.filter(::isLiveRow)
+                    val films = reduced.data.filter { it.vodRow() && LiveGuidePolicy.listingBase(it) != null }
+                    vod.value = if (update.profileId == update.owner.profileId && (liveRows.isNotEmpty() || films.isNotEmpty()))
+                        LiveVodFeed(update.owner, films) else null
+                    if (displayedVod?.feed !== vod.value) displayedVod = null
                     // Keep Main's editor reachable if the last protected source has disappeared.
                     publisher.value = update.owner.takeIf {
-                        it.profileId == update.profileId && (liveRows.isNotEmpty() || boardFullyLoaded &&
+                        it.profileId == update.profileId && (liveRows.isNotEmpty() || films.isNotEmpty() || boardFullyLoaded &&
                             it.principal.startsWith("account.") && liveLocks?.read(it.accountSlot)?.rules?.protected == true)
                     }
                     when {

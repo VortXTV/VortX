@@ -103,6 +103,10 @@ import com.vortx.android.ui.components.rememberAnimeReleasePicker
 import com.vortx.android.ui.components.SourceQuickFilterControls
 import com.vortx.android.ui.components.rememberManualBest
 import com.vortx.android.ui.components.rememberSourceFilterSession
+import com.vortx.android.ui.components.NzbSortChip
+import com.vortx.android.ui.components.hasDirectNzb
+import com.vortx.android.ui.components.readyForPlayback
+import com.vortx.android.nzb.NzbOrder
 import com.vortx.android.ui.components.SourceGuidePresentation
 import com.vortx.android.ui.components.rememberSourceGuide
 import com.vortx.android.ui.components.serverCopyGroups
@@ -169,7 +173,7 @@ internal fun TvSourceList(
     entryNoun: String,
     onPlay: (StreamSource) -> Unit,
     onPlayWithEngine: (StreamSource, PlayerEngineRouter.Override) -> Unit,
-    onDownload: (StreamSource) -> Unit,
+    onDownload: ((StreamSource) -> Unit)?,
     onPin: (StreamSource, SourcePinScope) -> Unit,
     onUnpin: (SourcePinScope) -> Unit,
     playbackPending: Boolean = false,
@@ -248,7 +252,7 @@ private fun TvSourceListContent(
     entryNoun: String,
     onPlay: (StreamSource) -> Unit,
     onPlayWithEngine: (StreamSource, PlayerEngineRouter.Override) -> Unit,
-    onDownload: (StreamSource) -> Unit,
+    onDownload: ((StreamSource) -> Unit)?,
     onPin: (StreamSource, SourcePinScope) -> Unit,
     onUnpin: (SourcePinScope) -> Unit,
 ) {
@@ -257,6 +261,7 @@ private fun TvSourceListContent(
     // Remember filters on, a new title or episode opens with this profile's last chips; the search starts empty.
     val appContext = LocalContext.current.applicationContext
     val quickFilterMemory = remember(appContext) { SourceQuickFilterMemory(appContext) }
+    var nzbOrder by remember(quickFilterScope) { mutableStateOf(NzbOrder.ORIGINAL) }
     var quickFilters by remember(quickFilterScope) { mutableStateOf(quickFilterMemory.restored()) }
     val facetIndex = rememberSourceFilterSession(quickFilterScope, groups, currentCacheRevision)
     val guide = rememberSourceGuide(quickFilterScope, groups, libraryModel?.manualSourcePreferences() ?: StreamRanking.reading(),
@@ -353,10 +358,11 @@ private fun TvSourceListContent(
     val useAddonOrder = displayPrefs.useAddonOrder || reading.useAddonOrder
     val animeOrder = rememberAnimeOrder(anime, pinMenuFor != null)
     // A late section jump adds at most one 40-row window to the normal global render budget.
+    val waits = LocalTorBoxWaitRows.current
     val window = tvSourceWindow(facetGroups, collapsed, renderLimit, jumpGroupKey) { rows ->
         val sorted = tvSortedStreamsInGroup(rows, sort)
         val ordered = animeOrder?.order(sorted, sort, pin.resolved != null, useAddonOrder) ?: sorted
-        library?.filter?.promote(ordered) ?: ordered
+        nzbOrder.arrange(library?.filter?.promote(ordered) ?: ordered, releases, waits::readyForPlayback)
     }
     val items = if (serverOnly || guide.compatibleOnly) window.filterNot { it is TvSourceItem.Header && it.count == 0 } else window
     val shownRows = items.count { it is TvSourceItem.Row }
@@ -449,6 +455,8 @@ private fun TvSourceListContent(
                     }
                 },
                 comparisonGroups = facetGroups,
+                nzbOrder = nzbOrder,
+                onNzbOrder = { if (onFilterServerCopies()) nzbOrder = it },
                 anime = anime?.takeUnless { resolving || serverOnly },
                 sort = sort,
                 onSortChange = onSortChange,
@@ -610,7 +618,7 @@ private fun TvSourceResultsList(
     onFocused: () -> Unit,
     onPlay: (StreamSource) -> Unit,
     onPlayWithEngine: (StreamSource, PlayerEngineRouter.Override) -> Unit,
-    onDownload: (StreamSource) -> Unit,
+    onDownload: ((StreamSource) -> Unit)?,
     onRecover: ((StreamSource) -> Unit)?,
     onPin: (StreamSource, SourcePinScope) -> Unit,
     onUnpin: (SourcePinScope) -> Unit,
@@ -961,6 +969,8 @@ private fun TvSourceControlsRow(
     shortlist: @Composable () -> Unit,
     onVideoFilter: () -> Unit,
     comparisonGroups: List<StreamGroup>,
+    nzbOrder: NzbOrder,
+    onNzbOrder: (NzbOrder) -> Unit,
     anime: AnimeReleasePicker?,
     sort: String,
     onSortChange: (String) -> Unit,
@@ -995,6 +1005,9 @@ private fun TvSourceControlsRow(
         items(TV_SOURCE_SORT_OPTIONS, key = { it.first }) { (key, label) ->
             TvFilterChip(label = label, selected = key == sort, onClick = { onSortChange(key) },
                 idleAlpha = VortXGlass.sourceFillAlpha)
+        }
+        if (groups.hasDirectNzb()) item(key = "nzb-sort") {
+            NzbSortChip(true, nzbOrder, onNzbOrder)
         }
         if (anime != null) item(key = "anime-list") {
             TvFilterChip(label = "Anime list", selected = anime.matches != null,
@@ -1171,7 +1184,7 @@ private fun TvSourceDepthRow(
     onDismissMenu: () -> Unit,
     onPlay: (StreamSource) -> Unit,
     onPlayWithEngine: (StreamSource, PlayerEngineRouter.Override) -> Unit,
-    onDownload: (StreamSource) -> Unit,
+    onDownload: ((StreamSource) -> Unit)?,
     onRecover: ((StreamSource) -> Unit)?,
     onPin: (StreamSource, SourcePinScope) -> Unit,
     onUnpin: (SourcePinScope) -> Unit,
@@ -1372,6 +1385,7 @@ private fun TvSourceDepthRow(
                         onClick = { onDismissMenu(); onPlayWithEngine(source, choice.preference) },
                     )
                 }
+                if (onDownload == null) return@GlassDropdownMenu
                 DropdownMenuItem(
                     text = {
                         Text(if (source.isMediaServer) "Check offline availability"

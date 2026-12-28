@@ -52,51 +52,47 @@ extension LiveViewerLease {
         return result
     }
 
-    private static func permits(_ item: CoreMeta, recording: Bool, country: String, single: Bool) -> Bool {
-        let hints = item.behaviorHints
-        guard hints?.deniesLiveType != true,
-              single ? item.liveAllowance.permitsSinglePlayback : item.liveAllowance.permits(recording: recording) else { return false }
-        let refusals = [item.previewRestricted, item.previewIsRestricted, item.previewBlocked,
-                        item.previewGeoBlocked, item.previewRegionBlocked, item.previewPrivate,
-                        item.previewIsPrivate, item.previewHidden, item.previewIsHidden, item.previewUpcoming,
-                        item.previewUnreleased, item.drm, item.isDrm, item.encrypted, item.protected]
-            + (recording ? [item.noRecord, item.noRecording] : [])
-        let grants = [item.previewLive, item.previewIsLive, item.snakeLiveFlag, item.previewVisible,
-                      item.previewAvailable, item.previewRegionAvailable, item.previewAvailableInRegion,
-                      item.previewIsReleased, item.canPlay, item.allowPlayback]
-            + (recording ? [item.recordable, item.allowRecording, item.canRecord, item.recordingAllowed,
-                            item.allowTimeShift, item.allowTimeshift] : single ? [] : [item.allowMultiview])
-        guard refusals.allSatisfy({ $0 == nil || $0?.value == false }),
-              grants.allSatisfy({ $0 == nil || $0?.value == true }) else { return false }
-        func valid(_ code: String) -> Bool {
-            code.utf8.count == 2 && code.utf8.allSatisfy { (65...90).contains($0) }
+    static func permitsOnDemand(_ item: CoreMeta, country: String) -> Bool {
+        guard item.behaviorHints?.excludesGroupPicks != true, !item.excludesTitleSearch,
+              item.liveAllowance.permitsOnDemand(in: country) else { return false }
+        return permits(item, recording: false, country: country, single: true, onDemand: true)
+    }
+
+    private static func permits(_ item: CoreMeta, recording: Bool, country: String, single: Bool,
+                                onDemand: Bool = false) -> Bool {
+        let policy = item.liveAllowance
+        if !onDemand {
+            guard !policy.deniesLive, policy.permitsRegion(country),
+                  single ? policy.permitsSinglePlayback : policy.permits(recording: recording) else { return false }
         }
-        func permitsRegion(_ list: CoreMeta.PreviewFact<[String]>?, allow: Bool) -> Bool {
-            guard let list else { return true }
-            guard let codes = list.value, codes.count <= 256, valid(country),
-                  codes.allSatisfy({ valid($0.uppercased()) }) else { return false }
-            return codes.contains { $0.uppercased() == country } == allow
-        }
-        guard [item.previewAllowedRegions, item.previewAvailableRegions, hints?.allowedRegions,
-               hints?.availableRegions].allSatisfy({ permitsRegion($0, allow: true) }),
-              [item.previewBlockedRegions, hints?.blockedRegions].allSatisfy({ permitsRegion($0, allow: false) })
-        else { return false }
         for link in item.links ?? [] {
             let category = link.category.lowercased().filter(\.isLetter)
             let value = link.name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            if let expected = CoreMeta.LiveAllowance.playbackFlag(category) {
+                guard (expected ? ["yes", "true", "1"] : ["no", "false", "0"]).contains(value) else { return false }
+                continue
+            }
             switch category {
-            case "restricted", "isrestricted", "blocked", "geoblocked", "regionblocked", "private", "isprivate",
-                 "hidden", "ishidden", "upcoming", "unreleased", "drm", "isdrm", "encrypted", "protected":
-                if !["no", "false", "0"].contains(value) { return false }
+            case "scheduled", "isscheduled", "hasscheduledvideos", "agerestricted", "isagerestricted", "explicit", "isexplicit",
+                 "dismissed", "notinterested", "hiddenfromrecommendations", "spoiler", "isspoiler":
+                if onDemand && !["no", "false", "0"].contains(value) { return false }
+            case "agerating", "certification", "contentrating", "mpaa", "mpaarating", "rated",
+                 "maturityrating", "maturity", "parentalrating":
+                if onDemand && !CoreLink.eligibleCertificate(value) { return false }
+            case "allowedregions", "availableregions", "blockedregions":
+                guard value.utf8.count <= 1024 else { return false }
+                let codes = value.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces).uppercased() }
+                guard country.utf8.count == 2, codes.count <= 256,
+                      codes.allSatisfy({ $0.utf8.count == 2 && $0.utf8.allSatisfy { (65...90).contains($0) } }),
+                      codes.contains(country.uppercased()) == (category != "blockedregions") else { return false }
             case "norecord", "norecording":
                 if recording && !["no", "false", "0"].contains(value) { return false }
             case "recordable", "allowrecording", "canrecord", "recordingallowed", "allowtimeshift":
                 if recording && !["yes", "true", "1"].contains(value) { return false }
             case "allowmultiview":
                 if !recording && !single && !["yes", "true", "1"].contains(value) { return false }
-            case "available", "availableinregion", "regionavailable", "visible", "islive", "live", "isreleased",
-                 "canplay", "allowplayback":
-                if !["yes", "true", "1"].contains(value) { return false }
+            case "islive", "live":
+                if !(onDemand ? ["no", "false", "0"] : ["yes", "true", "1"]).contains(value) { return false }
             default: break
             }
         }

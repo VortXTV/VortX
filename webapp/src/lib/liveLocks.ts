@@ -181,6 +181,13 @@ export function liveLocks() {
       if (!display && !labelled) add(data.vetoes, fallback?.trim().normalize() ?? "", item.id);
     }
   }
+  // Hidden and disputed stations can have a different video ID on another rail.
+  // Resolve aliases only within the exact installation that supplied the evidence.
+  function avoidsStations(transport: string, hidden: Set<string>) {
+    const aliases = observed.get(transport)?.aliases;
+    if (aliases) for (const id of hidden) for (const alias of aliases.get(id) ?? []) hidden.add(alias);
+    return (row: unknown) => !hidden.size || !!identities(row)?.every(id => !hidden.has(id));
+  }
   function visible(rows: LiveGuideChannel[], incomplete: string[] = [], installations?: Installation[]) {
     if (!rules || !current()) return [];
     if (!restricted()) return rows;
@@ -411,7 +418,7 @@ export function liveLocks() {
       get summary() { return `${groups.size} group locks · ${channels.size} channel locks · Source edits ${edits ? "locked" : "available"}`; },
     };
   }
-  return { current, observe, visible, allowsTitle, forSource, stationResponse, editor,
+  return { current, observe, visible, avoidsStations, allowsTitle, forSource, stationResponse, editor,
     get available() { return !!rules; },
     get restricted() { return restricted(); },
     get protectedSettings() { return !rules || [...rules.values()].some(rule => rule.edits); },

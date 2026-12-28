@@ -797,6 +797,88 @@ test("an old retry button cannot request the schedule again after success", asyn
   assert.equal(calls, 2);
 });
 
+const browse = (action, option) => host.querySelectorAll('[data-browse="' + action + '"]')
+  .find(node => option === undefined || node.dataset.option === option);
+
+const watchRows = [
+  { ...film, id: "tt4010", name: "Ocean", UserData: { Played: true } },
+  { ...film, id: "tt4011", name: "Lake", watched: false },
+  { ...film, id: "tt4012", name: "Sea" },
+];
+function applyWatch(value) {
+  browse("open").click();
+  browse("played", value).click();
+  browse("apply").click();
+}
+
+async function checkSharedWatch() {
+  await setup([...watchRows, { ...watchRows[0], UserData: { Played: false } }]);
+  assert.deepEqual(posters(), ["Ocean", "Lake", "Sea"]);
+  applyWatch("Played");
+  assert.deepEqual(posters(), []);
+  applyWatch("Unwatched");
+  assert.deepEqual(posters(), []);
+  applyWatch("Unknown");
+  assert.deepEqual(posters(), ["Ocean", "Lake", "Sea"], "even a conflicting repeat must reveal nothing");
+  browse("open").click();
+  browse("title").value = "Ocean";
+  browse("apply").click();
+  assert.deepEqual(posters(), ["Ocean"]);
+  globalThis.fetch = async () => Response.json({ metas: [{ ...watchRows[0], UserData: {} }] });
+  await loadMoreDiscover();
+  assert.deepEqual(posters(), ["Ocean"]);
+  assert.deepEqual(writes, []);
+}
+
+test("a local overlay shares the catalogue but never the provider owner's played state or conflicting watch evidence", async () => {
+  saved.set("vortx.web.activeProfile.v1", "two");
+  changed("vortx.web.activeProfile.v1");
+  await checkSharedWatch();
+});
+
+function projectProvider(mode) {
+  const scope = "account.fixture";
+  const binding = (kind, value) => JSON.stringify({ account: { kind, value }, revision: 0, transactionId: null });
+  const viewers = roster.map((row, index) => ({ ...row, main: index === 0, pending: false, locked: false,
+    restricted: false, kids: false, settings: { disabledAddons: [] }, binding: index && mode === "account"
+      ? binding("shared", roster[0].id) : binding("own", "account-" + index) }));
+  saved.set("vortx.web.activeProfile.v1." + scope, mode === "main" ? "one" : "two");
+  setNativeProfiles(scope, viewers);
+  const entries = [{ identity: addon.transportUrl, live: true, addon }];
+  const ownerAddons = mode === "own" || mode === "account" ? [] : entries;
+  const secondary = mode === "copy" ? structuredClone(entries) : entries;
+  store.setNativeAccountProjection({ scope, profiles: viewers, ownerProfileId: "one", ownerAddons,
+    addonsByProfile: { one: ownerAddons, two: secondary },
+    addonOrderByProfile: { one: ownerAddons.map(row => row.identity), two: [addon.transportUrl] } });
+}
+
+for (const mode of ["shared", "copy", "account"]) {
+  test("an inherited native installation keeps ordinary title filters and masks watch data " + mode, async () => {
+    try {
+      projectProvider(mode);
+      await checkSharedWatch();
+    } finally { setNativeProfiles("", null); }
+  });
+}
+
+test("only the identified native installation owner may filter played and a same-address regrant retires it", async () => {
+  try {
+    for (const mode of ["main", "own"]) {
+      projectProvider(mode);
+      await setup(watchRows);
+      applyWatch("Played");
+      assert.deepEqual(posters(), ["Ocean"]);
+      applyWatch("Unwatched");
+      assert.deepEqual(posters(), ["Lake"]);
+    }
+    const stale = browse("open");
+    projectProvider("shared");
+    stale.click();
+    assert.deepEqual(posters(), []);
+    await checkSharedWatch();
+  } finally { setNativeProfiles("", null); }
+});
+
 test("same-tab logout hides the synopsis synchronously before any replacement manifests arrive", async () => {
   await setup();
   const trigger = open();
@@ -1612,3 +1694,342 @@ test("display labels in Discover choices preserve the original result", async ()
   assert.equal(row.name, "Sea &amp; Sky");
   assert.deepEqual(writes, []);
 });
+
+test("catalogue index jumps to exact Unicode groups on the real grid and cancels drafts with TV Back", async () => {
+  initTvPlatform();
+  const titles = Array.from({ length: 350 }, (_, i) => ({ id: "local:" + i, type: "movie", name: "Alpha " + i }));
+  const rows = [...titles, { ...film, name: "Étoile" }, { ...film, id: "local:8/42", name: "東京" }];
+  await setup(rows);
+  const last = host.querySelectorAll("#discover-grid a.poster").at(-1);
+  browse("open").click();
+  assert.equal(document.activeElement, browse("title"));
+  assert.equal(key("ArrowRight").defaultPrevented, false);
+  assert.equal(key("ArrowDown", { isComposing: true }).defaultPrevented, false);
+  key("ArrowDown");
+  assert.equal(document.activeElement, browse("person"));
+  browse("person").value = "draft";
+  key("Unidentified", { keyCode: 10009 });
+  assert.equal(document.activeElement, browse("open"));
+  browse("open").click();
+  assert.equal(browse("person").value, "");
+  browse("initial", "東").focus();
+  key("Enter", { repeat: true });
+  assert.equal(posters().length, rows.length);
+  key("Enter");
+  assert.equal(document.activeElement, last);
+  assert.deepEqual(posters(), ["東京"]);
+  assert.equal(last.getAttribute("href"), "#/detail/movie/local%3A8%2F42");
+  assert.equal(controllerNavigate("back"), true);
+  assert.equal(posters().length, rows.length);
+  assert.equal(document.activeElement, browse("open"));
+  assert.equal(location.hash, "#/discover/movie");
+  assert.equal(requests.length, 1);
+  assert.deepEqual(writes, []);
+});
+
+test("selecting credited roles only admits returned, visible pages in this catalogue, with exact offsets and poster routes", async () => {
+  const first = { ...film, name: "Shared", id: "tt401", cast: [{ name: "Áda Green" }], watched: false };
+  const director = { ...first, id: "tt402", cast: undefined, director: ["Ada Green"] };
+  const hidden = { ...first, id: "tt403", hidden: true };
+  await setup([first, director, hidden, { ...first, type: "series" },
+    { ...first, id: "tt405", cast: undefined, detailCredits: { cast: [{ name: "Ada Green" }] } }]);
+  browse("open").click();
+  browse("title").value = "share";
+  browse("person").value = "ada";
+  browse("role", "Cast").click();
+  browse("played", "Unwatched").click();
+  browse("genre", "Drama").click();
+  browse("apply").click();
+  const hrefs = () => host.querySelectorAll("#discover-grid a.poster").map(card => card.getAttribute("href"));
+  assert.deepEqual(hrefs(), ["#/detail/movie/tt401"]);
+  assert.equal(requests.length, 1);
+  globalThis.fetch = async url => {
+    requests.push(String(url));
+    return Response.json({ metas: [first, { ...first, id: "tt406" }, { ...director, id: "tt407" }] });
+  };
+  const more = host.querySelector(".discover-more");
+  more.focus();
+  await loadMoreDiscover(more);
+  assert.match(requests[1], /skip=5\.json$/);
+  assert.deepEqual(hrefs(), ["#/detail/movie/tt401", "#/detail/movie/tt406"]);
+  assert.equal(document.activeElement.getAttribute("href"), "#/detail/movie/tt406");
+  browse("open").click();
+  browse("role", "Director").click();
+  browse("person").focus();
+  key("Enter");
+  assert.deepEqual(hrefs(), ["#/detail/movie/tt402", "#/detail/movie/tt407"]);
+  globalThis.fetch = async () => Response.json({ metas: [{ ...director, director: ["Other"] }] });
+  await loadMoreDiscover();
+  assert.deepEqual(hrefs(), ["#/detail/movie/tt407"]);
+  assert.deepEqual(writes, []);
+});
+
+test("unknown and recent metadata work on a personal catalogue without picking, importing or widening the next profile", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.UTC(2026, 6, 30, 23, 59, 59) });
+  const def = addon.manifest.catalogs[0];
+  def.name = "My Library";
+  try {
+    await setup([{ ...film, id: "1", name: "Recent", releaseInfo: "2026", addedAt: "2026-07-01", watched: false },
+      { ...film, name: "Sparse", id: "2", progress: 0 }, { ...film, id: "3", name: "Release", released: "2026-07-02", played: true }]);
+    assert.equal(filters("draw"), null);
+    assert.equal(filters("save"), null);
+    browse("open").click();
+    browse("played", "Unwatched").click();
+    browse("added", "Recent").click();
+    browse("released", "Unknown").click();
+    browse("apply").click();
+    assert.deepEqual(posters(), ["Recent"]);
+    t.mock.timers.tick(1000);
+    assert.deepEqual(posters(), []);
+    browse("clear").click();
+    browse("open").click();
+    browse("played", "Unknown").click();
+    browse("apply").click();
+    assert.deepEqual(posters(), ["Sparse"]);
+    const stale = browse("open");
+    saved.set("vortx.web.activeProfile.v1", "two");
+    changed("vortx.web.activeProfile.v1");
+    stale.click();
+    assert.equal(browse("open"), undefined);
+    assert.deepEqual(posters(), []);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(writes, []);
+  } finally { delete def.name; }
+});
+
+test("Back keeps a selected poster with its local query only on a fresh, admitted matching route", async () => {
+  await setup(pool);
+  browse("open").click();
+  browse("title").value = "sea";
+  browse("apply").click();
+  const anchor = host.querySelectorAll("#discover-grid a.poster")[1];
+  anchor.click();
+  location.hash = anchor.getAttribute("href");
+  window.dispatchEvent(new FakeEvent("hashchange"));
+  await setup(pool.toReversed());
+  assert.deepEqual(posters(), ["Sea Rain", "Sea Air", "Sea Wind"]);
+  assert.equal(document.activeElement.getAttribute("title"), "Sea Air");
+  document.activeElement.click();
+  location.hash = document.activeElement.getAttribute("href");
+  window.dispatchEvent(new FakeEvent("hashchange"));
+  saved.set("vortx.web.activeProfile.v1", "two");
+  changed("vortx.web.activeProfile.v1");
+  await setup(pool);
+  assert.equal(posters().length, 4);
+  browse("open").click();
+  assert.equal(browse("title").value, "");
+  assert.deepEqual(writes, []);
+});
+
+test("duplicate catalogue labels identify the source without exposing its URL, and a switched page cannot leak stale results", async () => {
+  const providers = ["North", "South"].map(name => ({
+    transportUrl: "https://" + name.toLowerCase() + ".invalid/private/manifest.json",
+    manifest: { ...addon.manifest, name, catalogs: [{ ...addon.manifest.catalogs[0], name: "Films" }] },
+  }));
+  saved.set("vortx.web.addons.v1", JSON.stringify(providers.map(row => row.transportUrl)));
+  location.hash = "#/discover/movie";
+  globalThis.fetch = async () => Response.json({ metas: pool });
+  renderDiscoverShell(host, providers, "movie");
+  await loadDiscover(providers, "movie");
+  const chips = host.querySelectorAll(".catalog-switch .chip");
+  assert.match(chips[0].textContent, /North/);
+  assert.match(chips[1].textContent, /South/);
+  assert.doesNotMatch(host.querySelector(".catalog-switch").innerHTML, /private|invalid/);
+  browse("open").click();
+  browse("title").value = "wind";
+  browse("apply").click();
+  const pending = Promise.withResolvers();
+  let signal;
+  globalThis.fetch = async (_, options) => { signal = options.signal; return pending.promise; };
+  const load = loadMoreDiscover();
+  await settle();
+  globalThis.fetch = async () => Response.json({ metas: [{ ...film, name: "Another" }] });
+  await selectDiscoverCatalog(chips[1].dataset.key);
+  pending.resolve(Response.json({ metas: [{ ...film, name: "Old wind" }] }));
+  await load;
+  assert.ok(signal.aborted);
+  assert.deepEqual(posters(), ["Another"]);
+  browse("open").click();
+  assert.equal(browse("title").value, "");
+});
+
+test("the browse panel keeps private and ambiguous classifications and retired profile grants out", async () => {
+  const def = addon.manifest.catalogs[0];
+  for (const change of [{ id: "adult" }, { id: "xxx" }, { id: "x".repeat(300) }, { name: "My Library", restricted: true }]) {
+    const old = { ...def };
+    Object.assign(def, change);
+    try {
+      await setup(pool);
+      assert.equal(!!browse("open"), false);
+    } finally {
+      for (const key of Object.keys(change)) delete def[key];
+      Object.assign(def, old);
+    }
+  }
+  addon.manifest.catalogs.push({ ...def });
+  try {
+    await setup(pool);
+    assert.equal(browse("open"), undefined);
+  } finally { addon.manifest.catalogs.pop(); }
+  activeProfile().kids = true;
+  await setup(pool);
+  assert.equal(browse("open"), undefined);
+  delete activeProfile().kids;
+  await setup(pool);
+  browse("open").click();
+  const previous = browse("apply");
+  browse("person").value = "private draft";
+  saved.set(rosterKey, JSON.stringify([{ ...roster[0], maturityCeiling: 0 }, roster[1]]));
+  previous.click();
+  assert.equal(browse("open"), undefined);
+  assert.deepEqual(posters(), []);
+  assert.deepEqual(writes, []);
+});
+
+test("a later-page return is viewer-driven, retains the original exact title and handles a shorter catalogue", async () => {
+  const follow = async () => {
+    await setup([pool[0]]);
+    browse("open").click();
+    browse("title").value = "sea";
+    browse("apply").click();
+    globalThis.fetch = async () => Response.json({ metas: pool.slice(1) });
+    await loadMoreDiscover();
+    const anchor = host.querySelectorAll("#discover-grid a.poster")[2];
+    anchor.click();
+    location.hash = anchor.getAttribute("href");
+    window.dispatchEvent(new FakeEvent("hashchange"));
+    await setup([pool[0]]);
+    assert.equal(requests.length, 1);
+    assert.match(filters("feedback").textContent, /Load more/);
+  };
+  await follow();
+  globalThis.fetch = async () => Response.json({ metas: pool.slice(1) });
+  const more = host.querySelector(".discover-more");
+  more.focus();
+  await loadMoreDiscover(more);
+  assert.equal(document.activeElement.getAttribute("title"), "Sea Rain");
+  await follow();
+  globalThis.fetch = async () => Response.json({ metas: [] });
+  await loadMoreDiscover();
+  assert.equal(host.querySelector(".discover-more"), null);
+  assert.doesNotMatch(filters("feedback").textContent, /Load more/);
+  assert.deepEqual(writes, []);
+});
+
+test("clearing a series search reconnects artwork for previously filtered pages, with paged initial and genre controls", async () => {
+  const { getSettings } = await import("./settings.ts");
+  const old = getSettings().lightweightBrowsing;
+  const observed = new Set();
+  const original = globalThis.IntersectionObserver;
+  globalThis.IntersectionObserver = class {
+    observe(image) { observed.add(image); }
+    disconnect() {}
+  };
+  const savedTimeout = window.clearTimeout;
+  window.clearTimeout = () => {};
+  try {
+    getSettings().lightweightBrowsing = true;
+    const shows = Array.from("ABCDEFGHIJKLMNOPQRSTUVWXYZ", (letter, i) =>
+      ({ ...film, type: "series", id: "s" + i, name: letter + " Show", genres: ["Genre " + letter] }));
+    await setup(shows, "series");
+    browse("open").click();
+    const page = browse("genres-page");
+    page.click();
+    assert.equal(document.activeElement.dataset.option, "Genre Y");
+    browse("genre", "Genre Z").click();
+    browse("initials-page").click();
+    browse("initial", "Z").click();
+    assert.deepEqual(posters(), ["Z Show"]);
+    globalThis.fetch = async () => Response.json({ metas: [{ ...shows[0], id: "other", name: "Other" }] });
+    await loadMoreDiscover();
+    assert.deepEqual(posters(), ["Z Show"]);
+    browse("clear").click();
+    const images = host.querySelectorAll("#discover-grid img");
+    assert.equal(images.length, shows.length + 1);
+    assert.ok(images.every(image => observed.has(image)));
+    assert.deepEqual(writes, []);
+  } finally {
+    const { disposeDiscover } = await import("../views/discover.ts");
+    disposeDiscover();
+    getSettings().lightweightBrowsing = old;
+    globalThis.IntersectionObserver = original;
+    window.clearTimeout = savedTimeout;
+  }
+});
+
+test("a different viewer never inherits the last selected catalogue, including an unsafe duplicate source label", async () => {
+  const sources = ["token=synthetic", "Other"].map((name, i) => ({
+    transportUrl: "https://provider" + i + ".invalid/manifest.json",
+    manifest: { ...addon.manifest, name, catalogs: [{ ...addon.manifest.catalogs[0], name: "Films" }] },
+  }));
+  location.hash = "#/discover/movie";
+  saved.set("vortx.web.addons.v1", JSON.stringify(sources.map(row => row.transportUrl)));
+  globalThis.fetch = async url => Response.json({ metas: [{ ...film, name: new URL(url).hostname }] });
+  renderDiscoverShell(host, sources, "movie");
+  await loadDiscover(sources, "movie");
+  await selectDiscoverCatalog(host.querySelectorAll(".catalog-switch .chip")[1].dataset.key);
+  assert.deepEqual(posters(), ["provider1.invalid"]);
+  saved.set("vortx.web.activeProfile.v1", "two");
+  changed("vortx.web.activeProfile.v1");
+  renderDiscoverShell(host, sources, "movie");
+  await loadDiscover(sources, "movie");
+  assert.deepEqual(posters(), ["provider0.invalid"]);
+  assert.doesNotMatch(host.querySelector(".catalog-switch").innerHTML, /token=|synthetic/);
+});
+
+test("Back never replays local browsing on a replacement grant with the same configured address and catalogue ID", async () => {
+  await setup(pool);
+  browse("open").click();
+  browse("title").value = "sea";
+  browse("apply").click();
+  const poster = host.querySelector("#discover-grid a.poster");
+  poster.click();
+  location.hash = poster.getAttribute("href");
+  window.dispatchEvent(new FakeEvent("hashchange"));
+  const original = addon.manifest;
+  try {
+    addon.manifest = structuredClone(original);
+    await setup(pool);
+    assert.deepEqual(posters(), pool.map(item => item.name));
+    assert.equal(browse("clear").hidden, true);
+  } finally { addon.manifest = original; }
+});
+
+test("personal catalogue filters accept typed title and cast, without needing a public draw", async () => {
+  const def = addon.manifest.catalogs[0];
+  const original = def.name;
+  def.name = "My Library";
+  try {
+    await setup([{ ...film, name: "&Eacute;toile", cast: ["Ren&eacute; Test"] }]);
+    assert.equal(filters("draw"), null);
+    browse("open").click();
+    for (const [field, value] of [["title", "Etoile"], ["person", "Rene"]]) {
+      const node = browse(field);
+      node.value = value;
+      node.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+    }
+    browse("apply").click();
+    assert.deepEqual(posters(), ["Étoile"]);
+    assert.equal(host.querySelector("#discover-grid a.poster").getAttribute("href"), "#/detail/movie/tt123");
+    assert.equal(requests.length, 1);
+  } finally {
+    if (original === undefined) delete def.name;
+    else def.name = original;
+  }
+});
+
+for (const [label, status, body] of [["empty", 200, { metas: [] }], ["failed", 403, {}], ["malformed", 200, {}]]) {
+  test("a private header on a later " + label + " page withdraws the current share", async t => {
+    publicDiscovery(t);
+    const row = { ...pool[0], id: "tt1234567" };
+    await setup([row, { ...row, id: "tt1234568", public: false }, { ...row, id: "tt1234569", withdrawn: true }]);
+    browse("open").click();
+    browse("title").value = "Sea";
+    browse("apply").click();
+    filters("share").click();
+    assert.equal(modal().querySelector("[data-share-ids]").textContent, "movie tt1234567");
+    globalThis.fetch = async () => Response.json(body, { status, headers: { "x-is-public": "false" } });
+    await loadMoreDiscover();
+    assert.ok(filters("share").hidden && filters("shelf").hidden);
+  });
+}

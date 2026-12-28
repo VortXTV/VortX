@@ -8,9 +8,12 @@ import com.vortx.android.home.HomeCatalogueSource
 import com.vortx.android.home.HomeLayout
 import com.vortx.android.home.HomeLayoutAccess
 import com.vortx.android.iptv.LiveGroupPublication
+import com.vortx.android.iptv.LivePublicationAccess
 import com.vortx.android.iptv.LiveLockRules
 import com.vortx.android.iptv.LiveLockStore
 import com.vortx.android.iptv.LiveStationSelection
+import com.vortx.android.iptv.acceptsVodDetail
+import com.vortx.android.iptv.acceptsVodMetadata
 import com.vortx.android.iptv.LiveGuideChannel
 import com.vortx.android.iptv.LiveGuidePolicy
 import com.vortx.android.iptv.LiveGuideProgramme
@@ -529,7 +532,8 @@ internal class NativeCatalogRepository(
         }
         fun stationCurrent(): Boolean {
             val latest = lockSnapshot?.let { liveLocks?.read(it.slot) }
-            if (station != null) return latest === lockSnapshot && station.current(owner(read.owner), type, id)
+            if (station != null) return latest === lockSnapshot && station.current(owner(read.owner), type, id) &&
+                (!station.onDemand || livePolicy(read).generalProviders(addons, type, id, episodeId) { it.id }.size == 1)
             if (latest == null) return true
             val policy = livePolicy(read)
             if (policy === admission) return true
@@ -566,6 +570,7 @@ internal class NativeCatalogRepository(
         var latestGroups = emptyList<StreamGroup>()
         var linkedServers: LinkedServers? = null
         var indexerResult = NzbSourceAggregation.empty()
+        var recovery: SourceRecovery? = null
         @Volatile private var preparedPoolSelection: NativeSourceIndexBinding? = null
         fun capturePoolOnce() {
             // sourceUpdates runs on IO. Capture once before provider suspension, not on a UI preparation call.
@@ -2063,7 +2068,8 @@ internal class NativeCatalogRepository(
             var admitted: LiveLockRules? = null
             fun stationCurrent(): Boolean {
                 if (station != null) return lockSnapshot?.let { liveLocks.read(it.slot) } === lockSnapshot &&
-                    station.current(owner(read.owner), type, id)
+                    station.current(owner(read.owner), type, id) &&
+                    (!station.onDemand || livePolicy(read).generalProviders(addons, type, id) { it.id }.size == 1)
                 val policy = livePolicy(read)
                 if (policy === admitted) return true
                 if (policy.generalProviders(addons, type, id) { it.id }.size != addons.size) return false
@@ -2120,6 +2126,13 @@ internal class NativeCatalogRepository(
                             VortxResourceProjection.providerDetails(listOf(allowed), request, null, addons),
                             appliedAddonOrder = emptyList()) ?: return@publish
                         check(detail.id == id && detail.type == type) { "Native metadata identity mismatch" }
+                        if (station?.onDemand == true) {
+                            val group = allowed.groups.singleOrNull()
+                            val raw = group?.items(request.resource)?.singleOrNull()
+                            check(raw != null && LivePublicationAccess.envelope(group.contentJson, true) &&
+                                station.acceptsVodMetadata(raw) &&
+                                station.acceptsVodDetail(detail, livePolicy(read))) { "Title unavailable" }
+                        }
                         check(station != null || livePolicy(read).allowsGeneral(detail)) { "Station unavailable" }
                         primary = detail
                         winningPage = page
@@ -2147,9 +2160,13 @@ internal class NativeCatalogRepository(
                     val fallback = "Native metadata unavailable or blocked"
                     if (restricted) fallback else lastPages.flatMap { it.groups }.resourceFailureMessage(fallback)
                 }
-                val result = decorate(detail, latest)
+                // Library, resume and watch identities have no installation component. A local playlist
+                // ID must neither read nor mutate an unrelated title's saved state.
+                val result = if (station?.onDemand == true) detail.copy(libraryItem = null,
+                    watchedVideoIds = emptySet(), filmGuide = null, relations = emptyList()) else decorate(detail, latest)
                 caller.ensureActive()
                 check(stationCurrent() && (station != null || livePolicy(latest).allowsGeneral(result)) &&
+                    (station?.onDemand != true || station.acceptsVodDetail(result, livePolicy(latest))) &&
                     sessionProvider() === session && stillAllowed()) { "Metadata approval retired" }
                 if (station?.exclusive != true) synchronized(this@NativeCatalogRepository) { detailCache[type to id] = read.owner to detail }
                 val receipt = winningPage
@@ -2389,8 +2406,11 @@ internal class NativeCatalogRepository(
             wantedAddon = wantedAddon.takeUnless { forceRefresh }).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
 
-    internal fun liveStationStreams(type: MediaType, id: String, station: LiveStationSelection): Flow<StreamLoadUpdate> = flow {
-        sourceUpdates(sourceContext(type, id, null, null, prepared = false, station = station)).collect { emit(it) }
+    internal fun liveStationStreams(
+        type: MediaType, id: String, station: LiveStationSelection, episode: Episode? = null,
+    ): Flow<StreamLoadUpdate> = flow {
+        check(if (station.onDemand && type == MediaType.SERIES) !episode?.id.isNullOrBlank() else episode == null)
+        sourceUpdates(sourceContext(type, id, episode?.id, episode, prepared = false, station = station)).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
 
     /** A tap supplies a constraint, never authority. Use the normal foreground request and
@@ -2608,6 +2628,8 @@ internal class NativeCatalogRepository(
         var lastUpdate = NativeProviderUpdate(emptyList(), 0, legs.size)
         var lastTicket: java.util.UUID? = null
         var approvedSearch: com.vortx.android.nzb.NzbSearch? = null
+        var issuedSearch: com.vortx.android.nzb.NzbSearch? = null
+        val recoveryViewer = PlaybackOwnerEpoch.capture()
         var direct = NzbSourceAggregation.empty()
         var providersFinished = false
         val linked = context.linkedServers
@@ -2627,12 +2649,20 @@ internal class NativeCatalogRepository(
                 return@publishIfLatestReceipt StreamLoadUpdate(emptyList(), update.settled, update.total, false)
             // The secondary manual path also needs the complete fresh metadata set. A later
             // conflicting embedded row must not escape as a direct, indexed or pooled source.
-            if (shown != null && !update.resourceSettled(VortxResourceRequest.Resource.META, addons.size))
+            val vod = context.station?.takeIf { it.onDemand }
+            if ((shown != null || vod != null) && !update.resourceSettled(VortxResourceRequest.Resource.META, addons.size))
                 return@publishIfLatestReceipt StreamLoadUpdate(emptyList(), update.settled, update.total, false)
+            if (vod != null) {
+                if (!update.resourceSettled(VortxResourceRequest.Resource.STREAM, addons.size))
+                    return@publishIfLatestReceipt StreamLoadUpdate(emptyList(), update.settled, update.total, false)
+                check(update.pages.all { page -> page.groups.all { group ->
+                    group.status != "ready" || LivePublicationAccess.envelope(group.contentJson, true)
+                } }) { "Provider restricted this title" }
+            }
             val admitted = update.pages.map { if (it.request.resource == VortxResourceRequest.Resource.META) policyPage(it, read, slot, update.pages, ticket) else it }
             // A direct reply can beat the same installation's metadata. Do not expose that
             // row until its existing lookup has had a chance to report a locked video ID.
-            val policy = if (context.station == null) livePolicy(read) else unlocked
+            val policy = if (context.station == null || vod != null) livePolicy(read) else unlocked
             if (checkedPolicy !== policy) {
                 checkedPolicy = policy
                 metadataAllowed.clear()
@@ -2699,6 +2729,12 @@ internal class NativeCatalogRepository(
                     }.toMap()
             } else emptyMap()
             val currentDetail = projection.detail
+            if (vod != null) {
+                val raw = allowed.singleOrNull { it.request == metaRequest }?.groups?.singleOrNull()
+                    ?.items(metaRequest.resource)?.singleOrNull()
+                check(raw != null && vod.acceptsVodMetadata(raw) && currentDetail != null &&
+                    vod.acceptsVodDetail(currentDetail, policy, context.episode)) { "Title or episode changed" }
+            }
             val detail: MetaDetail? = currentDetail ?: if (context.station?.exclusive == true) null else synchronized(this) {
                 detailCache[type to id]?.takeIf { it.first == read.owner && it.second.liveSource !in withheld }?.second
             }
@@ -2730,7 +2766,15 @@ internal class NativeCatalogRepository(
             // A same-owner cached detail is useful for display, not authorization for a fresh
             // indexer query. Wait for this request's identity-checked, parental-approved metadata.
             if (currentDetail != null) approvedSearch = nativeNzbSearch(currentDetail, type, id, episodeId)
-            val parsed = if (context.station == null) livePolicy(read).generalStreams(projection.groups) else projection.groups
+            val parsed = when {
+                vod != null -> policy.generalStreams(projection.groups).mapNotNull { group ->
+                    if (group.base != vod.channel.addonBase) return@mapNotNull null
+                    val sources = group.streams.filterNot { it.liveEvidence }
+                    if (sources.isEmpty()) null else group.copy(streams = sources)
+                }
+                context.station == null -> livePolicy(read).generalStreams(projection.groups)
+                else -> projection.groups
+            }
             val rawGroups = if (!context.downloadOnly) parsed.map { group ->
                 if (group.streams.none { it.isUsenet }) group else {
                     // Unattributed NZBs have no route authority. An NZB carrying a torrent hash must
@@ -2771,11 +2815,20 @@ internal class NativeCatalogRepository(
             }
             val addonsUnavailable = terminal && addons.isNotEmpty() &&
                 update.pages.none { it.request.resource == VortxResourceRequest.Resource.STREAM && it.groups.any { group -> group.status == "ready" } }
-            if (addonsUnavailable && groups.none { it.streams.isNotEmpty() })
-                check(linked != null && linked.lookup.current() && linked.batch.notices.isNotEmpty()) {
-                    update.pages.filter { it.request.resource == VortxResourceRequest.Resource.STREAM }.flatMap { it.groups }.resourceFailureMessage()
-                }
+            val failedLookup = addonsUnavailable && groups.none { it.streams.isNotEmpty() } &&
+                !(linked != null && linked.lookup.current() && linked.batch.notices.isNotEmpty())
+            val failureReason = if (failedLookup) update.pages.filter { it.request.resource == VortxResourceRequest.Resource.STREAM }
+                .flatMap { it.groups }.resourceFailureMessage() else null
             val bound = synchronized(this) {
+                if (terminal && recoveryViewer != null && !context.prepared && !context.downloadOnly &&
+                    !context.partyLookup && context.station == null && !parental(read) &&
+                    (type == MediaType.MOVIE || type == MediaType.SERIES) && PlaybackOwnerEpoch.isCurrent(recoveryViewer)) {
+                    context.recovery = SourceRecovery.capture(recoveryViewer, detail, issuedSearch, direct,
+                        addons, update.pages, withheld, sourceBatch) { addon ->
+                        retainedInstallation(addon) ?: serviceSlots.getValue(addon.id)
+                    }
+                }
+                if (failureReason != null && context.recovery == null) error(failureReason)
                 if (detail != null && !context.downloadOnly && !context.partyLookup && context.station?.exclusive != true) detailCache[type to id] = read.owner to detail
                 if (!initializedBindings) {
                     if (!context.prepared) {
@@ -2816,23 +2869,7 @@ internal class NativeCatalogRepository(
                             source.videoHash, source.videoSize, source.filename, source.bingeGroup, source.url, source.infoHash,
                             if (liveRows != null) source.requestHeaders.toMap() else null)
                         val token = tokens.getOrPut(tokenKey) { java.util.UUID.randomUUID().toString() }
-                        val playbackContext = PlaybackContext(
-                            PlaybackContext.Owner(read.owner.profileID, true), id, episodeId ?: id, type.id,
-                            selectedEpisode?.season, selectedEpisode?.episode, detail?.name ?: id, detail?.poster,
-                            PlaybackContext.Provenance(source.addon, source.quality, false, null, null),
-                            nativeSessionRevision = read.owner.revision,
-                            hasExplicitSeason = selectedEpisode?.hasExplicitSeason == true,
-                            hasExplicitEpisode = selectedEpisode?.hasExplicitEpisode == true)
-                        val binding = context.bindings.getOrPut(token) {
-                            SourceBinding(read.owner, playbackContext, poolBinding, null,
-                                source.takeIf { it.isUsenet }?.copy(sourceInstallation = installation),
-                                source.takeIf { it.isTorrent }?.copy(sourceInstallation = installation))
-                        }
-                        if (poolBinding != null) context.poolTokens += token
-                        check(binding.owner == read.owner && binding.context.identityKey == playbackContext.identityKey) { "Native source identity changed" }
-                        // Metadata may arrive after this stream. Enrich the stable binding, never replace its
-                        // admission identity or revoke a resolver that already captured that exact object.
-                        if (detail != null) binding.context = playbackContext
+                        val binding = context.bindSource(source, token, installation, detail, selectedEpisode, poolBinding)
                         val row = source.copy(nativePlaybackToken = token, sourceInstallation = installation)
                             .withIndexedTorrentEvidence(source)
                         val guide = guides[group.base]
@@ -2885,6 +2922,7 @@ internal class NativeCatalogRepository(
                     }
                 }
             }
+            if (failureReason != null) throw SourceLookupFailed(context.sourcePublicationId, failureReason)
             val allStreams = update.resourceSettled(VortxResourceRequest.Resource.STREAM, addons.size) &&
                 withheld.none { it !in metadataAllowed }
             // Only a watched release can use this narrower signal. Wait for every metadata peer
@@ -3017,6 +3055,7 @@ internal class NativeCatalogRepository(
                                 }
                             }
                             if (!indexerStarted && indexerScope != null) approvedSearch?.let { search ->
+                                issuedSearch = search
                                 indexerStarted = true
                                 indexerJob = launch {
                                     val result = try { Result.success(nzbSourceAggregator!!.aggregate(search, indexerScope)) }
@@ -4154,6 +4193,151 @@ internal class NativeCatalogRepository(
         val addonsUnavailable: Boolean,
     )
 
+    private fun SourceContext.bindSource(
+        source: StreamSource, token: String, installation: SourceInstallation?, detail: MetaDetail?,
+        selectedEpisode: Episode?, poolBinding: NativeSourceIndexBinding?,
+        destination: MutableMap<String, SourceBinding> = bindings,
+    ): SourceBinding {
+        val playbackContext = PlaybackContext(
+            PlaybackContext.Owner(read.owner.profileID, true), id, episodeId ?: id, type.id,
+            selectedEpisode?.season, selectedEpisode?.episode, detail?.name ?: id, detail?.poster,
+            PlaybackContext.Provenance(source.addon, source.quality, false, null, null),
+            nativeSessionRevision = read.owner.revision,
+            hasExplicitSeason = selectedEpisode?.hasExplicitSeason == true,
+            hasExplicitEpisode = selectedEpisode?.hasExplicitEpisode == true)
+        val binding = destination.getOrPut(token) {
+            SourceBinding(read.owner, playbackContext, poolBinding, null,
+                source.takeIf { it.isUsenet }?.copy(sourceInstallation = installation),
+                source.takeIf { it.isTorrent }?.copy(sourceInstallation = installation))
+        }
+        if (poolBinding != null) poolTokens += token
+        check(binding.owner == read.owner && binding.context.identityKey == playbackContext.identityKey) { "Native source identity changed" }
+        // Metadata may arrive after this stream. Enrich the stable binding, never replace its
+        // admission identity or revoke a resolver that already captured that exact object.
+        if (detail != null) binding.context = playbackContext
+        return binding
+    }
+
+    /** A foreground selection can outlive its provider ticket. Only expose opaque failed slots. */
+    internal fun sourceFailures(publication: String?): List<SourceFailure> = synchronized(this) {
+        val context = foregroundSources?.takeIf { it.sourcePublicationId == publication && !it.closed }
+            ?: return@synchronized emptyList()
+        val recovery = context.recovery ?: return@synchronized emptyList()
+        if (sessionProvider() !== context.session || !context.session.sourceGenerationMatches(context.read.owner) ||
+            !PlaybackOwnerEpoch.isCurrent(recovery.viewer)) emptyList() else recovery.targets.keys.toList()
+    }
+
+    internal class SourceRetryResult(val groups: List<StreamGroup>, val added: Int)
+
+    /** A retry never creates a new foreground context or reopens metadata, cache or pool work. */
+    internal suspend fun retrySource(publication: String, notice: SourceFailure, admitted: () -> Boolean): SourceRetryResult? {
+        val context = synchronized(this) {
+            foregroundSources?.takeIf { it.sourcePublicationId == publication && !it.closed }
+        } ?: return null
+        val recovery = context.recovery ?: return null
+        val target = synchronized(this) {
+            if (recovery.busy) null else recovery.targets[notice]?.also { recovery.busy = true }
+        } ?: return null
+        val task = currentCoroutineContext()
+        val unchanged = nzbSourceAggregator?.deliveryWitness(context.indexerResult)
+        fun current() = task.isActive && admitted() && PlaybackOwnerEpoch.isCurrent(recovery.viewer) &&
+            (target !is SourceRecovery.Target.Addon || target.installation.serviceRoutes?.current() != false) &&
+            sessionProvider() === context.session && context.session.sourceGenerationMatches(context.read.owner) &&
+            synchronized(this) { foregroundSources === context && !context.closed && context.recovery === recovery }
+        fun mounted() = current() && context.isCurrent()
+        // Keep playback bindings private to this attempt until the accepting caller actually resumes.
+        // Cancellation can discard a withContext result after the last IO-side check has succeeded.
+        val freshBindings = mutableMapOf<String, SourceBinding>()
+        return try {
+            val prepared = withContext(Dispatchers.IO) {
+                if (!mounted()) return@withContext null
+                val answer = when (target) {
+                    is SourceRecovery.Target.Addon -> context.retryAddon(target, recovery, ::mounted)
+                    is SourceRecovery.Target.Indexer -> nzbSourceAggregator?.retry(context.indexerResult, target.failure,
+                        checkNotNull(recovery.search), ::mounted)?.let { it to 0L }
+                } ?: return@withContext null
+                task.ensureActive()
+                context.session.withSourceOwner(context.read.owner) {
+                    synchronized(this@NativeCatalogRepository) {
+                        if (!mounted()) return@synchronized null
+                        val group = answer.first.singleOrNull()?.let { group ->
+                            val installed = target as? SourceRecovery.Target.Addon
+                            val addon = installed?.leg?.addon
+                            val installation = installed?.installation
+                            val origin = if (addon == null) SourcePinOrigin.local(group.base) else context.pinOrigins[group.base]
+                            val existing = context.latestGroups.firstOrNull { it.base == group.base }?.streams.orEmpty()
+                                .mapTo(hashSetOf()) { it.copy(nativePlaybackToken = null, sourceInstallation = null) }
+                            val selected = recovery.detail?.videos?.find { it.id == context.episodeId }
+                            val fresh = group.streams.mapNotNull { raw ->
+                                val source = if (raw.isUsenet && raw.infoHash != null) raw.copy(infoHash = null) else raw
+                                if (source in existing || source.isMediaServer) return@mapNotNull null
+                                if (source.archive != null) return@mapNotNull source
+                                val token = java.util.UUID.randomUUID().toString()
+                                context.bindSource(source, token, installation, recovery.detail, selected, null, freshBindings)
+                                source.copy(nativePlaybackToken = token, sourceInstallation = installation)
+                                    .withIndexedTorrentEvidence(source)
+                            }
+                            group.copy(pinOrigin = origin, addonSlot = if (addon == null) Int.MAX_VALUE
+                                else recovery.order.getValue(group.base), streams = fresh)
+                        }
+                        group to answer.second
+                    }
+                }
+            } ?: return null
+            task.ensureActive()
+            synchronized(this) {
+                if (!current() || unchanged?.invoke() == false || recovery.targets[notice] !== target) return@synchronized null
+                val (group, bytes) = prepared
+                val groups = recoveredGroups(context.latestGroups, group, recovery.order)
+                context.bindings.putAll(freshBindings)
+                if (target is SourceRecovery.Target.Addon) {
+                    if (group != null) installations[target.leg.addon.id] = target.installation
+                    context.linkedServers?.addonsUnavailable = false
+                }
+                context.latestGroups = groups
+                recovery.remainingBytes -= bytes
+                recovery.targets.remove(notice)
+                SourceRetryResult(context.groups, group?.streams?.size ?: 0)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } finally {
+            synchronized(this) { recovery.busy = false }
+        }
+    }
+
+    private suspend fun SourceContext.retryAddon(
+        target: SourceRecovery.Target.Addon, recovery: SourceRecovery, mounted: () -> Boolean,
+    ): Pair<List<StreamGroup>, Long>? {
+        val slot = "source-retry-$sourcePublicationId"
+        val leg = target.leg
+        val addon = leg.addon
+        var ticket: java.util.UUID? = null
+        var result: Pair<List<StreamGroup>, Long>? = null
+        try {
+            session.loadProviders(slot, read.owner, listOf(leg), admits = mounted) { update, receipt ->
+                ticket = receipt
+                session.publishIfLatestReceipt(slot, read.owner, update.pages, receipt) {
+                    if (!mounted()) return@publishIfLatestReceipt Unit
+                    val page = update.pages.singleOrNull() ?: return@publishIfLatestReceipt Unit
+                    val reply = page.groups.singleOrNull() ?: return@publishIfLatestReceipt Unit
+                    val bytes = reply.contentBytes ?: return@publishIfLatestReceipt Unit
+                    if (page.request != leg.request || page.sourceUrls[addon.id] != addon.transportUrl ||
+                        reply.addonId != addon.id || reply.status != "ready" || bytes > recovery.remainingBytes)
+                        return@publishIfLatestReceipt Unit
+                    val entry = VortxResourceProjection.entry(reply, leg.request, listOf(addon))
+                    val parsed = EngineState.parseStreamGroupArray(JSONArray().put(entry), leg.request.id)
+                    result = livePolicy(read).generalStreams(parsed) to bytes
+                }
+            }
+        } finally {
+            ticket?.let { session.retireResourceSlot(slot, it) }
+        }
+        return result
+    }
+
     /** Status never uses an address, filename, server label or error body. No resource work on Main. */
     internal fun serverProgress(publicationId: String?): ServerProgress? {
         val context = synchronized(this) { foregroundSources?.takeIf { it.sourcePublicationId == publicationId } }
@@ -4264,6 +4448,7 @@ internal class NativeCatalogRepository(
         // A play uses only the bound identity and a live resume query. Downloads also
         // need a fresh snapshot for the current parental and file admission checks.
         val read = if (download) session.read() else session.withSourceOwner(context.read.owner) { context.read }
+        check(!download || context.station?.onDemand != true) { "Offline title identity unavailable" }
         val binding = synchronized(this) {
             val selected = context.bindings[source.nativePlaybackToken]
             val label = context.movieLabel
@@ -4311,7 +4496,11 @@ internal class NativeCatalogRepository(
             LiveProgrammeAccess(binding.context.videoId, playable.url, playable.headers.toMap(), publication.schedule,
                 policy, publication.recordable)
         } else null
-        playable.copy(playbackContext = binding.context, liveProgramme = access)
+        // A null context takes the existing no-history route on phone and TV. Keep the
+        // installation and owner checks even when the player has no library identity.
+        if (context.station?.onDemand == true) playable.copy(playbackContext = null, startPositionMs = 0L,
+            providerAdmission = { playable.providerIsCurrent() && context.stationCurrent() })
+        else playable.copy(playbackContext = binding.context, liveProgramme = access)
     }
     private suspend fun resolveOwned(session: VortxNativeSession, read: VortxNativeRead, source: StreamSource,
         episode: Episode?, binding: SourceBinding? = null, context: SourceContext? = null,
@@ -4402,6 +4591,7 @@ internal class NativeCatalogRepository(
         try {
             currentCoroutineContext().ensureActive()
             check(playable.providerIsCurrent()) { "Provider changed" }
+            if (context?.station?.onDemand == true) check(!source.liveEvidence && !playable.isLive) { "Title unavailable" }
             if (context?.station == null && (source.liveEvidence || playable.isLive)) {
                 check(!livePolicy(read).protected) { "Station unavailable" }
             }
@@ -4427,7 +4617,7 @@ internal class NativeCatalogRepository(
                     requireCurrent()
                     editionResume.forgetReceipt()
                 }
-                if (binding == null) playable else {
+                if (binding == null || context?.station?.onDemand == true) playable else {
                     playable.copy(startPositionMs = session.playbackResumeMs(read.owner, binding.context.videoId))
                 }
             }

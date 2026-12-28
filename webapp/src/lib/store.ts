@@ -195,6 +195,34 @@ export function installedUrls(purpose?: "search"): string[] {
   return urls.includes(CINEMETA_URL) ? urls : [CINEMETA_URL, ...urls];
 }
 
+/** A shared installation grants access to its catalogue, never to its owner's watch flags.
+ *  For native secondary viewers require a distinct live installation and an own-account binding. */
+export function ownsCatalogueWatch(transport: string): boolean {
+  try {
+    const view = nativeProjection;
+    const selected = sourcePreferenceProfile(sessionOwner().session?.account.id);
+    if (!selected || nativeProjection !== view) return false;
+    if (!view) {
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]");
+      return selected.owner && Array.isArray(saved) && saved.some(url =>
+        typeof url === "string" && url.trim().replace(/^stremio:\/\//i, "https://") === transport);
+    }
+    const profile = nativeProfile();
+    const entries = view.addonsByProfile[selected.id];
+    const identity = nativeAddonIdentity(transport);
+    if (!profile || profile.id !== selected.id || !view.ownerProfileId || !Array.isArray(view.ownerAddons) ||
+        entries.filter(row => row.live && row.identity === identity && row.addon?.transportUrl === transport).length !== 1 ||
+        !view.addonOrderByProfile[selected.id].includes(identity)) return false;
+    if (profile.main) return selected.owner && profile.id === view.ownerProfileId &&
+      view.ownerAddons.some(row => row.live && row.identity === identity && row.addon?.transportUrl === transport);
+    const account = JSON.parse(profile.binding)?.account;
+    return !selected.owner && profile.id !== view.ownerProfileId && account?.kind === "own" &&
+      typeof account.value === "string" && !!account.value.trim() && entries !== view.ownerAddons &&
+      !view.ownerAddons.some(row => row.identity === identity) &&
+      !Object.entries(view.addonsByProfile).some(([id, list]) => id !== selected.id && list.some(row => row.identity === identity));
+  } catch { return false; }
+}
+
 /** The default catalogue is pinned for ordinary navigation, even when the profile has
  *  disabled it. Optional requests must still honour that explicit choice. */
 export function allowsFocusMetadata(): boolean {

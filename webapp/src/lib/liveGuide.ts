@@ -324,7 +324,7 @@ export function channelsFrom(groups: GuideGroup[], existing: readonly LiveGuideC
   }
   for (const group of groups) {
     for (const item of group.items) {
-      if (typeof item.type !== "string" || typeof item.id !== "string") continue;
+      if (typeof item.type !== "string" || !isLiveType(item.type) || typeof item.id !== "string") continue;
       const key = JSON.stringify([group.addonBase, item.type, item.id]);
       const eventChannel = hasEventTag(item, group.category);
       const denyCapture = recordingDenied(item);
@@ -1065,6 +1065,36 @@ export class LivePrefs {
 
   isFavourite(key: string): boolean {
     return this.favourites.includes(key);
+  }
+
+  /** A transfer can span several installations. Never evict a favourite or write
+   * over a selection made in another tab between preview and confirmation. */
+  favouriteTransfer() {
+    const profile = this.profileId, original = this.favourites;
+    const key = this.key(LIVE_FAVOURITES_KEY);
+    const stamp = JSON.stringify(original);
+    const current = () => {
+      try {
+        const raw = this.storage.getItem(key);
+        return (raw === stamp || (raw === null && !original.length)) && this.readAt === forgottenCount &&
+          profile === this.profileId && this.favourites === original && JSON.stringify(original) === stamp;
+      } catch { return false; }
+    };
+    return { current, append: (ids: string[], admitted: () => boolean): boolean => {
+      const next = [...original, ...ids];
+      if (!current() || !admitted() || next.length > LiveLibraryPolicy.FAVOURITE_LIMIT ||
+          new Set(next).size !== next.length || !ids.every(id => stationDigest.test(id))) return false;
+      if (!ids.length) return true;
+      try {
+        const raw = JSON.stringify(next);
+        this.storage.setItem(key, raw);
+        if (this.storage.getItem(key) !== raw || !admitted() || this.readAt !== forgottenCount ||
+            profile !== this.profileId || original !== this.favourites) return false;
+        this.favourites = next;
+        this.changed();
+        return true;
+      } catch { return false; }
+    } };
   }
 
   toggleFavourite(key: string, legacyKey?: string): void {

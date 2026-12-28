@@ -4560,6 +4560,16 @@ struct CoreStreamList: View {
                 }
             }
 
+            if let meta, !isLive, liveChannelPage == nil, presenter.request == nil, privateOffer == nil {
+                SourceProviderRetryControls(title: meta.libraryId, episode: episodeStreamId) {
+                    guard presenter.request == nil, privateOffer == nil,
+                          targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration) else { return false }
+                    cancelForReview(videoID: meta.videoId)
+                    return true
+                }
+                .modifier(DetailMoveCommandHandler(action: sourceMoveHandler(from: .lower, state: actionState)))
+            }
+
             if let best = earlyWatch?.stream ?? best {
                 // #16: why the recommended source was auto-picked - the rank decision the per-row tags don't show.
                 if showSourceExplanations, let reason = sourceList.sourceReasons?.recommendation(best) {
@@ -4748,6 +4758,7 @@ struct CoreStreamList: View {
         .onChange(of: showAllSources, initial: false) { _, _ in if !showAllSources { sourceWindow = SourceResultWindow() } }
         .onChange(of: sourceList.quickFilters, initial: false) { _, _ in sourceWindow = SourceResultWindow() }
         .onChange(of: sourceSort, initial: false) { _, mode in
+            if sourceList.nzbOrder != .original { sourceList.nzbOrder = .original }
             sourceList.setManualBest(mode == .best)
             sourceWindow = SourceResultWindow()
         }
@@ -5951,6 +5962,13 @@ struct CoreStreamList: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.sm) {
                 TVSourceSearchControls(selection: sourceList.quickFilters, change: sourceList.setQuickFilters, sort: $sourceSort)
+                if sourceSort == .addon, !isLive {
+                    NZBOrderControl(model: sourceList, filter: sourceFilter) {
+                        randomPlayIntent?.revoke()
+                        cloudSession.clear()
+                        sourceWindow = SourceResultWindow()
+                    }
+                }
                 if groups.count > 1 {
                     Button { randomPlayIntent?.revoke(); sourceFilter = nil } label: { Text("All (\(total))") }
                         .buttonStyle(ChipButtonStyle(selected: sourceFilter == nil))
@@ -6196,6 +6214,7 @@ struct CoreStreamList: View {
             VStack(alignment: .leading, spacing: 8) {
                 TVSourceRowBadgeLine(addon: addon, facts: facts, isTorrent: stream.isTorrent, pinned: pinned,
                                      lastPlayed: lastPlayed, release: release, compact: compactLabels)
+                if let bytes = stream.indexerEvidence?.bytes { NZBReleaseSize(bytes: bytes) }
                 if let reason {
                     Text(verbatim: reason)
                         .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textPrimary)

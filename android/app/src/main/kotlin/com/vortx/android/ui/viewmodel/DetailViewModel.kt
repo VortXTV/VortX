@@ -53,6 +53,10 @@ import com.vortx.android.engine.automaticSuccessor
 import com.vortx.android.ui.episodes.EpisodeAdvance
 import com.vortx.android.engine.SourceDecisions
 import com.vortx.android.engine.SourceListModel
+import com.vortx.android.engine.SourceFailure
+import com.vortx.android.engine.SourceLookupFailed
+import com.vortx.android.engine.keepSourceDecorations
+import com.vortx.android.ui.components.SourceRetryStage
 import com.vortx.android.engine.VortxRankingShadow
 import com.vortx.android.engine.PlayerSourceOrder
 import com.vortx.android.engine.StreamRanking
@@ -910,8 +914,12 @@ class DetailViewModel(
     private val torbox = TorBoxSearchSource(debridKeys)
     private val singularity = SourceIndexServeSource()
     private val communityJs = CommunityJsProviderSource(app)
+    // The ordinary title stores are keyed by media ID alone. A playlist-specific visit
+    // has no safe representation there, even when the same ID is already saved.
+    internal val titleActionsAllowed = liveStation?.onDemand != true
     private val sourceSticky = SeriesSourceSticky(app)
-    private val sourceModel = SourceListModel(viewModelScope, sourceSticky = sourceSticky, comparisonType = type)
+    private val sourceModel = SourceListModel(viewModelScope,
+        sourceSticky = sourceSticky.takeIf { titleActionsAllowed }, comparisonType = type)
     private val sourcePrefs = SourcePreferencesStore(app)
     private val sourcePins = SourcePinStore(app) {
         ProfileStore.sharedOrNull()?.takeIf { it.preparedPlaybackAccess != null }?.activeProfileId
@@ -933,7 +941,74 @@ class DetailViewModel(
     private var serverRetry: Job? = null
     private var waitingForServerRank: NativeCatalogRepository.ServerProgress? = null
 
+    private val _sourceRetries = MutableStateFlow<Map<SourceFailure, SourceRetryStage>>(emptyMap())
+    internal val sourceRetries = _sourceRetries.asStateFlow()
+    private var sourceRetry: Job? = null
+
+    internal fun cancelSourceRetry() {
+        sourceRetry?.cancel()
+        sourceRetry = null
+        if (_sourceRetries.value.values.any { it == SourceRetryStage.RUNNING }) {
+            _sourceRetries.value = _sourceRetries.value.mapValues { (_, stage) ->
+                if (stage == SourceRetryStage.RUNNING) SourceRetryStage.FAILED else stage
+            }
+        }
+    }
+
+    private fun showSourceFailures(publication: String?) {
+        _sourceRetries.value = if (choosingDownloadSource || liveStation != null || moviePartyActive?.invoke() == true)
+            emptyMap() else (repo as? NativeCatalogRepository)?.sourceFailures(publication).orEmpty()
+            .associateWith { SourceRetryStage.FAILED }
+    }
+
+    internal fun retrySource(notice: SourceFailure, online: () -> Boolean) {
+        val native = repo as? NativeCatalogRepository ?: return
+        val request = sourceRequestFence.currentToken() ?: return
+        val publication = sourcePublicationBridge.publicationId(request) ?: return
+        val viewer = PlaybackOwnerEpoch.capture() ?: return
+        val stage = _sourceRetries.value[notice] ?: return
+        if (stage == SourceRetryStage.RUNNING) return cancelSourceRetry()
+        if (stage == SourceRetryStage.RECOVERED || stage == SourceRetryStage.EMPTY) {
+            _sourceRetries.value -= notice
+            return
+        }
+        fun current() = request.targetId == _selectedEpisodeId.value && isRouteAdmissionCurrent() &&
+            sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) && PlaybackOwnerEpoch.isCurrent(viewer) &&
+            ProfileStore.sharedOrNull()?.let { !it.needsPicker && !it.activeIsKids && it.active?.id == request.profileId } == true
+        if (!current() || !online() || sourceRetry?.isActive == true || _playback.value is Playback.Resolving ||
+            _playback.value is Playback.Ready || moviePartyActive?.invoke() == true ||
+            notice !in native.sourceFailures(publication)) return
+        retireAutomaticSourcePick()
+        _sourceRetries.value += notice to SourceRetryStage.RUNNING
+        sourceRetry = viewModelScope.launch {
+            val result = try {
+                native.retrySource(publication, notice) { current() && online() }
+            } catch (cancelled: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                null
+            }
+            if (!current() || sourcePublicationBridge.publicationId(request) != publication) return@launch
+            if (result == null) {
+                _sourceRetries.value += notice to SourceRetryStage.RETRY_FAILED
+                return@launch
+            }
+            val previous = sourcePublicationBridge.currentGroups(request) ?: return@launch
+            val providers = result.groups.filterNot { it.streams.any(StreamSource::isMediaServer) }
+            val raw = sourcePublicationBridge.accept(request, publication, keepSourceDecorations(providers, previous))
+            sourceModel.setRawGroups(raw)
+            if (!sourcesReady) {
+                val ctx = lastCtx ?: return@launch
+                sourcesReady = true
+                _streams.value = UiState.Success(SourceListModel.displayGroups(raw + _serverProgress.value?.groups.orEmpty(), ctx))
+            }
+            if (_serverProgress.value != null) showServerProgress(native.serverProgress(publication))
+            _sourceRetries.value += notice to if (result.added > 0) SourceRetryStage.RECOVERED else SourceRetryStage.EMPTY
+        }
+    }
+
     private fun clearServerRequest() {
+        cancelSourceRetry()
+        _sourceRetries.value = emptyMap()
         serverRetry?.cancel()
         serverRetry = null
         waitingForServerRank = null
@@ -1036,7 +1111,7 @@ class DetailViewModel(
     internal val usenetWatchWait = playbackResolveFence.usenetWait
     private var profileReloadJob: Job? = null
     private val watchlistStore = WatchlistStore.shared(app)
-    val watchlisted: StateFlow<Boolean> = watchlistStore.items
+    val watchlisted: StateFlow<Boolean> = if (!titleActionsAllowed) MutableStateFlow(false) else watchlistStore.items
         .map { items -> items.any { it.id == id && it.type == type } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, watchlistStore.isWatchlisted(id, type))
 
@@ -1532,7 +1607,7 @@ class DetailViewModel(
         sourceRequestFence.currentToken(), (_streams.value as? UiState.Success)?.data.orEmpty())
 
     internal fun animeReleaseAccess(shown: UiState<List<StreamGroup>>, selected: String?): AnimeReleaseAccess? {
-        if (shown !is UiState.Success || shown.data.isEmpty()) return null
+        if (!titleActionsAllowed || shown !is UiState.Success || shown.data.isEmpty()) return null
         val epoch = seriesOwner ?: return null
         val lifetime = viewModelScope.coroutineContext[Job] ?: return null
         val request = sourceRequestFence.currentToken() ?: return null
@@ -1728,7 +1803,7 @@ class DetailViewModel(
     /// to run on every tick; it only replaces [_meta] once the initial load (below) has already
     /// succeeded, so it can never race ahead of or clobber the first load.
     init {
-        if (liveStation == null && repo is NativeCatalogRepository) repo.onLiveProtectionChanged(viewModelScope) {
+        if ((liveStation == null || liveStation.onDemand) && repo is NativeCatalogRepository) repo.onLiveProtectionChanged(viewModelScope) {
             val detail = (_meta.value as? UiState.Success)?.data ?: return@onLiveProtectionChanged
             val policy = repo.livePolicy(repo.continueWatchingOwner())
             if (policy.allowsGeneral(detail)) {
@@ -2008,7 +2083,7 @@ class DetailViewModel(
 
     private fun publishMeta(detail: MetaDetail): MetaDetail {
         _meta.value = UiState.Success(detail)
-        if (detail.type == MediaType.SERIES && !choosingDownloadSource)
+        if (titleActionsAllowed && detail.type == MediaType.SERIES && !choosingDownloadSource)
             refreshOfflineSeasonBoundary(detail.id, PlaybackOwnerEpoch.capture())
         return detail
     }
@@ -2462,7 +2537,7 @@ class DetailViewModel(
         val wantedAddon = when {
             forceRefresh || episodeId == null || type != MediaType.SERIES -> null
             advanceHint != null -> bingePreference()?.addon
-            pendingAutoPick -> sourceSticky.preference(id)?.addon
+            pendingAutoPick && titleActionsAllowed -> sourceSticky.preference(id)?.addon
             else -> switchAddon
         }
         fun startContributors() {
@@ -2485,7 +2560,7 @@ class DetailViewModel(
         } else startContributors()
         // Repository-owned source contexts carry the pool lane. The legacy frontend fetch stays dormant.
         singularity.reset(request.generation)
-        sourcePins.ensureLoaded()
+        if (titleActionsAllowed) sourcePins.ensureLoaded()
         val ctx = buildContext(episodeId, contentId, request, advanceHint)
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
         lastCtx = ctx
@@ -2495,6 +2570,11 @@ class DetailViewModel(
 
         try {
             fun currentSelection() = when {
+                liveStation?.onDemand == true -> isRouteAdmissionCurrent() && when (type) {
+                    MediaType.MOVIE -> episodeId == null
+                    MediaType.SERIES -> ep != null && detail?.videos?.singleOrNull { it.id == episodeId } == ep
+                    else -> false
+                }
                 liveStation != null -> episodeId == null && isRouteAdmissionCurrent()
                 choosingDownloadSource -> isRouteAdmissionCurrent()
                 detail?.hasEpisodeChoices == true -> isRouteAdmissionCurrent() &&
@@ -2505,7 +2585,9 @@ class DetailViewModel(
             val advanceInstallation = advance?.takeIf { it.target == episodeId && it.current() }
                 ?.proof?.source?.sourceInstallation
             val updates = openingUpdates ?: if (liveStation != null) {
-                checkNotNull(repo as? NativeCatalogRepository).liveStationStreams(type, metaId, liveStation)
+                val native = checkNotNull(repo as? NativeCatalogRepository)
+                if (liveStation.onDemand) native.liveStationStreams(type, metaId, liveStation, ep)
+                else native.liveStationStreams(type, metaId, liveStation)
             } else if (detail?.hasEpisodeChoices == true) {
                 val selected = checkNotNull(detail.supplementalEpisodes.singleOrNull { it.id == episodeId })
                 checkNotNull(repo as? NativeCatalogRepository).manualEpisodeStreams(detail, selected)
@@ -2542,6 +2624,7 @@ class DetailViewModel(
                         }
                     }
                     val progress = (repo as? NativeCatalogRepository)?.serverProgress(update.sourcePublicationId)
+                    if (update.terminal) showSourceFailures(update.sourcePublicationId)
                     if (awaitingMovieChoice && !update.manualMovieRowsOnly) {
                         awaitingMovieChoice = false
                         startContributors()
@@ -2634,7 +2717,7 @@ class DetailViewModel(
                         val hint = pendingAdvanceHint
                         pendingAdvanceHint = null
                         val episodeBudget = automaticEpisodeBudget?.takeIf { it.first === request }?.second
-                        val sticky = if (hint != null) bingePreference() else sourceSticky.preference(id)
+                        val sticky = if (hint != null || !titleActionsAllowed) bingePreference() else sourceSticky.preference(id)
                         val unhealthy: (String) -> Boolean = { addon -> ProviderHealth.penaltyActive(addon) }
                         var rankedGroups: List<StreamGroup> = emptyList()
                         val pick = if (hint != null || episodeBudget != null) {
@@ -2704,6 +2787,10 @@ class DetailViewModel(
                     pendingAutoPick = false
                     pendingAdvanceHint = null
                     clearServerRequest()
+                    if (error is SourceLookupFailed) {
+                        sourcePublicationBridge.accept(request, error.publication, emptyList())
+                        showSourceFailures(error.publication)
+                    }
                     if (detail?.hasEpisodeChoices == true) sourcesReady = false
                     _streams.value = UiState.Error(if (error is CancellationException) "Episode selection expired"
                         else error.message ?: "Something went wrong loading your add-ons.")
@@ -2747,6 +2834,7 @@ class DetailViewModel(
         )
 
     private fun bingePreference(): SeriesSourceSticky.Preference? {
+        if (!titleActionsAllowed) return null
         if (type != MediaType.SERIES) return null
         val anchor = bingeAnchor
         return if (anchor != null && anchor.token.profile == sourceSticky.currentProfileId()) anchor.choice
@@ -2801,6 +2889,7 @@ class DetailViewModel(
     }
 
     fun confirmPresentedSource(video: Playable, progressOwner: String) {
+        if (!titleActionsAllowed) return
         val presentation = sourcePresentation ?: return
         if (!presentation.confirms(video, progressOwner)) return
         sourceObservations.started(presentation.source)
@@ -2996,7 +3085,9 @@ class DetailViewModel(
                 DebridKeys.credentialRevision.value == cacheDisplayRevision
             ) {
                 if (decorated !== raw) {
-                    sourceModel.setRawGroups(sourcePublicationBridge.recordDecoration(request, decorated))
+                    val latest = sourcePublicationBridge.currentGroups(request) ?: return@launch
+                    val rows = if (latest === raw) decorated else keepSourceDecorations(latest, decorated)
+                    sourceModel.setRawGroups(sourcePublicationBridge.recordDecoration(request, rows))
                 }
                 torbox.retireWaitingEvidence(contentId, request.generation, credentialRevision, torrentServices.keys)
                 // Consume this already-completed round only. The result never gates a source or a retry.
@@ -3059,11 +3150,12 @@ class DetailViewModel(
 
     /// The effective per-title (else provider) source pin, so a re-rank of the merged list floats a pinned
     /// source to the top exactly as the engine repo's first rank does.
-    private fun currentPin(): ResolvedPin? = sourcePins.effectivePin(SourcePinContext(id, type == MediaType.SERIES))
+    private fun currentPin(): ResolvedPin? = if (!titleActionsAllowed) null else sourcePins.effectivePin(SourcePinContext(id, type == MediaType.SERIES))
 
     private fun pinContext(): SourcePinContext = SourcePinContext(id, type == MediaType.SERIES)
 
     private fun readPinUi(): PinUi {
+        if (!titleActionsAllowed) return PinUi()
         val ctx = pinContext()
         return PinUi(
             resolved = sourcePins.effectivePin(ctx),
@@ -3076,6 +3168,7 @@ class DetailViewModel(
     /// the source row's long-press menu. A pin is a strong preference (it tops the list + the auto-pick),
     /// never a hard lock; the player failover still hops off it if dead. Mirrors Apple's `pinMenu` actions.
     fun pinSource(source: StreamSource, scope: SourcePinScope) {
+        if (!titleActionsAllowed) return
         val request = sourceRequestFence.currentToken() ?: return
         if (!isRouteAdmissionCurrent() || !sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
         val group = visiblePlayerGroups().singleOrNull { group -> group.streams.any { it === source } } ?: return
@@ -3085,6 +3178,7 @@ class DetailViewModel(
 
     /// Remove the entry / global pin. Mirrors Apple's Unpin menu actions.
     fun unpinSource(scope: SourcePinScope) {
+        if (!titleActionsAllowed) return
         val request = sourceRequestFence.currentToken() ?: return
         if (!isRouteAdmissionCurrent() || !sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
         sourcePins.unpin(scope, pinContext())
@@ -3136,6 +3230,7 @@ class DetailViewModel(
             return
         }
         val token = sourceRequestFence.begin(sourceSticky.currentProfileId(), _selectedEpisodeId.value)
+        cancelSourceRetry()
         sourcePublicationBridge.transferRankingRequest(previousRequest, token)
         sourceLoadJob?.cancel()
         _sourceAudioLanguageHint.value = normalized
@@ -3392,7 +3487,7 @@ class DetailViewModel(
             failedHandlesByTarget.remove(_selectedEpisodeId.value ?: id)
             sameSourceReresolved = false
         }
-        val stickyWrite = if (type == MediaType.SERIES) sourceSticky.capture(id) else null
+        val stickyWrite = if (titleActionsAllowed && type == MediaType.SERIES) sourceSticky.capture(id) else null
         if (lastPlayedSource != null && handleOf(lastPlayedSource!!) != handleOf(source)) {
             sameSourceReresolved = false   // a different mount gets its own one re-resolve
         }
@@ -3405,7 +3500,7 @@ class DetailViewModel(
         // resolve() only knows the opaque source, not the title identity). Null for an id we can't map, in
         // which case playback simply doesn't scrobble.
         val ref = if (manualEpisode == null) currentMediaRef() else null
-        val skipIdentity = (_meta.value as? UiState.Success)?.data?.skipIdentity(metaId, type, request.targetId, episode)
+        val skipIdentity = if (!titleActionsAllowed) null else (_meta.value as? UiState.Success)?.data?.skipIdentity(metaId, type, request.targetId, episode)
         val advisories = (_meta.value as? UiState.Success)?.data?.contentAdvisories
         val trackFacts = (_meta.value as? UiState.Success)?.data?.takeIf { it.id == metaId && it.type == type }?.trackFacts
         playbackResolveJob?.cancel()
@@ -3491,7 +3586,7 @@ class DetailViewModel(
                             skipIdentity = skipIdentity,
                             contentAdvisories = advisories,
                             trackFacts = trackFacts,
-                            watchPartyVideoId = episode?.id ?: id,
+                            watchPartyVideoId = (episode?.id ?: id).takeIf { titleActionsAllowed },
                             expectedDurationMs = expectedRuntimeMs(),
                             posterUrl = nowPlayingPoster(episode),
                             isLive = isLivePlayback(),
@@ -3537,7 +3632,7 @@ class DetailViewModel(
             automaticChoice(_selectedEpisodeId.value ?: id)?.takeIf { it.accepts(source) }
                 ?: return Result.failure(IllegalStateException("Choose a source to continue."))
         } else null
-        val stickyWrite = if (type == MediaType.SERIES) sourceSticky.capture(id) else null
+        val stickyWrite = if (titleActionsAllowed && type == MediaType.SERIES) sourceSticky.capture(id) else null
         val manualDetail = (_meta.value as? UiState.Success)?.data?.takeIf { it.hasEpisodeChoices }
         val episode = manualDetail?.let {
             it.supplementalEpisodes.singleOrNull { row -> row.id == request.targetId }
@@ -3548,7 +3643,7 @@ class DetailViewModel(
             manualDetail.supplementalEpisodes.any { it == episode }))
         val actionOwner = debridKeys.ownerToken()
         val ref = if (manualDetail == null) currentMediaRef() else null
-        val skipIdentity = (_meta.value as? UiState.Success)?.data?.skipIdentity(metaId, type, request.targetId, episode)
+        val skipIdentity = if (!titleActionsAllowed) null else (_meta.value as? UiState.Success)?.data?.skipIdentity(metaId, type, request.targetId, episode)
         val advisories = (_meta.value as? UiState.Success)?.data?.contentAdvisories
         val trackFacts = (_meta.value as? UiState.Success)?.data?.takeIf { it.id == metaId && it.type == type }?.trackFacts
         val playAdmission = providerPlayAdmission(!automatic && switchIsCurrent != null, actionOwner) {
@@ -3578,7 +3673,7 @@ class DetailViewModel(
                     skipIdentity = skipIdentity,
                     contentAdvisories = advisories,
                     trackFacts = trackFacts,
-                    watchPartyVideoId = episode?.id ?: id,
+                    watchPartyVideoId = (episode?.id ?: id).takeIf { titleActionsAllowed },
                     expectedDurationMs = expectedRuntimeMs(),
                     posterUrl = nowPlayingPoster(episode),
                     isLive = isLivePlayback(),
@@ -3791,7 +3886,7 @@ class DetailViewModel(
                 )
             }
             val year = detail.releaseInfo?.take(4)?.toIntOrNull()
-            val mediaRef = buildMediaRef(type = type, metaId = id, episode = target, title = detail.name, year = year)
+            val mediaRef = if (!titleActionsAllowed) null else buildMediaRef(type = type, metaId = id, episode = target, title = detail.name, year = year)
             val resolution = result.mapOwnedPlayable { resolved ->
                 if (resolved.url.isBlank() || (instantOnly && resolved.isTorrent) || selection?.proof?.permits(resolved) == false)
                     throw IllegalStateException()
@@ -3801,10 +3896,10 @@ class DetailViewModel(
                         inheritedAudioIntent = selection?.inheritedAudioIntent,
                         startPositionMs = 0L,
                         mediaRef = mediaRef,
-                        skipIdentity = detail.skipIdentity(metaId, type, target.id, target),
+                        skipIdentity = if (!titleActionsAllowed) null else detail.skipIdentity(metaId, type, target.id, target),
                         contentAdvisories = detail.contentAdvisories,
                         trackFacts = detail.trackFacts,
-                        watchPartyVideoId = target.id,
+                        watchPartyVideoId = target.id.takeIf { titleActionsAllowed },
                         expectedDurationMs = expectedRuntimeMs(),
                         posterUrl = nowPlayingPoster(target),
                         isLive = isLivePlayback(),
@@ -3831,7 +3926,8 @@ class DetailViewModel(
                     commitRejected = ::restorePreviousTargetIfCurrent,
                     commitPublished = {
                         acceptedMount = mounted(source, incoming)
-                        stageSourcePresentation(source, incoming, sourceSticky.capture(id), explicit = false, continuation = true)
+                        stageSourcePresentation(source, incoming, if (titleActionsAllowed) sourceSticky.capture(id) else null,
+                            explicit = false, continuation = true)
                     },
                 )
             }
@@ -3900,7 +3996,8 @@ class DetailViewModel(
             onPublished = {
                 installedRequest?.let { followPreparedSources(it, prepared) }
                 acceptedMount = mounted(prepared.source, incoming)
-                stageSourcePresentation(prepared.source, incoming, sourceSticky.capture(id), explicit = false, continuation = true)
+                stageSourcePresentation(prepared.source, incoming, if (titleActionsAllowed) sourceSticky.capture(id) else null,
+                    explicit = false, continuation = true)
             },
             install = {
                 // adopt() has succeeded. Read the preparation's current scalar-filtered publication here:
@@ -4007,6 +4104,7 @@ class DetailViewModel(
     ///
     /// An indexed peer fallback requires a separate confirmation before starting the embedded server.
     fun download(source: StreamSource) {
+        if (!titleActionsAllowed) return
         dismissServerDownload()
         val peerChoice = peerRequest
         if (ServerDownloads.requiresConsent(source)) {
@@ -4163,7 +4261,7 @@ class DetailViewModel(
             context = app,
             youTubeId = ytId,
             title = detail.name,
-            imdbId = id.takeIf { it.startsWith("tt") },
+            imdbId = id.takeIf { titleActionsAllowed && it.startsWith("tt") },
             year = detail.releaseInfo?.take(4),
             mediaType = if (type == MediaType.SERIES) "series" else "movie",
         )
@@ -4267,11 +4365,11 @@ class DetailViewModel(
         val resumeMs = if (fromStart) 0L else requestedStart?.coerceAtLeast(0L) ?: resumeOffsetMs()
         val ref = currentMediaRef()
         val episode = currentModelEpisode()
-        val skipIdentity = (_meta.value as? UiState.Success)?.data?.skipIdentity(metaId, type, request.targetId, episode)
+        val skipIdentity = if (!titleActionsAllowed) null else (_meta.value as? UiState.Success)?.data?.skipIdentity(metaId, type, request.targetId, episode)
         val advisories = (_meta.value as? UiState.Success)?.data?.contentAdvisories
         val trackFacts = (_meta.value as? UiState.Success)?.data?.takeIf { it.id == metaId && it.type == type }?.trackFacts
         val actionOwner = debridKeys.ownerToken()
-        val classWrite = if (type == MediaType.SERIES) sourceSticky.capture(id) else null
+        val classWrite = if (titleActionsAllowed && type == MediaType.SERIES) sourceSticky.capture(id) else null
         playbackResolveJob?.cancel()
         val resolveLease = playbackResolveFence.begin(request, admission)
         if (userPlay && best.isUsenet) playbackResolveFence.allowStop(resolveLease)
@@ -4309,7 +4407,7 @@ class DetailViewModel(
                             skipIdentity = skipIdentity,
                             contentAdvisories = advisories,
                             trackFacts = trackFacts,
-                            watchPartyVideoId = episode?.id ?: id,
+                            watchPartyVideoId = (episode?.id ?: id).takeIf { titleActionsAllowed },
                             expectedDurationMs = expectedRuntimeMs(),
                             posterUrl = nowPlayingPoster(episode),
                             isLive = isLivePlayback(),
@@ -4356,7 +4454,7 @@ class DetailViewModel(
             groups,
             continuity = null,
             pin = currentPin(),
-            sticky = if (type == MediaType.SERIES) sourceSticky.preference(id) else null,
+            sticky = if (titleActionsAllowed && type == MediaType.SERIES) sourceSticky.preference(id) else null,
             providerPenalty = { addon -> ProviderHealth.penaltyActive(addon) },
         )
         val candidates = ranked.mapNotNull { debridCandidateFor(it, evidence.torrentServices) }
@@ -4401,7 +4499,7 @@ class DetailViewModel(
         viewer: com.vortx.android.sources.TrackViewer, generation: Long?, shown: UiState<List<StreamGroup>>,
     ): Boolean {
         val request = sourceRequestFence.currentToken() ?: return false
-        return seriesOwner === viewer.epoch && PlaybackOwnerEpoch.isCurrent(viewer.epoch) &&
+        return titleActionsAllowed && seriesOwner === viewer.epoch && PlaybackOwnerEpoch.isCurrent(viewer.epoch) &&
             request.generation == generation && sourceRequestFence.accepts(request, viewer.profileId) &&
             request.targetId == _selectedEpisodeId.value && shown === _streams.value &&
             isRouteAdmissionCurrent() && viewModelScope.coroutineContext[Job]?.isActive == true
@@ -4597,6 +4695,7 @@ class DetailViewModel(
     /// the meta id, plus the chosen episode's season/number for a series. Null before meta loads or for an
     /// unmappable id. See [buildMediaRef].
     private fun currentMediaRef(): MediaRef? {
+        if (!titleActionsAllowed) return null
         val detail = (_meta.value as? UiState.Success)?.data ?: return null
         val episode = detail.videos.firstOrNull { it.id == _selectedEpisodeId.value }
         val year = detail.releaseInfo?.take(4)?.toIntOrNull()
@@ -4643,7 +4742,7 @@ class DetailViewModel(
                     currentGroups,
                     continuity = lastCtx?.continuity,
                     pin = currentPin(),
-                    sticky = if (type == MediaType.SERIES) sourceSticky.preference(id) else null,
+                    sticky = if (titleActionsAllowed && type == MediaType.SERIES) sourceSticky.preference(id) else null,
                     providerPenalty = { addon -> ProviderHealth.penaltyActive(addon) },
                     prefs = lastCtx?.prefs ?: StreamRanking.reading(),
                 )
@@ -4790,6 +4889,7 @@ class DetailViewModel(
 
     /** Saves where the last stream stopped. The player's close calls this too, so it never judges the release. */
     fun recordLastStreamProgress(point: PlayerProgressSnapshot?, force: Boolean = false) {
+        if (!titleActionsAllowed) return
         if (point == null || seriesOwner == null || !PlaybackOwnerEpoch.isCurrent(seriesOwner)) return
         lastStreamStore.saveProgress(id, point.owner, point.positionMs, force)
     }
@@ -4975,7 +5075,8 @@ class DetailViewModel(
 
     /** Resolve one isolated native preparation. Unsupported repositories stay on the bounded cold path. */
     suspend fun warmNextEpisode(episodeId: String): Boolean {
-        if (type != MediaType.SERIES) return false
+        // Preparation searches the general registry. A playlist-specific visit stays on the scoped foreground path.
+        if (type != MediaType.SERIES || liveStation != null) return false
         currentCoroutineContext().ensureActive()
         if (hasPreparedNextEpisode(episodeId)) return true
         val detail = (_meta.value as? UiState.Success)?.data ?: return false
@@ -5219,7 +5320,7 @@ class DetailViewModel(
             (_streams.value as? UiState.Success)?.data ?: return PlayerSourceMenu.Empty)
         val prefs = lastCtx?.prefs
         fun menu(ranked: List<StreamSource>) = PlayerSourceMenu(ranked, groups, prefs ?: StreamRanking.reading(), limit, sourceObservations)
-        val sticky = if (type == MediaType.SERIES) sourceSticky.preference(id) else null
+        val sticky = if (titleActionsAllowed && type == MediaType.SERIES) sourceSticky.preference(id) else null
         val pin = currentPin()
         if (prepareNext && request != null && prefs != null) {
             val input = PlayerSourceOrder.Input(request.generation, limit, prefs, pin, sticky, ProviderHealth.activeAddons())
@@ -5307,7 +5408,7 @@ class DetailViewModel(
 
     // Use the effective series ID carried by PlaybackContext, including a recovered metadata ID.
     internal fun canReviewSeriesSubtitles(shown: MetaDetail): Boolean =
-        shown.type == MediaType.SERIES && shown.id == metaId && !shown.hasEpisodeChoices &&
+        titleActionsAllowed && shown.type == MediaType.SERIES && shown.id == metaId && !shown.hasEpisodeChoices &&
             seriesViewer != null && seriesAccess() === seriesViewer && isRouteAdmissionCurrent() &&
             (_meta.value as? UiState.Success)?.data === shown &&
             playback.value !is Playback.Resolving && playback.value !is Playback.Ready
@@ -5323,6 +5424,7 @@ class DetailViewModel(
     }
 
     internal suspend fun inspectTvSeries(shown: MetaDetail, through: Episode? = null): TvSeriesPlan? {
+        if (!titleActionsAllowed) return null
         val native = repo as? NativeCatalogRepository ?: return null
         val roster = ProfileStore.sharedOrNull()?.pickerRoster?.value ?: return null
         if (seriesViewer == null || seriesAccess() !== seriesViewer || !isRouteAdmissionCurrent() ||
@@ -5337,6 +5439,7 @@ class DetailViewModel(
         plan: TvSeriesPlan,
         prefixCurrent: (() -> Boolean)? = null,
     ): TvSeriesPlan? {
+        if (!titleActionsAllowed) return null
         // A scoped confirmation can never be exchanged for an ordinary whole-series action.
         fun authorized() = if (plan.prefix != null) prefixCurrent?.invoke() == true else prefixCurrent == null
         if (!authorized()) return null
@@ -5412,6 +5515,7 @@ class DetailViewModel(
 
     /** Watchlist remains separate from engine library; capture authority before enqueueing work. */
     fun toggleWatchlist() {
+        if (!titleActionsAllowed) return
         val current = (_meta.value as? UiState.Success)?.data ?: return
         val intent = try {
             watchlistStore.captureToggle(MetaItem(id = current.id, type = current.type, name = current.name, poster = current.poster))
@@ -5433,6 +5537,7 @@ class DetailViewModel(
         current: MetaDetail,
         action: suspend (DetailMutationFence.Lease) -> Result<MetaDetail>,
     ) {
+        if (!titleActionsAllowed) return
         val lease = detailMutationFence.begin(current, sourceSticky.currentProfileId())
         viewModelScope.launch {
             val result = detailMutationMutex.withLock {

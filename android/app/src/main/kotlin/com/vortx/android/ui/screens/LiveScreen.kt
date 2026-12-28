@@ -1,6 +1,8 @@
 package com.vortx.android.ui.screens
 
 import com.vortx.android.ui.components.LiveMultiview
+import com.vortx.android.ui.components.LiveOnDemandBrowser
+import com.vortx.android.ui.components.LiveTransferPanel
 import com.vortx.android.ui.components.LiveBackupEditor
 import com.vortx.android.ui.components.LiveRecordLibraryButton
 import com.vortx.android.ui.components.LiveHistoryButton
@@ -132,6 +134,8 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                 var locking by remember(board) { mutableStateOf(false) }
                 var editing by remember(board) { mutableStateOf(false) }
                 val backupAccess = rememberLiveBackupAccess(publisher)
+                var onDemand by remember(board, backupAccess) { mutableStateOf(false) }
+                var transfer by remember(board, backupAccess) { mutableStateOf(false) }
                 var multiview by remember(board, backupAccess) { mutableStateOf(false) }
                 var editingBackups by remember(board, backupAccess, openedFor.backupRevision) { mutableStateOf(false) }
                 // The tile, guide, Previous and reminders all lead to source selection.
@@ -142,7 +146,17 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                     CompositionLocalProvider(LocalLiveBoardCurrent provides current, LocalLiveStationBoard provides board,
                         LocalLiveRecordViewModel provides viewModel,
                         LocalFixtureViewer provides backupAccess?.let { FixtureViewer(publisher, it) }) {
-                        if (multiview && backupAccess != null) {
+                        if (onDemand && backupAccess != null) {
+                            LiveSettingsGate(publisher, false, modifier, current, { onDemand = false }) { allowed ->
+                                LiveOnDemandBrowser(viewModel, s, live, openedFor, publisher, backupAccess, allowed,
+                                    tv = false, modifier = modifier, open = onItem) { onDemand = false }
+                            }
+                        } else if (transfer && backupAccess != null) {
+                            LiveSettingsGate(publisher, false, modifier, current, { transfer = false }) { allowed ->
+                                LiveTransferPanel(viewModel, s, board, live, openedFor, publisher, { backupAccess() && allowed() },
+                                    tv = false, modifier = modifier) { transfer = false }
+                            }
+                        } else if (multiview && backupAccess != null) {
                             LiveMultiview(viewModel, s, board, publisher, backupAccess, tv = false) { multiview = false }
                         } else if (locking) {
                             LiveLockEditor(publisher, s.data, board, false, modifier) { locking = false }
@@ -175,6 +189,14 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                                     LiveContent(board, live, open, Modifier, onGuide = { input.cancel(); showGuide = true },
                                         onLocks = { input.cancel(); if (current()) locking = true },
                                         onOpenRecordings = input::cancel,
+                                        onDemand = backupAccess?.let { allowed -> {
+                                            input.cancel()
+                                            if (allowed() && current()) onDemand = true
+                                        } },
+                                        onTransfer = backupAccess?.let { allowed -> {
+                                            input.cancel()
+                                            if (allowed() && current()) transfer = true
+                                        } },
                                         onMultiview = backupAccess?.let { allowed -> {
                                             input.cancel()
                                             if (allowed() && current()) multiview = true
@@ -202,6 +224,8 @@ private fun LiveContent(
     modifier: Modifier,
     onGuide: () -> Unit,
     onOpenRecordings: () -> Unit,
+    onDemand: (() -> Unit)?,
+    onTransfer: (() -> Unit)?,
     onMultiview: (() -> Unit)?,
     onManage: () -> Unit,
     onLocks: () -> Unit,
@@ -243,6 +267,7 @@ private fun LiveContent(
                 horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
             ) {
                 if (board.channels.isNotEmpty()) Chip(stringResource(R.string.live_guide_title), false, onGuide)
+                if (onDemand != null) Chip(stringResource(R.string.live_vod_title), false, onDemand)
                 if (onMultiview != null && board.channels.isNotEmpty()) {
                     Chip(stringResource(R.string.live_wall_title), false, onMultiview)
                 }
@@ -250,6 +275,9 @@ private fun LiveContent(
                 if (board.lockSources.isNotEmpty()) Chip(stringResource(R.string.live_locks), false, onLocks)
                 if (onBackups != null && board.channels.isNotEmpty()) {
                     Chip(stringResource(R.string.live_backups), false, onBackups)
+                }
+                if (onTransfer != null && board.channels.isNotEmpty()) {
+                    Chip(stringResource(R.string.live_transfer_title), false, onTransfer)
                 }
                 LiveRecordLibraryButton(tv = false, beforeOpen = onOpenRecordings)
                 LiveHistoryButton(live, state, history, tv = false)
@@ -260,7 +288,7 @@ private fun LiveContent(
                 }
             }
         }
-        board.visibilityMessage()?.let { message ->
+        (board.visibilityMessage() ?: R.string.live_vod_no_live.takeIf { board.channels.isEmpty() })?.let { message ->
             item(key = "live-hidden") {
                 Text(stringResource(message), style = VortXTheme.type.body,
                     modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))

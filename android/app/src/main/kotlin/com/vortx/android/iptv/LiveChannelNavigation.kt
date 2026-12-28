@@ -47,7 +47,8 @@ internal class LiveChannelVisit(
 
     fun selectionFor(route: Long, target: MetaItem): LiveStationSelection? =
         station.takeIf { generation == route && target.type == item.type && target.id == item.id &&
-            (item.type == MediaType.TV || item.type == MediaType.CHANNEL || station.exclusive && item.liveEvidence) }
+            (if (station.onDemand) target.liveSource == item.liveSource && !target.liveEvidence
+             else item.type == MediaType.TV || item.type == MediaType.CHANNEL || station.exclusive && item.liveEvidence) }
 }
 
 /** A Live tap can narrow the enabled registry. It can never add a provider or outlive its board. */
@@ -55,9 +56,10 @@ class LiveStationSelection internal constructor(
     private val owner: ContinueWatchingOwner,
     internal val channel: LiveGuideChannel,
     exact: Boolean = false,
+    internal val onDemand: Boolean = false,
     private val onBoard: () -> Boolean,
 ) {
-    internal val exclusive = exact || !channel.legacyAllowed
+    internal val exclusive = onDemand || exact || !channel.legacyAllowed
     internal fun forBackup(access: () -> Boolean) =
         LiveStationSelection(owner, channel, exact = true) { access() && onBoard() }
 

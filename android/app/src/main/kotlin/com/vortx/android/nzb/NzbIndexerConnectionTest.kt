@@ -48,6 +48,7 @@ internal class NzbIndexerConnectionTest(
         val searchUrl = client.testSearchRequest(url, key)
         val start = clock()
         val requests = mutableListOf<NzbTestStep>()
+        var quota: NzbQuota? = null
         fun stale() = NzbIndexerTestReport(NzbIndexerTestOutcome.ProfileChanged, null, requests.toList())
         suspend fun send(step: NzbTestStep, target: URI): Answer? {
             if (!isCurrent()) return null
@@ -57,13 +58,14 @@ internal class NzbIndexerConnectionTest(
             requests += step
             val reply = transport.fetch(target, left.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
             currentCoroutineContext().ensureActive()
+            (reply as? NzbTestReply.Http)?.quota?.let { quota = it }
             return answer(reply, step)
         }
         val caps = send(NzbTestStep.CAPS, capsUrl) ?: return stale()
         val outcome = settled(caps) ?: decide((caps as? Answer.Capabilities)?.capabilities,
             send(NzbTestStep.SEARCH, searchUrl) ?: return stale())
         if (!isCurrent()) return stale()
-        val report = NzbIndexerTestReport(outcome, clock() - start, requests.toList())
+        val report = NzbIndexerTestReport(outcome, clock() - start, requests.toList(), quota)
         DiagnosticsLog.log(
             "usenet",
             "indexer test host=${url.host.lowercase()} result=${outcome.key}" +
@@ -214,7 +216,7 @@ internal enum class NzbTestFailure(val wire: String) {
 
 /** One request's result, reduced to what the test reads. */
 internal sealed interface NzbTestReply {
-    class Http(val code: Int, val body: ByteArray) : NzbTestReply
+    class Http(val code: Int, val body: ByteArray, val quota: NzbQuota? = null) : NzbTestReply
     data class Failed(val failure: NzbTestFailure) : NzbTestReply
 }
 
@@ -292,6 +294,7 @@ internal data class NzbIndexerTestReport(
     val outcome: NzbIndexerTestOutcome,
     val elapsedMs: Long?,
     val requests: List<NzbTestStep>,
+    val quota: NzbQuota? = null,
 )
 
 /** Tenths of a second, rounded half up in whole numbers so Apple prints exactly the same figure. */
@@ -329,7 +332,7 @@ internal object UrlConnectionNzbTestTransport : NzbTestTransport {
                         if (total > NzbIndexerClient.MAX_RESPONSE_BYTES) return@withContext NzbTestReply.Failed(NzbTestFailure.TOO_LARGE)
                         out.write(buffer, 0, count)
                     }
-                    NzbTestReply.Http(code, out.toByteArray())
+                    NzbTestReply.Http(code, out.toByteArray(), NzbQuota.read(code, header = connection::getHeaderField))
                 }
             }
         } catch (cancelled: CancellationException) {

@@ -8,7 +8,12 @@ extension Theme.Palette { static let hairline = Color.gray }
 
 struct CoreDescriptor {
     struct Manifest {
-        struct Catalog { let type: String; let id: String; var permitsHome = true }
+        struct Catalog {
+            let type: String
+            let id: String
+            var permitsHome = true
+            var onDemandAllowance = CoreMeta.LiveAllowance()
+        }
         let name: String
         let catalogs: [Catalog]
         var types: [String]?
@@ -17,6 +22,7 @@ struct CoreDescriptor {
             [CoreManifestResource].self, from: Data(#"["meta","stream"]"#.utf8))
     }
     var manifest: Manifest
+    var onDemandAllowance: CoreMeta.LiveAllowance?
     let transportUrl: String
     var providesMeta: Bool { (manifest.resources ?? []).contains { $0.name == "meta" } }
     var providesStreams: Bool { (manifest.resources ?? []).contains { $0.name == "stream" } }
@@ -60,6 +66,9 @@ extension CoreBridge {
     var installedSearchRevision: UUID { UUID() }
     func installedSearchChoice(for transport: String) -> SearchChoice? { nil }
     var liveBoardRows: [CoreBoardRow] { [] }
+    var liveOnDemandRows: [CoreBoardRow] { [] }
+    func rawAddonDescriptorsOrdered() -> [[String: Any]] { [] }
+    func loadBoardRowNextPage(_ row: CoreBoardRow, retry: Bool = false) {}
     var addons: [CoreDescriptor] { [] }
     func ensureLiveCatalogsLoaded() {}
     func canLoadHomeWatchPage(_ row: CoreBoardRow) -> Bool { false }

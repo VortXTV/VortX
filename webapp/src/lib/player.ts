@@ -99,6 +99,8 @@ export interface PlayOptions {
   privatePlayback?: boolean;
   /** Omitted for ordinary playback. Only an explicit protected selection can carry a host permit. */
   protection?: BrowserPlaybackApproval | null;
+  /** Retain identity for source continuity without using global ID-only history. */
+  providerBound?: boolean;
   item?: CWItem;
   /** Live or scheduled metadata can describe a finite window on a series or movie. */
   live?: boolean;
@@ -391,7 +393,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   beginSessionMemory(opts.item);
   manualAudio = null;
   subAbort = new AbortController();
-  subtitleTiming = newSubtitleTimingSession(myToken, opts.privatePlayback ? undefined : opts.item);
+  subtitleTiming = newSubtitleTimingSession(myToken, opts.privatePlayback || opts.providerBound ? undefined : opts.item);
   host.classList.remove("hidden");
   host.setAttribute("aria-hidden", "false");
   host.innerHTML = "";
@@ -402,7 +404,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   sessionTitle = title;
   sessionOptions = opts;
   trackOwner = trackEditor(viewerLocal("track-preferences"));
-  sessionProgressAdmission = privateAdmission ?? captureProgressAdmission(opts.live ? undefined : opts.item);
+  sessionProgressAdmission = privateAdmission ?? captureProgressAdmission(opts.live || opts.providerBound ? undefined : opts.item);
   const start = opts.startSeconds;
   sessionStartSeconds = start !== undefined && Number.isFinite(start) && start >= 0 ? start : null;
   sessionFallbacks = opts.fallbacks && opts.fallbacks.length ? opts.fallbacks.slice() : [url];
@@ -822,7 +824,7 @@ async function mountAndLoad(
   controller = mountControls(host, vid, {
     title,
     dismissAdvisory: () => !!dismissAdvisory?.(),
-    scene: !protectedPlay && !opts.privatePlayback && !channel && replayId &&
+    scene: !protectedPlay && !opts.providerBound && !opts.privatePlayback && !channel && replayId &&
       (replayType === "movie" || (replayType === "series" && replayEpisode && replayEpisode !== replayId)) ? {
       identity: [replayType, replayId, replayEpisode ?? replayId, opts.subtitleEpisode?.season ?? null,
         opts.subtitleEpisode?.episode ?? null, file?.identity ?? null, url],
@@ -1081,8 +1083,8 @@ async function mountAndLoad(
   // A sliding live window can have a finite duration. It is never a VOD
   // playhead or completion, even when the listing uses a movie or series ID.
   if (opts.item) {
-    wireResume(vid, channel ? undefined : opts.item, ownsPlay, source.prepared);
-    if (!channel && !opts.privatePlayback) controller.finishOnClose = wireProgress(vid, opts.item, ownsPlay,
+    wireResume(vid, channel || opts.providerBound ? undefined : opts.item, ownsPlay, source.prepared);
+    if (!channel && !opts.providerBound && !opts.privatePlayback) controller.finishOnClose = wireProgress(vid, opts.item, ownsPlay,
       () => credited() && (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))),
       () => {
         refreshTiming?.(true);
@@ -1677,7 +1679,7 @@ function wireUsenetRecovery(host: HTMLElement, video: HTMLVideoElement, owns: ()
     const label = sessionOptions.sourceFacts?.get(sessionFallbacks[sessionIndex])?.resolution ?? null;
     const floor = Math.max(requiredFloor, playedFloor, playingFloor(label, video.videoWidth, video.videoHeight) ?? 0);
     if (!floor) return choose();
-    const saved = position === null && !(at > 0) ? cwPosition(item.resumeId ?? item.id) : 0;
+    const saved = !sessionOptions.providerBound && position === null && !(at > 0) ? cwPosition(item.resumeId ?? item.id) : 0;
     // A browser may report the partial seek position even when the requested resume never landed.
     const offset = pendingStart() ?? (Number.isFinite(at) && at > 0 ? at : position ?? (saved > 5 ? saved : 0));
     pending = true;
@@ -2050,7 +2052,7 @@ function wireResume(video: HTMLVideoElement, item: CWItem | undefined, admitted:
   const resume = () => {
     if (!admitted() || requiredResume || startAtLinkTime(video, token) || !item) return;
     // A fallback may already have resumed at this play's actual position, ahead of any saved place.
-    if (video.currentTime > 1) return;
+    if (sessionOptions.providerBound || video.currentTime > 1) return;
     const pos = cwPosition(item.resumeId ?? item.id);
     if (pos > 5 && (!isFinite(video.duration) || pos < video.duration - START_END_MARGIN_SECONDS)) video.currentTime = pos;
   };

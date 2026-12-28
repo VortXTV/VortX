@@ -197,7 +197,7 @@ enum SourceQuickFilterPolicy {
     struct Group: Identifiable, Equatable, Sendable {
         let group: CoreStreamSourceGroup
         let rows: [Row]
-        let addonRows: [Row]
+        var addonRows: [Row]
         let latestWaitingExpiry: Date?
         var id: String { group.id }
 

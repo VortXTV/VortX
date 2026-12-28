@@ -1560,6 +1560,8 @@ actor VortxNativeSession {
     private let transport: any VortxResourceTransport
     /// Stream providers that recently timed out or answered 5xx; scheduled last on the next detail load.
     private var providerHealth = VortxProviderHealthMemory()
+    // Retain the current title's normalized limit for manual singleton stream recoveries.
+    private var streamContentBudget = VortxResourceContentBudget()
     private let ownerHistoryLocalCheckpointPreparation: OwnerHistoryLocalCheckpointPreparation?
     // Quarantined before transfer retirement; no generic route may reuse it afterward.
     private var runtime: VortxNativeRuntime!
@@ -3639,7 +3641,8 @@ actor VortxNativeSession {
         }
         var rows = try VortxResourceProjection.DetailRows(request: request, stream: stream, addons: addons)
         var completed = 0, ready = 0, empty = 0, failed = 0
-        var metaContentBudget = VortxResourceContentBudget(), streamContentBudget = VortxResourceContentBudget()
+        var metaContentBudget = VortxResourceContentBudget()
+        streamContentBudget = VortxResourceContentBudget()
         func publish(logStreams: Bool) throws -> VortxJSON {
             try Task.checkCancellation()
             guard current(name, ticket, capturedEpoch) else { throw VortxNativeError.superseded }
@@ -3760,6 +3763,32 @@ actor VortxNativeSession {
             return latest
         }
     }
+    /// An explicit failed stream leg has a separate cancellation owner. Leave the title,
+    /// other providers, health observations and original selection ticket in place.
+    func retryStream(_ plan: VortxResourceProjection.StreamRetry, profileID: String,
+                     permitted: @escaping @Sendable () -> Bool) async throws -> VortxJSON {
+        guard permitted(), let selectedTicket = tickets["meta_details"] else { throw VortxNativeError.superseded }
+        let name = "stream_retry:" + UUID().uuidString
+        let (worker, ticket, capturedEpoch, profile) = try begin(name, expectedProfileID: profileID)
+        defer {
+            worker.invalidate()
+            bridges.removeValue(forKey: name)
+            tickets.removeValue(forKey: name)
+            screens.removeValue(forKey: name)
+        }
+        let addon = plan.addon
+        let result = try await worker.load(ownerID: profile, request: plan.request, addons: [addon],
+            budgetMs: VortxProviderLegPolicy.budgetMs(.stream, health: providerHealth.health(addon.id, now: Date())),
+            permitted: permitted)
+        try Task.checkCancellation()
+        guard current(name, ticket, capturedEpoch), tickets["meta_details"] == selectedTicket,
+              permitted(), worker.accepts(result), result.ownerID == profile, result.request == plan.request,
+              result.sourceURLs[addon.id] == addon.transportUrl, result.groups.count == 1,
+              let group = result.groups.first, group.addonId == addon.id, group.status == .ready,
+              try streamContentBudget.claim(group.content ?? .null) else { throw VortxNativeError.unavailable }
+        return try VortxResourceProjection.entry(group, request: plan.request, registry: [addon])
+    }
+
     /// Independent, non-UI metadata lookup for a deliberate library add. It cannot replace the
     /// detail screen or cancel another title's add; account/profile/registry invalidation still wins.
     func libraryMetadata(id: String, type: String, profileID: String, addons: [VortxResourceAddon]) async throws -> VortxJSON {

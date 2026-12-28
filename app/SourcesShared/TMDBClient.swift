@@ -1453,7 +1453,7 @@ enum TMDBClient {
     struct PersonCredit: Hashable, Identifiable {
         let preview: MetaPreview
         let date: String
-        var id: String { preview.id }
+        var id: String { "\(preview.type):\(preview.id)" }
         var year: String? { date.count >= 4 ? String(date.prefix(4)) : nil }
     }
 
@@ -1753,16 +1753,16 @@ enum TMDBClient {
         guard id > 0 else { return [] }
         let key = ApiKeys.effectiveTMDBKey()
         guard let obj = await get("/person/\(id)/combined_credits?api_key=\(key)"),
+              HomeProjection.providerID(obj["id"]) == id,
               let cast = obj["cast"] as? [[String: Any]] else { return [] }
         var seen = Set<String>()
         let ranked: [(preview: MetaPreview, popularity: Double, date: String)] = cast.compactMap { entry in
-            guard let tid = entry["id"] as? Int else { return nil }
-            let media = (entry["media_type"] as? String) ?? "movie"
-            guard media == "movie" || media == "tv" else { return nil }
+            guard let tid = HomeProjection.providerID(entry["id"]) else { return nil }
+            guard let media = entry["media_type"] as? String, media == "movie" || media == "tv" else { return nil }
             guard let name = ((entry["title"] as? String) ?? (entry["name"] as? String)), !name.isEmpty,
                   let posterPath = entry["poster_path"] as? String, !posterPath.isEmpty else { return nil }
             let cid = "tmdb:\(tid)"
-            guard seen.insert(cid).inserted else { return nil }
+            guard seen.insert("\(media):\(cid)").inserted else { return nil }
             let popularity = (entry["popularity"] as? Double) ?? 0
             let date = ((entry["release_date"] as? String) ?? (entry["first_air_date"] as? String)) ?? ""
             let preview = MetaPreview(id: cid, type: media == "tv" ? "series" : "movie", name: name,

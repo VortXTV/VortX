@@ -1,10 +1,11 @@
-import { displayText } from "../lib/displayText";
 import { catalogueArtwork } from "../lib/browsePresentation";
 import { bindPosterOwner } from "../lib/posterOwner";
 import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
 import { catalogRefs, catalogPages, type CatalogRef } from "../lib/addon";
 import { escapeHtml, httpUrl } from "../lib/dom";
+import { catalogKey } from "../lib/homeChoices";
+import { catalogueLabel } from "../lib/homeLayout";
 import { hashFor } from "../lib/router";
 import { catalogueName, liveCatalogue, watchLiveCatalogue } from "./liveCatalogue";
 import { isLiveType } from "../lib/liveGuide";
@@ -37,13 +38,9 @@ function catalogsForType(addons: Addon[], type: string): CatalogRef[] {
   return catalogRefs(addons).filter((r) => r.def.type === type);
 }
 
-/** A stable id for a catalog (unique across add-ons), used as the chip key + selection state. */
-function catalogKey(ref: CatalogRef): string {
-  return `${ref.addon.transportUrl}|${ref.def.type}|${ref.def.id}`;
-}
-
 function catalogLabel(ref: CatalogRef): string {
-  return displayText(ref.def.name).trim() || `${ref.def.id} ${ref.def.type}`.trim();
+  const label = ref.def.name?.trim() || `${ref.def.id} ${ref.def.type}`.trim();
+  return catalogueLabel(label, "Catalogue");
 }
 
 // Module state: the active type + selected catalog + that catalog's pagination. The selected catalog
@@ -51,7 +48,18 @@ function catalogLabel(ref: CatalogRef): string {
 let curAddons: Addon[] = [];
 let curType = "";
 let curKey = "";
+let ownsSelection: (() => boolean) | undefined;
 let reqToken = 0;
+
+function selectType(addons: Addon[], type: string) {
+  const order = addonOrder(addons, "catalog", "discover");
+  curAddons = order.addons;
+  curType = type;
+  const refs = catalogsForType(curAddons, type);
+  if (!ownsSelection?.() || !refs.some(r => catalogKey(r) === curKey)) curKey = refs[0] ? catalogKey(refs[0]) : "";
+  ownsSelection = order.current;
+  return refs;
+}
 
 interface CatState {
   ref: CatalogRef;
@@ -88,10 +96,7 @@ if (typeof window !== "undefined") window.addEventListener?.("storage", ({ key }
 /** Render the Discover shell: featured hero + type chips + catalog chips + an empty grid. */
 export function renderDiscoverShell(host: HTMLElement, addons: Addon[], type: string): void {
   disposeDiscover();
-  curAddons = addonOrder(addons, "catalog", "discover").addons;
-  curType = type;
-  const refs = catalogsForType(curAddons, type);
-  if (!refs.some((r) => catalogKey(r) === curKey)) curKey = refs[0] ? catalogKey(refs[0]) : "";
+  const refs = selectType(addons, type);
 
   const typeTabs = discoverTypes(curAddons)
     .map(
@@ -101,14 +106,15 @@ export function renderDiscoverShell(host: HTMLElement, addons: Addon[], type: st
         )}</a>`,
     )
     .join("");
-  const catChips = refs
-    .map(
-      (r) =>
-        `<button class="chip${catalogKey(r) === curKey ? " selected" : ""}" data-action="discover-catalog" data-key="${escapeHtml(
-          catalogKey(r),
-        )}">${escapeHtml(catalogLabel(r))}</button>`,
-    )
-    .join("");
+  const labels = refs.map(catalogLabel);
+  const names = refs.map((r, i) => labels.indexOf(labels[i]) === labels.lastIndexOf(labels[i]) ? labels[i]
+    : labels[i] + " · " + catalogueLabel(r.addon.manifest.name, "Source " + (i + 1)));
+  const catChips = refs.map((ref, i) => {
+    const key = catalogKey(ref), selected = key === curKey;
+    const suffix = names.indexOf(names[i]) !== names.lastIndexOf(names[i]) ? " · " + (i + 1) : "";
+    return `<button class="chip${selected ? " selected" : ""}" data-action="discover-catalog"
+      data-key="${key}" aria-pressed="${selected}">${escapeHtml(names[i])}${suffix}</button>`;
+  }).join("");
 
   host.innerHTML = `
     <div class="discover">
@@ -128,10 +134,7 @@ export function renderDiscoverShell(host: HTMLElement, addons: Addon[], type: st
 
 /** Load the selected catalog (defaulting to the first of the type) for `type`. */
 export async function loadDiscover(addons: Addon[], type: string): Promise<void> {
-  curAddons = addonOrder(addons, "catalog", "discover").addons;
-  curType = type;
-  const refs = catalogsForType(curAddons, type);
-  if (!refs.some((r) => catalogKey(r) === curKey)) curKey = refs[0] ? catalogKey(refs[0]) : "";
+  selectType(addons, type);
   await loadSelectedCatalog();
 }
 
@@ -194,8 +197,8 @@ async function loadSelectedCatalog(): Promise<void> {
         dismissDiscoverPreview();
         grid.textContent = "The selection changed. Reopen Discover to refresh.";
         if (wrap) wrap.innerHTML = "";
-      });
-    if (state.filters) observeFamily = bindFamilyPicker(ref,
+      }, card => state.artwork?.track(card));
+    if (state.filters?.draws) observeFamily = bindFamilyPicker(ref,
       () => cat === state && state.current() && canPreview(), state.filters.groupMatches);
   }
   grid.innerHTML = gridSkeleton();
@@ -206,10 +209,16 @@ async function loadSelectedCatalog(): Promise<void> {
 /** Select a catalog chip (no route change): update the selection + reload its grid. */
 export async function selectDiscoverCatalog(key: string): Promise<void> {
   if (!cat?.current() || !key || key === curKey) return;
-  curKey = key;
+  const selected = catalogsForType(curAddons, curType).filter(r => catalogKey(r) === key ||
+    [r.addon.transportUrl, r.def.type, r.def.id].join("|") === key);
+  if (selected.length !== 1) return;
+  curKey = catalogKey(selected[0]);
   document
     .querySelectorAll<HTMLElement>(".catalog-switch .chip")
-    .forEach((c) => c.classList.toggle("selected", c.dataset.key === key));
+    .forEach(c => {
+      c.classList.toggle("selected", c.dataset.key === curKey);
+      c.setAttribute("aria-pressed", String(c.dataset.key === curKey));
+    });
   await loadSelectedCatalog();
 }
 
@@ -242,15 +251,15 @@ export async function loadMoreDiscover(action?: HTMLElement): Promise<void> {
   if (fresh.length) {
     state.started = true;
     appended = appendCards(grid, fresh, state);
-    state.filters?.pageAdded();
     if (initial) mountFeatured(fresh.filter(m => httpUrl(m.background) || httpUrl(m.poster)).slice(0, 5), state.current, state.canPreview);
   } else if (initial) {
     grid.textContent = pages.failed ? "Could not load this catalog." : "No titles in this catalog yet.";
   }
+  if (state.started && (fresh.length || pages.done)) state.filters?.pageAdded(pages.done);
   if (wrap) {
     const lost = pages.done && wrap.contains(document.activeElement) && !grid.querySelector("a.poster");
     updatePageAction(wrap, pages.done ? "" : moreButton(pages.issue), grid, appended, action);
-    if (lost) document.querySelector<HTMLElement>('[data-discover="edit"]')?.focus();
+    if (lost) (document.querySelector<HTMLElement>('[data-discover="edit"]') ?? document.querySelector<HTMLElement>('[data-browse="open"]'))?.focus();
   }
 }
 

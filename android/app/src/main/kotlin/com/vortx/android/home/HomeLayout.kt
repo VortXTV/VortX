@@ -193,8 +193,9 @@ internal data class HomeLayout(
             """[\u202a-\u202e\u2066-\u2069]|www\.|(?:auth(?:orization)?|access|session|cookie|token|password|secret|api[_-]?key|key|credentials?)\s*[:=]|bearer\s+|[a-z0-9_-]{32,}""",
             RegexOption.IGNORE_CASE,
         )
-        fun validName(value: String): Boolean = value.length <= NAME_LIMIT && value == value.trim() &&
+        fun validDisplayName(value: String): Boolean = value == value.trim() &&
             validLabel(value) && !unsafeName.containsMatchIn(value)
+        fun validName(value: String): Boolean = value.length <= NAME_LIMIT && validDisplayName(value)
         private fun hash(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).toHexString()
         fun rowKey(key: String) = "r:" + hash(key)
         fun genreKey(row: String, manifest: String, value: String) = "g:" + hash("$row:${manifest.length}:$manifest:$value")

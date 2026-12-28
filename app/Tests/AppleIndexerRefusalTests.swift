@@ -18,7 +18,7 @@ extension ProfileStore { @MainActor static let shared = FixtureViewer() }
     func capture() -> Capture { current }
 }
 enum NZBIndexerClient {
-    struct Release { let title: String; let enclosureURL: URL }
+    struct Release { let title: String; let enclosureURL: URL; var size: Int64? }
 }
 
 @main @MainActor enum AppleIndexerRefusalTests {

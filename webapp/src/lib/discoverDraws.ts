@@ -1,11 +1,14 @@
-import { acceptsCatalog, admitsCatalogType, admitsPublicCatalog, type CatalogRef } from "./addon";
+import { acceptsCatalog, admitsCatalogType, admitsPublicCatalog, detailMeta, type CatalogRef } from "./addon";
+import { catalogueFacts, type CatalogueFacts } from "./catalogueIndex";
 import { blankFilters, compileFilters, discoverFacts, originalFilters, type DiscoverFilters } from "./discoverFilters";
 import { familySource, recommendationCard, recommendationFacts, recommendationIndex } from "./familyPicker";
+import { publicResponse, releaseWithheld } from "./liveMultiviewPolicy";
 import { hiddenRecommendations } from "./hiddenRecommendations";
 import { catalogKey, openHomeChoices, pickKey } from "./homeChoices";
 import { hiddenByLayout, layoutName, readLayout, recommendationVisible } from "./homeLayout";
 import { catalogLayoutDigest } from "./nativeSyncProjection";
 import { onProfilesChange } from "./profiles";
+import { ownsCatalogueWatch } from "./store";
 import type { MetaItem } from "./types";
 
 type Shelf = { type: string; name: string; filters: DiscoverFilters };
@@ -93,6 +96,7 @@ export function discoveryLists(viewer: NonNullable<ReturnType<typeof hiddenRecom
 function filterSource({ addon, def }: CatalogRef) {
   return (def.type === "movie" || def.type === "series") && addon.manifest.catalogs?.includes(def) &&
     addon.manifest.catalogs.filter(row => row.type === def.type && row.id === def.id).length === 1 &&
+    !releaseWithheld(addon.manifest) && !releaseWithheld(def) &&
     admitsCatalogType(addon, def.type) && admitsPublicCatalog(addon) && familySource(addon.manifest) && familySource(def);
 }
 
@@ -105,16 +109,16 @@ export function discoverySource(ref: CatalogRef, genre?: string) {
 }
 
 export function publicDiscoveryPage(envelope: unknown, headers: Headers, redirected: boolean) {
-  return !redirected && !!recommendationFacts(envelope) &&
+  return !redirected && !releaseWithheld(envelope) && publicResponse(headers) && !!recommendationFacts(envelope) &&
     !/(?:^|,)\s*private\b/i.test(headers.get("cache-control") ?? "") &&
     !/(?:^|,)\s*(?:authorization|cookie|\*)\s*(?:,|$)/i.test(headers.get("vary") ?? "");
 }
 
 /** Join raw pages before poster deduplication. A malformed, conflicting or withdrawn
  * copy can disqualify a title, but can never supply missing filter facts or a new route. */
-export function drawCatalog(type: string, hidden: Set<string>) {
+export function drawCatalog(type: string, hidden: Set<string>, ownsWatch = false) {
   const index = recommendationIndex();
-  const seen = new Map<string, { order: number; signature: string }>();
+  const seen = new Map<string, { order: number; signature: string; browse: CatalogueFacts }>();
   // Compare repeats at the same instant even when a release date passes between pages.
   const at = Date.now();
   function observe(rows: readonly unknown[]) {
@@ -123,13 +127,15 @@ export function drawCatalog(type: string, hidden: Set<string>) {
       const item = row as MetaItem;
       if (item?.type !== type || typeof item.id !== "string" || !item.id.trim() || item.id.length > 256) continue;
       let policy = null;
-      if (recommendationCard(row, type)) {
+      if (!releaseWithheld(row) && recommendationCard(row, type)) {
         // Match the ordinary card's text projection. Retain original hints and links for vetoes.
         const facts = discoverFacts(row, at);
         policy = recommendationFacts(row, facts.stage === "Announced");
-        const signature = JSON.stringify([policy?.age, facts]);
+        // Mask before computing the signature so conflicting repeats cannot disclose a watch change.
+        const browse = catalogueFacts(detailMeta(row, type, row.id)!, ownsWatch);
+        const signature = JSON.stringify([policy?.age, facts, browse]);
         const prior = seen.get(row.id);
-        if (!prior) seen.set(row.id, { order: seen.size, signature });
+        if (!prior) seen.set(row.id, { order: seen.size, signature, browse });
         else if (prior.signature !== signature) policy = null;
       }
       for (const id of index.observe(item, policy)) touched.add(id);
@@ -147,12 +153,12 @@ export function drawCatalog(type: string, hidden: Set<string>) {
     }
     return true;
   }
-  return { observe, allows, group: index.group, signature: (id: string) => seen.get(id)?.signature };
+  return { observe, allows, group: index.group, facts: (id: string) => seen.get(id)?.browse, signature: (id: string) => seen.get(id)?.signature };
 }
 
 // The existing recommendation slot already binds this viewer to their account generation,
 // maturity ceiling and parent. Saved draws have their own local record and no title history.
-export function openDiscoverDraws(ref: CatalogRef, permitted: () => boolean) {
+export function openDiscoverDraws(ref: CatalogRef, permitted: () => boolean, includeBrowse = false) {
   const { addon, def } = ref;
   const { type, id } = def;
   if ((type !== "movie" && type !== "series") || !permitted()) return;
@@ -161,10 +167,20 @@ export function openDiscoverDraws(ref: CatalogRef, permitted: () => boolean) {
   const catalog = catalogKey(ref);
   const { transportUrl, manifest } = addon;
   const manifestId = manifest.id;
+  const ownsWatch = ownsCatalogueWatch(transportUrl);
+  // A personal catalogue may be indexed locally, but never used for saved draws or group picks.
+  const draws = familySource(manifest) && familySource(def);
+  if (!draws && !includeBrowse) return;
+  const purpose = draws ? "picks" : "index";
   const layoutKey = "vortx.web.catalog-layout.v1." + home.key.slice("vortx.web.home.v1.".length);
   const wire = catalogLayoutDigest([addon.transportUrl, type, id].join("|"));
   const sameCatalog = () => addon.transportUrl === transportUrl && addon.manifest === manifest && manifest.id === manifestId &&
-    def.type === type && def.id === id && acceptsCatalog(def, "browse") && filterSource(ref) && recommendationVisible(ref);
+    def.type === type && def.id === id && addon.manifest.catalogs?.includes(def) &&
+    addon.manifest.catalogs.filter(row => row.type === type && row.id === id).length === 1 &&
+    acceptsCatalog(def, "browse") && admitsCatalogType(addon, type) && admitsPublicCatalog(addon) &&
+    !releaseWithheld(manifest) && !releaseWithheld(def) &&
+    familySource(manifest, purpose) && familySource(def, purpose) && (!ownsWatch || ownsCatalogueWatch(transportUrl)) &&
+    recommendationVisible(ref);
   try {
     const layoutText = localStorage.getItem(layoutKey);
     const layout = readLayout(layoutText);
@@ -189,23 +205,24 @@ export function openDiscoverDraws(ref: CatalogRef, permitted: () => boolean) {
       return false;
     }
     if (!current()) return;
-    const lists = discoveryLists(viewer, current);
-    const saved = () => lists.rows.filter(row => row.catalog === catalog && row.type === type);
+    const lists = draws ? discoveryLists(viewer, current) : undefined;
+    const saved = () => lists?.rows.filter(row => row.catalog === catalog && row.type === type) ?? [];
     return {
-      current, saved, unchanged: lists.unchanged, readable: lists.readable,
+      current, saved, unchanged: lists?.unchanged ?? (() => false), readable: !!lists?.readable,
+      draws, owner: viewer.owner, ownsWatch, catalogId: catalog,
       public: discoverySource(ref),
       shelf(name: string, filters: DiscoverFilters) {
-        return discoverySource(ref) && lists.addShelf({ type, name, filters });
+        return !!lists && discoverySource(ref) && lists.addShelf({ type, name, filters });
       },
       interests() {
         return current() && discoverySource(ref) ? new Set(home.current()?.saves().filter(item => item.type === type).map(item => item.id)) : new Set<string>();
       },
-      catalog: drawCatalog(type, hidden),
+      catalog: drawCatalog(type, hidden, ownsWatch),
       save(name: string, filters: DiscoverFilters) {
         if (!safe(name) || saved().some(row => row.name.toLowerCase() === name.toLowerCase())) return false;
-        return lists.add({ catalog, type, name, filters });
+        return !!lists && lists.add({ catalog, type, name, filters });
       },
-      remove(row: Draw) { return saved().includes(row) && lists.remove(row); },
+      remove(row: Draw) { return !!lists && saved().includes(row) && lists.remove(row); },
       observe(check: () => void) {
         const stop = viewer.observe(check);
         const off = onProfilesChange(check);

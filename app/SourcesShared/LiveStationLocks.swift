@@ -520,6 +520,7 @@ struct LiveStationMembership: Equatable, CustomStringConvertible, CustomDebugStr
     var description: String { "LiveStationMembership" }
     var debugDescription: String { description }
     let restricted: Bool
+    let hasPolicy: Bool
     private var denied: [String: Set<String>] = [:]
     private var unresolved = Set<String>()
     private var bases: [String: String] = [:]
@@ -527,6 +528,7 @@ struct LiveStationMembership: Equatable, CustomStringConvertible, CustomDebugStr
     init(policy: LiveStationProtection?, rails: [LiveStationBoard.Rail] = [],
          unavailable: Set<String> = [], installed: [CoreDescriptor]? = nil, previous: Self? = nil) {
         restricted = policy?.restrictsListings != false
+        hasPolicy = policy != nil
         guard restricted, let policy else { return }
         for (key, locks) in policy.playlists {
             var keys = locks.channels

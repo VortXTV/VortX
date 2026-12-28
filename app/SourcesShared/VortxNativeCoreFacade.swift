@@ -3,6 +3,36 @@ import CryptoKit
 import Darwin
 import os
 
+/// An on-demand choice can only narrow the current registry to one installation.
+/// Never accept a transport from navigation or substitute another installation.
+enum VortxOnDemandProvider {
+    static func select(_ choice: VortxJSON, request: VortxResourceRequest, stream: VortxResourceRequest?,
+                       live: VortxJSON?, registry: [VortxResourceAddon]) -> VortxResourceAddon? {
+        guard live == nil, case .string(let token) = choice, token.utf8.count == 64,
+              request.resource == .meta, request.type == "movie" || request.type == "series",
+              !request.id.isEmpty, request.extra.isEmpty else { return nil }
+        if let stream {
+            guard stream.resource == .stream, stream.type == request.type,
+                  !stream.id.isEmpty, stream.extra.isEmpty else { return nil }
+        }
+        let matches = registry.filter {
+            SHA256.hash(data: Data($0.transportUrl.utf8)).map { String(format: "%02x", $0) }.joined() == token
+        }
+        guard matches.count == 1, let selected = matches.first else { return nil }
+        return selected
+    }
+
+    static func unclaimed(_ id: String, saved: VortxJSON?, playback: VortxJSON?) -> Bool {
+        guard saved == nil, let playback, let current = playback["continueWatching"]?.array,
+              case .object(let resume) = playback["resumeById"], case .object(let watched) = playback["watchedVideoIdsByTitle"],
+              resume[id] == nil, watched[id] == nil else { return false }
+        return current.allSatisfy { row in
+            guard let title = row["metaId"]?.stringValue else { return false }
+            return title != id && row["videoId"] != .string(id)
+        }
+    }
+}
+
 /// Detail membership is independent of the Library screen's type/sort/watched filters. Build this value
 /// once from the complete acknowledged projection, then overlay metadata without scanning history again.
 struct VortxLibraryMembership: Sendable {
@@ -918,6 +948,17 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
     }
 
+    func onDemandMovieUnclaimed(_ id: String, expected receipt: MetadataSelectionReceipt) -> Bool {
+        lock.withLock {
+            guard !checkpointReopenRequired, !ownerHistoryActive, pendingOwnerTransitions == 0,
+                  metadataSelectionIsCurrent(receipt), receipt.selection?["onDemandProvider"]?.stringValue != nil,
+                  receipt.selection?["metaPath"]?["type"] == .string("movie"),
+                  receipt.selection?["metaPath"]?["id"] == .string(id),
+                  receipt.selection?["streamPath"]?["id"] == .string(id) else { return false }
+            return VortxOnDemandProvider.unclaimed(id, saved: metadataLibraryMembership.item(for: id), playback: playback)
+        }
+    }
+
     /// Copy the immutable checked-Sendable value, not a UI model or Foundation Any
     /// graph. Consumer decoding is outside F; this API never admits a callback upgrade.
     /// A missing field is not an explicit null/unloaded receipt.
@@ -925,6 +966,37 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         lock.withLock {
             guard metadataSelectionIsCurrent(receipt) else { return nil }
             return values["meta_details"]
+        }
+    }
+
+    /// Carry the original metadata producer through transport and atomic slot replacement.
+    /// Concurrent successful retries merge into the latest frame without replacing siblings.
+    func retryStream(slot: Int, expected: MetadataSelectionReceipt,
+                     admissionFence: VortxNativeMetadataAdmissionFence, original: VortxNativeMetadataAdmissionFence.Stamp,
+                     permitted: @escaping @Sendable () -> Bool,
+                     current: @escaping @MainActor @Sendable () -> Bool) async -> Bool {
+        let plan = lock.withLock { () -> VortxResourceProjection.StreamRetry? in
+            guard metadataSelectionIsCurrent(expected), pendingOwnerTransitions == 0,
+                  let frame = values["meta_details"] else { return nil }
+            return .init(frame: frame, slot: slot, registry: registry)
+        }
+        guard let plan, !Task.isCancelled, await current() else { return false }
+        let allowed: @Sendable () -> Bool = { [weak self] in
+            guard permitted(), admissionFence.withCurrent(original, { true }) == true, let self else { return false }
+            return self.lock.withLock {
+                self.pendingOwnerTransitions == 0 && self.metadataSelectionIsCurrent(expected)
+            }
+        }
+        guard let row = try? await session.retryStream(plan, profileID: expected.navigation.owner.profileID,
+                                                       permitted: allowed),
+              !Task.isCancelled, await current(), permitted() else { return false }
+        return lock.withLock {
+            guard !Task.isCancelled, pendingOwnerTransitions == 0, metadataSelectionIsCurrent(expected),
+                  let frame = values["meta_details"], let next = plan.merging(row, into: frame) else { return false }
+            return admissionFence.withCurrent(original) {
+                self.publish(["meta_details": next], field: "meta_details", ticket: expected.ticket)
+                return true
+            } ?? false
         }
     }
 
@@ -2265,8 +2337,13 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             let stream = streamValue == nil || streamValue == .null ? nil : try? path(streamValue)
             if streamValue != nil && streamValue != .null && stream == nil { return fail("invalid_stream_path") }
             let liveProvider = action["args"]?["args"]?["liveProvider"]
+            let onDemandProvider = action["args"]?["args"]?["onDemandProvider"]
             let addons: [VortxResourceAddon]
-            if let liveProvider {
+            if let onDemandProvider {
+                guard let source = VortxOnDemandProvider.select(onDemandProvider, request: request,
+                    stream: stream, live: liveProvider, registry: registrySnapshot) else { return fail("invalid_on_demand_source") }
+                addons = [source]
+            } else if let liveProvider {
                 // A Live selection only narrows this acknowledged registry. It cannot supply a URL
                 // or silently turn a removed, malformed or ambiguous station into an open search.
                 guard case .string(let token) = liveProvider, token.utf8.count == 64,
@@ -2293,11 +2370,13 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                         && self.registryGeneration == capturedRegistry
                         && self.values["native_state"]?["activeProfileId"] == .string(profile)
                     let sameProvider = previous?["selected"]?["liveProvider"] == liveProvider
+                        && previous?["selected"]?["onDemandProvider"] == onDemandProvider
                     let projected = VortxMetaLoadingProjection.retainingReadyMetadata(previous: previous,
                         incoming: incoming, ownerIsCurrent: current && sameProvider)
-                    guard let liveProvider, case .object(var frame) = projected,
+                    guard liveProvider != nil || onDemandProvider != nil, case .object(var frame) = projected,
                           case .object(var selected) = frame["selected"] else { return projected }
-                    selected["liveProvider"] = liveProvider
+                    if let liveProvider { selected["liveProvider"] = liveProvider }
+                    if let onDemandProvider { selected["onDemandProvider"] = onDemandProvider }
                     frame["selected"] = .object(selected)
                     return .object(frame)
                 }

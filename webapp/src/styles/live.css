@@ -707,3 +707,37 @@
 @media (max-height: 24rem) {
   #pl-station-menu { bottom: .5rem; max-height: calc(100% - 1rem); }
 }
+
+#live-editor .live-vod-grid[role="list"] {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(17rem, 100%), 1fr));
+  gap: var(--space-sm);
+}
+.live-vod-title {
+  width: 100%;
+  height: 100%;
+  min-height: 5rem;
+  color: var(--text);
+  border: 1px solid transparent;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.live-vod-title .live-edit-name { gap: var(--space-xs); }
+.live-vod-title:focus-visible, #live-transfer-text:focus-visible {
+  outline: 3px solid var(--text);
+  outline-offset: 2px;
+}
+.live-vod-title:hover { border-color: currentColor; }
+#live-transfer-text {
+  width: 100%;
+  height: auto;
+  resize: vertical;
+  overflow-wrap: anywhere;
+  font: .95rem/1.5 ui-monospace, monospace;
+}
+[data-action="live-transfer"], [data-action="live-vod"], [data-action="live-provider-info"] {
+  min-height: 44px;
+  max-width: 100%;
+  white-space: normal;
+}

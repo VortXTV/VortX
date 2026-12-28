@@ -114,6 +114,7 @@ internal fun tvSeasonPosterTarget(seasons: List<Int>, selected: Int, visibleKeys
 @Composable
 internal fun TvSeasonEpisodeSection(
     detail: MetaDetail,
+    catalogId: String?,
     episodeChoices: com.vortx.android.ui.episodes.EpisodeChoices?,
     onEditEpisodes: () -> Boolean,
     visit: EpisodeVisit,
@@ -131,8 +132,8 @@ internal fun TvSeasonEpisodeSection(
     focusRestoreRevision: Int = 0,
     onSelectSeason: (Int) -> Unit,
     onSelectEpisode: (String) -> Unit,
-    onToggleWatched: (Episode, Boolean) -> Unit,
-    onMarkSeasonWatched: (Int, Boolean) -> Unit,
+    onToggleWatched: ((Episode, Boolean) -> Unit)?,
+    onMarkSeasonWatched: ((Int, Boolean) -> Unit)?,
     onMarkThrough: EpisodePrefixAction? = null,
     downloads: List<DownloadRecord> = emptyList(),
     playDownloaded: (DownloadRecord) -> Unit = {},
@@ -141,9 +142,9 @@ internal fun TvSeasonEpisodeSection(
         detail.videos.map { it.season }.distinct().sorted()
     }
     val activeSeason = selectedSeason ?: seasons.firstOrNull() ?: detail.videos.firstOrNull()?.season ?: 1
-    val episodeScores by key(detail.id, activeSeason) {
+    val episodeScores by key(catalogId, activeSeason) {
         produceState<Map<Int, EpisodeScores>>(emptyMap()) {
-            value = VortXRatingsClient.episodes(detail.id, activeSeason) ?: emptyMap()
+            if (catalogId != null) value = VortXRatingsClient.episodes(catalogId, activeSeason) ?: emptyMap()
         }
     }
     val navigation = remember(visit, detail.videos, spoilerSafe, detail.watchedVideoIds, revealedEpisodeIds,
@@ -170,10 +171,16 @@ internal fun TvSeasonEpisodeSection(
     LaunchedEffect(visit, seasons, focusRestoreRevision) {
         posterTarget.scrollTo?.let { posterRow.scrollToItem(it) }
     }
-    val seasonFocus = if (posterTarget.usePoster) posterFocus else seasonActionFocus
+    val seasonFocus = when {
+        posterTarget.usePoster -> posterFocus
+        onMarkSeasonWatched != null -> seasonActionFocus
+        else -> FocusRequester.Default
+    }
     val episodeFocusRequesters = remember(visit) { List(TV_EPISODE_PAGE) { FocusRequester() } }
-    val seasonPosters by produceState(emptyMap<Int, String>(), detail.id) {
-        value = runCatching { TMDBPersonClient.seasonPosters(detail.id) }.getOrDefault(emptyMap())
+    val seasonPosters by key(catalogId) {
+        produceState(emptyMap<Int, String>()) {
+            if (catalogId != null) value = runCatching { TMDBPersonClient.seasonPosters(catalogId) }.getOrDefault(emptyMap())
+        }
     }
     // The season as a grid, one page of rows at a time: the page holding the current episode first, and
     // Previous / Next step a page. Only one page of cards is ever built, so a long season stays light.
@@ -230,7 +237,7 @@ internal fun TvSeasonEpisodeSection(
         }
 
         // Bulk mark-the-season control (mirrors the phone SeasonSelector's season-level toggle).
-        if (navigation.natural.isNotEmpty()) {
+        if (onMarkSeasonWatched != null && navigation.natural.isNotEmpty()) {
             Row(
                 modifier = Modifier.padding(horizontal = TvDimens.edge),
                 horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
@@ -298,7 +305,7 @@ internal fun TvSeasonEpisodeSection(
                             watched = watched,
                             isCurrent = episode.id == selectedEpisodeId,
                             onSelect = { preview.select(onRevealEpisode, onSelectEpisode) },
-                            onToggleWatched = { onToggleWatched(episode, !watched) },
+                            onToggleWatched = onToggleWatched?.let { toggle -> { toggle(episode, !watched) } },
                             onMarkThrough = onMarkThrough?.forEpisode(episode),
                             onPlayDownloaded = downloadedEpisode(downloads, episode)?.let { record -> { playDownloaded(record) } },
                             episodeAction = {
@@ -439,7 +446,7 @@ private fun TvEpisodeCard(
     watched: Boolean,
     isCurrent: Boolean,
     onSelect: () -> Unit,
-    onToggleWatched: () -> Unit,
+    onToggleWatched: (() -> Unit)?,
     focusRequester: FocusRequester,
     upFocusRequester: FocusRequester,
     episodeAction: @Composable () -> Unit,
@@ -558,7 +565,7 @@ private fun TvEpisodeCard(
                 }
             }
         }
-        TvFilterChip(
+        if (onToggleWatched != null) TvFilterChip(
             label = if (watched) "Watched" else "Mark watched",
             selected = watched,
             onClick = onToggleWatched,

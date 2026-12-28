@@ -14,6 +14,16 @@ extension String {
         return visible.utf8.elementsEqual(utf8) || permits(visible)
     }
 
+    /// Provider identities, local server labels and public listings must never contain endpoints or credentials.
+    var isPublicProviderCaption: Bool {
+        utf8.count <= 1024 && passesDisplayCheck { text in
+            let normalized = text.precomposedStringWithCompatibilityMapping
+            return !normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                normalized.rangeOfCharacter(from: .controlCharacters) == nil &&
+                AddonDisplayText.privateCaption.firstMatch(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)) == nil
+        }
+    }
+
     // Run existing speech and privacy rules on text without presentation-only boundaries.
     var withoutDisplayIsolates: String {
         guard utf8.contains(0xE2) else { return self }
@@ -22,6 +32,9 @@ extension String {
 }
 
 enum AddonDisplayText {
+    fileprivate static let privateCaption = try! NSRegularExpression(
+        pattern: #"(?i)://|www\.|@|[?&]\w+=|[\p{L}0-9-]+[.。．｡][a-z]{2,}\b|\b(?:bearer|cookie|password|session|authorization|api[_ -]?key|access[_ -]?token|token)(?:\s*[:=]|\s+)\S*|\bsecret\s*[:=]|[a-z0-9_-]{32,}"#)
+
     private static let limit = 8_192
 
     static func render(_ raw: String, multiline: Bool = false,

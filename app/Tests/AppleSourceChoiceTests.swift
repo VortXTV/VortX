@@ -67,6 +67,8 @@ import Combine
     }
     let trigger = PassthroughSubject<Void, Never>()
     func resetSettlementDeadline(for identity: Int) {}
+    // This timing fixture exercises the default, unchanged display order.
+    func applyingIndexerOrder(to groups: [SourceQuickFilterPolicy.Group]) -> [SourceQuickFilterPolicy.Group] { groups }
     // PRODUCTION_LIFECYCLE
     func capture(for ctx: Int) -> (SourceQuickFilterPolicy.Index, Bool, Bool) {
         // PRODUCTION_CAPTURE

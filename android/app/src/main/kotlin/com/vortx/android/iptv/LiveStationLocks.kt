@@ -1,5 +1,6 @@
 package com.vortx.android.iptv
 
+import com.vortx.android.home.GroupPreview
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.LiveTypes
@@ -25,7 +26,7 @@ internal fun JSONObject.liveEvidence(): Boolean {
         optBoolean("isScheduled") || optBoolean("scheduled") || optBoolean("is_live") ||
         optBoolean("is_scheduled") || optBoolean("has_scheduled_videos")
     return LiveTypes.contains(optString("type").trim()) || flagged() ||
-        optJSONObject("behaviorHints")?.flagged() == true || optJSONObject("behavior_hints")?.flagged() == true
+        GroupPreview.hintKeys.any { optJSONObject(it)?.flagged() == true }
 }
 
 /** Stable within a playlist even if a provider changes a station's type or publishes it in several groups. */
@@ -51,8 +52,7 @@ internal fun JSONObject.liveAliases(): Set<String> {
     }
     collect(this)
     collect(optJSONObject("state"))
-    collect(optJSONObject("behaviorHints"))
-    collect(optJSONObject("behavior_hints"))
+    GroupPreview.hintKeys.forEach { collect(optJSONObject(it)) }
     if (has("_id") && opt("_id") != opt("id")) {
         addId(opt("id"))
         addId(opt("_id"))
@@ -72,6 +72,18 @@ private fun MutableSet<String>.addStation(item: MetaItem) {
     addAll(item.liveAliases)
 }
 
+/** A movie incorrectly listed under a channel group is never a station. Preserve its identity
+ * when the user locks that group, even after the group disappears from a later publication. */
+internal fun LiveStationBoard.Rail.liveListings(): LiveStationBoard.Rail {
+    if (items.all { it.item.liveEvidence }) return this
+    val aliases = lockAliases.toMutableSet()
+    val visible = items.filter { entry ->
+        if (!entry.item.liveEvidence) aliases.addStation(entry.item)
+        entry.item.liveEvidence
+    }
+    return copy(items = visible, lockAliases = aliases)
+}
+
 internal data class LivePlaylistLocks(
     val groups: Map<String, Set<String>> = emptyMap(),
     val channels: Set<String> = emptySet(),
@@ -79,7 +91,10 @@ internal data class LivePlaylistLocks(
     val empty get() = groups.isEmpty() && channels.isEmpty()
 
     fun toggleGroup(group: LiveStationBoard.Rail) = copy(groups = if (group.id in groups) groups - group.id
-        else groups + (group.id to buildSet { group.items.forEach { addStation(it.item) } }))
+        else groups + (group.id to buildSet {
+            addAll(group.lockAliases)
+            group.items.forEach { addStation(it.item) }
+        }))
 
     fun locked(channel: LiveGuideChannel) = liveIdentity(channel.id) in channels
 

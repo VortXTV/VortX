@@ -1,7 +1,7 @@
 import { hasArchive, displayStream } from "./archiveSource";
 import { AddonHttpError, healthGeneration, measureService } from "./serviceHealth";
 import { isLiveType, recordingDenied, recordingHeaders, recordingMetadataDenied, refuseRecording } from "./liveGuide";
-import { hideStation, releaseWithheld, stationAllowed, stationHeaders, wallHeaders, withholdRelease } from "./liveMultiviewPolicy";
+import { hideStation, onDemandAllowed, onDemandHeaders, releaseWithheld, stationAllowed, stationHeaders, wallHeaders, withholdRelease } from "./liveMultiviewPolicy";
 import { readStrictJson } from "./themeJson";
 import { creditFields, detailCredits } from "./detailCredits";
 import { familySource, recommendationFacts, recommendationIndex } from "./familyPicker";
@@ -62,6 +62,8 @@ function providerIssue(error: unknown): string {
 
 interface ResourceRead {
   privateCatalog?: boolean;
+  /** A provider-bound movie or series cannot change into a channel downstream. */
+  onDemand?: boolean | ((value: unknown) => boolean);
   /** Validate response-wide rights and limits before the display projection loses them. */
   observeHeaders?: (headers: Headers) => void;
   acceptResponse?: (data: unknown, headers: Headers, strict: boolean) => boolean;
@@ -116,15 +118,17 @@ async function resourceJson<T>(url: string, current: () => boolean, read?: Resou
     check();
     dispatched = true;
     health?.dispatched();
+    const privateRead = read?.privateCatalog || read?.onDemand;
     const response = await fetch(url, {
       signal: controller.signal, headers: { Accept: "application/json" },
-      cache: read?.privateCatalog ? "no-store" : read?.refind ? "reload" : "default",
-      ...(read?.privateCatalog ? { redirect: "error", credentials: "omit", referrerPolicy: "no-referrer" } as const : {}),
+      cache: privateRead ? "no-store" : read?.refind ? "reload" : "default",
+      ...(privateRead ? { redirect: "error", credentials: "omit", referrerPolicy: "no-referrer" } as const : {}),
     });
     check();
     responseStatus = response.status;
     observe?.(response.headers, response.redirected);
-    if (read?.privateCatalog && response.redirected) throw new ProviderError("Unexpected catalogue redirect");
+    if (privateRead && response.redirected) throw new ProviderError("Unexpected catalogue redirect");
+    if (read?.onDemand && !onDemandHeaders(response.headers)) throw new ProviderError("Unsupported response");
     if (read?.acceptResponse && response.url !== new URL(url).href) throw new ProviderError("Unsupported response");
     read?.observeHeaders?.(response.headers);
     // Even a failed live response can withdraw a provider limit. Never display its contents.
@@ -142,9 +146,10 @@ async function resourceJson<T>(url: string, current: () => boolean, read?: Resou
       throw new ProviderError("Invalid response");
     }
     if (expired()) throw timeoutIssue();
-    if (read?.acceptResponse || inspect) {
+    if (read?.acceptResponse || inspect || read?.onDemand) {
       check();
       const strict = readStrictJson(text, 12) !== undefined;
+      if (read?.onDemand && (!strict || !onDemandEntry(result))) throw new ProviderError("Unsupported response");
       inspect?.(strict, result);
       if (read?.acceptResponse && !read.acceptResponse(result, response.headers, strict)) throw new ProviderError("Unsupported response");
     }
@@ -502,7 +507,8 @@ function catalogCards(list: unknown, allows?: (row: unknown) => boolean): MetaIt
 
 /** A provider cursor belongs to one catalogue selection, including its query. The protocol counts
  * raw entries, while end detection counts distinct typed titles, before any local visibility filter. */
-export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?: string; privateCatalog?: boolean; liveGuide?: boolean; cardKey?: (card: MetaItem) => string; include?: (card: MetaItem) => boolean; retainDuplicate?: (card: MetaItem) => boolean;
+export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?: string; privateCatalog?: boolean; strictPage?: boolean; liveGuide?: boolean; cardKey?: (card: MetaItem) => string; include?: (card: MetaItem) => boolean; retainDuplicate?: (card: MetaItem) => boolean;
+  reported?: (envelope: unknown, headers: Headers) => void;
   observePage?: (rows: readonly unknown[], envelope: unknown, headers: Headers, strict: boolean, redirected: boolean) => void }) {
   const { genre, retainDuplicate } = options ?? {};
   const { transportUrl, manifest: { id: manifestID } } = ref.addon;
@@ -530,10 +536,12 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
       if (genre !== undefined) extra.genre = genre;
       if (skip) extra.skip = skip;
       const live = options?.observePage && isLiveType(type);
+      let strictPage = true;
       let headers: Headers | undefined, redirected = false, observed = false;
       const observe = (strict: boolean, data: CatalogResponse) => {
         if (!headers || observed || !current()) return;
         observed = true;
+        strictPage = strict;
         const rows = Array.isArray(data?.metas) ? data.metas : [];
         if (!options?.observePage) return;
         const visible = permits && locks.restricted ? rows.filter(permits) : rows;
@@ -543,15 +551,16 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
         const url = catalogUrl(ref, Object.keys(extra).length ? extra : undefined);
         const data = await resourceJson<CatalogResponse>(url, current, { signal, privateCatalog: query !== undefined || options?.privateCatalog },
           undefined, undefined, options?.observePage ? (fields, moved) => { headers = fields; redirected = moved; } : undefined,
-          live ? observe : undefined);
+          live ? observe : options?.strictPage ? strict => { strictPage = strict; } : undefined);
         if (!current()) return null;
         if (!Array.isArray(data?.metas)) throw new ProviderError("Invalid catalogue");
         // The Live cursor must see all memberships before the station veto is applied.
         const cards = catalogCards(data.metas);
         if ((type === "movie" || type === "series") && releaseWithheld(data)) cards.forEach(withholdRelease);
         // Even a malformed repeat with no display name can withdraw a previously accepted card.
-        if (!live) observe(true, data);
+        if (!live) observe(strictPage, data);
         if (data.metas.length && !cards.length) throw new ProviderError("Invalid catalogue");
+        if (headers && strictPage && !redirected) options?.reported?.(data, headers);
         const distinct = distinctTitles(cards, seen, options?.cardKey);
         const fresh = permits ? distinct.filter(permits) : distinct;
         issue = "";
@@ -569,7 +578,7 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
       } catch (error) {
         if (!current()) return null;
         // A later page with no readable body may still carry a header veto.
-        if (live) observe(true, {});
+        observe(strictPage, {});
         issue = providerIssue(error);
         return [];
       } finally { loading = false; }
@@ -771,6 +780,7 @@ interface MetadataRead {
 }
 /** Only an open detail page may retain the remaining candidates for a later viewer action. */
 interface DetailRequest extends MetadataRead {
+  onDemand?: boolean | ((value: unknown) => boolean);
   acceptsStation?: (transport: string) => boolean;
   focused?: boolean;
   current(): boolean;
@@ -784,6 +794,16 @@ export function recordingInstallationDenied(addon: Addon, type: string, id: stri
   const { manifest } = addon;
   return recordingDenied(addon) || manifestRecordingDenied(manifest) || recordingDenied(manifest) ||
     resourceDenied(manifest, type, id, recordingDenied, catalog);
+}
+
+function onDemandEntry(row: unknown, visible?: ResourceRead["onDemand"]) {
+  return (typeof visible !== "function" || visible(row)) && onDemandAllowed(row) && !(row && typeof row === "object" && "type" in row &&
+    typeof row.type === "string" && isLiveType(row.type.trim()));
+}
+
+export function onDemandPermitted(addon: Addon, type: string, id: string, catalog?: AddonCatalogDef) {
+  return onDemandAllowed(addon) && onDemandAllowed(addon.manifest) && (!catalog || onDemandAllowed(catalog)) &&
+    !resourceDenied(addon.manifest, type, id, row => !onDemandAllowed(row), catalog);
 }
 
 export function stationPermitted(addon: Addon, type: string, id: string, catalog: AddonCatalogDef) {
@@ -846,6 +866,9 @@ async function readMetadata(addon: Addon, url: string, type: string, id: string,
   }
   if (!request) return fetchJson<MetaResponse>(url, generation, undefined, (text, headers, redirected) =>
     parse(text, live && recordingMetadataDenied(text, headers, redirected)));
+  // The generic shared text flight cannot attest the headers of a bound visit.
+  if (request.onDemand) return resourceJson<MetaResponse>(url, request.current,
+    { signal: request.signal, onDemand: true }, undefined, generation);
   const { transportUrl, manifest } = addon;
   const key = JSON.stringify([transportUrl, manifest.id, manifest.version, type, id, globalThis.navigator?.languages]);
   const pending = request.owner && metadataFlights.get(key);
@@ -911,7 +934,7 @@ export async function fetchMeta(addons: Addon[], type: string, id: string, detai
   const locks = liveLocks();
   const seen = new Set<string>();
   const candidates = addons.filter(addon => {
-    if (!supportsResource(addon, "meta", type, id) ||
+    if (!supportsResource(addon, "meta", type, id) || (detail?.onDemand && !onDemandPermitted(addon, type, id)) ||
         (!locks.forSource(addon)({ type, id }) && !detail?.acceptsStation?.(addon.transportUrl))) return false;
     if (!detail) return true;
     const base = addonBaseDir(addon.transportUrl);
@@ -930,15 +953,27 @@ export async function fetchMeta(addons: Addon[], type: string, id: string, detai
       const url = `${base}/meta/${encodeURIComponent(type)}/${encodeId(id)}.json`;
       const data = await readMetadata(addon, url, type, id, generation, detail);
       if (!current()) return null;
-      if (!data?.meta) continue;
+      if (!data?.meta || (detail?.onDemand && !onDemandEntry(data.meta))) continue;
       let incomplete = false;
+      if (detail?.onDemand && Array.isArray(data.meta.videos)) {
+        const videos = data.meta.videos;
+        if (videos.length > 4096) continue;
+        const refused = new Set(videos.filter(video => !onDemandEntry(video, detail.onDemand) ||
+          !recommendationFacts(video)).map(video => video?.id));
+        if (refused.size) {
+          if (type !== "series") continue;
+          data.meta = { ...data.meta, videos: videos.filter(video => !refused.has(video?.id)) };
+          incomplete = true;
+        }
+      }
+      if (typeof detail?.onDemand === "function" && !detail.onDemand(data.meta)) continue;
       if (locks.restricted && detail?.acceptsStation?.(transport)) {
         if (!locks.stationResponse(addon)(data.meta)) continue;
       } else if (locks.restricted) {
         const permits = locks.forSource(addon);
         if (type === "series" && Array.isArray(data.meta.videos)) {
           const episodes = data.meta.videos.filter(permits);
-          incomplete = episodes.length !== data.meta.videos.length;
+          incomplete ||= episodes.length !== data.meta.videos.length;
           if (incomplete) data.meta = { ...data.meta, videos: episodes };
         }
         if (!permits(data.meta)) continue;
@@ -1011,6 +1046,10 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
   const seen = new Set<string>();
   const target = (addon: Addon) => {
     const request = streamRequestID(addon, type, id, listing?.movieVideoID);
+    if (typeof listing?.onDemand === "function" &&
+        !listing.onDemand({ id, metaId: listing.titleId, videoId: request, defaultVideoId: listing.movieVideoID })) return;
+    if (listing?.onDemand && (!onDemandPermitted(addon, type, id) ||
+        (request && request !== id && !onDemandPermitted(addon, type, request)))) return;
     if (locks.restricted && !listing?.acceptsStation?.(addon.transportUrl) &&
         !locks.forSource(addon)({ type, id, metaId: listing?.titleId, videoId: request, defaultVideoId: listing?.movieVideoID })) return;
     return request;
@@ -1067,8 +1106,14 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
           recordingRows.set(key, false);
         }
       }
-      const rows = !locks.restricted ? data.streams : data.streams.filter(
+      let rows = !locks.restricted ? data.streams : data.streams.filter(
         listing?.acceptsStation?.(transportUrl) ? locks.stationResponse(addon) : locks.forSource(addon));
+      if (listing?.onDemand) {
+        // A second signed locator for a refused path cannot reinstate it.
+        const refused = new Set(data.streams.flatMap(row => typeof row?.url === "string" &&
+          !onDemandEntry(row, listing.onDemand) ? [mediaPath(row.url)] : []));
+        rows = rows.filter(row => onDemandEntry(row, listing.onDemand) && (!row.url || !refused.has(mediaPath(row.url))));
+      }
       const streams = rows.map(displayStream).filter(isStreamRow);
       if (!streams.length) throw new ProviderError(data.streams.length ? "Invalid sources" : "No sources");
       if (observe) for (const row of streams) if (row.url) {

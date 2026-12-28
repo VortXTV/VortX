@@ -81,7 +81,11 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     /// task-local. nil = profile preference.
     @Published var sessionAudioLanguages: [String]? = nil
     /// Transient list projection only. It never changes ranking, best, settlement or playback receipts.
-    @Published private var quickFilterSession = SourceQuickFilterPolicy.Session()
+    @Published var nzbOrder = NZBDisplayOrder.original { didSet { orderedIndexerRows = nil } }
+    @Published private var quickFilterSession = SourceQuickFilterPolicy.Session() {
+        didSet { orderedIndexerRows = nil }
+    }
+    private var orderedIndexerRows: [SourceQuickFilterPolicy.Group]?
     private var quickFilterWork: Task<Void, Never>?
     var preparingQuickFilters: Bool { quickFilterSession.isPreparing }
     private var quickFilterIdentity: OutputIdentity?
@@ -93,9 +97,10 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     var sourceAddonIDs: [String] { quickFilterSession.index.groups.map(\.id) }
 
     var quickFilterGroups: [SourceQuickFilterPolicy.Group] {
-        quickFilterSession.displayed(
+        let groups = quickFilterSession.displayed(
             scopeIsCurrent: publishedIdentity == outputIdentity(for: context) && quickFilterIdentity == publishedIdentity,
             cacheIsCurrent: quickFilterCacheCapture.map { CredentialScopeRegistry.shared.isCurrent($0) } == true)
+        return applyingIndexerOrder(to: groups)
     }
 
     func setManualBest(_ enabled: Bool) {
@@ -718,6 +723,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             || next.mediaServerTarget != context.mediaServerTarget
         context = next
         if identityChanged {
+            if nzbOrder != .original { nzbOrder = .original }
             // A detached rebuild for the prior title/episode may still be running. Retire its generation and
             // synchronously remove every selectable output before asking the coalescer for the new identity.
             // Without this fence, one render after E2 -> E3 can still expose E2's rows and Watch-Now pick.
@@ -1362,5 +1368,49 @@ extension SourceListModel {
                   StreamRanking.releaseVerdict(row.stream) != .dead else { return nil }
         }
         return (row.stream, url, origin)
+    }
+}
+
+extension SourceListModel {
+    /// Only the secondary, manual list inside a direct provider changes. Keep all
+    /// ranked rows, score receipts and selection identities intact. Reuse this
+    /// projection until a filter, cache, rank or explicit order change invalidates it.
+    func applyingIndexerOrder(to groups: [SourceQuickFilterPolicy.Group]) -> [SourceQuickFilterPolicy.Group] {
+        guard nzbOrder != .original, !groups.isEmpty, !context.isKids, !quickFilterSession.manualBest,
+              quickFilterProfileID == ProfileStore.shared.activeID,
+              let capture = quickFilterCacheCapture, CredentialScopeRegistry.shared.isCurrent(capture),
+              let scope = core?.indexerRefusalScope(for: context.metaId) else { return groups }
+        if let orderedIndexerRows { return orderedIndexerRows }
+        guard let cache = debridCache?.confirmedCacheSnapshot, cache.capture == capture else { return groups }
+        let releases = UsenetReleaseMemory.shared.snapshot()
+        let refusals = UsenetIndexerRefusals.shared.snapshot(for: scope)
+        let result = groups.map { group in
+            guard group.id.hasPrefix("nzbindexer:"), group.addonRows.count > 1,
+                  group.addonRows.allSatisfy({ $0.stream.indexerEvidence?.scope == scope }) else { return group }
+            var display = group
+            display.addonRows = nzbOrder.sorted(group.addonRows) { row in
+                let stream = row.stream
+                let bytes = stream.indexerEvidence?.bytes
+                if nzbOrder == .largest || nzbOrder == .smallest {
+                    return .init(bytes: bytes, cached: false, status: .unknown)
+                }
+                let status: NZBDisplayOrder.Fact.Status
+                if refusals.penalizes(stream) {
+                    status = .failed
+                } else {
+                    switch StreamRanking.releaseVerdict(stream, in: releases) {
+                    case .dead?: status = .failed
+                    case .played?: status = releases.releaseOutcomes ? .played : .opened
+                    case .opened?: status = .opened
+                    case nil: status = .unknown
+                    }
+                }
+                return .init(bytes: bytes, cached: stream.usenetURLs.contains(where: cache.usenetURLs.contains),
+                             status: status)
+            }
+            return display
+        }
+        orderedIndexerRows = result
+        return result
     }
 }

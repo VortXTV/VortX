@@ -103,6 +103,7 @@ internal fun NzbIndexerTestResult(report: NzbIndexerTestReport, modifier: Modifi
             Text(headline, color = if (outcome.isSuccess) VortXTheme.colors.textPrimary else VortXTheme.colors.danger)
             capabilities?.let { Text(it, color = VortXTheme.colors.textSecondary) }
             timeTaken?.let { Text(it, color = VortXTheme.colors.textSecondary) }
+            report.quota?.let { NzbQuotaText(it) }
         }
     }
 }

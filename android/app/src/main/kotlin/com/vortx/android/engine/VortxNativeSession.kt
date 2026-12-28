@@ -2356,6 +2356,7 @@ internal class VortxNativeSession private constructor(
                               background: Boolean = false,
                               focused: FocusedMovieLookup? = null,
                               advanceStream: VortxResourceAddon? = null,
+                              admits: (() -> Boolean)? = null,
                               onUpdate: suspend (NativeProviderUpdate, UUID) -> Unit) = providerScope { batch ->
         val slot = begin(name, owner, batch)
         val decision = if (remainingPeerMs != null) Mutex() else null
@@ -2384,7 +2385,7 @@ internal class VortxNativeSession private constructor(
                 providerAdmission.run(leg.request.resource, background) { permit ->
                     // Once a usable description arrives, only the already active peer
                     // can improve it. Do not start a queued read during its grace period.
-                    val bridge = if (decision == null) bridge(name, slot) else decision.withLock {
+                    val bridge = if (decision == null) bridge(name, slot, admits) else decision.withLock {
                         check(!peerOnly) { "Metadata already selected" }
                         bridge(name, slot)
                     }

@@ -31,6 +31,7 @@ struct iOSLiveView: View {
                 Color.clear.frame(height: 0).scrollToTopAnchor()   // re-tap Live tab -> scroll here
                 if core.liveBoardRows.isEmpty {
                     if LiveStationPrivacy.current?.restrictsListings == true { LiveStationLockButton() }
+                    LiveOnDemandLink()
                     emptyState
                 } else if let board = LiveStationAccess().catalogue?.visible {
                     LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
@@ -110,7 +111,9 @@ struct iOSLiveView: View {
                 #if !CINEMA_UI_SMOKE_RENDERER
                 LiveMultiviewButton()
                 #endif
+                LiveOnDemandLink()
                 LiveChannelManagementButton()
+                LiveStationTransferButton()
                 #if !CINEMA_UI_SMOKE_RENDERER
                 LiveRecordingsButton()
                 #endif

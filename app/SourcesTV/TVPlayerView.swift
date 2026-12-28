@@ -1085,6 +1085,12 @@ struct TVPlayerView: View {
     // missed re-point degrades to "no engine write" (the correct-identity account write still lands and
     // syncLibraryNow pulls it) instead of a wrong-episode write that clobbers it on mtime.
     @State private var enginePlayerVideoId: String?
+
+    // Two missing video IDs do not grant an untracked play permission to
+    // update an earlier engine selection, including on pause, scrub or exit.
+    private var engineOwnsDisplayedVideo: Bool {
+        EpisodePlaybackIdentity.engineWritesAllowed(boundVideoID: enginePlayerVideoId, displayedVideoID: curMeta?.videoId)
+    }
     @State private var engineAttributionInitialized = false
     @State private var curDebridRef: DebridPlaybackRef?
     @State private var curSourceStream: CoreStream?
@@ -2783,10 +2789,8 @@ struct TVPlayerView: View {
               let historyDuration = automaticHistoryDuration(owner: integrityOwner) else { return }
         var clearsResumeFloor = true
         if let floor: Double = suppressedResumeFloor { clearsResumeFloor = position >= floor }
-        let playingVideoID: String? = curMeta?.videoId
-        let engineOwnsEpisode: Bool = enginePlayerVideoId == playingVideoID
         if terminalRewindGate.permitsExitProgressFlush,
-           assetSanityAccepted, !isCurrentLiveStream, engineOwnsEpisode, clearsResumeFloor, curSourceStream?.mediaServerResumeID == nil {
+           assetSanityAccepted, !isCurrentLiveStream, engineOwnsDisplayedVideo, clearsResumeFloor, curSourceStream?.mediaServerResumeID == nil {
             core.reportProgress(timeSeconds: position, durationSeconds: historyDuration,
                                 target: playbackMutationTarget)   // flush final position (never for live)
         }
@@ -3069,7 +3073,7 @@ struct TVPlayerView: View {
                     if assetSanityAttempt.isAccepted(owner: loadToken),
                        let position = admittedProgressPosition(currentTime, owner: loadToken),
                        let historyDuration = automaticHistoryDuration(owner: loadToken),
-                       !isCurrentLiveStream, enginePlayerVideoId == curMeta?.videoId, curSourceStream?.mediaServerResumeID == nil,
+                       !isCurrentLiveStream, engineOwnsDisplayedVideo, curSourceStream?.mediaServerResumeID == nil,
                        suppressedResumeFloor == nil || position >= (suppressedResumeFloor ?? 0) {
                         core.reportProgress(timeSeconds: position, durationSeconds: historyDuration,
                                             target: playbackMutationTarget)
@@ -3392,7 +3396,7 @@ struct TVPlayerView: View {
                     // lands) rather than clobbering the previous episode's position with a fresh mtime.
                     // Same floor as saveProgress: a remux replay that restarted at 0 (suppressed resume) must
                     // not regress the ENGINE library's resume point either, until playback passes it.
-                    if enginePlayerVideoId == curMeta?.videoId, curSourceStream?.mediaServerResumeID == nil,
+                    if engineOwnsDisplayedVideo, curSourceStream?.mediaServerResumeID == nil,
                        suppressedResumeFloor == nil || d >= (suppressedResumeFloor ?? 0) {
                         core.reportProgress(timeSeconds: d, durationSeconds: historyDuration,
                                             target: playbackMutationTarget)   // engine progress
@@ -17363,7 +17367,7 @@ struct TVPlayerView: View {
             saveProgress(at: scrubTarget)
         } else if assetSanityAttempt.isAccepted(owner: coordinator.player?.activeLoadToken),
            let historyDuration = automaticHistoryDuration(owner: coordinator.player?.activeLoadToken),
-           !isCurrentLiveStream, historyDuration > 0, enginePlayerVideoId == curMeta?.videoId,
+           !isCurrentLiveStream, historyDuration > 0, engineOwnsDisplayedVideo,
            skipTimeline.permitsHistory(at: scrubTarget, duration: historyDuration, pending: skipTimingPending),
            suppressedResumeFloor == nil || scrubTarget >= (suppressedResumeFloor ?? 0) {
             core.reportProgress(timeSeconds: scrubTarget, durationSeconds: historyDuration,

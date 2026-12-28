@@ -542,7 +542,7 @@ struct LiveChannelLayout: Codable, Equatable {
         if !hiddenChannels.insert(key).inserted { hiddenChannels.remove(key) }
     }
 
-    fileprivate static func digest(_ value: String) -> Bool {
+    static func digest(_ value: String) -> Bool {
         value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
@@ -732,6 +732,68 @@ final class LiveTVPreferences: ObservableObject {
         guard groups(for: scope, current: current) == next else { return false }
         layoutRevision = UUID()
         return true
+    }
+
+    /// Store only hashes of exact associations in this account and viewer's local slot.
+    func onDemandSeparations(scope: LiveChannelLayout.Scope, current: () -> Bool) -> Set<String>? {
+        guard let key = layoutKey(scope), current() else { return nil }
+        let slot = key + ".onDemand"
+        guard let data = storage.data(forKey: slot) else {
+            guard !storage.containsValue(forKey: slot), current(), scope.binding == binding else { return nil }
+            return []
+        }
+        guard data.count <= 65_536, let values = try? JSONDecoder().decode([String].self, from: data),
+              values.count <= 500, values.allSatisfy(LiveChannelLayout.digest), Set(values).count == values.count,
+              current(), scope.binding == binding else { return nil }
+        return Set(values)
+    }
+
+    func changeOnDemandSeparations(_ values: Set<String>, replacing previous: Set<String>,
+                                   scope: LiveChannelLayout.Scope, current: () -> Bool) -> Bool {
+        guard let key = layoutKey(scope), values.count <= 500, values.allSatisfy(LiveChannelLayout.digest),
+              onDemandSeparations(scope: scope, current: current) == previous,
+              let data = try? LiveTVJSON.encoder().encode(values.sorted()),
+              current(), scope.binding == binding else { return false }
+        storage.setData(values.isEmpty ? nil : data, forKey: key + ".onDemand")
+        return onDemandSeparations(scope: scope, current: current) == values
+    }
+
+    /// A merge can only append to the two lists the viewer reviewed. Read back both
+    /// values before publishing. Undo a refused second write only while we own the first.
+    func mergeStationTransfer(_ next: [String], groups additions: LiveStationGroups,
+                              previous: [String], previousGroups: LiveStationGroups,
+                              scope: LiveChannelLayout.Scope, current: () -> Bool) -> Bool {
+        guard let slot = groupSlot(scope), current(), favourites == previous,
+              next.starts(with: previous), next.count <= LiveTVLibraryPolicy.favouriteLimit,
+              Set(next).count == next.count, additions.valid, additions.items.starts(with: previousGroups.items),
+              additions.home == previousGroups.home, additions.favouriteOrder == previousGroups.favouriteOrder,
+              next != previous || additions != previousGroups,
+              groups(for: scope, current: current) == previousGroups,
+              let groupData = try? LiveTVJSON.encoder().encode(additions), groupData.count <= 700_000,
+              let favouriteData = try? LiveTVJSON.encoder().encode(next) else { return false }
+        let favouriteSlot = key(Self.favouritesKey)
+        let old = storage.data(forKey: favouriteSlot)
+        let saved = old.flatMap { try? JSONDecoder().decode([String].self, from: $0) }
+        guard saved == previous || (previous.isEmpty && !storage.containsValue(forKey: favouriteSlot)),
+              current(), scope.binding == binding, favourites == previous else { return false }
+        if next != previous {
+            storage.setData(favouriteData, forKey: favouriteSlot)
+            guard storage.data(forKey: favouriteSlot) == favouriteData else { return false }
+        }
+        func owns() -> Bool { current() && scope.binding == binding && favourites == previous }
+        if additions != previousGroups, owns(), groups(for: scope, current: owns) == previousGroups {
+            storage.setData(groupData, forKey: slot)
+        }
+        guard owns(), groups(for: scope, current: owns) == additions,
+              storage.data(forKey: favouriteSlot) == (next == previous ? old : favouriteData), owns() else {
+            if next != previous, owns(), storage.data(forKey: favouriteSlot) == favouriteData {
+                storage.setData(old, forKey: favouriteSlot)
+            }
+            return false
+        }
+        if next != previous { favourites = next }
+        if additions != previousGroups, scope.binding == binding { layoutRevision = UUID() }
+        return scope.binding == binding
     }
 
     private func repairSlot(_ scope: LiveChannelLayout.Scope) -> String? {

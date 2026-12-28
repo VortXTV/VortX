@@ -214,6 +214,15 @@ function move(dir: Dir): void {
   if (!current) return;
   // Left and right move the caret. Traverse every field in reading order, including
   // adjacent columns, with just the two remaining remote or controller directions.
+  const index = current.closest<HTMLElement>("#discover-index");
+  if (index && (dir === "up" || dir === "down")) {
+    const title = index.querySelector<HTMLElement>('[data-browse="title"]');
+    const person = index.querySelector<HTMLElement>('[data-browse="person"]');
+    const role = index.querySelector<HTMLElement>('[data-browse="role"][aria-pressed="true"]');
+    const target = dir === "down" ? current === title ? person : current === person ? role : null
+      : current === person ? title : current.dataset.browse === "role" ? person : null;
+    if (target) { focusEl(target); return; }
+  }
   const filters = current.closest<HTMLElement>("#discover-editor");
   if (filters && (dir === "up" || dir === "down")) {
     const save = filters.querySelector<HTMLElement>('[data-discover="save"]:not([disabled])');
@@ -300,13 +309,15 @@ function back(canExit = true): boolean {
     const shuffle = detail.querySelector<HTMLButtonElement>('[data-shuffle="toggle"][aria-expanded="true"]');
     const clear = detail.querySelector<HTMLButtonElement>(".episode-clear:not([hidden])");
     const labels = detail.querySelector<HTMLButtonElement>('[data-action="episode-options"][aria-expanded="true"]');
-    const cast = detail.querySelector<HTMLButtonElement>("[data-cast-return]");
-    if (shuffle || clear || labels || cast) {
+    const back = detail.querySelector<HTMLButtonElement>("[data-cast-return]") ??
+      detail.querySelector<HTMLButtonElement>("[data-on-demand-episode]");
+    if (shuffle || clear || labels || back) {
       const trailer = detail.querySelector<HTMLButtonElement>('.trailer-overlay [data-action="close-trailer"]');
-      (trailer ?? shuffle ?? clear ?? labels ?? cast)?.click();
+      (trailer ?? shuffle ?? clear ?? labels ?? back)?.click();
       return true;
     }
-    navigate({ name: detail.querySelector("[data-mix-return]") ? "library" : "home" });
+    navigate({ name: detail.querySelector("[data-on-demand-return]") ? "live" :
+      detail.querySelector("[data-mix-return]") ? "library" : "home" });
     return true;
   }
   // Several Settings editors can coexist. The focused one (or its opener)
@@ -340,12 +351,19 @@ function back(canExit = true): boolean {
     }
     fallback ??= dismiss;
   }
+  const index = el("discover-index");
+  if (index && !index.hidden && parseRoute().name === "discover") {
+    index.querySelector<HTMLElement>('[data-browse="cancel"]')?.click();
+    return true;
+  }
   const filters = el("discover-editor");
   if (filters && !filters.hidden && parseRoute().name === "discover") {
     filters.querySelector<HTMLElement>('[data-discover="cancel"]')?.click();
     return true;
   }
 
+  const clear = el("discover-filters")?.querySelector<HTMLElement>('[data-browse="clear"]');
+  if (clear && !clear.hidden && parseRoute().name === "discover") { clear.click(); return true; }
   if (fallback) { fallback.click(); return true; }
   if (parseRoute().name === "offline") {
     const cancel = el("main")?.querySelector<HTMLElement>("[data-offline-cancel]:not([hidden]), [data-offline-stop]");
@@ -399,7 +417,7 @@ function onKeydown(e: KeyboardEvent): void {
   if (!active) return;
   const editing = isTextInput(document.activeElement);
   if (editing && (e.isComposing || e.keyCode === 229) &&
-      (document.activeElement?.classList.contains("episode-query") || document.activeElement?.closest("#discover-editor"))) return;
+      (document.activeElement?.classList.contains("episode-query") || document.activeElement?.closest("#discover-editor, #discover-index"))) return;
 
   // BACK first, on every surface (including over the player).
   if (

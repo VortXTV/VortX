@@ -1768,3 +1768,43 @@ test("only a sound-capable desktop offers per-codec receiver requests and locked
   codec(1).click();
   assert.equal(JSON.parse(values.get(key)).codecs, 4, "retired bridge cannot arm a new receiver");
 });
+
+test("Usenet format preview changes only fictional fields, never contacts a provider or saves a setting", t => {
+  const old = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; throw Error("No preview requests"); };
+  t.after(() => { globalThis.fetch = old; });
+  for (const tv of [true, false]) {
+    document.documentElement.classList.toggle("tv", tv);
+    renderSettings(host, [{ transportUrl: "https://provider.invalid/private/manifest.json",
+      manifest: { name: "Confidential", id: "secret" } }]);
+    const saved = new Map(values);
+    apply("usenet format");
+    assert.deepEqual(visible(), ["Usenet"]);
+    const panel = get('[data-section="usenet"]');
+    const example = panel.querySelector("[data-usenet-example]");
+    assert.equal(example?.getAttribute("role"), "status");
+    assert.doesNotMatch(panel.innerHTML, /Confidential|secret|https?:|PrivateViewer/);
+    assert.match(panel.textContent, /quota.*reset/i);
+    assert.match(panel.textContent, /connections/i);
+    const before = example.textContent;
+    const controls = panel.querySelectorAll('[data-action="usenet-preview"]');
+    assert.deepEqual(controls.map(button => button.textContent), ["Provider", "Title", "Description"]);
+    for (const button of controls) {
+      const text = example.textContent;
+      button.focus();
+      button.click();
+      assert.equal(document.activeElement, button);
+      assert.equal(button.getAttribute("aria-pressed"), "false");
+      assert.notEqual(example.textContent, text);
+    }
+    assert.match(example.textContent, /choose.*field/i);
+    for (const button of controls) button.click();
+    assert.equal(example.textContent, before);
+    assert.deepEqual(values, saved);
+    assert.equal(calls, 0);
+  }
+  profiles.setNativeProfiles("fixture", [{ id: "child", name: "Child", look: {}, binding: "child", kids: true }]);
+  renderSettings(host);
+  assert.equal(action("usenet-preview"), null);
+});

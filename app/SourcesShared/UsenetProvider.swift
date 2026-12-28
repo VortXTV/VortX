@@ -920,6 +920,9 @@ struct UsenetProviderView: View {
                         .labelsHidden()
                 }
             }
+            Text("Saved connection limit · \(server.maxConnections)")
+                .font(Theme.Typography.label)
+                .foregroundStyle(Theme.Palette.textSecondary)
             if server.usage == .backup {
                 Text("Backup · confirmed missing articles only")
                     .font(Theme.Typography.label)
@@ -1035,6 +1038,16 @@ struct UsenetProviderView: View {
                     #if os(iOS)
                     .keyboardType(.numberPad)
                     #endif
+
+                if UsenetProviderCopy.playsOnDevice {
+                    Text("Choose 1–100 connections. Leave room for other devices on your plan. Lower this limit if the server refuses connections.")
+                        .font(Theme.Typography.label)
+                        .foregroundStyle(Theme.Palette.textSecondary)
+                } else {
+                    Text("You can save 1–100 connections. Lite uses TorBox, so this setting does not change playback here.")
+                        .font(Theme.Typography.label)
+                        .foregroundStyle(Theme.Palette.textSecondary)
+                }
 
                 Text("Logins are encrypted. Most providers use port 563. Check your provider’s secure port before saving.")
                     .font(Theme.Typography.label)

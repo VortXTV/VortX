@@ -1,0 +1,34 @@
+<resources>
+    <string name="retry_indexer">Indexer %1$d</string>
+    <string name="retry_addon">Add-on %1$d</string>
+    <string name="retry_provider">Retry %1$s</string>
+    <string name="retry_failed_again">Still unavailable · Retry %1$s</string>
+    <string name="retry_cancel">Checking %1$s · Cancel</string>
+    <string name="retry_offline">Offline · %1$s</string>
+    <string name="retry_restored">Restored · %1$s</string>
+    <string name="retry_empty">No new sources · %1$s</string>
+    <string name="retry_dismiss">Dismiss this result</string>
+    <string name="nzb_order_title">Usenet · %1$s</string>
+    <string name="nzb_order_original">Original order</string>
+    <string name="nzb_order_largest">Largest first</string>
+    <string name="nzb_order_smallest">Smallest first</string>
+    <string name="nzb_order_availability">Availability · Ready first</string>
+    <string name="nzb_order_status">Status · Previously opened first</string>
+    <string name="nzb_quota_unknown">No request allowance reported yet.</string>
+    <string name="nzb_quota_remaining">Last reported · %1$d requests left</string>
+    <string name="nzb_quota_limit">Reported limit · %1$d requests</string>
+    <string name="nzb_quota_full">Last reported · %1$d of %2$d requests left</string>
+    <string name="nzb_quota_reset">Reported reset · %1$s</string>
+    <string name="nzb_quota_retry">Try again after %1$s</string>
+    <string name="nzb_quota_advice">If searches run out, use ID or title search instead of Both. Check the allowance on your indexer account before retrying.</string>
+    <string name="nzb_connections_saved">Saved connection limit · %1$d</string>
+    <string name="nzb_connections_advice">Choose 1–100 connections within your plan. Leave room for other devices. Start with 4 or fewer and reduce the limit if the server refuses connections. The local segment reader uses up to 4 at once.</string>
+    <string name="nzb_preview_toggle">Preview source formatting</string>
+    <string name="nzb_preview_explain">Arrange {provider}, {title} and {description} using sample data. This preview stays on this screen and never changes your sources.</string>
+    <string name="nzb_preview_format">Sample format</string>
+    <string name="nzb_preview_provider">Example indexer</string>
+    <string name="nzb_preview_title">Moonrise</string>
+    <string name="nzb_preview_description">1080p · 3.2 GB</string>
+    <string name="nzb_preview_invalid">Use at least one of the three fields shown above. Keep the text to three lines and omit links.</string>
+    <string name="nzb_preview_reset">Reset example</string>
+</resources>

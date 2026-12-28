@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="server_browse_refine">Поиск и фильтры</string>
+    <string name="server_browse_query">Название содержит</string>
+    <string name="server_browse_local">Фильтры действуют на этой странице и на следующих страницах, которые вы откроете.</string>
+    <string name="server_browse_server">Искать на сервере</string>
+    <string name="server_browse_server_note">Текст или буква отправляются только при поиске на сервере. В результатах будут только названия из этой медиатеки.</string>
+    <string name="server_browse_searching">Результаты поиска «%1$s»</string>
+    <string name="server_browse_end_search">Завершить поиск</string>
+    <string name="server_browse_initial">Переход по первой букве</string>
+    <string name="server_browse_symbol">Цифры и символы</string>
+    <string name="server_browse_genre">Жанр</string>
+    <string name="server_browse_date">Даты · За последние 30 дней</string>
+    <string name="server_browse_added">Недавно добавлены</string>
+    <string name="server_browse_released">Новые релизы</string>
+    <string name="server_browse_added_unknown">Дата добавления неизвестна</string>
+    <string name="server_browse_released_unknown">Дата выхода неизвестна</string>
+    <string name="server_browse_row_added">Добавлено %1$s</string>
+    <string name="server_browse_row_released">Дата выхода %1$s</string>
+    <string name="server_browse_status">Статус просмотра на сервере</string>
+    <string name="server_browse_played">Просмотрено</string>
+    <string name="server_browse_unwatched">Не просмотрено</string>
+    <string name="server_browse_unknown">Неизвестно</string>
+    <string name="server_browse_unknown_played">Статус просмотра неизвестен</string>
+    <string name="server_browse_history">Просмотр медиатеки не меняет историю и позицию воспроизведения. Импорт прогресса выбирается отдельно в плеере.</string>
+    <string name="server_browse_all">Все</string>
+    <string name="server_browse_clear">Сбросить фильтры</string>
+    <string name="server_browse_cancel">Отмена</string>
+    <string name="server_browse_apply">Показать %1$d</string>
+    <string name="server_browse_empty">На этой странице совпадений нет. Измените фильтры или откройте другую страницу.</string>
+    <string name="server_browse_position">Начать с результата 1–%1$d</string>
+    <string name="server_browse_go">Перейти</string>
+    <string name="server_browse_count">На странице %1$d из %2$d</string>
+    <string name="server_browse_start">С позиции %1$d из %2$d</string>
+    <string name="server_browse_page">Страница %1$d</string>
+    <string name="server_browse_previous">Назад</string>
+    <string name="server_browse_next">Далее</string>
+    <string name="server_browse_credits">На моих серверах</string>
+    <string name="server_browse_credit_note">Показаны только названия, подтверждённые по идентификатору на страницах медиатеки, открытых в этом сеансе.</string>
+    <string name="server_browse_credit_empty">На открытых страницах совпадений нет. Другие названия могут быть доступны.</string>
+    <string name="server_browse_credit_all">Все работы</string>
+    <string name="server_browse_credit_server">%1$s · %2$s</string>
+    <string name="server_browse_credit_number">%1$s · %2$d</string>
+    <string name="server_browse_index_hint">В указателе сохраняются первые буквы с открытых страниц. Переход откроет первую подходящую страницу.</string>
+    <string name="server_browse_jump_letter">Перейти к %1$s</string>
+    <string name="server_browse_search_letter">Искать %1$s на сервере</string>
+</resources>

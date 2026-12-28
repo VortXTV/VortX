@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.iptv.LivePublicationAccess
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.sources.CanonicalContentIdentity
@@ -15,7 +16,16 @@ internal object VortxResourceProjection {
     }
     fun entry(group: VortxResourceGroup, request: VortxResourceRequest, registry: List<VortxResourceAddon>): JSONObject {
         val addon = requireNotNull(registry.find { it.id == group.addonId }) { "Unknown source identity" }
-        val content = if (group.status == "ready") {
+        val content = if (group.status == "ready" && request.resource == VortxResourceRequest.Resource.CATALOG) {
+            // The presentation array loses its envelope. Keep only the veto, never any account fields.
+            val envelope = JSONObject(requireNotNull(group.contentJson))
+            val metas = envelope.getJSONArray(request.resource.contentKey)
+            val items = List(metas.length(), metas::getJSONObject)
+            JSONObject().put("type", "Ready").put("content", JSONArray(items)).also {
+                if (!LivePublicationAccess.permits(envelope, request.type == "movie" || request.type == "series"))
+                    it.put("displayDenied", true)
+            }
+        } else if (group.status == "ready") {
             val items = group.items(request.resource)
             val payload = when (request.resource) {
                 VortxResourceRequest.Resource.META, VortxResourceRequest.Resource.MANIFEST -> items.firstOrNull() ?: JSONObject.NULL

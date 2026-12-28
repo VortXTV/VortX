@@ -1,6 +1,8 @@
 package com.vortx.android.ui.tv
 
 import com.vortx.android.ui.components.LiveMultiview
+import com.vortx.android.ui.components.LiveOnDemandBrowser
+import com.vortx.android.ui.components.LiveTransferPanel
 import com.vortx.android.ui.components.LiveBackupEditor
 import com.vortx.android.ui.components.LiveRecordLibraryButton
 import com.vortx.android.ui.components.LiveHistoryButton
@@ -138,6 +140,8 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                 var locking by remember(board) { mutableStateOf(false) }
                 var editing by remember(board) { mutableStateOf(false) }
                 val backupAccess = rememberLiveBackupAccess(publisher)
+                var onDemand by remember(board, backupAccess) { mutableStateOf(false) }
+                var transfer by remember(board, backupAccess) { mutableStateOf(false) }
                 var multiview by remember(board, backupAccess) { mutableStateOf(false) }
                 var editingBackups by remember(board, backupAccess, openedFor.backupRevision) { mutableStateOf(false) }
                 // The tile, guide, Previous and reminders all lead to source selection.
@@ -150,7 +154,17 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                     CompositionLocalProvider(LocalLiveBoardCurrent provides current, LocalLiveStationBoard provides board,
                         LocalLiveRecordViewModel provides viewModel,
                         LocalFixtureViewer provides backupAccess?.let { FixtureViewer(publisher, it) }) {
-                        if (multiview && backupAccess != null) {
+                        if (onDemand && backupAccess != null) {
+                            LiveSettingsGate(publisher, true, modifier, current, { onDemand = false }) { allowed ->
+                                LiveOnDemandBrowser(viewModel, s, live, openedFor, publisher, backupAccess, allowed,
+                                    tv = true, modifier = modifier, open = onItem) { onDemand = false }
+                            }
+                        } else if (transfer && backupAccess != null) {
+                            LiveSettingsGate(publisher, true, modifier, current, { transfer = false }) { allowed ->
+                                LiveTransferPanel(viewModel, s, board, live, openedFor, publisher, { backupAccess() && allowed() },
+                                    tv = true, modifier = modifier) { transfer = false }
+                            }
+                        } else if (multiview && backupAccess != null) {
                             LiveMultiview(viewModel, s, board, publisher, backupAccess, tv = true) { multiview = false }
                         } else if (locking) {
                             LiveLockEditor(publisher, s.data, board, true, modifier) { locking = false }
@@ -184,6 +198,14 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                                     TvLiveContent(board, live, open, Modifier, onGuide = { numberInput.cancel(); showGuide = true },
                                         onLocks = { numberInput.cancel(); if (current()) locking = true },
                                         onOpenRecordings = numberInput::cancel,
+                                        onDemand = backupAccess?.let { allowed -> {
+                                            numberInput.cancel()
+                                            if (allowed() && current()) onDemand = true
+                                        } },
+                                        onTransfer = backupAccess?.let { allowed -> {
+                                            numberInput.cancel()
+                                            if (allowed() && current()) transfer = true
+                                        } },
                                         onMultiview = backupAccess?.let { allowed -> {
                                             numberInput.cancel()
                                             if (allowed() && current()) multiview = true
@@ -216,6 +238,8 @@ private fun TvLiveContent(
     modifier: Modifier,
     onGuide: () -> Unit,
     onOpenRecordings: () -> Unit,
+    onDemand: (() -> Unit)?,
+    onTransfer: (() -> Unit)?,
     onMultiview: (() -> Unit)?,
     onManage: () -> Unit,
     onLocks: () -> Unit,
@@ -275,6 +299,9 @@ private fun TvLiveContent(
                     horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                 ) {
                     if (board.channels.isNotEmpty()) TvFilterChip(stringResource(R.string.live_guide_title), false, onGuide)
+                    if (onDemand != null) TvFilterChip(stringResource(R.string.live_vod_title), false, onDemand,
+                        modifier = if (rails.isEmpty() && board.playlists.isEmpty() && board.lockSources.isEmpty())
+                            Modifier.focusRequester(firstCardFocus) else Modifier)
                     if (onMultiview != null && board.channels.isNotEmpty()) {
                         TvFilterChip(stringResource(R.string.live_wall_title), false, onMultiview)
                     }
@@ -290,6 +317,9 @@ private fun TvLiveContent(
                     if (onBackups != null && board.channels.isNotEmpty()) {
                         TvFilterChip(stringResource(R.string.live_backups), false, onBackups)
                     }
+                    if (onTransfer != null && board.channels.isNotEmpty()) {
+                        TvFilterChip(stringResource(R.string.live_transfer_title), false, onTransfer)
+                    }
                     LiveRecordLibraryButton(tv = true, beforeOpen = onOpenRecordings)
                     LiveHistoryButton(live, state, history, tv = true, beforeOpen = onOpenRecordings)
                     if (previous != null) {
@@ -299,7 +329,7 @@ private fun TvLiveContent(
                     }
                 }
             }
-            board.visibilityMessage()?.let { message ->
+            (board.visibilityMessage() ?: R.string.live_vod_no_live.takeIf { board.channels.isEmpty() })?.let { message ->
                 item(key = "live-hidden") {
                     Text(stringResource(message), style = VortXTheme.type.body,
                         modifier = Modifier.padding(horizontal = TvDimens.edge))

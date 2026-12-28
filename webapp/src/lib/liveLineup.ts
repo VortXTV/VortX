@@ -471,17 +471,31 @@ export class LiveLineup {
     } catch { return false; }
   }
 
-  save(draft: LiveDraft): boolean {
+  save(draft: LiveDraft, undo?: (() => boolean)[]): boolean {
     if (!this.editable || draft.revision !== this.revision) return false;
     const next = draft.serialise(this.stamp);
     if ((next?.length ?? 0) > MAX_LENGTH || !this.current()) return false;
     if (next === this.raw) return true;
+    const previous = this.raw;
     try {
       if (next === null) this.storage.removeItem(this.key);
       else this.storage.setItem(this.key, next);
       if (!this.admitted() || this.storage.getItem(this.key) !== next || !this.admitted()) return false;
       this.raw = next;
-      this.revision = Symbol();
+      const revision = this.revision = Symbol();
+      // A multi-playlist import can run out of space on a later write. Restore
+      // this exact snapshot only while both the viewer and our write still match.
+      undo?.push(() => {
+        if (previous === undefined || this.revision !== revision || !this.current()) return false;
+        try {
+          if (previous === null) this.storage.removeItem(this.key);
+          else this.storage.setItem(this.key, previous);
+          if (this.storage.getItem(this.key) !== previous || !this.admitted()) return false;
+          this.raw = previous;
+          this.revision = Symbol();
+          return true;
+        } catch { return false; }
+      });
       return true;
     } catch { return false; }
   }

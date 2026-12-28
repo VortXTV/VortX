@@ -185,19 +185,24 @@ object TMDBPersonClient {
     suspend fun personCredits(id: Int): List<MetaItem> {
         if (id <= 0) return emptyList()
         val obj = getJson("/person/$id/combined_credits") ?: return emptyList()
+        return creditItems(id, obj)
+    }
+
+    internal fun creditItems(id: Int, obj: JSONObject): List<MetaItem> {
+        if (id <= 0 || obj.opt("id") != id) return emptyList()
         val cast = obj.optJSONArray("cast") ?: return emptyList()
         val seen = HashSet<String>()
         data class Ranked(val item: MetaItem, val popularity: Double, val date: String)
         val ranked = ArrayList<Ranked>(cast.length())
         for (i in 0 until cast.length()) {
             val entry = cast.optJSONObject(i) ?: continue
-            val tid = entry.optInt("id", 0).takeIf { it > 0 } ?: continue
-            val media = entry.optStringOrNull("media_type") ?: "movie"
+            val tid = (entry.opt("id") as? Int)?.takeIf { it > 0 } ?: continue
+            val media = entry.optStringOrNull("media_type") ?: continue
             if (media != "movie" && media != "tv") continue
             val name = (entry.optStringOrNull("title") ?: entry.optStringOrNull("name")) ?: continue
             val posterPath = entry.optStringOrNull("poster_path") ?: continue
             val cid = "tmdb:$tid"
-            if (!seen.add(cid)) continue
+            if (!seen.add("$media:$cid")) continue
             val date = entry.optStringOrNull("release_date") ?: entry.optStringOrNull("first_air_date") ?: ""
             ranked += Ranked(
                 item = MetaItem(

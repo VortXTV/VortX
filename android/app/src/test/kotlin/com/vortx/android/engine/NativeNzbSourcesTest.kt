@@ -31,6 +31,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
@@ -159,6 +160,7 @@ class NativeNzbSourcesTest {
     }
     private class Transport : VortxResourceTransport {
         var failStreams = false
+        var fails: (String) -> Boolean = { false }
         var beforeLoad: (JSONObject) -> Unit = {}
         var contentOverride: (JSONObject, String) -> JSONObject? = { _, _ -> null }
         val streamCalls = AtomicInteger()
@@ -180,7 +182,7 @@ class NativeNzbSourcesTest {
                 .put("releaseInfo", "2024").put("videos", JSONArray().put(JSONObject().put("id", "tt123456:1:2").put("season", 1).put("episode", 2).put("title", "Second"))))
             return JSONObject().put("kind", "resource_result").put("requestId", input.getString("requestId")).put("generation", input.getLong("generation"))
                 .put("request", request).put("cancelled", false).put("groups", JSONArray().put(JSONObject().put("addonId", addonId)
-                    .put("status", if (stream && failStreams) "error" else "ready").put("content", content))).toString()
+                    .put("status", if (stream && (failStreams || fails(addon.getString("transportUrl")))) "error" else "ready").put("content", content))).toString()
         }
     }
     private fun open(transport: Transport = Transport(), kids: Boolean = false, blockedMeta: Boolean = false, addonCount: Int = 1) =
@@ -1280,6 +1282,254 @@ class NativeNzbSourcesTest {
             val repo = repository(ConfigSource(account)) { session }
             repo.mediaServerStreams(detail, ep.id) { _, _, _, _, _ -> error("Kids lookup forbidden") }
                 .collect { assertTrue(it.groups.all { group -> group.streams.none(StreamSource::isMediaServer) }) }
+        }
+    }
+
+    @Test fun retryFailedAddonAndIndexerKeepsOriginalRowsAndOnlyRepeatsTheChosenSearch() = runBlocking {
+        val source = ConfigSource(account).also { it.configs = listOf(config("one"), config("two")) }
+        val queries = CopyOnWriteArrayList<Pair<String, NzbSearch>>()
+        var broken = true
+        source.search = { config, _, search ->
+            queries += config.id to search
+            if (broken && config.id == "one") Result.failure(NzbFailure.Transport)
+            else Result.success(listOf(release().copy(enclosureUrl = "https://fixture.invalid/${config.id}")))
+        }
+        val transport = Transport()
+        val requests = CopyOnWriteArrayList<String>()
+        transport.beforeLoad = { input ->
+            requests += input.getJSONObject("request").getString("resource") + input.getJSONArray("addons")
+                .getJSONObject(0).getString("transportUrl")
+        }
+        transport.fails = { broken && it != peerUrl }
+        open(transport, addonCount = 2).use { session ->
+            val repo = repository(source) { session }
+            val episode = Episode("tt123456:1:2", "Second", 1, 2)
+            val original = repo.streamUpdates(MediaType.SERIES, "tt123456", episode.id).last()
+            val publication = requireNotNull(original.sourcePublicationId)
+            val notices = repo.sourceFailures(publication)
+            assertEquals(2, notices.size)
+            assertEquals(listOf("peer1.invalid", "two"), original.groups.map { it.addon })
+            val peer = original.groups.first().streams.single()
+            val other = original.groups.last().streams.single()
+            assertTrue(other.measurement is SourceMeasurement.Nzb)
+            assertEquals(4, requests.size)
+            assertEquals(2, queries.size)
+            val addon = notices.single { !it.indexer }
+            val indexer = notices.single { it.indexer }
+            assertNull(repo.retrySource(publication, addon) { false })
+            assertNull(repo.retrySource(publication, indexer) { false })
+            assertEquals(4, requests.size)
+            assertEquals(2, queries.size)
+            broken = false
+            val first = requireNotNull(repo.retrySource(publication, indexer) { true })
+            assertEquals(4, requests.size)
+            assertEquals(3, queries.size)
+            assertEquals(queries.first { it.first == "one" }, queries.last())
+            assertEquals(listOf("peer1.invalid", "one", "two"), first.groups.map { it.addon })
+            assertEquals(listOf(addon), repo.sourceFailures(publication))
+            assertNull(repo.retrySource(publication, indexer) { true })
+            val final = requireNotNull(repo.retrySource(publication, addon) { true })
+            assertEquals(3, queries.size)
+            assertEquals(5, requests.size)
+            assertEquals("streamhttps://addon.invalid/manifest.json", requests.last())
+            assertEquals(listOf("addon.invalid", "peer1.invalid", "one", "two"), final.groups.map { it.addon })
+            assertSame(peer, final.groups[1].streams.single())
+            assertSame(other, final.groups[3].streams.single())
+            for (group in final.groups) {
+                val row = group.streams.single()
+                val playback = repo.resolve(row, episode).getOrThrow().playbackContext!!
+                assertEquals(episode.id, playback.videoId)
+                assertEquals("tt123456", playback.contentId)
+            }
+            assertTrue(repo.sourceFailures(publication).isEmpty())
+        }
+    }
+
+    @Test fun allFailedRetainsErrorAndRecoversWithoutReloadingMetadata() = runBlocking {
+        val transport = Transport().also { it.failStreams = true }
+        open(transport).use { session ->
+            val repo = repository(ConfigSource(account)) { session }
+            val error = repo.streams(MediaType.MOVIE, "tt123456").exceptionOrNull() as SourceLookupFailed
+            val notice = repo.sourceFailures(error.publication).single()
+            assertNull(repo.retrySource(error.publication, notice) { true })
+            assertEquals(listOf(notice), repo.sourceFailures(error.publication))
+            transport.failStreams = false
+            val result = requireNotNull(repo.retrySource(error.publication, notice) { true })
+            assertEquals(3, transport.streamCalls.get())
+            assertTrue(repo.resolve(result.groups.single().streams.single()).isSuccess)
+            assertTrue(repo.sourceFailures(error.publication).isEmpty())
+        }
+    }
+
+    @Test fun lateCancellationOrChangedViewerAtDeliveryCannotLoseOrStealTheOriginalSlot() = runBlocking {
+        for (change in listOf("cancel", "offline", "revision", "owner", "profile", "account-return")) {
+            val source = ConfigSource(account).also { it.configs = listOf(config("one")) }
+            source.search = { _, _, _ -> Result.failure(NzbFailure.Transport) }
+            open().use { session ->
+                val repo = repository(source) { session }
+                val original = repo.streamUpdates(MediaType.MOVIE, "tt123456").last()
+                val publication = requireNotNull(original.sourcePublicationId)
+                val notice = repo.sourceFailures(publication).single()
+                val peer = original.groups.single().streams.single()
+                val finish = CompletableDeferred<Unit>()
+                source.search = { _, _, _ -> finish.await(); Result.success(listOf(release())) }
+                val dispatcher = QueuedDispatcher()
+                var online = true
+                var accepted: NativeCatalogRepository.SourceRetryResult? = null
+                val pending = launch(dispatcher) {
+                    accepted = repo.retrySource(publication, notice) { online }
+                }
+                dispatcher.next().run()
+                finish.complete(Unit)
+                val returning = dispatcher.next()
+                when (change) {
+                    "cancel" -> pending.cancel()
+                    "offline" -> online = false
+                    "revision" -> source.revision++
+                    "owner" -> source.owner = source.owner.copy(generation = 2)
+                    "profile" -> source.profile = "guest"
+                    "account-return" -> com.vortx.android.player.PlaybackOwnerEpoch.invalidate()
+                }
+                returning.run()
+                assertTrue(pending.isCompleted)
+                assertNull(change, accepted)
+                if (change == "cancel" || change == "offline") {
+                    assertEquals(listOf(notice), repo.sourceFailures(publication))
+                    assertTrue(repo.resolve(peer).isSuccess)
+                    val retried = requireNotNull(repo.retrySource(publication, notice) { true })
+                    assertEquals(3, source.calls.get())
+                    assertSame(peer, retried.groups.first().streams.single())
+                    assertEquals(1, retried.added)
+                    assertTrue(repo.sourceFailures(publication).isEmpty())
+                } else {
+                    assertNull(repo.retrySource(publication, notice) { true })
+                    assertEquals(2, source.calls.get())
+                }
+            }
+        }
+    }
+
+    @Test fun onePendingRetryCannotDuplicatePublishAcrossRefreshOrUseAChangedIndexer() = runBlocking {
+        for (change in listOf("refresh", "profile", "owner", "revision", "offline", "cancel")) {
+            val source = ConfigSource(account).also { it.configs = listOf(config("one")) }
+            source.search = { _, _, _ -> Result.failure(NzbFailure.Transport) }
+            open().use { session ->
+                val repo = repository(source) { session }
+                val original = repo.streamUpdates(MediaType.MOVIE, "tt123456").last()
+                val publication = requireNotNull(original.sourcePublicationId)
+                val notice = repo.sourceFailures(publication).single()
+                val started = CompletableDeferred<Unit>()
+                val finish = CompletableDeferred<Unit>()
+                var online = true
+                source.search = { _, _, _ ->
+                    started.complete(Unit)
+                    withContext(NonCancellable) { finish.await() }
+                    Result.success(listOf(release()))
+                }
+                val retry = async { repo.retrySource(publication, notice) { online } }
+                try {
+                    withTimeout(3_000) { started.await() }
+                    assertNull(withTimeout(1_000) { repo.retrySource(publication, notice) { true } })
+                    assertEquals(2, source.calls.get())
+                    when (change) {
+                        "refresh" -> {
+                            source.search = { _, _, _ -> Result.success(emptyList()) }
+                            repo.streams(MediaType.MOVIE, "tt123456", forceRefresh = true).getOrThrow()
+                        }
+                        "profile" -> source.profile = "guest"
+                        "owner" -> source.owner = source.owner.copy(generation = 2)
+                        "revision" -> source.revision++
+                        "offline" -> online = false
+                        "cancel" -> retry.cancel()
+                    }
+                } finally { finish.complete(Unit) }
+                if (change == "cancel") retry.join() else assertNull(change, withTimeout(3_000) { retry.await() })
+                if (change in listOf("profile", "owner", "revision", "refresh")) {
+                    val count = source.calls.get()
+                    assertNull(repo.retrySource(publication, notice) { true })
+                    assertEquals(count, source.calls.get())
+                }
+            }
+        }
+    }
+
+    @Test fun onlyRetryableFailuresExposeLabelsAndKeepTheObservedRequestAndBudget() {
+        val meta = VortxResourceRequest(VortxResourceRequest.Resource.META, "movie", "tt123456")
+        val stream = meta.copy(resource = VortxResourceRequest.Resource.STREAM)
+        val labels = listOf("Shared", "Shared", "https://private.invalid/key", "private.invalid", "held")
+        val addons = labels.mapIndexed { index, name ->
+            VortxResourceAddon.fromTransportUrl("https://fixture.invalid/$index", JSONObject().put("name", name).toString())
+        }
+        val batch = VortxResourceProjection.SourceBatch(meta, stream, addons)
+        fun page(index: Int, status: String, code: String? = null, content: String? = null): VortxResourceSnapshot {
+            val addon = addons[index]
+            return VortxResourceSnapshot("viewer", "request", 1L, stream,
+                listOf(VortxResourceGroup(addon.id, status, content, code)), mapOf(addon.id to addon.transportUrl))
+        }
+        val viewer = requireNotNull(com.vortx.android.player.PlaybackOwnerEpoch.capture())
+        fun capture(pages: List<VortxResourceSnapshot>) = SourceRecovery.capture(viewer, null, null,
+            NzbSourceAggregation.empty(), addons, pages, setOf(addons.last().id), batch) { SourceInstallation() }
+        val failures = requireNotNull(capture(listOf(page(0, "timeout"), page(1, "error", "network"),
+            page(2, "error", "http"), page(3, "error", "malformed"))))
+        assertEquals(listOf("Shared", "Shared", null, null), failures.targets.keys.map { it.name })
+        assertEquals(listOf(1, 2, 3, 4), failures.targets.keys.map { it.number })
+        for ((index, target) in failures.targets.values.withIndex()) {
+            val leg = (target as SourceRecovery.Target.Addon).leg
+            assertEquals(stream, leg.request)
+            assertEquals(addons[index], leg.addon)
+        }
+        val ready = """{"streams":[]}"""
+        val excluded = listOf(page(0, "ready", content = ready), page(1, "cancelled"),
+            page(2, "error", "unsupported_resource"), page(3, "error", "response_budget_exceeded"))
+        assertNull(capture(excluded))
+        val absent = requireNotNull(capture(excluded.dropLast(1)))
+        assertEquals(4, absent.targets.keys.single().number)
+        assertEquals(NATIVE_RESOURCE_RESULT_BYTES - ready.toByteArray().size, absent.remainingBytes)
+    }
+
+    @Test fun retryLabelsRejectShortLabelledCredentialsFromIndexersAndAddons() {
+        val meta = VortxResourceRequest(VortxResourceRequest.Resource.META, "movie", "tt123456")
+        val stream = meta.copy(resource = VortxResourceRequest.Resource.STREAM)
+        val viewer = requireNotNull(com.vortx.android.player.PlaybackOwnerEpoch.capture())
+        for (name in listOf("Bearer abc", "API key abc", "api-key abc", "AuthToken xyz", "Cookie xyz", "secret xyz", "Password q")) {
+            val addon = VortxResourceAddon.fromTransportUrl("https://fixture.invalid", JSONObject().put("name", name).toString())
+            val direct = NzbSourceAggregation(emptyList(), null, listOf(NzbSearchFailure("one", name)), listOf("nzbindexer:one"))
+            val retry = requireNotNull(SourceRecovery.capture(viewer, null, NzbSearch("Title"), direct, listOf(addon),
+                emptyList(), emptySet(), VortxResourceProjection.SourceBatch(meta, stream, listOf(addon))) { SourceInstallation() })
+            assertEquals(2, retry.targets.size)
+            assertTrue(retry.targets.keys.all { it.name == null })
+        }
+    }
+
+    @Test fun lateCacheCheckCannotWithdrawRecoveredSourcesOrReplaceTheirPlaybackBindings() {
+        val origin = StreamSource("one", "A", "First", nativePlaybackToken = "original")
+        val fresh = StreamSource("two", "B", "Second", nativePlaybackToken = "new")
+        val first = StreamGroup("A", listOf(origin), "first")
+        val second = StreamGroup("B", listOf(fresh), "second")
+        val recovered = recoveredGroups(listOf(first), second, mapOf("first" to 0, "second" to 1))
+        val decorated = origin.copy(accountConfirmedCacheRevision = 4)
+        val visible = keepSourceDecorations(recovered, listOf(first.copy(streams = listOf(decorated))))
+        assertEquals(2, visible.size)
+        assertSame(decorated, visible.first().streams.single())
+        assertSame(fresh, visible.last().streams.single())
+    }
+
+    @Test fun successfulEmptyUnsupportedAndRestrictedSourceLookupsDoNotOfferRetry() = runBlocking {
+        val source = ConfigSource(account).also { it.configs = listOf(config("direct")) }
+        val transport = Transport().also {
+            it.contentOverride = { request, _ -> if (request.optString("resource") == "stream")
+                JSONObject().put("streams", JSONArray()) else null }
+        }
+        open(transport).use { session ->
+            val repo = repository(source) { session }
+            val update = repo.streamUpdates(MediaType.MOVIE, "tt123456").last()
+            assertTrue(repo.sourceFailures(update.sourcePublicationId).isEmpty())
+        }
+        source.search = { _, _, _ -> Result.failure(NzbFailure.Transport) }
+        open(kids = true).use { session ->
+            val repo = repository(source) { session }
+            val update = repo.streamUpdates(MediaType.MOVIE, "tt123456").last()
+            assertTrue(repo.sourceFailures(update.sourcePublicationId).isEmpty())
         }
     }
 

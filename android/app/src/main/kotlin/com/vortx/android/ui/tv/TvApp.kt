@@ -932,7 +932,7 @@ fun TvApp(
                 qualityOptions = playerQualityOptions,
                 episodeOptions = playerEpisodeOptions,
                 browseHost = playerVm?.takeIf {
-                    queueProfileForComposition?.isKids == false && !retryingSource && !manualSourcePick &&
+                    it.titleActionsAllowed && queueProfileForComposition?.isKids == false && !retryingSource && !manualSourcePick &&
                         (it.routeType == MediaType.MOVIE || it.routeType == MediaType.SERIES) &&
                         !advancingEpisode && pendingQueuePlay == null
                 }?.let { vm ->
@@ -1093,7 +1093,7 @@ fun TvApp(
                 },
                 // TV player additions: the per-stream Share QR (a magnet for a torrent, else the raw URL) and
                 // the 10-foot audio/subtitle language + forced-policy sheets and hidden-chrome D-pad skip pill.
-                shareLink = tvStreamShareLink(playable),
+                shareLink = if (playerVm?.titleActionsAllowed == false) null else tvStreamShareLink(playable),
                 isTvPlayer = true,
             )
             downloadedUpNext?.let { (next, choice) ->
@@ -1260,7 +1260,7 @@ fun TvApp(
                         ) { video, metadata ->
                             autoAdvanceStreak[0] = 0
                             playingEngineOverride = automaticEngineFor(video)
-                            playingMeta = metadata
+                            playingMeta = metadata.takeIf { detailVm.titleActionsAllowed }
                             playing = video
                         }
                         return@keyedContent
@@ -1343,7 +1343,7 @@ fun TvApp(
                                     playable = resolved,
                                     mpvAvailable = MpvEngineFactory.isBundled,
                                 )
-                                playingMeta = loadedMeta
+                                playingMeta = loadedMeta.takeIf { detailVm.titleActionsAllowed }
                                 detailVm.acceptPlayerMount(resolved)
                                 mixLaunch?.mounted(appScope)
                                 firstQueueMount?.bindMount(resolved)

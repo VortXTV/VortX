@@ -77,6 +77,8 @@ export interface NativePlayOptions {
   /** Native torrent playback cannot offer a private session. */
   privatePlayback?: boolean;
   browse?: PlayerBrowse;
+  /** The checked file needs this ID, but its history cannot be shared across installations. */
+  providerBound?: boolean;
   item?: NativeItem;
   startSeconds?: number;
   canControl?: () => boolean;
@@ -660,7 +662,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   host.setAttribute("aria-hidden", "false");
   setStatus(host, "Starting…");
   const live = options.live || isLiveType(options.item?.type);
-  const admitted = captureProgressAdmission(live ? undefined : options.item);
+  const admitted = captureProgressAdmission(live || options.providerBound ? undefined : options.item);
   const replayViewer = viewerLocal("player-actions");
   const trackViewer = trackEditor(viewerLocal("track-preferences"));
   const preferences = () => trackPlan(getSettings(), trackViewer?.current() ? trackViewer.values : undefined, options.titleTracks);
@@ -799,7 +801,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
 
   const item = options.item;
   const replayId = item?.id, replayType = item?.type, replayEpisode = item?.resumeId;
-  const resume = item && !live ? cwPosition(item.resumeId ?? item.id) : 0;
+  const resume = item && !live && !options.providerBound ? cwPosition(item.resumeId ?? item.id) : 0;
   const start = options.startSeconds;
   const initialTime = start !== undefined && Number.isFinite(start) && start >= 0 ? start : resume > 5 ? resume : 0;
   const soundViewer = viewerLocal("night-sound");
@@ -870,7 +872,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   if (tools && item) replay = nativeReplay(host.querySelector<HTMLElement>(".pa-native")!, tools,
     () => canControl() && !!replayViewer?.current() && !options.live && item === options.item && item.id === replayId &&
       item.type === replayType && item.resumeId === replayEpisode, !!options.onNextEpisode, move);
-  if (tools?.scenes && item && (replayType === "movie" || (replayType === "series" && replayEpisode && replayEpisode !== replayId))) {
+  if (!options.providerBound && tools?.scenes && item && (replayType === "movie" || (replayType === "series" && replayEpisode && replayEpisode !== replayId))) {
     scenes = nativeScenes(host.querySelector<HTMLElement>(".pa-native")!, tools,
       [replayType, item.id, replayEpisode ?? item.id, file.infoHash, file.fileIdx],
       () => canControl() && !!replayViewer?.current() && !options.live && item === options.item &&
@@ -1004,7 +1006,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       nearEnd = { at: performance.now(), duration: position.duration };
     } else {
       nearEnd = null;
-      if (item && !live) recordProgress(item, position.seconds, position.duration, admitted);
+      if (item && !live && !options.providerBound) recordProgress(item, position.seconds, position.duration, admitted);
     }
   }).then(off => {
     if (ownsMonitor()) unlisten = off;
@@ -1071,7 +1073,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     }
     // A stop, initial idle or legacy state without an explicit end only dismisses the overlay.
     const finished = status.reason === "eof" && nearEnd && performance.now() - nearEnd.at < MAX_PROGRESS_AGE_MS;
-    if (item && !live && finished && nearEnd && !requestedNext) {
+    if (item && !live && !options.providerBound && finished && nearEnd && !requestedNext) {
       if (coverage?.sufficient()) admitted.movieEnd?.();
       recordProgress(item, nearEnd.duration, nearEnd.duration, admitted);
     }

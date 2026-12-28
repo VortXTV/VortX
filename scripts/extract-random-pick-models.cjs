@@ -61,7 +61,7 @@ final class MetaProjectionOwnerFixture: @unchecked Sendable {
     var accountEpoch = UUID(), watchlistProfileGeneration = UUID(), registryGeneration = UUID()
     var closed = false, resourceRegistryValid = true
     var pendingProfileTransitions = 0
-    func capture(previous prior: VortxJSON, profile: String, liveProvider: VortxJSON? = nil) -> @Sendable (VortxJSON) -> VortxJSON {
+    func capture(previous prior: VortxJSON, profile: String, liveProvider: VortxJSON? = nil, onDemandProvider: VortxJSON? = nil) -> @Sendable (VortxJSON) -> VortxJSON {
         lock.lock(); defer { lock.unlock() }
         let field = "meta_details"
         values[field] = prior
